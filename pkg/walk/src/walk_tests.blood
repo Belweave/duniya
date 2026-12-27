@@ -1,0 +1,102 @@
+/// The room without its game half and without a window: the same tape gives the same world, what is on the tape is what the
+/// simulation got, and the camera stays out of the walls of the real physics.
+namespace walk
+
+/// A walk all over the room, with the look going round at its own pace.
+const TOUR: str = r#"
+40 left=0,1 right=0.4,0
+60 left=0.6,0.8 right=1,0.1
+90 left=0,1 right=-0.7,-0.2 rt=1
+45 right=0,-1
+120 left=-0.3,1 right=0.9,0.3
+30 left=0,-1 right=-1,1
+150 left=0.2,1 right=0.5,-0.3 rt=1
+60 left=1,0 right=0.1,0.6
+120 left=0,1 right=-0.45,0
+"#
+
+struct Toured { run: Run, given: Vec<sim.Input>, in_wall: u64, blocked: u64, looks: u64, furthest: f32 }
+
+fn toured(text: str) -> Toured fails { host.BadScript, phys.Refusal, core.PoolFull, core.Stale, Stopped } {
+    let script = host.PadScript.parse(text)?
+    let out = Toured { run: Run.start(build()?)?, given: [], in_wall: 0, blocked: 0, looks: 0, furthest: 0.0 }
+    let (touch, look, keys, last): (Touch, camera.Look, host.Input, Option<camera.V3>) = (Touch {}, camera.Look {}, host.Input.new(), .None)
+    for i in 0..script.len() {
+        let pad = script.at(i)
+        look = look_on(touch, look, pad, keys, host.Stick {}, sim.DT)
+        let input = record_of(touch, look, pad, mut keys)
+        out.given.push(input)
+        out.run.tick_alone(input)?
+        // Two pictures a tick, neither of them on it.
+        for t in [0.3f32, 0.8] {
+            let seen = out.run.look(look, t, 0.5 * sim.DT)
+            out.looks += 1
+            if seen.blocked { out.blocked += 1 }
+            if out.run.is_in_wall(seen.pose.eye) { out.in_wall += 1 }
+            if last is .Some(eye) { out.furthest = std.f32.max(out.furthest, seen.pose.eye.sub(eye).length()) }
+            last = .Some(seen.pose.eye)
+        }
+    }
+    move out
+}
+
+test "the same hands give the same tape and the same hash at every tick, and the tape read back gives them again" {
+    let (a, b) = (toured(TOUR)?, toured(TOUR)?)
+    assert a.run.hashes.len() == 715 && a.run.hashes == b.run.hashes && a.run.tape.hash() == b.run.tape.hash()
+    let file = std.bytes.Bytes.new()
+    a.run.tape.encode(mut file)
+    let tape = sim.Tape.parse(file.view_of())?
+    let again = Run.start(build()?)?
+    assert tape.fits(mut again.room.world)
+    for i in 0..tape.len() { again.tick_alone(tape.at(i).input)? }
+    assert again.hashes == a.run.hashes
+    // It is no tape of standing still: the world differs from tick to tick and from one with other hands.
+    assert a.run.hashes[10] != a.run.hashes[11] && toured("715")?.run.hashes[714] != a.run.hashes[714]
+}
+
+test "what is on the tape is what the simulation got, bit for bit" {
+    let a = toured(TOUR)?
+    for i in 0..a.given.len() { assert a.run.tape.at(i).input == a.given[i] }
+    assert a.run.room.world.input == a.given[a.given.len() - 1]
+    let pushed: u64 = 0
+    for g in a.given { if g.hands is .Some(h) && h.right == 255 && h.yaw != 0 { pushed += 1 } }
+    assert pushed == 240
+}
+
+test "all over the room the camera is out of every wall" {
+    let a = toured(TOUR)?
+    assert a.looks == 1430 && a.blocked > 200
+    assert a.in_wall == 0
+}
+
+test "keys stand in for a pad, a tap counts once, and the look goes round to the right and up" {
+    let (touch, keys) = (Touch {}, host.Input.new())
+    keys.take(.Key { key: .Char(87), down: true })
+    keys.take(.Key { key: .Char(68), down: true })
+    keys.take(.Key { key: .Space, down: true })
+    keys.take(.Key { key: .Space, down: false })
+    let one = record_of(touch, camera.Look {}, host.PadState {}, mut keys)
+    assert one.move_x == 90 && one.move_y == 90
+    assert (one.hands ?? sim.Hands {}).buttons == 1 && (record_of(touch, camera.Look {}, host.PadState {}, mut keys).hands ?? sim.Hands {}).buttons == 0
+    let look = look_on(touch, camera.Look {}, host.PadState { there: true, right: host.Stick { x: 1.0, y: 0.0 } }, keys, host.Stick { x: 0.0, y: -10.0 }, 0.1)
+    // To the right is towards -x for one who looks along +z.
+    assert look.ahead().x < -0.3 && look.pitch > 0.03 && look.pitch < 0.034
+}
+
+test "a session made in another room is known before its first tick, and one of an old log may be" {
+    let (one, again, other) = (build()?, build()?, build()?)
+    other.wall(phys.Vec3.new(3.0, 0.0, 3.0), phys.Vec3.new(4.0, 1.0, 4.0), 0.4)?
+    let mark = one.mark()?
+    assert again.mark()? == mark && other.mark()? != mark
+    // The mark is of the room as built: to take it changes nothing in it.
+    assert one.mark()? == mark
+    // As the log has it.
+    let log = walk.main.log_of(walk.main.Log { room: .Some(mark), first: "a", hashes: [7] }.text())?
+    assert log.room == .Some(mark) && log.first == "a" && log.hashes == [7]
+    let old = walk.main.log_of("image a\n1 0000000000000007\n")?
+    assert same_room(log.room, mark) == (true, "")
+    let (can, why) = same_room(log.room, other.mark()?)
+    assert !can && why == "this session was made in another room"
+    let (may, note) = same_room(old.room, mark)
+    assert may && note.starts_with("this session may have been made in another room")
+}

@@ -1,0 +1,208 @@
+/// The daemon's own commands, each defined once with `cmd`. A program lists them in its
+/// registry function with `daemon.Run_for_status(mut t)` and so on.
+namespace daemon
+
+/// Say what is running for this project: the daemon, why it runs, and its sessions.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "you want to know whether a daemon runs for this project, why, on which machine and version, and which sessions it holds",
+    when_not: "you want to start one: the first command that needs a session does that, and status never does",
+    next: "session-new load session-list",
+    example: "status")
+pub struct Status {}
+
+@derive(cmd.Run, cmd.List)
+pub fn status(a: Status) -> cmd.Did<daemon.Report> needs { daemon.Watch } {
+    match Watch.look() {
+        .Running { report } => cmd.Done.new(cmd.Unchecked.of("only the daemon's own table was read; no session's world was opened, and one that is asleep stays asleep"))
+            .answer(report),
+        .Absent { project, found_by, note } => cmd.Done.new(cmd.Unchecked.of("no daemon runs for this project, and status started none"))
+            .answer(daemon.Report.absent(project, found_by, note)),
+    }
+}
+
+/// Start a named session: a state of its own that no other session sees.
+@derive(cmd.Command)
+@cmd.Command(area: .Change,
+    when: "you start work that must not touch what another agent or person is doing in this project",
+    when_not: "the session exists already: name it with `--session`",
+    next: "load session-list status",
+    example: "session-new try-1",
+    errors: "session_exists: a session of that name already exists; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct SessionNew {
+    /// The new session's name.
+    @cmd.Command(positional: true)
+    name: daemon.Name,
+}
+
+/// The session that was made.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct SessionMade {
+    /// Its name.
+    pub session: str,
+    /// How to work in it: a first call there.
+    pub begin: str,
+}
+
+/// The options every command takes. This is not a command: the fronts read these off a call
+/// before the command runs, and `Registry.with_everywhere` shows them on every surface.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "never by itself: these are options of every command",
+    when_not: "always",
+    example: "everywhere --session try-1")
+pub struct Everywhere {
+    /// The session to answer in; without it, `main`. A session is a world of its own, made with session-new.
+    pub session: Option<daemon.Name> = .None,
+    /// Reach a daemon on another machine. NOT BUILT: refused with host_not_built.
+    pub host: Option<str> = .None,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn session_new(a: SessionNew) -> cmd.Did<daemon.SessionMade> needs { daemon.Sessions } fails { cmd.Refusal } {
+    Sessions.open(a.name)?
+    let name = a.name.to_text()
+    cmd.Done.new(cmd.Unchecked.nothing("the daemon's own table now lists the session; there is nothing else to a new session"))
+        .with_change("session/$name/open", 0, 1)
+        .answer(daemon.SessionMade { session: name.clone(), begin: "`load ${world.levels()[0]} --session $name`" })
+}
+
+/// The sessions of the project's daemon.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct SessionRows {
+    /// Whether a daemon runs for this project. When none does there is no session.
+    pub running: bool,
+    /// One row for each session, `main` first.
+    pub sessions: Vec<daemon.SessionRow>,
+}
+
+/// List the sessions the project's daemon holds.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "you want to know which sessions exist and how long each has been idle",
+    when_not: "you want everything about the daemon: use status",
+    next: "session-new session-drop",
+    example: "session-list")
+pub struct SessionList {}
+
+@derive(cmd.Run, cmd.List)
+pub fn session_list(a: SessionList) -> cmd.Did<daemon.SessionRows> needs { daemon.Watch } {
+    match Watch.look() {
+        .Running { report } => cmd.Done.new(cmd.Unchecked.of("only the daemon's own table was read; no session was opened"))
+            .answer(daemon.SessionRows { running: true, sessions: report.sessions.clone() }),
+        .Absent { .. } => cmd.Done.new(cmd.Unchecked.of("no daemon runs for this project, so there is no session; none was started"))
+            .answer(daemon.SessionRows { running: false, sessions: [] }),
+    }
+}
+
+/// Drop a session and everything it owns. It cannot be taken back.
+@derive(cmd.Command)
+@cmd.Command(area: .Change, undo: .Irreversible,
+    when: "the work in a session is finished or abandoned",
+    when_not: "you only want to leave it: a session costs nothing while idle",
+    next: "session-list",
+    example: "session-drop try-1",
+    errors: "no_session: no session has that name; session_kept: `main` cannot be dropped; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct SessionDrop {
+    /// The session to drop.
+    @cmd.Command(positional: true)
+    name: daemon.Name,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn session_drop(a: SessionDrop) -> cmd.Done needs { daemon.Sessions } fails { cmd.Refusal } {
+    Sessions.drop(a.name)?
+    cmd.Done.new(cmd.Unchecked.of("what the session owned was dropped unseen; nothing of it was saved"))
+        .with_change("session/${a.name.to_text()}/open", 1, 0)
+}
+
+/// What became of the daemon.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Stopping {
+    /// Whether a daemon was running when this was asked.
+    pub was_running: bool,
+    /// What happens next, in words.
+    pub note: str,
+}
+
+/// End the project's daemon. The tape of each session that holds a world is kept under .duniya/sessions/ and replayed on first use by the next daemon; everything else a session owns is lost.
+@derive(cmd.Command)
+@cmd.Command(area: .Run, undo: .Irreversible,
+    when: "you are done with the project for now, or a script must leave nothing running",
+    when_not: "others are working in sessions of this project: status shows them",
+    next: "status",
+    example: "daemon-stop")
+pub struct DaemonStop {
+    /// Why, for the daemon's log.
+    why: str = "asked to stop",
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn daemon_stop(a: DaemonStop) -> cmd.Did<daemon.Stopping> needs { daemon.Helm } {
+    if Helm.stop(a.why) {
+        cmd.Done.new(cmd.Unchecked.of("the daemon answers this and then ends; that the process is gone was not checked here"))
+            .answer(daemon.Stopping { was_running: true, note: "stopping now; the tape of each session that holds a world is kept and replayed on its first use by the next daemon; edits not yet stepped are lost" })
+    } else {
+        cmd.Done.new(cmd.Unchecked.nothing("nothing was running, so there was nothing to stop"))
+            .answer(daemon.Stopping { was_running: false, note: "no daemon was running for this project; none was started" })
+    }
+}
+
+/// Be this project's daemon in the foreground: open the command port and serve it.
+@derive(cmd.Command)
+@cmd.Command(area: .Run,
+    when: "you want to watch the daemon in a terminal of its own",
+    when_not: "you only want to work: the first command that needs a session starts the daemon for you",
+    next: "status daemon-stop",
+    example: "daemon --quiet-limit-s 60",
+    errors: "mode_only: this is a way of starting the program and cannot be called; already_running (retry): a daemon already runs for this project on this machine")
+pub struct Daemon {
+    /// Why it is being started. `status` repeats it.
+    why: str = "started by hand, in the foreground",
+    /// End after this long with no front connected and no call.
+    @cmd.Command(unit: "seconds")
+    quiet_limit_s: u64 = 900,
+    /// Let go of a front whose line has stayed half sent for this long.
+    @cmd.Command(unit: "milliseconds")
+    stall_ms: u64 = 10000,
+}
+
+/// The program's entry runs the daemon itself, with these arguments, before any command is
+/// called. Reaching this function means someone tried to call the mode as a command.
+@derive(cmd.Run, cmd.List)
+pub fn daemon(a: Daemon) -> cmd.Done fails { cmd.Refusal } {
+    fail daemon.refusal(.ModeOnly, "daemon is a way of starting the program, not a command to call", "run `duniya daemon` in a terminal, or just run the command you need")
+}
+
+/// TEST BOX. What the session's counter holds now.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Counted {
+    /// Always true: this answer comes from a test box.
+    pub test_box: bool,
+    /// The session whose counter was changed.
+    pub session: str,
+    /// What the counter holds after the change.
+    pub count: u64,
+}
+
+/// TEST BOX. Add to a counter the session owns and say what it now holds.
+@derive(cmd.Command)
+@cmd.Command(area: .Change,
+    when: "you want to see that two sessions do not share state, or what a receipt's changed list looks like",
+    when_not: "you want to change a world: this is a test box, and it goes when the simulation arrives",
+    next: "status session-list",
+    example: "count --by 3",
+    errors: "daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct Count {
+    /// How much to add.
+    by: u64 = 1,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn count(a: Count) -> cmd.Did<daemon.Counted> needs { daemon.Sessions, daemon.Counter } fails { cmd.Refusal } {
+    let session = Sessions.current()?
+    let (before, after) = Counter.add(a.by)?
+    cmd.Done.new(cmd.Unchecked.of("TEST BOX: the counter stands in for a world; it shows that sessions are apart and nothing else"))
+        .with_change("$session/test-box-counter/revision", before.revision, after.revision)
+        .answer(daemon.Counted { test_box: true, session, count: after.count })
+}

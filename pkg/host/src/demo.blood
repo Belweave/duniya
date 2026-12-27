@@ -1,0 +1,109 @@
+/// The small program `tools/window.sh` builds: opens a window, shows gfx's test scene with one body turning, and
+/// prints one line when it ends. It ends when the window is closed, when Escape goes down, after `--frames N` frames,
+/// or when the file named by `--stop-file` appears. It reads no clock: `window.sh` keeps the seconds and makes the file.
+namespace host.demo
+
+struct Asked {
+    /// Frames to show before it ends itself; 0 for no end of its own.
+    frames: u64 = 0
+    /// A file whose appearing ends the run; empty for none.
+    stop_file: str = ""
+    width: u32 = 960
+    height: u32 = 600
+    /// Whether the window takes the keyboard when it opens.
+    focus: bool = false
+    /// Where to write, as a PNG, what the window was given for frame `SHOT_FRAME`; empty for nowhere.
+    shot: str = ""
+}
+
+/// The frame `--shot` keeps: late enough that the window has settled, early enough for a run of one second.
+const SHOT_FRAME: u64 = 20
+
+struct Usage { why: str }
+
+/// How far the body turns each frame, in radians: a little over a radian a second on a 60 Hz display.
+const TURN_A_FRAME: f32 = 0.02
+
+fn asked(args: Vec<str>) -> Asked fails { Usage } {
+    let a = Asked {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        if word == "--focus" {
+            a.focus = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { fail Usage { why: "$word needs a value" } }
+        let value = args[i + 1].clone()
+        match word {
+            "--frames" => a.frames = number(value, 1000000)?,
+            "--stop-file" => a.stop_file = value,
+            "--shot" => a.shot = value,
+            "--width" => a.width = number(value, 8192)?.to_u32(),
+            "--height" => a.height = number(value, 8192)?.to_u32(),
+            _ => fail Usage { why: "unknown option $word" },
+        }
+        i += 2
+    }
+    a
+}
+
+fn number(text: str, most: u64) -> u64 fails { Usage } {
+    let n = try { std.num.parse_u64(text)? } catch { _ => fail Usage { why: "$text is not a number" } }
+    if n == 0 || n > most { fail Usage { why: "$text is out of range (1 to $most)" } }
+    n
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    say("window STOPPED: ${why.replace("\n", " ")}")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let a = match try { asked(std.os.args())? } {
+        .Ok(a) => move a
+        .Err(e) => {
+            std.sys.Stdio.eprintln("window: ${e.why}")
+            std.sys.Stdio.eprintln("usage: window [--frames N] [--stop-file PATH] [--shot PATH] [--width N] [--height N] [--focus]")
+            return 2
+        }
+    }
+    provide { std.Unsafe } { provide { host.System } {
+        let window = match try { host.Window.open(title: "duniya: host", width: a.width, height: a.height, takes_focus: a.focus)? } {
+            .Ok(w) => move w
+            .Err(e) => return stopped(e.why)
+        }
+        // The Gpu presents to the window, so it goes first: its `provide` is left before the window is closed.
+        let shown = try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { present(mut window, a)? } }
+        window.close()
+        match shown {
+            .Ok(line) => {
+                say(line)
+                0
+            }
+            .Err(e) => stopped(e.why)
+        }
+    } }
+}
+
+fn present(mut window: host.Window, a: Asked) -> str needs { gfx.Gpu, host.System, std.sys.Fs } fails { gfx.GpuError } {
+    let chip = gfx.Gpu.chip()
+    let shot = ""
+    let ran = host.run(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.Next =>
+        if frame.seen is .Some(seen) {
+            let wrote = try { std.sys.Fs.write(a.shot, gfx.png(seen.rgba, seen.size))? } is .Ok(_)
+            shot = " shot=${if wrote { a.shot.clone() } else { "UNWRITTEN" }} shot_size=${seen.size.width}x${seen.size.height} check=${gfx.check(seen.rgba).word()}"
+        }
+        let over = a.frames > 0 && frame.number >= a.frames
+        if !over && !a.stop_file.is_empty() { over = std.sys.Fs.exists(a.stop_file) ?? false }
+        // This program uses no input; it only counts it. Settling keeps the changes from piling up.
+        frame.input.settle()
+        let scene = gfx.test_scene(0.6 + frame.number.to_f32() * TURN_A_FRAME)
+        if over { host.Next.Quit } else if !a.shot.is_empty() && frame.number == SHOT_FRAME { host.Next.ShowAndKeep(scene) } else { host.Next.Show(scene) }
+    }?
+    if !a.shot.is_empty() && shot.is_empty() { shot = " shot=NONE" }
+    "window frames=${ran.frames} skipped=${ran.skipped} size=${ran.size.width}x${ran.size.height} events=${ran.events} stopped=${ran.stopped.word()}$shot chip=\"$chip\""
+}

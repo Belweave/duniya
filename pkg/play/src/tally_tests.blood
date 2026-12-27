@@ -1,0 +1,107 @@
+/// The tally (tally.blood) held against a game whose every act is known: `Tiny` of play_tests.blood
+/// lifts its three bodies by half a metre a second in every tick, and does nothing else.
+namespace play
+
+test "the tally says which system did what to which body, and that it did nothing to the others" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(60)?
+        let w = r.w
+        let s = session(r.bodies, 0)?
+        assert s.told().systems == ["lift", "look"] && s.told().rows.is_empty()
+        for i in 0..60u64 { s.step(mut w, r.tape.at(i))? }
+        let t = s.told()
+        assert t.systems == ["lift", "look"] && t.rowless == 0 && t.rows.len() == 3
+        let whole = 0.0
+        for i in 0..3u64 {
+            let kg = w.physics.mass(r.bodies[i])?.to_f64()
+            let row = t.rows[i]
+            assert row.sort == Sort.Body && row.thing == number_of(r.bodies[i]) && row.system == 0
+            assert row.did(.Push) == 60 && row.count() == 60 && row.things == 1
+            // Sixty pushes of half its mass, all straight up.
+            assert std.f64.abs(row.impulse - 30.0 * kg) < 0.001 * kg && std.f64.abs(row.net[1] - row.impulse) < 1.0e-9
+            assert row.net[0] == 0.0 && row.net[2] == 0.0
+            whole += row.impulse
+        }
+        assert t.totals[0].did(.Push) == 180 && t.totals[0].things == 3 && std.f64.abs(t.totals[0].impulse - whole) < 1.0e-6
+        // It ran after the physics and only read.
+        assert t.totals[1].count() == 0 && t.totals[1].things == 0
+        // From nothing again; a question between two ticks is nobody's act.
+        s.forget()
+        assert s.ask(mut w, "shove", 0) == .Some(1)
+        assert s.told().rows.is_empty() && s.told().systems == ["lift", "look"] && s.told().totals[0].count() == 0
+        s.close()
+    } }
+}
+
+test "the tally is no state: the hash of both halves is the same whether it is read, cleared or left; and the same ticks give the same tally after a rewind" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let (r, q) = (room(50)?, room(50)?)
+        let (w, v) = (r.w, q.w)
+        let s = session(r.bodies, 0)?
+        let plain = session(q.bodies, 0)?
+        let at20 = sim.Snapshot.new()
+        for i in 0..50u64 {
+            if i == 20 {
+                s.snapshot(mut w, mut at20)?
+                s.forget()
+            }
+            s.step(mut w, r.tape.at(i))?
+            plain.step(mut v, q.tape.at(i))?
+            let _ = s.told()
+            assert both(s, mut w)? == both(plain, mut v)?
+        }
+        let first = s.told()
+        assert first.rows[0].did(.Push) == 30
+        s.restore(mut w, at20)?
+        s.forget()
+        for i in 20..50u64 { s.step(mut w, r.tape.at(i))? }
+        let again = s.told()
+        assert again.rows == first.rows && again.totals == first.totals && again.systems == first.systems
+        s.close()
+        plain.close()
+    } }
+}
+
+test "more things than there are rows: the totals hold every act, and what has no row is counted" {
+    let t = Tally.new()
+    t.learn(["one", "two"], ["one"])
+    // The first call's second system, then a name both calls have: it is one system.
+    t.now = t.first[1]
+    for i in 0..ROWS + 10 { t.note(.Push, .Body, i + 1, api.V3 { x: 3.0, y: 0.0, z: 4.0 }) }
+    t.note(.Push, .Body, 1, api.V3 { x: -3.0, y: 0.0, z: -4.0 })
+    t.now = t.second[0]
+    t.note(.Steer, .Walker, 0, STILL)
+    assert t.systems == ["one", "two"] && t.second[0] == t.first[0]
+    assert t.rows.len() == ROWS && t.rowless == 11 && t.totals[1].did(.Push) == ROWS + 11 && t.totals[1].things == ROWS
+    assert t.totals[1].impulse == (ROWS + 11).to_f64() * 5.0
+    // Added up, a push and its opposite are ten; as one push they are nothing.
+    assert t.rows[0].impulse == 10.0 && t.rows[0].net[0] == 0.0
+    assert t.totals[0].did(.Steer) == 1 && t.totals[0].count() == 1
+}
+
+test "a push on a body that does not give way is not counted as something the game did to it" {
+    let r = room(1)?
+    let w = r.w
+    let stage = stage_new(r.bodies)?
+    w.physics.set_kind(r.bodies[1], phys.BodyKind.Fixed)?
+    let _ = on_stage<bool>(stage, false) { mut s =>
+        s.tally[0].learn(["only"], [])
+        true
+    }
+    assert change_places(stage, mut w, true)
+    runs(stage, .Before, .Some(0))
+    provide { api.World.OnStage(stage) } {
+        let up = api.V3 { x: 0.0, y: 1.0, z: 0.0 }
+        assert api.World.push(number_of(r.bodies[0]), up) && api.World.twist(number_of(r.bodies[0]), up)
+        let _ = api.World.push(number_of(r.bodies[1]), up)
+        // Refused: no such body.
+        assert !api.World.push(api.NO_BODY, up)
+    }
+    runs(stage, .Before, .None)
+    provide { api.World.OnStage(stage) } { let _ = api.World.push(number_of(r.bodies[0]), api.V3 { x: 0.0, y: 1.0, z: 0.0 }) }
+    assert change_places(stage, mut w, false)
+    assert on_stage<bool>(stage, false) { mut s =>
+        let rows = s.tally[0].rows
+        rows.len() == 1 && rows[0].did(.Push) == 1 && rows[0].did(.Twist) == 1 && rows[0].impulse == 1.0
+    }
+}

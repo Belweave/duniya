@@ -1,0 +1,411 @@
+/// The checks of what a level is made of and what happens in it: a mesh, bodies that come loose,
+/// are thrown and are taken away, questions with a filter, contacts, sensors. Each one that guards
+/// a rule has a planted fault in `tools/plant.py` that it must catch.
+namespace phys
+
+/// A piece of ground 16 m square as a mesh, in squares of half a metre: flat where x < 0, and from
+/// there on it rises by 0.3 m for each metre.
+priv fn ground_mesh(mut w: World) -> Body fails { Refusal } {
+    let points: Vec<Vec3> = []
+    let triangles: Vec<u32> = []
+    for i in 0..33u32 {
+        for j in 0..33u32 {
+            let x = -8.0 + 0.5 * i.to_f32()
+            points.push(Vec3.new(x, if x > 0.0 { 0.3 * x } else { 0.0 }, -8.0 + 0.5 * j.to_f32()))
+        }
+    }
+    for i in 0..32u32 {
+        for j in 0..32u32 {
+            let a = i * 33 + j
+            for k in [a, a + 1, a + 34, a, a + 34, a + 33] { triangles.push(k) }
+        }
+    }
+    let b = w.add_body(BodyDef { name: "ground" })?
+    let _ = w.add_mesh(b, points, triangles, Material {})?
+    b
+}
+
+test "a mesh is ground: a crate comes to rest on it, a mover walks over its edges and up its slope with its feet on it, and a ray finds it" {
+    let w = World.new(WorldDef {})?
+    let ground = ground_mesh(mut w)?
+    let crate = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(-3.2, 0.6, 2.2) })?
+    let _ = w.add_box(crate, Vec3.new(0.3, 0.3, 0.3), Material {})?
+    w.step(DT, 4)?
+    let gait = Gait {}
+    let m = standing(mut w, -5.1, 0.13, gait)?
+    let slowest: f32 = 10.0
+    for _ in 0..180 {
+        w.step(DT, 4)?
+        let x = m.pos.x
+        let _ = go(mut m, mut w, Vec3.new(3.0, 0.0, 0.7), gait)?
+        slowest = bbox3d.min_f32(slowest, m.pos.x - x)
+        assert m.on_ground && m.ground == ground
+    }
+    // 9 m along x at 3 m/s, the slope's part as fast along its face: it caught on no edge.
+    assert m.pos.x > 3.4 && slowest > 0.9 * 3.0 * DT / 1.045
+    // On the slope the low ball's middle is 0.4 m from the face, along its normal.
+    assert off(m.pos.y, 0.3 * m.pos.x + 0.4 * 1.04403 + 0.5) < 0.001
+    assert off(w.position(crate)?.y, 0.3) < 0.01
+    let hit = w.ray(Vec3.new(4.0, 5.0, 1.0), Vec3.new(0.0, -10.0, 0.0))?
+    assert hit is .Some(h) && off(h.point.y, 1.2) < 0.0001 && w.body_of_shape(h.shape)? == ground
+    // It has a front and no back.
+    assert w.ray(Vec3.new(4.0, -5.0, 1.0), Vec3.new(0.0, 10.0, 0.0))? is .None
+}
+
+/// How far a crate slides that is thrown at 6 m/s over flat ground: of a mesh, or of one box.
+priv fn slid(mesh: bool) -> f32 fails { Refusal } {
+    let w = World.new(WorldDef {})?
+    if mesh { let _ = ground_mesh(mut w)? } else { let _ = fixed(mut w, Vec3.new(0.0, -0.5, 0.0), Vec3.new(8.0, 0.5, 8.0))? }
+    let crate = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(-1.0, 0.301, -7.1), linear_velocity: Vec3.new(0.0, 0.0, 6.0) })?
+    let _ = w.add_box(crate, Vec3.new(0.3, 0.3, 0.3), Material { friction: 0.3 })?
+    for _ in 0..200 { w.step(DT, 4)? }
+    w.position(crate)?.z + 7.1
+}
+
+test "a crate slides over the edges inside a flat mesh as over a box" {
+    assert slid(false)? > 4.0
+    assert off(slid(true)?, slid(false)?) < 0.02
+}
+
+test "a mesh is refused on a loose body, a body with one cannot come loose, and no triangle at all is no mesh" {
+    let w = World.new(WorldDef {})?
+    let corner: [Vec3; 3] = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), Vec3.new(1.0, 0.0, 0.0)]
+    let loose = w.add_body(BodyDef { kind: .Dynamic })?
+    assert (try w.add_mesh(loose, corner, [0u32, 1, 2], Material {})) == Result.Err(Refusal.NotStatic)
+    let fixed = w.add_body(BodyDef {})?
+    let _ = w.add_mesh(fixed, corner, [0u32, 1, 2], Material {})?
+    assert (try w.set_kind(fixed, .Dynamic)) == Result.Err(Refusal.NotStatic)
+    assert w.kind(fixed)? == BodyKind.Fixed
+    w.set_kind(fixed, .Kinematic)?
+    assert (try w.add_mesh(fixed, corner, [0u32, 0, 0], Material {})) == Result.Err(Refusal.Invalid)
+}
+
+// ---- bodies that come loose, are thrown, are taken away
+
+test "a fixed body made loose falls from that tick, and going back before it hangs it up again" {
+    let w = floored()?
+    let shelf = fixed(mut w, Vec3.new(0.0, 5.0, 0.0), Vec3.new(0.3, 0.3, 0.3))?
+    for _ in 0..30 { w.step(DT, 4)? }
+    assert w.position(shelf)?.y == 5.0
+    let before = state(mut w)
+    w.set_kind(shelf, .Dynamic)?
+    w.set_linear_velocity(shelf, Vec3.new(1.0, 0.0, 0.0))?
+    for _ in 0..30 { w.step(DT, 4)? }
+    let fell = w.position(shelf)?
+    // Half a second: 1.25 m down and half a metre along.
+    assert off(fell.y, 3.75) < 0.1 && off(fell.x, 0.5) < 0.01 && w.kind(shelf)? == BodyKind.Dynamic
+    let after = state(mut w)
+    w.load_state(before.view_of())?
+    assert w.kind(shelf)? == BodyKind.Fixed && w.position(shelf)?.y == 5.0
+    for _ in 0..10 { w.step(DT, 4)? }
+    assert w.position(shelf)?.y == 5.0
+    // The same tick, the same call: the same bytes.
+    w.load_state(before.view_of())?
+    w.set_kind(shelf, .Dynamic)?
+    w.set_linear_velocity(shelf, Vec3.new(1.0, 0.0, 0.0))?
+    for _ in 0..30 { w.step(DT, 4)? }
+    assert state(mut w).view_of() == after.view_of()
+    // And back to fixed, it stops where it is.
+    w.set_kind(shelf, .Fixed)?
+    for _ in 0..10 { w.step(DT, 4)? }
+    assert w.position(shelf)? == fell
+}
+
+/// All ten are bbox3d's: it writes the box and the one that is there as bytes to see that they are alike (bbox3d#8).
+@budget(max_heap_allocs: 10)
+priv fn box_again(mut w: World, b: Body) -> Shape fails { Refusal } { w.add_box(b, Vec3.new(0.1, 0.2, 0.3), Material {})? }
+
+test "a body made in the air with a velocity flies, and is gone when it is removed; its box, like one that is there, asks for memory 10 times and not 34" {
+    let w = floored()?
+    let first = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 2.0, 0.0), linear_velocity: Vec3.new(6.0, 3.0, 0.0) })?
+    let _ = w.add_box(first, Vec3.new(0.1, 0.2, 0.3), Material {})?
+    for _ in 0..30 { w.step(DT, 4)? }
+    let p = w.position(first)?
+    assert off(p.x, 3.0) < 0.05 && off(p.y, 2.0 + 1.5 - 1.25) < 0.1
+    // A place for a shape that is free again, so that this is the box and nothing else.
+    let gone = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(9.0, 2.0, 0.0) })?
+    let _ = w.add_sphere(gone, 0.1, Material {})?
+    w.remove_body(gone)?
+    let second = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 2.0, 0.0) })?
+    let s = box_again(mut w, second)?
+    w.remove_body(first)?
+    assert w.body_of_shape(s)? == second && !w.holds(first) && w.bodies().len == 2
+    // More sizes than are kept: every box is still the size it was asked to be.
+    for i in 0..40 {
+        let b = w.add_body(BodyDef { position: Vec3.new(i.to_f32(), 20.0, 0.0) })?
+        let _ = w.add_box(b, Vec3.new(0.1, 0.5 + 0.01 * i.to_f32(), 0.1), Material {})?
+    }
+    for i in 0..40 {
+        let hit = w.ray(Vec3.new(i.to_f32(), 25.0, 0.0), Vec3.new(0.0, -10.0, 0.0))?
+        assert hit is .Some(h) && off(h.point.y, 20.5 + 0.01 * i.to_f32()) < 0.0001
+    }
+}
+
+// ---- questions
+
+/// Along x from the origin: a post in layer 1 at 2, a crate in layer 2 at 4, a wall in layer 4 at 6. A sensor is all over them.
+priv fn row() -> (World, Body, Body, Body) fails { Refusal } {
+    let w = floored()?
+    let post = w.add_body(BodyDef { position: Vec3.new(2.0, 1.0, 0.0) })?
+    let _ = w.add_box(post, Vec3.new(0.1, 1.0, 0.1), Material { layers: 1 })?
+    let crate = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(4.0, 0.5, 0.0) })?
+    let _ = w.add_box(crate, Vec3.new(0.5, 0.5, 0.5), Material { layers: 2 })?
+    let wall = w.add_body(BodyDef { position: Vec3.new(6.0, 1.0, 0.0) })?
+    let _ = w.add_box(wall, Vec3.new(0.1, 1.0, 3.0), Material { layers: 4 })?
+    let zone = w.add_body(BodyDef { position: Vec3.new(3.0, 1.0, 0.0) })?
+    let _ = w.add_box(zone, Vec3.new(2.0, 1.0, 2.0), Material { sensor: true })?
+    w.step(DT, 4)?
+    (w, post, crate, wall)
+}
+
+priv fn seen(w: World, z: f32, who: Asking) -> Option<Body> fails { Refusal } {
+    if w.ray_to(Vec3.new(0.0, 0.5, z), Vec3.new(10.0, 0.0, 0.0), who)? is .Some(h) { .Some(w.body_of_shape(h.shape)?) } else { .None }
+}
+
+priv fn swept(w: World, z: f32, radius: f32, who: Asking) -> Option<(Body, f32)> fails { Refusal } {
+    if w.cast_sphere(Vec3.new(0.0, 0.5, z), radius, Vec3.new(10.0, 0.0, 0.0), who)? is .Some(h) { .Some((w.body_of_shape(h.shape)?, h.fraction)) } else { .None }
+}
+
+test "a ray and a ball find what they are asked about: by layer, not the one that asks, not what is loose, never a sensor" {
+    let (w, post, crate, wall) = row()?
+    assert seen(w, 0.0, Asking {})? == Option.Some(post)
+    assert seen(w, 0.0, Asking { but: post })? == Option.Some(crate)
+    assert seen(w, 0.0, Asking { layers: 2 | 4 })? == Option.Some(crate)
+    assert seen(w, 0.0, Asking { but: post, loose: false })? == Option.Some(wall)
+    assert seen(w, 0.0, Asking { layers: 8 })? is .None
+    assert w.ray(Vec3.new(0.0, 0.5, 0.0), Vec3.new(1.0, 0.0, 0.0))? is .None
+    // A ray half a metre aside of the post goes by; a ball of 0.45 m does not.
+    assert seen(w, 0.5, Asking { loose: false })? == Option.Some(wall)
+    let met = swept(w, 0.5, 0.45, Asking {})?
+    assert met is .Some((body, part)) && body == post && part > 0.16 && part < 0.19
+    let past = swept(w, 0.0, 0.3, Asking { but: post, loose: false })?
+    assert past is .Some((far, way)) && far == wall && off(way, 0.56) < 0.002
+    // One that begins in something has met it at once.
+    let inside = w.cast_sphere(Vec3.new(2.0, 0.5, 0.0), 0.3, Vec3.new(1.0, 0.0, 0.0), Asking {})?
+    assert inside is .Some(h) && h.fraction == 0.0
+    assert (try w.cast_sphere(Vec3 {}, -1.0, Vec3.new(1.0, 0.0, 0.0), Asking {})) is .Err(_)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_questions(w: World) -> u32 fails { Refusal } {
+    let found: u32 = 0
+    for i in 0..50 {
+        let z = -0.5 + 0.02 * i.to_f32()
+        if seen(w, z, Asking { loose: false })?.is_some() { found += 1 }
+        if swept(w, z, 0.2, Asking {})?.is_some() { found += 1 }
+    }
+    w.touched_by(Mover { pos: Vec3.new(3.0, 0.9, 0.0) }, ALL_LAYERS, true, { _shape, _body =>
+        found += 1
+        true
+    })?
+    found
+}
+
+test "questions ask for no memory" {
+    let (w, _, _, _) = row()?
+    assert budgeted_questions(w)? == 101
+}
+
+// ---- contacts
+
+priv fn crate_at(mut w: World, at: Vec3, down: f32, tells: bool) -> Body fails { Refusal } {
+    let b = w.add_body(BodyDef { kind: .Dynamic, position: at, linear_velocity: Vec3.new(0.0, -down, 0.0) })?
+    // 0.4 m each way and 250 kg a cubic metre: 16 kg.
+    let _ = w.add_box(b, Vec3.new(0.2, 0.2, 0.2), Material { density: 250.0, tells: tells })?
+    b
+}
+
+test "a crate that falls on the floor is told once, when it meets it: where, how fast and how hard, from the lower body to the higher" {
+    let w = floored()?
+    let floor = w.bodies()[0]
+    let crate = crate_at(mut w, Vec3.new(1.0, 1.2, -2.0), 0.0, true)?
+    let told: Vec<Contact> = []
+    for _ in 0..90 {
+        w.step(DT, 4)?
+        for c in w.contacts() { if c.began { told.push(c) } }
+    }
+    assert told.len() == 1
+    let c = told[0]
+    assert c.a == floor && c.b == crate && w.body_of_shape(c.shape_b)? == crate
+    // A metre of fall is 4.47 m/s, less than a tick's worth of it.
+    assert c.speed > 4.2 && c.speed < 4.6
+    // To stop 16 kg from that speed takes 70 kg m/s.
+    assert c.impulse > 0.9 * 16.0 * c.speed && c.impulse < 1.5 * 16.0 * c.speed
+    assert off(c.normal.y, 1.0) < 0.001 && off(c.point.y, 0.0) < 0.05
+    assert off(c.point.x, 1.0) < 0.21 && off(c.point.z, -2.0) < 0.21
+    // At rest nothing more is told, and nothing at all is told of shapes that do not tell.
+    assert w.contacts().len == 0
+    let quiet = crate_at(mut w, Vec3.new(-3.0, 0.5, 0.0), 3.0, false)?
+    for _ in 0..30 {
+        w.step(DT, 4)?
+        assert w.contacts().len == 0
+    }
+    assert w.position(quiet)?.y < 0.25
+}
+
+test "contacts come in the order of the bodies, whatever order they were made in, and those there is no room for are counted" {
+    let w = floored()?
+    let late: Vec<Body> = []
+    for at in [Vec3.new(3.0, 0.21, 0.0), Vec3.new(-3.0, 0.21, 0.0), Vec3.new(0.0, 0.21, 3.0)] {
+        late.push(w.add_body(BodyDef { kind: .Dynamic, position: at, linear_velocity: Vec3.new(0.0, -2.0, 0.0) })?)
+    }
+    // Their boxes the other way round: bbox3d finds the contacts by the shapes.
+    for i in 0..3u64 { let _ = w.add_box(late[2 - i], Vec3.new(0.2, 0.2, 0.2), Material { density: 250.0, tells: true })? }
+    // A post made last, that the second crate also meets: the crate is the lower of the two there.
+    let post = fixed(mut w, Vec3.new(-3.39, 0.2, 0.0), Vec3.new(0.2, 0.2, 0.2))?
+    w.set_linear_velocity(late[1], Vec3.new(-2.0, -2.0, 0.0))?
+    let floor = w.bodies()[0]
+    w.step(DT, 4)?
+    let pairs: Vec<(Body, Body)> = []
+    for c in w.contacts() { pairs.push((c.a, c.b)) }
+    assert pairs == [(floor, late[0]), (floor, late[1]), (floor, late[2]), (late[1], post)]
+    assert w.contacts()[3].normal.x < -0.99 && w.events_missed() == 0
+    // The same world with room for two.
+    let small = World.new(WorldDef { events: 2 })?
+    let _ = fixed(mut small, Vec3.new(0.0, -0.5, 0.0), Vec3.new(20.0, 0.5, 20.0))?
+    for i in 0..5 { let _ = crate_at(mut small, Vec3.new(i.to_f32(), 0.21, 0.0), 2.0, true)? }
+    small.step(DT, 4)?
+    assert small.contacts().len == 2 && small.events_missed() == 3
+}
+
+test "a contact's normal goes from the lower body to the higher, whichever of their shapes was made first" {
+    let w = World.new(WorldDef {})?
+    // The crate's body is made before the floor's, its shape after it.
+    let crate = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 0.21, 0.0), linear_velocity: Vec3.new(0.0, -2.0, 0.0) })?
+    let floor = fixed(mut w, Vec3.new(0.0, -0.5, 0.0), Vec3.new(5.0, 0.5, 5.0))?
+    let _ = w.add_box(crate, Vec3.new(0.2, 0.2, 0.2), Material { tells: true })?
+    w.step(DT, 4)?
+    assert w.contacts().len == 1 && w.contacts()[0].a == crate && w.contacts()[0].b == floor
+    assert w.contacts()[0].normal.y < -0.99
+}
+
+test "a thing that bounces is told again each time it meets fast, and a state that is loaded brings no old events" {
+    let w = floored()?
+    let ball = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 2.0, 0.0) })?
+    let _ = w.add_sphere(ball, 0.25, Material { density: 100.0, restitution: 0.8, tells: true })?
+    let before = state(mut w)
+    let speeds: Vec<f32> = []
+    for _ in 0..200 {
+        w.step(DT, 4)?
+        for c in w.contacts() { speeds.push(c.speed) }
+    }
+    assert speeds.len() >= 3
+    assert speeds[1] < 0.9 * speeds[0] && speeds[1] > 0.6 * speeds[0]
+    // Up to the tick of the first bounce, and back.
+    w.load_state(before.view_of())?
+    while w.contacts().len == 0 { w.step(DT, 4)? }
+    w.load_state(before.view_of())?
+    assert w.contacts().len == 0
+}
+
+/// How many contacts begin in a second.
+priv fn begun_in_a_second(mut w: World) -> u64 fails { Refusal } {
+    let n: u64 = 0
+    for _ in 0..60 {
+        w.step(DT, 4)?
+        for c in w.contacts() { if c.began { n += 1 } }
+    }
+    n
+}
+
+test "a body can be told to tell of what meets it, and to stop" {
+    let w = floored()?
+    let crate = crate_at(mut w, Vec3.new(0.0, 1.0, 0.0), 0.0, false)?
+    assert begun_in_a_second(mut w)? == 0
+    w.set_tells(crate, true)?
+    w.move_to(crate, Vec3.new(3.0, 1.0, 0.0), Quat {})?
+    assert begun_in_a_second(mut w)? == 1
+    w.set_tells(crate, false)?
+    w.move_to(crate, Vec3.new(-3.0, 1.0, 0.0), Quat {})?
+    assert begun_in_a_second(mut w)? == 0
+    w.remove_body(crate)?
+    assert (try w.set_tells(crate, true)) is .Err(_)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn listed_again(mut w: World) -> u64 fails { bbox3d.WorldError } {
+    list_events(mut w)?
+    w.contacts.len() + w.crossings.len()
+}
+
+test "the list of what happened asks for no memory" {
+    let w = floored()?
+    let zone = w.add_body(BodyDef { position: Vec3.new(0.0, 0.5, 0.0) })?
+    let _ = w.add_box(zone, Vec3.new(9.0, 0.5, 9.0), Material { sensor: true })?
+    for i in 0..9 { let _ = crate_at(mut w, Vec3.new(i.to_f32() - 4.0, 0.21, 0.0), 2.0, true)? }
+    w.step(DT, 4)?
+    let first = w.contacts().to_vec()
+    let n = try { listed_again(mut w)? } catch { e => fail refused(e) }
+    assert n == 18 && w.contacts() == first
+}
+
+// ---- sensors
+
+test "a sensor tells what comes in and what goes out, stops nothing, and sees only the layers it is asked to" {
+    let w = floored()?
+    let gate = w.add_body(BodyDef { position: Vec3.new(0.0, 2.0, 0.0) })?
+    let zone = w.add_box(gate, Vec3.new(1.0, 0.5, 1.0), Material { sensor: true, hits: 2 })?
+    let seen_one = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.3, 4.0, 0.0) })?
+    let ball = w.add_sphere(seen_one, 0.2, Material { layers: 2 })?
+    let other = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(-0.3, 4.0, 0.0) })?
+    let _ = w.add_sphere(other, 0.2, Material { layers: 1 })?
+    let told: Vec<Crossing> = []
+    let at: Vec<f32> = []
+    for _ in 0..120 {
+        w.step(DT, 4)?
+        for c in w.crossings() {
+            told.push(c)
+            at.push(w.position(seen_one)?.y)
+        }
+    }
+    assert told == [
+        Crossing { sensor: zone, sensor_body: gate, visitor: ball, body: seen_one, entered: true },
+        Crossing { sensor: zone, sensor_body: gate, visitor: ball, body: seen_one, entered: false },
+    ]
+    assert at[0] < 2.75 && at[0] > 2.3 && at[1] < 1.35 && at[1] > 1.0
+    // It fell through: it lies on the floor.
+    assert off(w.position(seen_one)?.y, 0.2) < 0.01
+    // The post it stands on is part of the place, and is not told of, until it comes loose.
+    let post = fixed(mut w, Vec3.new(0.5, 2.0, 0.5), Vec3.new(0.1, 0.1, 0.1))?
+    w.step(DT, 4)?
+    assert w.crossings().len == 0
+    w.remove_body(post)?
+    let all = w.add_body(BodyDef { position: Vec3.new(8.0, 2.0, 0.0) })?
+    let _ = w.add_box(all, Vec3.new(1.0, 1.0, 1.0), Material { sensor: true })?
+    let shelf = fixed(mut w, Vec3.new(8.0, 2.0, 0.0), Vec3.new(0.1, 0.1, 0.1))?
+    w.step(DT, 4)?
+    assert w.crossings().len == 0
+    w.set_kind(shelf, .Dynamic)?
+    w.step(DT, 4)?
+    assert w.crossings().len == 1 && w.crossings()[0].body == shelf && w.crossings()[0].entered
+    // One that is taken away while it is in the sensor is told as gone.
+    w.move_to(seen_one, Vec3.new(0.0, 2.0, 0.0), Quat {})?
+    w.step(DT, 4)?
+    assert w.crossings().len == 1 && w.crossings()[0].entered
+    w.remove_body(seen_one)?
+    w.step(DT, 4)?
+    assert w.crossings().len == 1 && !w.crossings()[0].entered && w.crossings()[0].body == Body.none()
+}
+
+test "a mover's capsule is found in a sensor, and a mover walks through one" {
+    let w = floored()?
+    let gate = w.add_body(BodyDef { position: Vec3.new(2.0, 1.0, 0.0) })?
+    let zone = w.add_box(gate, Vec3.new(0.5, 1.0, 1.0), Material { sensor: true })?
+    let gait = Gait {}
+    let m = standing(mut w, 0.0, 0.0, gait)?
+    let first: f32 = 0.0
+    let last: f32 = 0.0
+    for _ in 0..120 {
+        let _ = go(mut m, mut w, Vec3.new(2.0, 0.0, 0.0), gait)?
+        w.touched_by(m, ALL_LAYERS, true, { shape, body =>
+            if shape == zone && body == gate {
+                if first == 0.0 { first = m.pos.x }
+                last = m.pos.x
+            }
+            true
+        })?
+    }
+    assert off(m.pos.x, 4.0) < 0.01
+    // Its middle is 0.4 m from the sensor's face at first and at last.
+    assert first > 1.09 && first < 1.15 && last > 2.85 && last < 2.91
+}

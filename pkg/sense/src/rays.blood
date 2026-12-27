@@ -1,0 +1,143 @@
+/// Rays. For each dot of a picture, the straight way from the camera through the dot's middle, and where it first
+/// enters a shape. The shapes are simple enough for this to be exact, so it tells which dots a thing would cover
+/// if nothing stood before it: what the report holds against the picture to say what is hidden.
+/// It needs no chip. `cast` makes a whole picture this way, for tests and for a machine with no adapter.
+namespace sense
+
+/// What the rays need of a thing: all of it but its name.
+@derive(Copy)
+struct Solid {
+    number: u32
+    shape: gfx.Shape
+    position: gfx.V3
+    rotation: gfx.Quat
+    colour: gfx.Colour
+}
+
+fn solids(things: Vec<Thing>) -> Vec<Solid> {
+    let out: Vec<Solid> = Vec.with_capacity(things.len())
+    for t in things { out.push(Solid { number: t.number, shape: t.shape, position: t.position, rotation: t.rotation, colour: t.colour }) }
+    out
+}
+
+/// Where a ray from `from` along `step` first enters a ball from outside, counted in steps. `.None` if it misses,
+/// starts inside, or the ball is behind.
+fn enters_ball(from: gfx.V3, step: gfx.V3, middle: gfx.V3, radius: f32) -> Option<f32> {
+    let to = from.sub(middle)
+    let (a, b, c) = (step.dot(step), to.dot(step), to.dot(to) - radius * radius)
+    if c <= 0.0 { return .None }
+    let under = b * b - a * c
+    if under < 0.0 { return .None }
+    let t = (0.0 - b - core.maths.sqrt(under)) / a
+    if t <= 0.0 { .None } else { .Some(t) }
+}
+
+/// The same for a box about the origin, the ray already turned into the box's own frame.
+fn enters_box(from: gfx.V3, step: gfx.V3, half: gfx.V3) -> Option<f32> {
+    let (first, last): (f32, f32) = (-1.0e30, 1.0e30)
+    for (o, d, h) in [(from.x, step.x, half.x), (from.y, step.y, half.y), (from.z, step.z, half.z)] {
+        if std.f32.abs(d) < 1.0e-12 {
+            if std.f32.abs(o) > h { return .None }
+            continue
+        }
+        let (near, far) = ((0.0 - h - o) / d, (h - o) / d)
+        first = std.f32.max(first, std.f32.min(near, far))
+        last = std.f32.min(last, std.f32.max(near, far))
+    }
+    if first > last || first <= 0.0 { .None } else { .Some(first) }
+}
+
+/// The same for a capsule along y about the origin: a straight part of `half_height` each way and a half ball at
+/// each end. A ray that goes in through an end of the straight part has gone into a ball first.
+fn enters_capsule(from: gfx.V3, step: gfx.V3, radius: f32, half_height: f32) -> Option<f32> {
+    let c = from.x * from.x + from.z * from.z - radius * radius
+    if c <= 0.0 && std.f32.abs(from.y) <= half_height { return .None }
+    let best: Option<f32> = .None
+    let a = step.x * step.x + step.z * step.z
+    if a > 1.0e-12 {
+        let b = from.x * step.x + from.z * step.z
+        let under = b * b - a * c
+        if under >= 0.0 {
+            let t = (0.0 - b - core.maths.sqrt(under)) / a
+            if t > 0.0 && std.f32.abs(from.y + step.y * t) <= half_height { best = .Some(t) }
+        }
+    }
+    for end in [half_height, 0.0 - half_height] {
+        let middle = gfx.v3(0.0, end, 0.0)
+        // Inside an end: inside the capsule.
+        if from.sub(middle).length() <= radius { return .None }
+        if enters_ball(from, step, middle, radius) is .Some(t) {
+            if best is .Some(b) { if t < b { best = .Some(t) } } else { best = .Some(t) }
+        }
+    }
+    best
+}
+
+/// How many metres ahead of the camera the way through a dot first enters this thing, as the renderer would draw
+/// it alone: `.None` if the way misses it, starts inside it, or meets it nearer than `near` or farther than `far`.
+/// `step` is `lens.through(..)`, so one step is one metre ahead.
+fn enters(s: Solid, lens: gfx.Lens, step: gfx.V3) -> Option<f32> {
+    let found: Option<f32> = match s.shape {
+        .Sphere(radius) => enters_ball(lens.eye, step, s.position, radius),
+        .Box(half) => {
+            let back = s.rotation.back()
+            enters_box(back.turn(lens.eye.sub(s.position)), back.turn(step), half)
+        }
+        .Capsule { radius, half_height } => {
+            let back = s.rotation.back()
+            enters_capsule(back.turn(lens.eye.sub(s.position)), back.turn(step), radius, half_height)
+        }
+        .Ground => {
+            // Seen from above only, and drawn as a square under the camera that reaches as far as the camera sees.
+            let facing = s.rotation.turn(gfx.v3(0.0, 1.0, 0.0))
+            let (height, fall) = (lens.eye.sub(s.position).dot(facing), step.dot(facing))
+            if height <= 0.0 || fall >= 0.0 { return .None }
+            let t = (0.0 - height) / fall
+            let on = step.scale(t).add(facing.scale(height))
+            let (along, across) = (on.dot(s.rotation.turn(gfx.v3(1.0, 0.0, 0.0))), on.dot(s.rotation.turn(gfx.v3(0.0, 0.0, 1.0))))
+            if std.f32.abs(along) > lens.far || std.f32.abs(across) > lens.far { return .None }
+            .Some(t)
+        }
+    }
+    let .Some(t) = found else { return .None }
+    if t < lens.near || t > lens.far { .None } else { .Some(t) }
+}
+
+/// A byte of colour from linear light, by the square root: near enough to sRGB for a picture nobody shades by.
+fn byte_of(light: f32) -> u8 {
+    let v = core.maths.sqrt(std.f32.max(std.f32.min(light, 1.0), 0.0)) * 255.0 + 0.5
+    v.to_u32().to_u8()
+}
+
+/// A picture of the things made by rays, with no chip: for each dot the nearest thing its way enters. The ids and
+/// the depth are what a renderer should give, to the dot at edges. The colour is not the renderer's: each thing has
+/// its own colour under the light, fading a little with distance, with no shadows and no squares on the ground.
+pub fn cast(things: Vec<Thing>, camera: gfx.Camera, size: gfx.Size, light: Light) -> gfx.Picture {
+    let all = solids(things)
+    let lens = camera.lens(size)
+    let dots = size.dots()
+    let colour: Vec<u8> = Vec.with_capacity(dots * 4)
+    let depth: Vec<f32> = Vec.with_capacity(dots)
+    let ids: Vec<u32> = Vec.with_capacity(dots)
+    let lit = gfx.rgb(light.ambient.r + light.sun.colour.r * 0.5, light.ambient.g + light.sun.colour.g * 0.5, light.ambient.b + light.sun.colour.b * 0.5)
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let step = lens.through(size, x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let (nearest, id, tone): (f32, u32, gfx.Colour) = (0.0, gfx.NOTHING, light.sky)
+            for s in all {
+                let .Some(t) = enters(s, lens, step) else { continue }
+                if id != gfx.NOTHING && t >= nearest { continue }
+                let fade = 0.45 + 0.55 / (1.0 + t * 0.06)
+                nearest = t
+                id = s.number
+                tone = gfx.rgb(s.colour.r * lit.r * fade, s.colour.g * lit.g * fade, s.colour.b * lit.b * fade)
+            }
+            let bright = tone.r * 0.2126 + tone.g * 0.7152 + tone.b * 0.0722
+            for c in [tone.r, tone.g, tone.b] { colour.push(byte_of(c / (1.0 + bright))) }
+            colour.push(255)
+            depth.push(nearest)
+            ids.push(id)
+        }
+    }
+    gfx.Picture { size, colour, depth, ids }
+}

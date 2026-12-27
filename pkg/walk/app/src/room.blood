@@ -1,0 +1,153 @@
+/// TEST BOX: the grey room by itself. The room, its figure and its camera are `pkg/walk`'s and the game half is the one that is
+/// edited there; so is the loop (`walk.Hand`). What is not here is what only the making of a game needs: no compiler, no hot swap, no checkout.
+/// A double click plays; `ship.Asked` says what else it can be asked for, none of which opens a window.
+namespace walk_app
+
+const TITLE: str = "TEST BOX: a grey room"
+/// The part of the window to draw in, and a picture of a replay as `pkg/walk` draws one, in dots.
+const WINDOW: gfx.Size = gfx.Size { width: 1440, height: 900 }
+const PICTURE: gfx.Size = gfx.Size { width: 960, height: 600 }
+
+struct Stop { why: str }
+
+/// A picture to be drawn off screen and kept.
+struct Shot { name: str, scene: gfx.Scene, size: gfx.Size }
+
+fn hex(x: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_hex(x, 16, .Lower)
+    b.to_str() ?? "?"
+}
+
+fn chain(hashes: Vec<u64>) -> str { hex(walk.chain(hashes)) }
+
+fn tick(mut r: walk.Run, input: sim.Input, s: play.Session) -> Option<walk.Stopped> needs { api.Ask } { if (try r.tick(input, s)) is .Err(e) { .Some(e) } else { .None } }
+
+fn begin(mut j: ship.Journal) -> (walk.Run, play.Session) needs { ship.Linked, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let made: Option<walk.Room> = try walk.build()
+    let Option.Some(room) = move made else { fail Stop { why: "the room could not be built" } }
+    let mark: Option<u64> = try room.mark()
+    if mark is .None { fail Stop { why: "the room as built could not be packed" } }
+    j.room = mark
+    let none = live.Sources { api: "", game: "", scratch: "", toolchain: "" }
+    let image = try { ship.half(built.APP)? } catch { api.Refused { why } => fail Stop { why: "the game half: $why" } }
+    let s = try { play.start_on(play.Setup { sources: none, rehearser: [], bodies: room.named.clone() }, move image)? } catch { live.Failed { why } => fail Stop { why: "the game half: $why" } }
+    let r = try { walk.Run.start(move room)? } catch { _ => fail Stop { why: "the room could not be begun" } }
+    // The clips were shipped: without them this is not the program that was made, so it stops and draws no capsule in their place.
+    let bytes = try { j.place.pack("clips.anim")? } catch { ship.NotShipped { why } => fail Stop { why } }
+    let k = walk.skeleton()
+    let l = try { anim.Library.decode(bytes, k)? } catch { anim.BadLibrary { why } => fail Stop { why: "clips.anim: $why" } }
+    l.mirror(k)
+    r.figure = .Some(walk.Moving.new(r.room.world, move l))
+    (move r, move s)
+}
+
+fn text_at(at: str) -> str needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.read_text(at)? } catch { _ => fail Stop { why: "$at could not be read" } } }
+
+/// Plays a tape. Its hashes are kept and not judged here: `pkg/ship/tools/alone.py` holds them against the development build's.
+fn replay(a: ship.Asked, mut j: ship.Journal, mut r: walk.Run, s: play.Session) -> Vec<Shot> needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let tape = try { sim.Tape.parse(std.sys.Fs.read(a.replay)?)? } catch { _ => fail Stop { why: "${a.replay} could not be read as a tape" } }
+    let (look, scenes): (camera.Look, Vec<Shot>) = (camera.Look {}, [])
+    for i in 0..tape.len() {
+        let input = tape.at(i).input
+        let was = look
+        if input.hands is .Some(h) { look = camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } }
+        try { r.tick(input, s)? } catch { walk.Stopped { why } => fail Stop { why } }
+        // Two looks a tick, as `pkg/walk` takes them: its camera, and so its picture, is this one.
+        for t in [0.5f32, 1.0] {
+            let seen = r.look(camera.Look { yaw: was.yaw + core.maths.wrap_angle(look.yaw - was.yaw) * t, pitch: was.pitch + (look.pitch - was.pitch) * t }, t, 0.5 * sim.DT)
+            if t == 1.0 && a.pictures.contains(i + 1) { scenes.push(Shot { name: "replay-${i + 1}.png", scene: r.shown(seen, 1.0, false), size: PICTURE }) }
+        }
+    }
+    let kept = j.keep_session("replay", built.APP.half, r.tape, r.hashes, r.figure_hashes())
+    j.say("replay ticks=${tape.len()} chain=${chain(r.hashes)} figure=${chain(r.figure_hashes())} kept=$kept")
+    if !kept { fail Stop { why: "the hashes could not be kept" } }
+    scenes
+}
+
+/// The window's frames with no window: three pictures in five ticks, so that they fall between ticks as they do on a screen.
+fn by_pad(a: ship.Asked, mut j: ship.Journal, mut r: walk.Run, s: play.Session) needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let script = try { host.PadScript.parse(text_at(a.pad)?)? } catch { Stop { why } => fail Stop { why }, _ => fail Stop { why: "${a.pad} is not a script" } }
+    let (h, now, frame): (walk.Hand, u64, host.Frame) = (walk.Hand.new(), 0, host.Frame { number: 0, size: WINDOW, input: host.Input.new(), seen: .None })
+    while r.room.world.tick < script.len() && h.broke.is_empty() {
+        frame.pad = script.at(r.room.world.tick)
+        let _ = h.frame(mut r, mut frame, now) { mut run, input => tick(mut run, input, s) }
+        now += 27_777_778
+        frame.number += 1
+    }
+    if !h.broke.is_empty() { fail Stop { why: h.broke.clone() } }
+    session(mut j, r)
+}
+
+fn session(mut j: ship.Journal, r: walk.Run) needs { std.sys.Fs, std.sys.Stdio } {
+    let kept = j.keep_session("session", built.APP.half, r.tape, r.hashes, r.figure_hashes())
+    j.say("session ticks=${r.tape.len()} chain=${chain(r.hashes)} ${if kept { "kept in ${j.place.saves}" } else { "NOT KEPT" }}")
+}
+
+fn drawn(mut j: ship.Journal, shots: Vec<Shot>) needs { gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    for shot in shots {
+        let p = try { gfx.render(shot.scene, shot.size)? } catch { gfx.GpuError { why } => fail Stop { why } }
+        let kept = j.place.keep(shot.name, p.colour_png())
+        j.say("picture ${shot.name} check=${gfx.check(p.colour).word()} kept=$kept")
+    }
+}
+
+fn in_window(mut j: ship.Journal, mut window: host.Window, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Gpu, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let h = walk.Hand.new()
+    let ran = try host.run(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.Next =>
+        let now = std.sys.Clock.now()
+        // The second time it is asked, the first picture has been shown.
+        if frame.number == 1 { j.say("first_picture_ms=${(now - began) / 1_000_000}") }
+        let next = h.frame(mut r, mut frame, now) { mut run, input => tick(mut run, input, s) }
+        if h.is_due(r) { let _ = j.keep_session("session", built.APP.half, r.tape, r.hashes, r.figure_hashes()) }
+        next
+    }
+    if !h.broke.is_empty() { j.say("STOPPED ${h.broke}") }
+    ran?
+}
+
+/// All that is asked for without a window. Answers what is to be drawn.
+fn unseen(a: ship.Asked, mut j: ship.Journal, mut r: walk.Run, s: play.Session) -> Vec<Shot> needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if !a.pad.is_empty() { by_pad(a, mut j, mut r, s)?; return [] }
+    if !a.replay.is_empty() { return replay(a, mut j, mut r, s)? }
+    let seen = r.look(camera.Look {}, 1.0, sim.DT)
+    [Shot { name: "first.png", scene: r.shown(seen, 1.0, false), size: WINDOW }]
+}
+
+fn stopped(mut j: ship.Journal, why: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } { j.say("STOPPED $why"); 1 }
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, ship.Linked, api.Ask, play.Line, host.System } {
+        let began = std.sys.Clock.now()
+        let place = try { ship.here(built.APP)? } catch { ship.NotShipped { why } => { std.sys.Stdio.eprintln("${built.APP.name}: $why"); return 2 } }
+        let j = ship.Journal.new(move place)
+        j.say("${built.APP.name} ${built.APP.version} half=${built.APP.half}")
+        let a = try { ship.asked(std.os.args())? } catch { ship.NotUnderstood { word } => { j.say("STOPPED '$word' is not understood"); return 2 } }
+        let (r, s) = try { begin(mut j)? } catch { Stop { why } => return stopped(mut j, why) }
+        j.say("ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
+
+        if !a.plays() {
+            let shots = try unseen(a, mut j, mut r, s)
+            s.close()
+            let shots = match move shots { .Ok(x) => move x, .Err(e) => return stopped(mut j, e.why) }
+            if shots.len() == 0 { return 0 }
+            try { provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } { drawn(mut j, shots)? } } catch {
+                Stop { why } => return stopped(mut j, why),
+                gfx.GpuError { why } => return stopped(mut j, why),
+            }
+            j.say("pictures_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
+            return 0
+        }
+
+        let window = try { host.Window.open(title: TITLE, width: WINDOW.width, height: WINDOW.height, takes_focus: true)? } catch { host.Error { why } => return stopped(mut j, why) }
+        // The Gpu presents to the window, so it goes first: its `provide` is left before the window is closed.
+        let ran = try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { in_window(mut j, mut window, mut r, s, began)? } }
+        window.close()
+        s.close()
+        session(mut j, r)
+        match ran {
+            .Ok(n) => { j.say("window frames=${n.frames} stopped=${n.stopped.word()}"); 0 },
+            .Err(e) => stopped(mut j, "the window's run ended: ${e.why}"),
+        }
+    } }
+}

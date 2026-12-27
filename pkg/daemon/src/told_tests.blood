@@ -1,0 +1,133 @@
+/// Tests of what an answer says the game did (told.blood), on counts made by hand, and of a world whose
+/// game was left out. That the counts themselves are true is held by `pkg/play/src/tally_tests.blood`, and
+/// the two together, through the built program, by `pkg/cli/tools/who-moved.sh`.
+namespace daemon
+
+fn row(system: u32, thing: u64, pushes: u64, impulse: f64) -> play.Tallied {
+    let t = play.Tallied { system, sort: play.Sort.Body, thing, things: 1, impulse, net: [0.0, impulse, 0.0] }
+    t.acts[play.Act.Push.place()] = pushes
+    t
+}
+
+fn thing_named(s: Scene, name: str) -> world.Thing fails { cmd.Refusal } { find(s, name)?.thing }
+
+fn number_named(s: Scene, name: str) -> u64 {
+    for r in s.names.rows() { if r.name == name { if r.thing is .Body { body } { return play.number_of(body) } } }
+    0
+}
+
+test "the report names each system and thing by its own name, most first, says who did nothing, and counts what it leaves out" {
+    provide { Stage.None } {
+        let s = Scene.open("gym", GamePlan.none("a test"), false)?
+        let rows: Vec<play.Tallied> = []
+        for name in ["gym/crate-1", "gym/crate-2", "gym/crate-3", "gym/crate-4", "gym/ball"] {
+            let i = rows.len()
+            rows.push(row(1, number_named(s, name), 10 + i, if i == 3 { 90.04 } else { 5.0 }))
+        }
+        // The walker was only given numbers; crate-5 was only asked for its contacts, which moves nothing.
+        let pace = play.Tallied { system: 0, sort: play.Sort.Walker, thing: 0, things: 1 }
+        pace.acts[play.Act.Numbers.place()] = 1
+        rows.push(pace)
+        let asked = play.Tallied { system: 2, sort: play.Sort.Body, thing: number_named(s, "gym/crate-5"), things: 1 }
+        asked.acts[play.Act.Tell.place()] = 4
+        rows.push(asked)
+        let whole = row(1, 0, 60, 110.04)
+        let told = play.Told { systems: ["steer", "gale", "watch"], totals: [pace, whole, asked], rows, rowless: 0 }
+        let d = game_did(s, told)
+        assert d.idle == ["watch"] && d.did.len() == 2
+        assert d.did[0] == SystemDid { system: "steer", things: 1, did: "set how it walks once" }
+        assert d.did[1] == SystemDid { system: "gale", things: 5, did: "pushed 60 times, 110.0 kg m/s in all" }
+        // By impulse first, then by how often; six rows are of note and three are told.
+        assert d.most[0] == ThingDid { thing: "gym/crate-4", system: "gale", did: "pushed 13 times, 90.0 kg m/s in all, net 0.0,90.0,0.0" }
+        assert d.most[1].thing == "gym/ball" && d.most[2].thing == "gym/crate-3" && d.left_out == 3
+        assert moved_by(s, told, thing_named(s, "gym/ball")?) == ["gale"] && moved_by(s, told, thing_named(s, "gym/walker")?) == ["steer"]
+        assert moved_by(s, told, thing_named(s, "gym/crate-5")?).is_empty() && moved_by(s, told, thing_named(s, "gym/floor")?).is_empty()
+        // With acts that have no row, a thing without one is not called untouched.
+        assert untold(d).len() > 100
+        d.did.clear()
+        assert untold(d).is_empty()
+        told.rowless = 2
+        assert moved_by(s, told, thing_named(s, "gym/floor")?) == ["not known"] && moved_by(s, told, thing_named(s, "gym/ball")?) == ["gale"]
+        s.close()
+    }
+}
+
+test "a sum of any size is shown, never a trap" {
+    assert summed(0.0) == "0.0" && summed(-0.26) == "-0.3" && summed(1.96) == "2.0" && summed(-12.0) == "-12.0"
+    assert summed(1.0e300) == "more than 1e15" && summed(-1.0e300) == "less than -1e15" && summed(0.0 / 0.0) == "not a number"
+}
+
+fn ball_at(mut s: Scene, x: f32, y: f32) -> u64 fails { sim.NotMade } {
+    s.world.make(.Ball { radius: 0.2 }, .Dynamic, phys.Vec3.new(x, y, 5.5), phys.Quat {}, phys.Material {}, "throw")?
+}
+
+test "a body the game made has a name every command takes, says who made it, and is counted when it comes and goes" {
+    provide { Stage.None } {
+        let s = Scene.open("gym", GamePlan.none("a test"), false)?
+        let still = sim.Input {}
+        assert s.things()?.made is .None && s.step(1, still, false, false)?.made is .None
+        let level = s.things()?.things.len()
+        let first = ball_at(mut s, -6.0, 5.0)?
+        let _ = s.world.make(.Box { half: phys.Vec3.new(0.2, 0.2, 0.2) }, .Fixed, phys.Vec3.new(0.0, 5.0, 5.5), phys.Quat {}, phys.Material {}, "")?
+        s.world.physics.list_shapes()
+        let list = s.things()?
+        assert list.things.len() == level + 2 && list.things[level].name == "made/ball-1" && list.things[level + 1].name == "made/box-2"
+        assert list.made == .Some(MadeHere { there: 2, most: 128, ever: 2, left_out: 0 })
+        let shown = s.thing("made/ball-1")?
+        assert shown.made_by == .Some("throw, in tick 1") && shown.kind == "dynamic body" && s.thing("made/box-2")?.made_by == .Some("the game, in tick 1")
+        assert s.thing("gym/ball")?.made_by is .None
+        // `look` has it after the level's own, whose numbers stay, with the shape it has.
+        let sight = s.sight("main")?
+        assert sight.things.len() == level + 2 && sight.things[level].name == "made/ball-1" && sight.things[level].moves && sight.things[level].shape is .Sphere { .. }
+        // It is moved and pushed as any other, and that is counted.
+        let up = Triple.from_text("-6,4,5.5") ?? return std.test.fail_msg("no triple")
+        assert s.edit("made/ball-1", .Move, up)?.to.y == 4.0 && s.revision("made/ball-1") == 1 && s.revision("made/box-2") == 0
+        // A step tells of one that was there before and moved; and counts one that went.
+        let fell = s.step(5, still, false, false)?
+        assert [m.name.clone() for m in fell.moved if m.name.starts_with("made/")] == ["made/ball-1"] && s.thing("made/ball-1")?.revision == 1
+        assert fell.made == .Some(MadeStep { made: 0, taken_away: 0, there: 2, newest: "", moved_left_out: 0 })
+        assert s.world.unmake(first)
+        let refused = try s.thing("made/ball-1")
+        assert refused is .Err(r) && r.code == "no_thing" && r.what == "`made/ball-1` is gone: the game took away the body with that number, and no other gets it; the game has made 2 so far, and 1 are there"
+        assert made_gone(s, "made/ball-3").contains("yet: the game has made 2 so far") && made_gone(s, "made/ball-2").ends_with("the one with that number is `made/box-2`")
+        s.close()
+    }
+}
+
+test "an answer stays short when the game made a hundred bodies, and says how many it left out" {
+    provide { Stage.None } {
+        let s = Scene.open("gym", GamePlan.none("a test"), false)?
+        let level = s.things()?.things.len()
+        for i in 0..100u64 { let _ = ball_at(mut s, -6.0 + (i % 10).to_f32() * 1.3, 3.0 + (i / 10).to_f32())? }
+        s.world.physics.list_shapes()
+        let list = s.things()?
+        assert list.things.len() == level + MADE_LISTED && list.made == .Some(MadeHere { there: 100, most: 128, ever: 100, left_out: 60 })
+        let did = s.step(10, sim.Input {}, false, false)?
+        assert [m.name.clone() for m in did.moved if m.name.starts_with("made/")].len() == MADE_MOVED && did.made == .Some(MadeStep { made: 0, taken_away: 0, there: 100, newest: "", moved_left_out: 88 })
+        // One without a row is shown all the same.
+        assert s.thing("made/ball-100")?.name == "made/ball-100"
+        s.close()
+    }
+}
+
+test "what a system made, took away and was refused is told, by names that outlive the bodies" {
+    provide { Stage.None } {
+        let s = Scene.open("gym", GamePlan.none("a test"), false)?
+        let n = ball_at(mut s, -6.0, 5.0)?
+        let made = play.Tallied { system: 0, sort: play.Sort.Ball, thing: n, things: 1 }
+        made.acts[play.Act.Make.place()] = 1
+        made.acts[play.Act.Speed.place()] = 1
+        let gone = play.Tallied { system: 1, sort: play.Sort.Box, thing: sim.made_number(9), things: 1 }
+        gone.acts[play.Act.Remove.place()] = 1
+        let total = play.Tallied { refused: 3, ..made }
+        let full = play.Tallied { system: 2, sort: play.Sort.Body, thing: 0, refused: 1 }
+        let told = play.Told { systems: ["throw", "clear", "greedy"], totals: [total, gone, full], rows: [made, gone], rowless: 0 }
+        let d = game_did(s, told)
+        assert d.did[0].did == "made 1 body; gave a speed once; was refused 3 bodies more"
+        assert d.did[1].did == "took away 1 body" && d.did[2].did == "was refused 1 body more" && d.idle.is_empty()
+        assert d.most[0] == ThingDid { thing: "made/ball-1", system: "throw", did: "made it; gave a speed once" }
+        assert d.most[1] == ThingDid { thing: "made/box-9", system: "clear", did: "took it away" }
+        assert moved_by(s, told, thing_named(s, "made/ball-1")?) == ["throw"] && moved_by(s, told, thing_named(s, "gym/ball")?).is_empty()
+        s.close()
+    }
+}

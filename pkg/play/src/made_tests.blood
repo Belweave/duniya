@@ -1,0 +1,327 @@
+/// Bodies a game makes: through the service on a real world, by an image over many ticks, in the hash,
+/// the snapshot and a rewind. The hash at the end of the long run is written down here, so every machine
+/// that runs this test holds itself against the same one.
+namespace play
+
+const AT: api.V3 = api.V3 { x: 0.0, y: 3.0, z: 0.0 }
+const FLAT: api.Stuff = api.Stuff {}
+
+fn at(x: f32, y: f32, z: f32) -> api.V3 { api.V3 { x, y, z } }
+
+/// The numbers of what it made, oldest first, and what came of them.
+@derive(std.Json)
+pub struct Thrower {
+    tick: u64 = 0,
+    made: Vec<u64> = [],
+    refused: u64 = 0,
+    met: u64 = 0,
+    lost: u64 = 0,
+}
+
+impl api.Half for Thrower {
+    fn fresh(_seed: u64) -> Thrower { Thrower {} }
+    fn hash(g: Thrower) -> u64 {
+        let h = api.mix(api.mix(api.mix(api.mix(api.HASH_START, g.tick), g.refused), g.met), g.lost)
+        for n in g.made { h = api.mix(h, n) }
+        h
+    }
+    fn rows(g: Thrower) -> u64 { g.made.len() }
+    fn systems(_g: Thrower) -> Vec<str> { ["throw-things", "clear-away"] }
+    fn after(_g: Thrower) -> Vec<str> { ["watch-them"] }
+    fn mend(mut g: Thrower) {}
+}
+
+/// Every third tick a thing is thrown from a place that chance gives: a ball, a box or a capsule by turns.
+fn throw_things(mut g: Thrower) needs { api.World } {
+    g.tick += 1
+    if g.tick % 3 != 0 { return }
+    let r = api.World.draw()
+    let from = at((r % 7).to_f32() - 3.0, 2.0 + ((r >> 8) % 5).to_f32(), ((r >> 16) % 7).to_f32() - 3.0)
+    let turn = api.Q4 { x: 0.6, y: 0.0, z: 0.8, w: 0.0 }
+    let got = match g.tick / 3 % 3 {
+        0 => api.World.make_ball(0.2, from, api.Stuff { density: 500.0, restitution: 0.5 }),
+        1 => api.World.make_box(at(0.2, 0.15 + ((r >> 24) % 3).to_f32() * 0.05, 0.25), from, turn, FLAT),
+        _ => api.World.make_capsule(0.3, 0.15, from, turn, api.Stuff { friction: 0.2 }),
+    }
+    if got.refused != api.MADE {
+        g.refused += 1
+        return
+    }
+    g.made.push(got.body)
+    let _ = api.World.tell(got.body, true)
+    let _ = api.World.set_velocity(got.body, at(1.0, 0.0, -2.0), at(0.0, 3.0, 0.0))
+}
+
+/// No more than ten are left lying about; every live one is nudged, so all are asked for by number.
+fn clear_away(mut g: Thrower) needs { api.World } {
+    while g.made.len() > 10 {
+        if !api.World.remove(g.made[0]) { g.lost += 1 }
+        for i in 1..g.made.len() { g.made[i - 1] = g.made[i] }
+        g.made.truncate(g.made.len() - 1)
+    }
+    for n in g.made { if !api.World.push(n, at(0.01, 0.0, 0.0)) { g.lost += 1 } }
+}
+
+fn watch_them(mut g: Thrower) needs { api.World } {
+    for i in 0..api.World.events() {
+        let e = api.World.event(i)
+        if e.kind != api.MET { continue }
+        // One of the two told; so one of the two is ours, by the number we were given.
+        for n in g.made { if n == e.a || n == e.b { g.met += 1 } }
+    }
+}
+
+@export("play_made_game")
+pub fn made_door(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    provide { std.Unsafe } { provide { api.Up, api.World.ViaHost(api.World_table(mut t)) } {
+        api.half<Thrower>(mut t)
+        api.system<Thrower>(mut t, "throw-things") { mut g => throw_things(mut g) }
+        api.system<Thrower>(mut t, "clear-away") { mut g => clear_away(mut g) }
+        api.system<Thrower>(mut t, "watch-them") { mut g => watch_them(mut g) }
+    } }
+    t.close()
+}
+
+extern service MadeDoors {
+    @c_symbol("play_made_game") fn made_game() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64>
+}
+
+fn thrower(bodies: Vec<phys.Body>) -> Session needs { MadeDoors, api.Ask, Line } fails { live.Failed, api.Refused } {
+    let image = live.Image.at(MadeDoors.made_game().raw(), "made")?
+    start_on(Setup { sources: live.Sources { api: "", game: "", scratch: "", toolchain: "", kept: "nowhere" }, rehearser: [], seed: 0, bodies: bodies.clone() }, move image)?
+}
+
+/// `f` with the world on the stage, as in a game phase.
+fn on_the_stage(stage: u64, mut w: sim.World, f: () -> ()) {
+    assert change_places(stage, mut w, true)
+    f()
+    assert change_places(stage, mut w, false)
+}
+
+test "a game makes a box, a ball and a capsule, moves them, meets them and takes them away; and never a body of the level" {
+    let r = room(1)?
+    let w = r.w
+    let stage = stage_new(r.bodies)?
+    let level = number_of(r.bodies[0])
+    let had = w.physics.bodies().len
+    let listed = r.bodies.len().to_u32()
+    on_the_stage(stage, mut w) { =>
+        provide { api.World.OnStage(stage) } {
+            assert api.World.room() == sim.MADE_MOST
+            let ball = api.World.make_ball(0.5, at(40.0, 3.0, 0.0), api.Stuff { density: api.density_of(2.0, api.ball_volume(0.5)) })
+            let crate = api.World.make_box(at(0.5, 0.25, 1.0), at(44.0, 3.0, 0.0), api.UPRIGHT, api.Stuff { density: api.density_of(3.0, api.box_volume(at(0.5, 0.25, 1.0))) })
+            let pill = api.World.make_capsule(0.5, 0.25, at(48.0, 3.0, 0.0), api.UPRIGHT, api.Stuff { density: api.density_of(4.0, api.capsule_volume(0.5, 0.25)) })
+            for (m, kg) in [(ball, 2.0f32), (crate, 3.0), (pill, 4.0)] {
+                assert m.refused == api.MADE && api.World.position(m.body).v.y == 3.0
+                assert std.f32.abs(api.World.mass(m.body).kg - kg) < 0.001
+            }
+            assert ball.body != crate.body && crate.body != pill.body && api.World.room() == sim.MADE_MOST - 3
+            // The level's list is as it was.
+            assert api.World.bodies() == listed
+            assert api.World.set_velocity(ball.body, at(1.0, 2.0, 3.0), at(0.0, 1.0, 0.0)) && api.World.velocity(ball.body).v.z == 3.0
+            assert api.World.push(ball.body, at(2.0, 0.0, 0.0)) && api.World.velocity(ball.body).v.x == 2.0
+            assert !api.World.set_velocity(ball.body, at(std.f32.from_bits(0x7FC0_0000), 0.0, 0.0), at(0.0, 0.0, 0.0))
+            // A ray finds it under its number, and looks past it when told to.
+            let down = api.World.ray(at(40.0, 9.0, 0.0), at(0.0, -7.0, 0.0), api.Asking {})
+            assert down.known && down.body == ball.body
+            assert api.World.ray(at(40.0, 9.0, 0.0), at(0.0, -7.0, 0.0), api.Asking { but: ball.body }).body != ball.body
+            // Fixed, it does not go; kinematic, it goes where it is sent.
+            let wall = api.World.make_box(at(1.0, 1.0, 1.0), at(60.0, 0.0, 0.0), api.UPRIGHT, api.Stuff { kind: api.FIXED, density: 0.0 })
+            assert wall.refused == api.MADE && !api.World.set_velocity(wall.body, AT, AT) && api.World.mass(wall.body).kg == 0.0
+            assert api.World.set_kind(wall.body, api.KINEMATIC) && api.World.set_target(wall.body, at(60.0, 0.1, 0.0), api.UPRIGHT)
+            // Taken away it is known no more, and cannot be taken twice.
+            assert api.World.remove(ball.body) && !api.World.remove(ball.body)
+            assert !api.World.position(ball.body).known && !api.World.push(ball.body, AT) && !api.World.mass(ball.body).known
+            assert !api.World.remove(level) && api.World.position(level).known && !api.World.remove(api.NO_BODY) && !api.World.remove(0xFFFF_FFFF_FFFF_FFFFu64)
+            // The next at its place has another number.
+            assert api.World.make_ball(0.5, at(40.0, 3.0, 0.0), FLAT).body != ball.body
+        }
+    }
+    assert w.physics.bodies().len == had + 4 && w.made.rows.len() == 4 && w.made.last == 5
+}
+
+test "what no body can be is refused, and so is one too many; the game can read why, and nothing changed" {
+    let r = room(1)?
+    let w = r.w
+    let stage = stage_new(r.bodies)?
+    w.made.most = 2
+    let bad = std.f32.from_bits(0x7FC0_0000)
+    let before = host_half(mut w)?
+    on_the_stage(stage, mut w) { =>
+        provide { api.World.OnStage(stage) } {
+            for m in [
+                api.World.make_ball(0.0, AT, FLAT), api.World.make_ball(-1.0, AT, FLAT), api.World.make_ball(bad, AT, FLAT), api.World.make_ball(5000.0, AT, FLAT),
+                api.World.make_ball(0.5, at(0.0, bad, 0.0), FLAT), api.World.make_ball(0.5, AT, api.Stuff { kind: 3 }), api.World.make_ball(0.5, AT, api.Stuff { density: 0.0 }),
+                api.World.make_ball(0.5, AT, api.Stuff { density: -1.0 }), api.World.make_ball(0.5, AT, api.Stuff { friction: -0.1 }), api.World.make_ball(0.5, AT, api.Stuff { restitution: 2.0 }),
+                api.World.make_box(at(0.5, 0.0, 0.5), AT, api.UPRIGHT, FLAT), api.World.make_box(at(0.5, 0.5, 0.5), AT, api.Q4 { x: 0.0, y: 0.0, z: 0.0, w: 2.0 }, FLAT),
+                api.World.make_capsule(0.0, 0.5, AT, api.UPRIGHT, FLAT), api.World.make_capsule(0.5, 0.5, AT, api.Q4 { x: bad, y: 0.0, z: 0.0, w: 1.0 }, FLAT),
+            ] { assert m.body == api.NO_BODY && m.refused == api.NOT_A_BODY }
+        }
+    }
+    assert host_half(mut w)? == before
+    on_the_stage(stage, mut w) { =>
+        provide { api.World.OnStage(stage) } {
+            let first = api.World.make_ball(0.5, AT, FLAT)
+            assert first.refused == api.MADE && api.World.make_ball(0.5, AT, FLAT).refused == api.MADE && api.World.room() == 0
+            let third = api.World.make_ball(0.5, AT, FLAT)
+            assert third.body == api.NO_BODY && third.refused == api.NO_ROOM
+            assert api.World.remove(first.body) && api.World.room() == 1 && api.World.make_ball(0.5, AT, FLAT).refused == api.MADE
+        }
+    }
+}
+
+test "seventy thousand bodies at one place: bbox3d's handle comes round again, and no number does" {
+    let r = room(1)?
+    let w = r.w
+    let first = phys.Body.none()
+    let came_round = false
+    let before: u64 = 0
+    for i in 0..70000u64 {
+        let n = w.make(.Ball { radius: 0.1 }, .Dynamic, phys.Vec3.new(50.0, 50.0, 50.0), phys.Quat {}, phys.Material {}, "a test")?
+        let body = w.body_named(n)
+        if i == 0 { first = body } else if body == first { came_round = true }
+        // Each number is later than the one before, so none is ever twice; and none is a level's.
+        assert sim.serial_of(n) == i + 1 && n != before && n != number_of(body) && w.number_of_body(body) == n
+        assert !(w.body_named(before) == body)
+        before = n
+        assert w.unmake(n) && w.body_named(n) == phys.Body.none()
+        // What was removed in a tick is remembered until the next one begins.
+        if i % 64 == 0 { sim.phase_input(mut w, r.tape.at(0))? }
+    }
+    assert came_round
+    // Numbers past 32 bits of serials are still a number each, and never look like a level's.
+    for s in [1u64, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0x7FFF_FFFF_FFFF] { assert sim.serial_of(sim.made_number(s)) == s && sim.made_number(s) & 0x8000_0000 != 0 }
+}
+
+test "a made body is in the hash and the snapshot from the tick it is made in; a world that never made one has the bytes it always had" {
+    let (r, q) = (room(3)?, room(3)?)
+    let (w, v) = (r.w, q.w)
+    let plain = host_half(mut w)?
+    assert plain[7] == 51 && plain == host_half(mut v)?
+    let n = w.make(.Box { half: phys.Vec3.new(0.3, 0.2, 0.1) }, .Dynamic, phys.Vec3.new(0.0, 5.0, 0.0), phys.Quat {}, phys.Material {}, "a system whose name is longer than thirty-two bytes")?
+    w.physics.list_shapes()
+    let snap = sim.Snapshot.new()
+    w.snapshot(sim.Game.none(), mut snap)?
+    assert snap.bytes()[7] == 52 && w.made.rows[0].maker() == "a system whose name is longer th"
+    // Another world of the level is given what the rehearsal of a swap is given.
+    let half = host_half(mut w)?
+    assert (try v.restore(sim.Game.none(), snap)) is .Err(sim.BadSnapshot.OtherShapes)
+    take_half(mut v, half.view_of())?
+    assert v.made.rows == w.made.rows && v.made.last == 1 && host_hash(mut v)? == snap.hash()
+    for i in 0..3u64 {
+        sim.step(mut w, sim.Game.none(), r.tape.at(i))?
+        sim.step(mut v, sim.Game.none(), q.tape.at(i))?
+    }
+    assert host_hash(mut v)? == host_hash(mut w)? && v.physics.position(v.body_named(n))?.y < 5.0
+    // Another maker is another state: the row is in the hash.
+    let was = host_hash(mut w)?
+    w.made.rows[0].by[0].first += 1
+    assert host_hash(mut w)? != was
+    w.made.rows[0].by[0].first -= 1
+    // Back to before it was made: gone, its number free of any body, and the next one made is the first again.
+    let start = sim.Snapshot.from_bytes(plain.view_of())?
+    w.restore(sim.Game.none(), start)?
+    assert w.made.rows.is_empty() && w.made.last == 0 && w.body_named(n) == phys.Body.none() && host_half(mut w)? == plain
+    // Removed again, the world still knows that it was there.
+    assert v.unmake(n) && host_half(mut v)?[..8] == b"DUNHALF1"[..]
+    // A row out of order is no snapshot.
+    let bytes = snap.bytes().to_vec()
+    let row = 45 + 400 * w.walkers.len() + 81 * w.waters.len() + 16
+    bytes[row] = 9
+    let broken = try { v.restore(sim.Game.none(), sim.Snapshot.from_bytes(bytes.view_of())?)? }
+    assert broken is .Err(sim.BadSnapshot.Broken)
+}
+
+test "a walker stands on a made box, falls when it is taken away, and the ground it is told of is the box's number" {
+    let r = room(1)?
+    let w = r.w
+    let stage = stage_new(r.bodies)?
+    let n = w.make(.Box { half: phys.Vec3.new(1.0, 0.5, 1.0) }, .Fixed, phys.Vec3.new(30.0, 20.0, 30.0), phys.Quat {}, phys.Material {}, "a test")?
+    w.walkers[0].mover.pos = phys.Vec3.new(30.0, 21.5, 30.0)
+    w.walkers[0].mover.on_ground = false
+    let quiet = sim.Tape.new()
+    quiet.push(sim.Input {}, [])?
+    let landed: Vec<u64> = []
+    for _ in 0..40 {
+        sim.step(mut w, sim.Game.none(), quiet.at(0))?
+        for i in 0..w.events() { if w.event(i) is .Some(e) { if e.what is .Landed && e.walker.handle.index == 0 { landed.push(w.number_of_body(e.body)) } } }
+    }
+    assert landed == [n]
+    on_the_stage(stage, mut w) { =>
+        provide { api.World.OnStage(stage) } {
+            assert api.World.walker(0).ground == n
+            assert api.World.remove(n)
+            // In the tick it goes in, what stood on it still says so.
+            assert api.World.walker(0).ground == n && !api.World.position(n).known
+        }
+    }
+    let y = w.walkers[0].mover.pos.y
+    for _ in 0..10 { sim.step(mut w, sim.Game.none(), quiet.at(0))? }
+    assert w.walkers[0].mover.pos.y < y - 0.1 && !w.walkers[0].mover.on_ground
+    on_the_stage(stage, mut w) { => provide { api.World.OnStage(stage) } { assert api.World.walker(0).ground == api.NO_BODY } }
+}
+
+test "a game that throws things and clears them away: the same hash on every machine, after a rewind too, and the tally names what it made" {
+    provide { std.Unsafe } { provide { MadeDoors, api.Ask, Line } {
+        let r = room(600)?
+        let w = r.w
+        let s = thrower(r.bodies)?
+        let rewind = Rewind.new(60, 8)
+        rewind.note(s, mut w)?
+        let seen: Vec<u64> = [both(s, mut w)?]
+        for i in 0..600u64 {
+            s.step(mut w, r.tape.at(i))?
+            rewind.note(s, mut w)?
+            seen.push(both(s, mut w)?)
+        }
+        // Two hundred were made; ten are there and the rest were taken away, each of them once.
+        let text = s.live.text()?
+        assert w.made.last == 200 && w.made.rows.len() == 10 && text.contains("\"refused\":0") && text.contains("\"lost\":0") && !text.contains("\"met\":0")
+        assert seen[600] == 17344541492418811399
+        let t = s.told()
+        assert t.systems == ["throw-things", "clear-away", "watch-them"]
+        assert t.totals[0].did(.Make) == 200 && t.totals[0].did(.Speed) == 200 && t.totals[1].did(.Remove) == 190 && t.totals[0].refused == 0
+        assert t.rows[0].sort == Sort.Box && t.rows[0].thing == sim.made_number(1) && w.made.rows[0].maker() == "throw-things"
+        for back in [301u64, 590, 200] {
+            rewind.seek(s, mut w, r.tape, back)?
+            assert both(s, mut w)? == seen[back]
+            for i in back..600u64 {
+                s.step(mut w, r.tape.at(i))?
+                rewind.note(s, mut w)?
+                assert both(s, mut w)? == seen[i + 1]
+            }
+        }
+        // At the ceiling the game is told so and goes on.
+        rewind.seek(s, mut w, r.tape, 300)?
+        w.made.most = 10
+        for i in 300..320u64 { s.step(mut w, r.tape.at(i))? }
+        assert w.made.rows.len() == 10 && !s.live.text()?.contains("\"refused\":0") && s.told().totals[0].refused > 0
+        s.close()
+    } }
+}
+
+@budget(max_heap_allocs: 0)
+fn make_and_unmake(mut w: sim.World, form: sim.Form, oldest: u64) -> u64 fails { sim.NotMade } {
+    let n = w.make(form, .Dynamic, phys.Vec3.new(0.0, 50.0, 50.0), phys.Quat {}, phys.Material {}, "a test")?
+    assert w.unmake(oldest)
+    n
+}
+
+test "a ball or a capsule is made and taken away without asking for memory once the lists have grown" {
+    // Not so for a box: bbox3d writes its hull out to compare it with the ones it has (bbox3d#8).
+    let forms: [sim.Form; 2] = [.Ball { radius: 0.1 }, .Capsule { half_height: 0.1, radius: 0.1 }]
+    for form in forms {
+        let built = sim.testworld.build(true)?
+        let w = built.world
+        let held: Vec<u64> = []
+        for i in 0..200u64 {
+            held.push(w.make(form, .Dynamic, phys.Vec3.new((i % 10).to_f32(), 50.0, 50.0), phys.Quat {}, phys.Material {}, "a test")?)
+            if i >= 10 { assert w.unmake(held[i - 10]) }
+            // As a tick begins, without the rest of one.
+            if i % 8 == 0 { w.made.gone.clear() }
+        }
+        w.made.gone.clear()
+        for i in 0..5u64 { held.push(make_and_unmake(mut w, form, held[190 + i])?) }
+    }
+}

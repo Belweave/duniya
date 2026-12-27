@@ -1,0 +1,205 @@
+/// `run`: a file of command lines, run in one session as one step that is all or nothing.
+///
+/// A file holds command lines in the command line's own grammar, and it is one step: either
+/// every line is done, or the world is put back as it was. The design also has scripts in
+/// Blood with the command API (chapter 11); they are not built.
+namespace duniya
+
+/// The most lines of commands one file may hold.
+pub const RUN_LINES_MOST: u64 = 500
+
+/// The words of one line, as a shell would split them: blanks part words, `'...'` keeps
+/// everything between as it is, `"..."` does too but for `\"` and `\\`. Nothing is expanded:
+/// no variable, no command, no file name. `.Err` says what is wrong with the line.
+pub fn words_of(line: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let word = ""
+    let open = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            } else if quote == 34 && c == 92 && i + 1 < line.len() && (line.byte(i + 1) == 34 || line.byte(i + 1) == 92) {
+                word.push(line[i + 1..i + 2])
+                i = i + 1
+            } else {
+                word.push(line[i..i + 1])
+            }
+        } else if c == 39 || c == 34 {
+            quote = c
+            open = true
+        } else if c == 32 || c == 9 {
+            if open { out.push(word.clone()) }
+            word = ""
+            open = false
+        } else {
+            word.push(line[i..i + 1])
+            open = true
+        }
+        i = i + 1
+    }
+    if quote != 0 { return .Err("a quote is opened and not closed") }
+    if open { out.push(word) }
+    .Ok(out)
+}
+
+/// One line of a file, read and held against what `run` may run.
+priv struct Planned {
+    line: u64,
+    text: str,
+    name: str,
+    input: cmd.Input,
+}
+
+priv fn bad(line: u64, text: str, what: str) -> cmd.Refusal {
+    cmd.Refusal { code: "bad_script", what: "line $line (`$text`) $what; nothing was run", next: "mend the line, then run the file again" }
+}
+
+/// Reads every line before any runs. A line is one command of a session's world that can be
+/// taken back; a blank line and a line starting with `#` are skipped; a first word `duniya`
+/// is left out, so that a line can be pasted from a shell.
+priv fn planned(registry: cmd.Registry, session: str, text: str) -> Vec<Planned> fails { cmd.Refusal } {
+    let out: Vec<Planned> = []
+    let number: u64 = 0
+    for raw in text.lines() {
+        number = number + 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let words = match duniya.words_of(line) {
+            .Ok(w) => w,
+            .Err(what) => fail bad(number, line, "cannot be read: $what"),
+        }
+        let rest: Vec<str> = if !words.is_empty() && words[0] == PROGRAM { [words[k].clone() for k in 1..words.len()] } else { words.clone() }
+        let read = match duniya.read_line(rest) {
+            .Ok(w) => duniya.joined(registry, move w),
+            .Err(refusal) => fail bad(number, line, "cannot be read: ${refusal.what}"),
+        }
+        if read.host is .Some(_) { fail bad(number, line, "names a host: every line runs in the daemon that runs the file") }
+        if !read.session.is_empty() && read.session != session { fail bad(number, line, "names the session `${read.session}`, and the file runs in `$session`: one file, one session") }
+        let asked = try { duniya.unwrap(registry, read.verb, .Words { words: read.rest.clone() })? } catch {
+            refusal => fail bad(number, line, "cannot be read: ${refusal.code}: ${refusal.what}"),
+        }
+        if asked.session is .Some(named) {
+            if named.to_text() != session { fail bad(number, line, "names another session, and the file runs in `$session`: one file, one session") }
+        }
+        let .Some(spec) = duniya.spec_of(registry, asked.name) else { fail bad(number, line, "names no command") }
+        let in_world = spec.needs.contains("daemon.WorldRead") || spec.needs.contains("daemon.Worlds")
+        if asked.name == duniya.name_of<duniya.Run>() || !in_world {
+            fail bad(number, line, "is `${asked.name}`, which is no command of a session's world: a file holds only commands that read or change the world")
+        }
+        if spec.undo is .Irreversible {
+            fail bad(number, line, "is `${asked.name}`, which cannot be taken back, so a file that holds it could not be all or nothing")
+        }
+        // Held against the command's own definition now, so that a misspelt argument stops the file before its first line runs.
+        let settled: Result<cmd.Bag, cmd.Refusal> = try cmd.settle(spec, asked.input.clone())
+        if settled is .Err(refusal) { fail bad(number, line, "does not fit `${asked.name}`: ${refusal.code}: ${refusal.what}") }
+        if out.len() >= RUN_LINES_MOST { fail bad(number, line, "is one more than the $RUN_LINES_MOST lines a file may hold") }
+        out.push(Planned { line: number, text: line.clone(), name: asked.name.clone(), input: asked.input.clone() })
+    }
+    out
+}
+
+/// One line of the file, as it ran.
+@derive(std.Json, std.JsonSchema)
+pub struct LineRan {
+    /// The line's number in the file, from 1.
+    pub line: u64,
+    /// The line as it is written.
+    pub text: str,
+    /// The command it ran.
+    pub command: str,
+    /// How long the command ran, in microseconds.
+    pub took_us: u64,
+    /// The command's own result, as its receipt would give it; null when it gives none.
+    pub result: std.json.Value,
+}
+
+/// What `run` did.
+@derive(std.Json, std.JsonSchema)
+pub struct RunDone {
+    /// The whole path of the file.
+    pub path: str,
+    /// How many lines of commands it holds; every one ran.
+    pub lines: u64,
+    /// Whether what the lines did was kept. False with `--rollback`: the world is as it was before the file.
+    pub kept: bool,
+    /// The world's tick before the first line.
+    pub from_tick: u64,
+    /// The hash of the world's state before the first line.
+    pub from_hash: str,
+    /// The tick the lines brought the world to. With `--rollback` the world is no longer there.
+    pub reached_tick: u64,
+    /// The hash of the world's state there.
+    pub reached_hash: str,
+    /// The world's tick now.
+    pub tick: u64,
+    /// The hash of the world's state now: `reached_hash` when kept, `from_hash` after `--rollback`.
+    pub hash: str,
+    /// Each line, in order, with what its command answered.
+    pub ran: Vec<duniya.LineRan>,
+}
+
+/// Run a file of command lines in this session as one step: every line is done, or the world is put back as it was.
+@derive(cmd.Command)
+@cmd.Command(area: .Run, undo: .Undoable,
+    when: "you have several commands that belong together (place things, push, step, look) and want all of them or none; or, with rollback, to see what they would do and keep nothing",
+    when_not: "you want loops, conditions or values passed from one command to the next: scripts in Blood with the command API are not built; a file here is plain command lines",
+    next: "look show rewind",
+    example: "run scripts/drop-crate.txt --rollback",
+    errors: "no_world: the session holds no world, so load a level first; bad_script: a line cannot be read, names another session, is no command of the world, cannot be taken back, or does not fit its command, and nothing was run; line_refused: a line was refused when it ran, and the world was put back as it was before the file; outside_project: the file is not inside the project and `--outside` was not said; file_failed: the file could not be read; hash_differs: the world did not come back as it was, a fault in the engine; sim_stopped: the world could not be read or replayed, a fault in the engine; image_missing: putting the world back needs an image of the game this machine does not keep; game_refused: putting the world back could not start the game again; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct Run {
+    /// The file, from the project's folder: one command to a line, as on the command line, without the session. Blank lines and lines starting with # are skipped.
+    @cmd.Command(positional: true)
+    file: str,
+    /// Put the world back as it was after the last line, whatever happened: the receipt says what the lines did, and nothing of it is kept.
+    rollback: bool = false,
+    /// Let the file's path leave the project's folder.
+    outside: bool = false,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn run(a: Run) -> cmd.Did<duniya.RunDone> needs { duniya.Book, daemon.Watch, daemon.Helm, daemon.Sessions, daemon.Counter, daemon.WorldRead, daemon.Worlds, daemon.Eyes, daemon.Files, std.sys.Clock } fails { cmd.Refusal } {
+    let registry = Book.registry()
+    let session = daemon.Sessions.current()?
+    let file = daemon.Files.read(a.file, a.outside)?
+    let text = std.text.from_utf8_lossy(file.bytes.view_of())
+    let plan = planned(registry, session, text)?
+    let before = daemon.Worlds.hold()?
+    let ran: Vec<duniya.LineRan> = []
+    for p in plan {
+        let began = std.sys.Clock.now()
+        let t = cmd.Turn.call(p.name, p.input.clone())
+        duniya.commands(mut t)
+        let took_us = (std.sys.Clock.now() - began) / 1000
+        let receipt = cmd.Turn.receipt(move t, cmd.Stamp { took_us, machine: "", version: "" })
+        if receipt.refusal() is .Some(refusal) {
+            // All or nothing: what the lines before this one did is taken back.
+            let back = daemon.Worlds.put_back()?
+            fail cmd.Refusal { code: "line_refused", what: "line ${p.line} (`${p.text}`) was refused with ${refusal.code}: ${refusal.what}. The ${ran.len()} lines before it were taken back: the world is at tick ${back.tick} in state ${daemon.hash_text(back.hash)}, as before the file", next: "mend the line (${registry.quoted(refusal.next)}), then run the file again" }
+        }
+        let result = if receipt.result().is_empty() { std.json.Value.Null } else { try { std.json.Value.parse(receipt.result())? } catch { _ => std.json.Value.Null } }
+        ran.push(duniya.LineRan { line: p.line, text: p.text.clone(), command: p.name.clone(), took_us, result })
+    }
+    // Where the lines brought the world: read, and nothing changed by reading.
+    let reached = daemon.Worlds.trial_begin()?
+    let after = if a.rollback {
+        daemon.Worlds.put_back()?
+    } else {
+        daemon.Worlds.let_stand()
+        reached
+    }
+    let unchecked = cmd.Unchecked.of("files the lines wrote (pictures, tapes, lines of metrics) stay where they are, also after a rollback: only the world is put back")
+        .and("each line's own receipt said what it did not check; this one carries the results only")
+    let done = cmd.Done.new(if a.rollback { unchecked.and("the world was put back by replaying its tape from tick 0, and its hash is the one it had before the file") } else { unchecked })
+    let done = if !a.rollback && reached.tick != before.tick { done.with_change("$session/world/tick", before.tick, reached.tick) } else { done }
+    done.with_proof("state-hash", "$session/world@tick/${after.tick}", daemon.hash_text(after.hash))
+        .answer(duniya.RunDone {
+            path: file.path.clone(), lines: ran.len(), kept: !a.rollback,
+            from_tick: before.tick, from_hash: daemon.hash_text(before.hash),
+            reached_tick: reached.tick, reached_hash: daemon.hash_text(reached.hash),
+            tick: after.tick, hash: daemon.hash_text(after.hash), ran,
+        })
+}

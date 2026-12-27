@@ -1,0 +1,124 @@
+/// Rewind: a ring of snapshots, one every `every` ticks, and replay from the tape to any tick in range.
+namespace sim
+
+/// The tick asked for is older than the oldest snapshot kept, or the tape does not reach it.
+@derive(Copy, Eq, Show)
+pub struct OutOfRange { pub tick: u64 }
+
+pub struct Rewind {
+    /// `keep` snapshots. The one of tick `t` is at place `(t / every) % keep`.
+    priv ring: Vec<Snapshot>
+    priv every: u64
+}
+
+/// Keeps a snapshot every `every` ticks, and the last `keep` of them.
+pub fn Rewind.new(every: u64, keep: u64) -> Rewind requires every > 0 && keep > 0 {
+    let ring: Vec<Snapshot> = Vec.with_capacity<Snapshot>(keep)
+    for _ in 0..keep { ring.push(Snapshot.new()) }
+    Rewind { ring: move ring, every: every }
+}
+
+priv fn place(r: Rewind, tick: u64) -> u64 { (tick / r.every) % r.ring.len() }
+
+/// Whether the snapshot of a tick is kept.
+pub fn Rewind.has(r: Rewind, tick: u64) -> bool {
+    let at = place(r, tick)
+    tick % r.every == 0 && !r.ring[at].is_empty() && r.ring[at].tick() == tick
+}
+
+/// The oldest tick it can go back to, if it has any snapshot.
+pub fn Rewind.oldest(r: Rewind) -> Option<u64> {
+    let best: Option<u64> = .None
+    for s in r.ring {
+        if s.is_empty() { continue }
+        if best is .Some(b) && b <= s.tick() { continue }
+        best = .Some(s.tick())
+    }
+    best
+}
+
+/// How many ticks apart its snapshots are.
+pub fn Rewind.every(r: Rewind) -> u64 { r.every }
+
+/// The ticks whose snapshots are kept, oldest first.
+pub fn Rewind.ticks(r: Rewind) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(r.ring.len())
+    for s in r.ring {
+        if s.is_empty() { continue }
+        // Each goes in before the first that is later than it.
+        let at = out.len()
+        out.push(s.tick())
+        while at > 0 && out[at - 1] > out[at] {
+            let later = out[at - 1]
+            out[at - 1] = out[at]
+            out[at] = later
+            at -= 1
+        }
+    }
+    out
+}
+
+/// The hash of the snapshot kept of a tick: of both halves as they were after it. `.None` if it is not kept.
+pub fn Rewind.hash_of(r: Rewind, tick: u64) -> Option<u64> {
+    if !r.has(tick) { return .None }
+    .Some(r.ring[place(r, tick)].hash())
+}
+
+/// The tick of the snapshot that a `seek` back to `tick` starts from: the last one kept at or
+/// before it. The ticks after it, up to `tick`, are replayed from the tape. `.None` when no
+/// snapshot is that old, which is when such a `seek` fails with `OutOfRange`.
+pub fn Rewind.from(r: Rewind, tick: u64) -> Option<u64> {
+    let from = tick - tick % r.every
+    while !r.has(from) {
+        if from < r.every { return .None }
+        from -= r.every
+    }
+    .Some(from)
+}
+
+/// Call once before the first tick and after every tick. Takes a snapshot when the world's tick is
+/// a multiple of `every`. This is between ticks: bbox3d asks for memory while it writes its state.
+pub fn Rewind.note(mut r: Rewind, mut w: World, game: Game) fails { Nan, phys.Refusal } {
+    r.note_with(mut w) { mut out =>
+        let pack = game.pack
+        pack(game.state, mut out)
+    }?
+}
+
+/// `note` with the game's half packed by a closure (`World.snapshot_with`). The closure is
+/// asked only when a snapshot is taken.
+pub fn Rewind.note_with(mut r: Rewind, mut w: World, pack: (mut std.bytes.Bytes) -> ()) fails { Nan, phys.Refusal } {
+    if w.tick % r.every != 0 { return }
+    let at = place(r, w.tick)
+    w.snapshot_with(mut r.ring[at], pack)?
+}
+
+/// Makes both halves the ones they were after tick `tick`: goes back to the last snapshot at or
+/// before it and replays the tape from there. A tick ahead of the world is reached by replaying on.
+/// Snapshots of later ticks are forgotten: the world may go another way from here.
+/// A tape that says it is of a world with other shapes is refused (`BadSnapshot.OtherShapes`), and nothing has changed.
+pub fn Rewind.seek(mut r: Rewind, mut w: World, game: Game, tape: Tape, tick: u64) fails { OutOfRange, BadSnapshot, Nan, phys.Refusal, core.Stale, GameStopped } {
+    r.seek_with(mut w, tape, tick, { when, mut world => game.call(when, mut world) }, { mut out =>
+        let pack = game.pack
+        pack(game.state, mut out)
+    }) { data =>
+        let unpack = game.unpack
+        unpack(game.state, data)
+    }?
+}
+
+/// `seek` with the game's half as three closures: its two calls (`step_in_two`), its pack and its
+/// unpack (`World.restore_with`).
+pub fn Rewind.seek_with(mut r: Rewind, mut w: World, tape: Tape, tick: u64, game: (When, mut World) -> u32, pack: (mut std.bytes.Bytes) -> (), unpack: ([u8]) -> bool) fails { OutOfRange, BadSnapshot, Nan, phys.Refusal, core.Stale, GameStopped } {
+    if tick > tape.len() { fail OutOfRange { tick: tick } }
+    if !tape.fits(mut w) { fail BadSnapshot.OtherShapes }
+    if tick < w.tick {
+        let from = r.from(tick) ?? fail OutOfRange { tick: tick }
+        w.restore_with(r.ring[place(r, from)], pack, unpack)?
+    }
+    for s in mut r.ring { if !s.is_empty() && s.tick() > tick { s.clear() } }
+    while w.tick < tick {
+        step_in_two(mut w, tape.at(w.tick), game)?
+        r.note_with(mut w, pack)?
+    }
+}

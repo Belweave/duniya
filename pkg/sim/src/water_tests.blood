@@ -1,0 +1,313 @@
+/// The checks of water: what floats, how a surface moves, how deep a walker is in, what a walker
+/// did in a tick, and that all of it is state. Each has a planted fault in `tools/plant.py`.
+namespace sim
+
+/// A basin: a floor of 10 m by 10 m with its top at 0, and water over it that is 4 m deep at most, now `level` deep.
+priv fn basin(level: f32, sleep: bool) -> (World, WaterId) fails { phys.Refusal, core.PoolFull } {
+    let p = phys.World.new(phys.WorldDef { sleep: sleep })?
+    let floor = p.add_body(phys.BodyDef { position: phys.Vec3.new(0.0, -0.5, 0.0) })?
+    let _ = p.add_box(floor, phys.Vec3.new(5.0, 0.5, 5.0), phys.Material {})?
+    let w = World.new(move p, 1, 2)
+    let id = w.add_water(WaterVolume { low: phys.Vec3.new(-5.0, 0.0, -5.0), high: phys.Vec3.new(5.0, 4.0, 5.0), level: level })?
+    (w, id)
+}
+
+/// A loose cube, 0.4 m on a side.
+priv fn cube(mut w: World, at: phys.Vec3, density: f32, layers: u32) -> phys.Body fails { phys.Refusal } {
+    let b = w.physics.add_body(phys.BodyDef { kind: .Dynamic, position: at })?
+    let _ = w.physics.add_box(b, phys.Vec3.new(0.2, 0.2, 0.2), phys.Material { density: density, layers: layers })?
+    b
+}
+
+priv fn run(mut w: World, ticks: u64) fails { phys.Refusal, core.Stale, GameStopped } {
+    for _ in 0..ticks { step(mut w, Game.none(), Record { input: Input {}, edits: [] })? }
+}
+
+priv fn height(w: World, b: phys.Body) -> f32 fails { phys.Refusal } { w.physics.position(b)?.y }
+
+test "what is lighter than the water floats as deep as its weight says, what is heavier sinks, and what is not in the water's layers falls through it" {
+    let (w, _) = basin(2.0, true)?
+    w.waters[0].layers = 1
+    let light = cube(mut w, phys.Vec3.new(-2.0, 1.0, 0.0), 500.0, 1)?
+    let heavy = cube(mut w, phys.Vec3.new(0.0, 1.0, 0.0), 3000.0, 1)?
+    let other = cube(mut w, phys.Vec3.new(2.0, 1.0, 0.0), 500.0, 2)?
+    let dry = cube(mut w, phys.Vec3.new(0.0, 0.2, 0.0), 500.0, 2)?
+    w.physics.remove_body(dry)?
+    run(mut w, 900)?
+    // Half as heavy as water: half of it is under.
+    let y = height(w, light)?
+    assert y > 1.97 && y < 2.03
+    assert height(w, heavy)? < 0.21
+    assert height(w, other)? < 0.21
+}
+
+test "a surface goes the way it was given, to the end and no further, stays in its box, and wakes what it passes" {
+    let (w, id) = basin(1.0, true)?
+    let light = cube(mut w, phys.Vec3.new(0.0, 1.0, 0.0), 500.0, 1)?
+    run(mut w, 900)?
+    assert !w.physics.is_awake(light)?
+    w.move_level(id, 3.0, 200, .Even)?
+    run(mut w, 1)?
+    assert w.waters[0].level == 1.01 && w.physics.is_awake(light)?
+    run(mut w, 99)?
+    assert w.waters[0].level == 2.0
+    run(mut w, 100)?
+    assert w.waters[0].level == 3.0
+    run(mut w, 600)?
+    let y = height(w, light)?
+    assert w.waters[0].level == 3.0 && y > 2.97 && y < 3.03
+    // The other curve is slow at its ends: a quarter of the time is 5/32 of the way.
+    w.move_level(id, 1.0, 400, .Smooth)?
+    run(mut w, 100)?
+    assert w.waters[0].level == 3.0 - 2.0 * 0.15625
+    // A height the game gives, at once, and in the box even if the game says otherwise.
+    w.set_level(id, 0.5)?
+    run(mut w, 1)?
+    assert w.waters[0].level == 0.5
+    w.set_level(id, 9.0)?
+    run(mut w, 1)?
+    assert w.waters[0].level == 4.0
+    w.set_level(id, -9.0)?
+    run(mut w, 400)?
+    // Dry: nothing floats.
+    assert w.waters[0].level == 0.0 && height(w, light)? < 0.21
+    // The surface of a tick floats what is in it in that tick.
+    w.set_level(id, 2.0)?
+    run(mut w, 1)?
+    assert w.physics.linear_velocity(light)?.y > 0.1
+    assert (try w.set_level(WaterId { handle: core.Handle { index: 1, generation: 1 } }, 1.0)) is .Err(_)
+}
+
+/// Three depths, with nothing that a real game would call them.
+priv fn three() -> Depths {
+    let d = Depths {}
+    let _ = d.add(Depth { name: Name.of("one"), from: 0.2, back: 0.1, speed: 0.8 })
+    let _ = d.add(Depth { name: Name.of("two"), from: 0.6, back: 0.1, speed: 0.5, jump: 0.5 })
+    let _ = d.add(Depth { name: Name.of("a longer name than sixteen"), from: 1.2, back: 0.1, speed: 0.25, accel: 0.5, jump: 0.0 })
+    d
+}
+
+test "a list of depths takes deeper ones only, and at most its room" {
+    let d = three()
+    assert d.count == 3 && !d.add(Depth { from: 1.2 }) && !d.add(Depth { from: 0.1 })
+    assert d.add(Depth { from: 2.0 }) && d.add(Depth { from: 3.0 }) && d.add(Depth { from: 4.0 }) && !d.add(Depth { from: 5.0 })
+    assert d.at(1).name.text() == "one" && d.at(3).name.text() == "a longer name th"
+    assert d.at(0) == Depth {} && d.at(7) == Depth {}
+}
+
+priv fn in_pool(level: f32, depths: Depths) -> (World, WaterId, WalkerId) fails { phys.Refusal, core.PoolFull, core.Stale, GameStopped } {
+    let (w, id) = basin(level, true)?
+    let k = w.add_walker(Walker { def: WalkerDef { depths: depths }, mover: phys.Mover { pos: phys.Vec3.new(0.0, 0.9, -4.0) } })?
+    w.set_player(k)?
+    run(mut w, 30)?
+    (w, id, k)
+}
+
+test "a walker's depth changes at its heights, once each, and a wave smaller than `back` does not make it flicker" {
+    let (w, id, _) = in_pool(0.0, three())?
+    w.move_level(id, 2.0, 200, .Even)?
+    let told: Vec<(u32, u32)> = []
+    for _ in 0..200 {
+        run(mut w, 1)?
+        for h in w.frame.happened { if h.did == Did.ChangedDepth {
+            told.push((h.was, h.now))
+            assert h.speed == w.walkers[0].water && h.speed >= w.walkers[0].def.depths.at(h.now).from && h.speed < w.walkers[0].def.depths.at(h.now).from + 0.02
+        } }
+    }
+    assert told == [(0u32, 1u32), (1u32, 2u32), (2u32, 3u32)]
+    // A wave of 5 cm about the height of the second.
+    let changes: u32 = 0
+    for i in 0..100u64 {
+        w.set_level(id, if i % 2 == 0 { 0.63 } else { 0.58 })?
+        run(mut w, 1)?
+        for h in w.frame.happened { if h.did == Did.ChangedDepth { changes += 1 } }
+    }
+    assert changes == 1 && w.walkers[0].depth_state == 2
+    // Out of all of them at once.
+    w.set_level(id, 0.0)?
+    run(mut w, 1)?
+    assert w.walkers[0].depth_state == 0 && w.walkers[0].water == 0.0
+    assert w.frame.happened.len() == 1 && w.frame.happened[0].was == 2 && w.frame.happened[0].now == 0
+}
+
+/// How far a walker gets in a second, how fast it goes up when it then jumps, and how many jumps that was.
+priv fn dash(level: f32, depths: Depths) -> (f32, f32, u32) fails { phys.Refusal, core.PoolFull, core.Stale, GameStopped, BadTape } {
+    let (w, _, _) = in_pool(level, depths)?
+    let hands = Tape.new()
+    hands.push(Input { move_y: 127 }, [])?
+    hands.push(Input { buttons: BUTTON_JUMP }, [])?
+    let from = w.walkers[0].mover.pos.z
+    for _ in 0..60 { step(mut w, Game.none(), hands.at(0))? }
+    let far = w.walkers[0].mover.pos.z - from
+    step(mut w, Game.none(), hands.at(1))?
+    (far, w.walkers[0].mover.vel.y, w.frame.jumps)
+}
+
+test "a depth does to a walker what the game said it does, and nothing if the game said nothing" {
+    let (dry, up, _) = dash(0.0, three())?
+    let (still_dry, same_up, _) = dash(0.8, Depths {})?
+    assert dry == still_dry && up == same_up && up > 5.0
+    let (slow, less, _) = dash(0.8, three())?
+    assert slow > 0.45 * dry && slow < 0.55 * dry
+    assert less > 0.4 * up && less < 0.5 * up
+    let (slowest, none, jumps) = dash(1.5, three())?
+    assert slowest > 0.15 * dry && slowest < 0.25 * dry
+    // Half of the acceleration too: with all of it, it gets further.
+    let quicker = three()
+    quicker.each[2].accel = 1.0
+    let (further, _, _) = dash(1.5, quicker)?
+    assert further > 1.03 * slowest
+    // No jump at all where the game left none of it.
+    assert none == 0.0 && jumps == 0
+}
+
+test "what walkers did in a tick is told in the order of the walkers: what it landed on and how fast, that it left, and the sensors it is in" {
+    let (w, _) = basin(0.0, true)?
+    let gate = w.physics.add_body(phys.BodyDef { position: phys.Vec3.new(0.0, 1.0, 0.0) })?
+    let _ = w.physics.add_box(gate, phys.Vec3.new(1.0, 1.0, 1.0), phys.Material { sensor: true })?
+    let high = w.add_walker(Walker { mover: phys.Mover { pos: phys.Vec3.new(0.0, 1.9, 0.0) } })?
+    let low = w.add_walker(Walker { mover: phys.Mover { pos: phys.Vec3.new(3.0, 1.9, 0.0) } })?
+    w.set_player(low)?
+    let landed: Vec<(WalkerId, f32)> = []
+    for _ in 0..60 {
+        run(mut w, 1)?
+        for h in w.frame.happened { if h.did == Did.Landed {
+            assert w.physics.position(h.body)?.y == -0.5
+            landed.push((h.walker, h.speed))
+        } }
+    }
+    assert landed.len() == 2 && landed[0].0 == high && landed[1].0 == low
+    // From 1 m up at 10 m/s²: 4.47 m/s, and at most a tick's fall besides.
+    assert landed[0].1 > 4.2 && landed[0].1 < 4.7 && landed[0].1 == landed[1].1
+    // The first stands in the sensor, and is told of in every tick; the second is not in it.
+    assert w.frame.happened.len() == 1 && w.frame.happened[0] == Happened { walker: high, did: .IsIn, body: gate }
+    step(mut w, Game.none(), Record { input: Input { buttons: BUTTON_JUMP }, edits: [] })?
+    assert w.frame.happened.len() == 2 && w.frame.happened[1] == Happened { walker: low, did: .Left } && w.frame.missed == 0
+    // There is room for 16 with two walkers. What there is no room for is counted.
+    for _ in 0..20 { let _ = w.physics.add_box(gate, phys.Vec3.new(1.0, 1.0, 1.0), phys.Material { sensor: true })? }
+    run(mut w, 1)?
+    assert w.frame.happened.len() == 16 && w.frame.missed == 5
+}
+
+test "water and depths are in the state: going back into the middle of a rise and on gives the same hashes" {
+    let (w, id, _) = in_pool(0.1, three())?
+    let light = cube(mut w, phys.Vec3.new(0.0, 0.3, 0.0), 400.0, 1)?
+    w.waters[0].fluid.flow = phys.Vec3.new(0.3, 0.0, 0.0)
+    w.move_level(id, 1.5, 300, .Smooth)?
+    run(mut w, 150)?
+    let middle = Snapshot.new()
+    w.snapshot(Game.none(), mut middle)?
+    assert w.walkers[0].depth_state == 2 && w.waters[0].gone == 150
+    run(mut w, 200)?
+    let end = Snapshot.new()
+    w.snapshot(Game.none(), mut end)?
+    // It was carried by the flow and lifted by the water.
+    assert w.physics.position(light)?.x > 0.5 && height(w, light)? > 1.4
+    w.set_level(id, 0.0)?
+    let _ = w.add_water(WaterVolume {})?
+    w.walkers[0].def.depths = Depths {}
+    run(mut w, 10)?
+    w.restore(Game.none(), middle)?
+    assert w.waters.len() == 1 && w.waters[0].gone == 150 && w.walkers[0].def.depths == three() && w.walkers[0].depth_state == 2
+    run(mut w, 200)?
+    let again = Snapshot.new()
+    w.snapshot(Game.none(), mut again)?
+    assert again.hash() == end.hash()
+}
+
+test "every number of a water and of a depth is in the bytes, and one that is not a number is refused by its name" {
+    let (w, _, _) = in_pool(0.1, three())?
+    let usual = Snapshot.new()
+    w.snapshot(Game.none(), mut usual)?
+    let was = w.waters[0]
+    let v = phys.Vec3.new(0.1, 0.2, 0.3)
+    let waters: [WaterVolume; 15] = [
+        WaterVolume {}, WaterVolume { low: v }, WaterVolume { high: v }, WaterVolume { fluid: phys.Fluid { density: 1.0 } }, WaterVolume { fluid: phys.Fluid { flow: v } },
+        WaterVolume { fluid: phys.Fluid { linear_drag: 9.0 } }, WaterVolume { fluid: phys.Fluid { angular_drag: 9.0 } }, WaterVolume { layers: 5 }, WaterVolume { level: 0.5 },
+        WaterVolume { from: 0.5 }, WaterVolume { to: 0.5 }, WaterVolume { gone: 5 }, WaterVolume { ticks: 5 }, WaterVolume { curve: .Smooth }, was,
+    ]
+    let seen: Vec<u64> = []
+    for x in waters {
+        w.waters[0] = x
+        let s = Snapshot.new()
+        w.snapshot(Game.none(), mut s)?
+        assert !seen.contains(s.hash())
+        seen.push(s.hash())
+        w.waters[0] = was
+        w.restore(Game.none(), s)?
+        assert w.waters[0] == x
+    }
+    let depths = three()
+    for field in 0..7u64 {
+        let d = depths
+        if field == 0 { d.each[1].name.first = 7 }
+        if field == 1 { d.each[1].name.last = 7 }
+        if field == 2 { d.each[1].from = 0.7 }
+        if field == 3 { d.each[1].back = 0.7 }
+        if field == 4 { d.each[1].speed = 0.7 }
+        if field == 5 { d.each[1].accel = 0.7 }
+        if field == 6 { d.each[1].jump = 0.7 }
+        w.walkers[0].def.depths = d
+        let s = Snapshot.new()
+        w.snapshot(Game.none(), mut s)?
+        assert s.hash() != usual.hash()
+        assert !seen.contains(s.hash())
+        seen.push(s.hash())
+        w.walkers[0].def.depths = depths
+        w.restore(Game.none(), s)?
+        assert w.walkers[0].def.depths == d
+    }
+    w.waters[0].level = std.f32.from_bits(0x7fc00000)
+    let s = Snapshot.new()
+    assert nan_of(mut w, Game.none(), mut s)? == Option.Some(Nan { field: "water.level", index: 0 }) && s.is_empty()
+    w.waters[0].level = 0.1
+    w.walkers[0].water = std.f32.from_bits(0x7fc00000)
+    assert nan_of(mut w, Game.none(), mut s)? == Option.Some(Nan { field: "walker.water", index: 0 }) && s.is_empty()
+}
+
+test "a snapshot with more depths or waters than there is room for, or a curve that is none, is refused and changes nothing" {
+    let (w, _, _) = in_pool(0.1, three())?
+    let s = Snapshot.new()
+    w.snapshot(Game.none(), mut s)?
+    // The count of the depths is 220 bytes before the walker's end, less its water and its state; the walker begins at 45.
+    let depths_at: u64 = 45 + 400 - 220
+    let curve_at: u64 = 45 + 400 + 80
+    assert std.bytes.load_u32_le(s.bytes(), depths_at) == 3 && s.bytes()[curve_at] == 0
+    for bad in 0..2u64 {
+        let data = std.bytes.Bytes.with_capacity(s.bytes().len)
+        data.push_bytes(s.bytes())
+        if bad == 0 { data.put_u32_le(depths_at, 7) } else { data.set(curve_at, 2) }
+        let torn = Snapshot.from_bytes(data.view_of())?
+        assert (try w.restore(Game.none(), torn)) is .Err(BadSnapshot.Broken)
+        assert hash_now(mut w, Game.none())? == s.hash()
+    }
+    while w.waters.len() < MAX_WATERS.to_u64() { let _ = w.add_water(WaterVolume {})? }
+    assert (try w.add_water(WaterVolume {})) is .Err(_)
+    w.waters.push(WaterVolume {})
+    let full = Snapshot.new()
+    w.snapshot(Game.none(), mut full)?
+    assert (try w.restore(Game.none(), full)) is .Err(BadSnapshot.Broken)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet_ticks(mut w: World, ticks: u64) fails { phys.Refusal } {
+    for _ in 0..ticks {
+        w.tick += 1
+        phase_water(mut w)?
+        w.physics.step(DT, SUB_STEPS)?
+        move_walkers(mut w)?
+        phase_snapshot(mut w)?
+    }
+}
+
+test "water that rises over bodies and a walker, and a walker in a sensor, ask for no memory" {
+    let (w, id, _) = in_pool(0.1, three())?
+    for i in 0..6 { let _ = cube(mut w, phys.Vec3.new(-3.0 + i.to_f32(), 0.3, 0.0), 400.0, 1)? }
+    let gate = w.physics.add_body(phys.BodyDef { position: phys.Vec3.new(0.0, 1.0, -4.0) })?
+    let _ = w.physics.add_box(gate, phys.Vec3.new(1.0, 1.0, 1.0), phys.Material { sensor: true })?
+    w.move_level(id, 1.0, 100, .Even)?
+    run(mut w, 200)?
+    w.move_level(id, 2.0, 100, .Even)?
+    quiet_ticks(mut w, 120)?
+    assert w.waters[0].level == 2.0 && w.walkers[0].depth_state == 3
+}

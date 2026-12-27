@@ -1,0 +1,247 @@
+/// The program behind `tools/frame.sh`: it draws the proof place through the deferred path, off screen, and writes what
+/// it was asked for: pictures, a table of what each pass takes, or a film's frames. Every line it prints is `name key=value ..`.
+namespace gfx.proof
+
+pub struct Asked {
+    what: str = "look"
+    out: str = "pkg/gfx/out"
+    name: str = "frame"
+    /// The moment that is looked at, and how many frames lead up to it.
+    at: f32 = 3.0
+    warm: u32 = 40
+    seconds: f32 = 8.0
+    off: gfx.Parts = gfx.Parts {}
+    plain: bool = false
+    small: bool = false
+    /// Which of the pools are drawn, as bits from the first on.
+    pools: u32 = 7
+    /// The camera stands still and looks quickly from side to side: what rain fixed to a camera cannot stand.
+    turn: bool = false
+    /// Only the rain, over black, from a camera that stands still: what sheets of rain fixed to the camera would show
+    /// whatever the camera does. frame.sh lays it over a film with no rain, to be compared with rain that is in the world.
+    rain_alone: bool = false
+    /// How often `time` goes through its settings.
+    rounds: u32 = 5
+}
+
+struct Usage { why: str }
+
+const FRAME_TIME: f32 = 1.0 / 60.0
+
+fn asked(args: Vec<str>) -> Asked fails { Usage } {
+    let a = Asked {}
+    if args.is_empty() { fail Usage { why: "say what to do: look, time or film" } }
+    a.what = args[0].clone()
+    let i: u64 = 1
+    while i < args.len() {
+        let key = args[i].clone()
+        if key == "--plain" { a.plain = true } else if key == "--small" { a.small = true } else if key == "--rain-alone" { a.rain_alone = true } else if key == "--turn" { a.turn = true } else {
+            if i + 1 >= args.len() { fail Usage { why: "$key needs a value" } }
+            let value = args[i + 1].clone()
+            match key {
+                "--out" => a.out = value,
+                "--name" => a.name = value,
+                "--at" => a.at = number(value)?,
+                "--seconds" => a.seconds = number(value)?,
+                "--warm" => a.warm = number(value)?.to_u32(),
+                "--rounds" => a.rounds = number(value)?.to_u32(),
+                "--pools" => a.pools = number(value)?.to_u32(),
+                "--off" => for part in value.split(",") { a.off = without(a.off, part)? },
+                _ => fail Usage { why: "unknown option $key" },
+            }
+            i += 1
+        }
+        i += 1
+    }
+    a
+}
+
+fn number(text: str) -> f32 fails { Usage } { try { std.num.parse_f32(text)? } catch { _ => fail Usage { why: "$text is not a number" } } }
+
+fn without(p: gfx.Parts, part: str) -> gfx.Parts fails { Usage } {
+    let out = p
+    match part {
+        "shadows" => out.shadows = false,
+        "fog" => out.fog = false,
+        "reflections" => out.reflections = false,
+        "transparents" => out.transparents = false,
+        _ => fail Usage { why: "$part is not one of shadows, fog, reflections, transparents" },
+    }
+    out
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+/// Why the words cannot be followed, printed; or what they ask for. `args` is what follows `frame` on the command line.
+pub fn asked_for(args: Vec<str>) -> Option<Asked> needs { std.sys.Stdio } {
+    match try { asked(args)? } {
+        .Ok(a) => .Some(move a),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("proof: ${e.why}")
+            std.sys.Stdio.eprintln("usage: look frame look  [--at SECONDS] [--warm FRAMES] [--off LIST] [--pools BITS] [--plain] [--small] [--out DIR] [--name NAME]")
+            std.sys.Stdio.eprintln("       look frame parts [--at SECONDS] [--warm FRAMES] [--plain] [--small] [--out DIR]   the picture whole and with each part left out")
+            std.sys.Stdio.eprintln("       look frame time  [--at SECONDS] [--rounds N]                                      milliseconds, a line a frame")
+            std.sys.Stdio.eprintln("       look frame film  [--at SECONDS] [--seconds N] [--pools BITS] [--turn] [--rain-alone]       RGBA of every frame on standard output")
+            .None
+        }
+    }
+}
+
+pub fn Asked.sizes(a: Asked) -> gfx.Sizes {
+    if a.small { gfx.Sizes { inner: gfx.Size { width: 640, height: 416 }, output: gfx.Size { width: 1280, height: 832 }, fog: [80, 52, 48], shadow_dots: 512, images: 4, image_dots: 256 } } else { gfx.Sizes { images: 4 } }
+}
+pub fn Asked.how(a: Asked) -> gfx.How { gfx.How { timed: a.what == "time", plain: a.plain } }
+
+/// Does what was asked. The program's `main` has made the layers.
+pub fn run(a: Asked) -> u8 needs { gfx.Frames, std.sys.Stdio, std.sys.Fs } fails { gfx.GpuError, std.sys.IoError } {
+    match a.what {
+        "look" => look(a)?,
+        "parts" => parts(a)?,
+        "time" => time(a)?,
+        "film" => film(a)?,
+        _ => stopped("there is no ${a.what}"),
+    }
+}
+
+pub fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    say("proof STOPPED: ${why.replace("\n", " ")}")
+    1
+}
+
+fn Asked.frame(a: Asked, place: Arcade, t: f32) -> gfx.Frame {
+    let f = place.frame(t, FRAME_TIME)
+    f.parts = a.off
+    for i in 0..f.pools.len() { if a.pools >> i.to_u32() & 1 == 0 { f.pools[i].weight = 0.0 } }
+    if a.turn {
+        f.camera = turning(a.at, t)
+        f.camera_before = turning(a.at, t - FRAME_TIME)
+    }
+    if a.rain_alone {
+        f.camera = turning(a.at, a.at)
+        f.camera_before = f.camera
+        f.things.clear()
+        f.lamps.clear()
+        f.sky = gfx.rgb(0.0, 0.0, 0.0)
+        f.parts = gfx.Parts { shadows: false, fog: false, reflections: false }
+        // As bright as the place's lamps make it by and large.
+        f.ambient = gfx.Ambient { from_above: gfx.rgb(0.12, 0.11, 0.10), from_below: gfx.rgb(0.12, 0.11, 0.10) }
+        f.pools.truncate(1)
+    }
+    f
+}
+
+/// Up to a little over a radian to each side, there and back in three seconds.
+fn turning(from: f32, t: f32) -> gfx.Camera {
+    let c = camera_at(from)
+    let way = gfx.Quat.about(gfx.v3(0.0, 1.0, 0.0), core.maths.sin_cos((t - from) * 2.1).0 * 1.1).turn(gfx.v3(0.0, -0.3, -5.0))
+    gfx.Camera { target: c.eye.add(way), ..c }
+}
+
+/// Draws the frames that lead up to a moment as they would be drawn in motion.
+fn Asked.lead_up(a: Asked, place: Arcade) -> gfx.Drew needs { gfx.Frames } fails { gfx.GpuError } {
+    let first = a.frame(place, a.at - a.warm.to_f32() * FRAME_TIME)
+    first.cut = true
+    let drew = gfx.Frames.draw(first)?
+    for i in 0..a.warm { drew = gfx.Frames.draw(a.frame(place, a.at - (a.warm - 1 - i).to_f32() * FRAME_TIME))? }
+    drew
+}
+
+fn Asked.write(a: Asked, name: str, shown: [u8]) needs { gfx.Frames, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(a.out)?
+    std.sys.Fs.write("${a.out}/$name.png", gfx.png(shown, gfx.Frames.sizes().output))?
+}
+
+/// One picture of a moment.
+fn look(a: Asked) -> u8 needs { gfx.Frames, std.sys.Stdio, std.sys.Fs } fails { gfx.GpuError, std.sys.IoError } {
+    let drew = a.lead_up(Arcade.new()?)?
+    let shown = gfx.Frames.read(.Shown)?
+    a.write(a.name, shown)?
+    let looked = gfx.Looked.at(shown)
+    let (p, size) = (drew.packs, gfx.Frames.sizes().output)
+    say("look name=${a.name} at=${a.at} size=${size.width}x${size.height} check=${looked.verdict().word()} luma=${looked.mean} things=${p.things} seen=${p.seen} triangles=${p.triangles} cast_triangles=${p.cast_triangles} lamps=${p.lamps} asked=${p.asked} held=${p.held} redrawn=${p.redrawn} particles=${drew.particles} metalfx=${drew.metalfx} pipelines=${drew.pipelines} moving=9 chip=\"${gfx.Frames.chip()}\" enlarged=\"${gfx.Frames.enlarged_by()}\" file=${a.out}/${a.name}.png")
+    if looked.verdict() is .Ok { 0 } else { 3 }
+}
+
+/// The settings that `parts` draws and `time` times: everything, each part left out, and all of them left out. Rain, rings
+/// and puffs are left out without the glass by a `pools` of 0.
+fn settings() -> [(str, gfx.Parts, u32); 7] {
+    let all = gfx.Parts {}
+    [
+        ("all", all, 7), ("shadows", gfx.Parts { shadows: false }, 7), ("fog", gfx.Parts { fog: false }, 7), ("reflections", gfx.Parts { reflections: false }, 7),
+        ("pools", all, 0), ("transparents", gfx.Parts { transparents: false }, 7), ("extras", gfx.Parts { shadows: false, fog: false, reflections: false, transparents: false }, 0),
+    ]
+}
+
+/// The same moment with everything and with each part left out: a picture of each, and how much of the picture each part
+/// changes, as a mean over all dots in steps of a byte.
+fn parts(a: Asked) -> u8 needs { gfx.Frames, std.sys.Stdio, std.sys.Fs } fails { gfx.GpuError, std.sys.IoError } {
+    let place = Arcade.new()?
+    let pictures: Vec<Vec<u8>> = []
+    let code: u8 = 0
+    let drawn: Vec<(str, gfx.Parts, u32)> = []
+    for (name, off, pools) in settings() { drawn.push((name.clone(), off, pools)) }
+    // Everything a second time: what two pictures of one setting differ by is what no part may be credited with.
+    drawn.push(("again", gfx.Parts {}, 7))
+    for (name, off, pools) in drawn {
+        let one = Asked { off, pools, name: if name == "all" { "frame-all" } else { "frame-no-$name" }, ..a.clone() }
+        let drew = one.lead_up(place)?
+        let shown = gfx.Frames.read(.Shown)?
+        one.write(one.name, shown)?
+        let looked = gfx.Looked.at(shown)
+        // Glass is what is left of the transparents when the pools are gone.
+        let against: u64 = if name == "transparents" { 4 } else { 0 }
+        let changes: f64 = 0.0
+        if name != "all" {
+            let sum: u64 = 0
+            for i in 0..shown.len() / 4 {
+                let (x, y) = (shown[i * 4 + 1], pictures[against][i * 4 + 1])
+                sum += (if x > y { x - y } else { y - x }).to_u64()
+            }
+            changes = sum.to_f64() / (shown.len() / 4).to_f64()
+        } else if !(looked.verdict() is .Ok) { code = 3 }
+        let p = drew.packs
+        say("part off=$name changes=$changes check=${looked.verdict().word()} luma=${looked.mean} triangles=${p.triangles} cast_triangles=${p.cast_triangles} things=${p.things} lamps=${p.lamps} held=${p.held} redrawn=${p.redrawn} particles=${drew.particles} moving=9 metalfx=${drew.metalfx} pipelines=${drew.pipelines} chip=\"${gfx.Frames.chip()}\" enlarged=\"${gfx.Frames.enlarged_by()}\" file=${a.out}/${one.name}.png")
+        pictures.push(shown)
+    }
+    code
+}
+
+/// Frames of one setting before the next one's turn, and how many of them settle and are not counted.
+const BLOCK: u32 = 24
+const SETTLE: u32 = 4
+
+/// What each part takes: the same quarter of a second of the camera's walk with every setting in turn, then the next. A
+/// line a frame, printed when all is done so that printing is not in the times.
+fn time(a: Asked) -> u8 needs { gfx.Frames, std.sys.Stdio } fails { gfx.GpuError } {
+    let place = Arcade.new()?
+    let lines: Vec<str> = []
+    // Until the chip runs at its full speed.
+    for i in 0u32..90 { let _ = gfx.Frames.draw(a.frame(place, a.at + i.to_f32() * FRAME_TIME))? }
+    for round in 0..a.rounds {
+        let from = a.at + (round * BLOCK).to_f32() * FRAME_TIME * 2.0
+        for (name, off, pools) in settings() {
+            let one = Asked { off, pools, ..a.clone() }
+            for i in 0..BLOCK {
+                let drew = gfx.Frames.draw(one.frame(place, from + i.to_f32() * FRAME_TIME))?
+                let t = gfx.Frames.times()
+                if i < SETTLE { continue }
+                let line = "time round=$round off=$name chip=${t.chip} pipelines=${drew.pipelines} triangles=${drew.packs.triangles} cast_triangles=${drew.packs.cast_triangles} redrawn=${drew.packs.redrawn} passes="
+                for p in t.passes { line = "$line$p," }
+                lines.push(line)
+            }
+        }
+    }
+    for l in lines { say(l) }
+    0
+}
+
+/// Every frame of the walk, for ffmpeg to join. Nothing else goes to standard output.
+fn film(a: Asked) -> u8 needs { gfx.Frames, std.sys.Stdio } fails { gfx.GpuError, std.sys.IoError } {
+    let place = Arcade.new()?
+    let _ = a.lead_up(place)?
+    for i in 0..(a.seconds * 60.0).to_u32() {
+        let _ = gfx.Frames.draw(a.frame(place, a.at + (i + 1).to_f32() * FRAME_TIME))?
+        std.sys.Stdio.write_out(gfx.Frames.read(.Shown)?)?
+    }
+    0
+}

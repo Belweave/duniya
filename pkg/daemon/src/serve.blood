@@ -1,0 +1,440 @@
+/// The daemon's loop: one thread, one readiness queue, every socket non-blocking. A request
+/// is one line; so is its answer. Commands run one at a time, each in the session its request
+/// names, and nothing a line contains is ever run as a program: a line is parsed as JSON and
+/// its command is looked up in the registry.
+namespace daemon
+
+/// What the port puts up with from one front.
+@derive(Copy)
+pub struct Limits {
+    /// The longest line accepted. A longer one is refused and the connection closed.
+    pub line_bytes: u64 = 1048576,
+    /// How long a line may stay half sent before the connection is closed.
+    pub stall_ms: u64 = 10000,
+    /// How many fronts may be connected at once.
+    pub fronts: u64 = 64,
+}
+
+/// One call, run but not yet stamped: the turn every command had its part in, or a refusal
+/// the front raised before any command ran.
+pub enum Ran {
+    /// `in_session`: whether the command works in the session its caller named, by its definition. One that
+    /// does not, such as the command that makes a session, was not `given` one and its receipt says none.
+    Turn { turn: cmd.Turn, in_session: bool },
+    Refused { command: str, refusal: cmd.Refusal },
+}
+
+/// The moment a call begins, for `Ran.receipt`. Only a front reads the clock: commands do not.
+pub fn begin() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// The receipt of one call, stamped with how long it took since `began`, on which machine,
+/// and which build.
+pub fn Ran.receipt(move ran: daemon.Ran, machine: str, began: u64) -> cmd.Receipt needs { std.sys.Clock } {
+    daemon.Ran.receipt_noting(move ran, machine, began, [])
+}
+
+/// The receipt with what the front itself has to say about the call.
+pub fn Ran.receipt_noting(move ran: daemon.Ran, machine: str, began: u64, move notes: Vec<str>) -> cmd.Receipt needs { std.sys.Clock } {
+    let took_us = (std.sys.Clock.now() - began) / 1000
+    let stamp = cmd.Stamp { took_us, machine: machine.clone(), version: daemon.VERSION, notes }
+    match move ran {
+        .Turn { turn, .. } => cmd.Turn.receipt(move turn, move stamp),
+        .Refused { command, refusal } => cmd.Receipt.new(command, .Refused { refusal }, move stamp),
+    }
+}
+
+/// A refusal the front raised by itself, as a stamped receipt.
+pub fn refused(machine: str, command: str, move refusal: cmd.Refusal) -> cmd.Receipt {
+    cmd.Receipt.new(command, .Refused { refusal }, cmd.Stamp { took_us: 0, machine: machine.clone(), version: daemon.VERSION })
+}
+
+/// Why the loop ended.
+pub enum Ended {
+    Stopped { why: str },
+    Quiet { after_s: u64 },
+    Failed { what: str },
+}
+
+pub fn Ended.words(e: daemon.Ended) -> str {
+    match e {
+        .Stopped { why } => "stopped: $why",
+        .Quiet { after_s } => "ended after $after_s s with no front connected and no call",
+        .Failed { what } => "failed: $what",
+    }
+}
+
+priv const LISTENER: u64 = 9223372036854775808
+
+priv struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    /// When the line now half received began, in milliseconds; 0 with no line pending.
+    since_ms: u64,
+    /// Close once the outbox is written.
+    closing: bool,
+}
+
+priv enum Flow { Moved { n: u64 }, Blocked, Ended, Failed }
+
+priv fn step_of(err: std.sys.IoError) -> Flow {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Flow = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Flow needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Flow = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        _ => try {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+            true
+        } catch { _ => false },
+    }
+}
+
+/// Writes what the outbox holds until it is empty or the socket is full. False when the
+/// connection is done: a write failed, or everything was written and it was closing.
+priv fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Flow = loop (at: u64 = 0) {
+        if at == c.outbox.len() { break .Moved(at) }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    let .Moved(n) = sent else { return false }
+    c.outbox.consume(n)
+    if c.outbox.len() == 0 && c.closing { return false }
+    let interest = if c.outbox.len() > 0 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    watch(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// Answers one request: the whole of what the daemon does with what a front sent. The
+/// session it names must exist, and the command runs with that session as the engine's
+/// current one. What the engine noted about the call (a session made again from its tape,
+/// say) goes into the receipt's stamp.
+priv fn answer_request(
+    move req: daemon.Request,
+    engine: std.sync.Shared<std.sync.Mutex<daemon.State>>,
+    machine: str,
+    fronts: u64,
+    run: (move daemon.Request) -> daemon.Ran,
+) -> daemon.Answer needs { std.sys.Clock } {
+    let session = if req.session.is_empty() { MAIN } else { req.session.clone() }
+    let names = std.sync.Shared.with_mutex(engine) { mut st => st.names() }
+    if !names.contains(session) {
+        // A name that is not written as one is not repeated: it is a caller's text.
+        let shown = if daemon.good_name(session) { "`$session`" } else { "that (and it is not written as a session's name is)" }
+        let next = if daemon.good_name(session) { "session-new $session" } else { "session-list" }
+        return daemon.Answer.of(daemon.refused(machine, req.command,
+            daemon.refusal(.NoSession, "no session is called $shown; there are ${std.text.join(names, ", ")}", next)))
+    }
+    let now = now_ms()
+    std.sync.Shared.with_mutex(engine) { mut st => st.enter(session, now, fronts) }
+    let began = daemon.begin()
+    let ran = run(move req)
+    let notes = std.sync.Shared.with_mutex(engine) { mut st => st.take_notes() }
+    // The session is said back in `given`: a call that named none was answered in `main`.
+    let in_session = ran is .Turn { in_session: true, .. }
+    let receipt = daemon.Ran.receipt_noting(move ran, machine, began, move notes)
+    daemon.Answer.of(if in_session { receipt.given_also("session", cmd.Value.from_text(session)) } else { receipt })
+}
+
+priv fn not_a_request(machine: str, what: str) -> daemon.Answer {
+    daemon.Answer.of(daemon.refused(machine, "request",
+        daemon.refusal(.BadRequest, what, "send one line: {\"session\":\"main\",\"command\":\"status\",\"words\":[]}")))
+}
+
+/// Answers one line. The line is read as one request; nothing it contains is run as a program.
+pub fn answer_line(
+    line: [u8],
+    engine: std.sync.Shared<std.sync.Mutex<daemon.State>>,
+    machine: str,
+    fronts: u64,
+    run: (move daemon.Request) -> daemon.Ran,
+) -> daemon.Answer needs { std.sys.Clock } {
+    match daemon.Request.from_line(line) {
+        .Ok(req) => answer_request(move req, engine, machine, fronts, run),
+        .Err(what) => not_a_request(machine, what),
+    }
+}
+
+/// The daemon's port while it is served: the readiness queue and every front connected. It
+/// lives from `open` to `close`; `run` may leave it and come back (see `Went.Paused`).
+pub struct Serving {
+    priv port: daemon.Port,
+    priv poll: std.sys.Poller,
+    priv conns: Map<i32, Conn>,
+    priv ready: Vec<std.sys.PollEvent>,
+    priv last_ms: u64,
+    priv machine: str,
+    priv quiet_ms: u64,
+    priv limits: daemon.Limits,
+}
+
+/// How `Serving.run` came back.
+pub enum Went {
+    /// The daemon is over.
+    Ended { ended: daemon.Ended },
+    /// A request arrived that `pause` asked to wait for. It was not run and is still in its
+    /// front's line: the next `run` answers it first. The program's `main` uses this to make
+    /// the graphics device when the first `look` arrives, and not before.
+    Paused,
+}
+
+/// Opens the readiness queue on the port. On a failure the port is let go and the reason answered.
+pub fn Serving.open(move port: daemon.Port, engine: std.sync.Shared<std.sync.Mutex<daemon.State>>, limits: daemon.Limits) -> Result<daemon.Serving, daemon.Ended> needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let listener = port.listener()
+    let machine = std.sync.Shared.with_mutex(engine) { mut st => st.machine() }
+    let quiet_ms = std.sync.Shared.with_mutex(engine) { mut st => st.quiet_s() } * 1000
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poll = match move opened {
+        .Ok(p) => p,
+        .Err(e) => {
+            daemon.Port.close(move port)
+            return .Err(.Failed { what: "no readiness queue: ${e.kind}" })
+        },
+    }
+    if !watch(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        daemon.Port.close(move port)
+        return .Err(.Failed { what: "the listener cannot be watched" })
+    }
+    .Ok(daemon.Serving {
+        port, poll, conns: Map.new(), ready: Vec.with_capacity(std.sys.POLL_BATCH), last_ms: now_ms(),
+        machine, quiet_ms, limits,
+    })
+}
+
+/// Answers every whole line a front has sent. True when a request was met that `pause` asks
+/// to wait for: it and what follows it stay in the inbox.
+priv fn answer_inbox(
+    mut conn: Conn,
+    engine: std.sync.Shared<std.sync.Mutex<daemon.State>>,
+    machine: str,
+    fronts: u64,
+    limits: daemon.Limits,
+    now: u64,
+    run: (move daemon.Request) -> daemon.Ran,
+    pause: (daemon.Request) -> bool,
+) -> bool needs { std.sys.Clock } {
+    let n = conn.inbox.len()
+    let paused = false
+    let rest = loop (at: u64 = 0) {
+        let nl = std.bytes.find_byte(conn.inbox, at, n, '\n')
+        if nl == n { break at }
+        let answer = match daemon.Request.from_line(conn.inbox.view_range(at, nl)) {
+            .Ok(req) => {
+                if pause(req) {
+                    paused = true
+                    break at
+                }
+                answer_request(move req, engine, machine, fronts, run)
+            },
+            .Err(what) => not_a_request(machine, what),
+        }
+        conn.outbox.push_str(answer.to_line())
+        conn.outbox.push_byte('\n')
+        continue(nl + 1)
+    }
+    conn.inbox.consume(rest)
+    if paused { return true }
+    if conn.inbox.len() > limits.line_bytes {
+        let refusal = daemon.refusal(.LineTooLong, "a line of more than ${limits.line_bytes} bytes was sent with no end in sight", "send one request on one line")
+        conn.outbox.push_str(daemon.Answer.of(daemon.refused(machine, "request", move refusal)).to_line())
+        conn.outbox.push_byte('\n')
+        conn.inbox.clear()
+        conn.closing = true
+    }
+    conn.since_ms = if conn.inbox.len() == 0 { 0 } else if conn.since_ms == 0 { now } else { conn.since_ms }
+    false
+}
+
+/// Serves the port until the daemon is asked to stop, has been quiet for its stated time with
+/// no front connected, or meets a request that `pause` asks to wait for. `run` runs one
+/// request's command; the session it is for is the engine's current one while it runs.
+pub fn Serving.run(
+    mut s: daemon.Serving,
+    engine: std.sync.Shared<std.sync.Mutex<daemon.State>>,
+    run: (move daemon.Request) -> daemon.Ran,
+    pause: (daemon.Request) -> bool,
+) -> daemon.Went needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let listener = s.port.listener()
+    // Lines that waited while `run` was away are answered first: no readiness event comes for them.
+    for fd in s.conns.keys() {
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        let conn = c
+        let paused = answer_inbox(mut conn, engine, s.machine, s.conns.len() + 1, s.limits, now_ms(), run, pause)
+        let open = flush(mut s.poll, fd, mut conn)
+        if open || paused {
+            s.conns.insert(fd, move conn)
+        } else {
+            std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+            close_fd(fd)
+        }
+        if paused { return .Paused }
+    }
+    loop {
+        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(200000000))
+        if waited is .Err(e) { return .Ended { ended: .Failed { what: "waiting on the port failed: ${e.kind}" } } }
+        let pausing = false
+        for i in 0..s.ready.len() {
+            let ev = s.ready[i]
+            if ev.token.raw == LISTENER {
+                // Accept until the backlog is empty.
+                loop {
+                    let l = std.os.from_raw(listener)
+                    let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { _ => .None }
+                    let _ = std.os.into_raw(move l)
+                    let .Some(client) = move next else { break }
+                    let fd = std.os.into_raw(move client)
+                    if s.conns.len() >= s.limits.fronts || !watch(mut s.poll, fd, fd.to_u64() + 1, std.sys.Interest.of(.Readable)) {
+                        close_fd(fd)
+                        continue
+                    }
+                    s.conns.insert(fd, Conn { inbox: std.bytes.Bytes.with_capacity(4096), outbox: std.bytes.Bytes.with_capacity(4096), since_ms: 0, closing: false })
+                    continue
+                }
+                continue
+            }
+            let fd = (ev.token.raw - 1).to_i32()
+            let .Some(c) = s.conns.remove(fd) else { continue }
+            let conn = c
+            let paused = false
+            let open = if ev.writable && !ev.readable {
+                !(ev.hangup || ev.error) && flush(mut s.poll, fd, mut conn)
+            } else {
+                match read_some(fd, mut conn.inbox) {
+                    .Moved(_) if conn.closing => {
+                        // It was refused and is being let go: what it still sends is not read as requests.
+                        conn.inbox.clear()
+                        flush(mut s.poll, fd, mut conn)
+                    },
+                    .Moved(_) => {
+                        s.last_ms = now_ms()
+                        // Once a request waits, the lines of the other fronts wait behind it, in their inboxes.
+                        if !pausing { paused = answer_inbox(mut conn, engine, s.machine, s.conns.len() + 1, s.limits, s.last_ms, run, pause) }
+                        flush(mut s.poll, fd, mut conn) || paused
+                    },
+                    .Blocked => true,
+                    _ => false,
+                }
+            }
+            if paused { pausing = true }
+            if open {
+                s.conns.insert(fd, move conn)
+            } else {
+                std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+                close_fd(fd)
+            }
+        }
+        if pausing { return .Paused }
+        let asked = std.sync.Shared.with_mutex(engine) { mut st => st.stop_asked() }
+        if asked is .Some(why) { return .Ended { ended: .Stopped { why } } }
+        let now = now_ms()
+        // A front that sent half a line and went silent is let go; the rest are not held up by it.
+        for fd in s.conns.keys() {
+            let stalled = match s.conns.get_view(fd) {
+                .Some(c) => c.since_ms != 0 && now - c.since_ms > s.limits.stall_ms,
+                .None => false,
+            }
+            if stalled {
+                let _ = s.conns.remove(fd)
+                std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+                close_fd(fd)
+            }
+        }
+        if s.conns.len() > 0 { s.last_ms = now }
+        if now - s.last_ms > s.quiet_ms { return .Ended { ended: .Quiet { after_s: s.quiet_ms / 1000 } } }
+        continue
+    }
+}
+
+/// Lets the last answers out, for at most a second, closes everything, and writes the tape
+/// of each session that holds a world under `.duniya/sessions/` before it lets go of the
+/// port. Answers what it kept, in words.
+pub fn Serving.close(move s: daemon.Serving, engine: std.sync.Shared<std.sync.Mutex<daemon.State>>) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let daemon.Serving { port, poll: queue, conns: held, ready: events, .. } = move s
+    let poll = queue
+    let conns = held
+    let ready = events
+    for _ in 0..10 {
+        let pending = false
+        for fd in conns.keys() {
+            let .Some(c) = conns.remove(fd) else { continue }
+            let conn = c
+            conn.closing = true
+            if flush(mut poll, fd, mut conn) {
+                pending = true
+                conns.insert(fd, move conn)
+            } else {
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                close_fd(fd)
+            }
+        }
+        if !pending { break }
+        let _ = try std.sys.Poll.wait(mut poll, mut ready, .Some(100000000))
+    }
+    for fd in conns.keys() { close_fd(fd) }
+    std.sys.Poll.close(mut poll) ?? ()
+    // The sessions are written while the lock is still held, so that the next daemon finds them whole.
+    let kept = std.sync.Shared.with_mutex(engine) { mut st => st.keep() }
+    let said = daemon.write_sessions(port.paths(), kept)
+    daemon.Port.close(move port)
+    said
+}
+
+/// Serves the port from its opening to its end, with no pause: what a daemon that never
+/// leaves its loop does, and what the tests drive.
+pub fn serve(
+    move port: daemon.Port,
+    engine: std.sync.Shared<std.sync.Mutex<daemon.State>>,
+    limits: daemon.Limits,
+    run: (move daemon.Request) -> daemon.Ran,
+) -> (daemon.Ended, str) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let serving = match daemon.Serving.open(move port, engine, limits) {
+        .Ok(s) => s,
+        .Err(ended) => return (ended, ""),
+    }
+    let ended = loop {
+        let went = serving.run(engine, run) { _ => false }
+        match move went {
+            .Ended { ended } => break ended,
+            .Paused => continue,
+        }
+    }
+    let said = daemon.Serving.close(move serving, engine)
+    (ended, said)
+}

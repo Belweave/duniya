@@ -1,0 +1,130 @@
+/// Tests of the gamepad. The last two go through Apple's own framework with a controller that is made in memory
+/// (`controllerWithExtendedGamepad`), so they need no pad and shake nothing; elsewhere they hold the answer "no gamepad here".
+namespace host
+
+fn near(a: f32, b: f32) -> bool { a - b < 0.0001 && b - a < 0.0001 }
+
+test "a stick in its dead zone is at rest, and grows from nothing at the zone's edge" {
+    let feel = Feel { dead: 0.2, full: 0.9 }
+    assert Stick { x: 0.14, y: -0.14 }.shaped(feel) == Stick {}
+    let just = Stick { x: 0.201, y: 0.0 }.shaped(feel)
+    assert just.x > 0.0 && just.x < 0.01
+    assert near(Stick { x: 0.0, y: -0.9 }.shaped(feel).y, -1.0)
+    assert near(Stick { x: 0.55, y: 0.0 }.shaped(feel).x, 0.5)
+    // Not a number is the middle.
+    let nothing: f32 = 0.0
+    assert Stick { x: nothing / nothing, y: 1.0 }.shaped(feel) == Stick {}
+}
+
+test "a shaped stick keeps its direction and is never longer than one" {
+    let s = Stick { x: 0.3, y: 0.4 }.shaped(Feel { dead: 0.1, full: 1.0, bend: 1.0 })
+    assert near(s.x / s.y, 0.75) && s.y < 0.4
+    let corner = Stick { x: 1.0, y: 1.0 }.shaped(Feel {})
+    assert near(corner.x * corner.x + corner.y * corner.y, 1.0) && near(corner.x, corner.y)
+}
+
+test "the bend moves the response and not its two ends" {
+    let (even, bent) = (Feel { dead: 0.0, full: 1.0 }, Feel { dead: 0.0, full: 1.0, bend: 1.0 })
+    assert near(Stick { x: 0.5, y: 0.0 }.shaped(even).x, 0.5) && near(Stick { x: 0.5, y: 0.0 }.shaped(bent).x, 0.125)
+    assert near(Stick { x: 1.0, y: 0.0 }.shaped(bent).x, 1.0)
+}
+
+test "a stick and a trigger are rounded to whole numbers, the same both ways" {
+    assert rounded(1.0) == 127 && rounded(-1.0) == -127 && rounded(0.0) == 0 && rounded(7.0) == 127
+    assert rounded(0.5) == 64 && rounded(-0.5) == -64
+    assert rounded_trigger(1.0) == 255 && rounded_trigger(-1.0) == 0 && rounded_trigger(0.5) == 128
+}
+
+test "every button of a pad has a bit and a word of its own" {
+    let (bits, words): (u16, Set<str>) = (0, Set.new())
+    for b in PAD_BUTTONS {
+        assert b.bit() != 0 && bits & b.bit() == 0
+        bits = bits | b.bit()
+        assert words.insert(b.word())
+    }
+    assert bits == 16383
+}
+
+test "a script says what the pad does, look by look, and a pad pulled out holds nothing" {
+    let s = PadScript.parse("# a walk\n2\n3 left=0,1 rt=0.5 south l1   # go\n\n1 gone\n")?
+    assert s.len() == 6
+    assert s.at(0) == PadState { there: true } && s.at(1) == s.at(0)
+    assert s.at(2).left.y == 1.0 && s.at(4).right_trigger == 0.5 && s.at(4).buttons == PadButton.South.bit() | PadButton.LeftShoulder.bit()
+    assert s.at(4).is_down(.South) && !s.at(4).is_down(.East)
+    assert s.at(5) == PadState {} && s.at(99) == PadState { there: true }
+    assert pad_change(s.at(4), s.at(5)) is .Unplugged && pad_change(s.at(5), s.at(6)) is .Plugged && pad_change(s.at(0), s.at(4)) is .Same
+}
+
+test "a script that says something else is refused by its line" {
+    for (text, line) in [("1\n2 left=0,2", 2u64), ("x", 1), ("1 jump", 1), ("1 left=3", 1), ("\n\n5 up nose=1", 3)] {
+        match try { PadScript.parse(text)? } {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.line == line,
+        }
+    }
+}
+
+fn message(g: Gamepads, to: u64, name: std.ffi.CStr, x: f32) needs { PadSystem } { PadSystem.set_f32(g.send, to, PadSystem.look_up(g.register, name), x) }
+
+test "the system's own pad is read right: each stick, trigger and button is the one it says" {
+    provide { std.Unsafe } { provide { PadSystem } {
+        let g = Gamepads.open()
+        if !(std.os.target() is std.os.Os.MacOs) {
+            assert g.why().starts_with("no gamepad here") && g.read() == PadState {}
+            return
+        }
+        assert g.why().is_empty()
+        let made = g.get(g.class(c"GCController"), c"controllerWithExtendedGamepad")
+        let pad = g.get(made, c"extendedGamepad")
+        assert pad != 0
+        assert g.state_of(made) == PadState { there: true }
+        PadSystem.set_two_f32(g.send, g.get(pad, c"leftThumbstick"), PadSystem.look_up(g.register, c"setValueForXAxis:yAxis:"), 0.5, -0.25)
+        PadSystem.set_two_f32(g.send, g.get(pad, c"rightThumbstick"), PadSystem.look_up(g.register, c"setValueForXAxis:yAxis:"), -1.0, 0.75)
+        message(g, g.get(pad, c"leftTrigger"), c"setValue:", 0.25)
+        message(g, g.get(pad, c"rightTrigger"), c"setValue:", 1.0)
+        let p = g.state_of(made)
+        assert p.left == Stick { x: 0.5, y: -0.25 } && p.right == Stick { x: -1.0, y: 0.75 }
+        assert p.left_trigger == 0.25 && p.right_trigger == 1.0 && p.buttons == 0
+        // One button at a time, by the name Apple gives it.
+        for (name, b) in [(c"buttonA", PadButton.South), (c"buttonB", .East), (c"buttonX", .West), (c"buttonY", .North), (c"leftShoulder", .LeftShoulder), (c"rightShoulder", .RightShoulder),
+            (c"leftThumbstickButton", .LeftStick), (c"rightThumbstickButton", .RightStick), (c"buttonMenu", .Menu), (c"buttonOptions", .Options)] {
+            message(g, g.get(pad, name), c"setValue:", 1.0)
+            assert g.state_of(made).buttons == b.bit()
+            message(g, g.get(pad, name), c"setValue:", 0.0)
+        }
+        for (x, y, b) in [(0.0f32, 1.0f32, PadButton.Up), (0.0, -1.0, .Down), (-1.0, 0.0, .Left), (1.0, 0.0, .Right)] {
+            PadSystem.set_two_f32(g.send, g.get(pad, c"dpad"), PadSystem.look_up(g.register, c"setValueForXAxis:yAxis:"), x, y)
+            assert g.state_of(made).buttons == b.bit()
+        }
+    } }
+}
+
+test "a rumble's pattern is one the system takes, and with no pad to shake the answer is no" {
+    provide { std.Unsafe } { provide { PadSystem } {
+        let g = Gamepads.open()
+        assert !g.shake(Rumble { strong: 0.0, weak: 0.0, seconds: 1.0 })
+        if g.send == 0 { return }
+        let pool = PadSystem.plain(g.push_pool)
+        let pattern = g.pattern(Rumble { strong: 0.5, weak: 0.25, seconds: 0.5 })
+        assert pattern != 0
+        // It lasts as long as it was asked to: the numbers arrived.
+        assert PadSystem.get_f64(g.send, pattern, PadSystem.look_up(g.register, c"duration")) == 0.5
+        PadSystem.drop_pool(g.pop_pool, pool)
+    } }
+}
+
+test "the loop hands the caller the pad, and says when it comes and goes" {
+    provide { gfx.Gpu.TestBox } {
+        let l = Loop.new(SMALL, .None)
+        let s = PadScript.parse("1 gone\n1 south\n1\n1 gone")?
+        let seen: Vec<(bool, u16, PadChange)> = []
+        for i in 0..4u64 {
+            l.take_pad(s.at(i))
+            let _ = l.turn { (mut f: Frame) -> Next => {
+                seen.push((f.pad.there, f.pad.buttons, f.pad_change))
+                Next.Show(thing(1))
+            } }?
+        }
+        assert seen == [(false, 0u16, PadChange.Same), (true, 1, .Plugged), (true, 0, .Same), (false, 0, .Unplugged)]
+    }
+}

@@ -1,0 +1,263 @@
+/// THE physics service (D-126): the host's world as a game may see it and move it. The bodies
+/// of the physics world, its walkers and its water, what happened in a tick, the world's tick,
+/// and chance from the world's generator, so that a game's chance is on the tape.
+///
+/// **A game's numbers.** How a walker walks, what depths of water it knows, what a fluid does:
+/// the engine has no opinion on them. A game sets them here (`set_gait`, `set_pace`, `set_depth`,
+/// `set_fluid`), and they lie in the world's state from then on, in its hash and in every
+/// snapshot. A game that sets them in the first system of every tick can be swapped for one with
+/// other numbers: those hold from its first tick, and going back to before it brings the old ones back.
+///
+/// Written once, here; `@derive(api.Port)` writes both sides of
+/// the line from it.
+///
+/// Nothing here can fail. A body is a number the host gave out (`World.body`); a number that
+/// names no body, because it was never given out or because the body is gone, is answered by
+/// a value that says so: `known: false`, or `false` for a push that was not made.
+///
+/// A game can make bodies and take them away again (`make_ball`, `remove`), up to a ceiling the host sets. The bodies of
+/// the level are not its to take away: a level that lost one would be another level, to the tape and to every tool that knows
+/// its things by name. A game that wants one out of the way can make it kinematic and send it off.
+namespace api
+
+/// Three floats. Metres, metres a second, or kilogram metres a second, as the operation says.
+@repr(C) @derive(Copy, api.Flat)
+pub struct V3 { x: f32, y: f32, z: f32 }
+
+/// The number that names no body. A host never gives it out.
+pub const NO_BODY: u64 = 0
+
+/// A rotation.
+@repr(C) @derive(Copy, api.Flat)
+pub struct Q4 { x: f32, y: f32, z: f32, w: f32 }
+
+/// Three floats read from a body. With `known` false the number named no body and `v` is zeros.
+@derive(Copy, api.Flat)
+pub struct Reading { known: bool, v: V3 }
+
+/// A body's mass in kilograms; 0 for a body that never moves. `known` as in `Reading`.
+@derive(Copy, api.Flat)
+pub struct Mass { known: bool, kg: f32 }
+
+/// What a body is, for `set_kind`: it never moves; it goes where it is told; it is loose.
+pub const FIXED: u32 = 0
+pub const KINEMATIC: u32 = 1
+pub const LOOSE: u32 = 2
+
+/// What an `Event` is of. The fields that each uses are said here; the others are zero.
+pub const NOTHING: u32 = 0
+/// Two bodies touched that did not touch before: `a` and `b`, the lower first; where, the normal
+/// from `a` to `b`, the speed they closed at and the impulse they gave one another.
+pub const MET: u32 = 1
+/// Two that touched already hit one another again, fast. The same fields.
+pub const MET_AGAIN: u32 = 2
+/// `b` came into the sensor on `a`, or went out of it.
+pub const CAME_IN: u32 = 3
+pub const WENT_OUT: u32 = 4
+/// `walker` came down on `a` at `speed`.
+pub const LANDED: u32 = 5
+/// `walker` has no ground any more.
+pub const LEFT: u32 = 6
+/// `walker` went from depth `was` to depth `now`, with `speed` metres of water over its feet.
+pub const CHANGED_DEPTH: u32 = 7
+/// `walker` is in the sensor on `a`; told in every tick it is.
+pub const IS_IN: u32 = 8
+
+/// One thing that happened in the physics of this tick. A body of it may be one the host lets no
+/// game name, as a floor: its number can be compared, and every operation says it knows no such body.
+@derive(Copy, api.Flat)
+pub struct Event { kind: u32, a: u64, b: u64, walker: u32, point: V3, normal: V3, speed: f32, impulse: f32, was: u32, now: u32 }
+
+/// A walker as it stands. `ground` is the body under it, or `NO_BODY`. `velocity` is counted from
+/// the ground while it is on it. `depth` is which of its depths it is in, counted from 1; 0 is none.
+@derive(Copy, api.Flat)
+pub struct Walker { known: bool, at: V3, velocity: V3, facing: f32, ground: u64, water: f32, depth: u32 }
+
+/// How a walker goes over the world: `phys.Gait`, whose words these are.
+@derive(Copy, api.Flat)
+pub struct Gait {
+    /// The highest edge it steps up, and the deepest it steps down with its feet on it, in metres.
+    step_up: f32 = 0.35, step_down: f32 = 0.35,
+    /// The steepest ground it stands on, in radians, and how near an edge it still stands, as a part of its radius.
+    slope: f32 = 0.785, perch: f32 = 0.6,
+    /// The friction it has on what is steeper; how fast it falls, in metres a second a second; its kilograms, for what it pushes.
+    slide_friction: f32 = 0.2, gravity: f32 = 10.0, mass: f32 = 80.0,
+    steps_on_loose: bool = false,
+    /// Whether it takes its ground's velocity along when it leaves it.
+    keeps_ground_velocity: bool = true,
+    /// The layers that stop it.
+    stops_at: u32 = 0xFFFF_FFFF,
+}
+
+/// How fast a walker walks: the words of `sim.WalkerDef`.
+@derive(Copy, api.Flat)
+pub struct Pace {
+    speed: f32 = 5.0, ground_accel: f32 = 10.0, air_accel: f32 = 1.5, friction: f32 = 6.0, stop_speed: f32 = 1.5, jump_speed: f32 = 5.5,
+}
+
+/// The first sixteen bytes of a name, as numbers.
+@derive(Copy, api.Flat)
+pub struct Name { first: u64 = 0, last: u64 = 0 }
+
+pub fn name_of(text: str) -> Name {
+    let b: [u8] = text
+    let n = Name {}
+    for i in 0..b.len {
+        if i < 8 { n.first = n.first | (b[i].to_u64() << (8 * i)) }
+        else if i < 16 { n.last = n.last | (b[i].to_u64() << (8 * (i - 8))) }
+    }
+    n
+}
+
+/// One depth of water a walker knows. `from`: metres of water over its feet at which it comes into
+/// it. `back`: how much less there has to be for it to go out again. The rest is what is left of
+/// its speed, of how fast it gets to it, and of its jump.
+@derive(Copy, api.Flat)
+pub struct Depth { name: Name = Name {}, from: f32 = 0.0, back: f32 = 0.0, speed: f32 = 1.0, accel: f32 = 1.0, jump: f32 = 1.0 }
+
+/// The surface of a box of water: where it is and where it goes to.
+@derive(Copy, api.Flat)
+pub struct Water { known: bool, level: f32, to: f32, moving: bool }
+
+/// What water does to what is in it: `phys.Fluid`, whose words these are.
+@derive(Copy, api.Flat)
+pub struct Fluid { density: f32 = 1000.0, flow: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }, linear_drag: f32 = 2.0, angular_drag: f32 = 1.0 }
+
+/// The player's hands in this tick, as the tape has them. Sticks are from -1 to 1, right and up positive; triggers from 0
+/// to 1; `yaw` and `pitch` are where the camera looks, in radians (0 is +z, as a walker's facing; up is positive).
+/// `known` is false, and all but the move and `jump` at rest, when the host gives a walker's input only. Which bit of `buttons`
+/// is which button is the host's to say. What changed since the last tick a game finds by keeping the last.
+@derive(Copy, api.Flat)
+pub struct Controls { known: bool, move_x: f32, move_y: f32, look_x: f32, look_y: f32, left: f32, right: f32, yaw: f32, pitch: f32, buttons: u32, jump: bool }
+
+/// Which shapes a question is about: `phys.Asking`, whose words these are.
+@derive(Copy, api.Flat)
+pub struct Asking { layers: u32 = 0xFFFF_FFFF, but: u64 = 0, loose: bool = true }
+
+/// Where a ray or a ball met something. `part` is how much of the way was gone, from 0 to 1; with `known` false it met
+/// nothing and went all the way. `body` may be one the host lets no game name, as in `Event`.
+@derive(Copy, api.Flat)
+pub struct Hit { known: bool, body: u64, point: V3, normal: V3, part: f32 }
+
+/// What a body that a game makes is made of, and what it has to do with others: `phys.Material`'s words. `kind` is `LOOSE`,
+/// `KINEMATIC` or `FIXED`. It is in `layers`, and collides with what is in `hits` when that collides with it too.
+@derive(Copy, api.Flat)
+pub struct Stuff {
+    kind: u32 = 2,
+    /// Kilograms a cubic metre: `density_of` gives it from a mass.
+    density: f32 = 1000.0, friction: f32 = 0.6,
+    /// How much of the speed a bounce gives back: 0 none, 1 all.
+    restitution: f32 = 0.0,
+    layers: u32 = 0xFFFF_FFFF, hits: u32 = 0xFFFF_FFFF,
+}
+
+/// The turn of a body that is not turned.
+pub const UPRIGHT: Q4 = Q4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+/// The density that gives `kg` to a body of so many cubic metres.
+pub fn density_of(kg: f32, cubic_metres: f32) -> f32 { kg / cubic_metres }
+/// How many cubic metres a box, a ball and a capsule are, by the sizes `make_box`, `make_ball` and `make_capsule` take.
+pub fn box_volume(half: V3) -> f32 { 8.0 * half.x * half.y * half.z }
+pub fn ball_volume(radius: f32) -> f32 { 4.1887902 * radius * radius * radius }
+pub fn capsule_volume(half_height: f32, radius: f32) -> f32 { 6.2831853 * half_height * radius * radius + ball_volume(radius) }
+
+/// `Made.refused`: it was made; there are as many made bodies as the host allows; no body can be so. The last is a size
+/// under 5 mm or over a kilometre, a float that is not finite, a turn that is no unit quaternion, a density that is
+/// negative or over 500,000, a loose body with no density, a friction below 0, a restitution not from 0 to 1.
+pub const MADE: u32 = 0
+pub const NO_ROOM: u32 = 1
+pub const NOT_A_BODY: u32 = 2
+
+/// What came of making a body: its number, or `NO_BODY` and why.
+@derive(Copy, api.Flat)
+pub struct Made { body: u64, refused: u32 }
+
+@derive(api.Port)
+pub service World {
+    /// How many bodies the host lets a game name.
+    fn bodies() -> u32
+    /// The number of the body at `place`, from 0 to `bodies() - 1`; `NO_BODY` past the end.
+    /// The number stays good for as long as the body lives, also across a snapshot and a swap.
+    fn body(place: u32) -> u64
+    /// Where the body's origin is.
+    fn position(body: u64) -> Reading
+    /// How fast it moves, in metres a second.
+    fn velocity(body: u64) -> Reading
+    fn mass(body: u64) -> Mass
+    /// An impulse through the centre of mass, in kilogram metres a second. False, and nothing
+    /// done, when the number names no body or a float of the impulse is not finite.
+    fn push(body: u64, impulse: V3) -> bool
+    /// An impulse that only turns the body. False as for `push`.
+    fn twist(body: u64, impulse: V3) -> bool
+    /// The tick being made: 1 in the first game phase of a world.
+    fn tick() -> u64
+    /// The next number of the world's chance generator: the only chance a game may use.
+    fn draw() -> u64
+
+    /// How many things happened in this tick's physics: for the second call of a tick. The first
+    /// call finds none.
+    fn events() -> u32
+    /// The one at `place`: contacts first, then what sensors tell, then what walkers did; the
+    /// same order on every machine. Past the end its `kind` is `NOTHING`.
+    fn event(place: u32) -> Event
+    /// How many more there were that had no room.
+    fn events_missed() -> u32
+    /// Has the contacts of a body told, or not, for what comes near it from now on. False when the
+    /// number names no body.
+    fn tell(body: u64, on: bool) -> bool
+    /// Sends a kinematic body to a place: it is there after this tick's physics, pushing what is in
+    /// its way and taking along who stands on it. Call it in every tick of the way. False, and
+    /// nothing done, when it is no kinematic body, or a float is not finite.
+    fn set_target(body: u64, at: V3, turn: Q4) -> bool
+    /// Makes a body `FIXED`, `KINEMATIC` or `LOOSE`. False when it cannot be that.
+    fn set_kind(body: u64, kind: u32) -> bool
+
+    fn walkers() -> u32
+    fn walker(place: u32) -> Walker
+    /// The three below answer false, and do nothing, for no walker or a float that is not finite.
+    fn set_gait(walker: u32, gait: Gait) -> bool
+    fn set_pace(walker: u32, pace: Pace) -> bool
+    /// Makes `depth` the walker's depth at `place`, from 0, and forgets those after it: set them
+    /// from the shallowest on. False also when there is a gap before it, when it is no deeper than
+    /// the one before, or past the sixth.
+    fn set_depth(walker: u32, place: u32, depth: Depth) -> bool
+    /// The walker knows no depths any more.
+    fn forget_depths(walker: u32) -> bool
+
+    /// How many boxes of water there are, and the surface of one.
+    fn waters() -> u32
+    fn water(place: u32) -> Water
+    fn set_fluid(place: u32, fluid: Fluid) -> bool
+    /// The surface goes to `to` in the next `ticks` ticks: evenly, or slowly at both ends. With 1 tick
+    /// it is there in this one: a game with a rule of its own calls it so every tick.
+    fn move_level(place: u32, to: f32, ticks: u64, smooth: bool) -> bool
+
+    /// The player's input in this tick.
+    fn controls() -> Controls
+    /// What a walker wants in this tick, in place of what the input made of it: to go along `wish` (its length does not count,
+    /// and its height is left out; zero is to stand) at `part` of its speed, from 0 to 1, and whether to jump. It holds until the next
+    /// tick's input for the player's walker, and until it is called again for others. False as for `set_pace`.
+    fn steer(walker: u32, wish: V3, part: f32, jump: bool) -> bool
+    /// Turns a walker to face `facing`, in radians: 0 is +z. False as for `set_pace`.
+    fn face(walker: u32, facing: f32) -> bool
+    /// The first thing a ray from `from` along `along` meets, but for shapes it begins in.
+    fn ray(from: V3, along: V3, who: Asking) -> Hit
+    /// The first thing a ball meets when its middle goes from `from` along `along`. One that begins in something has met it at 0.
+    fn ball(from: V3, radius: f32, along: V3, who: Asking) -> Hit
+
+    /// Makes a body that is there from now on: a box from half its widths, a ball, a capsule along its own y (`half_height` is
+    /// half of its straight part). It is at rest; `set_velocity` moves it. It lies in the world's state, so a rewind takes it
+    /// away or brings it back, and it outlives a swap. Its number is good while it lives, is known by every call that takes a
+    /// body, and is never given to another. `bodies` and `body` do not list it: keep the number.
+    /// The world keeps every size of box it has seen, so make them in a few sizes.
+    fn make_box(half: V3, at: V3, turn: Q4, stuff: Stuff) -> Made
+    fn make_ball(radius: f32, at: V3, stuff: Stuff) -> Made
+    fn make_capsule(half_height: f32, radius: f32, at: V3, turn: Q4, stuff: Stuff) -> Made
+    /// How many more may be made before the answer is `NO_ROOM`.
+    fn room() -> u32
+    /// Takes away a body that the game made. False, and nothing done, for a body of the level, and for a number that names none.
+    fn remove(body: u64) -> bool
+    /// How fast a loose or kinematic body goes, in metres a second, and turns, in radians a second, from now on. False, and
+    /// nothing done, for a fixed one, a number that names none and a float that is not finite.
+    fn set_velocity(body: u64, velocity: V3, spin: V3) -> bool
+}

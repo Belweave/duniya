@@ -1,0 +1,82 @@
+/// Tests of quitting and of the menu. They go through AppKit itself, with a program that has no window and never shows one: its
+/// menu is asked with key events that are made here, and the quit event of the Dock is made and handed to the system's own
+/// dispatcher. Elsewhere there is nothing to hold but that there is no note.
+namespace host
+
+extern service MadeEvents {
+    @indirect fn key(f: u64, to: u64, selector: u64, kind: u64, x: f64, y: f64, flags: u64, at: f64, window: i64, context: u64, letters: u64, plain: u64, again: bool, code: u16) -> u64
+    @indirect fn event(f: u64, to: u64, selector: u64, class: u32, id: u32, target: u64, reply: i16, transaction: i32) -> u64
+    @indirect fn dispatch(f: u64, to: u64, selector: u64, event: u64, reply: u64, more: u64) -> i16
+}
+
+/// A key that goes down (10) or comes up (11), as the system would tell of it.
+fn key_event(m: AppMenu, kind: u64, letter: std.ffi.CStr, code: u16, flags: u64) -> u64 needs { MenuSystem, MadeEvents } {
+    MadeEvents.key(m.send, m.class(c"NSEvent"), m.selector(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"), kind, 0.0, 0.0, flags, 0.0, 0, 0, m.words(letter), m.words(letter), false, code)
+}
+
+/// The program's menu with AppKit there and no window, or `.None` where there is no AppKit.
+fn menu() -> Option<AppMenu> needs { MenuSystem } {
+    if std.os.target() is std.os.Os.MacOs {
+        let _ = MenuSystem.open_library(c"/System/Library/Frameworks/AppKit.framework/AppKit", 2)
+        let m = AppMenu.open()
+        assert m.delegate != 0
+        return .Some(m)
+    }
+    assert AppMenu.open().next() is .None
+    .None
+}
+
+test "Command-Q asks the program to quit once, and the window never hears of a Q" {
+    provide { std.Unsafe } { provide { MenuSystem, MadeEvents, host.bgpu_window.AppKit } {
+        let .Some(m) = menu() else { return }
+        assert m.next() is .None
+        assert host.bgpu_window.heard_of(m.library, key_event(m, 10, c"q", 12, COMMAND)) == 0
+        assert m.next() == .Some(Event.CloseAsked)
+        assert m.next() is .None
+        // With no Command it is a key of the game, and so is every key that comes up: none is left held.
+        assert host.bgpu_window.heard_of(m.library, key_event(m, 10, c"q", 12, 0)) == 1
+        assert host.bgpu_window.heard_of(m.library, key_event(m, 11, c"q", 12, COMMAND)) == 1
+        // Another key with Command is nothing to the game either, and quits nothing.
+        assert host.bgpu_window.heard_of(m.library, key_event(m, 10, c"w", 13, COMMAND)) == 0
+        assert m.next() is .None
+    } }
+}
+
+test "the quit event of the Dock and of a log-out is taken with no error, and the program is asked to quit" {
+    provide { std.Unsafe } { provide { MenuSystem, MadeEvents } {
+        let .Some(m) = menu() else { return }
+        let make = m.selector(c"appleEventWithEventClass:eventID:targetDescriptor:returnID:transactionID:")
+        let class = m.class(c"NSAppleEventDescriptor")
+        let event = MadeEvents.event(m.send, class, make, CORE_EVENT, QUIT_EVENT, 0, -1, 0)
+        let reply = MadeEvents.event(m.send, class, make, CORE_EVENT, 0x616E_7372, 0, -1, 0)
+        let manager = m.get(m.class(c"NSAppleEventManager"), c"sharedAppleEventManager")
+        let said = MadeEvents.dispatch(m.send, manager, m.selector(c"dispatchRawAppleEvent:withRawReply:handlerRefCon:"), m.get(event, c"aeDesc"), m.get(reply, c"aeDesc"), 0)
+        assert said == 0
+        assert m.next() == .Some(Event.CloseAsked)
+        // 'errn': an error in the reply is how a program says that it will not quit, and it gives up a log-out.
+        assert m.get_with(reply, c"paramDescriptorForKeyword:", 0x6572_726E) == 0
+    } }
+}
+
+test "the system is told not to end the program itself: the loop does" {
+    provide { std.Unsafe } { provide { MenuSystem } {
+        let .Some(m) = menu() else { return }
+        assert m.get_with(m.get(m.app(), c"delegate"), c"applicationShouldTerminate:", m.app()) == 0
+        assert m.next() == .Some(Event.CloseAsked)
+    } }
+}
+
+test "the menu has Hide, full screen and Quit, each with the key that every program of macOS has for it" {
+    provide { std.Unsafe } { provide { MenuSystem } {
+        let .Some(m) = menu() else { return }
+        let at = m.selector(c"itemAtIndex:")
+        let list = m.get(MenuSystem.get_with(m.send, m.get(m.app(), c"mainMenu"), at, 0), c"submenu")
+        assert m.get(list, c"numberOfItems") == 4
+        for (i, action, key, held) in [(0u64, c"hide:", c"h", COMMAND), (1, c"toggleFullScreen:", c"f", COMMAND | CONTROL), (3, c"terminate:", c"q", COMMAND)] {
+            let one = MenuSystem.get_with(m.send, list, at, i)
+            assert m.get(one, c"action") == m.selector(action)
+            assert m.get_with(m.get(one, c"keyEquivalent"), c"isEqualToString:", m.words(key)) & 0xFF == 1
+            assert m.get(one, c"keyEquivalentModifierMask") == held && m.get(one, c"target") == 0
+        }
+    } }
+}

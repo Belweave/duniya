@@ -1,0 +1,246 @@
+/// A running game half and the swap. Order of a swap (D-126): probe the door, then either
+/// keep the state in place or let the old image write it and the new one read it, count rows,
+/// look every name up, and only then drop the old state. Any failure leaves the old image
+/// and the old state exactly as they were, and says why.
+namespace live
+
+/// What the host looked up by name in the image that runs now. Looked up again after every
+/// swap; a slot number means nothing in another image.
+struct Bound {
+    systems: Vec<u32>,
+    names: Vec<str>,
+    /// Those of the second call.
+    after: Vec<u32>,
+    after_names: Vec<str>,
+    hash: u32,
+}
+
+/// A game half that runs: the image, the box of its state, and the host's side of the line.
+pub struct Live {
+    image: Image,
+    /// The box of the game's half. The host never opens it.
+    state: u64,
+    priv bound: Bound,
+    /// What this host offers and asks of every image.
+    offer: api.Offer,
+    hands: api.Hands,
+    /// How many images were taken, the first included.
+    generation: u64,
+}
+
+/// What a host asks of every image: the `game.*` entries. `services` are the host's own.
+pub fn offer(services: Vec<api.Shape>) -> api.Offer {
+    api.Offer { services: services.clone(), entries: api.game_entries() }
+}
+
+/// Looks up, by name, everything a tick calls in `im` for the state in `state`.
+fn bind(im: Image, state: u64, hands: api.Hands) -> Bound needs { api.Ask } fails { api.Refused } {
+    let names = names_of(im, api.GAME_SYSTEMS, state, hands)?
+    let after_names = names_of(im, api.GAME_AFTER, state, hands)?
+    Bound { systems: slots(im, names)?, names, after: slots(im, after_names)?, after_names, hash: im.card.slot(api.GAME_HASH)? }
+}
+
+/// The names of the systems that `entry` answers.
+fn names_of(im: Image, entry: str, state: u64, hands: api.Hands) -> Vec<str> needs { api.Ask } fails { api.Refused } {
+    let raw = im.call(entry, state, 0, hands)?
+    std.hot.try_box_into_inner<Vec<str>>(raw) ?? fail api.Refused { why: "the state's systems could not be read" }
+}
+
+fn slots(im: Image, names: Vec<str>) -> Vec<u32> fails { api.Refused } {
+    let systems: Vec<u32> = []
+    for name in names { systems.push(im.card.slot(name)?) }
+    systems
+}
+
+/// Starts a game on `im` with a fresh state.
+pub fn start(move im: Image, seed: u64, move offer: api.Offer, hands: api.Hands) -> Live needs { api.Ask } fails { api.Refused } {
+    api.accept(im.card, offer)?
+    let state = im.call(api.GAME_NEW, 0, seed, hands)?
+    if state == api.NONE { fail api.Refused { why: "the image could not make a state" } }
+    let bound = bind(im, state, hands)?
+    Live { image: im, state, bound, offer, hands, generation: 1 }
+}
+
+/// The state in `text` (`Live.text`), read by `im` into a box of its own. THE row count: every
+/// row written must arrive. A column the new type added and did not mend loses them all, and
+/// is caught here. On failure nothing is left behind.
+fn read_state(im: Image, text: str, rows: u64, hands: api.Hands) -> u64 needs { api.Ask } fails { api.Refused } {
+    let state = im.call(api.GAME_READ, 0, std.hot.box_new(text.clone()), hands)?
+    if state == api.NONE { fail api.Refused { why: "the state cannot be read by the image's state type" } }
+    let has = im.call(api.GAME_ROWS, state, 0, hands)?
+    if has != rows {
+        given_up(im, state, hands)
+        fail api.Refused { why: "reading the state lost rows: $rows before, $has after" }
+    }
+    state
+}
+
+/// Starts a game on `im` from a state written as text (`Live.text`), as a rehearsal does.
+/// The same checks as a swap: the text must read, `rows` must all arrive, every name must be there.
+pub fn start_from(move im: Image, text: str, rows: u64, move offer: api.Offer, hands: api.Hands) -> Live needs { api.Ask } fails { api.Refused } {
+    api.accept(im.card, offer)?
+    let state = read_state(im, text, rows, hands)?
+    let bound = try { bind(im, state, hands)? } catch {
+        api.Refused { why } => { given_up(im, state, hands); fail api.Refused { why } },
+    }
+    Live { image: im, state, bound, offer, hands, generation: 1 }
+}
+
+/// The game's first call of one tick, before the host's physics: the state's systems, in order,
+/// until one stops the tick. Answers `api.GO`, or the code that stopped it: the game's own, or
+/// `api.STOP_NOT_RUN` when a system could not run at all. Asks for no memory.
+pub fn Live.run(l: Live) -> u32 needs { api.Ask } { l.run_slots(l.bound.systems) }
+
+/// The game's second call of one tick, after the host's physics: the systems of `api.Half.after`.
+/// Answers as `run`, and asks for no memory either.
+pub fn Live.run_after(l: Live) -> u32 needs { api.Ask } { l.run_slots(l.bound.after) }
+
+fn Live.run_slots(l: Live, slots: [u32]) -> u32 needs { api.Ask } { l.run_slots_telling(slots) { _place => () } }
+
+/// `run`, or with `second` `run_after`, for a host that wants to know whose doing a thing is: `tell` is given
+/// the place of each system in `systems()` or `systems_after()`, just before that system runs.
+pub fn Live.run_telling(l: Live, second: bool, tell: (u64) -> ()) -> u32 needs { api.Ask } {
+    l.run_slots_telling(if second { l.bound.after.view_of() } else { l.bound.systems.view_of() }, tell)
+}
+
+fn Live.run_slots_telling(l: Live, slots: [u32], tell: (u64) -> ()) -> u32 needs { api.Ask } {
+    let place: u64 = 0
+    for slot in slots {
+        tell(place)
+        place += 1
+        let code = api.stop_code(l.image.at_slot(slot, l.state, 0, l.hands))
+        if code != api.GO { return code }
+    }
+    api.GO
+}
+
+/// Both calls of one tick with nothing between them; true when every system ran and none stopped it.
+pub fn Live.phase(l: Live) -> bool needs { api.Ask } { l.run() == api.GO && l.run_after() == api.GO }
+
+/// One system of the phase, for a host that times each: `Live.systems()` names them.
+pub fn Live.system(l: Live, i: u64) -> bool needs { api.Ask } {
+    l.image.at_slot(l.bound.systems[i], l.state, 0, l.hands) != api.NONE
+}
+
+pub fn Live.systems(l: Live) -> Vec<str> { l.bound.names.clone() }
+
+/// Those of the second call.
+pub fn Live.systems_after(l: Live) -> Vec<str> { l.bound.after_names.clone() }
+
+/// The hash of the game's half.
+pub fn Live.hash(l: Live) -> u64 needs { api.Ask } {
+    l.image.at_slot(l.bound.hash, l.state, 0, l.hands)
+}
+
+pub fn Live.rows(l: Live) -> u64 needs { api.Ask } fails { api.Refused } {
+    l.image.call(api.GAME_ROWS, l.state, 0, l.hands)?
+}
+
+/// The game's half packed to bytes. The host's half is the host's to pack, at the same tick
+/// boundary: one half restored without the other does not repeat the run. `Live.snapshot`
+/// and `Live.back` are the form that cannot forget one.
+pub fn Live.pack(l: Live) -> Vec<u8> needs { api.Ask } fails { api.Refused } {
+    let raw = l.image.call(api.GAME_PACK, l.state, 0, l.hands)?
+    std.hot.try_box_into_inner<Vec<u8>>(raw) ?? fail api.Refused { why: "the game's half could not be packed" }
+}
+
+/// Makes the game's half the one in `bytes`. On failure the state is as it was.
+pub fn Live.restore(l: Live, bytes: Vec<u8>) needs { api.Ask } fails { api.Refused } {
+    if l.image.call(api.GAME_RESTORE, l.state, std.hot.box_new(bytes.clone()), l.hands)? == api.NONE {
+        fail api.Refused { why: "the game's half could not be restored from these bytes" }
+    }
+}
+
+/// The game's half as text, fields by name.
+pub fn Live.text(l: Live) -> str needs { api.Ask } fails { api.Refused } {
+    let raw = l.image.call(api.GAME_WRITE, l.state, 0, l.hands)?
+    std.hot.try_box_into_inner<str>(raw) ?? fail api.Refused { why: "the old image could not write the state down" }
+}
+
+/// What a swap changed, before it is committed.
+struct Brought { state: u64, bound: Bound, carried: bool, rows: u64, carry_ns: u64 }
+
+/// Brings the state under `next` without touching the old one. `clock` is the caller's.
+fn brought(l: Live, next: Image, clock: () -> u64) -> Brought needs { api.Ask } fails { Turned } {
+    try { api.accept(next.card, l.offer)? } catch { api.Refused { why } => fail Turned { stage: .Door, why } }
+    let fits = try { next.call(api.GAME_FITS, l.state, 0, l.hands)? } catch { api.Refused { why } => fail Turned { stage: .Door, why } }
+    let now = l.state
+    let rows: u64 = 0
+    let carry_ns: u64 = 0
+    if fits != 1 {
+        let t0 = clock()
+        let text = try { l.text()? } catch { api.Refused { why } => fail Turned { stage: .Carry, why } }
+        rows = try { l.rows()? } catch { api.Refused { why } => fail Turned { stage: .Carry, why } }
+        now = try { read_state(next, text, rows, l.hands)? } catch { api.Refused { why } => fail Turned { stage: .Carry, why } }
+        carry_ns = clock() - t0
+    }
+    let bound = try { bind(next, now, l.hands)? } catch {
+        api.Refused { why } => {
+            // The copy made for the new image is given up; the old state was never touched.
+            if now != l.state { given_up(next, now, l.hands) }
+            fail Turned { stage: .Names, why }
+        },
+    }
+    Brought { state: now, bound, carried: now != l.state, rows, carry_ns }
+}
+
+fn given_up(next: Image, state: u64, hands: api.Hands) needs { api.Ask } {
+    let _ = next.call(api.GAME_DROP, state, 0, hands) ?? api.NONE
+}
+
+struct Turned { stage: Stage, why: str }
+
+/// THE swap, at a tick boundary. Takes `next` in, or leaves everything as it was and says
+/// why. `clock` is the caller's clock in nanoseconds; it times the carry only.
+pub fn Live.take(mut l: Live, move next: Image, clock: () -> u64) -> Receipt needs { api.Ask } {
+    let before = l.hash()
+    let got = try brought(l, next, clock)
+    match got {
+        .Err(Turned { stage, why }) => {
+            let r = Receipt.refused(stage, why, next.path, l.generation)
+            r.game_before = before
+            r.game_after = before
+            r
+        },
+        .Ok(b) => {
+            // Only now is anything of the old side given up.
+            if b.carried { let _ = l.image.call(api.GAME_DROP, l.state, 0, l.hands) ?? api.NONE }
+            let path = next.path.clone()
+            l.image = next
+            l.state = b.state
+            l.bound = b.bound
+            l.generation += 1
+            Receipt {
+                outcome: if b.carried { .Carried { rows: b.rows } } else { .Kept },
+                image: path, generation: l.generation, game_before: before, game_after: l.hash(),
+                times: Times { carry: b.carry_ns },
+            }
+        },
+    }
+}
+
+/// Both halves of the state at one tick boundary. The two are one thing: `Live.snapshot`
+/// takes them together and `Live.back` puts them back together, never one alone.
+pub struct Snapshot {
+    /// The game's half, packed by the image that ran then.
+    game: Vec<u8>,
+    /// The host's half, packed by the host.
+    host: Vec<u8>,
+}
+
+/// A snapshot of both halves. `host_half` is the host's half as the host packs it, taken at
+/// this same tick boundary.
+pub fn Live.snapshot(l: Live, move host_half: Vec<u8>) -> Snapshot needs { api.Ask } fails { api.Refused } {
+    Snapshot { game: l.pack()?, host: host_half }
+}
+
+/// Goes back to `s`: the game's half, then the host's through `host` (false: it could not).
+/// When the host's half cannot go back, the game's is put back as it was before the call.
+pub fn Live.back(l: Live, s: Snapshot, host: ([u8]) -> bool) needs { api.Ask } fails { api.Refused } {
+    let was = l.pack()?
+    l.restore(s.game)?
+    if !host(s.host) {
+        l.restore(was)?
+        fail api.Refused { why: "the host's half could not be restored; the game's half is as it was" }
+    }
+}

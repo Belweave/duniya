@@ -1,0 +1,288 @@
+/// Tests that draw on a real chip through `Gpu.Bgpu`. On a machine with no adapter each of them fails, and the
+/// failure names the missing adapter; none is skipped. No window is opened: everything is off screen.
+namespace gfx
+
+fn luma(c: (u8, u8, u8)) -> u32 { (c.0.to_u32() * 54 + c.1.to_u32() * 183 + c.2.to_u32() * 19) / 256 }
+
+/// The dot a place lands on.
+fn dot_of(scene: Scene, size: Size, p: V3) -> (u32, u32) {
+    let .Some(s) = scene.camera.project(size, p) else { return (0, 0) }
+    (std.f32.max(s.x, 0.0).to_u32(), std.f32.max(s.y, 0.0).to_u32())
+}
+
+/// The leftmost, topmost, rightmost and lowest dot that shows `id`.
+fn bounds(p: Picture, id: u32) -> (u32, u32, u32, u32) {
+    let (left, top, right, low): (u32, u32, u32, u32) = (p.size.width, p.size.height, 0, 0)
+    for y in 0..p.size.height { for x in 0..p.size.width {
+        if p.ids[y.to_u64() * p.size.width.to_u64() + x.to_u64()] != id { continue }
+        left = std.num.min(left, x)
+        top = std.num.min(top, y)
+        right = std.num.max(right, x)
+        low = std.num.max(low, y)
+    } }
+    (left, top, right, low)
+}
+
+/// One thing before a camera that looks down the z axis from ten metres, under light from all around only.
+fn one(shape: Shape, id: u32) -> Scene {
+    Scene {
+        camera: Camera { eye: v3(0.0, 0.0, 10.0), target: v3(0.0, 0.0, 0.0) }
+        sun: Sun { towards: v3(0.0, 1.0, 0.0), colour: rgb(0.0, 0.0, 0.0), shadows: false }
+        ambient: rgb(1.0, 1.0, 1.0)
+        sky: rgb(0.1, 0.2, 0.4)
+        instances: [Instance { shape, position: v3(0.0, 0.0, 0.0), colour: rgb(0.5, 0.5, 0.5), id }]
+    }
+}
+
+test "the test scene is a picture: it passes the check and every instance is seen and lit" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let scene = test_scene(0.6)
+        let p = render(scene, Size { width: 640, height: 400 })?
+        assert check(p.colour) == .Ok
+        assert p.dots_of(TEST_GROUND) > 100_000
+        for id in [TEST_BOX, TEST_BALL, TEST_CAPSULE, TEST_SLAB] {
+            assert p.dots_of(id) > 800
+            // Among the dots of each thing some are bright: it is lit, not a black shape before a lit ground.
+            let brightest: u32 = 0
+            for i in 0..p.ids.len() { if p.ids[i] == id { brightest = std.num.max(brightest, luma((p.colour[i * 4], p.colour[i * 4 + 1], p.colour[i * 4 + 2]))) } }
+            assert brightest > 120
+        }
+        assert Gpu.chip().len() > 3
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "the same scene gives the same bytes, picture after picture and device after device" {
+    try {
+    let size = Size { width: 320, height: 200 }
+    let (first, second, third, file): (str, str, str, Vec<u8>) = ("", "", "", [])
+    provide { std.Unsafe } {
+        provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+            let a = render(test_scene(0.6), size)?
+            // Another scene and another size between the two, so that nothing is the same by being left over.
+            let _ = render(test_scene(1.9), Size { width: 200, height: 320 })?
+            let b = render(test_scene(0.6), size)?
+            first = a.hash()
+            second = b.hash()
+            file = a.colour_png()
+            assert a.colour == b.colour && a.depth == b.depth && a.ids == b.ids
+            assert b.colour_png() == file && a.depth_png() == b.depth_png() && a.ids_png() == b.ids_png()
+            // A scene that differs gives other bytes: the hash is of the picture, not of nothing.
+            assert render(test_scene(0.61), size)?.hash() != first
+        }
+        provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+            let c = render(test_scene(0.6), size)?
+            third = c.hash()
+            assert c.colour_png() == file
+        }
+    }
+    assert first == second && first == third && first.len() == 35
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "under the dot where a thing's middle lands is that thing's id, and no dot holds any other number" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let scene = test_scene(0.6)
+        let size = Size { width: 640, height: 400 }
+        let p = render(scene, size)?
+        for it in scene.instances {
+            if it.shape is .Ground { continue }
+            let (x, y) = dot_of(scene, size, it.position)
+            assert p.id_at(x, y) == .Some(it.id)
+        }
+        // The ground before the slab, and the sky above the horizon.
+        let (gx, gy) = dot_of(scene, size, v3(2.0, 0.0, 6.0))
+        assert p.id_at(gx, gy) == .Some(TEST_GROUND)
+        assert p.id_at(320, 5) is .None && p.depth_at(320, 5) is .None
+        for id in p.ids { assert id == NOTHING || (id >= TEST_GROUND && id <= TEST_SLAB) }
+        // Ids are numbers the caller chose: large ones come back whole.
+        let big = one(.Sphere(1.0), 0xFFFF_FFFE)
+        let q = render(big, size)?
+        assert q.id_at(320, 200) == .Some(0xFFFF_FFFE) && q.id_at(2, 2) is .None
+        for id in q.ids { assert id == NOTHING || id == 0xFFFF_FFFE }
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "what is seen of a ball is its near side, at its distance in metres" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let p = render(one(.Sphere(1.0), 3), Size { width: 640, height: 400 })?
+        // Ten metres to the middle of a ball of one metre: nine to its near side, eleven to its far side.
+        let .Some(d) = p.depth_at(320, 200) else { assert false; return }
+        assert d > 8.99 && d < 9.02
+        // A box of half a metre's depth, three metres further away.
+        let scene = one(.Box(v3(1.0, 1.0, 0.5)), 4)
+        scene.instances[0].position = v3(0.0, 0.0, -3.0)
+        let .Some(far) = render(scene, Size { width: 640, height: 400 })?.depth_at(320, 200) else { assert false; return }
+        assert far > 12.49 && far < 12.51
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+/// The middle of the picture shows the box with id 10 at nine metres, and nothing of the box with id 11, which is
+/// smaller on the picture and wholly behind it.
+fn nearer_is_seen(p: Picture) -> bool {
+    let .Some(d) = p.depth_at(160, 100) else { return false }
+    p.id_at(160, 100) == .Some(10) && d > 8.99 && d < 9.01 && p.dots_of(11) == 0 && p.dots_of(10) > 1000
+}
+
+test "of two things one behind the other the nearer is seen, whichever is given first" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let size = Size { width: 320, height: 200 }
+        let near = Instance { shape: .Box(v3(1.0, 1.0, 1.0)), position: v3(0.0, 0.0, 0.0), colour: rgb(0.9, 0.2, 0.2), id: 10 }
+        let far = Instance { shape: .Box(v3(1.0, 1.0, 1.0)), position: v3(0.0, 0.0, -4.0), colour: rgb(0.2, 0.9, 0.2), id: 11 }
+        let scene = one(.Sphere(1.0), 0)
+        scene.instances = [near, far]
+        let a = render(scene, size)?
+        scene.instances = [far, near]
+        let b = render(scene, size)?
+        assert nearer_is_seen(a) && nearer_is_seen(b)
+        assert a.hash() == b.hash()
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "a ball is as wide as it is tall, whatever the picture's shape and however its rows are padded" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        // A row of 640 dots fills whole blocks of 256 bytes; rows of 400 and of 300 do not.
+        for (size, least, most) in [(Size { width: 640, height: 400 }, 68u32, 72u32), (Size { width: 400, height: 640 }, 110u32, 114u32), (Size { width: 300, height: 200 }, 33u32, 37u32)] {
+            let p = render(one(.Sphere(1.0), 3), size)?
+            let (left, top, right, low) = bounds(p, 3)
+            let (wide, tall) = (right - left + 1, low - top + 1)
+            assert wide >= least && wide <= most
+            assert tall >= least && tall <= most
+            assert wide == tall || wide + 1 == tall || tall + 1 == wide
+            // And it is in the middle.
+            assert left + right + 1 >= size.width - 2 && left + right + 1 <= size.width + 2
+            assert top + low + 1 >= size.height - 2 && top + low + 1 <= size.height + 2
+            // A ball that is whole: as many dots as a disc of that width has, not a sheared or folded shape.
+            let disc = (wide.to_f32() * wide.to_f32() * 0.7854).to_u64()
+            assert p.dots_of(3) > disc * 95 / 100 && p.dots_of(3) < disc * 105 / 100
+        }
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "a known grey under a known light has the byte the tone map and the sRGB curve give" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let size = Size { width: 320, height: 200 }
+        // Half the light of a full white, from all around: 0.5 of light, 1/3 after the tone map, 156 of 255 in sRGB.
+        let scene = one(.Box(v3(2.0, 2.0, 0.5)), 3)
+        let (r, g, b) = render(scene, size)?.colour_at(160, 100)
+        assert r >= 155 && r <= 157 && r == g && g == b
+        // Twice the exposure: 1.0 of light, 1/2 after the tone map, 188 of 255.
+        scene.camera.exposure = 2.0
+        let (r2, g2, b2) = render(scene, size)?.colour_at(160, 100)
+        assert r2 >= 187 && r2 <= 189 && r2 == g2 && g2 == b2
+        // The sky goes the same way: (0.1, 0.2, 0.4) twice exposed is 0.386 bright, so each is doubled and divided by
+        // 1.386, which the sRGB curve takes to 106, 146 and 200.
+        let (sr, sg, sb) = render(scene, size)?.colour_at(3, 3)
+        assert sr >= 105 && sr <= 107 && sg >= 145 && sg <= 147 && sb >= 199 && sb <= 201
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "the side that faces the sun is bright, the side that faces away is not, and the ball darkens the ground behind it" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let size = Size { width: 640, height: 400 }
+        let scene = Scene {
+            camera: Camera { eye: v3(0.0, 3.0, 8.0), target: v3(0.0, -0.5, 0.0) }
+            // The sun stands behind the ball, so its shadow falls on the ground before it, towards the camera.
+            sun: Sun { towards: v3(0.3, 1.0, -1.0), colour: rgb(2.0, 2.0, 2.0) }
+            ambient: rgb(0.2, 0.2, 0.2)
+            sky: rgb(0.3, 0.5, 0.8)
+            instances: [
+                Instance { shape: .Ground, position: v3(0.0, -1.0, 0.0), colour: rgb(0.5, 0.5, 0.5), id: 1 },
+                Instance { shape: .Sphere(1.0), position: v3(0.0, 0.0, 0.0), colour: rgb(0.5, 0.5, 0.5), id: 2 },
+            ]
+        }
+        let p = render(scene, size)?
+        // On the ball: a place that looks up and a little forward, and one that looks forward and a little down.
+        let (tx, ty) = dot_of(scene, size, v3(0.0, 0.958, 0.287))
+        let (bx, by) = dot_of(scene, size, v3(0.0, -0.287, 0.958))
+        assert p.id_at(tx, ty) == .Some(2) && p.id_at(bx, by) == .Some(2)
+        assert luma(p.colour_at(tx, ty)) > luma(p.colour_at(bx, by)) + 40
+        // On the ground: two places in squares of the same tone, one where the sun is behind the ball, one beside it.
+        let (shaded, open) = (v3(-0.3, -1.0, 1.3), v3(-2.3, -1.0, 1.3))
+        let ((sx, sy), (ox, oy)) = (dot_of(scene, size, shaded), dot_of(scene, size, open))
+        assert p.id_at(sx, sy) == .Some(1) && p.id_at(ox, oy) == .Some(1)
+        assert luma(p.colour_at(ox, oy)) > luma(p.colour_at(sx, sy)) + 40
+        // With shadows off the two are the same: it was the shadow that made the difference.
+        scene.sun.shadows = false
+        let q = render(scene, size)?
+        assert q.colour_at(sx, sy) == q.colour_at(ox, oy)
+        assert q.colour_at(ox, oy) == p.colour_at(ox, oy)
+        // And with every light put out there is nothing to see at all.
+        assert check(render(scene.without_light(), size)?.colour) == .Black
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "the ground is drawn in squares of one metre that stay put when the camera moves" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let size = Size { width: 640, height: 400 }
+        let scene = one(.Ground, 1)
+        scene.instances[0].position = v3(0.0, -1.0, 0.0)
+        scene.camera = Camera { eye: v3(0.5, 3.0, 4.5), target: v3(0.5, -1.0, 0.5) }
+        // The middles of four squares: two neighbours along x, and the next ones along z.
+        let places = [v3(0.5, -1.0, 0.5), v3(1.5, -1.0, 0.5), v3(0.5, -1.0, 1.5), v3(1.5, -1.0, 1.5)]
+        let first: Vec<u32> = []
+        for eye in [v3(0.5, 3.0, 4.5), v3(3.0, 2.0, 5.0)] {
+            scene.camera.eye = eye
+            let p = render(scene, size)?
+            let tones: Vec<u32> = []
+            for place in places {
+                let (x, y) = dot_of(scene, size, place)
+                assert p.id_at(x, y) == .Some(1)
+                tones.push(luma(p.colour_at(x, y)))
+            }
+            // Neighbours differ, and squares that touch only at a corner are alike.
+            assert tones[0] != tones[1] && tones[0] != tones[2] && tones[0] == tones[3] && tones[1] == tones[2]
+            if first.is_empty() { first = tones.clone() } else { assert tones == first }
+            // Within one square the tone does not change.
+            let (x, y) = dot_of(scene, size, v3(0.8, -1.0, 0.2))
+            assert luma(p.colour_at(x, y)) == tones[0]
+        }
+        // From below the ground is not there.
+        scene.camera = Camera { eye: v3(0.0, -5.0, 4.0), target: v3(0.0, -1.0, 0.0) }
+        assert render(scene, size)?.dots_of(1) == 0
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "a capsule stands as tall as its straight part and its two caps, and turns with its instance" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let size = Size { width: 640, height: 400 }
+        let scene = one(.Capsule { radius: 0.5, half_height: 1.0 }, 4)
+        let upright = render(scene, size)?
+        let (left, top, right, low) = bounds(upright, 4)
+        // One metre wide and three tall, at ten metres: 34.6 dots a metre.
+        let (wide, tall) = (right - left + 1, low - top + 1)
+        assert wide >= 33 && wide <= 37 && tall >= 102 && tall <= 107
+        // A quarter turn about the way the camera looks lays it on its side.
+        scene.instances[0].rotation = Quat.about(v3(0.0, 0.0, 1.0), core.maths.PI * 0.5)
+        let (l2, t2, r2, b2) = bounds(render(scene, size)?, 4)
+        assert r2 - l2 + 1 == tall && b2 - t2 + 1 == wide
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+test "a Gpu opened off screen has no window, and says so" {
+    try {
+    provide { std.Unsafe } { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let shown = try { show(test_scene(0.0), Size { width: 320, height: 200 })? }
+        assert shown is .Err(e) && e.why.contains("no window")
+        // It still draws afterwards.
+        assert check(render(test_scene(0.0), Size { width: 320, height: 200 })?.colour) == .Ok
+    } }
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}

@@ -1,0 +1,110 @@
+<div align="center">
+
+<img src="site/brand/basin.svg" alt="A landscape under a yellow sun, inside a drop of blood" width="104">
+
+# duniya
+
+**A game engine your agent can drive.**
+
+For story-led third-person action games. 100% Blood 🩸
+
+[Get started](#get-started) · [Drive it](#drive-it) · [What works today](docs/status.md) · [Docs](docs/README.md)
+
+</div>
+
+<img src="site/card.png" alt="The word duniya in marigold on blood red, over a small painted garden with a great red drop at its centre">
+
+<p align="center"><sub>The garden is drawn for the website. <a href="#what-it-looks-like-today">What the engine draws today</a> is further down.</sub></p>
+
+> [!WARNING]
+> **Duniya is early pre-alpha.** There are grey test rooms and no playable game. There is no sound and no finished picture, and anything may change.
+
+Duniya is a game engine written entirely in [Blood](https://blood-lang.org). AI agents work it, through one program, and a few people direct them. *Duniya* (दुनिया, دنیا) is the everyday word for *world* in Hindi and Urdu.
+
+- **Time is a tape.** The world steps sixty times a second, the same way every time. Rewind it, step forward again, and the state hash is the same. One tape of 10,000 ticks gave the same 100 of 100 hashes on an Apple M3 and on an Intel Linux machine.
+- **Change the rule, keep the world.** `duniya swap` puts new game code into the running world and keeps its state. It took 505 ms at the median and 793 ms at worst on a MacBook Air M3 with other builds running. An overloaded machine took 1.0 to 1.4 seconds. ([How it was measured](docs/status.md).)
+- **It can see what it did.** `duniya look` gives an agent a picture and a report counted from that picture's dots: what is seen, what is hidden, and behind what.
+- **Every answer is a receipt.** It says what changed, what proves it, and what nobody has checked.
+- **Said once.** Each command has one definition. The command line, the MCP tool and the guide are made from it.
+
+## Get started
+
+Paste this into your coding agent:
+
+```text
+Set up Duniya from https://github.com/Belweave/duniya and read its skill.
+```
+
+Or run this in a terminal. [The script](tools/install/install.sh) is short, asks for no password, and is safe to run twice.
+
+```sh
+curl -fsSLO https://github.com/Belweave/duniya/raw/HEAD/tools/install/install.sh &&
+  sh install.sh
+```
+
+| Platform | What works |
+|---|---|
+| macOS on Apple silicon | Everything there is. Needs the Xcode Command Line Tools |
+| Linux x86-64 | The world, the daemon and the MCP server. No window |
+
+The installer fetches Blood 0.0.25 if you do not have it.
+
+## Drive it
+
+```sh
+cd duniya && export PATH="$PWD/bin:$PATH"
+
+duniya load gym                      # a room, a ramp, five crates, a ball, a walker
+duniya step 600                      # ten seconds
+duniya look                          # open the picture it names
+duniya rewind --to 300
+duniya step 300                      # "same_as_first":true
+```
+
+The crates float toward the middle. That is the sample game, in [`game/src/game.blood`](game/src/game.blood). Change `FLOAT_AT` from `1.5` to `4.0`, then:
+
+```sh
+duniya swap
+duniya step 600
+duniya look
+```
+
+They now hang above the walls, and the world was never restarted.
+
+**From an agent.** Give it the same commands over MCP, then ask for something in your own words.
+
+```sh
+claude mcp add duniya -- "$PWD/bin/duniya" mcp
+```
+
+[The five-minute drive](docs/drive.md) goes further, and [the skill](skills/duniya/SKILL.md) is what your agent reads.
+
+## What it looks like today
+
+<img src="site/engine/gym-1200-swapped.png" alt="A plain grey-walled room with a blue capsule on the floor. Crates and a ball hang in the air above the walls." width="560">
+
+This is the engine's own picture of its test room, after the swap above.
+
+**To walk in a room yourself**, on a Mac: `pkg/walk/tools/walk.sh` opens a window with a grey room, for keys and mouse or a gamepad. [Its page](pkg/walk/README.md) has the controls. It is a test box too.
+
+## What is not there yet
+
+Sound. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Bringing in your own models and motion. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
+
+Duniya is not for open worlds or multiplayer.
+
+## The repository
+
+| Folder | What is in it |
+|---|---|
+| [`pkg/`](pkg/) | The engine, one package for each job |
+| [`game/`](game/) | The sample game |
+| [`docs/`](docs/) | [What works today](docs/status.md), [decisions](docs/decisions.md), [design](docs/design/), [lessons](docs/lessons.md) |
+| [`skills/duniya/`](skills/duniya/SKILL.md) | What an agent reads to set Duniya up and drive it |
+| [`tools/`](tools/) | The gate, the installer, and small programs that reproduce faults we reported |
+| [`site/`](site/README.md) | The website |
+| [`vendor/`](vendor/) | bgpu and bbox3d, pure Blood libraries for the GPU and for physics |
+
+**To work on Duniya**, person or agent, start with [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). `tools/check.sh` runs every check.
+
+[MIT](LICENSE). Built by [Belweave](https://belweave.com).

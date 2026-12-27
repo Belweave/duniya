@@ -1,0 +1,175 @@
+/// A host and an image in one test program: the generated layer on one side, a C function
+/// and the generated serve on the other, and nothing written per operation in between.
+namespace api_tests
+
+/// What the stand-in host remembers of the pushes it was sent.
+struct Seen { pushes: Vec<api.V3>, bodies: Vec<u32> }
+
+/// A host's layer for `Bodies`: positions follow from the body's number, pushes are kept.
+layer api.Bodies.Kept(seen: u64): api.Bodies {
+    fn position(body: u32) -> api.V3 { api.V3 { x: body.to_f32(), y: body.to_f32() + 0.25, z: -0.5 } }
+    fn push(body: u32, force: api.V3) {
+        std.hot.with_box_mut<Seen, ()>(seen) { mut s => { s.pushes.push(force); s.bodies.push(body) } }
+    }
+    fn count() -> u32 { 40 }
+}
+
+/// THE host's side of a service, as a host writes it: one C function of the one shape.
+@c_fn("api_test_bodies")
+pub fn host_bodies(ctx: u64, op: u32, mut w: api.Words) -> u32 {
+    provide { api.Bodies.Kept(ctx) } { api.Bodies_serve(op, mut w) }
+}
+
+extern service Down {
+    @c_symbol("api_test_bodies") fn bodies() -> std.ffi.CFn<fn(u64, u32, mut api.Words) -> u32>
+    @c_symbol("api_test_wide") fn wide() -> std.ffi.CFn<fn(u64, u32, mut api.Words) -> u32>
+}
+
+// Taken in functions of their own: see docs/lessons.md, "a `@c_symbol` and a provided layer's call".
+fn bodies_at() -> u64 needs { Down } { Down.bodies().raw() }
+fn wide_at() -> u64 needs { Down } { Down.wide().raw() }
+
+/// A system as a game writes it: it names the service and nothing else.
+fn nudge(body: u32) -> f32 needs { api.Bodies } {
+    let at = api.Bodies.position(body)
+    api.Bodies.push(body, api.V3 { x: at.x + 1.0, y: 2.0, z: 3.0 })
+    at.x + at.y + at.z + api.Bodies.count().to_f32()
+}
+
+test "a call made through the generated layer arrives at the host as it was made, and its answer comes back" {
+    let seen = std.hot.box_new(Seen { pushes: [], bodies: [] })
+    provide { std.Unsafe } { provide { Down, api.Up } {
+        let t = api.Bodies_offer(bodies_at(), seen)
+        provide { api.Bodies.ViaHost(t) } {
+            assert nudge(7) == 7.0 + 7.25 - 0.5 + 40.0
+            assert nudge(3) == 3.0 + 3.25 - 0.5 + 40.0
+        }
+    } }
+    let s = std.hot.box_into_inner<Seen>(seen)
+    assert s.bodies == [7, 3]
+    assert s.pushes[0].x == 8.0 && s.pushes[0].y == 2.0 && s.pushes[0].z == 3.0
+    assert s.pushes[1].x == 4.0
+}
+
+test "the same system runs on a test layer without any host" {
+    let seen = std.hot.box_new(Seen { pushes: [], bodies: [] })
+    provide { api.Bodies.Kept(seen) } { assert nudge(1) == 1.0 + 1.25 - 0.5 + 40.0 }
+    assert std.hot.box_into_inner<Seen>(seen).bodies == [1]
+}
+
+test "the shape is the definition, word for word" {
+    let s = api.Bodies_shape()
+    assert s.name == "api.Bodies"
+    assert s.text == "api.Bodies{position(u32)->api.V3{x:f32,y:f32,z:f32};push(u32,api.V3{x:f32,y:f32,z:f32})->();count()->u32}"
+    assert s.hash == api.name_hash(s.text)
+}
+
+test "a host's offer carries the name and the shape of its own build" {
+    let t = api.Bodies_offer(11, 22)
+    assert t.name == api.name_hash("api.Bodies")
+    assert t.shape == api.Bodies_shape().hash
+    assert t.fp == 11 && t.ctx == 22
+}
+
+test "an operation the host does not know is refused and reads as zeros" {
+    let w = api.Words.new()
+    provide { api.Bodies.Kept(0) } { assert api.Bodies_serve(99, mut w) == api.NO_SUCH_OPERATION }
+    provide { std.Unsafe } { provide { Down, api.Up } {
+        w.push(5)
+        api.cross(api.Bodies_offer(bodies_at(), 0), 99, mut w)
+        assert w.pull() == 0
+    } }
+}
+
+test "with no table nothing is called and the answer is zeros" {
+    provide { std.Unsafe } { provide { api.Up, api.Bodies.ViaHost(api.Table.none()) } {
+        let at = api.Bodies.position(4)
+        assert at.x == 0.0 && at.y == 0.0 && at.z == 0.0
+        assert api.Bodies.count() == 0
+    } }
+}
+
+// ---- a second service, with every kind of number and a struct inside a struct -------------
+
+@derive(Copy, api.Flat, std.Eq)
+pub struct Pair { a: u8, b: i64 }
+
+@derive(Copy, api.Flat, std.Eq)
+pub struct Nest { on: bool, pair: Pair, far: f64, small: u16 }
+
+@derive(api.Port)
+pub service Wide {
+    fn turn(n: Nest, k: i32, x: f32) -> Nest
+    fn sum(a: u8, b: u16, c: u32, d: u64, e: i32, f: i64) -> i64
+    fn nothing()
+    fn flag(on: bool) -> bool
+}
+
+layer Wide.Real: Wide {
+    fn turn(n: Nest, k: i32, x: f32) -> Nest {
+        Nest { on: !n.on, pair: Pair { a: n.pair.a + 1, b: n.pair.b - k.to_i64() }, far: n.far * 2.0 + x.to_f64(), small: n.small + 2 }
+    }
+    fn sum(a: u8, b: u16, c: u32, d: u64, e: i32, f: i64) -> i64 { a.to_i64() + b.to_i64() + c.to_i64() + d.to_i64() + e.to_i64() + f }
+    fn nothing() {}
+    fn flag(on: bool) -> bool { !on }
+}
+
+@c_fn("api_test_wide")
+pub fn host_wide(ctx: u64, op: u32, mut w: api.Words) -> u32 {
+    provide { Wide.Real } { Wide_serve(op, mut w) }
+}
+
+fn wide_calls() -> bool needs { Wide } {
+    let n = Wide.turn(Nest { on: true, pair: Pair { a: 250, b: -9_000_000_000 }, far: 1.5, small: 65_000 }, -7, 0.25)
+    Wide.nothing()
+    n == Nest { on: false, pair: Pair { a: 251, b: -8_999_999_993 }, far: 3.25, small: 65_002 }
+        && Wide.sum(255, 65_535, 4_000_000_000, 5, -6, -70_000_000_000) == 255 + 65_535 + 4_000_000_000 + 5 - 6 - 70_000_000_000
+        && Wide.flag(false) && !Wide.flag(true)
+}
+
+test "every kind of number, signed ones and a struct in a struct cross and come back" {
+    provide { Wide.Real } { assert wide_calls() }
+    provide { std.Unsafe } { provide { Down, api.Up } {
+        let t = Wide_offer(wide_at(), 0)
+        provide { Wide.ViaHost(t) } { assert wide_calls() }
+    } }
+}
+
+test "the words of a struct are its fields in order" {
+    let w = api.Words.new()
+    api.Flat.put<Nest>(Nest { on: true, pair: Pair { a: 2, b: -1 }, far: 0.5, small: 9 }, mut w)
+    assert w.at == 5
+    assert w.w[0] == 1 && w.w[1] == 2 && w.w[2] == 0xFFFF_FFFF_FFFF_FFFF && w.w[3] == 0.5f64.to_bits() && w.w[4] == 9
+    w.rewind()
+    assert api.Flat.take<Nest>(mut w) == Nest { on: true, pair: Pair { a: 2, b: -1 }, far: 0.5, small: 9 }
+}
+
+test "a word past the sixteenth is dropped and reads as zero, whatever position the other side sent" {
+    let w = api.Words.new()
+    for i in 0..20 { w.push(i + 1) }
+    assert w.at == 20 && w.w[15] == 16
+    assert w.pull() == 0
+    w.rewind()
+    assert w.pull() == 1
+    let far = api.Words { at: 0xFFFF_FFFF_FFFF_FFF0, w: [7; 16] }
+    assert far.pull() == 0
+    far.push(9)
+    assert far.w[0] == 7
+}
+
+test "an image finds a service by name and shape, and none under another shape" {
+    let h = api.Hands.none()
+    assert h.add(Wide_offer(1, 2))
+    assert h.add(api.Bodies_offer(3, 4))
+    let b = api.Bodies_shape()
+    assert h.find(api.name_hash(b.name), b.hash).fp == 3
+    assert h.find(api.name_hash(b.name), b.hash + 1).fp == 0
+    assert h.find(api.name_hash("api.Sound"), b.hash).fp == 0
+    for _ in 0..6 { assert h.add(api.Table.none()) }
+    assert !h.add(api.Table.none())
+}
+
+test "two services with the same operations have different shapes" {
+    assert Wide_shape().hash != api.Bodies_shape().hash
+    assert Wide_shape().text == "api_tests.Wide{turn(api_tests.Nest{on:bool,pair:api_tests.Pair{a:u8,b:i64},far:f64,small:u16},i32,f32)->api_tests.Nest{on:bool,pair:api_tests.Pair{a:u8,b:i64},far:f64,small:u16};sum(u8,u16,u32,u64,i32,i64)->i64;nothing()->();flag(bool)->bool}"
+}

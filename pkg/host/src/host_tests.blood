@@ -1,0 +1,299 @@
+/// Tests of input, summaries and the frame loop. None opens a window and none needs a chip: the loop is driven with
+/// events made up here and with `gfx.Gpu.TestBox`, which draws nothing.
+namespace host
+
+const W: Key = .Char(87)
+const A: Key = .Char(65)
+const D: Key = .Char(68)
+
+fn down(key: Key) -> Event { .Key { key, down: true } }
+fn up(key: Key) -> Event { .Key { key, down: false } }
+fn moved(x: f32, y: f32) -> Event { .PointerMoved { x, y } }
+
+/// One ball with an id, which the test box turns into a grey of `64 + id`.
+fn thing(id: u32) -> gfx.Scene {
+    gfx.Scene {
+        camera: gfx.Camera { eye: gfx.v3(0.0, 0.0, 10.0), target: gfx.v3(0.0, 0.0, 0.0) }
+        sun: gfx.Sun { towards: gfx.v3(0.0, 1.0, 0.0), colour: gfx.rgb(1.0, 1.0, 1.0), shadows: false }
+        ambient: gfx.rgb(1.0, 1.0, 1.0)
+        sky: gfx.rgb(0.1, 0.2, 0.4)
+        instances: [gfx.Instance { shape: .Sphere(1.0), position: gfx.v3(0.0, 0.0, 0.0), colour: gfx.rgb(0.5, 0.5, 0.5), id }]
+    }
+}
+
+const SMALL: gfx.Size = gfx.Size { width: 8, height: 4 }
+
+test "a key that goes down is held and pressed once, however often the system repeats it" {
+    let i = Input {}
+    i.take(down(W))
+    i.take(down(W))
+    i.take(down(W))
+    assert i.held == [W] && i.pressed == [W] && i.released.len() == 0
+    assert i.is_held(W) && i.was_pressed(W) && !i.was_released(W) && !i.is_held(A)
+    i.take(down(A))
+    assert i.held == [W, A] && i.pressed == [W, A]
+    assert i.events == 4
+}
+
+test "a key that goes down and up between two looks is in pressed and in released, and no longer held" {
+    let i = Input {}
+    i.take(down(W))
+    i.take(up(W))
+    assert i.pressed == [W]
+    assert i.released == [W]
+    assert i.held.len() == 0 && i.is_active(W)
+    // Down, up and down again: held, and still pressed and released once each.
+    i.take(down(W))
+    assert i.held == [W] && i.pressed == [W] && i.released == [W]
+    // A key that comes up without ever having gone down here (it was down before the window had the keys).
+    i.take(up(A))
+    assert i.released == [W, A] && i.held == [W]
+}
+
+test "settle forgets the changes and keeps what is held and where the pointer is" {
+    let i = Input {}
+    i.take(down(W))
+    i.take(.Button { button: .Left, down: true })
+    i.take(moved(10.0, 20.0))
+    i.take(moved(13.0, 18.0))
+    i.take(.Scrolled(2.0))
+    assert i.look_dx == 3.0 && i.look_dy == -2.0 && i.scrolled == 2.0
+    i.settle()
+    assert i.pressed.len() == 0 && i.released.len() == 0 && i.buttons_pressed == 0 && i.buttons_released == 0
+    assert i.look_dx == 0.0 && i.look_dy == 0.0 && i.scrolled == 0.0
+    assert i.held == [W]
+    assert i.buttons == Button.Left.bit()
+    assert i.pointer_known && i.pointer_x == 13.0 && i.pointer_y == 18.0
+    assert i.is_active(W) && !i.was_pressed(W)
+}
+
+test "the pointer's first place is no movement, and what it is told after that adds up" {
+    let i = Input {}
+    assert !i.pointer_known
+    i.take(moved(400.0, 300.0))
+    assert i.pointer_known
+    assert i.look_dx == 0.0 && i.look_dy == 0.0
+    i.take(moved(410.0, 290.0))
+    i.take(moved(415.5, 295.0))
+    assert i.look_dx == 15.5 && i.look_dy == -5.0
+    // A place that is no number is not taken, and does not spoil the place that is known.
+    let nothing: f32 = 0.0
+    i.take(moved(nothing / nothing, 1.0))
+    assert i.pointer_x == 415.5 && i.look_dx == 15.5
+}
+
+test "a mouse button has its bit while it is down, and going down and coming up are both kept" {
+    let i = Input {}
+    assert Button.Left.bit() == 1 && Button.Right.bit() == 2 && Button.Middle.bit() == 4
+    i.take(.Button { button: .Right, down: true })
+    i.take(.Button { button: .Middle, down: true })
+    assert i.buttons == 6 && i.buttons_pressed == 6 && i.buttons_released == 0
+    i.take(.Button { button: .Right, down: false })
+    assert i.buttons == 4
+    assert i.buttons_released == 2
+    assert i.buttons_pressed == 6
+}
+
+test "a request to close is never forgotten, and it and a new size are not counted as input" {
+    let i = Input {}
+    i.take(.CloseAsked)
+    i.take(.Resized { width: 10, height: 10 })
+    assert i.close_asked && i.events == 0
+    i.settle()
+    assert i.close_asked
+    i.take(.Scrolled(1.0))
+    assert i.events == 1
+}
+
+test "a summary moves by keys held or tapped, lets opposites cancel, and puts each button on its bit" {
+    let map = Bindings.usual()
+    let i = Input {}
+    i.take(down(D))
+    i.take(down(W))
+    i.take(up(W))
+    i.take(down(.Space))
+    i.take(.Button { button: .Left, down: true })
+    i.take(.Button { button: .Left, down: false })
+    let first = i.summary(map)
+    // D is held, W was tapped, Space is held (bit 3), the left button was clicked (bit 0).
+    assert first.move_x == 1
+    assert first.move_y == 1
+    assert first.buttons == 1 | 8
+    // The next tick: the tap and the click are over, what is held still counts.
+    let second = i.summary(map)
+    assert second.move_x == 1 && second.move_y == 0
+    assert second.buttons == 8
+    // Left and right together cancel; the arrows count like the letters; Shift is the second bound key (bit 4).
+    i.take(down(.Left))
+    i.take(down(.Shift))
+    let third = i.summary(map)
+    assert third.move_x == 0 && third.buttons == 8 | 16
+    assert third.look_dx == 0 && third.look_dy == 0
+}
+
+test "summaries add up to the whole way the pointer went, however slowly it goes" {
+    let map = Bindings.usual()
+    let i = Input {}
+    i.take(moved(100.0, 50.0))
+    assert i.summary(map).look_dx == 0
+    // A tenth of a dot a tick is less than a summary can say in one tick: forty ticks are four dots all the same.
+    let (gone_x, gone_y): (i64, i64) = (0, 0)
+    for k in 1..41u32 {
+        i.take(moved(100.0 + k.to_f32() * 0.1, 50.0 - k.to_f32() * 0.05))
+        let s = i.summary(map)
+        gone_x += s.look_dx.to_i64()
+        gone_y += s.look_dy.to_i64()
+    }
+    assert gone_x == 4 * LOOK_PER_DOT
+    assert gone_y == 0 - 2 * LOOK_PER_DOT
+    // A way too long for one tick is cut, not wrapped round to the other side.
+    i.take(moved(100000.0, 0.0))
+    assert i.summary(map).look_dx == 32767
+}
+
+test "a summary is eight bytes that give the same summary back, and other bytes are refused" {
+    let s = Summary { move_x: -1, move_y: 1, buttons: 0x8421, look_dx: -300, look_dy: 12345 }
+    let b = s.bytes()
+    assert b.len() == SUMMARY_BYTES
+    assert b == [0u8, 2, 0x21, 0x84, 0xD4, 0x7E, 0x39, 0xB0]
+    assert Summary.from_bytes(b) == .Some(s)
+    for other in [Summary {}, Summary { move_x: 1, move_y: -1, buttons: 0xFFFF, look_dx: 32767, look_dy: -32768 }] {
+        assert Summary.from_bytes(other.bytes()) == .Some(other)
+    }
+    assert Summary.from_bytes([0u8, 2, 0, 0, 0, 0, 0]) is .None
+    assert Summary.from_bytes([3u8, 2, 0, 0, 0, 0, 0, 0]) is .None
+    assert Summary.from_bytes([0u8, 9, 0, 0, 0, 0, 0, 0]) is .None
+}
+
+test "what the window says is what the input gets: every kind of event and every named key" {
+    assert event_of(.CloseRequested) == Event.CloseAsked
+    assert event_of(.Resized { width: 640, height: 400 }) == Event.Resized { width: 640, height: 400 }
+    assert event_of(.Key { key: .Char(87), pressed: true }) == down(W)
+    assert event_of(.Key { key: .Char(87), pressed: false }) == up(W)
+    assert event_of(.MouseMoved { x: 3.5, y: 7.25 }) == moved(3.5, 7.25)
+    assert event_of(.MouseButton { button: .Left, pressed: true }) == Event.Button { button: .Left, down: true }
+    assert event_of(.MouseButton { button: .Right, pressed: false }) == Event.Button { button: .Right, down: false }
+    assert event_of(.MouseButton { button: .Middle, pressed: true }) == Event.Button { button: .Middle, down: true }
+    assert event_of(.Scrolled(-1.5)) == Event.Scrolled(-1.5)
+    let theirs: Vec<host.bgpu_window.Key> = [.Escape, .Enter, .Space, .Tab, .Backspace, .Left, .Right, .Up, .Down, .Shift, .Control, .Alt, .Other(300)]
+    let ours: Vec<Key> = [.Escape, .Enter, .Space, .Tab, .Backspace, .Left, .Right, .Up, .Down, .Shift, .Control, .Alt, .Other(300)]
+    for k in 0..theirs.len() { assert key_of(theirs[k]) == ours[k] }
+}
+
+test "the loop asks for a scene a turn, numbers them from nothing, and counts what reached the window" {
+    provide { gfx.Gpu.TestBox } {
+        let l = Loop.new(SMALL, .Some(.Escape))
+        let numbers: Vec<u64> = []
+        for _ in 0..3u32 {
+            let over = l.turn { (mut f: Frame) -> Next =>
+                numbers.push(f.number)
+                Next.Show(thing(1))
+            }?
+            assert over is .None
+        }
+        assert numbers == [0u64, 1, 2]
+        let ran = l.ran(.Asked)
+        assert ran.frames == 3 && ran.skipped == 0 && ran.size == SMALL && ran.events == 0 && ran.stopped == .Asked
+    }
+}
+
+test "closing the window ends the loop, and so does the quit key, before another scene is asked for" {
+    provide { gfx.Gpu.TestBox } {
+        let asked: u64 = 0
+        let closed = Loop.new(SMALL, .Some(.Escape))
+        closed.take(.CloseAsked)
+        assert closed.turn { (mut _f: Frame) -> Next => { asked += 1; Next.Show(thing(1)) } }? == .Some(Stopped.Closed)
+        let quit = Loop.new(SMALL, .Some(.Escape))
+        quit.take(down(W))
+        assert quit.turn { (mut _f: Frame) -> Next => { asked += 1; Next.Show(thing(1)) } }? is .None
+        quit.take(down(.Escape))
+        assert quit.turn { (mut _f: Frame) -> Next => { asked += 1; Next.Show(thing(1)) } }? == .Some(Stopped.QuitKey)
+        assert asked == 1
+        assert quit.ran(.QuitKey).frames == 1 && quit.ran(.QuitKey).events == 2
+        // Escape coming up does not end it, and with no quit key Escape is a key like any other.
+        let up_only = Loop.new(SMALL, .Some(.Escape))
+        up_only.take(up(.Escape))
+        assert up_only.stopped() is .None
+        let none = Loop.new(SMALL, .None)
+        none.take(down(.Escape))
+        assert none.stopped() is .None
+        // Both at once: the window was closed.
+        none.take(.CloseAsked)
+        quit.take(.CloseAsked)
+        assert none.stopped() == .Some(Stopped.Closed) && quit.stopped() == .Some(Stopped.Closed)
+    }
+}
+
+test "when the caller says quit the loop is over as asked, and that turn shows nothing" {
+    provide { gfx.Gpu.TestBox } {
+        let l = Loop.new(SMALL, .Some(.Escape))
+        assert l.turn { (mut _f: Frame) -> Next => Next.Show(thing(1)) }? is .None
+        assert l.turn { (mut _f: Frame) -> Next => Next.Quit }? == .Some(Stopped.Asked)
+        assert l.ran(.Asked).frames == 1 && l.ran(.Asked).skipped == 0
+        assert Stopped.Asked.word() == "asked" && Stopped.Closed.word() == "closed" && Stopped.QuitKey.word() == "quit-key"
+    }
+}
+
+test "a new size reaches the caller, and a window with no dots is shown nothing: the frame is skipped" {
+    provide { gfx.Gpu.TestBox } {
+        let l = Loop.new(SMALL, .Some(.Escape))
+        l.take(.Resized { width: 16, height: 6 })
+        let seen = SMALL
+        assert l.turn { (mut f: Frame) -> Next => { seen = f.size; Next.Show(thing(1)) } }? is .None
+        assert seen == gfx.Size { width: 16, height: 6 }
+        assert l.frames == 1 && l.skipped == 0
+        // Put away: the size is nothing. The caller is still asked, so that it can go on counting, and nothing fails.
+        l.take(.Resized { width: 0, height: 0 })
+        assert l.turn { (mut _f: Frame) -> Next => Next.Show(thing(1)) }? is .None
+        assert l.turn { (mut _f: Frame) -> Next => Next.ShowAndKeep(thing(1)) }? is .None
+        assert l.frames == 1
+        assert l.skipped == 2
+        assert l.frame.seen is .None && l.ran(.Asked).size.dots() == 0
+    }
+}
+
+test "a frame that is kept is in the next frame's seen, whole and from the scene given, and in no frame after" {
+    provide { gfx.Gpu.TestBox } {
+        let l = Loop.new(SMALL, .Some(.Escape))
+        assert l.turn { (mut _f: Frame) -> Next => Next.ShowAndKeep(thing(7)) }? is .None
+        let (bytes, grey, size): (u64, u8, gfx.Size) = (0, 0, gfx.Size { width: 0, height: 0 })
+        assert l.turn { (mut f: Frame) -> Next => {
+            if f.seen is .Some(s) {
+                bytes = s.rgba.len()
+                grey = s.rgba[0]
+                size = s.size
+            }
+            Next.Show(thing(9))
+        } }? is .None
+        // The test box makes a grey of 64 + the id it was given: the scene that was shown is the one that was kept.
+        assert bytes == SMALL.dots() * 4 && size == SMALL
+        assert grey == 64 + 7
+        let still = true
+        assert l.turn { (mut f: Frame) -> Next => { still = f.seen is .Some(_); Next.Show(thing(9)) } }? is .None
+        assert !still
+        assert l.frames == 3
+    }
+}
+
+test "input reaches the caller and stays until the caller settles it" {
+    provide { gfx.Gpu.TestBox } {
+        let l = Loop.new(SMALL, .Some(.Escape))
+        l.take(down(W))
+        l.take(up(W))
+        l.take(moved(1.0, 1.0))
+        l.take(moved(4.0, 1.0))
+        let (pressed, look): (bool, f32) = (false, 0.0)
+        // The first frame takes no tick and leaves the input alone: the tap is still there for the second.
+        assert l.turn { (mut _f: Frame) -> Next => Next.Show(thing(1)) }? is .None
+        assert l.turn { (mut f: Frame) -> Next => {
+            pressed = f.input.was_pressed(W) && f.input.was_released(W)
+            look = f.input.look_dx
+            f.input.settle()
+            Next.Show(thing(1))
+        } }? is .None
+        assert pressed && look == 3.0
+        assert l.turn { (mut f: Frame) -> Next => { pressed = f.input.was_pressed(W); Next.Show(thing(1)) } }? is .None
+        assert !pressed
+        assert l.ran(.Asked).events == 4
+    }
+}

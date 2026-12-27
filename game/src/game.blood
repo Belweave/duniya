@@ -1,0 +1,191 @@
+/// The sample game, as small as a game can be: a table of movers, and a system that pulls each
+/// mover's body towards a point of its own. Before it one that says how the walker walks, and after
+/// physics one that counts what came of the tick. It is the game of the test room, and the seed
+/// of the gym. Data only: no function and no address lives in `State`; a body is the number
+/// the host gave out for it.
+namespace game
+
+/// The one constant to tune while the game runs: how hard a mover pulls its body.
+pub const PUSH: f32 = 2.0
+/// How much of a body's speed a mover takes away in a second.
+const DAMP: f32 = 1.5
+/// Seconds a tick.
+const DT: f32 = 0.016666668
+/// Below this height a mover lifts its body.
+const FLOAT_AT: f32 = 1.5
+/// How the walker walks. It is handed over in every tick, so an edit here holds from the first tick
+/// of the new code, and lies in the world's state: going back to before brings the old one back.
+pub const PACE: api.Pace = api.Pace { speed: 5.0, ground_accel: 10.0, air_accel: 1.5, friction: 6.0, stop_speed: 1.5, jump_speed: 5.5 }
+/// Every this many ticks one body is knocked, chosen by the world's chance.
+const KNOCK_EVERY: u64 = 40
+
+/// One row of the table. `@derive(std.SoA)` keeps each field in a column of its own (`Mover.SoA`).
+@derive(std.SoA, std.Json, Copy)
+pub struct Mover {
+    id: u32,
+    /// Which of the host's bodies it pulls, as a place in the host's list.
+    place: u32,
+    /// That body's number, asked for once; `api.NO_BODY` until then.
+    body: u64,
+    /// Its mass in kilograms, read when the number was.
+    mass: f32,
+    gain: f32,
+    tx: f32,
+    tz: f32,
+    seen_y: f32,
+    effort: f32,
+    pushes: u64,
+}
+
+/// The game's half of the state. `tick` counts its own phases; `rng` is used only to make a
+/// fresh state, and chance in a tick comes from the world (`api.World.draw`).
+@derive(std.Json)
+pub struct State {
+    tick: u64 = 0,
+    rng: u64 = 0,
+    /// How many times a mover found its body gone.
+    lost: u64 = 0,
+    knocks: u64 = 0,
+    /// How often one of its bodies met something, and how often a walker came down on something.
+    met: u64 = 0,
+    landed: u64 = 0,
+    /// The hardest of those, in kilogram metres a second and in metres a second.
+    hardest_blow: f32 = 0.0,
+    hardest_landing: f32 = 0.0,
+    movers: Mover.SoA = Mover.SoA.new(),
+    /// The systems of one tick, in order, by name: those before physics, and those after it.
+    systems: Vec<str> = [],
+    systems_after: Vec<str> = [],
+}
+
+/// How many movers a fresh game has. They share the host's bodies by turns.
+pub const MOVERS: u64 = 96
+
+impl api.Half for State {
+    fn fresh(seed: u64) -> State {
+        let g = State { rng: seed, movers: Mover.SoA.with_capacity(MOVERS) }
+        for i in 0..MOVERS {
+            let m = Mover {
+                id: i.to_u32(),
+                place: i.to_u32(),
+                body: api.NO_BODY,
+                mass: 0.0,
+                gain: 1.0 + api.draw_unit(mut g.rng) * 0.5,
+                tx: api.draw_unit(mut g.rng) * 6.0,
+                tz: api.draw_unit(mut g.rng) * 6.0,
+                seen_y: 0.0,
+                effort: 0.0,
+                pushes: 0,
+            }
+            g.movers.push(m)
+        }
+        g.systems = ["hand_over", "drift"]
+        g.systems_after = ["notice"]
+        g
+    }
+
+    /// Every column, the counters, the generator and the names.
+    fn hash(g: State) -> u64 {
+        let h = api.mix(api.HASH_START, g.tick)
+        h = api.mix(h, g.rng)
+        h = api.mix(h, g.lost)
+        h = api.mix(h, g.knocks)
+        h = api.mix(h, g.met)
+        h = api.mix(h, g.landed)
+        h = api.mix(h, g.hardest_blow.to_bits().to_u64() | (g.hardest_landing.to_bits().to_u64() << 32))
+        let n = g.movers.len()
+        h = api.mix(h, n)
+        for i in 0..n {
+            h = api.mix(h, g.movers.id[i].to_u64() | (g.movers.place[i].to_u64() << 32))
+            h = api.mix(h, g.movers.body[i])
+            h = api.mix(h, g.movers.mass[i].to_bits().to_u64() | (g.movers.gain[i].to_bits().to_u64() << 32))
+            h = api.mix(h, g.movers.tx[i].to_bits().to_u64() | (g.movers.tz[i].to_bits().to_u64() << 32))
+            h = api.mix(h, g.movers.seen_y[i].to_bits().to_u64() | (g.movers.effort[i].to_bits().to_u64() << 32))
+            h = api.mix(h, g.movers.pushes[i])
+        }
+        for s in g.systems { h = api.mix_text(h, s) }
+        for s in g.systems_after { h = api.mix_text(h, s) }
+        h
+    }
+
+    fn rows(g: State) -> u64 { g.movers.len() }
+
+    fn systems(g: State) -> Vec<str> { g.systems.clone() }
+
+    fn after(g: State) -> Vec<str> { g.systems_after.clone() }
+
+    /// Nothing to mend yet: no column was ever added to `Mover`.
+    fn mend(mut g: State) {}
+}
+
+/// A byte of a drawn number as a number from -1 to 1.
+fn signed_unit(r: u64, shift: u64) -> f32 { (((r >> shift) & 0xFF).to_f32() - 127.5) / 127.5 }
+
+/// The first system: gives the engine this game's numbers.
+pub fn hand_over(mut _g: State) needs { api.World } {
+    for i in 0..api.World.walkers() { let _ = api.World.set_pace(i, PACE) }
+}
+
+/// THE system: every mover reads where its body is and how fast it goes, and pushes it towards
+/// its own point, lifting it when it is low. `PUSH` is how hard. A mover whose body is gone is
+/// counted in `lost` and left out; the tick goes on. Now and then the world's chance picks one
+/// body to knock.
+pub fn drift(mut g: State) -> u32 needs { api.World } {
+    let n = g.movers.len()
+    let have = api.World.bodies()
+    for i in 0..n {
+        if g.movers.body[i] == api.NO_BODY {
+            if have == 0 { continue }
+            let found = api.World.body(g.movers.place[i] % have)
+            g.movers.body[i] = found
+            g.movers.mass[i] = api.World.mass(found).kg
+            let _ = api.World.tell(found, true)
+        }
+        let body = g.movers.body[i]
+        let at = api.World.position(body)
+        if !at.known {
+            g.lost += 1
+            continue
+        }
+        let speed = api.World.velocity(body).v
+        let pull = PUSH * g.movers.gain[i] * DT
+        let slow = DAMP * DT
+        let lift: f32 = if at.v.y < FLOAT_AT { pull * 6.0 } else { 0.0 }
+        let m = g.movers.mass[i]
+        let _ = api.World.push(body, api.V3 {
+            x: m * ((g.movers.tx[i] - at.v.x) * pull - speed.x * slow),
+            y: m * (lift - speed.y * slow),
+            z: m * ((g.movers.tz[i] - at.v.z) * pull - speed.z * slow),
+        })
+        g.movers.seen_y[i] = at.v.y
+        g.movers.effort[i] = g.movers.effort[i] * 0.99 + pull
+        g.movers.pushes[i] = g.movers.pushes[i] + 1
+    }
+    if n > 0 && api.World.tick() % KNOCK_EVERY == 0 {
+        let r = api.World.draw()
+        let i = r % n
+        let m = g.movers.mass[i]
+        let body = g.movers.body[i]
+        if api.World.push(body, api.V3 { x: m * signed_unit(r, 8), y: m * 2.0, z: m * signed_unit(r, 16) }) {
+            let _ = api.World.twist(body, api.V3 { x: 0.05 * m * signed_unit(r, 24), y: 0.0, z: 0.05 * m * signed_unit(r, 32) })
+            g.knocks += 1
+        }
+    }
+    g.tick += 1
+    api.GO
+}
+
+/// After physics: counts what came of the tick, and keeps the hardest of each.
+pub fn notice(mut g: State) needs { api.World } {
+    for i in 0..api.World.events() {
+        let e = api.World.event(i)
+        if e.kind == api.MET {
+            g.met += 1
+            if e.impulse > g.hardest_blow { g.hardest_blow = e.impulse }
+        }
+        if e.kind == api.LANDED {
+            g.landed += 1
+            if e.speed > g.hardest_landing { g.hardest_landing = e.speed }
+        }
+    }
+}

@@ -1,0 +1,175 @@
+/// The simulated world: the tick number, the chance generator, the physics world, the walkers.
+///
+/// Nothing here reads a clock, a random source, a file or a thread's identity. Time is `tick`,
+/// input is one `Record` of the tape, and chance is `chance`, which is part of the state.
+namespace sim
+
+/// Seconds a tick moves the world on.
+pub const DT: f32 = 1.0 / core.TICKS_PER_SECOND.to_f32()
+/// Sub-steps of bbox3d in one tick.
+pub const SUB_STEPS: i32 = 4
+
+/// A walker of a `World`.
+@derive(Copy, Eq, Show)
+pub struct WalkerId { pub handle: core.Handle }
+
+/// How a walker walks: a game's numbers, as data. Each walker carries its own, so it is in the
+/// state and in its hash: a replay with other numbers differs from the tick they differ, and going
+/// back brings back the ones of then. The defaults are for a test room.
+@derive(Copy, Eq, Show)
+pub struct WalkerDef {
+    /// Steps, slopes, weight and fall: how it goes over the world.
+    pub gait: phys.Gait = phys.Gait {}
+    /// With the stick pushed all the way, in metres per second.
+    pub speed: f32 = 5.0
+    /// How fast it gets to the speed it wants: the part of that speed gained in a second, on the ground and in the air.
+    pub ground_accel: f32 = 10.0
+    pub air_accel: f32 = 1.5
+    /// The part of its speed over the ground it loses in a second. If `ground_accel` is less than this it does not get to its full speed.
+    pub friction: f32 = 6.0
+    /// Below this speed, in metres per second, friction is as at this speed when it does not want to go anywhere, so that it comes to a stop.
+    pub stop_speed: f32 = 1.5
+    /// Upwards, in metres per second, counted from the ground.
+    pub jump_speed: f32 = 5.5
+    /// The depths of water it knows, and what each does to it.
+    pub depths: Depths = Depths {}
+}
+
+/// A character that walks from input: a capsule mover and which way it faces.
+/// A plain motion model, here for the tests' load; a game's own can stand in its place.
+@derive(Copy, Eq, Show)
+pub struct Walker {
+    pub def: WalkerDef = WalkerDef {}
+    /// Metres of water over its feet, and which of its depths that is: 0 is none, 1 is `def.depths.each[0]`.
+    pub water: f32 = 0.0
+    pub depth_state: u32 = 0
+    pub mover: phys.Mover = phys.Mover {}
+    /// Radians about the y axis. Zero faces +z.
+    pub facing: f32 = 0.0
+    /// Which way it wants to go, as a unit direction on the ground or zero. Set by the input phase.
+    pub wish: phys.Vec3 = phys.Vec3 {}
+    /// How fast, in metres per second.
+    pub wish_speed: f32 = 0.0
+    pub wants_jump: bool = false
+    /// A body it keeps its eyes on, or `phys.Body.none()`.
+    pub watch: phys.Body = phys.Body { handle: core.Handle { index: 0, generation: 0 } }
+    /// Where `watch` is, as an angle from `facing`.
+    pub look: f32 = 0.0
+}
+
+/// Where a walker is, for presentation.
+@derive(Copy, Eq, Show)
+pub struct WalkerPose { pub position: phys.Vec3, pub facing: f32 }
+
+/// Where a body is, for presentation.
+@derive(Copy, Eq, Show)
+pub struct BodyPose { pub body: phys.Body, pub position: phys.Vec3, pub rotation: phys.Quat }
+
+/// What a walker did or met in a tick.
+@derive(Copy, Eq, Show)
+pub enum Did {
+    /// It came down on `body` at `speed` metres per second.
+    Landed,
+    /// There is no ground under it any more: it jumped, or walked off an edge.
+    Left,
+    /// It went from depth state `was` to `now`, with `speed` metres of water over its feet.
+    ChangedDepth,
+    /// It is in the sensor on `body`. Told in every tick it is in.
+    IsIn,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Happened {
+    pub walker: WalkerId
+    pub did: Did
+    pub body: phys.Body = phys.Body { handle: core.Handle { index: 0, generation: 0 } }
+    pub speed: f32 = 0.0
+    pub was: u32 = 0
+    pub now: u32 = 0
+}
+
+/// Of what one walker does in a tick, how many there is room for; all walkers share the room.
+priv const HAPPENED_EACH: u64 = 8
+
+/// The frame value: what the snapshot phase writes for presentation at the end of a tick.
+/// It is made from the state and is not part of it.
+@derive(Show)
+pub struct Frame {
+    pub tick: u64 = 0
+    /// What happened in the tick.
+    pub pushes: u32 = 0
+    pub jumps: u32 = 0
+    /// What the walkers did, by the walker, lowest first. See `Happened`.
+    pub happened: Vec<Happened> = []
+    /// How much more of that there was no room for.
+    pub missed: u32 = 0
+    pub walkers: Vec<WalkerPose> = []
+    pub bodies: Vec<BodyPose> = []
+}
+
+pub struct World {
+    /// How many ticks are done.
+    pub tick: u64
+    /// The chance generator's state. Never zero.
+    pub chance: u64
+    pub physics: phys.World
+    /// At most `walker_budget` of them. They are added and not yet removed, so a `WalkerId` is its
+    /// place here with generation 1.
+    pub walkers: Vec<Walker>
+    pub walker_budget: u32
+    /// At most `MAX_WATERS`. They are added and not removed, as walkers are.
+    pub waters: Vec<WaterVolume>
+    /// The bodies the game made. See `World.make`.
+    pub made: MadeBodies
+    /// The walker that the tape's input moves, if `has_player`.
+    pub has_player: bool
+    pub player: WalkerId
+    /// The input of the tick being made, for the game to read. Not state: the next tick's record is put here before
+    /// anything reads it.
+    pub input: Input = Input {}
+    pub frame: Frame
+}
+
+/// A world at tick 0. `seed` starts the chance generator; 0 is taken as 1.
+pub fn World.new(move physics: phys.World, seed: u64, walker_budget: u32) -> World {
+    let room = physics.bodies().len
+    World {
+        tick: 0, chance: if seed == 0 { 1 } else { seed }, physics: move physics,
+        walkers: Vec.with_capacity<Walker>(walker_budget.to_u64()), walker_budget: walker_budget,
+        waters: Vec.with_capacity<WaterVolume>(MAX_WATERS.to_u64()), made: MadeBodies.new(),
+        has_player: false, player: WalkerId { handle: core.Handle.none() },
+        frame: Frame { happened: Vec.with_capacity<Happened>(walker_budget.to_u64() * HAPPENED_EACH), walkers: Vec.with_capacity<WalkerPose>(walker_budget.to_u64()), bodies: Vec.with_capacity<BodyPose>(room + 64) },
+    }
+}
+
+pub fn World.add_walker(mut w: World, walker: Walker) -> WalkerId fails { core.PoolFull } {
+    if w.walkers.len() >= w.walker_budget.to_u64() { fail core.PoolFull { budget: w.walker_budget } }
+    w.walkers.push(walker)
+    WalkerId { handle: core.Handle { index: (w.walkers.len() - 1).to_u32(), generation: 1 } }
+}
+
+/// The place of a walker in `walkers`.
+pub fn World.walker_index(w: World, id: WalkerId) -> u64 fails { core.Stale } {
+    if id.handle.generation != 1 || id.handle.index.to_u64() >= w.walkers.len() { fail core.Stale { handle: id.handle } }
+    id.handle.index.to_u64()
+}
+
+pub fn World.walker(w: World, id: WalkerId) -> Walker fails { core.Stale } { w.walkers[w.walker_index(id)?] }
+
+/// Says which walker the tape's input moves.
+pub fn World.set_player(mut w: World, id: WalkerId) fails { core.Stale } {
+    let _ = w.walker_index(id)?
+    w.player = id
+    w.has_player = true
+}
+
+/// The next number of the chance generator (xorshift64*). The only source of chance in a tick.
+@overflow(wrap)
+pub fn World.draw(mut w: World) -> u64 {
+    let s = w.chance
+    s = s ^ (s >> 12)
+    s = s ^ (s << 25)
+    s = s ^ (s >> 27)
+    w.chance = s
+    s * 0x2545F4914F6CDD1Du64
+}

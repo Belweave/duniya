@@ -1,0 +1,614 @@
+/// The design's own `look` (chapter 11), written with what real commands take: a thing in
+/// the world, a moment, a list. The two types here have a text form of their own, and their
+/// `cmd.Arg` is written by hand. Everything behind the commands is a test box.
+namespace cmd_design
+
+priv fn is_name(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false }
+    }
+    true
+}
+
+/// A thing in the world: the active one, or one by its path.
+@derive(Eq)
+pub enum EntityRef {
+    Active,
+    Path { path: str },
+}
+
+pub fn EntityRef.from_text(text: str) -> Option<EntityRef> {
+    if text == "active" { return .Some(.Active) }
+    for part in text.split("/") {
+        if !is_name(part) { return .None }
+    }
+    .Some(.Path { path: text.clone() })
+}
+
+pub fn EntityRef.to_text(e: EntityRef) -> str {
+    match e {
+        .Active => "active",
+        .Path { path } => path.clone(),
+    }
+}
+
+impl cmd.Arg for EntityRef {
+    fn kind() -> cmd.Kind { cmd.written("entity", "`active`, or a path such as `hall/lamp-desk`") }
+    fn from_value(v: cmd.Value) -> Option<EntityRef> { EntityRef.from_text(v.as_text()?) }
+    fn to_value(e: EntityRef) -> cmd.Value { cmd.Value.from_text(e.to_text()) }
+}
+
+/// A point in the world's time: now, a moment somebody named, or a tick by its number.
+@derive(Eq)
+pub enum Moment {
+    Now,
+    Named { name: str },
+    Tick { tick: u64 },
+}
+
+pub fn Moment.from_text(text: str) -> Option<Moment> {
+    if text == "now" { return .Some(.Now) }
+    let pair = try { std.text.split_once(text, ":")? } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if pair.before == "moment" && is_name(pair.after) { return .Some(.Named { name: pair.after.clone() }) }
+    if pair.before == "tick" {
+        let tick = try { std.num.parse_u64(pair.after)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        return .Some(.Tick { tick })
+    }
+    .None
+}
+
+pub fn Moment.to_text(m: Moment) -> str {
+    match m {
+        .Now => "now",
+        .Named { name } => "moment:$name",
+        .Tick { tick } => "tick:$tick",
+    }
+}
+
+impl cmd.Arg for Moment {
+    fn kind() -> cmd.Kind { cmd.written("moment", "`now`, `moment:NAME` or `tick:N`") }
+    fn from_value(v: cmd.Value) -> Option<Moment> { Moment.from_text(v.as_text()?) }
+    fn to_value(m: Moment) -> cmd.Value { cmd.Value.from_text(m.to_text()) }
+}
+
+/// A fraction of the full picture's size.
+pub type Scale = f32 where self > 0.0 && self <= 1.0
+
+@derive(cmd.Arg, Copy, Eq)
+pub enum Aov { Colour, Depth, Normals, Ids, Overdraw }
+
+/// Take a picture of the world as a camera sees it.
+@derive(cmd.Command)
+@cmd.Command(area: .Look,
+    when: "you changed something that can be seen",
+    when_not: "you want to know what a thing is: use show",
+    next: "judge pick",
+    example: "look --camera hall/lamp-desk --at moment:door-open --aov depth --scale 0.25",
+    errors: "no_camera: no camera has that name; busy (retry): the renderer is mid-frame")
+pub struct Look {
+    /// The camera to look through.
+    camera: EntityRef = .Active,
+    /// The moment to look at.
+    at: Moment = .Now,
+    /// What to draw for each pixel.
+    aov: Aov = .Colour,
+    /// Several moments on one sheet, so that motion is judged in motion.
+    @cmd.Command(most: 12)
+    sheet: Vec<Moment>,
+    /// How much smaller than the full picture.
+    @cmd.Command(unit: "fraction of full size")
+    scale: Scale = 0.5f32,
+}
+
+/// The picture that was taken.
+@derive(std.Json, std.JsonSchema)
+pub struct Looked {
+    /// Where the picture is.
+    picture: str,
+    /// How many moments are on it.
+    moments: u32,
+    /// Its width in pixels.
+    width: u32,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn look(a: Look) -> cmd.Did<Looked> needs { cmd_tests.Gpu } fails { cmd.Refusal } {
+    if a.camera == (EntityRef.Path { path: "lost" }) {
+        fail cmd.Refusal { code: "no_camera", what: "no camera is called `lost`", next: "show cameras" }
+    }
+    let texels = cmd_tests.Gpu.draw(a.scale)
+    let moments = if a.sheet.is_empty() { 1u32 } else { a.sheet.len().to_u32() }
+    cmd.Done.new(cmd.Unchecked.of("nobody has looked at this picture").and("sound was not rendered"))
+        .with_proof("picture", "out/look/0412.png", "b3:$texels")
+        .answer(Looked { picture: "out/look/0412.png", moments, width: (a.scale * 1920.0).to_u32() })
+}
+
+/// Compare pictures with a reference and say how far apart they are.
+@derive(cmd.Command)
+@cmd.Command(area: .Look,
+    when: "you have pictures and want a number, not an opinion",
+    when_not: "you have not taken a picture yet: use look",
+    example: "judge out/a.png out/b.png --tag lamp --tag night")
+pub struct Judge {
+    /// The pictures to judge.
+    @cmd.Command(positional: true, least: 1)
+    pictures: Vec<str>,
+    /// Labels to file the verdict under.
+    tag: Vec<str> = ["unfiled"],
+    /// How far apart two pictures may be, each number for one channel.
+    @cmd.Command(most: 3)
+    within: Vec<f32>,
+    /// The thing the pictures are of.
+    of: Option<EntityRef>,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn judge(a: Judge) -> cmd.Done {
+    cmd.Done.new(cmd.Unchecked.of("no picture was opened: this is a test box"))
+        .with_proof("verdict", "out/judge/${a.pictures.len()}-${a.tag.len()}.json", "b3:0")
+}
+
+/// Say which thing is under a point of the picture.
+@derive(cmd.Command)
+@cmd.Command(area: .Look,
+    when: "you see something in a picture and want to know what it is",
+    when_not: "you know its name: use show",
+    example: "pick 120 80")
+pub struct Pick {
+    /// The point, across then down.
+    @cmd.Command(positional: true, unit: "pixels", least: 2, most: 2)
+    point: Vec<u32>,
+    /// The moment the picture was taken at.
+    at: Moment = .Now,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn pick(a: Pick) -> cmd.Done needs { cmd_tests.World } {
+    let _ = cmd_tests.World.advance(0)
+    cmd.Done.new(cmd.Unchecked.of("nothing was picked: this is a test box"))
+}
+
+/// TEST BOX. Reach two services, written against the order of their names. It is in neither registry.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "you want to see the order a command's reach is shown in",
+    when_not: "you want anything done",
+    example: "both")
+pub struct Both {
+    /// How far to go.
+    far: u32 = 0,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn both(a: Both) -> cmd.Done needs { cmd_tests.World, cmd_tests.Gpu } {
+    let _ = cmd_tests.World.advance(0)
+    cmd.Done.new(cmd.Unchecked.of("nothing was done: this is a test box"))
+}
+
+/// The registry: the functions that run.
+pub fn commands(mut t: cmd.Turn) needs { cmd_tests.Gpu, cmd_tests.World } {
+    Run_for_look(mut t)
+    Run_for_judge(mut t)
+    Run_for_pick(mut t)
+}
+
+/// The same commands, described only. This one needs nothing.
+pub fn listed(mut t: cmd.Turn) {
+    List_for_look(mut t)
+    List_for_judge(mut t)
+    List_for_pick(mut t)
+}
+
+/// The registry as a front that only describes builds it: no service is provided.
+pub fn registry() -> cmd.Registry {
+    let t = cmd.Turn.listing()
+    listed(mut t)
+    cmd.Turn.registry(move t, "duniya")
+}
+
+pub fn by_words(line: str) -> cmd.Receipt needs { cmd_tests.Gpu, cmd_tests.World } {
+    let words = cmd.words_of(line)
+    let t = cmd.Turn.call(words[0], .Words { words: [words[i].clone() for i in 1..words.len()] })
+    commands(mut t)
+    cmd.Turn.receipt(move t, cmd_tests.stamp())
+}
+
+pub fn by_json(name: str, text: str) -> cmd.Receipt needs { cmd_tests.Gpu, cmd_tests.World } {
+    let t = cmd.Turn.call(name, .Json { text: text.clone() })
+    commands(mut t)
+    cmd.Turn.receipt(move t, cmd_tests.stamp())
+}
+
+// ---- definitions with faults, kept out of the registry above
+
+/// A command whose lists are declared wrongly, each in its own way.
+@derive(cmd.Command)
+@cmd.Command(area: .Know, when: "never", when_not: "always", example: "bad-lists a b")
+pub struct BadLists {
+    /// A list, and then another bare word.
+    @cmd.Command(positional: true)
+    first: Vec<str>,
+    @cmd.Command(positional: true)
+    second: Option<str>,
+    /// A count on what is not a list.
+    @cmd.Command(least: 1)
+    name: str = "x",
+    /// A list of lists.
+    grid: Vec<Vec<u8>>,
+    /// More at least than at most.
+    @cmd.Command(least: 3, most: 2)
+    few: Vec<u8> = [1u8, 2u8, 3u8],
+}
+
+@derive(cmd.List)
+pub fn bad_lists(a: BadLists) -> cmd.Done { cmd.Done.new(cmd.Unchecked.nothing("it never runs")) }
+
+/// A command whose example holds more items than its list takes.
+@derive(cmd.Command)
+@cmd.Command(area: .Know, when: "never", when_not: "always", example: "full-example 1 2 3")
+pub struct FullExample {
+    @cmd.Command(positional: true, most: 2)
+    n: Vec<u8>,
+}
+
+@derive(cmd.List)
+pub fn full_example(a: FullExample) -> cmd.Done { cmd.Done.new(cmd.Unchecked.nothing("it never runs")) }
+
+/// A second list that has drifted from `commands`: one command is missing.
+pub fn listed_short(mut t: cmd.Turn) {
+    List_for_look(mut t)
+    List_for_pick(mut t)
+}
+
+/// A second list in another order.
+pub fn listed_turned(mut t: cmd.Turn) {
+    List_for_judge(mut t)
+    List_for_look(mut t)
+    List_for_pick(mut t)
+}
+
+priv fn same_given(line: str, name: str, json: str, want: str) needs { cmd_tests.Gpu, cmd_tests.World, std.test.Asserts } {
+    let w = by_words(line)
+    let j = by_json(name, json)
+    std.test.assert_eq(line, w.code(), "")
+    std.test.assert_eq(json, j.code(), "")
+    std.test.assert_eq(line, w.given().to_json(), want)
+    std.test.assert_eq(json, j.given().to_json(), want)
+}
+
+/// One mistake on both surfaces: the same code and the same words, and a code the command lists.
+priv fn same_mistake(line: str, name: str, json: str, code: str) needs { cmd_tests.Gpu, cmd_tests.World, std.test.Asserts } {
+    let w = by_words(line)
+    let j = by_json(name, json)
+    std.test.assert_eq(line, w.code(), code)
+    std.test.assert_eq(json, j.code(), code)
+    assert w.refusal() == j.refusal()
+    assert registry().lists_code(name, code)
+}
+
+priv fn what(r: cmd.Receipt) -> str {
+    match r.refusal() {
+        .Some(refusal) => refusal.what.clone(),
+        .None => "",
+    }
+}
+
+test "a type with a text form of its own is read by its own code on both surfaces" {
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        same_given("look --camera hall/lamp-desk --at moment:door-open", "look",
+            "{\"camera\":\"hall/lamp-desk\",\"at\":\"moment:door-open\"}",
+            "{\"camera\":\"hall/lamp-desk\",\"at\":\"moment:door-open\",\"aov\":\"colour\",\"sheet\":[],\"scale\":0.5}")
+        same_given("look --at tick:412 --camera=active", "look", "{\"at\":\"tick:412\",\"camera\":\"active\"}",
+            "{\"camera\":\"active\",\"at\":\"tick:412\",\"aov\":\"colour\",\"sheet\":[],\"scale\":0.5}")
+        // `tick:0412` is the same moment; `given` shows the moment the struct holds.
+        same_given("pick 1 2 --at tick:0412", "pick", "{\"point\":[1,2],\"at\":\"tick:0412\"}", "{\"point\":[1,2],\"at\":\"tick:412\"}")
+        same_given("judge a.png --of hall", "judge", "{\"pictures\":[\"a.png\"],\"of\":\"hall\"}",
+            "{\"pictures\":[\"a.png\"],\"tag\":[\"unfiled\"],\"within\":[],\"of\":\"hall\"}")
+    }
+    // The struct holds the type, not the text.
+    let spec = cmd.spec_of<Look>([])
+    let w: Look = cmd.Command.decode<Look>(cmd.settle(spec, .Words { words: ["--at", "tick:7", "--camera", "hall/door"] })?)?
+    let j: Look = cmd.Command.decode<Look>(cmd.settle(spec, .Json { text: "{\"camera\":\"hall/door\",\"at\":\"tick:7\"}" })?)?
+    assert w.at == (Moment.Tick { tick: 7 }) && j.at == w.at
+    assert w.camera == (EntityRef.Path { path: "hall/door" }) && j.camera == w.camera
+}
+
+test "a text its type does not take is refused with bad_text and the type's grammar" {
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        same_mistake("look --camera Hall", "look", "{\"camera\":\"Hall\"}", "bad_text")
+        same_mistake("look --at yesterday", "look", "{\"at\":\"yesterday\"}", "bad_text")
+        same_mistake("look --at tick:soon", "look", "{\"at\":\"tick:soon\"}", "bad_text")
+        same_mistake("look --at tick:99999999999999999999", "look", "{\"at\":\"tick:99999999999999999999\"}", "bad_text")
+        same_mistake("judge a.png --of hall//desk", "judge", "{\"pictures\":[\"a.png\"],\"of\":\"hall//desk\"}", "bad_text")
+        // one bad item spoils its list
+        same_mistake("look --sheet tick:1 --sheet tock", "look", "{\"sheet\":[\"tick:1\",\"tock\"]}", "bad_text")
+        std.test.assert_eq("what", what(by_words("look --camera Hall")),
+            "camera is Hall, which does not read as entity: write `active`, or a path such as `hall/lamp-desk`")
+        std.test.assert_eq("what", what(by_json("look", "{\"at\":\"yesterday\"}")),
+            "at is yesterday, which does not read as moment: write `now`, `moment:NAME` or `tick:N`")
+        // JSON carries such a type as a string and as nothing else.
+        assert by_json("look", "{\"at\":412}").code() == "wrong_type"
+        assert by_json("look", "{\"camera\":true}").code() == "wrong_type"
+        assert by_json("look", "{\"camera\":null}").code() == "wrong_type"
+        assert by_json("judge", "{\"pictures\":[\"a\"],\"of\":null}").ok()
+        // On the command line a number is a text like any other, and the type's own code refuses it.
+        assert by_words("look --at 412").code() == "bad_text"
+    }
+}
+
+test "a list is a flag said again on the command line and an array in JSON" {
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        same_given("look --sheet tick:1 --sheet now --sheet=moment:door-open", "look",
+            "{\"sheet\":[\"tick:1\",\"now\",\"moment:door-open\"]}",
+            "{\"camera\":\"active\",\"at\":\"now\",\"aov\":\"colour\",\"sheet\":[\"tick:1\",\"now\",\"moment:door-open\"],\"scale\":0.5}")
+        // bare words fill a list that takes them, flags may stand between, and `--` ends the flags
+        same_given("judge a.png --tag lamp b.png --tag night --within 0.5 --within 1", "judge",
+            "{\"pictures\":[\"a.png\",\"b.png\"],\"tag\":[\"lamp\",\"night\"],\"within\":[0.5,1]}",
+            "{\"pictures\":[\"a.png\",\"b.png\"],\"tag\":[\"lamp\",\"night\"],\"within\":[0.5,1.0],\"of\":null}")
+        same_given("judge --pictures a.png --pictures b.png -- --c.png", "judge", "{\"pictures\":[\"a.png\",\"b.png\",\"--c.png\"]}",
+            "{\"pictures\":[\"a.png\",\"b.png\",\"--c.png\"],\"tag\":[\"unfiled\"],\"within\":[],\"of\":null}")
+        same_given("pick 120 80", "pick", "{\"point\":[120,80]}", "{\"point\":[120,80],\"at\":\"now\"}")
+        // each item is held like a single value of its type
+        same_mistake("pick 120 eighty", "pick", "{\"point\":[120,\"eighty\"]}", "wrong_type")
+        same_mistake("pick 120 4294967296", "pick", "{\"point\":[120,4294967296]}", "out_of_range")
+        same_mistake("judge a --within far", "judge", "{\"pictures\":[\"a\"],\"within\":[\"far\"]}", "wrong_type")
+        // JSON takes an array for a list and nothing else, and no array for anything else
+        assert by_json("judge", "{\"pictures\":\"a.png\"}").code() == "wrong_type"
+        assert by_json("judge", "{\"pictures\":[\"a.png\"],\"tag\":null}").code() == "wrong_type"
+        assert by_json("judge", "{\"pictures\":[[\"a.png\"]]}").code() == "wrong_type"
+        assert by_json("judge", "{\"pictures\":[null]}").code() == "wrong_type"
+        assert by_json("look", "{\"camera\":[\"hall\"]}").code() == "wrong_type"
+        assert by_json("judge", "{\"pictures\":[\"a\"],\"pictures\":[\"b\"]}").code() == "duplicate_argument"
+    }
+}
+
+test "there is no comma form: a comma is part of the item" {
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        same_given("judge a,b --tag x,y", "judge", "{\"pictures\":[\"a,b\"],\"tag\":[\"x,y\"]}",
+            "{\"pictures\":[\"a,b\"],\"tag\":[\"x,y\"],\"within\":[],\"of\":null}")
+        same_mistake("look --sheet now,tick:1", "look", "{\"sheet\":[\"now,tick:1\"]}", "bad_text")
+        same_mistake("pick 120,80", "pick", "{\"point\":[\"120,80\"]}", "wrong_type")
+    }
+}
+
+test "a list left out is its default, and given echoes it" {
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        // empty unless the definition gives another default
+        let look = by_words("look")
+        assert look.ok()
+        assert look.given().to_json() == "{\"camera\":\"active\",\"at\":\"now\",\"aov\":\"colour\",\"sheet\":[],\"scale\":0.5}"
+        assert look.to_text().contains("given: camera=active at=now aov=colour sheet=[] scale=0.5\n")
+        let judge = by_json("judge", "{\"pictures\":[\"a.png\"]}")
+        assert judge.given().to_json() == "{\"pictures\":[\"a.png\"],\"tag\":[\"unfiled\"],\"within\":[],\"of\":null}"
+        // a list the caller sends replaces the default; it is not added to it
+        assert by_words("judge a.png --tag night").given().to_json() == "{\"pictures\":[\"a.png\"],\"tag\":[\"night\"],\"within\":[],\"of\":null}"
+        assert by_json("judge", "{\"pictures\":[\"a.png\"],\"tag\":[]}").given().to_json() == "{\"pictures\":[\"a.png\"],\"tag\":[],\"within\":[],\"of\":null}"
+    }
+    let r = registry()
+    assert r.spec("look")?.defaults.get("sheet") is .Some(.List { items }) && items.is_empty()
+    assert r.schema("look")?.contains("\"default\":[]}")
+    assert r.schema("judge")?.contains("\"default\":[\"unfiled\"]}")
+    assert r.help("judge")?.contains("default: [unfiled])")
+    assert r.help("look")?.contains("count: at most 12; default: empty)")
+}
+
+test "a list holds its least and most on both surfaces" {
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        same_mistake("pick 120", "pick", "{\"point\":[120]}", "wrong_count")
+        same_mistake("pick 1 2 3", "pick", "{\"point\":[1,2,3]}", "wrong_count")
+        same_mistake("judge a --within 1 --within 2 --within 3 --within 4", "judge", "{\"pictures\":[\"a\"],\"within\":[1,2,3,4]}", "wrong_count")
+        std.test.assert_eq("what", what(by_words("pick 120")), "point takes exactly 2 items, got 1")
+        std.test.assert_eq("what", what(by_json("judge", "{\"pictures\":[\"a\"],\"within\":[1,2,3,4]}")), "within takes at most 3 items, got 4")
+        assert by_words("judge a --within 1 --within 2 --within 3").ok()
+        let twelve = "look${" --sheet now".repeat(12)}"
+        assert by_words(twelve).ok()
+        assert by_words("$twelve --sheet now").code() == "wrong_count"
+        // a list that must hold an item cannot be left out, and cannot be sent empty
+        same_mistake("pick", "pick", "{}", "missing_argument")
+        same_mistake("judge --tag x", "judge", "{\"tag\":[\"x\"]}", "missing_argument")
+        assert by_json("judge", "{\"pictures\":[]}").code() == "wrong_count"
+        std.test.assert_eq("what", what(by_json("judge", "{\"pictures\":[]}")), "pictures takes at least 1 items, got 0")
+    }
+}
+
+test "a list and a written type are on the help, the schema and the guide" {
+    let r = registry()
+    assert r.faults().is_empty()
+    let help = r.help("look")?
+    assert help.starts_with("usage: duniya look [--camera ENTITY] [--at MOMENT] [--aov colour|depth|normals|ids|overdraw] [--sheet MOMENT]... [--scale NUMBER]\n")
+    assert help.contains("  --camera ENTITY: The camera to look through. (form: `active`, or a path such as `hall/lamp-desk`; default: active)\n")
+    assert help.contains("  --sheet MOMENT: Several moments on one sheet, so that motion is judged in motion. (form: `now`, `moment:NAME` or `tick:N`; say the flag once for each item; count: at most 12; default: empty)\n")
+    assert r.help("judge")?.starts_with("usage: duniya judge <pictures...> [--tag TEXT]... [--within NUMBER]... [--of ENTITY]\n")
+    assert r.help("pick")?.contains("  point or --point WHOLE: The point, across then down. (unit: pixels; range: 0 to 4294967295; one bare word for each item, or the flag once for each; count: exactly 2; required)\n")
+    let page = r.page("look")?
+    assert page.contains("  --at\n      The moment to look at.\n      type: moment; form: `now`, `moment:NAME` or `tick:N`; default: now\n")
+    assert page.contains("  --sheet\n      Several moments on one sheet, so that motion is judged in motion.\n      type: list of moment; form: `now`, `moment:NAME` or `tick:N`; say the flag once for each item; count: at most 12; default: empty\n")
+    assert r.page("judge")?.contains("      type: entity, may be left out; form: `active`, or a path such as `hall/lamp-desk`; default: none\n")
+    let look = std.json.Value.parse(r.schema("look")?)?.get("properties")?
+    std.test.assert_eq("camera", look.get("camera")?.encode(),
+        "{\"type\":\"string\",\"description\":\"The camera to look through. Form: `active`, or a path such as `hall/lamp-desk`.\",\"default\":\"active\"}")
+    std.test.assert_eq("sheet", look.get("sheet")?.encode(),
+        "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":12,\"description\":\"Several moments on one sheet, so that motion is judged in motion. Form: `now`, `moment:NAME` or `tick:N`.\",\"default\":[]}")
+    let judge = std.json.Value.parse(r.schema("judge")?)?
+    std.test.assert_eq("pictures", judge.get("properties")?.get("pictures")?.encode(),
+        "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"description\":\"The pictures to judge.\"}")
+    std.test.assert_eq("within", judge.get("properties")?.get("within")?.encode(),
+        "{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"maxItems\":3,\"description\":\"How far apart two pictures may be, each number for one channel.\",\"default\":[]}")
+    std.test.assert_eq("of", judge.get("properties")?.get("of")?.get("type")?.encode(), "[\"string\",\"null\"]")
+    std.test.assert_eq("required", judge.get("required")?.encode(), "[\"pictures\"]")
+    let point = std.json.Value.parse(r.schema("pick")?)?.get("properties")?.get("point")?
+    std.test.assert_eq("point", point.encode(),
+        "{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"minItems\":2,\"maxItems\":2,\"description\":\"The point, across then down. Unit: pixels.\"}")
+}
+
+test "a list declared wrongly is a fault of the definition" {
+    let t = cmd.Turn.listing()
+    List_for_bad_lists(mut t)
+    List_for_full_example(mut t)
+    let faults = cmd.Turn.registry(move t, "duniya").faults()
+    assert faults.contains("bad-lists: argument `second` is a bare word after a list, which takes every bare word left")
+    assert faults.contains("bad-lists: argument `name` has `least` or `most`, which belong on a list")
+    assert faults.contains("bad-lists: argument `grid` is a list of lists or of optional values, which the command line cannot spell")
+    assert faults.contains("bad-lists: argument `few` needs at least 3 items and takes at most 2")
+    assert faults.contains("full-example: the example does not fit the definition: wrong_count: n takes at most 2 items, got 3")
+}
+
+test "the design's look runs its example word for word and answers with its typed result" {
+    let r = registry()
+    assert r.faults().is_empty()
+    assert r.names() == ["look", "judge", "pick"]
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        for spec in r.specs() {
+            assert spec.page("duniya").contains("\nexample\n  duniya ${spec.example}\n")
+            let receipt = by_words(spec.example)
+            std.test.assert_eq(spec.example, receipt.code(), "")
+        }
+        let receipt = by_words(r.spec("look")?.example)
+        std.test.assert_eq("given", receipt.given().to_json(),
+            "{\"camera\":\"hall/lamp-desk\",\"at\":\"moment:door-open\",\"aov\":\"depth\",\"sheet\":[],\"scale\":0.25}")
+        // The receipt carries the answer as the function gave it, under `result`.
+        let sent = std.json.Value.parse(receipt.to_json())?
+        std.test.assert_eq("result", sent.get("result")?.encode(), "{\"picture\":\"out/look/0412.png\",\"moments\":1,\"width\":480}")
+        std.test.assert_eq("next", sent.get("next")?.encode(), "[\"judge\",\"pick\"]")
+        assert receipt.to_text().contains("result: {\"picture\":\"out/look/0412.png\",\"moments\":1,\"width\":480}\n")
+        // The function is still the Blood API, and its answer is a value of its type.
+        let did = look(Look { sheet: [Moment.Now, Moment.Tick { tick: 2 }], scale: Scale(0.25f32) })?
+        assert did.result.moments == 2 && did.result.width == 480
+        assert by_words("look --camera lost").code() == "no_camera"
+    }
+}
+
+test "a command that names its result type shows the result's fields; one that does not says so" {
+    let r = registry()
+    assert r.page("look")?.contains("\nresult: The picture that was taken.\n  picture: string. Where the picture is.\n  moments: integer. How many moments are on it.\n  width: integer. Its width in pixels.\n\nerrors\n")
+    assert r.page("pick")?.contains("\nresult: not described\n")
+    assert r.page("judge")?.contains("\nresult: not described\n")
+    let look = std.json.Value.parse(r.describe_json("look")?)?.get("result")?
+    assert look.encode() == r.result_schema("look")?
+    assert look.get("properties")?.get("moments")?.get("type")?.encode() == "\"integer\""
+    std.test.assert_eq("required", look.get("required")?.encode(), "[\"picture\",\"moments\",\"width\"]")
+    assert std.json.Value.parse(r.describe_json("pick")?)?.get("result")? is .Null
+    assert r.result_schema("pick")?.is_empty()
+    // The same holds for the registry made from the functions that run.
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        let old = cmd_tests.registry()
+        assert old.page("step")?.contains("\nresult: Where the world is after the step.\n  tick: integer. The tick the world is at now.\n")
+        assert old.page("look")?.contains("\nresult: not described\n")
+        assert old.page("show")?.contains("\nresult: not described\n")
+    }
+}
+
+/// Every key of `sent` is a property of `schema`, every required property is in `sent`, and
+/// `result`, when the schema describes one, has exactly the described fields.
+priv fn fits_schema(sent: std.json.Value, schema: std.json.Value) -> bool fails { std.NotFound } {
+    let properties = schema.get("properties")?
+    if sent is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if properties.get_view(keys[i]) is .None { return false }
+        }
+    } else {
+        return false
+    }
+    if schema.get("required")? is .List { items } {
+        for i in 0..items.len() {
+            if sent.get_view(items[i].as_str() ?? "") is .None { return false }
+        }
+    }
+    true
+}
+
+test "the schema of a receipt describes the receipts the command sends" {
+    let r = registry()
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        for line in ["look", "look --camera lost", "look --scale 9", "judge a.png", "pick 1 2", "pick"] {
+            let receipt = by_words(line)
+            let schema = std.json.Value.parse(r.receipt_schema(receipt.command())?)?
+            let sent = std.json.Value.parse(receipt.to_json())?
+            assert fits_schema(sent, schema)?
+            if sent.get_view("result") is .Some(result) {
+                assert fits_schema(result, schema.get("properties")?.get("result")?)?
+            }
+        }
+        // A receipt that says everything was checked carries its reason under a described key.
+        let stepped = std.json.Value.parse(cmd_tests.by_words("step 2").to_json())?
+        let schema = std.json.Value.parse(cmd_tests.registry().receipt_schema("step")?)?
+        assert stepped.get_view("all_checked_because") is .Some(_)
+        assert fits_schema(stepped, schema)?
+        assert fits_schema(stepped.get("result")?, schema.get("properties")?.get("result")?)?
+    }
+    // The result is described inside the receipt only for a command that names its type.
+    assert std.json.Value.parse(r.receipt_schema("look")?)?.get("properties")?.get("result")?.encode() == r.result_schema("look")?
+    assert std.json.Value.parse(r.receipt_schema("pick")?)?.get("properties")?.get_view("result") is .None
+}
+
+test "an MCP tool gets an outputSchema only when the front asks for one" {
+    let r = registry()
+    let plain = std.json.Value.parse(r.tools_json(cmd_tests.reaches())?)?
+    let with = std.json.Value.parse(r.tools_json_with_output(cmd_tests.reaches())?)?
+    assert plain.len() == 3 && with.len() == 3
+    for i in 0..plain.len() {
+        let a = plain.at(i)?
+        let b = with.at(i)?
+        assert a.get_view("outputSchema") is .None
+        assert a.get("inputSchema")? == b.get("inputSchema")?
+        assert a.get("annotations")? == b.get("annotations")?
+        assert b.get("outputSchema")?.encode() == r.receipt_schema(a.get("name")?.as_str() ?? "")?
+    }
+}
+
+test "a command's reach is in name order on every machine, whatever order its needs row was written in" {
+    // The order a derive is handed a `needs` row in depends on what the checkout built before
+    // (blood#8538). A surface that differed by machine would not be one definition.
+    let t = cmd.Turn.listing()
+    List_for_both(mut t)
+    let r = cmd.Turn.registry(move t, "duniya")
+    assert r.spec("both")?.needs == ["cmd_tests.Gpu", "cmd_tests.World"]
+    assert r.page("both")?.contains("\nreach: cmd_tests.Gpu, cmd_tests.World\n")
+}
+
+test "the commands are described without providing what they need" {
+    // No `provide` here: `listed` needs nothing, and still shows each command's reach.
+    let described = registry()
+    assert described.spec("look")?.needs == ["cmd_tests.Gpu"]
+    assert described.spec("pick")?.needs == ["cmd_tests.World"]
+    assert described.spec("judge")?.needs.is_empty()
+    assert described.page("look")?.contains("\nreach: cmd_tests.Gpu\n")
+    // The list that describes and the list that runs are the same commands, word for word.
+    provide { cmd_tests.Gpu.TestBox, cmd_tests.World.TestBox } {
+        let t = cmd.Turn.listing()
+        commands(mut t)
+        let run = cmd.Turn.registry(move t, "duniya")
+        assert run.differences(described).is_empty()
+        assert described.differences(run).is_empty()
+        for name in run.names() {
+            assert run.page(name)? == described.page(name)?
+            assert run.describe_json(name)? == described.describe_json(name)?
+        }
+        // A second list that has drifted is found.
+        let short = cmd.Turn.listing()
+        listed_short(mut short)
+        std.test.assert_eq("short", run.differences(cmd.Turn.registry(move short, "duniya")), ["judge: only in the first list"])
+        let turned = cmd.Turn.listing()
+        listed_turned(mut turned)
+        std.test.assert_eq("turned", run.differences(cmd.Turn.registry(move turned, "duniya")), ["the two lists hold the same commands in a different order"])
+        std.test.assert_eq("other", cmd_tests.registry().differences(run),
+            ["look: described differently by the two lists", "step: only in the first list", "show: only in the first list",
+                "judge: only in the second list", "pick: only in the second list"])
+    }
+}
+
+test "a call through the list that only describes is refused, not run" {
+    let t = cmd.Turn.call("look", .Words { words: [] })
+    listed(mut t)
+    let receipt = cmd.Turn.receipt(move t, cmd_tests.stamp())
+    std.test.assert_eq("code", receipt.code(), "broken_command")
+    let other = cmd.Turn.call("fly", .Words { words: [] })
+    listed(mut other)
+    std.test.assert_eq("code", cmd.Turn.receipt(move other, cmd_tests.stamp()).code(), "unknown_command")
+}

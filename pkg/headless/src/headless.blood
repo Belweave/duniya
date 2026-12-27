@@ -1,0 +1,363 @@
+/// The headless program of `sim`, in a package of its own: runs a tape through the test world and prints the hash of the
+/// state every so many ticks. `tools/same.sh` builds it and compares what machines print.
+///
+/// It takes its options from the command line and the tape from standard input, and writes to
+/// standard output and the standard error. It reads no clock, so it prints no timing line: the
+/// gate forbids the clock that needs no capability anywhere under `pkg`.
+namespace headless
+
+priv const USAGE: str = r#"usage: headless [--room R] [--ticks N] [--every N] [--plant TICK] [--rewind AT:TO] [--no-sleep] [--no-game]
+                [--dump TICK | --dump-state TICK] [--made-tape] < TAPE
+       headless [--room R] --budget [--no-sleep] < TAPE
+       headless [--room R] --gen-tape > TAPE
+  Runs the tape through the test world and prints `tick hash` every 100 ticks, then `final hash`.
+  --room R          which test room: `world` (sim.testworld, whose tape is world.tape; this one unless said) or
+                    `level` (sim.testlevel, whose tape is level.tape)
+  --ticks N         stops after N ticks (the whole tape unless said)
+  --every N         a hash every N ticks
+  --plant TICK      after that tick, moves one body by one unit in the last place: the fault that shows a comparison can fail
+  --rewind AT:TO    after tick AT, goes back to tick TO with `Rewind.seek` and runs on; prints what a run without it prints
+  --no-sleep        builds the world with sleeping off
+  --no-game         runs the host's half alone, with no game half: no gusts, and an empty game section in the state
+  --dump TICK       stops after that tick and prints every walker's and body's values as bit patterns, instead of hashes
+  --dump-state TICK stops after that tick and writes the snapshot's bytes, for `cmp -l` against another machine's
+  --budget          runs the tape with a budget of memory on every phase (sim.testworld.steady_with_sleep), or
+                    with --no-sleep a budget of none on the whole tick from tick 4,801, and prints that it
+                    held. Going over stops the program at the allocation (exit 101)
+  --made-tape       makes the tape as --gen-tape does instead of reading one, for a tool that gives no standard input
+  --gen-tape        writes the room's tape, which is committed as pkg/sim/tape/world.tape or level.tape"#
+
+/// Rewind keeps a snapshot every this many ticks, and this many of them.
+priv const REWIND_EVERY: u64 = 60
+priv const REWIND_KEEP: u64 = 32
+/// The most bytes of tape that are read.
+priv const TAPE_LIMIT: u64 = 1 << 26
+
+@derive(Copy)
+priv struct Options {
+    level: bool = false
+    gen_tape: bool = false
+    made_tape: bool = false
+    budget: bool = false
+    ticks: u64 = 0
+    every: u64 = 100
+    plant: u64 = 0
+    rewind_at: u64 = 0
+    rewind_to: u64 = 0
+    sleep: bool = true
+    game: bool = true
+    dump: u64 = 0
+    dump_state: u64 = 0
+}
+
+/// What the command line or the tape got wrong.
+priv struct Stop { why: str }
+
+priv fn number(text: str, flag: str) -> u64 fails { Stop } {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail Stop { why: "$flag wants a number, not `$text`" } }
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Stop } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        let bare = flag == "--gen-tape" || flag == "--no-sleep" || flag == "--made-tape" || flag == "--no-game" || flag == "--budget"
+        if !bare {
+            i += 1
+            if i >= args.len() { fail Stop { why: "$flag wants a value" } }
+        }
+        let value = if bare { "" } else { args[i].clone() }
+        if flag == "--gen-tape" { o.gen_tape = true }
+        else if flag == "--no-sleep" { o.sleep = false }
+        else if flag == "--no-game" { o.game = false }
+        else if flag == "--budget" { o.budget = true }
+        else if flag == "--made-tape" { o.made_tape = true }
+        else if flag == "--room" {
+            if value != "world" && value != "level" { fail Stop { why: "--room is world or level" } }
+            o.level = value == "level"
+        }
+        else if flag == "--ticks" { o.ticks = number(value, flag)? }
+        else if flag == "--every" { o.every = number(value, flag)? }
+        else if flag == "--plant" { o.plant = number(value, flag)? }
+        else if flag == "--dump" { o.dump = number(value, flag)? }
+        else if flag == "--dump-state" { o.dump_state = number(value, flag)? }
+        else if flag == "--rewind" {
+            let parts = value.split(":")
+            if parts.len() != 2 { fail Stop { why: "--rewind wants AT:TO" } }
+            o.rewind_at = number(parts[0], flag)?
+            o.rewind_to = number(parts[1], flag)?
+            if o.rewind_to >= o.rewind_at { fail Stop { why: "--rewind goes back: TO is before AT" } }
+        } else { fail Stop { why: "unknown option $flag" } }
+        i += 1
+    }
+    if o.every == 0 { fail Stop { why: "--every is at least 1" } }
+    o
+}
+
+priv fn hex(mut out: std.bytes.Bytes, x: f32) {
+    out.push_byte(' ')
+    out.push_hex(x.to_bits().to_u64(), 8, .Lower)
+}
+
+/// Every value of every walker and body as bit patterns, one line each: so that two machines
+/// that differ can name the first body and the first value (AGENTS.md, rule 12).
+priv fn dump(mut w: sim.World, game: sim.Game, mut out: std.bytes.Bytes) fails { Stop, phys.Refusal } {
+    out.push_str("dump tick ${w.tick}\n")
+    out.push_str("chance ")
+    out.push_hex(w.chance, 16, .Lower)
+    out.push_byte('\n')
+    for i in 0..w.walkers.len() {
+        let k = w.walkers[i]
+        out.push_str("walker $i pos")
+        for x in [k.mover.pos.x, k.mover.pos.y, k.mover.pos.z] { hex(mut out, x) }
+        out.push_str(" vel")
+        for x in [k.mover.vel.x, k.mover.vel.y, k.mover.vel.z] { hex(mut out, x) }
+        out.push_str(" facing")
+        hex(mut out, k.facing)
+        out.push_str(" look")
+        hex(mut out, k.look)
+        out.push_str(" wish")
+        for x in [k.wish.x, k.wish.z, k.wish_speed] { hex(mut out, x) }
+        out.push_str(if k.mover.on_ground { " ground 1\n" } else { " ground 0\n" })
+    }
+    let bodies = w.physics.bodies().to_vec()
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        let p = w.physics.position(b)?
+        let q = w.physics.rotation(b)?
+        let v = w.physics.linear_velocity(b)?
+        let a = w.physics.angular_velocity(b)?
+        out.push_str("body ")
+        if i < 10 { out.push_byte('0') }
+        out.push_u64(i)
+        out.push_str(" pos")
+        for x in [p.x, p.y, p.z] { hex(mut out, x) }
+        out.push_str(" rot")
+        for x in [q.x, q.y, q.z, q.w] { hex(mut out, x) }
+        out.push_str(" lin")
+        for x in [v.x, v.y, v.z] { hex(mut out, x) }
+        out.push_str(" ang")
+        for x in [a.x, a.y, a.z] { hex(mut out, x) }
+        out.push_str(if w.physics.is_awake(b)? { " awake 1 " } else { " awake 0 " })
+        out.push_str(w.physics.name(b)?)
+        out.push_byte('\n')
+    }
+    let state = std.bytes.Bytes.new()
+    w.physics.save_state(mut state)
+    out.push_str("physics bytes ${state.len()} xxh64 ")
+    out.push_hex(std.hash.xxh64(state.view_of(), 0), 16, .Lower)
+    let snap = sim.Snapshot.new()
+    try { w.snapshot(game, mut snap)? } catch {
+        sim.Nan { field, index } => fail Stop { why: "tick ${w.tick}: $field of number $index is not a number" }
+        _ => ?
+    }
+    let game_bytes = std.bytes.Bytes.new()
+    let pack = game.pack
+    pack(game.state, mut game_bytes)
+    out.push_str("\ngame bytes ${game_bytes.len()} xxh64 ")
+    out.push_hex(std.hash.xxh64(game_bytes.view_of(), 0), 16, .Lower)
+    out.push_str("\nstate bytes ${snap.bytes().len} hash ")
+    out.push_hex(snap.hash(), 16, .Lower)
+    out.push_byte('\n')
+}
+
+/// The room that was asked for.
+priv fn room(o: Options) -> sim.testworld.Built fails { phys.Refusal, core.PoolFull, core.Stale } {
+    if o.level { sim.testlevel.build(o.sleep)? } else { sim.testworld.build(o.sleep)? }
+}
+
+priv fn close(o: Options, standin: sim.Game) { if o.level { sim.testlevel.close(standin) } else { sim.testworld.close(standin) } }
+
+/// What a run counted, to show that the world was busy.
+@derive(Copy)
+priv struct Busy { pushes: u64 = 0, jumps: u64 = 0, awake_ticks: u64 = 0, awake_bodies: u64 = 0, contacts: u64 = 0, ticks: u64 = 0 }
+
+priv fn Busy.count(mut b: Busy, w: sim.World) {
+    b.ticks += 1
+    b.pushes += w.frame.pushes.to_u64()
+    b.jumps += w.frame.jumps.to_u64()
+    let awake = w.physics.awake_bodies()
+    if awake > 0 { b.awake_ticks += 1 }
+    b.awake_bodies += awake
+    b.contacts += w.physics.awake_contacts()
+}
+
+priv fn run(o: Options, tape: sim.Tape) needs { std.sys.Stdio } fails { Stop, std.sys.IoError, phys.Refusal, core.Stale, core.PoolFull, sim.BadSnapshot, sim.OutOfRange, sim.GameStopped } {
+    let ticks = if o.ticks == 0 { tape.len() } else { o.ticks }
+    if ticks > tape.len() { fail Stop { why: "the tape has only ${tape.len()} ticks" } }
+    if o.plant > ticks || o.dump > ticks || o.dump_state > ticks || o.rewind_at > ticks { fail Stop { why: "--plant, --dump, --dump-state and --rewind name a tick of the run" } }
+    let built = room(o)?
+    let w = built.world
+    if !tape.fits(mut w) { fail Stop { why: "the tape is of a world with other shapes than this one's" } }
+    let standin = built.game
+    let game = if o.game { standin } else { sim.Game.none() }
+    let plant_body = built.moving[7]
+    let rewind = sim.Rewind.new(REWIND_EVERY, REWIND_KEEP)
+    let snap = sim.Snapshot.new()
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let chain = std.hash.Xxh64.new(0)
+    let word = std.bytes.Bytes.with_capacity(8)
+    let busy = Busy {}
+    let rewound = false
+    let listing = o.dump == 0 && o.dump_state == 0
+    if listing {
+        out.push_str("# duniya sim hashes v1\n# tape ")
+        out.push_hex(tape.hash(), 16, .Lower)
+        out.push_str(" ticks $ticks every ${o.every}\n")
+        if o.level { out.push_str("# room level\n") }
+        if !o.sleep { out.push_str("# sleeping off\n") }
+        if !o.game { out.push_str("# no game half\n") }
+        if o.plant != 0 { out.push_str("# PLANTED FAULT after tick ${o.plant}\n") }
+    }
+    try {
+        rewind.note(mut w, game)?
+        while w.tick < ticks {
+            sim.step(mut w, game, tape.at(w.tick))?
+            busy.count(w)
+            if o.plant != 0 && w.tick == o.plant {
+                let b = plant_body
+                let p = w.physics.position(b)?
+                w.physics.set_pose(b, phys.Vec3.new(std.f32.from_bits(p.x.to_bits() + 1), p.y, p.z), w.physics.rotation(b)?)?
+            }
+            rewind.note(mut w, game)?
+            if o.rewind_at != 0 && w.tick == o.rewind_at && !rewound {
+                rewound = true
+                rewind.seek(mut w, game, tape, o.rewind_to)?
+                continue
+            }
+            // After a rewind the ticks before AT are run a second time; their hashes were printed the first time.
+            // AT's own hash is printed on the second arrival, from the world that went back.
+            if rewound && w.tick < o.rewind_at { continue }
+            if o.dump != 0 && w.tick == o.dump {
+                dump(mut w, game, mut out)?
+                break
+            }
+            if o.dump_state != 0 && w.tick == o.dump_state {
+                w.snapshot(game, mut snap)?
+                out.push_bytes(snap.bytes())
+                break
+            }
+            if listing && w.tick % o.every == 0 {
+                w.snapshot(game, mut snap)?
+                out.push_u64(w.tick)
+                out.push_byte(' ')
+                out.push_hex(snap.hash(), 16, .Lower)
+                out.push_byte('\n')
+                word.clear()
+                word.push_u64_le(snap.hash())
+                chain.update(word)
+            }
+        }
+    } catch {
+        sim.Nan { field, index } => fail Stop { why: "tick ${w.tick}: $field of number $index is not a number. A NaN is never hashed" }
+        _ => ?
+    }
+    if listing {
+        out.push_str("final ")
+        out.push_hex(chain.finish(), 16, .Lower)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+    let n = std.num.max(busy.ticks, 1)
+    let said = if o.level { let n = sim.testlevel.counts(standin); "${n[0]} met, ${n[1]} met again, ${n[2]} came in, ${n[3]} went out, ${n[4]} landed, ${n[5]} left, ${n[6]} depths, ${n[7]} in a sensor" } else { "${sim.testworld.gusts(standin)} gusts" }
+    close(o, standin)
+    std.sys.Stdio.eprintln("headless: ${w.tick} ticks, ${tape.edit_count()} edits on the tape, $said, ${busy.pushes} pushes, ${busy.jumps} jumps, bodies awake in ${busy.awake_ticks} of ${busy.ticks} ticks run, mean ${busy.awake_bodies / n} awake bodies and ${busy.contacts / n} awake contacts${if rewound { ", went back from ${o.rewind_at} to ${o.rewind_to}" } else { "" }}")
+}
+
+/// The whole tape under the budgets of `sim.testworld`. It prints only if every one held.
+priv fn budget_run(o: Options, tape: sim.Tape) needs { std.sys.Stdio } fails { Stop, std.sys.IoError, phys.Refusal, core.Stale, core.PoolFull, sim.GameStopped } {
+    if tape.len() != (if o.level { sim.testlevel.TAPE_TICKS } else { sim.testworld.TAPE_TICKS }) { fail Stop { why: "--budget is for the room's own tape: the ceilings were counted on it" } }
+    if o.level && !o.sleep { fail Stop { why: "in the room `level` things are made and taken away: there is no tick that asks for nothing" } }
+    let built = room(o)?
+    let w = built.world
+    let game = built.game
+    let warm = if o.sleep { sim.testworld.WARM_TICKS } else { sim.testworld.WARM_TICKS_NO_SLEEP }
+    while w.tick < warm { sim.step(mut w, game, tape.at(w.tick))? }
+    let out = std.bytes.Bytes.new()
+    if o.level {
+        sim.testlevel.steady_with_sleep(mut w, game, tape, tape.len())?
+        out.push_str("budget held, room level: ticks ${warm + 1} to ${w.tick} under the budgets of sim.testlevel.steady_with_sleep\n")
+    } else if o.sleep {
+        sim.testworld.steady_with_sleep(mut w, game, tape, tape.len())?
+        out.push_str("budget held, sleeping on: ticks ${warm + 1} to ${w.tick} under the budgets of sim.testworld.steady_with_sleep\n")
+    } else {
+        sim.testworld.steady_whole_ticks(mut w, game, tape, tape.len())?
+        out.push_str("budget held, sleeping off: ticks ${warm + 1} to ${w.tick} under the budget of sim.testworld.steady_whole_ticks, which is none\n")
+    }
+    close(o, game)
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn made_tape(o: Options) -> sim.Tape fails { sim.BadTape, phys.Refusal, core.Stale, core.PoolFull } {
+    let built = room(o)?
+    close(o, built.game)
+    if o.level {
+        let w = built.world
+        w.physics.list_shapes()
+        return sim.testlevel.tape(built.player, w.physics.shapes(), sim.testlevel.TAPE_SEED, sim.testlevel.TAPE_TICKS)?
+    }
+    sim.testworld.tape(built.moving, built.player, sim.testworld.TAPE_SEED, sim.testworld.TAPE_TICKS)?
+}
+
+priv fn gen_tape(o: Options) needs { std.sys.Stdio } fails { std.sys.IoError, sim.BadTape, phys.Refusal, core.Stale, core.PoolFull } {
+    let tape = made_tape(o)?
+    let out = std.bytes.Bytes.new()
+    tape.encode(mut out)
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.eprintln("headless: wrote the tape, ${out.len()} bytes, ${tape.len()} ticks, ${tape.edit_count()} edits, hash ${tape.hash()}")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let parsed = try parse(args)
+    let o = match parsed {
+        .Ok(options) => options,
+        .Err(stop) => {
+            std.sys.Stdio.eprintln("headless: ${stop.why}")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    try {
+        if o.gen_tape { gen_tape(o)? } else if o.made_tape { run(o, made_tape(o)?)? } else {
+            let bytes = std.sys.Stdio.read_all_bytes(TAPE_LIMIT)?
+            let tape = try { sim.Tape.parse(bytes.view_of())? } catch { e => fail Stop { why: "standard input is not a tape: $e" } }
+            if o.budget { budget_run(o, tape)? } else { run(o, tape)? }
+        }
+        0
+    } catch {
+        Stop { why } => {
+            std.sys.Stdio.eprintln("headless: $why")
+            2
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("headless: cannot read the tape or write the hashes")
+            1
+        }
+        sim.BadTape.NotFinite => {
+            std.sys.Stdio.eprintln("headless: the tape generator made a float that is not finite")
+            1
+        }
+        phys.Refusal.Stale | phys.Refusal.Invalid | phys.Refusal.TooManyShapes | phys.Refusal.NotStatic | phys.Refusal.WrongJoint | phys.Refusal.NotKinematic => {
+            std.sys.Stdio.eprintln("headless: the physics world refused a call")
+            1
+        }
+        core.Stale { .. } | core.PoolFull { .. } => {
+            std.sys.Stdio.eprintln("headless: a walker's handle is stale, or there are too many walkers")
+            1
+        }
+        sim.OutOfRange { tick } => {
+            std.sys.Stdio.eprintln("headless: tick $tick is out of rewind's range")
+            1
+        }
+        sim.GameStopped { tick, code } => {
+            std.sys.Stdio.eprintln("headless: the game half stopped tick $tick with its code $code")
+            1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("headless: a snapshot or the tape is broken")
+            1
+        }
+    }
+}

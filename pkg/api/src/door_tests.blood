@@ -1,0 +1,297 @@
+/// A whole image in a test program: a state, a table, a door of the real C shape, and a host
+/// that knows only the door's address. Two state types stand for the game before and after
+/// an edit.
+namespace api_tests
+
+@derive(std.SoA, std.Json, Copy)
+pub struct Row { id: u32, heat: f32 }
+
+/// The state before the edit.
+@derive(std.Json)
+pub struct Before { tick: u64 = 0, rows: Row.SoA = Row.SoA.new(), systems: Vec<str> = [] }
+
+@derive(std.SoA, std.Json, Copy)
+pub struct WideRow { id: u32, heat: f32, mood: u8 = 0 }
+
+/// The state after it: a field more, and a column more in the table.
+@derive(std.Json)
+pub struct After { tick: u64 = 0, rows: WideRow.SoA = WideRow.SoA.new(), systems: Vec<str> = [], wind: f32 = 0.5 }
+
+impl api.Half for Before {
+    fn fresh(seed: u64) -> Before {
+        let g = Before { systems: ["clock", "warm"] }
+        for i in 0..4 { g.rows.push(Row { id: i.to_u32(), heat: seed.to_f32() }) }
+        g
+    }
+    fn hash(g: Before) -> u64 {
+        let h = g.tick
+        for i in 0..g.rows.len() { h = h * 31 + g.rows.heat[i].to_bits().to_u64() }
+        h
+    }
+    fn rows(g: Before) -> u64 { g.rows.len() }
+    fn systems(g: Before) -> Vec<str> { g.systems.clone() }
+    fn mend(mut g: Before) {}
+}
+
+impl api.Half for After {
+    fn fresh(seed: u64) -> After { After { systems: ["clock"] } }
+    fn hash(g: After) -> u64 { g.tick + g.rows.len() }
+    fn rows(g: After) -> u64 { g.rows.len() }
+    fn systems(g: After) -> Vec<str> { g.systems.clone() }
+    fn mend(mut g: After) { api.fill<u8>(mut g.rows.mood, g.rows.id.len(), 7) }
+}
+
+/// The same as `After`, by a game that forgot the mending step.
+@derive(std.Json)
+pub struct Unmended { tick: u64 = 0, rows: WideRow.SoA = WideRow.SoA.new(), systems: Vec<str> = [] }
+
+impl api.Half for Unmended {
+    fn fresh(seed: u64) -> Unmended { Unmended {} }
+    fn hash(g: Unmended) -> u64 { g.tick }
+    fn rows(g: Unmended) -> u64 { g.rows.len() }
+    fn systems(g: Unmended) -> Vec<str> { g.systems.clone() }
+    fn mend(mut g: Unmended) {}
+}
+
+fn warm(mut g: Before) needs { api.Bodies } {
+    for i in 0..g.rows.len() { g.rows.heat[i] = g.rows.heat[i] + api.Bodies.position(g.rows.id[i]).y }
+}
+
+/// THE table of the old image: a name and what it runs, side by side.
+fn table_before(mut t: api.Turn) needs { api.Bodies } {
+    api.half<Before>(mut t)
+    api.system<Before>(mut t, "clock") { mut g => g.tick += 1 }
+    api.system<Before>(mut t, "warm") { mut g => warm(mut g) }
+    api.entry(mut t, "twice") { _state, arg => arg * 2 }
+}
+
+fn table_after(mut t: api.Turn) {
+    api.half<After>(mut t)
+    api.system<After>(mut t, "clock") { mut g => g.tick += 1 }
+    // Not one of the state's systems: an entry that answers the state's tick as a stop code.
+    api.system_or_stop<After>(mut t, "halt") { mut g => g.tick.to_u32() }
+}
+
+fn table_unmended(mut t: api.Turn) { api.half<Unmended>(mut t) }
+
+/// THE door, as a game writes it.
+@export("api_test_door")
+pub fn door_before(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    provide { std.Unsafe } { provide { api.Up, api.Bodies.ViaHost(api.Bodies_table(mut t)) } { table_before(mut t) } }
+    t.close()
+}
+
+@export("api_test_door_after")
+pub fn door_after(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    table_after(mut t)
+    t.close()
+}
+
+@export("api_test_door_unmended")
+pub fn door_unmended(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    table_unmended(mut t)
+    t.close()
+}
+
+extern service Doors {
+    @c_symbol("api_test_door") fn before() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64>
+    @c_symbol("api_test_door_after") fn after() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64>
+    @c_symbol("api_test_door_unmended") fn unmended() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64>
+}
+
+fn before_at() -> u64 needs { Doors } { Doors.before().raw() }
+fn after_at() -> u64 needs { Doors } { Doors.after().raw() }
+fn unmended_at() -> u64 needs { Doors } { Doors.unmended().raw() }
+
+/// A host's hold on an image: the door's address, its card, the host's services.
+struct Held { door: u64, card: api.Card, hands: api.Hands }
+
+fn held(door: u64, hands: api.Hands) -> Held needs { api.Ask } {
+    assert api.Ask.door(door, api.VERSION, 0, 0, 0, hands) == api.DOOR
+    let card = std.hot.box_into_inner<api.Card>(api.Ask.door(door, api.CARD, 0, 0, 0, hands))
+    Held { door, card, hands }
+}
+
+fn Held.call(h: Held, name: str, state: u64, arg: u64) -> u64 needs { api.Ask } {
+    api.Ask.door(h.door, api.CALL, h.card.slot(name) ?? 9999, state, arg, h.hands)
+}
+
+fn host_hands() -> api.Hands needs { Down } {
+    let hands = api.Hands.none()
+    let _ = hands.add(api.Bodies_offer(bodies_at(), std.hot.box_new(Seen { pushes: [], bodies: [] })))
+    hands
+}
+
+test "the card lists every entry in slot order, and the services the door wires" {
+    provide { std.Unsafe } { provide { Doors, Down, api.Ask } {
+        let h = held(before_at(), host_hands())
+        assert h.card.door == api.DOOR
+        assert h.card.entries == ["game.new", "game.fits", "game.hash", "game.rows", "game.systems", "game.after", "game.write", "game.read", "game.pack", "game.restore", "game.drop", "clock", "warm", "twice"]
+        assert h.card.needs.len() == 1 && h.card.needs[0].name == "api.Bodies" && h.card.needs[0].shape == api.Bodies_shape().hash
+        for name in api.game_entries() { assert h.card.entries.contains(name) }
+    } }
+}
+
+test "a host runs a game through the door without naming its type" {
+    provide { std.Unsafe } { provide { Doors, Down, api.Ask } {
+        let h = held(before_at(), host_hands())
+        let state = h.call("game.new", 0, 3)
+        assert h.call("game.fits", state, 0) == 1
+        assert h.call("game.rows", state, 0) == 4
+        let names = std.hot.box_into_inner<Vec<str>>(h.call("game.systems", state, 0))
+        assert names == ["clock", "warm"]
+        // This game says nothing of a second call: it has none.
+        assert std.hot.box_into_inner<Vec<str>>(h.call("game.after", state, 0)).is_empty()
+        let h0 = h.call("game.hash", state, 0)
+        for name in names { assert h.call(name, state, 0) == 0 }
+        assert h.call("game.hash", state, 0) != h0
+        assert h.call("twice", state, 21) == 42
+        assert h.call("no such entry", state, 0) == api.NONE
+        assert h.call("game.drop", state, 0) == 0
+        assert h.call("game.hash", state, 0) == api.NONE
+    } }
+}
+
+test "a system reaches the host's service through the door, and only with the host's table" {
+    provide { std.Unsafe } { provide { Doors, Down, api.Ask } {
+        let h = held(before_at(), host_hands())
+        let state = h.call("game.new", 0, 0)
+        assert h.call("warm", state, 0) == 0
+        let text = std.hot.box_into_inner<str>(h.call("game.write", state, 0))
+        // Row 2 was at heat 0 and read y = 2.25 from the host.
+        assert text.contains("2.25")
+        // A host that offers nothing: the entry does not run, and says so.
+        let bare = held(before_at(), api.Hands.none())
+        let h1 = bare.call("game.hash", state, 0)
+        assert bare.call("warm", state, 0) == api.NONE
+        assert bare.call("game.hash", state, 0) == api.NONE
+        assert h.call("game.hash", state, 0) != api.NONE && h1 == api.NONE
+    } }
+}
+
+test "packed bytes bring the same state back, and bad bytes change nothing" {
+    provide { std.Unsafe } { provide { Doors, Down, api.Ask } {
+        let h = held(before_at(), host_hands())
+        let state = h.call("game.new", 0, 5)
+        let packed = std.hot.box_into_inner<Vec<u8>>(h.call("game.pack", state, 0))
+        let then = h.call("game.hash", state, 0)
+        assert h.call("clock", state, 0) == 0 && h.call("warm", state, 0) == 0
+        assert h.call("game.hash", state, 0) != then
+        assert h.call("game.restore", state, std.hot.box_new(packed.clone())) == 0
+        assert h.call("game.hash", state, 0) == then
+        let cut = packed.slice(0, packed.len() - 3)
+        assert h.call("clock", state, 0) == 0
+        let later = h.call("game.hash", state, 0)
+        assert h.call("game.restore", state, std.hot.box_new(cut)) == api.NONE
+        assert h.call("game.hash", state, 0) == later
+    } }
+}
+
+test "bytes an older state type packed are restored into a newer one, mended and counted; unmended they are refused" {
+    provide { std.Unsafe } { provide { Doors, Down, api.Ask } {
+        let old = held(before_at(), host_hands())
+        let new = held(after_at(), host_hands())
+        let forgetful = held(unmended_at(), host_hands())
+        let state = old.call("game.new", 0, 1)
+        assert old.call("clock", state, 0) == 0
+        let packed = std.hot.box_into_inner<Vec<u8>>(old.call("game.pack", state, 0))
+        // A newer state, made fresh, is given the older bytes.
+        let mine = new.call("game.new", 0, 9)
+        assert new.call("game.rows", mine, 0) == 0
+        assert new.call("game.restore", mine, std.hot.box_new(packed.clone())) == 0
+        let text = std.hot.box_into_inner<str>(new.call("game.write", mine, 0))
+        assert text.contains("\"tick\":1") && text.contains("\"mood\":[7,7,7,7]") && new.call("game.rows", mine, 0) == 4
+        // The type that forgot its mending step would lose every row: refused, its state as it was.
+        let theirs = forgetful.call("game.new", 0, 9)
+        assert forgetful.call("game.restore", theirs, std.hot.box_new(packed)) == api.NONE
+        assert forgetful.call("game.hash", theirs, 0) == 0
+    } }
+}
+
+test "a system that may stop the tick answers its code; a host reads go, a game's code, not run, and a code that is no game's" {
+    provide { std.Unsafe } { provide { Doors, api.Ask } {
+        let h = held(after_at(), api.Hands.none())
+        let state = h.call("game.new", 0, 1)
+        assert api.stop_code(h.call("halt", state, 0)) == api.GO
+        assert api.stop_code(h.call("clock", state, 0)) == api.GO
+        assert api.stop_code(h.call("halt", state, 0)) == 1
+        // No state of this game in that box: the system could not run.
+        assert api.stop_code(h.call("halt", 0xDEAD, 0)) == api.STOP_NOT_RUN
+        assert api.stop_code(api.NONE) == api.STOP_NOT_RUN
+        assert api.stop_code(api.STOP_HOST.to_u64() - 1) == api.STOP_HOST - 1
+        assert api.stop_code(api.STOP_HOST.to_u64()) == api.STOP_BAD_CODE
+        assert api.stop_code(0x1_0000_0000u64) == api.STOP_BAD_CODE
+    } }
+}
+
+test "a changed state type does not fit the box, reads the old state from text, and mends the new column" {
+    provide { std.Unsafe } { provide { Doors, Down, api.Ask } {
+        let old = held(before_at(), host_hands())
+        let new = held(after_at(), host_hands())
+        let state = old.call("game.new", 0, 1)
+        assert old.call("clock", state, 0) == 0
+        assert new.call("game.fits", state, 0) == 0
+        assert new.call("game.hash", state, 0) == api.NONE
+        let text = old.call("game.write", state, 0)
+        let carried = new.call("game.read", 0, text)
+        assert carried != api.NONE && carried != state
+        assert new.call("game.fits", carried, 0) == 1
+        assert new.call("game.rows", carried, 0) == old.call("game.rows", state, 0)
+        let again = std.hot.box_into_inner<str>(new.call("game.write", carried, 0))
+        assert again.contains("\"wind\":0.5") && again.contains("\"mood\":[7,7,7,7]") && again.contains("\"tick\":1")
+        // The old state is still whole: nothing was dropped by reading.
+        assert old.call("game.rows", state, 0) == 4
+    } }
+}
+
+test "without the mending step a table that gained a column comes back with no rows" {
+    provide { std.Unsafe } { provide { Doors, Down, api.Ask } {
+        let old = held(before_at(), host_hands())
+        let new = held(unmended_at(), host_hands())
+        let state = old.call("game.new", 0, 1)
+        let carried = new.call("game.read", 0, old.call("game.write", state, 0))
+        assert carried != api.NONE
+        assert old.call("game.rows", state, 0) == 4
+        assert new.call("game.rows", carried, 0) == 0
+    } }
+}
+
+test "text that is not a state is refused" {
+    provide { std.Unsafe } { provide { Doors, api.Ask } {
+        let new = held(after_at(), api.Hands.none())
+        assert new.call("game.read", 0, std.hot.box_new("{\"tick\": \"soon\"}")) == api.NONE
+        assert new.call("game.read", 0, std.hot.box_new("not json")) == api.NONE
+    } }
+}
+
+// ---- what a host checks before it takes an image -----------------------------------------
+
+fn card(entries: Vec<str>, needs: Vec<api.Need>) -> api.Card { api.Card { door: api.DOOR, entries: entries.clone(), needs: needs.clone() } }
+
+fn why(card: api.Card, offer: api.Offer) -> str {
+    try { api.accept(card, offer)?; "" } catch { api.Refused { why } => why }
+}
+
+test "a host takes an image that has its entries and was built against its services" {
+    let offer = api.Offer { services: [api.Bodies_shape(), Wide_shape()], entries: ["game.new", "game.hash"] }
+    let b = api.Bodies_shape()
+    assert why(card(["game.hash", "extra", "game.new"], [api.Need { name: b.name.clone(), shape: b.hash }]), offer) == ""
+    assert why(card(["game.hash", "game.new"], []), offer) == ""
+}
+
+test "a host refuses, by name, a missing entry, a missing service, another definition and another door" {
+    let b = api.Bodies_shape()
+    let offer = api.Offer { services: [api.Bodies_shape()], entries: ["game.new", "game.hash"] }
+    assert why(card(["game.new"], []), offer) == "the image has no entry named 'game.hash'"
+    assert why(card(["game.new", "game.hash"], [api.Need { name: "api.Sound", shape: 1 }]), offer) == "the image asks for api.Sound, which this host does not offer"
+    assert why(card(["game.new", "game.hash"], [api.Need { name: b.name.clone(), shape: b.hash + 1 }]), offer).starts_with("the image was built against another definition of api.Bodies")
+    let old = api.Card { door: api.DOOR + 1, entries: ["game.new", "game.hash"], needs: [] }
+    assert why(old, offer) == "its door is version ${api.DOOR + 1}, this host speaks ${api.DOOR}"
+}
+
+test "the door's symbol is the one written in the contract" {
+    assert api.SYMBOL == "duniya_image"
+}

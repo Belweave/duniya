@@ -1,0 +1,458 @@
+/// The clips a figure moves by, on its skeleton, a frame a tick.
+///
+/// A frame is the root's place and facing where it was captured, the pelvis against the root, and a rotation for every joint.
+/// The root is made here and is in no file: the hips on the ground, smoothed, and the way the hips face, smoothed. What the
+/// hips do besides is the pelvis's. So a figure can be moved by the root's step alone, and sways as the actor did.
+///
+/// **Heel and ball touch the ground apart.** Each frame says for each foot whether its heel is down and whether its ball is: low, and
+/// slow. A walk lands on the heel, stands on both, and leaves over the ball.
+namespace anim
+
+/// A clip's frames lie from `first` on. `tags` says what it is for, in the caller's own bits.
+pub struct Clip { pub name: str, pub tags: u32, pub first: u64, pub frames: u64 }
+
+/// When a part of a foot counts as on the ground: under so many metres, and slower than so many metres a second.
+@derive(Copy, Eq, Show)
+pub struct Touching { pub heel: f32 = 0.05, pub ball: f32 = 0.04, pub speed: f32 = 0.35 }
+
+// The bits of a frame's contacts, for one foot; the right foot's are two further up.
+pub const HEEL: u8 = 1
+pub const BALL: u8 = 2
+/// A foot's bits of a frame's.
+pub fn of_foot(contacts: u8, side: u64) -> u8 { contacts >> (2 * side).to_u8() & 3 }
+
+/// The root's place is a weighted mean of the hips' over so many frames to both sides, its facing of the hips' over so many. The
+/// hips swing with every step, and a wide window takes that out; one who turns about on a foot is round in less than a wide window
+/// is long, and wants a narrow one for the facing.
+@derive(Copy, Eq, Show)
+pub struct Rooted { pub place: u64 = 20, pub facing: u64 = 30 }
+
+pub struct Library {
+    pub joints: u64
+    pub clips: Vec<Clip> = []
+    pub frames: u64 = 0
+    /// Per frame: the root's x, z (in `x` and `z`) and facing (in `y`) in the space the clip was captured in.
+    pub root: Vec<V3> = []
+    /// Per frame: where the root goes by the next frame, seen from this one: x and z, and the turn in `y`.
+    pub step: Vec<V3> = []
+    /// Per frame: the pelvis against the root.
+    pub pelvis: Vec<V3> = []
+    /// Per frame: `joints` rotations against the parent. The root's is the identity.
+    pub turns: Vec<Quat> = []
+    /// Per frame: the left and the right ankle against the root.
+    pub ankles: Vec<V3> = []
+    pub contacts: Vec<u8> = []
+    pub clip_of: Vec<u32> = []
+}
+
+pub fn Library.new(s: Skeleton) -> Library { Library { joints: s.joints() } }
+
+fn Library.turn(l: Library, g: u64, j: u64) -> Quat { l.turns[g * l.joints + j] }
+
+/// A place of a frame's root space, in the space the clip was captured in. `facing` is the sine and cosine of the root's there.
+fn Library.captured(l: Library, g: u64, facing: (f32, f32), p: V3) -> V3 {
+    let t = p.turned(facing.0, facing.1)
+    V3.new(t.x + l.root[g].x, t.y, t.z + l.root[g].z)
+}
+
+/// One past the last frame of the clip that holds `g`.
+pub fn Library.clip_end(l: Library, g: u64) -> u64 {
+    let c = l.clip_of[g].to_u64()
+    l.clips[c].first + l.clips[c].frames
+}
+
+/// The speed over the ground a frame moves the root at, in metres a second.
+pub fn Library.speed(l: Library, g: u64) -> f32 { level(l.step[g]) * HZ }
+
+fn weight(window: u64, f: u64, k: u64) -> f32 { (window + 1 - (if k > f { k - f } else { f - k })).to_f32() }
+
+/// Puts the frames `first` up to `last` of a file, counted at our rate, on the skeleton and adds them as one clip. `map` is
+/// what `Skeleton.map` made of the file, `unit` the file's unit in metres.
+pub fn Library.add(mut l: Library, s: Skeleton, name: str, tags: u32, b: Bvh, map: Vec<u64>, unit: f32, first: u64, last: u64, touching: Touching, rooted: Rooted) fails { Misfit } {
+    let m = b.motion(core.TICKS_PER_SECOND.to_u64())
+    if first + 2 > last || last > m.frames { fail Misfit { why: "$name: frames $first to $last are not in a file of ${m.frames}" } }
+    let n = m.joints
+    let widest = std.num.max(rooted.place, rooted.facing)
+    let lo = if first > widest { first - widest } else { 0 }
+    let hi = std.num.min(last + widest, m.frames)
+    // Where every joint of the source is, and how it is turned, where it was captured.
+    let turn: Vec<Quat> = Vec.with_capacity((hi - lo) * n)
+    let place: Vec<V3> = Vec.with_capacity((hi - lo) * n)
+    for f in lo..hi { for j in 0..n {
+        let local = m.rotations[f * n + j]
+        let parent = b.joints[j].parent
+        if parent < 0 {
+            turn.push(local)
+            place.push(m.root[f].scale(unit))
+        } else {
+            let p = (f - lo) * n + parent.to_u64()
+            let (above, from) = (turn[p], place[p])
+            turn.push(above.mul(local))
+            place.push(from.add(above.rotate(b.joints[j].offset.scale(unit))))
+        }
+    } }
+    // The hips on the ground, and the way they face: across the two hip joints, turned a quarter.
+    let hips: Vec<V3> = Vec.with_capacity(hi - lo)
+    let face: Vec<V3> = Vec.with_capacity(hi - lo)
+    for f in lo..hi {
+        let base = (f - lo) * n
+        let across = place[base + map[s.legs[LEFT].thigh]].sub(place[base + map[s.legs[RIGHT].thigh]])
+        let long = level(across)
+        if long < 0.001 { fail Misfit { why: "$name: the hips stand on end in frame $f" } }
+        hips.push(place[base + map[PELVIS]])
+        face.push(V3.new(0.0 - across.z / long, 0.0, across.x / long))
+    }
+    let start = l.frames
+    let facing: f32 = 0.0
+    let pose: Vec<Quat> = Vec.filled(l.joints, Quat {})
+    let places: Vec<V3> = Vec.filled(l.joints, V3 {})
+    let turns: Vec<Quat> = Vec.filled(l.joints, Quat {})
+    // Heel and ball of both feet where they were captured, a frame after a frame.
+    let soles: Vec<V3> = Vec.with_capacity(4 * (last - first))
+    for f in first..last {
+        let (sum, whole): (V3, f32) = (V3 {}, 0.0)
+        for k in (if f > lo + rooted.place { f - rooted.place } else { lo })..std.num.min(f + rooted.place + 1, hi) {
+            let w = weight(rooted.place, f, k)
+            sum = sum.add(hips[k - lo].scale(w))
+            whole += w
+        }
+        let origin = V3.new(sum.x / whole, 0.0, sum.z / whole)
+        let ahead = V3 {}
+        for k in (if f > lo + rooted.facing { f - rooted.facing } else { lo })..std.num.min(f + rooted.facing + 1, hi) { ahead = ahead.add(face[k - lo].scale(weight(rooted.facing, f, k))) }
+        let raw = core.maths.atan2(ahead.x, ahead.z)
+        // It winds on from the frame before, so a clip that turns right round does not jump by a whole turn.
+        facing = if f == first { raw } else { facing + angle_between(raw, facing) }
+        let (sn, cs) = core.maths.sin_cos(facing)
+        let base = (f - lo) * n
+        let yaw = Quat.about(1, facing)
+        let pelvis = place[base + map[PELVIS]].sub(origin).turned(0.0 - sn, cs)
+        for j in 1..l.joints {
+            let above = if j == PELVIS { yaw } else { turn[base + map[s.parents[j].to_u64()]] }
+            pose[j] = above.conj().mul(turn[base + map[j]]).normalised()
+        }
+        s.places(pelvis, pose, mut places, mut turns)
+        l.root.push(V3.new(origin.x, facing, origin.z))
+        l.pelvis.push(pelvis)
+        for q in pose { l.turns.push(q) }
+        for leg in s.legs {
+            l.ankles.push(places[leg.foot])
+            for p in [leg.heel, leg.tread] { soles.push(places[leg.foot].add(turns[leg.foot].rotate(p)).turned(sn, cs).add(origin)) }
+        }
+        l.clip_of.push(l.clips.len().to_u32())
+        l.contacts.push(0)
+        l.frames += 1
+    }
+    let count = last - first
+    l.clips.push(Clip { name: name.clone(), tags, first: start, frames: count })
+    l.make_steps(start, count)
+    // Low and slow, then the vote of five frames.
+    for part in 0..4u64 {
+        let bit = 1u8 << part.to_u8()
+        let high = if part % 2 == 0 { touching.heel } else { touching.ball }
+        let down: Vec<bool> = Vec.with_capacity(count)
+        for i in 0..count {
+            let k = if i == 0 { 1 } else { i }
+            let speed = level(soles[4 * k + part].sub(soles[4 * (k - 1) + part])) * HZ
+            down.push(soles[4 * i + part].y < high && speed < touching.speed)
+        }
+        for i in 0..count {
+            let (a, z) = (if i >= 2 { i - 2 } else { 0 }, std.num.min(i + 3, count))
+            let votes: u64 = 0
+            for k in a..z { if down[k] { votes += 1 } }
+            if votes * 2 > z - a { l.contacts[start + i] = l.contacts[start + i] | bit }
+        }
+    }
+}
+
+/// The root's step from each frame to the next, seen from the frame. The last frame repeats the one before.
+fn Library.make_steps(mut l: Library, start: u64, count: u64) {
+    for g in start..(start + count) {
+        let at = if g + 1 < start + count { g } else { g - 1 }
+        let (from, to) = (l.root[at], l.root[at + 1])
+        let (sn, cs) = core.maths.sin_cos(from.y)
+        let d = V3.new(to.x - from.x, 0.0, to.z - from.z).turned(0.0 - sn, cs)
+        l.step.push(V3.new(d.x, to.y - from.y, d.z))
+    }
+}
+
+/// Adds every clip there is once more as seen in a mirror: what was done with the left is done with the right, and turns go the
+/// other way. A library that turns one way only then turns both.
+pub fn Library.mirror(mut l: Library, s: Skeleton) {
+    let clips = l.clips.len()
+    for c in 0..clips {
+        let (first, count, tags, name) = (l.clips[c].first, l.clips[c].frames, l.clips[c].tags, l.clips[c].name.clone())
+        let start = l.frames
+        for g in first..(first + count) {
+            let (r, p) = (l.root[g], l.pelvis[g])
+            l.root.push(V3.new(0.0 - r.x, 0.0 - r.y, r.z))
+            l.pelvis.push(V3.new(0.0 - p.x, p.y, p.z))
+            for j in 0..l.joints {
+                let q = l.turn(g, s.other_side[j])
+                l.turns.push(Quat { x: q.x, y: 0.0 - q.y, z: 0.0 - q.z, w: q.w })
+            }
+            for side in [RIGHT, LEFT] {
+                let a = l.ankles[2 * g + side]
+                l.ankles.push(V3.new(0.0 - a.x, a.y, a.z))
+            }
+            let bits = l.contacts[g]
+            l.contacts.push(bits >> 2 | (bits & 3) << 2)
+            l.clip_of.push(l.clips.len().to_u32())
+            l.frames += 1
+        }
+        l.clips.push(Clip { name: "$name, mirrored", tags, first: start, frames: count })
+        l.make_steps(start, count)
+    }
+}
+
+// ---- as bytes -----------------------------------------------------------------------------
+//
+// "CL" and two digits, the form; joints, clips and frames; a hash of the rest. Then each clip's tags, frames and name, and then the clips,
+// one after another, as whole numbers. A clip is so many lanes, each a number a frame: the root's x, facing and z, the pelvis's
+// x, y and z, the contacts, and three for each joint but the root.
+//
+// A body moves smoothly, so a lane is kept as differences: of its numbers, or of their differences, or of the differences of those,
+// whichever is shortest. Eight of them at a time have the width of the widest. A lane is a byte that says which differences; the widths,
+// two to a byte, as places in `WIDTHS`; and the blocks of eight, each of which is as many whole bytes as its width in bits.
+//
+// A joint's turn of unit length and `w >= 0` is kept as `(x, y, z) / (1 + w)`: three numbers that are never over 1, from which it comes back
+// with one division, as finely near half a turn as near none. The ankles follow from the pose and are not kept.
+
+/// The form these bytes are in. One that is not this is refused: the clips are made again, from their sources.
+pub const FORM: u32 = 2
+priv const MARK: u32 = 0x4C43
+/// Steps in a metre and in a radian, for root and pelvis.
+priv const FINE: f32 = 65536.0
+/// Steps in 1 of a joint's three numbers. The turn that comes back is within 0.013 degrees of the one that was given.
+priv const TURN: f32 = 16384.0
+priv const LANES: u64 = 7
+priv const BLOCK_OF: u64 = 8
+priv const WIDTHS: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 22, 32]
+/// Zeros after the last block, so that a block can be read without asking where the bytes end.
+priv const SPARE: u64 = 40
+
+/// Why bytes are no library for this skeleton.
+@derive(Eq, Show)
+pub struct BadLibrary { pub why: str }
+
+/// Small numbers for small steps to either side.
+@overflow(wrap)
+priv fn folded(x: u32) -> u32 { x << 1 ^ (0 - (x >> 31)) }
+
+/// Each number less the one before it; the first stays.
+@overflow(wrap)
+priv fn differences(lane: Vec<u32>) -> Vec<u32> {
+    let before: u32 = 0
+    let out: Vec<u32> = Vec.with_capacity(lane.len())
+    for x in lane { out.push(x - before); before = x }
+    out
+}
+
+/// The place in `WIDTHS` for the widest of a block.
+priv fn width_at(lane: Vec<u32>, from: u64) -> u64 {
+    let all: u32 = 0
+    for i in from..std.num.min(from + BLOCK_OF, lane.len()) { all = all | folded(lane[i]) }
+    for k in 0..15u64 { if all.to_u64() >> WIDTHS[k].to_u64() == 0 { return k } }
+    15
+}
+
+priv fn blocks(n: u64) -> u64 { (n + BLOCK_OF - 1) / BLOCK_OF }
+
+priv fn length_of(lane: Vec<u32>) -> u64 {
+    let n: u64 = 0
+    for b in 0..blocks(lane.len()) { n += WIDTHS[width_at(lane, b * BLOCK_OF)].to_u64() }
+    n
+}
+
+priv fn pack(given: Vec<u32>, mut out: std.bytes.Bytes) {
+    let (best, order, now): (Vec<u32>, u8, Vec<u32>) = (given.clone(), 0, given.clone())
+    for k in 1..4u8 {
+        now = differences(now)
+        if length_of(now) < length_of(best) { best = now.clone(); order = k }
+    }
+    let n = blocks(best.len())
+    out.push_byte(order)
+    for b in 0..(n + 1) / 2 { out.push_byte((width_at(best, 2 * b * BLOCK_OF) | (if 2 * b + 1 < n { width_at(best, (2 * b + 1) * BLOCK_OF) } else { 0 }) << 4).to_u8()) }
+    for b in 0..n {
+        let width = WIDTHS[width_at(best, b * BLOCK_OF)].to_u64()
+        let (word, held): (u64, u64) = (0, 0)
+        for i in (b * BLOCK_OF)..((b + 1) * BLOCK_OF) {
+            word = word | (if i < best.len() { folded(best[i]) } else { 0 }).to_u64() << held
+            held += width
+            while held >= 8 { out.push_byte((word & 255).to_u8()); word = word >> 8; held -= 8 }
+        }
+    }
+}
+
+priv fn steps(x: f32, fine: f32) -> u32 { std.f32.floor(x * fine + 0.5).to_i32().to_u32() }
+
+/// The library as bytes: what a cook step writes, so that a game does not read text when it starts. What `decode` gives back is near
+/// what was here and not the same: a joint within 0.013 degrees, root and pelvis within a hundredth of a millimetre.
+pub fn Library.encode(l: Library, mut out: std.bytes.Bytes) {
+    let rest = std.bytes.Bytes.new()
+    for c in l.clips {
+        rest.push_u32_le(c.tags)
+        rest.push_u32_le(c.frames.to_u32())
+        let name: [u8] = c.name
+        rest.push_u32_le(name.len.to_u32())
+        rest.push_str(c.name)
+    }
+    for c in l.clips {
+        let lanes: Vec<Vec<u32>> = []
+        for _ in 0..(LANES + 3 * (l.joints - 1)) { lanes.push(Vec.with_capacity(c.frames)) }
+        for g in c.first..(c.first + c.frames) {
+            let (r, p) = (l.root[g], l.pelvis[g])
+            let places = [r.x, r.y, r.z, p.x, p.y, p.z]
+            for i in 0..6u64 { lanes[i].push(steps(places[i], FINE)) }
+            lanes[6].push(l.contacts[g].to_u32())
+            for j in 1..l.joints {
+                let q = l.turn(g, j).normalised()
+                let k = 1.0 / (1.0 + q.w)
+                let three = [q.x * k, q.y * k, q.z * k]
+                for i in 0..3u64 { lanes[LANES + 3 * (j - 1) + i].push(steps(three[i], TURN)) }
+            }
+        }
+        for lane in lanes { pack(lane, mut rest) }
+    }
+    for _ in 0..SPARE { rest.push_byte(0) }
+    for x in [MARK | (0x30 + FORM / 10) << 16 | (0x30 + FORM % 10) << 24, l.joints.to_u32(), l.clips.len().to_u32(), l.frames.to_u32()] { out.push_u32_le(x) }
+    let all: [u8] = rest
+    out.push_u64_le(std.hash.xxh64(all, 0))
+    out.push_bytes(all)
+}
+
+struct Reading { data: [u8], at: u64 = 0, short: bool = false }
+fn Reading.word(mut r: Reading) -> u32 {
+    if r.at + 4 > r.data.len { r.short = true; return 0 }
+    r.at += 4
+    std.bytes.load_u32_le(r.data, r.at - 4)
+}
+
+/// Reads one lane from the byte `from` on into `lane`, which has room for whole blocks, and answers where the next begins; past the
+/// end of `data` if it was cut off.
+@overflow(wrap)
+priv fn unpack(data: [u8], from: u64, count: u64, mut lane: Vec<u32>) -> u64 {
+    let n = blocks(count)
+    let at = from + 1 + (n + 1) / 2
+    if at > data.len { return data.len + 1 }
+    let order = data[from]
+    let widths = data[(from + 1)..at]
+    for b in 0..n {
+        if at + SPARE > data.len { return data.len + 1 }
+        let width = WIDTHS[(widths[b >> 1] >> (b & 1).to_u8() * 4 & 15).to_u64()].to_u64()
+        let mask = (1u64 << width) - 1
+        let out = lane.items.slice_mut(b * BLOCK_OF, (b + 1) * BLOCK_OF)
+        if width <= 8 {
+            let word = std.bytes.load_u64_le(data, at)
+            for k in 0..BLOCK_OF { out[k] = unfolded((word >> k * width & mask).to_u32()) }
+        } else if width <= 16 {
+            // Four of them to a word. The second four begin at a byte or in the middle of one.
+            let words = [std.bytes.load_u64_le(data, at), std.bytes.load_u64_le(data, at + (width >> 1)) >> (width & 1) * 4]
+            for k in 0..4u64 { out[k] = unfolded((words[0] >> k * width & mask).to_u32()); out[4 + k] = unfolded((words[1] >> k * width & mask).to_u32()) }
+        } else {
+            for k in 0..BLOCK_OF { out[k] = unfolded((std.bytes.load_u64_le(data, at + (k * width >> 3)) >> (k * width & 7) & mask).to_u32()) }
+        }
+        at += width
+    }
+    // The sums that the differences want.
+    let all = lane.items.slice_mut(0, count)
+    let (a, b, c): (u32, u32, u32) = (0, 0, 0)
+    if order == 1 { for k in 0..count { a += all[k]; all[k] = a } }
+    if order == 2 { for k in 0..count { b += all[k]; a += b; all[k] = a } }
+    if order == 3 { for k in 0..count { c += all[k]; b += c; a += b; all[k] = a } }
+    at
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn unfolded(u: u32) -> u32 { u >> 1 ^ (0 - (u & 1)) }
+
+/// Where an ankle is in the root's space, by the pose of a frame: as `Skeleton.places` finds it, bit for bit.
+fn Library.ankle(l: Library, s: Skeleton, g: u64, way: Vec<u64>) -> V3 {
+    let turn = l.turn(g, PELVIS)
+    let place = l.pelvis[g].add(turn.rotate(s.offsets[way[0]]))
+    for i in 1..way.len() {
+        turn = turn.mul(l.turn(g, way[i - 1]))
+        place = place.add(turn.rotate(s.offsets[way[i]]))
+    }
+    place
+}
+
+/// The joints from the one under the pelvis down to a leg's ankle.
+fn Skeleton.way_down(s: Skeleton, leg: u64) -> Vec<u64> {
+    let up: Vec<u64> = []
+    let j = s.legs[leg].foot
+    while j > PELVIS { up.push(j); j = s.parents[j].to_u64() }
+    let down: Vec<u64> = []
+    for i in 0..up.len() { down.push(up[up.len() - 1 - i]) }
+    down
+}
+
+pub fn Library.decode(data: [u8], s: Skeleton) -> Library fails { BadLibrary } {
+    let r = Reading { data }
+    let l = Library.new(s)
+    let (mark, joints, clips, frames) = (r.word(), r.word().to_u64(), r.word().to_u64(), r.word().to_u64())
+    if mark & 0xFFFF != MARK || r.short { fail BadLibrary { why: "these bytes are not a library of clips" } }
+    let form = (mark >> 16 & 15) * 10 + (mark >> 24 & 15)
+    if form != FORM { fail BadLibrary { why: "this library of clips is of form $form, and this program reads form $FORM: it is made again from the clips' sources" } }
+    if joints != l.joints { fail BadLibrary { why: "it was made for a skeleton of $joints joints, not ${l.joints}" } }
+    let hash = r.word().to_u64() | r.word().to_u64() << 32
+    if r.short || std.hash.xxh64(data[r.at..data.len], 0) != hash { fail BadLibrary { why: "its bytes are not all there, or were changed" } }
+    let start: u64 = 0
+    for c in 0..clips {
+        let (tags, count, long) = (r.word(), r.word().to_u64(), r.word().to_u64())
+        if r.short || r.at + long > data.len || count < 2 { fail BadLibrary { why: "clip $c is cut off" } }
+        let name = try { std.text.from_utf8_slice(data[r.at..(r.at + long)])? } catch { _ => fail BadLibrary { why: "clip $c has a name that is not text" } }
+        r.at += long
+        l.clips.push(Clip { name, tags, first: start, frames: count })
+        start += count
+        if start > frames { break }
+    }
+    // Every eight frames have four bits a lane at the least.
+    if start != frames || frames * (LANES + 3 * (joints - 1)) / 16 > data.len { fail BadLibrary { why: "its frames are not as many as it says" } }
+    l.frames = frames
+    l.root = Vec.filled(frames, V3 {})
+    l.pelvis = Vec.filled(frames, V3 {})
+    l.contacts = Vec.filled(frames, 0)
+    l.turns = Vec.filled(frames * joints, Quat {})
+    l.ankles = Vec.with_capacity(2 * frames)
+    l.clip_of = Vec.with_capacity(frames)
+    l.step = Vec.with_capacity(frames)
+    let ways = [s.way_down(LEFT), s.way_down(RIGHT)]
+    let at = r.at
+    let room = frames + BLOCK_OF
+    let three: [Vec<u32>; 3] = [Vec.filled(room, 0u32), Vec.filled(room, 0u32), Vec.filled(room, 0u32)]
+    for c in 0..clips {
+        let (first, count) = (l.clips[c].first, l.clips[c].frames)
+        for part in 0..2u64 {
+            for i in 0..3u64 { at = unpack(data, at, count, mut three[i]) }
+            for f in 0..count {
+                let v = V3.new(back(three[0][f], 1.0 / FINE), back(three[1][f], 1.0 / FINE), back(three[2][f], 1.0 / FINE))
+                if part == 0 { l.root[first + f] = v } else { l.pelvis[first + f] = v }
+            }
+        }
+        at = unpack(data, at, count, mut three[0])
+        for f in 0..count { l.contacts[first + f] = (three[0][f] & 15).to_u8() }
+        for j in 1..joints {
+            for i in 0..3u64 { at = unpack(data, at, count, mut three[i]) }
+            let (xs, ys, zs): ([u32], [u32], [u32]) = (three[0].view_of()[0..count], three[1].view_of()[0..count], three[2].view_of()[0..count])
+            let to = first * joints + j
+            for f in 0..count {
+                let (x, y, z) = (back(xs[f], 1.0 / TURN), back(ys[f], 1.0 / TURN), back(zs[f], 1.0 / TURN))
+                let n = x * x + y * y + z * z
+                let k = 1.0 / (1.0 + n)
+                l.turns[to] = Quat { x: 2.0 * x * k, y: 2.0 * y * k, z: 2.0 * z * k, w: (1.0 - n) * k }
+                to += joints
+            }
+        }
+        if at > data.len { fail BadLibrary { why: "clip $c is cut off" } }
+        for g in first..(first + count) {
+            for side in 0..2u64 { l.ankles.push(l.ankle(s, g, ways[side])) }
+            l.clip_of.push(c.to_u32())
+        }
+        l.make_steps(first, count)
+    }
+    l
+}
+
+@inline(always)
+priv fn back(x: u32, step: f32) -> f32 { x.to_i32().to_f32() * step }

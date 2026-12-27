@@ -1,0 +1,245 @@
+/// The same texts for a caller that sends JSON. A definition and a refusal are written once, in the form of the
+/// command line, with every command line and every flag between backticks: "`load gym --replace`", "`--replace`".
+/// A registry made `for_tools` says each of them as its caller sends it: `load {"level":"gym","replace":true}` and
+/// `replace`. It is read through the command's own definition, so no text is written a second time.
+///
+/// A line between backticks that its definition does not take, and a flag outside backticks, cannot be said that
+/// way: `Registry.unsayable` lists them, and a program's own rules refuse them.
+namespace cmd
+
+/// What a caller that sends JSON is offered.
+@derive(Eq)
+pub struct Tools {
+    /// The commands that are tools of their own.
+    pub names: Vec<str>,
+    /// The tool that runs every other command by its name: its arguments are `name` and `args`.
+    pub through: str,
+    /// The commands no such caller can run, such as a way of starting the program. A line of one stays as it is written.
+    pub never: Vec<str>,
+}
+
+/// One call as JSON is sent: `step {"n":600}`, or `call {"name":"probe","args":{"ticks":60}}` for a command that is
+/// no tool of its own. `bag` holds the arguments given; the defaults are not repeated.
+priv fn call_json(tools: cmd.Tools, s: cmd.Spec, bag: cmd.Bag) -> str {
+    let json = "{"
+    for i in 0..bag.len() {
+        if i > 0 { json.push(",") }
+        let key: str = bag.name_at(i).to_owned()
+        let value = bag.value_at(i)
+        // An argument that is one JSON object is shown as the object, which a client may send.
+        let whole = match s.field(key) {
+            .Some(f) => f.element() is .Object,
+            .None => false,
+        }
+        let text = value.as_text() ?? ""
+        let is_object = whole && (try { std.json.Value.parse(text)?.is_object() } catch { _ => false })
+        json.push("${std.json.encode(key)}:${if is_object { text } else { value.to_json() }}")
+    }
+    json.push("}")
+    if tools.names.contains(s.name) { return "${s.name} $json" }
+    let args = if bag.len() == 0 { "" } else { ",\"args\":$json" }
+    "${tools.through} {\"name\":${std.json.encode(s.name)}$args}"
+}
+
+/// The registry for a caller that sends JSON: every text of every command said as that caller sends it, and its
+/// pages, its help and its menu too.
+pub fn Registry.for_tools(r: cmd.Registry, tools: cmd.Tools) -> cmd.Registry {
+    let out = cmd.Registry { program: r.program.clone(), specs: r.specs.clone(), tools: .Some(tools.clone()) }
+    let said: Vec<cmd.Spec> = []
+    for s in r.specs {
+        let one = s.clone()
+        one.does = out.say(s.does)
+        one.when = out.say(s.when)
+        one.when_not = out.say(s.when_not)
+        for f in mut one.fields { f.doc = out.say(f.doc) }
+        for c in mut one.errors { c.means = out.say(c.means) }
+        one.result = out.say_json(s.result)
+        said.push(one)
+    }
+    out.specs = said
+    out
+}
+
+/// Whether this registry speaks to a caller that sends JSON.
+pub fn Registry.speaks_json(r: cmd.Registry) -> bool { r.tools is .Some(_) }
+
+/// One command line as the caller of this registry sends it, or nothing when it is no command line of a command
+/// that caller can run, or when the registry speaks to the command line.
+pub fn Registry.call_text(r: cmd.Registry, line: str) -> Option<str> {
+    let .Some(tools) = r.tools else { return .None }
+    let words = cmd.words_of(line)
+    if !words.is_empty() && words[0] == r.program { words = [words[k].clone() for k in 1..words.len()] }
+    if words.is_empty() || tools.never.contains(words[0]) { return .None }
+    // JSON already: `load {"level":"gym"}` is not a line whose one word is `{level:gym}`.
+    if words.len() > 1 && words[1].starts_with("{") { return .None }
+    for s in r.specs {
+        if s.name != words[0] { continue }
+        let rest: Vec<str> = [words[k].clone() for k in 1..words.len()]
+        let bag = try { cmd.settle(s, .Words { words: rest })? } catch { _ => return .None }
+        return .Some(call_json(tools, s, bag))
+    }
+    .None
+}
+
+/// A command's own example as the caller of this registry sends it.
+pub fn Registry.example_call(r: cmd.Registry, name: str) -> Option<str> {
+    for s in r.specs { if s.name == name { return r.call_text(s.example) } }
+    .None
+}
+
+priv fn letter(c: u8) -> bool { c >= 97 && c <= 122 }
+
+/// The name an argument has in JSON, for a word that is a flag of some command: `quiet_limit_s` for `--quiet-limit-s`.
+priv fn key_of(r: cmd.Registry, word: str) -> Option<str> {
+    if !word.starts_with("--") || word.contains(" ") { return .None }
+    for s in r.specs { for f in s.fields { if f.flag() == word { return .Some(f.name.clone()) } } }
+    .None
+}
+
+/// A text cut at its backticks: every second piece, from the second on, stood between two of them. A backtick that
+/// is opened and not closed cuts nothing.
+priv fn pieces(text: str) -> Vec<str> {
+    let parts = std.text.split(text, "`")
+    let out: Vec<str> = [p.clone() for p in parts]
+    if out.len() % 2 == 0 {
+        let last = out.pop() ?? ""
+        let before = out.pop() ?? ""
+        out.push("$before`$last")
+    }
+    out
+}
+
+priv fn said_as(r: cmd.Registry, text: str, lines: bool) -> str {
+    if r.tools is .None || !text.contains("`") { return text.clone() }
+    let parts = pieces(text)
+    let out = ""
+    for i in 0..parts.len() {
+        if i % 2 == 0 {
+            out.push(parts[i])
+            continue
+        }
+        let inner = parts[i].clone()
+        if key_of(r, inner) is .Some(key) {
+            inner = key
+        } else if lines && inner.trim().contains(" ") {
+            // A command's name alone is left: it is the name in either form.
+            if r.call_text(inner) is .Some(call) { inner = call }
+        }
+        out.push("`$inner`")
+    }
+    out
+}
+
+/// A text as the caller of this registry reads it: each command line and each flag between backticks in the form
+/// that caller sends. For the command line, the text as it is.
+pub fn Registry.say(r: cmd.Registry, text: str) -> str { said_as(r, text, true) }
+
+/// What a refusal says was wrong. It may repeat a caller's own words between backticks, so only flags are said the
+/// other way: a thing somebody named `load gym` keeps its name.
+pub fn Registry.say_what(r: cmd.Registry, text: str) -> str { said_as(r, text, false) }
+
+/// What to do next, which may be one command line with nothing round it.
+pub fn Registry.say_next(r: cmd.Registry, text: str) -> str { r.call_text(text) ?? r.say(text) }
+
+/// A next step to be set inside a sentence: between backticks when it is one command line by itself.
+pub fn Registry.quoted(r: cmd.Registry, next: str) -> str {
+    let words = cmd.words_of(next)
+    if words.is_empty() || next.contains("`") { return next.clone() }
+    for s in r.specs {
+        if s.name != words[0] { continue }
+        let rest: Vec<str> = [words[k].clone() for k in 1..words.len()]
+        let fits = try { cmd.settle(s, .Words { words: rest })?; true } catch { _ => false }
+        if fits { return "`$next`" }
+    }
+    next.clone()
+}
+
+priv fn json_said(r: cmd.Registry, v: std.json.Value) -> str {
+    match v {
+        .Str { value } => std.json.encode(r.say(value)),
+        .List { items } => "[${std.text.join([json_said(r, items[i]) for i in 0..items.len()], ",")}]",
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${std.json.encode(keys[i])}:${json_said(r, values[i])}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+        _ => v.encode(),
+    }
+}
+
+/// JSON with every text in it said as the caller of this registry reads it. The keys stay.
+pub fn Registry.say_json(r: cmd.Registry, json: str) -> str {
+    if r.tools is .None || !json.contains("`") { return json.clone() }
+    let v = try { std.json.Value.parse(json)? } catch { _ => return json.clone() }
+    json_said(r, v)
+}
+
+/// The receipt as the caller of this registry reads it. The commands to run next are names; one that is no tool of
+/// its own is given as its example's call, since the name alone could not be sent.
+pub fn Receipt.said_by(move r: cmd.Receipt, registry: cmd.Registry) -> cmd.Receipt {
+    let .Some(tools) = registry.tools else { return r }
+    let cmd.Receipt { command, outcome, stamp } = move r
+    let outcome = match move outcome {
+        .Refused { refusal } => cmd.Outcome.Refused { refusal: cmd.Refusal { what: registry.say_what(refusal.what), next: registry.say_next(refusal.next), ..refusal } },
+        .Done { given, done, next } => {
+            let after: Vec<str> = []
+            for n in next { after.push(if tools.names.contains(n) { n.clone() } else { registry.example_call(n) ?? n.clone() }) }
+            let cmd.Done { changed, proof, not_checked, result, page, next: own } = move done
+            let items: Vec<str> = [registry.say(i) for i in not_checked.items]
+            cmd.Outcome.Done {
+                given,
+                done: cmd.Done { changed, proof, not_checked: cmd.Unchecked { items, because: registry.say(not_checked.because) }, result: registry.say_json(result), page: registry.say(page), next: own },
+                next: after,
+            }
+        },
+    }
+    let notes: Vec<str> = [registry.say(n) for n in stamp.notes]
+    cmd.Receipt { command, outcome, stamp: cmd.Stamp { notes, ..stamp } }
+}
+
+/// Whether a text holds a flag's spelling outside backticks, or inside when `anywhere`.
+priv fn flag_in(text: str, anywhere: bool) -> bool {
+    let parts = pieces(text)
+    for i in 0..parts.len() {
+        if i % 2 == 1 && !anywhere { continue }
+        let p = parts[i].clone()
+        for k in 0..p.len() {
+            if k + 2 < p.len() && p.byte(k) == 45 && p.byte(k + 1) == 45 && letter(p.byte(k + 2)) && (k == 0 || p.byte(k - 1) != 45) { return true }
+        }
+    }
+    false
+}
+
+/// Why a text written by the rule above could not be said to a caller that sends JSON; empty when it can.
+priv fn why_unsayable(r: cmd.Registry, text: str) -> str {
+    if flag_in(text, false) { return "a flag stands outside backticks" }
+    let parts = pieces(text)
+    for i in 0..parts.len() {
+        if i % 2 == 0 { continue }
+        let words = cmd.words_of(parts[i])
+        if words.is_empty() { continue }
+        if words.len() > 1 && r.names().contains(words[0]) && r.call_text(parts[i]) is .None { return "`${parts[i]}` is no line its definition takes" }
+        if words[0].starts_with("--") && key_of(r, parts[i]) is .None { return "`${parts[i]}` is no flag of a command by itself" }
+    }
+    ""
+}
+
+/// Every text of a definition that cannot be said to a caller that sends JSON, with the reason. `r` is the registry
+/// as it is written; `tools` what such a caller is offered.
+pub fn Registry.unsayable(r: cmd.Registry, tools: cmd.Tools) -> Vec<str> {
+    let voice = cmd.Registry { program: r.program.clone(), specs: r.specs.clone(), tools: .Some(tools.clone()) }
+    let out: Vec<str> = []
+    for s in r.specs {
+        let texts: Vec<(str, str)> = [("what it does", s.does.clone()), ("when", s.when.clone()), ("when not", s.when_not.clone()), ("its result", s.result.clone())]
+        for f in s.fields { texts.push(("`${f.name}`", f.doc.clone())) }
+        for c in s.errors { texts.push((c.code.clone(), c.means.clone())) }
+        for (where, text) in texts {
+            let why = why_unsayable(voice, text)
+            if !why.is_empty() { out.push("${s.name}, $where: $why") }
+        }
+    }
+    out
+}
+
+/// Whether a text a caller was sent still holds something only the command line can send: a flag, wherever it stands.
+pub fn speaks_flags(text: str) -> bool { flag_in(text, true) }

@@ -1,0 +1,403 @@
+/// `Gpu.Bgpu`: the real `Gpu`, on bgpu (Metal on macOS, Vulkan on Linux, Direct3D 12 on Windows).
+/// This file and `window.blood` are the only places in the engine that name bgpu's device.
+namespace gfx
+
+/// Where a `Gpu.Bgpu` can show frames. `host` makes the second kind from a window it opened.
+@derive(Copy)
+pub enum Target {
+    /// Pictures only: `present` fails.
+    OffScreen,
+    Window(bgpu_core.WindowHandle),
+}
+
+/// What the real layer needs below it. A program's `main` provides it together with the layer:
+/// `provide { std.Unsafe } { provide { gfx.Below, gfx.Gpu.Bgpu(.OffScreen) } { .. } }`.
+pub bundle Below = { bgpu.Gpu, std.Log.Null }
+
+const LIGHT: bgpu_types.TextureFormat = .Rgba16Float
+const IDS: bgpu_types.TextureFormat = .R32Uint
+const AHEAD: bgpu_types.TextureFormat = .R32Float
+const DEPTH: bgpu_types.TextureFormat = .Depth32Float
+const SHOWN: bgpu_types.TextureFormat = .Rgba8UnormSrgb
+
+/// What is made once on the chip. Small values that copy; the device frees what they name when it closes.
+@derive(Copy)
+struct Gear {
+    points: bgpu.Buffer
+    corners: bgpu.Buffer
+    globals: bgpu.Buffer
+    instances: bgpu.Buffer
+    parts: [Part; 4]
+    scene: bgpu.RenderPipeline
+    sun: bgpu.RenderPipeline
+    tonemap: bgpu.RenderPipeline
+    /// The same, for the format of the window's frames.
+    tonemap_window: Option<bgpu.RenderPipeline>
+    window_format: bgpu_types.TextureFormat
+    tonemap_layout: bgpu.BindGroupLayout
+    data_group: bgpu.BindGroup
+    sun_group: bgpu.BindGroup
+    sun_view: bgpu.TextureView
+}
+
+/// The textures a frame is drawn on, kept from one frame to the next for as long as the size stays.
+@derive(Copy)
+struct Targets {
+    size: Size
+    light: bgpu.Texture
+    ids: bgpu.Texture
+    ahead: bgpu.Texture
+    depth: bgpu.Texture
+    shown: bgpu.Texture
+    light_view: bgpu.TextureView
+    ids_view: bgpu.TextureView
+    ahead_view: bgpu.TextureView
+    depth_view: bgpu.TextureView
+    shown_view: bgpu.TextureView
+    tonemap_group: bgpu.BindGroup
+}
+
+struct Kept {
+    targets: Option<Targets> = .None
+    /// Whether the window's frames were made so that they can be read back.
+    readable: bool = false
+}
+
+/// The open chip: everything that has to be closed, and the gear made on it.
+linear struct Chip {
+    instance: bgpu.Instance
+    adapter: bgpu.Adapter
+    device: bgpu.Device
+    surface: Option<bgpu.Surface>
+    gear: Gear
+    name: str
+}
+
+fn wrong(d: bgpu.Device, doing: str) fails { GpuError } {
+    let errors = d.take_errors()
+    if !errors.is_empty() { fail GpuError { why: "bgpu found fault while $doing: ${errors[0].message}" } }
+}
+
+fn Chip.open(target: Target) -> Chip needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let display: Option<bgpu_types.RawDisplayHandle> = match target { .Window(handle) => handle.display, .OffScreen => .None }
+    let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { display })
+    let surface: Option<bgpu.Surface> = match target {
+        .Window(handle) => match try { instance.create_surface(handle)? } {
+            .Ok(s) => .Some(move s),
+            .Err(e) => {
+                instance.close()
+                fail GpuError { why: "no surface on the window: ${e.message}" }
+            }
+        },
+        .OffScreen => .None,
+    }
+    let found = if surface is .Some(s) { try { instance.request_adapter(compatible_surface: .Some(s))? } } else { try { instance.request_adapter()? } }
+    let adapter = match move found {
+        .Ok(a) => move a,
+        .Err(e) => {
+            close_surface(move surface)
+            instance.close()
+            fail GpuError { why: "no GPU adapter: gfx draws through bgpu and found no Metal, Vulkan or Direct3D 12 adapter on this machine (bgpu said: ${e.message})" }
+        }
+    }
+    let api = "${adapter.get_info().backend}".replace("Backend.", "")
+    let name = "${adapter.get_info().name} ($api)"
+    let device = match try { adapter.request_device()? } {
+        .Ok(d) => move d,
+        .Err(e) => {
+            close_surface(move surface)
+            adapter.close()
+            instance.close()
+            fail GpuError { why: "the adapter $name gave no device: ${e.message}" }
+        }
+    }
+    // A mistake comes back as a failure with bgpu's words, not as a stopped program.
+    device.keep_errors()
+    let window_format: Option<bgpu_types.TextureFormat> = .None
+    if surface is .Some(s) {
+        if s.get_default_config(adapter, 64, 64) is .Some(config) { window_format = .Some(config.format.add_srgb_suffix()) }
+    }
+    let gear = Gear.new(device, window_format)
+    let chip = Chip { instance: move instance, adapter: move adapter, device: move device, surface: move surface, gear, name }
+    match try { wrong(chip.device, "making the pipelines")? } {
+        .Ok(_) => (),
+        .Err(e) => {
+            chip.close()
+            fail e
+        }
+    }
+    if target is .Window(_) && window_format is .None {
+        let name = chip.name.clone()
+        chip.close()
+        fail GpuError { why: "the adapter $name cannot show anything in the window" }
+    }
+    move chip
+}
+
+fn close_surface(move s: Option<bgpu.Surface>) needs { bgpu.Gpu, std.Log } {
+    match move s {
+        .Some(surface) => surface.close(),
+        .None => (),
+    }
+}
+
+/// The surface first, for it waits for the device it is configured for.
+fn Chip.close(move c: Chip) needs { bgpu.Gpu, std.Log } {
+    let Chip { instance, adapter, device, surface, .. } = move c
+    close_surface(move surface)
+    device.close()
+    adapter.close()
+    instance.close()
+}
+
+fn close_chip(move c: Chip) needs { bgpu.Gpu, std.Log } { c.close() }
+
+fn buffer_of(ty: bgpu_types.BufferBindingType) -> bgpu_types.BindingType { .Buffer { ty, has_dynamic_offset: false, min_binding_size: .None } }
+
+fn Gear.new(d: bgpu.Device, window_format: Option<bgpu_types.TextureFormat>) -> Gear needs { bgpu.Gpu, std.Log } {
+    let m = meshes()
+    let points = d.create_buffer_init(label: "points", contents: bgpu.bytes_of(m.points), usage: bgpu_types.BufferUsages.VERTEX)
+    let corners = d.create_buffer_init(label: "corners", contents: bgpu.bytes_of(m.corners), usage: bgpu_types.BufferUsages.INDEX)
+    let globals = d.create_buffer(label: "globals", size: GLOBALS_BYTES, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let instances = d.create_buffer(label: "instances", size: INSTANCE_BUDGET * INSTANCE_BYTES, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+
+    let (vertex, fragment) = (bgpu_types.ShaderStages.VERTEX, bgpu_types.ShaderStages.FRAGMENT)
+    let data_layout = d.create_bind_group_layout(label: "data", entries: [
+        .{ binding: 0, visibility: vertex | fragment, ty: buffer_of(.Uniform) },
+        .{ binding: 1, visibility: vertex | fragment, ty: buffer_of(.Storage { read_only: true }) },
+    ])
+    let sun_layout = d.create_bind_group_layout(label: "sun", entries: [
+        .{ binding: 0, visibility: fragment, ty: .Texture { sample_type: .Depth, view_dimension: .D2, multisampled: false } },
+        .{ binding: 1, visibility: fragment, ty: .Sampler(.Comparison) },
+    ])
+    let tonemap_layout = d.create_bind_group_layout(label: "tonemap", entries: [
+        .{ binding: 0, visibility: fragment, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } },
+    ])
+
+    let scene_text = "$SHARED_WGSL$SCENE_WGSL"
+    let scene_module = d.create_shader_module(label: "scene", source: .Wgsl(scene_text))
+    let tonemap_module = d.create_shader_module(label: "tonemap", source: .Wgsl(TONEMAP_WGSL))
+    let attributes = bgpu.vertex_attributes([(0, .Float32x3), (1, .Float32x3), (2, .Float32)])
+    let stride = POINT_FLOATS * 4
+    // Only the side of a triangle that turns counter-clockwise is drawn, and of two things the nearer.
+    let solid = bgpu_types.PrimitiveState { cull_mode: .Some(.Back) }
+    let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Less) }
+    let scene = d.create_render_pipeline(
+        label: "scene", layout: .Some(d.create_pipeline_layout(label: "scene", bind_group_layouts: [.Some(data_layout), .Some(sun_layout)])),
+        vertex: .{ module: scene_module, entry_point: "vs_main", buffers: [.Some(.{ array_stride: stride, attributes: attributes })] },
+        // No target blends: a dot of the id picture is one instance's id or none.
+        fragment: .Some(.{ module: scene_module, entry_point: "fs_main", targets: [.Some(.{ format: LIGHT }), .Some(.{ format: IDS }), .Some(.{ format: AHEAD })] }),
+        primitive: solid, depth_stencil: .Some(nearer),
+    )
+    // The sun's picture: depth alone, pushed back a little where a surface slopes away from the sun.
+    let sun = d.create_render_pipeline(
+        label: "sun", layout: .Some(d.create_pipeline_layout(label: "sun", bind_group_layouts: [.Some(data_layout)])),
+        vertex: .{ module: scene_module, entry_point: "vs_sun", buffers: [.Some(.{ array_stride: stride, attributes: attributes })] },
+        primitive: solid, depth_stencil: .Some(.{ format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Less), bias: .{ constant: 2, slope_scale: 2.0 } }),
+    )
+    let tonemap_pipeline_layout = d.create_pipeline_layout(label: "tonemap", bind_group_layouts: [.Some(tonemap_layout)])
+    let tonemap = d.create_render_pipeline(
+        label: "tonemap", layout: .Some(tonemap_pipeline_layout),
+        vertex: .{ module: tonemap_module, entry_point: "vs_full" },
+        fragment: .Some(.{ module: tonemap_module, entry_point: "fs_tonemap", targets: [.Some(.{ format: SHOWN })] }),
+    )
+    let tonemap_window: Option<bgpu.RenderPipeline> = match window_format {
+        .Some(format) => .Some(d.create_render_pipeline(
+            label: "tonemap to the window", layout: .Some(tonemap_pipeline_layout),
+            vertex: .{ module: tonemap_module, entry_point: "vs_full" },
+            fragment: .Some(.{ module: tonemap_module, entry_point: "fs_tonemap", targets: [.Some(.{ format: format })] }),
+        )),
+        .None => .None,
+    }
+
+    let sun_map = d.create_texture(label: "sun", size: .{ width: SUN_DOTS, height: SUN_DOTS, depth_or_array_layers: 1 }, format: DEPTH, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let sun_view = d.create_view(sun_map)
+    let sun_sampler = d.create_sampler(label: "sun", mag_filter: .Linear, min_filter: .Linear, compare: .Some(.LessEqual))
+    let data_group = d.create_bind_group(label: "data", layout: data_layout, entries: [.{ binding: 0, resource: globals.as_entire_binding() }, .{ binding: 1, resource: instances.as_entire_binding() }])
+    let sun_group = d.create_bind_group(label: "sun", layout: sun_layout, entries: [.{ binding: 0, resource: .TextureView(sun_view) }, .{ binding: 1, resource: .Sampler(sun_sampler) }])
+    Gear {
+        points, corners, globals, instances, parts: m.parts, scene, sun, tonemap, tonemap_window
+        window_format: window_format ?? SHOWN, tonemap_layout, data_group, sun_group, sun_view,
+    }
+}
+
+fn Targets.new(d: bgpu.Device, g: Gear, size: Size) -> Targets needs { bgpu.Gpu, std.Log } {
+    let extent = bgpu_types.Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 }
+    let drawn_and_read = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC
+    let light = d.create_texture(label: "light", size: extent, format: LIGHT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let ids = d.create_texture(label: "ids", size: extent, format: IDS, usage: drawn_and_read)
+    let ahead = d.create_texture(label: "ahead", size: extent, format: AHEAD, usage: drawn_and_read)
+    let depth = d.create_texture(label: "depth", size: extent, format: DEPTH, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    let shown = d.create_texture(label: "shown", size: extent, format: SHOWN, usage: drawn_and_read)
+    let light_view = d.create_view(light)
+    Targets {
+        size, light, ids, ahead, depth, shown
+        light_view, ids_view: d.create_view(ids), ahead_view: d.create_view(ahead), depth_view: d.create_view(depth), shown_view: d.create_view(shown)
+        tonemap_group: d.create_bind_group(label: "tonemap", layout: g.tonemap_layout, entries: [.{ binding: 0, resource: .TextureView(light_view) }]),
+    }
+}
+
+/// The targets for a size: those that are kept if the size is theirs, and new ones if not.
+fn Chip.targets(c: Chip, mut kept: Kept, size: Size) -> Targets needs { bgpu.Gpu, std.Log } {
+    if kept.targets is .Some(t) {
+        if t.size == size { return t }
+        for texture in [t.light, t.ids, t.ahead, t.depth, t.shown] { c.device.drop(texture) }
+    }
+    let made = Targets.new(c.device, c.gear, size)
+    kept.targets = .Some(made)
+    made
+}
+
+fn Chip.draw_meshes(c: Chip, mut pass: bgpu.RenderPass, frame: Packed, with_ground: bool) {
+    let g = c.gear
+    pass.set_vertex_buffer(0, g.points)
+    pass.set_index_buffer(g.corners, .Uint16)
+    for mesh in [Mesh.Box, Mesh.Sphere, Mesh.Capsule, Mesh.Ground] {
+        let run = frame.runs[mesh.index()]
+        if run.count == 0 || (mesh is .Ground && !with_ground) { continue }
+        let part = g.parts[mesh.index()]
+        let (first, base) = (part.first_corner.to_u64(), part.base_point.to_i32())
+        pass.draw_indexed(first..first + part.corners.to_u64(), base, run.first.to_u64()..(run.first + run.count).to_u64())
+    }
+}
+
+/// Records a frame: the sun's picture, the scene into its three pictures, then light to `to` with `pipeline`.
+fn Chip.record(c: Chip, mut e: bgpu.CommandEncoder, frame: Packed, t: Targets, to: bgpu.TextureView, pipeline: bgpu.RenderPipeline) needs { bgpu.Gpu, std.Log } {
+    let g = c.gear
+    c.device.write_buffer(g.globals, 0, frame.globals)
+    if !frame.instances.is_empty() { c.device.write_buffer(g.instances, 0, frame.instances) }
+    // The sun's picture is cleared even when nothing is drawn on it, so that it never holds an older frame's.
+    let sun = e.begin_render_pass(label: "sun", color_attachments: [], depth_stencil_attachment: .Some(.{ view: g.sun_view, depth_ops: .Some(.{ load: .Clear(1.0f32) }) }))
+    if frame.shadows {
+        sun.set_pipeline(g.sun)
+        sun.set_bind_group(0, g.data_group)
+        c.draw_meshes(mut sun, frame, false)
+    }
+    sun.end(mut e)
+
+    let sky = bgpu_types.Color { r: frame.clear.r.to_f64(), g: frame.clear.g.to_f64(), b: frame.clear.b.to_f64(), a: 1.0 }
+    let nothing = bgpu_types.Color { r: NOTHING.to_f64(), g: 0.0, b: 0.0, a: 0.0 }
+    let none = bgpu_types.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let scene = e.begin_render_pass(
+        label: "scene",
+        color_attachments: [
+            .Some(.{ view: t.light_view, ops: .{ load: .Clear(sky) } }), .Some(.{ view: t.ids_view, ops: .{ load: .Clear(nothing) } }),
+            .Some(.{ view: t.ahead_view, ops: .{ load: .Clear(none) } }),
+        ],
+        depth_stencil_attachment: .Some(.{ view: t.depth_view, depth_ops: .Some(.{ load: .Clear(1.0f32) }) }),
+    )
+    scene.set_pipeline(g.scene)
+    scene.set_bind_group(0, g.data_group)
+    scene.set_bind_group(1, g.sun_group)
+    c.draw_meshes(mut scene, frame, true)
+    scene.end(mut e)
+
+    let tonemap = e.begin_render_pass(label: "tonemap", color_attachments: [.Some(.{ view: to, ops: .{ load: .Clear(none) } })])
+    tonemap.set_pipeline(pipeline)
+    tonemap.set_bind_group(0, t.tonemap_group)
+    tonemap.draw(0..3)
+    tonemap.end(mut e)
+}
+
+/// The dots of a texture of four bytes each, by rows. The chip wants rows of a multiple of 256 bytes; what it adds to
+/// fill them is left out here.
+fn read_texture(d: bgpu.Device, texture: bgpu.Texture, size: Size) -> Vec<u8> needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let row = size.width.to_u64() * 4
+    let padded = (row + 255) / 256 * 256
+    let pixels = d.create_buffer(label: "pixels", size: padded * size.height.to_u64(), usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let e = d.create_command_encoder()
+    e.copy_texture_to_buffer(.{ texture: texture }, .{ buffer: pixels, layout: .{ bytes_per_row: .Some(padded.to_u32()) } }, .{ width: size.width, height: size.height, depth_or_array_layers: 1 })
+    let _ = d.submit([e.finish()])
+    let all = try { d.read_buffer(pixels)? } catch { bgpu.Error { message, .. } => {
+        d.drop(pixels)
+        fail GpuError { why: "the picture could not be read back: $message" }
+    } }
+    d.drop(pixels)
+    if padded == row { return all }
+    let out: Vec<u8> = Vec.with_capacity(row * size.height.to_u64())
+    for y in 0..size.height.to_u64() { out.push_bytes(all[y * padded..y * padded + row]) }
+    out
+}
+
+fn Chip.draw(c: Chip, mut kept: Kept, frame: Packed) -> Drawn needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let t = c.targets(mut kept, frame.size)
+    let e = c.device.create_command_encoder()
+    c.record(mut e, frame, t, t.shown_view, c.gear.tonemap)
+    let _ = c.device.submit([e.finish()])
+    wrong(c.device, "drawing")?
+    let colour = read_texture(c.device, t.shown, frame.size)?
+    let depth = read_texture(c.device, t.ahead, frame.size)?
+    let ids = read_texture(c.device, t.ids, frame.size)?
+    wrong(c.device, "reading the pictures back")?
+    Drawn { colour, depth, ids }
+}
+
+/// `.None` if the window could not take a frame; else what was read back of it, which is nothing unless `read`.
+fn Chip.present(c: Chip, mut kept: Kept, frame: Packed, read: bool) -> Option<Vec<u8>> needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if c.surface is .Some(surface) { return c.present_on(surface, mut kept, frame, read)? }
+    fail GpuError { why: "this Gpu was opened off screen: it has no window to present to" }
+}
+
+fn Chip.present_on(c: Chip, surface: bgpu.Surface, mut kept: Kept, frame: Packed, read: bool) -> Option<Vec<u8>> needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let .Some(pipeline) = c.gear.tonemap_window else { fail GpuError { why: "this Gpu has no pipeline for the window" } }
+    let fits = match surface.get_configuration() { .Some(now) => now.width == frame.size.width && now.height == frame.size.height, .None => false }
+    if !fits || (read && !kept.readable) {
+        // Once a frame has been read the window's frames stay readable: making them anew every time would flicker.
+        kept.readable = kept.readable || read
+        c.configure(surface, frame.size, kept.readable)?
+    }
+    let shot = try { surface.get_current_texture(c.device)? } catch { why => {
+        if why is .Lost | .Validation { fail GpuError { why: "the window gave no frame: $why" } }
+        if why is .Outdated { c.configure(surface, frame.size, kept.readable)? }
+        return .None
+    } }
+    let t = c.targets(mut kept, frame.size)
+    let e = c.device.create_command_encoder()
+    c.record(mut e, frame, t, c.device.create_view(shot.texture(), .{ format: .Some(c.gear.window_format) }), pipeline)
+    let _ = c.device.submit([e.finish()])
+    let seen: Result<Vec<u8>, GpuError> = if read { try { read_texture(c.device, shot.texture(), frame.size)? } } else { .Ok([]) }
+    shot.present(surface, c.device)
+    wrong(c.device, "presenting")?
+    let bytes = match seen { .Ok(b) => move b, .Err(e) => fail e }
+    // Most windows keep blue first; a picture keeps red first.
+    if c.gear.window_format is .Bgra8UnormSrgb | .Bgra8Unorm {
+        for i in 0..bytes.len() / 4 {
+            let blue = bytes[i * 4]
+            bytes[i * 4] = bytes[i * 4 + 2]
+            bytes[i * 4 + 2] = blue
+        }
+    }
+    .Some(bytes)
+}
+
+/// Frames are shown at the display's own rate (`Fifo`): one a refresh, none torn, none dropped.
+fn Chip.configure(c: Chip, surface: bgpu.Surface, size: Size, readable: bool) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let .Some(config) = surface.get_default_config(c.adapter, size.width, size.height) else { fail GpuError { why: "the adapter ${c.name} cannot show anything in the window" } }
+    config.present_mode = .Fifo
+    if readable {
+        if surface.get_capabilities(c.adapter).usages & bgpu_types.TextureUsages.COPY_SRC == 0 { fail GpuError { why: "the frames of this window cannot be read back on ${c.name}" } }
+        config.usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC
+    }
+    config.view_formats = [c.gear.window_format]
+    surface.configure(c.device, config)
+    wrong(c.device, "configuring the window's surface")?
+}
+
+/// The real `Gpu`. `target` says whether it draws pictures only or also shows frames in a window.
+/// Making it fails, with the reason in words, if this machine has no adapter bgpu can use.
+pub layer Gpu.Bgpu(target: Target): Gpu needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let open: Chip = Chip.open(target)?
+    defer close_chip(move open)
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
+
+    fn chip() -> str { open.name.clone() }
+    fn draw(frame: Packed) -> Drawn fails { GpuError } {
+        std.sync.Shared.with_mutex<Kept, Drawn>(kept, { (mut k: Kept) -> Drawn => open.draw(mut k, frame)? })
+    }
+    fn present(frame: Packed) -> Shown fails { GpuError } {
+        std.sync.Shared.with_mutex<Kept, Shown>(kept, { (mut k: Kept) -> Shown => if open.present(mut k, frame, false)? is .Some(_) { Shown.Presented } else { Shown.Skipped } })
+    }
+    fn present_and_read(frame: Packed) -> Option<Vec<u8>> fails { GpuError } {
+        std.sync.Shared.with_mutex<Kept, Option<Vec<u8>>>(kept, { (mut k: Kept) -> Option<Vec<u8>> => open.present(mut k, frame, true)? })
+    }
+}

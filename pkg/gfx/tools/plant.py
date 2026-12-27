@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Plant one fault at a time in pkg/gfx and show that the named check catches it (AGENTS.md rule 3).
+
+Run from the root of a scratch copy:  python3 pkg/gfx/tools/plant.py [WORD [PART/PARTS]]
+With WORD, a regular expression, only the plants whose name it is found in are run ("" is all of them); with 1/3, the first of three equal parts,
+so that several copies can share the work. It edits the tree it stands in: never run it where somebody works. Each plant edits one file under pkg/gfx/src, runs
+`blood test pkg/gfx` (or, for a fault the built program must report, builds gfx.look.main and runs it; or runs
+frame.sh, for a fault its own checks must report), and puts the file back. A plant counts as caught only when the test it names is among the failures AND the words
+given for it are in that test's own failure text or in the source line of the assert that fired: a test that goes
+red for another reason does not count.
+The script exits 1 if any fault survives, and leaves the tree as it found it either way.
+
+Most of the catching tests draw on the chip, off screen. No window is opened and nothing makes a sound.
+"""
+import os, re, shutil, subprocess, sys
+
+SRC = "pkg/gfx/src/"
+ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+
+SCENE = "the test scene is a picture: it passes the check and every instance is seen and lit"
+SAME = "the same scene gives the same bytes, picture after picture and device after device"
+IDS = "under the dot where a thing's middle lands is that thing's id, and no dot holds any other number"
+NEAR_SIDE = "what is seen of a ball is its near side, at its distance in metres"
+NEARER = "of two things one behind the other the nearer is seen, whichever is given first"
+ROUND = "a ball is as wide as it is tall, whatever the picture's shape and however its rows are padded"
+GREY = "a known grey under a known light has the byte the tone map and the sRGB curve give"
+SUN = "the side that faces the sun is bright, the side that faces away is not, and the ball darkens the ground behind it"
+SQUARES = "the ground is drawn in squares of one metre that stay put when the camera moves"
+CAPSULE = "a capsule stands as tall as its straight part and its two caps, and turns with its instance"
+EDGE = "the edge of the field of view is the edge of the picture, whatever its shape"
+THROUGH = "the way through a dot leads to places that land on that dot, as far ahead as was gone"
+CHECK = "a black picture and a flat one fail the check, a varied one passes"
+CRC = "every chunk of a PNG carries the checksum of its kind and data"
+HASH = "a picture's hash is the same for the same dots and changes with any one of them"
+WINDING = "every triangle of every mesh turns counter-clockwise seen from outside"
+PACKED = "a packed frame has the shader's sizes, its instances by mesh, and each id in its place"
+BUDGET = "a scene over the budget, and a picture of no dots, are refused with the number"
+SUN_VIEW = "the sun's picture holds everything that throws a shadow, and nothing is drawn of it when nothing does"
+
+
+# The deferred path. Every plant of it begins with "frame:", so `plant.py frame:` runs them alone.
+F_MESH = "meshes made by rule are seen from outside, with normals that point out"
+F_ASKS = "of the cones that ask for a map the first by priority and then by size have one, and never more than there are"
+F_FADE = "a shadow goes over ten frames and the next one comes over ten, and two of one size do not take turns"
+F_REDRAW = "a shadow map is drawn again when something in its cone moved, and not when something outside it did"
+F_SEEN = "what is outside the picture is left out, things of one mesh lie together, and each is there once"
+F_AGAIN = "what comes after a cut is the same whatever came before it"
+F_CUT = "a cut forgets the frame before: nothing has moved, and the camera has not either"
+F_MEMORY = "packing a frame asks for no memory once the lists have grown"
+F_ASKED = "a warm frame asks for memory only as often as bgpu does by itself"
+F_BUDGET = "a frame over the budget, and one that names what is not there, are refused with the number"
+F_JITTER = "the jitter meets every part of a dot, and what is seen in a dot is what lies there"
+F_MOTION = "a dot's motion is where its place was on the picture before, for a camera that moves and a thing that moves and turns"
+F_LIGHT = "every dot has the light that all lamps in reach give it, added one after another on the processor"
+F_GLOW = "what glows is as bright as its material says, and the screen shows it by the tone map's curve and the exposure"
+F_PIPES = "every pipeline is made before the first frame and none after it, whatever a frame has in it"
+F_TIMES = "a timed frame says what each part that ran took, and says of a part that did not run that it did not"
+F_DISCARD = "no shader throws a dot away: it would cost the chip its early depth test"
+F_BEHIND = "what stands in a cone is dark behind it and nowhere else, and its shadow goes with it"
+F_GRAZED = "a surface that a lamp only grazes throws no shadow on itself"
+F_TEN = "a shadow comes over ten frames"
+F_REACH = "with no map a cone's light ends at the first wall along its axis"
+F_FOG = "fog takes of the light what its density and the way's length say, and gives what it throws on"
+F_AIR = "a cone lights the air, a ball in it keeps the air behind it dark, and so does a reach when there is no map"
+F_STAYS = "fog stays where it is in the world while the camera goes by"
+F_MIRROR = "a smooth floor mirrors what stands on it, where the camera was or is, and a rough one does not"
+F_GLASS = "glass tints what is behind it and nothing before it, and particles are hidden behind it and seen before it"
+F_WEIGHT = "a pool brought down by its weight goes with no jump, and at none it is gone"
+F_DROP = "a drop stays where it is in the world when the camera moves, and moves by as much as its pool did"
+F_LEANS = "rain leans towards a camera that runs, and falls straight for one that stands or has just cut"
+F_SCALE = "in motion the upscale over time is nearer to a picture of four times the dots than a plain filter is"
+F_LAYOUT = "every number of a frame lies where the shader's own structs say it does, and each struct is as long as it is packed"
+
+# (what the fault is, file, text to find, text to put, "test", "run" or "frame.sh", what must catch it, words its failure must hold)
+PLANTS = [
+    ("the light left out of the shader", "shaders.blood",
+     "let light = globals.ambient.rgb + globals.sun_colour.rgb * (facing * sunlit(in.world, n));", "let light = vec3<f32>(facing * sunlit(in.world, n)) * 0.0;",
+     "test", SCENE, "assert check(p.colour) == .Ok"),
+    ("every light put out, in the built program: the picture is black", "look.blood",
+     "if a.no_light { scene = scene.without_light() }", "if true { scene = scene.without_light() }",
+     "run", "check=FAIL-black", "exit 3"),
+    ("the built program calls a black picture a success", "look.blood",
+     "    if looked.verdict() is .Ok { 0 } else { 3 }", "    0",
+     "run-fault", "exit 3", ""),
+    ("the depth test off", "bgpu.blood",
+     "let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Less) }",
+     "let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Always) }",
+     "test", NEARER, "assert nearer_is_seen(a) && nearer_is_seen(b)"),
+    ("culling reversed: the far side of everything is drawn", "bgpu.blood",
+     "let solid = bgpu_types.PrimitiveState { cull_mode: .Some(.Back) }", "let solid = bgpu_types.PrimitiveState { cull_mode: .Some(.Front) }",
+     "test", NEAR_SIDE, "assert d > 8.99 && d < 9.02"),
+    ("ids off by one", "pack.blood",
+     "for x in [it.id, 0u32, 0, 0] { instances.push_u32_le(x) }", "for x in [it.id + 1, 0u32, 0, 0] { instances.push_u32_le(x) }",
+     "test", IDS, "assert p.id_at(x, y) == .Some(it.id)"),
+    ("the id picture is cleared to 0, which is somebody's id", "bgpu.blood",
+     "let nothing = bgpu_types.Color { r: NOTHING.to_f64(), g: 0.0, b: 0.0, a: 0.0 }", "let nothing = bgpu_types.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }",
+     "test", IDS, "assert p.id_at(320, 5) is .None"),
+    ("ids blended: each dot holds the mean of its id and the id beside it", "gpu.blood",
+     "        ids.push(word(drawn.ids, at))\n",
+     "        ids.push(((word(drawn.ids, at).to_u64() + word(drawn.ids, if i + 1 < dots { at + 4 } else { at }).to_u64()) / 2).to_u32())\n",
+     "test", IDS, "for id in p.ids { assert id == NOTHING || (id >= TEST_GROUND && id <= TEST_SLAB) }"),
+    ("a PNG with a wrong checksum", "png.blood",
+     "out.push_u32_be(std.hash.crc32(body.view_of()))", "out.push_u32_be(std.hash.crc32(data))",
+     "test", CRC, "assert std.hash.crc32(file[start - 4..start + length]) == sum"),
+    ("the camera's aspect wrong: a wide picture is squeezed", "camera.blood",
+     "let scale_x = scale_y * size.height.to_f32() / size.width.to_f32()", "let scale_x = scale_y",
+     "test", EDGE, "assert near(side.x, size.width.to_f32(), 0.01)"),
+    ("the camera's aspect wrong, as the chip draws it", "camera.blood",
+     "let scale_x = scale_y * size.height.to_f32() / size.width.to_f32()", "let scale_x = scale_y",
+     "test", ROUND, "assert wide >= least && wide <= most"),
+    ("the check passes a flat picture", "check.blood",
+     "    if l.spread < 4.0 || l.colours < 16 { return .Flat }\n", "",
+     "test", CHECK, "assert check(flat) == .Flat"),
+    ("the check passes a black picture", "check.blood",
+     "    if l.brightest < 16 { return .Black }\n", "",
+     "test", CHECK, "assert check(black) == .Black"),
+    ("rows keep the bytes the chip pads them with", "bgpu.blood",
+     "    if padded == row { return all }\n", "    if true { return all }\n",
+     "test", ROUND, "bytes for a picture of 400x640"),
+    ("the tone map left out", "shaders.blood",
+     "return vec4<f32>(c / (1.0 + bright), 1.0);", "return vec4<f32>(c + vec3<f32>(bright * 0.0), 1.0);",
+     "test", GREY, "assert r >= 155 && r <= 157 && r == g && g == b"),
+    ("the picture is not sRGB", "bgpu.blood",
+     "const SHOWN: bgpu_types.TextureFormat = .Rgba8UnormSrgb", "const SHOWN: bgpu_types.TextureFormat = .Rgba8Unorm",
+     "test", GREY, "assert r >= 155 && r <= 157 && r == g && g == b"),
+    ("nothing throws a shadow", "shaders.blood",
+     "if (globals.sun_dir.w == 0.0) { return 1.0; }", "if (globals.sun_dir.w >= 0.0) { return 1.0; }",
+     "test", SUN, "assert luma(p.colour_at(ox, oy)) > luma(p.colour_at(sx, sy)) + 40"),
+    ("the ground's squares follow the camera", "shaders.blood",
+     "in.world - it.origin.xyz);", "in.world - it.position.xyz);",
+     "test", SQUARES, "assert tones[0] != tones[1] && tones[0] != tones[2] && tones[0] == tones[3]"),
+    ("a capsule's halves are not pulled apart: it is a ball", "shaders.blood",
+     "vec3<f32>(0.0, cap * it.dims.w, 0.0)", "vec3<f32>(0.0, cap * 0.0, 0.0)",
+     "test", CAPSULE, "assert wide >= 33 && wide <= 37 && tall >= 102 && tall <= 107"),
+    ("targets of another size are kept for the next picture", "bgpu.blood",
+     "        if t.size == size { return t }\n", "        if true { return t }\n",
+     "test", SAME, "overrunning the bounds of the Source texture"),
+    ("the hash leaves out the id picture", "picture.blood",
+     "    for id in p.ids { out.push_u32_le(id) }\n    out\n", "    out\n",
+     "test", HASH, "assert p.bytes().len() == 2 * 2 * 4 * 3"),
+    ("triangles turn the other way", "mesh.blood",
+     "for k in [a, b, d, a, d, c] { corners.push(k.to_u16()) }", "for k in [a, d, b, a, c, d] { corners.push(k.to_u16()) }",
+     "test", WINDING, "assert turn.dot(na.add(nb).add(nc)) > 0.0"),
+    ("every mesh's run takes every instance, whatever its shape", "pack.blood",
+     "            if drawn_with != mesh { continue }\n", "            if false { continue }\n",
+     "test", PACKED, "assert p.instances.len() == scene.instances.len() * INSTANCE_BYTES"),
+    ("an instance's id is packed one word from its place", "pack.blood",
+     "for x in [it.id, 0u32, 0, 0] { instances.push_u32_le(x) }", "for x in [0u32, it.id, 0, 0] { instances.push_u32_le(x) }",
+     "test", PACKED, "assert ids == [TEST_BOX, TEST_SLAB, TEST_BALL, TEST_CAPSULE, TEST_GROUND]"),
+    ("a scene over the budget is drawn anyway", "pack.blood",
+     "if scene.instances.len() > INSTANCE_BUDGET {", "if false {",
+     "test", BUDGET, "assert many is .Err(e) && e.why.contains(\"4101\")"),
+    ("the sun's picture begins behind the nearest thing", "pack.blood",
+     "let (near, far) = (radius * 0.5, radius * 3.5)", "let (near, far) = (radius * 1.6, radius * 3.5)",
+     "test", SUN_VIEW, "assert q[0] > -1.0 && q[0] < 1.0"),
+    ("this machine has no adapter: every test on the chip fails and names what is missing", "bgpu.blood",
+     "let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { display })", "let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { display, backends: bgpu_types.Backends.NOOP })",
+     "test", SCENE, "no GPU adapter"),
+    ("the way through a dot is as wide as it is tall, whatever the picture's shape", "camera.blood",
+     "    let right = (x / size.width.to_f32() * 2.0 - 1.0) / l.scale_x", "    let right = (x / size.width.to_f32() * 2.0 - 1.0) / l.scale_y",
+     "test", THROUGH, "assert near(spot.x, x, 0.02) && near(spot.y, y, 0.02)"),
+    ("the way through a dot is a metre long, not a metre ahead", "camera.blood",
+     "    l.ahead.add(l.side.scale(right)).add(l.up.scale(upward))", "    l.ahead.add(l.side.scale(right)).add(l.up.scale(upward)).unit()",
+     "test", THROUGH, "assert near(spot.depth, d, d * 0.0001)"),
+    ("frame: a ball is inside out", "solids.blood",
+     "core.maths.sin_cos(u * core.maths.TAU)\n        let (sb", "core.maths.sin_cos(0.0 - u * core.maths.TAU)\n        let (sb",
+     "test", F_MESH, "assert outward(Solid.ball(2.0)"),
+    ("frame: a lamp's priority is not looked at", "shadow_maps.blood",
+     "    if a.priority != b.priority { return a.priority > b.priority }\n", "",
+     "test", F_ASKS, "assert holds(held, 2) == 1.0"),
+    ("frame: a cone only a little larger takes the map", "shadow_maps.blood",
+     "const KEEPS: f32 = 1.15", "const KEEPS: f32 = 1.0",
+     "test", F_FADE, "assert holds(held, 1) == 1.0"),
+    ("frame: everything is drawn into every shadow map", "frame_pack.blood",
+     "    across * cos - along * sin <= radius\n", "    across * cos - along * sin <= radius + 1000.0\n",
+     "test", F_REDRAW, "assert casts >= 3 && casts <= 5"),
+    ("frame: what is beside the picture is drawn", "frame_pack.blood",
+     "    if across > radius * std.f32.sqrt(l.scale_x * l.scale_x + 1.0) { return false }\n", "",
+     "test", F_SEEN, "!seen[i]"),
+    ("frame: a cut keeps the camera of the frame before", "frame_pack.blood",
+     "let was = if cut { lens } else {", "let was = if false { lens } else {",
+     "test", F_CUT, "assert k.globals[64..128] == k.globals[128..192]"),
+    ("frame: a list is made anew each frame", "frame_pack.blood",
+     "    k.asks.clear()\n", "    k.asks = []\n",
+     "test", F_MEMORY, "heap_budget_exceeded"),
+    ("frame: one thing more than there is room for is let through", "frame_pack.blood",
+     "if has > most.to_u64() {", "if has > most.to_u64() + 1 {",
+     "test", F_BUDGET, 'e.why.contains("40 things")'),
+    ("frame: the picture is moved the way of the jitter and not against it", "frame_pack.blood",
+     "lens.near, 0.0 - jx, 0.0 - jy), view))", "lens.near, jx, jy), view))",
+     "test", F_JITTER, "-0.3, 0.001)"),
+    ("frame: two members of the shader's struct change places", "frame_layout.blood",
+     "    from_below: vec4<f32>,\n    sky: vec4<f32>,\n", "    sky: vec4<f32>,\n    from_below: vec4<f32>,\n",
+     "test", F_LAYOUT, '"from_below"'),
+    ("frame: a thing's motion leaves out that it moved", "frame_shaders.blood",
+     "placed(it.before, vec4<f32>(old.place_u.xyz, 1.0))", "placed(it.now, vec4<f32>(old.place_u.xyz, 1.0))",
+     "test", F_MOTION, "and should have"),
+    ("frame: the sky has no motion when the camera turns", "frame_shaders.blood",
+     "    out.motion = motion_of((g.view_proj_still * vec4<f32>(way, 0.0)).xyw,", "    out.motion = 0.0 * motion_of((g.view_proj_still * vec4<f32>(way, 0.0)).xyw,",
+     "test", F_MOTION, "and should have"),
+    ("frame: a cluster leaves out lamps whose light only just reaches it", "frame_shaders.blood",
+     "if (dot(d, d) <= ball.w * ball.w) {", "if (dot(d, d) <= ball.w * ball.w * 0.25) {",
+     "test", F_LIGHT, "by hand"),
+    ("frame: lamps after the thirty-second fall into the first word", "frame_shaders.blood",
+     "words[i >> 5u] |= 1u << (i & 31u);", "words[0] |= 1u << (i & 31u);",
+     "test", F_LIGHT, "by hand"),
+    ("frame: a lamp's light fades to its edge by another curve", "frame_shaders.blood",
+     "let w = clamp(1.0 - far * far, 0.0, 1.0);", "let w = clamp(1.0 - far, 0.0, 1.0);",
+     "test", F_LIGHT, "by hand"),
+    ("frame: roughness is not squared", "frame_shaders.blood",
+     "    let a = rough * rough;\n    let a2", "    let a = rough;\n    let a2",
+     "test", F_LIGHT, "by hand"),
+    ("frame: a material's number loses its second byte", "frame_shaders.blood",
+     "materials[u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u)]", "materials[u32(s.z * 255.0 + 0.5)]",
+     "test", F_GLOW, "assert std.f32.abs(seen[i] - glow) < 0.002"),
+    ("frame: the exposure is not looked at", "frame_shaders.blood",
+     "vec3<f32>(0.0)) * g.jitter.z;", "vec3<f32>(0.0));",
+     "test", F_GLOW, "by the curve"),
+    ("frame: a pipeline is made while frames are drawn", "frames_bgpu.blood",
+     "    s.fill(g.pack)\n", "    s.fill(g.pack)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
+     "test", F_PIPES, "assert drew.pipelines.to_u64() == PIPELINES.len()"),
+    ("frame: the frame's bytes are sent to the chip forty times", "frames_bgpu.blood",
+     "    s.fill(g.pack)\n", "    for _ in 0u32..40 { s.fill(g.pack) }\n",
+     "test", F_ASKED, "heap_budget_exceeded"),
+    ("frame: a part that did not run is given the time it took when it last did", "frames_bgpu.blood",
+     "if drawn & (1u32 << p.to_u32()) == 0 || p == 8 { continue }", "if p == 8 || p == 7 { continue }",
+     "test", F_TIMES, "t.chip < 60000.0"),
+    ("frame: a particle that is not seen is thrown away in its shader", "frame_shaders.blood",
+     "    out.loose = vec4<f32>(a, 0.0, 0.0, a);\n", "    out.loose = vec4<f32>(a, 0.0, 0.0, a);\n    if (a <= 0.0) { discard; }\n",
+     "test", F_DISCARD, 'assert !text.contains("discard")'),
+    ("frame: a surface throws a shadow on itself", "frame_shaders.blood",
+     'let here = q.z / q.w * 1.003;', 'let here = q.z / q.w * 0.99;',
+     "test", F_BEHIND, 'has'),
+    ("frame: a grazed surface is moved out by less than the shadow's looks reach", "frame_shaders.blood",
+     "(0.7 + 2.0 * length(cross(n, towards)))", "(0.7 + 0.9 * length(cross(n, towards)))",
+     "test", F_GRAZED, "the slab has"),
+    ("frame: a shadow is there all at once", "frame_shaders.blood",
+     'k *= mix(free, held, l.shape.y);', 'k *= mix(free, held, sign(l.shape.y));',
+     "test", F_TEN, 'assert now'),
+    ("frame: a surface behind the first wall is lit by a cone that has no map", "frame_shaders.blood",
+     'let free = 1.0 - smoothstep(ends,', 'let free = max(loose, 1.0) - (1.0 - loose) * smoothstep(ends,',
+     "test", F_REACH, 'assert a == 0.0'),
+    ("frame: the air behind the first wall is lit by a cone that has no map", "frame_shaders.blood",
+     'let free = 1.0 - smoothstep(ends,', 'let free = 1.0 - loose * smoothstep(ends,',
+     "test", F_AIR, 'assert below[2]'),
+    ("frame: fog is as thin at the picture's corner as in its middle", "frame_shaders.blood",
+     '* (to - start) * slant);', '* (to - start));',
+     "test", F_FOG, 'and should have come'),
+    ("frame: the fog in front of a place is read half a cell too far", "frame_shaders.blood",
+     'w - 0.5 / f32(g.cells.z)), 0.0);', 'w), 0.0);',
+     "test", F_FOG, 'and should have come'),
+    ("frame: the fog of the frame before is looked for where the camera is now", "frame_shaders.blood",
+     'let old = g.view_proj_before * vec4<f32>(middle.xyz, 1.0);', 'let old = g.view_proj_still * vec4<f32>(middle.xyz, 1.0);',
+     "test", F_STAYS, 'and stands at'),
+    ("frame: a mirror looks in the picture before where the camera is now", "frame_shaders.blood",
+     'let old = g.view_proj_before * (g.inv_view * vec4<f32>(q, 1.0));', 'let old = g.view_proj_still * (g.inv_view * vec4<f32>(q, 1.0));',
+     "test", F_MIRROR, 'under)?[0] > 1.6'),
+    ("frame: a rough floor mirrors like a smooth one", "frame_shaders.blood",
+     'var strength = 1.0 - smoothstep(0.35, 0.6, rough);', 'var strength = 1.0;',
+     "test", F_MIRROR, 'under)?[0] < 0.02'),
+    ("frame: glass has no colour", "frame_shaders.blood",
+     'seen * s.base * through', 'seen * through',
+     "test", F_GLASS, 'assert glass[0] > 0.45'),
+    ("frame: glass writes no depth", "frames_bgpu.blood",
+     '        primitive: solid, depth_stencil: .Some(nearer),\n    )\n    let laid', '        primitive: solid, depth_stencil: .Some(tested),\n    )\n    let laid',
+     "test", F_GLASS, 'assert with == clean'),
+    ("frame: a pool's particles are switched off, not faded", "frame_shaders.blood",
+     '(p.more.y - f32(i)) / p.more.z, 0.0, 1.0)', '(p.more.y - f32(i)) / 0.001, 0.0, 1.0)',
+     "test", F_WEIGHT, 'the pool went from'),
+    ("frame: rain goes with the camera", "frame_pack.blood",
+     'p.travelled.sub(lens.eye).add(half)', 'p.travelled.add(half)',
+     "test", F_DROP, 'assert apart(first.x, second.x, 14.0)'),
+    ("frame: rain falls straight however fast the camera goes", "frame_pack.blood",
+     "p.velocity.sub(goes)", "p.velocity",
+     "test", F_LEANS, "near(v.z, 5.0, 0.01)"),
+    ("frame: the upscale is told the jitter's x the wrong way", "metalfx.blood",
+     's.says[1], 0.0 - jitter[0])', 's.says[1], jitter[0])',
+     "test", F_SCALE, 'the upscale is off by'),
+    ("frame: the upscale is told the jitter's y the wrong way", "metalfx.blood",
+     's.says[2], 0.0 - jitter[1])', 's.says[2], jitter[1])',
+     "test", F_SCALE, 'the upscale is off by'),
+    ("frame: the upscale is told that nothing moved across", "metalfx.blood",
+     'c"setMotionVectorScaleX:"), inner.width.to_f32())', 'c"setMotionVectorScaleX:"), 0.0)',
+     "test", F_SCALE, 'the upscale is off by'),
+    ("frame: a cut goes on counting frames, and the jitter with them", "frame_pack.blood",
+     "    if f.cut { k.number = 0 }\n    let cut = k.number == 0\n", "    let cut = f.cut || k.number == 0\n",
+     "test", F_AGAIN, "are not what they were"),
+    # What frame.sh itself checks. "frame.sh" runs it for its pictures; "frame.sh times" for its times too, and needs a quiet machine.
+    ("frame: the proof's picture is black", "proof_place.blood",
+     "near: 0.1, far: 120.0, exposure: 1.0 }", "near: 0.1, far: 120.0, exposure: 0.0 }",
+     "frame.sh", "picture", "is FAIL-black"),
+    ("frame: the proof has a cone less that asks for a shadow", "proof_place.blood",
+     "shadow: .Wanted(1), in_fog: 1.4 })", "shadow: .Never, in_fog: 1.4 })",
+     "frame.sh", "full", "too little is in it"),
+    ("frame: a cut goes on counting frames, as the proof draws it", "frame_pack.blood",
+     "    if f.cut { k.number = 0 }\n    let cut = k.number == 0\n", "    let cut = f.cut || k.number == 0\n",
+     "frame.sh", "again", "a second time differs by"),
+    ("frame: no lamp looks at its shadow map", "frame_shaders.blood",
+     "if (l.shape.y > 0.0 && on(PART_SHADOWS)) {", "if (l.shape.y > 1000.0 && on(PART_SHADOWS)) {",
+     "frame.sh", "shadows", "differs by"),
+    ("frame: the fog that was reckoned is not laid over the picture", "frame_shaders.blood",
+     "if (!on(PART_FOG)) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }", "if (!on(PART_FOG) || g.counts.w != 0u) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }",
+     "frame.sh", "fog", "differs by"),
+    ("frame: what the mirror found is not laid on the floor", "frame_shaders.blood",
+     "if (on(PART_REFLECTIONS)) {", "if (on(PART_REFLECTIONS) && g.counts.w == 0u) {",
+     "frame.sh", "reflections", "differs by"),
+    ("frame: particles are counted and not drawn", "frames_bgpu.blood",
+     "        if particles > 0 {\n", "        if particles > 1000000 {\n",
+     "frame.sh", "rain", "differs by"),
+    ("frame: glass is counted and not drawn", "frames_bgpu.blood",
+     "let clear_things = k.clear.to > k.clear.from", "let clear_things = k.clear.to > k.clear.from + 1000000",
+     "frame.sh", "glass", "differs by"),
+    ("frame: MetalFX is looked for where it is not", "metalfx.blood",
+     "MetalFX.framework/MetalFX\"", "MetalFX.framework/MetalFY\"",
+     "frame.sh", "upscale", "this system has no MetalFX.framework"),
+    ("frame: a pipeline is made while the proof's frames are drawn", "frames_bgpu.blood",
+     "    s.fill(g.pack)\n", "    s.fill(g.pack)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
+     "frame.sh", "steady", "12"),
+    ("frame: the fog has four times the cells", "proof.blood",
+     "} else { gfx.Sizes { images: 4 } }", "} else { gfx.Sizes { images: 4, fog: [256, 168, 100] } }",
+     "frame.sh times", "time of fog", "of 0.9 ms"),
+    ("frame: this machine has no adapter: every test of the deferred path on the chip fails and names what is missing", "frames_bgpu.blood",
+     "    let instance = bgpu.Instance.new()\n", "    let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP })\n",
+     "test", F_LIGHT, "no GPU adapter"),
+]
+
+# The tests that draw on the chip, by the file whose door to it is shut. With no adapter every one of them must fail; none
+# may be skipped.
+ON_CHIP = {"bgpu.blood": 11, "frames_bgpu.blood": 18}
+
+
+def run(args):
+    p = subprocess.run(args, env=ENV, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def failures(out):
+    """Each failed test's name, with the text blood printed under it."""
+    found, name, lines = {}, None, out.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("gfx.") and " (depth" in line:
+            name = line.split(" (depth")[0][len("gfx."):]
+            if i + 1 < len(lines) and lines[i + 1].lstrip().startswith("fail "):
+                found[name] = ""
+            else:
+                name = None
+        elif name is not None:
+            found[name] += line + "\n"
+    return found
+
+
+def fired(text):
+    """The failure text of one test, with the source line of the assert that fired put after it."""
+    m = re.search(r"\((pkg/gfx/src/[a-z_]+\.blood):(\d+)\)", text)
+    if not m:
+        return text, ""
+    lines = open(m.group(1)).read().split("\n")
+    n = int(m.group(2))
+    line = lines[n - 1].strip() if 0 < n <= len(lines) else ""
+    return text + line + "\n", f"{os.path.basename(m.group(1))}:{n}: {line}"
+
+
+def main():
+    only = sys.argv[1] if len(sys.argv) > 1 else ""
+    part, parts = (int(x) for x in sys.argv[2].split("/")) if len(sys.argv) > 2 else (1, 1)
+    survived = 0
+    ran = 0
+    scratch = "pkg/gfx/out/plant"
+    for i, (what, name, find, put, kind, catcher, words) in enumerate([p for p in PLANTS if re.search(only, p[0])]):
+        if i % parts != part - 1:
+            continue
+        path = SRC + name
+        clean = open(path).read()
+        if clean.count(find) != 1:
+            print(f"STALE  {what}: the text to change occurs {clean.count(find)} times in {name}")
+            survived += 1
+            ran += 1
+            continue
+        ran += 1
+        try:
+            open(path, "w").write(clean.replace(find, put))
+            if kind in ("run", "run-fault"):
+                os.makedirs(scratch, exist_ok=True)
+                code, out = run(["blood", "build", "gfx.look.main", "--release", "-o", scratch + "/look"])
+                if code == 0:
+                    code, out = run([scratch + "/look", "--out", scratch] + (["--fault", "no-light"] if kind == "run-fault" else []))
+                    out = out.strip() + f" [exit {code}]"
+                if kind == "run":
+                    # The program, run with no fault asked for, must itself say that its picture is black.
+                    caught = catcher in out and out.endswith("[exit 3]")
+                else:
+                    # look.sh's own proof is "--fault no-light exits 3": a program that no longer does is caught by it.
+                    caught = "check=FAIL-black" in out and not out.endswith("[exit 3]")
+                why = out.splitlines()[-1][:150] if out else ""
+                others = ""
+            elif kind.startswith("frame.sh"):
+                # The one check that is named, red, and no other of frame.sh's.
+                code, out = run(["pkg/gfx/tools/frame.sh"] + ([] if kind.endswith("times") else ["--no-time"]))
+                red = [l[3:].strip() for l in out.splitlines() if l.startswith("NO ")]
+                caught = code == 1 and len(red) == 1 and red[0].startswith(catcher + ":") and words in red[0]
+                why = "; ".join(red)[:200] or out.strip().splitlines()[-1][:200]
+                others = f"  (red in all: {len(red)})"
+            else:
+                code, out = run(["blood", "test", "pkg/gfx"])
+                failed = failures(out)
+                at = {name: fired(text)[1] for name, text in failed.items()}
+                failed = {name: fired(text)[0] for name, text in failed.items()}
+                refused = "definition(s) refused" in out or " refused=0" not in out or " skipped=0" not in out
+                caught = catcher in failed and words in failed[catcher] and not refused
+                if caught and words == "no GPU adapter":
+                    # Every test on the chip, each naming the adapter: not one, and not some other failure.
+                    caught = len(failed) == ON_CHIP[name] and all("no GPU adapter" in text for text in failed.values())
+                why = ""
+                if catcher in failed:
+                    said = next((l.strip() for l in failed[catcher].splitlines() if words and words in l and "blood failure" not in l), "")
+                    why = (at[catcher] or said)[:200]
+                    if said and said not in why:
+                        why += "\n            " + said[:200]
+                others = f"  (failed in all: {len(failed)})"
+            if caught:
+                print(f"caught {what}\n       by {kind}: {catcher}{others}\n       why: {why}")
+            else:
+                survived += 1
+                print(f"SURVIVED {what}\n       expected {kind}: {catcher} with `{words}`\n       it failed at: {why or 'nowhere'}\n       failed: {sorted(failed) if kind == 'test' else ''}\n" + "\n".join("       | " + l for l in out.splitlines()[-6:]))
+        finally:
+            open(path, "w").write(clean)
+            shutil.rmtree(scratch, ignore_errors=True)
+            sys.stdout.flush()
+    sys.stdout.flush()
+    print(f"planted={ran} caught={ran - survived} survived={survived}")
+    sys.exit(1 if survived else 0)
+
+
+main()

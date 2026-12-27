@@ -1,0 +1,122 @@
+/// The room as a `gfx` scene, somewhere between two ticks. It reads what the last two ticks left and changes nothing.
+namespace walk
+
+/// Where everything was after one tick.
+pub struct Still { walker: sim.WalkerPose = sim.WalkerPose { position: phys.Vec3 {}, facing: 0.0 }, bodies: Vec<sim.BodyPose> = [] }
+
+pub fn Still.of(w: sim.World) -> Still { Still { walker: w.frame.walkers[0], bodies: w.frame.bodies.clone() } }
+
+fn g3(a: phys.Vec3) -> gfx.V3 { gfx.v3(a.x, a.y, a.z) }
+fn c3(a: phys.Vec3) -> camera.V3 { camera.v3(a.x, a.y, a.z) }
+fn from_camera(a: camera.V3) -> gfx.V3 { gfx.v3(a.x, a.y, a.z) }
+fn part_way(a: phys.Vec3, b: phys.Vec3, t: f32) -> phys.Vec3 { a.add(b.sub(a).scale(t)) }
+
+/// The turn between two, for turns as near as those of one tick.
+fn turn_between(a: phys.Quat, b: phys.Quat, t: f32) -> gfx.Quat {
+    let s: f32 = if a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0 { -1.0 } else { 1.0 }
+    let q = gfx.Quat { x: a.x + (s * b.x - a.x) * t, y: a.y + (s * b.y - a.y) * t, z: a.z + (s * b.z - a.z) * t, w: a.w + (s * b.w - a.w) * t }
+    let k = 1.0 / core.maths.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    gfx.Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k }
+}
+
+/// Where the walker is seen, `t` of the way from one tick to the next.
+pub fn seen_at(before: Still, now: Still, t: f32) -> sim.WalkerPose {
+    let turn = core.maths.wrap_angle(now.walker.facing - before.walker.facing)
+    sim.WalkerPose { position: part_way(before.walker.position, now.walker.position, t), facing: before.walker.facing + turn * t }
+}
+
+/// The letters of the sign, five dots wide and seven high, the top row first; a dot is a bit, the left one the highest.
+const LETTERS: [(u8, [u8; 7]); 16] = [
+    ('T', [31, 4, 4, 4, 4, 4, 4]), ('E', [31, 16, 16, 30, 16, 16, 31]), ('S', [15, 16, 16, 14, 1, 1, 30]),
+    ('B', [30, 17, 17, 30, 17, 17, 30]), ('O', [14, 17, 17, 17, 17, 17, 14]), ('X', [17, 17, 10, 4, 10, 17, 17]),
+    ('0', [14, 17, 19, 21, 25, 17, 14]), ('1', [4, 12, 4, 4, 4, 4, 14]), ('2', [14, 17, 1, 2, 4, 8, 31]), ('3', [31, 2, 4, 2, 1, 17, 14]), ('4', [2, 6, 10, 18, 31, 2, 2]),
+    ('5', [31, 16, 30, 1, 1, 17, 14]), ('6', [6, 8, 16, 30, 17, 17, 14]), ('7', [31, 1, 2, 4, 8, 8, 8]), ('8', [14, 17, 17, 14, 17, 17, 14]), ('9', [14, 17, 17, 15, 1, 2, 12]),
+]
+
+/// Writes `text` with small boxes from its top left corner on, along `right` and down along `up`. `dot` is the side of a dot.
+fn write(mut out: Vec<gfx.Instance>, text: str, corner: gfx.V3, right: gfx.V3, up: gfx.V3, turned: gfx.Quat, dot: f32, colour: gfx.Colour) {
+    let bytes: [u8] = text
+    for i in 0..bytes.len {
+        for (letter, rows) in LETTERS {
+            if letter != bytes[i] { continue }
+            for row in 0..7u64 {
+                // Dots beside one another are one box.
+                let x: u64 = 0
+                while x < 5 {
+                    let first = x
+                    while x < 5 && rows[row] & (16u8 >> x.to_u8()) != 0 { x += 1 }
+                    if x == first { x += 1; continue }
+                    let middle = (i * 6 + first).to_f32() + 0.5 * (x - first).to_f32()
+                    out.push(gfx.Instance {
+                        shape: .Box { half: gfx.v3(0.5 * dot * (x - first).to_f32(), 0.5 * dot, 0.2 * dot) }
+                        position: corner.add(right.scale(middle * dot)).add(up.scale(0.0 - (row.to_f32() + 0.5) * dot)), rotation: turned, colour, id: SIGN
+                    })
+                }
+            }
+        }
+    }
+}
+
+// What the id picture holds: these, and 100 and on for the boxes of the level.
+pub const WALKER: u32 = 1
+pub const WATER: u32 = 2
+pub const TILE: u32 = 3
+pub const SIGN: u32 = 4
+pub const FIRST_PROP: u32 = 100
+
+const UPRIGHT: gfx.V3 = gfx.V3 { x: 0.0, y: 1.0, z: 0.0 }
+/// How thick a piece of the walker is drawn, by how far the eye is from its middle: whole from the second on, and thinner the
+/// nearer, to nothing at the first. So one who looks round with the back to a wall sees past the walker, and nothing pops.
+const NOTHING_LEFT: f32 = 0.5
+const WHOLE: f32 = 1.05
+pub fn thickness(away: f32) -> f32 { std.f32.clamp((away - NOTHING_LEFT) / (WHOLE - NOTHING_LEFT), 0.0, 1.0) }
+
+/// The scene as `seen` has it, `t` of the way from the tick before to the last one.
+/// With a figure it is drawn, and without one the capsule that the world has.
+pub fn scene(r: Room, before: Still, now: Still, figure: Option<Moving>, t: f32, seen: camera.Seen, label: str, narrow: f32, letters: f32) -> gfx.Scene {
+    let out: Vec<gfx.Instance> = []
+    // A floor of squares, so that going and turning can be read off it.
+    for i in 0..24i32 { for j in 0..24i32 {
+        let (x, z) = (i.to_f32() - HALL + 0.5, j.to_f32() - HALL + 0.5)
+        if x > POOL[0] && x < POOL[1] && z > POOL[2] && z < POOL[3] { continue }
+        if (i + j) % 2 == 0 { out.push(gfx.Instance { shape: .Box { half: gfx.v3(0.5, 0.002, 0.5) }, position: gfx.v3(x, 0.002, z), colour: grey(0.27), id: TILE }) }
+    } }
+    for i in 0..r.props.len() {
+        let p = r.props[i]
+        for k in 0..now.bodies.len() {
+            if now.bodies[k].body != p.body { continue }
+            // A body that was not there a tick before is where it is now.
+            let was = if k < before.bodies.len() && before.bodies[k].body == p.body { before.bodies[k] } else { now.bodies[k] }
+            out.push(gfx.Instance { shape: .Box { half: g3(p.half) }, position: g3(part_way(was.position, now.bodies[k].position, t)), rotation: turn_between(was.rotation, now.bodies[k].rotation, t), colour: p.colour, id: FIRST_PROP + i.to_u32() })
+        }
+    }
+    for w in r.world.waters {
+        let middle = gfx.v3(0.5 * (w.low.x + w.high.x), 0.5 * (w.low.y + w.level), 0.5 * (w.low.z + w.high.z))
+        out.push(gfx.Instance { shape: .Box { half: gfx.v3(0.5 * (w.high.x - w.low.x), 0.5 * (w.level - w.low.y), 0.5 * (w.high.z - w.low.z)) }, position: middle, colour: gfx.rgb(0.1, 0.3, 0.55), id: WATER })
+    }
+    let me = seen_at(before, now, t)
+    let thick = thickness(seen.away)
+    if figure is .Some(m) { draw_figure(mut out, m, m.pieces, t, from_camera(seen.pose.eye)) }
+    else if thick > 0.0 {
+        let m = r.world.walkers[0].mover
+        let turned = gfx.Quat.about(UPRIGHT, me.facing)
+        let at = g3(me.position)
+        out.push(gfx.Instance { shape: .Capsule { radius: m.radius * thick, half_height: m.half_height }, position: at, colour: gfx.rgb(0.85, 0.4, 0.1), id: WALKER })
+        // A visor, so that one sees which way it faces.
+        out.push(gfx.Instance { shape: .Box { half: gfx.v3(0.2 * thick, 0.07 * thick, 0.12 * thick) }, position: at.add(turned.turn(gfx.v3(0.0, 0.55, 0.26 * thick))), rotation: turned, colour: gfx.rgb(0.05, 0.05, 0.06), id: WALKER })
+    }
+    let (eye, ahead, right) = (from_camera(seen.pose.eye), from_camera(seen.pose.look.ahead()), from_camera(seen.pose.look.right()))
+    // What it is, on a wall and always in the corner of the picture. On the wall at +z, one who reads it looks along +z.
+    write(mut out, "TEST BOX", gfx.v3(4.2, 3.5, HALL - 0.02), gfx.v3(-1.0, 0.0, 0.0), UPRIGHT, gfx.Quat.none(), 0.18, gfx.rgb(0.85, 0.75, 0.15))
+    let up = right.cross(ahead)
+    let level = gfx.Quat.about(gfx.v3(1.0, 0.0, 0.0), 0.0 - seen.pose.look.pitch).then(gfx.Quat.about(UPRIGHT, seen.pose.look.yaw))
+    let far: f32 = 0.15
+    let (s, k) = core.maths.sin_cos(0.5 * seen.pose.fov_y)
+    let high = far * s / k
+    write(mut out, label, eye.add(ahead.scale(far)).add(right.scale(-1.2 * high * narrow)).add(up.scale(0.92 * high)), right, up, level, high * 0.012 * letters, gfx.rgb(1.6, 1.4, 0.2))
+    gfx.Scene {
+        camera: gfx.Camera { eye, target: eye.add(ahead), fov_y: seen.pose.fov_y, near: 0.1, far: 80.0 }
+        sun: gfx.Sun { towards: gfx.v3(-0.5, 0.9, -0.35), colour: gfx.rgb(1.7, 1.65, 1.5) }
+        ambient: gfx.rgb(0.42, 0.45, 0.52), sky: gfx.rgb(0.5, 0.6, 0.75), instances: move out
+    }
+}

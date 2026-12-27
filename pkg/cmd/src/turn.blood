@@ -1,0 +1,251 @@
+/// The two derives, and the turn that every derived command takes part in.
+namespace cmd
+
+/// A command, as the struct of its arguments. `@derive(cmd.Command)` writes all four
+/// functions from the struct's one definition: its name and doc comment, its
+/// `@cmd.Command(...)`, and its fields with their types, doc comments, defaults and
+/// refinements.
+///
+/// `@cmd.Command(...)` on the struct accepts:
+/// - `area` (required): where the command sits in the loop.
+/// - `when`, `when_not`, `example` (required): when to use it, when not to, and one command
+///   line that runs, starting with the command's name.
+/// - `next`: the commands worth running after it, separated by spaces.
+/// - `undo`: `.NotNeeded` (the default), `.Undoable` or `.Irreversible`.
+/// - `takes`: a measured duration with its machine and version, or `guess` (the default).
+/// - `errors`: the codes the command refuses with: `code: meaning; code (retry): meaning`.
+/// - `name`: the command's name when it is not the struct's (`TapeRecord` is `tape-record`).
+///
+/// `@cmd.Command(...)` on a field accepts:
+/// - `unit`: what one of it is ("fraction of full size", "ticks"); shown on every surface.
+/// - `positional`: also given on the command line as a bare word, in declaration order.
+@deriver(
+    cmd.internal.derive_command,
+    attrs: cmd.internal.CommandAttrs,
+    uses: [cmd.Arg, cmd.Bag, cmd.Refusal, cmd.Field, cmd.Area, cmd.Undo, cmd.Header,
+        cmd.internal.field, cmd.internal.put, cmd.internal.take, cmd.internal.broke_rule,
+        cmd.internal.header, cmd.Bag.has, cmd.Bag.new],
+)
+pub trait Command {
+    fn header() -> cmd.Header
+    fn fields() -> Vec<cmd.Field>
+    fn decode(bag: cmd.Bag) -> Self fails { cmd.Refusal }
+    fn given(a: Self) -> cmd.Bag
+}
+
+/// The function that runs a command: from the command's struct to `cmd.Done`, or to
+/// `cmd.Did<R>` when the command's answer has a type, with the `needs` row that is the
+/// command's reach. `@derive(cmd.Run)` on `fn look` writes
+/// `Run_for_look(mut t: cmd.Turn)` with the same `needs`; a program's list of commands is
+/// one function that calls each of these.
+@deriver(
+    cmd.internal.derive_run,
+    uses: [cmd.Turn, cmd.Done, cmd.Did, cmd.Refusal, cmd.Turn.opens, cmd.Turn.opens_answering, cmd.Turn.read,
+        cmd.Turn.close, cmd.Turn.close_answer, cmd.Turn.refuse],
+)
+pub trait Run {
+    fn marker() -> ()
+}
+
+/// A second function for the same command that only describes it and needs nothing:
+/// `@derive(cmd.Run, cmd.List)` on `fn look` also writes `List_for_look(mut t: cmd.Turn)`.
+/// A program that wants to list its commands without providing their services writes a
+/// second list of these, and a test holds the two lists equal with `Registry.differences`.
+@deriver(
+    cmd.internal.derive_list,
+    uses: [cmd.Turn, cmd.Done, cmd.Did, cmd.Refusal, cmd.Turn.lists, cmd.Turn.lists_answering],
+)
+pub trait List {
+    fn marker() -> ()
+}
+
+/// One pass over a program's commands: either to list them or to make one call. Every
+/// derived `Run_for_*` function takes it and does its part.
+pub struct Turn {
+    priv listing: bool,
+    priv name: str,
+    priv input: cmd.Input,
+    priv specs: Vec<cmd.Spec>,
+    priv bag: cmd.Bag,
+    priv given: cmd.Bag,
+    priv next: Vec<str>,
+    priv errors: Vec<cmd.Code>,
+    priv fields: Vec<cmd.Field>,
+    priv outcome: Option<cmd.Outcome>,
+}
+
+/// A turn that collects every command's spec and runs none.
+pub fn Turn.listing() -> cmd.Turn {
+    cmd.Turn {
+        listing: true, name: "", input: .Words { words: [] }, specs: [],
+        bag: cmd.Bag.new(), given: cmd.Bag.new(), next: [], errors: [], fields: [], outcome: .None,
+    }
+}
+
+/// A turn that calls the command of this name with this input.
+pub fn Turn.call(name: str, move input: cmd.Input) -> cmd.Turn {
+    cmd.Turn {
+        listing: false, name: name.clone(), input, specs: [],
+        bag: cmd.Bag.new(), given: cmd.Bag.new(), next: [], errors: [], fields: [], outcome: .None,
+    }
+}
+
+/// A command's spec: its header, its reach and its fields, with the defaults read back
+/// from the struct itself. The example's words are settled and decoded here, without running
+/// the command, so an example that no longer fits the definition is a fault in the spec.
+pub fn spec_of<A: cmd.Command>(needs: Vec<str>) -> cmd.Spec {
+    let spec = cmd.Spec.new(cmd.Command.header<A>(), needs, cmd.Command.fields<A>())
+    let words = cmd.words_of(spec.example)
+    if words.is_empty() || words[0] != spec.name {
+        spec.faults.push("the example must start with the command's name, `${spec.name}`")
+        return spec
+    }
+    let rest: Vec<str> = [words[i].clone() for i in 1..words.len()]
+    try {
+        let bag = cmd.settle(spec, .Words { words: rest })?
+        let shown: A = cmd.Command.decode<A>(bag)?
+        cmd.hold_counts(spec.name, spec.fields, cmd.Command.given<A>(shown))?
+        let required = cmd.Bag.new()
+        for f in spec.fields {
+            if f.required {
+                if bag.get(f.name) is .Some(v) { required.set(f.name, move v) }
+            }
+        }
+        let plain: A = cmd.Command.decode<A>(required)?
+        let all = cmd.Command.given<A>(plain)
+        for f in spec.fields {
+            let .Some(v) = all.get(f.name) else {
+                spec.faults.push("argument `${f.name}` is not echoed in `given`")
+                continue
+            }
+            if !f.required { spec.defaults.set(f.name, move v) }
+        }
+    } catch {
+        cmd.Refusal { code, what, .. } => spec.faults.push("the example does not fit the definition: $code: $what"),
+    }
+    spec
+}
+
+/// A derived command's first step. In a listing turn it records the spec and answers false.
+/// In a call it answers true when the call is for this command and its arguments settle;
+/// a refusal is recorded as the call's outcome.
+pub fn Turn.opens<A: cmd.Command>(mut t: cmd.Turn, needs: Vec<str>) -> bool {
+    if t.listing {
+        t.specs.push(cmd.spec_of<A>(needs))
+        return false
+    }
+    if t.outcome is .Some(_) || t.name != cmd.Command.header<A>().name { return false }
+    let spec = cmd.spec_of<A>(needs)
+    if !spec.faults.is_empty() {
+        t.outcome = .Some(.Refused { refusal: cmd.refusal(.BrokenCommand,
+            "${spec.name}: ${std.text.join(spec.faults, "; ")}", "report it; the command's definition must be mended") })
+        return false
+    }
+    try {
+        t.bag = cmd.settle(spec, t.input)?
+    } catch {
+        refusal => {
+            t.outcome = .Some(.Refused { refusal })
+            return false
+        },
+    }
+    t.next = spec.next.clone()
+    t.errors = spec.errors.clone()
+    t.fields = spec.fields.clone()
+    true
+}
+
+priv fn only_lists(mut t: cmd.Turn, name: str) {
+    if t.outcome is .None && t.name == name {
+        t.outcome = .Some(.Refused { refusal: cmd.refusal(.BrokenCommand,
+            "$name was called through the list that only describes commands",
+            "report it; the program must make calls through its list of Run_for_ functions") })
+    }
+}
+
+/// The whole of a derived `List_for_*` function: in a listing turn it records the spec, the
+/// same one `opens` records. It runs nothing, so it needs nothing.
+pub fn Turn.lists<A: cmd.Command>(mut t: cmd.Turn, needs: Vec<str>) {
+    if t.listing {
+        t.specs.push(cmd.spec_of<A>(needs))
+    } else {
+        only_lists(mut t, cmd.Command.header<A>().name)
+    }
+}
+
+/// `lists` for a command whose function returns `cmd.Did<R>`.
+pub fn Turn.lists_answering<A: cmd.Command, R: std.Json + std.JsonSchema>(mut t: cmd.Turn, needs: Vec<str>) {
+    if t.listing {
+        t.specs.push(cmd.spec_answering<A, R>(needs))
+    } else {
+        only_lists(mut t, cmd.Command.header<A>().name)
+    }
+}
+
+/// A command's spec with the schema of its typed answer.
+pub fn spec_answering<A: cmd.Command, R: std.Json + std.JsonSchema>(needs: Vec<str>) -> cmd.Spec {
+    cmd.Spec { result: std.JsonSchema.json_schema<R>().encode(), ..cmd.spec_of<A>(needs) }
+}
+
+/// `opens` for a command whose function returns `cmd.Did<R>`: the spec also carries the
+/// schema of `R`.
+pub fn Turn.opens_answering<A: cmd.Command, R: std.Json + std.JsonSchema>(mut t: cmd.Turn, needs: Vec<str>) -> bool {
+    if t.listing {
+        t.specs.push(cmd.spec_answering<A, R>(needs))
+        return false
+    }
+    cmd.Turn.opens<A>(mut t, needs)
+}
+
+/// `close` for a command whose function returns `cmd.Did<R>`.
+pub fn Turn.close_answer<R: std.Json + std.JsonSchema>(mut t: cmd.Turn, move did: cmd.Did<R>) {
+    cmd.Turn.close(mut t, cmd.Did.into_done<R>(move did))
+}
+
+/// A derived command's second step: the argument struct, built from the settled values. What
+/// the struct then holds is recorded as `given`, so the receipt echoes what the command
+/// used and not what the caller sent.
+pub fn Turn.read<A: cmd.Command>(mut t: cmd.Turn) -> A fails { cmd.Refusal } {
+    let a: A = cmd.Command.decode<A>(t.bag)?
+    t.given = cmd.Command.given<A>(a)
+    cmd.hold_counts(t.name, t.fields, t.given)?
+    a
+}
+
+/// A derived command's last step when its function returned.
+pub fn Turn.close(mut t: cmd.Turn, move done: cmd.Done) {
+    let next = if done.next.is_empty() { t.next.clone() } else { done.next.clone() }
+    t.outcome = .Some(.Done { given: t.given.clone(), done, next })
+}
+
+/// A derived command's last step when its function, or the reading of its arguments,
+/// refused. A code the definition does not list is a fault in the command and is reported
+/// as one; `retry` is what the definition says for that code.
+pub fn Turn.refuse(mut t: cmd.Turn, move refusal: cmd.Refusal) {
+    if refusal.next.trim().is_empty() { refusal.next = "describe ${t.name}" }
+    for o in std.Variants.values<cmd.Own>() {
+        if o.code() == refusal.code {
+            t.outcome = .Some(.Refused { refusal })
+            return
+        }
+    }
+    for c in t.errors {
+        if c.code == refusal.code {
+            t.outcome = .Some(.Refused { refusal: cmd.Refusal { retry: c.retry, ..refusal } })
+            return
+        }
+    }
+    t.outcome = .Some(.Refused { refusal: cmd.refusal(.UndeclaredCode,
+        "${t.name} refused with `${refusal.code}`, which its definition does not list: ${refusal.what}",
+        "report it; add the code to the command's `errors`") })
+}
+
+/// The receipt of a call turn, once the program's commands have each had their part.
+pub fn Turn.receipt(move t: cmd.Turn, move stamp: cmd.Stamp) -> cmd.Receipt {
+    let outcome = match move t.outcome {
+        .Some(o) => o,
+        .None => cmd.Outcome.Refused { refusal: cmd.refusal(.UnknownCommand,
+            "no command is called `${t.name}`", "describe, for the list of commands") },
+    }
+    cmd.Receipt.new(t.name, move outcome, move stamp)
+}

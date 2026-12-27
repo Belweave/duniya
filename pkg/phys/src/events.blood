@@ -1,0 +1,175 @@
+/// What happened in a step: which shapes met, and what came into a sensor or went out.
+///
+/// bbox3d tells its events in the order its solver found them. Here they are put in the order of the
+/// bodies, lowest first, so that the order says nothing of how the step was done. They are made
+/// again by every step and are no state: after `load_state` there are none, until the next step.
+namespace phys
+
+/// Two shapes that met in the last step, or met again fast.
+@derive(Copy, Eq, Show)
+pub struct Contact {
+    /// The body with the lower index first.
+    pub a: Body
+    pub b: Body
+    pub shape_a: Shape
+    pub shape_b: Shape
+    /// Where they met hardest.
+    pub point: Vec3
+    /// From `a` to `b`.
+    pub normal: Vec3
+    /// How hard they pushed one another in the step, along the normal, in kilogram metres per second.
+    pub impulse: f32
+    /// How fast they were closing before it, in metres per second.
+    pub speed: f32
+    /// They did not touch before.
+    pub began: bool
+}
+
+/// A shape that came into a sensor or went out of it.
+@derive(Copy, Eq, Show)
+pub struct Crossing {
+    pub sensor: Shape
+    /// The body the sensor is on, or none if it is gone.
+    pub sensor_body: Body
+    pub visitor: Shape
+    /// The body that came or went, or none if it went by being removed.
+    pub body: Body
+    pub entered: bool
+}
+
+/// What met in the last step, of shapes that tell (`Material.tells`), ordered by the bodies and then
+/// by the shapes. At most `WorldDef.events` of them; `events_missed` says how many more there were.
+pub fn World.contacts(w: World) -> [Contact] from { w } { w.contacts.view_of() }
+
+/// What came into sensors and went out of them in the last step, ordered by the sensors and then by
+/// the visitors, going out first. At most `WorldDef.events`.
+pub fn World.crossings(w: World) -> [Crossing] from { w } { w.crossings.view_of() }
+
+/// How many contacts and crossings of the last step there was no room for.
+pub fn World.events_missed(w: World) -> u32 { w.missed }
+
+/// Forgets the last step's events. `load_state` does it, as they are of another time then, and so
+/// does every step before it lists its own.
+pub fn World.clear_events(mut w: World) {
+    w.contacts.clear()
+    w.crossings.clear()
+    w.missed = 0
+}
+
+priv fn list_events(mut w: World) fails { bbox3d.WorldError } {
+    w.clear_events()
+    let begun = w.inner.contact_begin_events().len
+    for i in 0..begun {
+        let e = w.inner.contact_begin_events()[i]
+        let c = contact_of(w, e.shape_a, e.shape_b, e.contact, true)?
+        // One that also met fast has the point and the speed of that.
+        let hits = w.inner.contact_hit_events()
+        for h in hits { if h.contact == e.contact { with_hit(mut c, h) } }
+        keep(mut w, c)
+    }
+    let hit = w.inner.contact_hit_events().len
+    for i in 0..hit {
+        let h = w.inner.contact_hit_events()[i]
+        let told = false
+        let news = w.inner.contact_begin_events()
+        for e in news { if e.contact == h.contact { told = true } }
+        if told { continue }
+        let c = contact_of(w, h.shape_a, h.shape_b, h.contact, false)?
+        with_hit(mut c, h)
+        keep(mut w, c)
+    }
+    let out = w.inner.sensor_end_events().len
+    for i in 0..out {
+        let e = w.inner.sensor_end_events()[i]
+        keep_crossing(mut w, e.sensor, e.visitor, false)
+    }
+    let entered = w.inner.sensor_begin_events().len
+    for i in 0..entered {
+        let e = w.inner.sensor_begin_events()[i]
+        keep_crossing(mut w, e.sensor, e.visitor, true)
+    }
+}
+
+/// The body of a shape, or none if either is gone.
+priv fn owner(w: World, shape: bbox3d.ShapeId) -> Body {
+    if (try w.inner.shape_body(shape)) is .Ok(body) { body_of(body) } else { Body.none() }
+}
+
+/// A contact as its manifolds have it: all they pushed, and the point that pushed hardest.
+priv fn contact_of(w: World, a: bbox3d.ShapeId, b: bbox3d.ShapeId, id: bbox3d.ContactId, began: bool) -> Contact fails { bbox3d.WorldError } {
+    let c = Contact {
+        a: owner(w, a), b: owner(w, b), shape_a: shape_of(a), shape_b: shape_of(b), point: Vec3 {}, normal: Vec3 {}, impulse: 0.0, speed: 0.0, began: began,
+    }
+    let .Ok(manifolds) = try w.inner.contact_manifolds(id) else { return c }
+    let hardest: f32 = -1.0
+    let from = w.inner.body_world_center(w.inner.shape_body(a)?)?
+    for m in manifolds {
+        for i in 0..m.point_count.to_u64() {
+            let p = m.points[i]
+            c.impulse += p.total_normal_impulse
+            c.speed = bbox3d.max_f32(c.speed, -p.normal_velocity)
+            if p.total_normal_impulse > hardest {
+                hardest = p.total_normal_impulse
+                c.point = from_at(from.offset(p.anchor_a))
+                c.normal = from_v3(m.normal)
+            }
+        }
+    }
+    c
+}
+
+priv fn with_hit(mut c: Contact, h: bbox3d.ContactHitEvent) {
+    c.point = from_at(h.point)
+    c.normal = from_v3(h.normal)
+    c.speed = h.approach_speed
+}
+
+/// Whether the first of two lies before the second, by index and then by generation.
+priv fn before(a: core.Handle, b: core.Handle) -> bool { a.index < b.index || (a.index == b.index && a.generation < b.generation) }
+
+priv fn contact_before(x: Contact, y: Contact) -> bool {
+    if x.a != y.a { return before(x.a.handle, y.a.handle) }
+    if x.b != y.b { return before(x.b.handle, y.b.handle) }
+    if x.shape_a != y.shape_a { return before(x.shape_a.handle, y.shape_a.handle) }
+    before(x.shape_b.handle, y.shape_b.handle)
+}
+
+/// Puts a contact in its place in the list, or counts it as missed.
+priv fn keep(mut w: World, contact: Contact) {
+    if w.contacts.len() >= w.events_most {
+        w.missed += 1
+        return
+    }
+    let c = contact
+    if before(c.b.handle, c.a.handle) {
+        c = Contact { a: c.b, b: c.a, shape_a: c.shape_b, shape_b: c.shape_a, normal: c.normal.scale(-1.0), ..c }
+    }
+    w.contacts.push(c)
+    let i = w.contacts.len() - 1
+    while i > 0 && contact_before(c, w.contacts[i - 1]) {
+        w.contacts[i] = w.contacts[i - 1]
+        i -= 1
+    }
+    w.contacts[i] = c
+}
+
+priv fn crossing_before(x: Crossing, y: Crossing) -> bool {
+    if x.sensor != y.sensor { return before(x.sensor.handle, y.sensor.handle) }
+    if x.visitor != y.visitor { return before(x.visitor.handle, y.visitor.handle) }
+    !x.entered && y.entered
+}
+
+priv fn keep_crossing(mut w: World, sensor: bbox3d.ShapeId, visitor: bbox3d.ShapeId, entered: bool) {
+    if w.crossings.len() >= w.events_most {
+        w.missed += 1
+        return
+    }
+    let c = Crossing { sensor: shape_of(sensor), sensor_body: owner(w, sensor), visitor: shape_of(visitor), body: owner(w, visitor), entered: entered }
+    w.crossings.push(c)
+    let i = w.crossings.len() - 1
+    while i > 0 && crossing_before(c, w.crossings[i - 1]) {
+        w.crossings[i] = w.crossings[i - 1]
+        i -= 1
+    }
+    w.crossings[i] = c
+}

@@ -1,0 +1,277 @@
+/// Tests of the daemon's parts that need no socket: the wire, the engine's table, the layers,
+/// the commands, and the answering of one line. The socket itself is treated roughly by
+/// `pkg/cli/tools/rough.sh`, through the built program.
+namespace daemon_tests
+
+/// The daemon's commands alone, as a registry for these tests.
+pub fn commands(mut t: cmd.Turn) needs { daemon.Watch, daemon.Helm, daemon.Sessions, daemon.Counter, daemon.WorldRead, daemon.Worlds, daemon.Files, std.sys.Clock } {
+    daemon.Run_for_status(mut t)
+    daemon.Run_for_session_new(mut t)
+    daemon.Run_for_session_list(mut t)
+    daemon.Run_for_session_drop(mut t)
+    daemon.Run_for_count(mut t)
+    daemon.Run_for_load(mut t)
+    daemon.Run_for_list(mut t)
+    daemon.Run_for_show(mut t)
+    daemon.Run_for_move_thing(mut t)
+    daemon.Run_for_push(mut t)
+    daemon.Run_for_step(mut t)
+    daemon.Run_for_rewind(mut t)
+    daemon.Run_for_swap(mut t)
+    daemon.Run_for_tape_save(mut t)
+    daemon.Run_for_tape_run(mut t)
+    daemon.Run_for_probe(mut t)
+    daemon.Run_for_measure(mut t)
+    daemon.Run_for_daemon_stop(mut t)
+    daemon.Run_for_daemon(mut t)
+}
+
+pub const PROJECT: str = "/project"
+
+pub fn state() -> daemon.State {
+    daemon.State.new(PROJECT, 41, "test box", "started by a test", "2026-12-26T00:00:00Z", 900, "/tmp/project.sock").found_by("a test")
+}
+
+/// One call, as the program's entry makes it.
+pub fn run(move req: daemon.Request) -> daemon.Ran needs { daemon.Watch, daemon.Helm, daemon.Sessions, daemon.Counter, daemon.WorldRead, daemon.Worlds, daemon.Files, std.sys.Clock } {
+    let t = cmd.Turn.call(req.command, move req.input)
+    commands(mut t)
+    .Turn { turn: t, in_session: true }
+}
+
+pub fn line(session: str, command: str, words: Vec<str>) -> str {
+    daemon.Request { session: session.clone(), command: command.clone(), input: .Words { words: words.clone() }, from: "test" }.to_line()
+}
+
+/// Sends one line through the daemon's own answering, and gives the answer back.
+pub fn send(text: str, engine: std.sync.Shared<std.sync.Mutex<daemon.State>>) -> daemon.Answer
+    needs { daemon.Watch, daemon.Helm, daemon.Sessions, daemon.Counter, daemon.WorldRead, daemon.Worlds, daemon.Files, std.sys.Clock } {
+    daemon.answer_line(text, engine, "test box", 1) { move req => run(move req) }
+}
+
+test "a request travels as one line, by words and by JSON, and comes back the same" {
+    let by_words = daemon.Request { session: "a", command: "count", input: .Words { words: ["--by", "3", "two words"] }, from: "cli" }
+    let line = by_words.to_line()
+    assert !line.contains("\n")
+    let back = daemon.Request.from_line(line)
+    let .Ok(got) = move back else { return std.test.fail_msg("the line did not read back") }
+    assert got.session == "a" && got.command == "count" && got.from == "cli"
+    let .Words { words } = got.input else { return std.test.fail_msg("words came back as JSON") }
+    assert words == ["--by", "3", "two words"]
+    // Broken JSON from a caller is still one whole line, and arrives as the text it was.
+    let broken = daemon.Request { session: "", command: "count", input: .Json { text: "{\"by\":\n" }, from: "mcp" }
+    let line2 = broken.to_line()
+    assert !line2.contains("\n")
+    let .Ok(got2) = daemon.Request.from_line(line2) else { return std.test.fail_msg("the JSON request did not read back") }
+    let .Json { text } = got2.input else { return std.test.fail_msg("JSON came back as words") }
+    assert text == "{\"by\":\n"
+}
+
+test "a line that is not one request is refused in words, never run" {
+    for bad in ["", "{", "[1,2]", "\"count\"", "{\"session\":\"a\"}", "{\"command\":\"\"}", "{\"command\":7}",
+        "{\"command\":\"count\",\"session\":5}", "{\"command\":\"count\",\"words\":\"--by 3\"}",
+        "{\"command\":\"count\",\"words\":[1]}", "{\"command\":\"count\",\"words\":[],\"json\":\"{}\"}",
+        "{\"command\":\"count\",\"json\":{\"by\":3}}", "rm -rf /; $(reboot)"] {
+        assert daemon.Request.from_line(bad) is .Err(_)
+    }
+}
+
+test "the answer carries the receipt whole, and a page of text is shown as text" {
+    let stamp = cmd.Stamp { took_us: 3, machine: "test box", version: daemon.VERSION }
+    let done = cmd.Done.new(cmd.Unchecked.of("nobody read it")).with_result("line one\nline two")
+    let receipt = cmd.Receipt.new("guide", .Done { given: cmd.Bag.new(), done, next: ["status"] }, move stamp)
+    let answer = daemon.Answer.of(receipt)
+    assert answer.ok && answer.code == ""
+    assert answer.json == receipt.to_json()
+    assert answer.text.contains("result:\nline one\nline two\n")
+    assert !answer.text.contains("\\n")
+    let line = answer.to_line()
+    assert !line.contains("\n")
+    let .Ok(back) = daemon.Answer.from_line(line) else { return std.test.fail_msg("the answer did not read back") }
+    assert back.ok && back.json == receipt.to_json() && back.text == answer.text
+    let refused = daemon.Answer.of(daemon.refused("test box", "count", daemon.refusal(.NoSession, "no session is called `b`", "session-new b")))
+    let .Ok(back2) = daemon.Answer.from_line(refused.to_line()) else { return std.test.fail_msg("the refusal did not read back") }
+    assert !back2.ok && back2.code == "no_session"
+    assert daemon.Answer.from_line("{\"text\":\"x\"}") is .Err(_)
+    assert daemon.Answer.from_line("not json") is .Err(_)
+}
+
+test "the fronts' own codes are all different, all explained, and none is one of cmd's" {
+    let codes = daemon.own_codes()
+    assert codes.len() == std.Variants.values<daemon.Own>().len()
+    let seen: Vec<str> = []
+    for c in codes {
+        assert !c.code.is_empty() && !c.means.is_empty()
+        assert !seen.contains(c.code)
+        seen.push(c.code.clone())
+    }
+    let shared: Vec<str> = []
+    for c in cmd.own_codes() {
+        if seen.contains(c.code) { shared.push(c.code.clone()) }
+    }
+    // One code is shared on purpose: an option without its value is the same mistake wherever it is made.
+    assert shared == ["missing_value"]
+}
+
+test "a session's name is short, plain and starts with a letter or a digit" {
+    for good in ["a", "main", "try-1", "agent_7", "0", "abcdefghijklmnopqrstuvwxyz012345"] { assert daemon.good_name(good) }
+    for bad in ["", "-a", "_a", "A", "a b", "a/b", "../x", "é", "abcdefghijklmnopqrstuvwxyz0123456", "a;b", "a\n"] {
+        assert !daemon.good_name(bad)
+        assert daemon.Name.from_text(bad) is .None
+    }
+    // The name is a type with one door: what comes out of it is what went in.
+    let .Some(name) = daemon.Name.from_text("try-1") else { return std.test.fail_msg("refused") }
+    assert name.to_text() == "try-1"
+}
+
+test "the socket's path is short whatever the project's path, and differs by project" {
+    let deep = "/home/someone/a/very/long/path/that/goes/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/project"
+    let p = daemon.Paths.of(deep, "/run/user/1000")
+    assert p.socket.len() <= 60
+    assert p.file == "$deep/.duniya/daemon"
+    let q = daemon.Paths.of("/home/someone/other", "/run/user/1000")
+    assert p.socket != q.socket
+    assert daemon.Paths.of(deep, "/run/user/1000").socket == p.socket
+}
+
+test "the daemon's commands hold together, and each refuses only with codes it lists" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let t = cmd.Turn.listing()
+        commands(mut t)
+        // Described only: these tests draw no picture, and `step` names it as what to do next.
+        daemon.List_for_look(mut t)
+        let registry = cmd.Turn.registry(move t, "duniya")
+        assert registry.faults() == []
+        for (text, code) in [
+            ("session-new Bad-Name", "bad_text"),
+            ("session-new main", "session_exists"),
+            ("session-drop main", "session_kept"),
+            ("session-drop nobody", "no_session"),
+            ("daemon", "mode_only"),
+        ] {
+            let words = cmd.words_of(text)
+            let call = cmd.Turn.call(words[0], .Words { words: [words[i].clone() for i in 1..words.len()] })
+            commands(mut call)
+            let receipt = cmd.Turn.receipt(move call, cmd.Stamp { took_us: 0, machine: "test box", version: daemon.VERSION })
+            assert receipt.code() == code
+            assert registry.lists_code(words[0], code)
+        }
+    }
+}
+
+test "status says why the daemon runs, on which machine and version, and in which session it answered" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let made = send(line("", "session-new", ["a"]), cell)
+        assert made.ok
+        let answer = send(line("a", "status", []), cell)
+        assert answer.ok
+        let v = std.json.Value.parse(answer.json)?
+        let result = v.get("result")?
+        assert result.get("running")?.as_bool() == .Some(true)
+        assert result.get("why")?.as_str() == .Some("started by a test")
+        assert result.get("machine")?.as_str() == .Some("test box")
+        assert result.get("version")?.as_str() == .Some(daemon.VERSION)
+        assert result.get("session")?.as_str() == .Some("a")
+        assert result.get("pid")?.as_u64() == .Some(41)
+        assert result.get("quiet_limit_s")?.as_u64() == .Some(900)
+        assert result.get("sessions")?.len() == 2
+        // The stamp is the daemon's: the machine and the version are on every receipt.
+        assert v.get("machine")?.as_str() == .Some("test box")
+        assert v.get("version")?.as_str() == .Some(daemon.VERSION)
+    }
+}
+
+test "two sessions do not see each other's counter, and the receipt lists what changed" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "session-new", ["a"]), cell).ok
+        assert send(line("", "session-new", ["b"]), cell).ok
+        let first = send(line("a", "count", ["--by", "3"]), cell)
+        assert first.json.contains("\"result\":{\"test_box\":true,\"session\":\"a\",\"count\":3}")
+        assert first.json.contains("\"changed\":[{\"thing\":\"a/test-box-counter/revision\",\"from\":0,\"to\":1}]")
+        let other = send(line("b", "count", ["--by", "10"]), cell)
+        assert other.json.contains("\"result\":{\"test_box\":true,\"session\":\"b\",\"count\":10}")
+        let again = send(line("a", "count", []), cell)
+        assert again.json.contains("\"session\":\"a\",\"count\":4}")
+        assert again.json.contains("\"changed\":[{\"thing\":\"a/test-box-counter/revision\",\"from\":1,\"to\":2}]")
+        let main = send(line("", "count", ["--by", "0"]), cell)
+        assert main.json.contains("\"session\":\"main\",\"count\":0}")
+        // The same call by JSON reaches the same counter.
+        let by_json = daemon.Request { session: "b", command: "count", input: .Json { text: "{\"by\":5}" }, from: "test" }.to_line()
+        assert send(by_json, cell).json.contains("\"session\":\"b\",\"count\":15}")
+    }
+}
+
+test "a session that was never made is refused, and a dropped one takes its state with it" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let none = send(line("ghost", "count", []), cell)
+        assert !none.ok && none.code == "no_session"
+        assert none.json.contains("session-new ghost")
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.names() } == ["main"]
+        assert send(line("", "session-new", ["a"]), cell).ok
+        assert send(line("a", "count", ["--by", "7"]), cell).json.contains("\"count\":7}")
+        assert send(line("", "session-drop", ["a"]), cell).ok
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.names() } == ["main"]
+        assert send(line("a", "count", []), cell).code == "no_session"
+        assert send(line("", "session-new", ["a"]), cell).ok
+        assert send(line("a", "count", []), cell).json.contains("\"count\":1}")
+    }
+}
+
+test "what a line contains is data: a broken line is refused and nothing in it is run" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        for bad in ["{\"command\":", "$(touch /tmp/duniya-was-run)", "[]", ""] {
+            let answer = send(bad, cell)
+            assert !answer.ok && answer.code == "bad_request"
+        }
+        let odd = send(line("", "$(reboot)", ["; rm -rf /"]), cell)
+        assert odd.code == "unknown_command"
+        let odd_session = send(line("../../etc", "count", []), cell)
+        assert odd_session.code == "no_session"
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.names() } == ["main"]
+    }
+}
+
+test "daemon-stop asks the loop to end, and the loop is told why" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.stop_asked() } == .None
+        let answer = send(line("", "daemon-stop", ["--why", "the test is over"]), cell)
+        assert answer.ok && answer.json.contains("\"was_running\":true")
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.stop_asked() } == .Some("the test is over")
+    }
+}
+
+test "outside a daemon: status and daemon-stop say nothing runs, and a session command is a fault of the front" {
+    let paths = daemon.Paths.of("/tmp/nowhere", "/tmp")
+    provide { daemon.Engine.Absent(paths.clone()), daemon.Files.In(PROJECT.clone()), std.sys.Fs.Empty, std.sys.Clock.Fixed } {
+        let stamp = cmd.Stamp { took_us: 0, machine: "test box", version: daemon.VERSION }
+        let s = cmd.Turn.call("status", .Words { words: [] })
+        commands(mut s)
+        let status = cmd.Turn.receipt(move s, stamp.clone())
+        assert status.ok()
+        assert status.result().contains("\"running\":false") && status.result().contains("\"started_one\":false")
+        let h = cmd.Turn.call("daemon-stop", .Words { words: [] })
+        commands(mut h)
+        assert cmd.Turn.receipt(move h, stamp.clone()).result().contains("\"was_running\":false")
+        let l = cmd.Turn.call("session-list", .Words { words: [] })
+        commands(mut l)
+        assert cmd.Turn.receipt(move l, stamp.clone()).result() == "{\"running\":false,\"sessions\":[]}"
+        for name in ["count", "session-new", "session-drop", "load", "list", "show", "step", "rewind", "probe"] {
+            let bare: Vec<str> = ["count", "list", "step", "rewind", "probe"]
+            let c = cmd.Turn.call(name, .Words { words: if bare.contains(name) { [] } else { ["a"] } })
+            commands(mut c)
+            assert cmd.Turn.receipt(move c, stamp.clone()).code() == "daemon_only"
+        }
+    }
+}

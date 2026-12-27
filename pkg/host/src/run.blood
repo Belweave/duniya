@@ -1,0 +1,161 @@
+/// The frame loop: take the window's events, ask the caller for a scene, show it, and stop when asked to.
+/// It reads no clock. Frames are paced by the display: `gfx.show` waits for the next refresh. `Loop` is the loop's
+/// own state with no window in it, so the tests drive it with events they make up and a `Gpu` that has no chip.
+namespace host
+
+/// What the caller says each frame.
+pub enum Next {
+    /// Show this and go on.
+    Show(gfx.Scene),
+    /// Show this, and keep what the window was given: it is in the next frame's `seen`. Slower than `Show`.
+    ShowAndKeep(gfx.Scene),
+    /// Stop: the loop ends and nothing more is shown.
+    Quit,
+}
+
+/// Why the loop ended.
+@derive(Copy, Eq, Show)
+pub enum Stopped {
+    /// The person closed the window or quit the program.
+    Closed,
+    /// The quit key went down.
+    QuitKey,
+    /// The caller said `.Quit`.
+    Asked,
+}
+
+/// What the lower-case word for it is in a report: `closed`, `quit-key`, `asked`.
+pub fn Stopped.word(s: Stopped) -> str {
+    match s { .Closed => "closed", .QuitKey => "quit-key", .Asked => "asked" }
+}
+
+/// What the caller is given each frame. `input` is the caller's to settle: its changes pile up until `input.settle()`
+/// or `input.summary(..)` is called, so a frame that takes no tick loses none.
+pub struct Frame {
+    /// How many times the caller was asked before: 0 the first time.
+    pub number: u64
+    /// The window's size now, in dots.
+    pub size: gfx.Size
+    pub input: Input
+    /// The gamepad as it was when this frame began: no pad, all at rest, if there is none.
+    pub pad: PadState = PadState {}
+    /// Whether one was plugged in or pulled out since the frame before.
+    pub pad_change: PadChange = .Same
+    /// How far a held pointer went since the frame before, in points: right and down are positive.
+    pub turned: Stick = Stick {}
+    /// Whether the pointer is held now. It is not while another window has the keyboard.
+    pub pointer_held: bool = false
+    /// For the caller to set: whether the pointer is to be held from the next frame on. It stays as it was set.
+    pub hold_pointer: bool = false
+    /// For the caller to set: shakes the pad once.
+    pub rumble: Option<Rumble> = .None
+    /// What the window was given the frame before, if that frame said `.ShowAndKeep` and the window took it.
+    pub seen: Option<Seen>
+}
+
+/// What a window was given for one frame: red, green, blue, 255 for each dot, which `gfx.check` and `gfx.png` take.
+pub struct Seen {
+    pub size: gfx.Size
+    pub rgba: Vec<u8>
+}
+
+/// What a run came to.
+@derive(Copy, Eq, Show)
+pub struct Ran {
+    /// Frames that reached the window.
+    pub frames: u64
+    /// Frames the window could not take: it was put away, or changing size.
+    pub skipped: u64
+    /// The window's size at the end, in dots.
+    pub size: gfx.Size
+    /// Input events seen: keys, buttons, pointer and scrolling.
+    pub events: u64
+    pub stopped: Stopped
+}
+
+/// The loop's state.
+pub struct Loop {
+    pub frame: Frame
+    /// The key that ends the loop when it goes down, if there is one.
+    pub quit_key: Option<Key>
+    pub frames: u64
+    pub skipped: u64
+    priv quit_pressed: bool
+}
+
+pub fn Loop.new(size: gfx.Size, quit_key: Option<Key>) -> Loop {
+    Loop { frame: Frame { number: 0, size, input: Input {}, seen: .None }, quit_key, frames: 0, skipped: 0, quit_pressed: false }
+}
+
+/// Takes one event: into the input, and a new size into the frame.
+pub fn Loop.take(mut l: Loop, e: Event) {
+    if e is .Resized { width, height } { l.frame.size = gfx.Size { width, height } }
+    if e is .Key { key, down } && down && l.quit_key is .Some(quit) && key == quit { l.quit_pressed = true }
+    l.frame.input.take(e)
+}
+
+/// Takes the pad as it is at the beginning of a frame.
+pub fn Loop.take_pad(mut l: Loop, pad: PadState) {
+    l.frame.pad_change = pad_change(l.frame.pad, pad)
+    l.frame.pad = pad
+}
+
+/// Whether the person has ended it: by closing the window or quitting the program, which comes first, or with the quit key.
+pub fn Loop.stopped(l: Loop) -> Option<Stopped> {
+    if l.frame.input.close_asked { return .Some(.Closed) }
+    if l.quit_pressed { return .Some(.QuitKey) }
+    .None
+}
+
+/// One turn, after this frame's events were taken: asks the caller for a scene and shows it. `.Some` when the loop
+/// is over. A window with no dots (put away) is shown nothing, and the frame counts as skipped.
+pub fn Loop.turn(mut l: Loop, each: (mut Frame) -> Next from { each }) -> Option<Stopped> needs { gfx.Gpu } fails { gfx.GpuError } {
+    if l.stopped() is .Some(why) { return .Some(why) }
+    let next = each(mut l.frame)
+    l.frame.number += 1
+    l.frame.seen = .None
+    let size = l.frame.size
+    let shown = match next {
+        .Quit => return .Some(.Asked),
+        .Show(scene) => size.dots() != 0 && gfx.show(scene, size)? is .Presented,
+        .ShowAndKeep(scene) => {
+            if size.dots() != 0 && gfx.show_and_read(scene, size)? is .Some(rgba) { l.frame.seen = .Some(Seen { size, rgba }) }
+            l.frame.seen is .Some(_)
+        }
+    }
+    if shown { l.frames += 1 } else { l.skipped += 1 }
+    .None
+}
+
+pub fn Loop.ran(l: Loop, stopped: Stopped) -> Ran {
+    Ran { frames: l.frames, skipped: l.skipped, size: l.frame.size, events: l.frame.input.events, stopped }
+}
+
+/// Shows what `each` gives, frame after frame, until the window is closed, `quit_key` goes down, or `each` says
+/// `.Quit`. The `Gpu` in reach must be one that presents to this window: `gfx.Gpu.Bgpu(window.target())`.
+///
+/// It is paced by the display and by nothing else: one frame a refresh while the window is seen. While the window is
+/// put away it has nothing to wait on and turns without rest; see README.md.
+pub fn run(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> Next from { each }) -> Ran needs { gfx.Gpu, System } fails { gfx.GpuError } {
+    let l = Loop.new(window.size(), quit_key)
+    let pads = Gamepads.open()
+    let pointer = Pointer.open()
+    while true {
+        while window.next() is .Some(e) { l.take(e) }
+        l.take_pad(pads.read())
+        let (x, y) = pointer.look(window.view_of(), l.frame.hold_pointer)
+        l.frame.turned = Stick { x, y }
+        l.frame.pointer_held = pointer.is_held()
+        // The pointer is let go whichever way the loop ends.
+        let over = l.turn(each) catch { e => {
+            let _ = pointer.look(window.view_of(), false)
+            fail e
+        } }
+        if over is .Some(why) {
+            let _ = pointer.look(window.view_of(), false)
+            return l.ran(why)
+        }
+        if std.mem.take(mut l.frame.rumble) is .Some(r) { let _ = pads.shake(r) }
+    }
+    l.ran(.Asked)
+}

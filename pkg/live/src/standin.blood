@@ -1,0 +1,649 @@
+/// The stand-in host: the smallest program that holds the host's side of hot swap. It is what
+/// `tools/try.sh` runs, and a pattern for the real host. A headless loop of fixed ticks; its
+/// own half of the state is a handful of bodies that fall and are pushed (no physics engine);
+/// the game's half lives in an image it builds, rehearses and swaps through `live`. It never
+/// names a type of the game's. Built once:
+///   blood build live.standin.main --release --export-rt -o OUT
+///
+/// Words on the command line, each `key=value`:
+///   api=DIR        the folder of api's sources (required)
+///   game=DIR       the folder of the game's sources (required)
+///   scratch=DIR    where the image's package, the images and the logs go (required)
+///   toolchain=V    the compiler version the image's package is pinned to (required)
+///   ticks=N        how many ticks to run (240)
+///   seed=N         the seed of both halves (1)
+///   bodies=N       how many bodies the host has (24)
+///   rehearse=N     ticks a rehearsal runs before an image is taken; 0 switches it off (30)
+///   edit=T:GAME[,API]  before tick T the sources become the folder GAME (and api's the folder
+///                  API). May be given several times, T rising. Without `pace=1` the loop
+///                  stands still until that edit is live or refused, so that it lands exactly
+///                  before tick T: this is for comparing hashes, not for timing.
+///   watch=DIR      before every tick look for DIR/edit-K (K = 1, 2, ..): a file holding the
+///                  folder the game's sources are now in. DIR/stop ends the run.
+///   pace=1         sleep between ticks so that 60 run in a second, and never wait for an edit
+///   rewind=R:K     before tick R take a snapshot of both halves; before tick R+K go back to it
+///                  once and run on from tick R
+///   wire=1         before tick 0 call the image's entry `probe.bodies` and say what came back
+///                  beside what must: one push and one read through the generated shapes
+///   bench=N        before tick 0 time the image's entry `bench.calls`, N calls across the line,
+///                  and beside it the host's side alone and one access to a `std.hot` box
+///
+/// Standard output: `T tick whole game host` (hashes) after every tick, `E ...` for the rest.
+/// Started by `live` as a rehearsal (the words of `live.Asked`), it runs that and leaves.
+namespace live.standin
+
+// ---- the host's half of the state ---------------------------------------------------------
+
+/// Bodies above a floor at y = 0. Data only; it never changes type while a game runs.
+struct Stand {
+    tick: u64,
+    /// How many pushes and twists arrived, ever.
+    pushes: u64,
+    /// The host's chance generator, drawn from by the game through `api.World.draw`.
+    chance: u64,
+    pos: Vec<api.V3>,
+    vel: Vec<api.V3>,
+    /// The impulses of this tick, summed; cleared by the step. Every body weighs one kilogram.
+    force: Vec<api.V3>,
+}
+
+const DT: f32 = 0.016666668
+const ZERO: api.V3 = api.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+fn fresh(bodies: u64, seed: u64) -> Stand {
+    let rng = seed
+    let s = Stand { tick: 0, pushes: 0, chance: seed ^ 0xC4A9CEu64, pos: Vec.with_capacity(bodies), vel: Vec.with_capacity(bodies), force: Vec.with_capacity(bodies) }
+    for _ in 0..bodies {
+        let x = api.draw_unit(mut rng) * 8.0
+        let y = 3.0 + api.draw_unit(mut rng)
+        let z = api.draw_unit(mut rng) * 8.0
+        s.pos.push(api.V3 { x, y, z })
+        s.vel.push(ZERO)
+        s.force.push(ZERO)
+    }
+    s
+}
+
+/// The host's own part of a tick, between the game's two calls. The tick is counted when it ends (`end`).
+fn Stand.step(mut s: Stand) {
+    for i in 0..s.pos.len() {
+        let p = s.pos[i]
+        let v = s.vel[i]
+        let f = s.force[i]
+        v.x = (v.x + f.x) * 0.98
+        v.y = (v.y + f.y - 9.8 * DT) * 0.98
+        v.z = (v.z + f.z) * 0.98
+        p.x = p.x + v.x * DT
+        p.y = p.y + v.y * DT
+        p.z = p.z + v.z * DT
+        if p.y < 0.0 {
+            p.y = 0.0
+            if v.y < 0.0 { v.y = v.y * -0.5 }
+        }
+        s.pos[i] = p
+        s.vel[i] = v
+        s.force[i] = ZERO
+    }
+}
+
+fn mix3(h: u64, v: api.V3) -> u64 {
+    api.mix(api.mix(h, v.x.to_bits().to_u64() | (v.y.to_bits().to_u64() << 32)), v.z.to_bits().to_u64())
+}
+
+fn Stand.hash(s: Stand) -> u64 {
+    let h = api.mix(api.mix(api.mix(api.HASH_START, s.tick), s.pushes), s.chance)
+    for i in 0..s.pos.len() {
+        h = mix3(h, s.pos[i])
+        h = mix3(h, s.vel[i])
+        h = mix3(h, s.force[i])
+    }
+    h
+}
+
+fn put3(mut out: std.bytes.Bytes, v: api.V3) {
+    out.push_u32_le(v.x.to_bits())
+    out.push_u32_le(v.y.to_bits())
+    out.push_u32_le(v.z.to_bits())
+}
+
+fn take3(bytes: [u8], at: u64) -> api.V3 {
+    api.V3 {
+        x: f32.from_bits(std.bytes.load_u32_le(bytes, at)),
+        y: f32.from_bits(std.bytes.load_u32_le(bytes, at + 4)),
+        z: f32.from_bits(std.bytes.load_u32_le(bytes, at + 8)),
+    }
+}
+
+/// The host's half as bytes: the three counters, the count, then 36 bytes a body.
+fn Stand.pack(s: Stand) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEAD + s.pos.len() * 36)
+    out.push_u64_le(s.tick)
+    out.push_u64_le(s.pushes)
+    out.push_u64_le(s.chance)
+    out.push_u64_le(s.pos.len())
+    for i in 0..s.pos.len() {
+        put3(mut out, s.pos[i])
+        put3(mut out, s.vel[i])
+        put3(mut out, s.force[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+const HEAD: u64 = 32
+
+fn unpack(bytes: [u8]) -> Option<Stand> {
+    if bytes.len() < HEAD { return .None }
+    let n = std.bytes.load_u64_le(bytes, 24)
+    if n > 0xFFFF || bytes.len() != HEAD + n * 36 { return .None }
+    let s = Stand { tick: std.bytes.load_u64_le(bytes, 0), pushes: std.bytes.load_u64_le(bytes, 8), chance: std.bytes.load_u64_le(bytes, 16), pos: Vec.with_capacity(n), vel: Vec.with_capacity(n), force: Vec.with_capacity(n) }
+    for i in 0..n {
+        let at = HEAD + i * 36
+        s.pos.push(take3(bytes, at))
+        s.vel.push(take3(bytes, at + 12))
+        s.force.push(take3(bytes, at + 24))
+    }
+    .Some(s)
+}
+
+// The half lives in a `std.hot` box of the host's own; `half` below is that box.
+
+fn hash_of(half: u64) -> u64 { std.hot.try_with_box<Stand, u64>(half) { s => s.hash() } ?? api.NONE }
+fn packed(half: u64) -> Vec<u8> { std.hot.try_with_box<Stand, Vec<u8>>(half) { s => s.pack() } ?? [] }
+fn step(half: u64) -> bool { std.hot.try_with_box_mut<Stand, ()>(half) { mut s => s.step() } is .Some(_) }
+fn end(half: u64) -> bool { std.hot.try_with_box_mut<Stand, ()>(half) { mut s => s.tick += 1 } is .Some(_) }
+
+fn restore(half: u64, bytes: [u8]) -> bool {
+    match move unpack(bytes) {
+        .Some(s) => {
+            // The half that was is taken out and let go; the box, and its number, stay.
+            if std.hot.try_box_take<Stand>(half) is .None { return false }
+            std.hot.try_box_put<Stand>(half, move s) is .None
+        },
+        .None => false,
+    }
+}
+
+// ---- the service the host offers ----------------------------------------------------------
+
+/// `api.World` over the host's half. The body at place `k` has the number `k + 1`. A number
+/// that names no body is answered by `known: false` and is not pushed: what an image sends
+/// must never end the host.
+layer api.World.Standin(half: u64): api.World {
+    fn bodies() -> u32 {
+        let n = std.hot.try_with_box<Stand, u64>(half) { s => s.pos.len() }
+        (n ?? 0).to_u32()
+    }
+    fn body(place: u32) -> u64 {
+        let n = std.hot.try_with_box<Stand, u64>(half) { s => s.pos.len() } ?? 0
+        if place.to_u64() < n { place.to_u64() + 1 } else { api.NO_BODY }
+    }
+    fn position(body: u64) -> api.Reading {
+        let at = std.hot.try_with_box<Stand, api.Reading>(half) { s => if body >= 1 && body <= s.pos.len() { api.Reading { known: true, v: s.pos[body - 1] } } else { UNKNOWN } }
+        at ?? UNKNOWN
+    }
+    fn velocity(body: u64) -> api.Reading {
+        let at = std.hot.try_with_box<Stand, api.Reading>(half) { s => if body >= 1 && body <= s.vel.len() { api.Reading { known: true, v: s.vel[body - 1] } } else { UNKNOWN } }
+        at ?? UNKNOWN
+    }
+    fn mass(body: u64) -> api.Mass {
+        let n = std.hot.try_with_box<Stand, u64>(half) { s => s.pos.len() } ?? 0
+        if body >= 1 && body <= n { api.Mass { known: true, kg: 1.0 } } else { api.Mass { known: false, kg: 0.0 } }
+    }
+    fn push(body: u64, impulse: api.V3) -> bool {
+        if !finite(impulse) { return false }
+        let done = std.hot.try_with_box_mut<Stand, bool>(half) { mut s =>
+            if body >= 1 && body <= s.force.len() {
+                let f = s.force[body - 1]
+                s.force[body - 1] = api.V3 { x: f.x + impulse.x, y: f.y + impulse.y, z: f.z + impulse.z }
+                s.pushes += 1
+                true
+            } else { false }
+        }
+        done ?? false
+    }
+    /// The stand-in's bodies do not turn: a twist is counted and nothing else.
+    fn twist(body: u64, impulse: api.V3) -> bool {
+        if !finite(impulse) { return false }
+        let done = std.hot.try_with_box_mut<Stand, bool>(half) { mut s =>
+            if body >= 1 && body <= s.pos.len() {
+                s.pushes += 1
+                true
+            } else { false }
+        }
+        done ?? false
+    }
+    fn tick() -> u64 { (std.hot.try_with_box<Stand, u64>(half) { s => s.tick } ?? 0) + 1 }
+    fn draw() -> u64 { std.hot.try_with_box_mut<Stand, u64>(half) { mut s => api.draw(mut s.chance) } ?? 0 }
+
+    // It has no walkers, no water, and no physics that would tell of anything.
+    fn events() -> u32 { 0 }
+    fn event(_place: u32) -> api.Event { NO_EVENT }
+    fn events_missed() -> u32 { 0 }
+    fn tell(_body: u64, _on: bool) -> bool { false }
+    fn set_target(_body: u64, _at: api.V3, _turn: api.Q4) -> bool { false }
+    fn set_kind(_body: u64, _kind: u32) -> bool { false }
+    fn walkers() -> u32 { 0 }
+    fn walker(_place: u32) -> api.Walker { NO_WALKER }
+    fn set_gait(_walker: u32, _gait: api.Gait) -> bool { false }
+    fn set_pace(_walker: u32, _pace: api.Pace) -> bool { false }
+    fn set_depth(_walker: u32, _place: u32, _depth: api.Depth) -> bool { false }
+    fn forget_depths(_walker: u32) -> bool { false }
+    fn waters() -> u32 { 0 }
+    fn water(_place: u32) -> api.Water { api.Water { known: false, level: 0.0, to: 0.0, moving: false } }
+    fn set_fluid(_place: u32, _fluid: api.Fluid) -> bool { false }
+    fn move_level(_place: u32, _to: f32, _ticks: u64, _smooth: bool) -> bool { false }
+    fn controls() -> api.Controls { api.Controls { known: false, move_x: 0.0, move_y: 0.0, look_x: 0.0, look_y: 0.0, left: 0.0, right: 0.0, yaw: 0.0, pitch: 0.0, buttons: 0, jump: false } }
+    fn steer(_walker: u32, _wish: api.V3, _part: f32, _jump: bool) -> bool { false }
+    fn face(_walker: u32, _facing: f32) -> bool { false }
+    fn ray(_from: api.V3, _along: api.V3, _who: api.Asking) -> api.Hit { api.Hit { known: false, body: api.NO_BODY, point: ZERO, normal: ZERO, part: 1.0 } }
+    fn ball(_from: api.V3, _radius: f32, _along: api.V3, _who: api.Asking) -> api.Hit { api.Hit { known: false, body: api.NO_BODY, point: ZERO, normal: ZERO, part: 1.0 } }
+    // Its bodies are as many as it was given.
+    fn make_box(_half: api.V3, _at: api.V3, _turn: api.Q4, _stuff: api.Stuff) -> api.Made { NO_MORE }
+    fn make_ball(_radius: f32, _at: api.V3, _stuff: api.Stuff) -> api.Made { NO_MORE }
+    fn make_capsule(_half_height: f32, _radius: f32, _at: api.V3, _turn: api.Q4, _stuff: api.Stuff) -> api.Made { NO_MORE }
+    fn room() -> u32 { 0 }
+    fn remove(_body: u64) -> bool { false }
+    fn set_velocity(_body: u64, _velocity: api.V3, _spin: api.V3) -> bool { false }
+}
+
+const NO_MORE: api.Made = api.Made { body: api.NO_BODY, refused: api.NO_ROOM }
+
+const NO_EVENT: api.Event = api.Event { kind: api.NOTHING, a: 0, b: 0, walker: 0, point: ZERO, normal: ZERO, speed: 0.0, impulse: 0.0, was: 0, now: 0 }
+const NO_WALKER: api.Walker = api.Walker { known: false, at: ZERO, velocity: ZERO, facing: 0.0, ground: 0, water: 0.0, depth: 0 }
+
+const UNKNOWN: api.Reading = api.Reading { known: false, v: ZERO }
+
+fn finite(v: api.V3) -> bool { std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) }
+
+/// THE host's side of the service: one C function of the one shape (`api.Up.call`), and the
+/// generated `api.World_serve` behind it. Nothing here is written per operation.
+@c_fn("live_standin_world")
+pub fn host_world(ctx: u64, op: u32, mut w: api.Words) -> u32 {
+    provide { api.World.Standin(ctx) } { api.World_serve(op, mut w) }
+}
+
+extern service Down {
+    @c_symbol("live_standin_world") fn world() -> std.ffi.CFn<fn(u64, u32, mut api.Words) -> u32>
+}
+
+// Taken in a function of its own: see docs/lessons.md, "a `@c_symbol` and a provided layer's call".
+fn world_at() -> u64 needs { Down } { Down.world().raw() }
+
+/// What this host hands every image: its services, each with the box it works on.
+fn hands_for(half: u64) -> api.Hands needs { Down } {
+    let hands = api.Hands.none()
+    let _ = hands.add(api.World_offer(world_at(), half))
+    hands
+}
+
+fn offered() -> api.Offer { live.offer([api.World_shape()]) }
+
+// ---- the words ----------------------------------------------------------------------------
+
+struct Edit { at: u64, game: str, api: str }
+
+struct Config {
+    api: str = "",
+    game: str = "",
+    scratch: str = "",
+    toolchain: str = "",
+    ticks: u64 = 240,
+    seed: u64 = 1,
+    bodies: u64 = 24,
+    rehearse: u64 = 30,
+    edits: Vec<Edit> = [],
+    watch: str = "",
+    pace: bool = false,
+    rewind_at: u64 = 0,
+    rewind_len: u64 = 0,
+    wire: bool = false,
+    bench: u64 = 0,
+}
+
+struct Bad { why: str }
+
+fn number(text: str) -> u64 fails { Bad } {
+    try { std.num.parse_u64(text)? } catch { _ => fail Bad { why: "'$text' is not a number" } }
+}
+
+fn config(args: Vec<str>) -> Config fails { Bad } {
+    let c = Config {}
+    for a in args {
+        let kv = try { std.text.split_once(a, "=")? } catch { NotFound { .. } => fail Bad { why: "'$a' is not key=value" } }
+        let (k, v) = (kv.before.clone(), kv.after.clone())
+        if k == "api" { c.api = v }
+        else if k == "game" { c.game = v }
+        else if k == "scratch" { c.scratch = v }
+        else if k == "toolchain" { c.toolchain = v }
+        else if k == "ticks" { c.ticks = number(v)? }
+        else if k == "seed" { c.seed = number(v)? }
+        else if k == "bodies" { c.bodies = number(v)? }
+        else if k == "rehearse" { c.rehearse = number(v)? }
+        else if k == "watch" { c.watch = v }
+        else if k == "pace" { c.pace = v == "1" }
+        else if k == "wire" { c.wire = v == "1" }
+        else if k == "bench" { c.bench = number(v)? }
+        else if k == "edit" {
+            let tp = try { std.text.split_once(v, ":")? } catch { NotFound { .. } => fail Bad { why: "edit wants T:GAME[,API]" } }
+            let dirs = try std.text.split_once(tp.after, ",")
+            let e = match dirs {
+                .Ok(d) => Edit { at: number(tp.before)?, game: d.before.clone(), api: d.after.clone() },
+                .Err(_) => Edit { at: number(tp.before)?, game: tp.after.clone(), api: "" },
+            }
+            c.edits.push(e)
+        }
+        else if k == "rewind" {
+            let rk = try { std.text.split_once(v, ":")? } catch { NotFound { .. } => fail Bad { why: "rewind wants R:K" } }
+            c.rewind_at = number(rk.before)?
+            c.rewind_len = number(rk.after)?
+        }
+        else { fail Bad { why: "unknown word '$k'" } }
+    }
+    if c.api.is_empty() || c.game.is_empty() || c.scratch.is_empty() || c.toolchain.is_empty() { fail Bad { why: "api=, game=, scratch= and toolchain= are required" } }
+    if c.bodies == 0 || c.bodies > 0xFFFF { fail Bad { why: "bodies must be 1 to 65535" } }
+    c
+}
+
+// ---- what it says -------------------------------------------------------------------------
+
+fn flush(mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("standin: standard output could not be written") }
+    out.clear()
+}
+
+/// An event line, written at once: whatever happens next, it was said.
+fn event(mut out: std.bytes.Bytes, text: str) needs { std.sys.Stdio } {
+    out.push_str("E $text\n")
+    flush(mut out)
+}
+
+fn hex(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_hex(v, 16, .Lower)
+    b.to_str() ?? "?"
+}
+
+/// A receipt as an event: the tick it belongs to, the host's half around it, then its line.
+fn receipt(mut out: std.bytes.Bytes, tick: u64, host_before: u64, host_after: u64, same_box: bool, r: live.Receipt) needs { std.sys.Stdio } {
+    event(mut out, "receipt tick=$tick host_before=${hex(host_before)} host_after=${hex(host_after)} same_box=${if same_box { "yes" } else { "no" }} ${r.line()}")
+}
+
+/// "median worst" of a list of spans.
+fn spread(mut spans: Vec<u64>) -> str {
+    if spans.is_empty() { return "0 0" }
+    spans.sort()
+    "${spans[spans.len() / 2]} ${spans[spans.len() - 1]}"
+}
+
+// ---- the run ------------------------------------------------------------------------------
+
+const TICK_NS: u64 = 16_666_667
+/// How long the loop sleeps at most before it looks at an edit on its way again.
+const SLICE_NS: u64 = 1_000_000
+
+/// The second process of a rehearsal: the host's half from its file, the image on the copy.
+fn rehearsal(a: live.Asked) -> u8 needs { live.Loader, api.Ask, Down, std.sys.Fs, std.sys.Stdio } {
+    let bytes = try std.sys.Fs.read(a.host)
+    let stand: Option<Stand> = match bytes {
+        .Ok(b) => unpack(b),
+        .Err(_) => Option.None,
+    }
+    let half = match move stand {
+        .Some(s) => std.hot.box_new(s),
+        .None => {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("unfit: the copy of the host's half could not be read from ${a.host}\n"))
+            return live.UNFIT
+        },
+    }
+    live.rehearse(a, offered(), hands_for(half)) { part =>
+        match part {
+            .Begin => true,
+            .Physics => step(half),
+            .End => end(half),
+        }
+    }
+}
+
+/// One push and one read with numbers this host can check against its own half.
+fn wire(mut out: std.bytes.Bytes, l: live.Live, half: u64) needs { api.Ask, std.sys.Stdio } {
+    let place: u64 = 3
+    let before = std.hot.try_with_box<Stand, u64>(half) { s => s.pushes } ?? 0
+    let got = try l.image.call("probe.world", l.state, place, l.hands)
+    let answer = match got {
+        .Ok(v) => v,
+        .Err(api.Refused { why }) => { event(mut out, "wire refused why=$why"); return },
+    }
+    let seen = std.hot.try_with_box<Stand, (api.V3, api.V3, u64, u64)>(half) { s => (s.pos[place], s.force[place], s.pos.len(), s.pushes) }
+    if seen is .Some((at, force, count, pushes)) {
+        let want = api.mix(api.HASH_START, count)
+        want = api.mix(want, 1)
+        want = api.mix(want, at.x.to_bits().to_u64())
+        want = api.mix(want, at.y.to_bits().to_u64())
+        want = api.mix(want, at.z.to_bits().to_u64())
+        let pushed = force.x == 1.5 && force.y == -2.25 && force.z == 4.0 && pushes == before + 1
+        event(mut out, "wire answer=${hex(answer)} expected=${hex(want)} pushed=${if pushed { "yes" } else { "no" }}")
+    }
+}
+
+/// The sources are now these folders.
+fn point(mut reload: live.Reload, game: str, api_dir: str) {
+    reload.plan.sources.game = game.clone()
+    if !api_dir.is_empty() { reload.plan.sources.api = api_dir.clone() }
+}
+
+/// The whole session. Answers the exit status.
+fn session(mut reload: live.Reload, cfg: Config, half: u64, hands: api.Hands, mut out: std.bytes.Bytes) -> u8 needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let first = try reload.first { => std.sys.Clock.now() }
+    let built = match first {
+        .Ok(b) => b,
+        .Err(live.Failed { why }) => { event(mut out, "refused stage=Assemble why=$why"); return 1 },
+    }
+    if !built.ok { event(mut out, "refused stage=Build why=${live.one_line(built.message)}"); return 1 }
+    let t1 = std.sys.Clock.now()
+    let image = try { live.open(built.image)? } catch { api.Refused { why } => { event(mut out, "refused stage=Load why=$why"); return 1 } }
+    let l = try { live.start(move image, cfg.seed, offered(), hands)? } catch { api.Refused { why } => { event(mut out, "refused stage=Door why=$why"); return 1 } }
+    let t2 = std.sys.Clock.now()
+    let listed = std.text.join(l.systems(), ",")
+    event(mut out, "start image=${built.image} systems=$listed bodies=${cfg.bodies} ticks=${cfg.ticks} rehearse=${cfg.rehearse} build_us=${(t1 - t0) / 1000} load_us=${(t2 - t1) / 1000}")
+    if cfg.wire { wire(mut out, l, half) }
+    if cfg.bench > 0 {
+        // Three times; the first pays for whatever is cold.
+        for round in 0..3 {
+            let a = std.sys.Clock.now()
+            let got = l.image.call("bench.calls", l.state, cfg.bench, l.hands) ?? api.NONE
+            let b = std.sys.Clock.now()
+            event(mut out, "bench round=$round calls=${cfg.bench} ns_per_call=${(b - a) / cfg.bench} answered=${if got == api.NONE { "no" } else { "yes" }}")
+        }
+        // The host's side alone: the same operation served without crossing the line.
+        let a = std.sys.Clock.now()
+        let sum: u64 = 0
+        for _ in 0..cfg.bench {
+            let w = api.Words.new()
+            w.push(1)
+            w.rewind()
+            sum += (provide { api.World.Standin(half) } { api.World_serve(2, mut w) }).to_u64() + w.w[2]
+        }
+        let b = std.sys.Clock.now()
+        event(mut out, "bench-host calls=${cfg.bench} ns_per_call=${(b - a) / cfg.bench} sum=$sum")
+        let a = std.sys.Clock.now()
+        for _ in 0..cfg.bench { sum += std.hot.try_with_box<Stand, u64>(half) { s => s.tick } ?? 1 }
+        let b = std.sys.Clock.now()
+        event(mut out, "bench-box calls=${cfg.bench} ns_per_call=${(b - a) / cfg.bench} sum=$sum")
+        let small = std.hot.box_new(7u64)
+        let a = std.sys.Clock.now()
+        for _ in 0..cfg.bench { sum += std.hot.with_box<u64, u64>(small) { n => n } }
+        let b = std.sys.Clock.now()
+        event(mut out, "bench-box-u64 calls=${cfg.bench} ns_per_call=${(b - a) / cfg.bench} sum=$sum")
+    }
+
+    let spans: Vec<u64> = Vec.with_capacity(cfg.ticks)
+    let snap: Option<live.Snapshot> = .None
+    let rewound = false
+    let plan: u64 = 0
+    let seen: u64 = 0
+    let swaps: u64 = 0
+    let refusals: u64 = 0
+    let late: u64 = 0
+    let ran: u64 = 0
+    let began = std.sys.Clock.now()
+    let tick: u64 = 0
+    while tick < cfg.ticks {
+        // ---- the tick boundary: a snapshot to take, or to go back to? ----
+        if cfg.rewind_len > 0 && !rewound {
+            if tick == cfg.rewind_at && snap is .None {
+                let took = try l.snapshot(packed(half))
+                match took {
+                    .Ok(s) => {
+                        event(mut out, "snap tick=$tick game_bytes=${s.game.len()} host_bytes=${s.host.len()}")
+                        snap = .Some(s)
+                    },
+                    .Err(api.Refused { why }) => { event(mut out, "lost tick=$tick the snapshot could not be taken: $why"); return 1 },
+                }
+            }
+            if tick == cfg.rewind_at + cfg.rewind_len {
+                if snap is .Some(s) {
+                    let back = try l.back(s) { bytes => restore(half, bytes) }
+                    if back is .Err(api.Refused { why }) { event(mut out, "lost tick=$tick the snapshot could not be gone back to: $why"); return 1 }
+                    event(mut out, "back from=$tick to=${cfg.rewind_at}")
+                    rewound = true
+                    tick = cfg.rewind_at
+                }
+            }
+        }
+
+        // ---- the tick boundary: did the sources change? ----
+        let now = std.sys.Clock.now()
+        let edited_at = now
+        let edited = false
+        if plan < cfg.edits.len() && !rewound {
+            if cfg.edits[plan].at == tick {
+                point(mut reload, cfg.edits[plan].game, cfg.edits[plan].api)
+                edited = true
+                plan += 1
+            }
+        }
+        if !cfg.watch.is_empty() {
+            if std.sys.Fs.exists("${cfg.watch}/stop") ?? false { break }
+            let next = "${cfg.watch}/edit-${seen + 1}"
+            if !edited && (std.sys.Fs.exists(next) ?? false) {
+                let dir = (std.sys.Fs.read_text(next) ?? "").trim().clone()
+                // The edit is as old as its file: the wait for this tick boundary counts.
+                let written = try std.sys.Fs.stat(next)
+                if written is .Ok(st) {
+                    let age = std.sys.Clock.wall().ns - st.modified.ns
+                    if age > 0 && age < 1_000_000_000 && age.to_u64() < now { edited_at = now - age.to_u64() }
+                }
+                point(mut reload, dir, "")
+                edited = true
+                seen += 1
+            }
+        }
+        if edited {
+            event(mut out, "edit tick=$tick game=${reload.plan.sources.game}")
+            let ended = reload.edited(l, edited_at, now)
+            if ended is .Some(r) {
+                receipt(mut out, tick, hash_of(half), hash_of(half), true, r)
+                refusals += 1
+            }
+        }
+
+        // ---- the edit on its way: never waited for when paced ----
+        while true {
+            let ended = reload.poll(l, std.sys.Clock.now()) { => packed(half) }
+            if ended is .Some(r) {
+                receipt(mut out, tick, hash_of(half), hash_of(half), true, r)
+                refusals += 1
+            }
+            if cfg.pace || !reload.busy() { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: SLICE_NS.to_i64() })
+        }
+
+        // ---- the tick boundary: is an image ready? This is the only place one is taken. ----
+        let taken: Option<live.Receipt> = .None
+        let host_before = hash_of(half)
+        if reload.ready() {
+            let box_before = l.state
+            let r = reload.swap(mut l, std.sys.Clock.now()) { => std.sys.Clock.now() }
+            if r.taken() {
+                if r.outcome is .Kept && l.state != box_before { event(mut out, "lost tick=$tick the state was kept and is in another box") }
+                taken = .Some(r)
+                swaps += 1
+            } else {
+                receipt(mut out, tick, host_before, hash_of(half), true, r)
+                refusals += 1
+            }
+        }
+        let host_after = hash_of(half)
+
+        // ---- the tick: the game's phase, the host's own step, the hash of both halves ----
+        let a = std.sys.Clock.now()
+        let code = l.run()
+        if code != api.GO { event(mut out, "lost tick=$tick the game's phase stopped with code $code"); return 1 }
+        if !step(half) { event(mut out, "lost tick=$tick the host could not step its half"); return 1 }
+        let code = l.run_after()
+        if code != api.GO { event(mut out, "lost tick=$tick the game's second call stopped with code $code"); return 1 }
+        if !end(half) { event(mut out, "lost tick=$tick the host could not end its tick"); return 1 }
+        let b = std.sys.Clock.now()
+        let game = l.hash()
+        let host = hash_of(half)
+        out.push_str("T $tick ")
+        out.push_hex(api.whole(game, host), 16, .Lower)
+        out.push_str(" ")
+        out.push_hex(game, 16, .Lower)
+        out.push_str(" ")
+        out.push_hex(host, 16, .Lower)
+        out.push_str("\n")
+        if taken is .Some(r) {
+            r.live(b)
+            receipt(mut out, tick, host_before, host_after, r.outcome is .Kept, r)
+        } else {
+            spans.push(b - a)
+        }
+        ran += 1
+        if out.len() > 4096 { flush(mut out) }
+
+        // ---- the rest of the tick's time: sleep in slices, moving an edit along ----
+        if cfg.pace {
+            let due = began + ran * TICK_NS
+            if std.sys.Clock.now() >= due { late += 1 }
+            while true {
+                let at = std.sys.Clock.now()
+                if at >= due { break }
+                if reload.busy() {
+                    let ended = reload.poll(l, at) { => packed(half) }
+                    if ended is .Some(r) {
+                        receipt(mut out, tick + 1, hash_of(half), hash_of(half), true, r)
+                        refusals += 1
+                    }
+                }
+                let left = due - at
+                std.sys.Clock.sleep(std.time.Duration { ns: (if left < SLICE_NS { left } else { SLICE_NS }).to_i64() })
+            }
+        }
+        tick += 1
+    }
+    event(mut out, "done ticks=$ran swaps=$swaps refused=$refusals late_ticks=$late tick_ns_median_worst=${spread(mut spans)}")
+    0
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { live.Loader, api.Ask, Down, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if live.asked(args) is .Some(a) { return rehearsal(a) }
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let cfg = try { config(args)? } catch { Bad { why } => { event(mut out, "usage $why"); return 2 } }
+    let me = try { std.sys.Process.self_path()? } catch { _ => { event(mut out, "refused this program does not know its own path, and a rehearsal runs it"); return 1 } }
+    let half = std.hot.box_new(fresh(cfg.bodies, cfg.seed))
+    let reload = live.Reload.new(live.Plan {
+        sources: live.Sources { api: cfg.api.clone(), game: cfg.game.clone(), scratch: cfg.scratch.clone(), toolchain: cfg.toolchain.clone() },
+        rehearser: [me],
+        rehearse_ticks: cfg.rehearse,
+    })
+    let code = session(mut reload, cfg, half, hands_for(half), mut out)
+    reload.close()
+    flush(mut out)
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, live.Loader, api.Ask, Down } { run(std.os.args()) } }
+}

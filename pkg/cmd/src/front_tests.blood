@@ -1,0 +1,290 @@
+/// What a front needs from this package beyond one call: a receipt read back from its JSON,
+/// a note of the front's own on a receipt, a result that is a page, and the options every
+/// command takes.
+namespace cmd_tests
+
+priv fn back(r: cmd.Receipt) -> cmd.Receipt {
+    match cmd.Receipt.from_json(std.bytes.of_str(r.to_json())) {
+        .Ok(read) => read,
+        .Err(what) => cmd.Receipt.new("NOT READ: $what", .Refused { refusal: cmd.refusal(.BadJson, what, "") }, stamp()),
+    }
+}
+
+test "a receipt read back from its JSON says the same, as JSON and as text" {
+    provide { Gpu.TestBox, World.TestBox } {
+        for line in ["look", "look --aov depth --scale 0.25", "step", "step 3", "show hall --rows 11", "step three", "look --camera busy", "nothing-like-it"] {
+            let sent = by_words(line)
+            let read = back(sent)
+            assert read.to_json() == sent.to_json()
+            assert read.to_text() == sent.to_text()
+            assert read.ok() == sent.ok() && read.code() == sent.code() && read.command() == sent.command()
+        }
+    }
+    // What is not a receipt is said to be none, in words.
+    assert cmd.Receipt.from_json(std.bytes.of_str("not json")) is .Err(_)
+    assert cmd.Receipt.from_json(std.bytes.of_str("[]")) is .Err(_)
+    assert cmd.Receipt.from_json(std.bytes.of_str("{\"command\":\"x\"}")) is .Err(_)
+    assert cmd.Receipt.from_json(std.bytes.of_str("{\"ok\":false,\"command\":\"x\"}")) is .Err(_)
+    // A line cannot bring in a receipt that leaves `not_checked` empty without a reason.
+    assert cmd.Receipt.from_json(std.bytes.of_str("{\"ok\":true,\"command\":\"x\",\"given\":{},\"not_checked\":[]}")) is .Err(_)
+}
+
+test "what the front has to say is a note on the receipt, and most receipts have none" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let plain = by_words("step")
+        assert !plain.to_json().contains("notes") && !plain.to_text().contains("note:")
+        let t = cmd.Turn.call("step", .Words { words: [] })
+        commands(mut t)
+        let noted = cmd.Turn.receipt(move t, cmd.Stamp { took_us: 7, machine: "test box", version: "0.0.0+test", notes: ["the session was made again from its tape: 600 ticks"] })
+        assert noted.to_json().contains(",\"notes\":[\"the session was made again from its tape: 600 ticks\"],\"took_us\":7,")
+        assert noted.to_text().ends_with("note: the session was made again from its tape: 600 ticks\n0.007 ms to run, on test box, 0.0.0+test\n")
+        assert back(noted).to_json() == noted.to_json() && back(noted).to_text() == noted.to_text()
+        // A refusal carries the note too: the front said it before the command said no.
+        let refused = cmd.Receipt.new("step", .Refused { refusal: cmd.refusal(.BadJson, "x", "y") }, cmd.Stamp { took_us: 0, machine: "m", version: "v", notes: ["a note"] })
+        assert refused.to_text().contains("retry: no\nnote: a note\n0.000 ms to run, on m, v\n")
+        assert refused.to_json().contains("\"notes\":[\"a note\"]")
+        std.json.Value.parse(refused.to_json())?
+        // The schema of a receipt allows the notes.
+        assert registry().receipt_schema("step")?.contains("\"notes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}")
+    }
+}
+
+test "a result that is one piece of text is shown as that text" {
+    let page = cmd.Done.new(cmd.Unchecked.nothing("a page is only read")).with_result("line one\nline \"two\"")
+    let receipt = cmd.Receipt.new("guide", .Done { given: cmd.Bag.new(), done: page, next: ["describe"] }, stamp())
+    assert receipt.to_json().contains("\"result\":\"line one\\nline \\\"two\\\"\"")
+    assert receipt.to_text().contains("\nresult:\nline one\nline \"two\"\nnext: describe\n")
+    assert !receipt.to_text().contains("\\n")
+    // Any other result stays the JSON it is, on one line.
+    provide { Gpu.TestBox, World.TestBox } {
+        assert by_words("step 3").to_text().contains("\nresult: {")
+    }
+}
+
+/// The options every command of the test program takes.
+@derive(cmd.Command)
+@cmd.Command(area: .Know, when: "never: these are options, not a command", when_not: "always", example: "every-command --session try-1")
+pub struct EveryCommand {
+    /// The session the call is for.
+    session: str = "main",
+    /// The machine whose daemon answers.
+    host: Option<str> = .None,
+    /// Say more.
+    loud: bool = false,
+}
+
+/// A command that took a name the program gives to every command.
+@derive(cmd.Command)
+@cmd.Command(area: .Know, when: "never", when_not: "always", example: "clash")
+pub struct Clash {
+    session: u64 = 1,
+}
+
+@derive(cmd.Run)
+pub fn clash(a: Clash) -> cmd.Done { cmd.Done.new(cmd.Unchecked.nothing("it never runs")) }
+
+/// A command with a choice that may be left out.
+@derive(cmd.Command)
+@cmd.Command(area: .Know, when: "never", when_not: "always", example: "tint --pass ids")
+pub struct Tint {
+    /// The pass to tint, or none of them.
+    pass: Option<Pass> = .None,
+    /// The pass to fall back to.
+    fallback: Pass = .Ids,
+}
+
+@derive(cmd.Run)
+pub fn tint(a: Tint) -> cmd.Done { cmd.Done.new(cmd.Unchecked.nothing("it never runs")) }
+
+test "a choice that may be left out takes null in its schema, as its own default does" {
+    let t = cmd.Turn.listing()
+    Run_for_tint(mut t)
+    let schema = cmd.Turn.registry(move t, "testbox").schema("tint")?
+    // Without null among the choices, a client that holds the call against the schema would
+    // refuse `"pass":null`, which is the default the same schema states.
+    assert schema.contains("\"pass\":{\"type\":[\"string\",\"null\"],\"enum\":[\"colour-graded\",\"lightmap-density\",\"ids\",null],")
+    // A choice that must be one of its names stays that.
+    assert schema.contains("\"fallback\":{\"type\":\"string\",\"enum\":[\"colour-graded\",\"lightmap-density\",\"ids\"],")
+    let _ = std.json.Value.parse(schema)?
+}
+
+test "the options every command takes are on every surface, once defined" {
+    let plain = provide { Gpu.TestBox, World.TestBox } { registry() }
+    let r = provide { Gpu.TestBox, World.TestBox } { registry() }.with_everywhere<EveryCommand>()
+    assert r.faults().is_empty()
+    for name in r.names() {
+        let schema = r.schema(name)?
+        assert schema.contains("\"session\":{\"type\":\"string\",\"description\":\"The session the call is for.\",\"default\":\"main\"}")
+        assert schema.contains("\"host\":{\"type\":[\"string\",\"null\"]")
+        std.json.Value.parse(schema)?
+        assert r.help(name)?.contains("and, as every command:\n  --session TEXT: The session the call is for. (default: main)\n")
+        assert r.page(name)?.contains("\nand, as every command\n  --session\n      The session the call is for.\n")
+        assert r.describe_json(name)?.contains(",\"every_command\":[\"session\",\"host\",\"loud\"],")
+        // The usage line stays the command's own.
+        assert r.help(name)?.split("\n")[0] == plain.help(name)?.split("\n")[0]
+        // Without them nothing of the kind is said.
+        assert !plain.help(name)?.contains("every command") && !plain.describe_json(name)?.contains("every_command")
+    }
+    // A command of the same name as one of them is a fault of the registry, said by name.
+    let t = cmd.Turn.listing()
+    Run_for_clash(mut t)
+    let clashing = cmd.Turn.registry(move t, "testbox").with_everywhere<EveryCommand>()
+    assert clashing.faults() == ["clash: argument `session` has the name of an option every command takes"]
+}
+
+priv fn lifted(input: cmd.Input) -> Result<cmd.Lifted<EveryCommand>, cmd.Refusal> {
+    try cmd.lift<EveryCommand>("step", input)
+}
+
+priv fn code_of(r: Result<cmd.Lifted<EveryCommand>, cmd.Refusal>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(refusal) => "${refusal.code} / ${refusal.next}",
+    }
+}
+
+test "the options every command takes are taken off a call before the command sees it" {
+    let json = lifted(.Json { text: "{\"n\":2,\"session\":\"a\",\"loud\":true}" })?
+    assert json.options.session == "a" && json.options.loud && json.options.host is .None
+    assert json.rest is .Json { text } && text == "{\"n\":2}"
+    let none = lifted(.Json { text: "" })?
+    assert none.options.session == "main" && none.rest is .Json { text } && text == "{}"
+    let words = lifted(.Words { words: ["3", "--session", "b", "--host=lab", "--loud", "--", "--session", "c"] })?
+    assert words.options.session == "b" && words.options.host == .Some("lab") && words.options.loud
+    assert words.rest is .Words { words: left } && left == ["3", "--", "--session", "c"]
+    // The command then runs on what is left, and knows nothing of them.
+    provide { Gpu.TestBox, World.TestBox } {
+        let t = cmd.Turn.call("step", lifted(.Json { text: "{\"n\":2,\"session\":\"a\"}" })?.rest.clone())
+        commands(mut t)
+        let receipt = cmd.Turn.receipt(move t, stamp())
+        assert receipt.ok() && receipt.given().to_json() == "{\"n\":2}"
+        // Not taken off, the same call is refused: the command has no such argument.
+        assert by_json("step", "{\"n\":2,\"session\":\"a\"}").code() == "unknown_argument"
+    }
+    // Each is held against its type like any argument, with the codes every command shares.
+    assert code_of(lifted(.Json { text: "{\"session\":3}" })) == "wrong_type / describe step"
+    assert code_of(lifted(.Words { words: ["--session"] })) == "missing_value / describe step"
+    assert code_of(lifted(.Words { words: ["--session", "a", "--session=b"] })) == "duplicate_argument / describe step"
+    // JSON that is not one object is left for the command's own reading to refuse.
+    let broken = lifted(.Json { text: "{\"n\":" })?
+    assert broken.rest is .Json { text } && text == "{\"n\":"
+    provide { Gpu.TestBox, World.TestBox } {
+        assert by_json("step", "{\"n\":").code() == "bad_json"
+    }
+}
+
+test "a receipt can say more than its command's definition does: a session, a page, a next of its own" {
+    provide { Gpu.TestBox, World.TestBox } {
+        // What the front knows and the command does not is given first: the session it answered in.
+        let said = by_words("step 3").given_also("session", cmd.Value.from_text("try-1"))
+        assert said.to_json().contains("\"given\":{\"session\":\"try-1\",\"n\":3")
+        assert said.to_text().contains("given: session=try-1 n=3")
+        assert back(said).to_json() == said.to_json()
+        // A refusal has nothing given, and stays as it is.
+        let refused = by_words("step three")
+        assert refused.given_also("session", cmd.Value.from_text("try-1")).to_json() == by_words("step three").to_json()
+    }
+    // A result too large for one line is also a page: the text form shows the page, the JSON form both.
+    let rows: Vec<str> = ["a", "b"]
+    let done = cmd.Done.new(cmd.Unchecked.nothing("a test")).with_result(rows).with_page("a table\nof two rows")
+    let receipt = cmd.Receipt.new("look", .Done { given: cmd.Bag.new(), done, next: ["show"] }, stamp())
+    assert receipt.to_json().contains("\"result\":[\"a\",\"b\"],\"result_text\":\"a table\\nof two rows\"")
+    assert receipt.to_text().contains("\nresult:\na table\nof two rows\nnext: show\n") && !receipt.to_text().contains("[\"a\",\"b\"]")
+    assert back(receipt).to_text() == receipt.to_text()
+    // An answer that knows what comes next says it, in place of the definition's list.
+    provide { Gpu.TestBox, World.TestBox } {
+        assert by_words("step 3").to_json().contains("\"next\":[\"look\"")
+        let t = cmd.Turn.call("step", .Words { words: [] })
+        if t.opens<Step>([]) { t.close(cmd.Done.new(cmd.Unchecked.nothing("a test")).with_next(["show", "step"])) }
+        assert cmd.Turn.receipt(move t, stamp()).to_json().contains("\"next\":[\"show\",\"step\"]")
+    }
+    // The time is how long the command ran, said to the thousandth of a millisecond.
+    let timed = cmd.Receipt.new("guide", .Done { given: cmd.Bag.new(), done: cmd.Done.new(cmd.Unchecked.nothing("a test")), next: [] }, cmd.Stamp { took_us: 1234567, machine: "m", version: "v" })
+    assert timed.to_text().ends_with("1234.567 ms to run, on m, v\n") && timed.to_json().contains("\"took_us\":1234567")
+}
+
+/// A command that passes another command's arguments on.
+@derive(cmd.Command)
+@cmd.Command(area: .Know, when: "a test passes arguments on", when_not: "never", example: "pass-on step")
+pub struct PassOn {
+    /// The command.
+    @cmd.Command(positional: true)
+    name: str,
+    /// Its arguments.
+    @cmd.Command(positional: true)
+    args: cmd.ObjectText = cmd.ObjectText.of("{}"),
+}
+
+test "an argument that is one JSON object is taken as the object or as its text, and its schema says both" {
+    let spec = cmd.spec_of<PassOn>([])
+    assert spec.faults == []
+    let want = "{\"n\":2,\"deep\":{\"a\":[1,2]}}"
+    let as_object = cmd.Command.decode<PassOn>(cmd.settle(spec, .Json { text: "{\"name\":\"step\",\"args\":$want}" })?)?
+    let as_text = cmd.Command.decode<PassOn>(cmd.settle(spec, .Json { text: "{\"name\":\"step\",\"args\":${std.json.encode(want)}}" })?)?
+    let as_words = cmd.Command.decode<PassOn>(cmd.settle(spec, .Words { words: ["step", want.clone()] })?)?
+    assert as_object.args.text == want && as_text.args.text == want && as_words.args.text == want
+    let left_out = cmd.Command.decode<PassOn>(cmd.settle(spec, .Json { text: "{\"name\":\"step\"}" })?)?
+    assert left_out.args.text == "{}"
+    // A list or a number is neither, and an object is not taken where text is asked for.
+    for bad in ["{\"name\":\"step\",\"args\":[1]}", "{\"name\":\"step\",\"args\":7}", "{\"name\":{\"a\":1}}"] {
+        let refused: Result<cmd.Bag, cmd.Refusal> = try cmd.settle(spec, .Json { text: bad.clone() })
+        assert refused is .Err(r) && r.code == "wrong_type"
+    }
+    assert spec.schema().contains("\"args\":{\"type\":[\"object\",\"string\"],\"description\":\"Its arguments.\",\"default\":\"{}\"}")
+    assert spec.help("duniya").contains("  args or --args JSON: Its arguments.")
+    assert spec.page("duniya").contains("type: one JSON object; default: {}")
+}
+
+fn offered() -> cmd.Tools { cmd.Tools { names: ["look", "step"], through: "call", never: ["serve"] } }
+
+test "a registry for a caller that sends JSON says each line and each flag between backticks as that caller sends it" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let typed = registry()
+        let r = typed.for_tools(offered())
+        assert r.speaks_json() && !typed.speaks_json()
+        for (text, want) in [
+            ("say `step 3`, then `--aov`", "say `step {\"n\":3}`, then `aov`"),
+            ("`look --aov depth --scale 0.25`", "`look {\"aov\":\"depth\",\"scale\":0.25}`"),
+            ("`duniya step`", "`step {}`"),
+            // No tool of its own: through the tool that runs the rest.
+            ("`show hall --full` or `duniya show hall`", "`call {\"name\":\"show\",\"args\":{\"thing\":\"hall\",\"full\":true}}` or `call {\"name\":\"show\",\"args\":{\"thing\":\"hall\"}}`"),
+            // A name alone, a line that fits no definition, what is JSON already, and what no caller runs stay.
+            ("`step` and `show`", "`step` and `show`"), ("`step many`", "`step many`"), ("`step {\"n\":3}`", "`step {\"n\":3}`"), ("`show {\"thing\":\"hall\"}`", "`show {\"thing\":\"hall\"}`"), ("`serve now`", "`serve now`"),
+            ("step 3 and --aov", "step 3 and --aov"), ("a `step 3", "a `step 3"), ("`step 3` and `", "`step {\"n\":3}` and `"), ("", ""),
+        ] {
+            assert r.say(text) == want
+            assert typed.say(text) == text
+        }
+        // What was wrong may hold a caller's own words: only flags are said the other way.
+        assert r.say_what("nothing is called `step 3`; `--scale` is too large") == "nothing is called `step 3`; `scale` is too large"
+        // What to do next may be a line by itself.
+        assert r.say_next("show hall") == "call {\"name\":\"show\",\"args\":{\"thing\":\"hall\"}}" && r.say_next("report it") == "report it" && typed.say_next("show hall") == "show hall"
+        assert typed.quoted("step 3") == "`step 3`" && typed.quoted("report it") == "report it" && typed.quoted("`step 3` again") == "`step 3` again"
+        assert r.say_json("{\"a\":[\"`step 3`\",1.50,null],\"`step 3`\":true}") == "{\"a\":[\"`step {\\\"n\\\":3}`\",1.50,null],\"`step 3`\":true}"
+        // The pages are said that way too, and no flag is left on one.
+        for name in r.names() {
+            assert !cmd.speaks_flags(r.page(name)?) && !cmd.speaks_flags(r.help(name)?) && cmd.speaks_flags(typed.page(name)?)
+        }
+        assert r.page("step")?.contains("  n\n      How many ticks") && r.page("step")?.contains("\nexample\n  step {\"n\":3}\n") && r.help("step")?.starts_with("step: Advance the world")
+        assert r.example_call("show") == .Some("call {\"name\":\"show\",\"args\":{\"thing\":\"hall/lamp-desk\",\"full\":true}}") && typed.example_call("show") is .None
+        assert typed.unsayable(offered()) == []
+    }
+}
+
+test "a receipt is said to a caller that sends JSON: its next steps can be sent, and what was given stays as it was" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let r = registry().for_tools(offered())
+        let given = cmd.Bag.new()
+        given.set("thing", .Text { value: "`step 3`" })
+        let done = cmd.Done.new(cmd.Unchecked.of("not held: `step 3` does that")).with_page("page: `step 3`").with_result("it is `step 3`").with_proof("tape", "`step 3`", "b3:0")
+        let line = cmd.Receipt.new("look", .Done { given, done, next: ["step", "show"] }, cmd.Stamp { notes: ["note `step 3`"], ..stamp() })
+        let said = line.clone().said_by(r).to_json()
+        assert said.contains("\"given\":{\"thing\":\"`step 3`\"}") && said.contains("\"path\":\"`step 3`\"")
+        for part in ["\"not_checked\":[\"not held: ", "\"result\":\"it is ", "\"result_text\":\"page: ", "\"notes\":[\"note "] { assert said.contains("$part`step {\\\"n\\\":3}`") }
+        assert said.contains("\"next\":[\"step\",\"call {\\\"name\\\":\\\"show\\\"")
+        // To the command line nothing is said another way.
+        assert line.clone().said_by(registry()).to_json() == line.to_json()
+        let refused = by_words("step many").said_by(r)
+        assert refused.refusal() is .Some(why) && why.next == r.say_next("describe step") && why.code == "wrong_type"
+    }
+}

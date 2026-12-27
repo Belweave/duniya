@@ -1,0 +1,459 @@
+# 13 — Rendering
+
+What the engine aims at: a baked base in the manner of The Last of Us Part II, a scalable ray-traced tier
+above it, and 60 frames a second on a MacBook Air M3, through bgpu with a small Metal side door. Every
+number in this chapter is an estimate unless it says that it was measured. Measurements are of December
+2026, on a MacBook Air M3 with bgpu v0.1.3 unless another machine is named. "The alley" is a test scene
+drawn to take them, a wet street at night, made of stand-ins throughout. The sources are in section 18.
+
+## 1. The idea to hold on to
+
+The Naughty Dog look is one idea and a set of cheap tricks around it. The idea: bake ambient light
+per texel as **an ambient colour plus one dominant directional light**. The tricks all serve one
+purpose, to make moving characters sit inside that baked world: capsule shadows, probes sampled
+per pixel, probe occlusion, cone-traced contact shadow.
+
+The seam between baked world and moving character is where the effort goes. Not the lightmap.
+
+## 2. The frame (D-108)
+
+**Clustered deferred for opaque surfaces. Forward for hair, eyes, teeth and transparents. One
+light-cluster structure shared by both. Ray queries in compute for the ray-traced tier.**
+
+Why:
+
+- Both reference studios are deferred, with hero materials forward-rendered on top while still
+  writing the G-buffer.
+- Apple's guidance for its tile-based GPUs is single-pass deferred plus a forward pass on the same light lists.
+- MetalFX's denoising upscaler wants G-buffer inputs anyway.
+- The number of pipelines is set by G-buffer writers, not by materials times lights.
+
+Passes, in order, with the first budget for a throttled M3 Air at 1280×832 internal resolution:
+
+| Pass | ms |
+|---|---|
+| G-buffer, skinned figures included | 2.0 |
+| Shadows: cached sun cascades, a few local updates | 1.8 |
+| Light clustering and deferred lighting, with lightmap and probe apply | 2.0 |
+| Ambient occlusion and screen-space cones at half resolution; capsule shadows at quarter | 0.8 |
+| Skin scattering, hair, eyes | 1.0 |
+| Reflections: probes and half-resolution screen-space | 0.9 |
+| Volumetric fog | 0.9 |
+| Transparents and particles | 0.7 |
+| Post: bloom, depth of field, motion blur | 1.0 |
+| MetalFX temporal upscale to 2560×1664 | 3.1 (2.94 measured in `pkg/gfx`; 2.5 without jitter) |
+| Tone map, grade and UI, one pass at the output's size (D-146) | 1.3 (tone map alone 0.45 in `pkg/gfx`) |
+| **Total** | **15.5** |
+| Headroom | 1.1 |
+
+What the end of the frame costs is easy to guess too low. At 2560×1664 MetalFX takes 2.73 to 2.94 ms once
+it is given jitter, and a tone map after it up to 1.4 ms, on a tile GPU that pays for every dot of the
+output. So the last pass has a line of its own, and the grade is inside it (D-146). G-buffer and lighting
+together measured 1.74 ms in the alley (980,000 triangles, seven lamps) and about 2.5 in another scene (1.2
+million triangles, 64 lights), so their two lines of 2.0 have room for real materials.
+
+**Built** (`pkg/gfx`, `Frames.draw`; its [README](../../pkg/gfx/README.md)): G-buffer, clusters and lighting, shadowed spots, fog, reflections, rain, splashes and
+glass, MetalFX, the last pass. Not built: the bake and its lookup, ambient occlusion and capsule shadows, skin, hair and eyes, post, UI, sun cascades, and the deferred frame in a window.
+
+**Timed** (macOS 27.0.1, load 3.8 before and 4.0 after; 355,000 triangles, 51 lamps, 3 shadow maps, 9,960 particles): the whole frame
+**8.12 ms** of 12.7, the 99th of 100 frames 8.62. G-buffer and lighting 2.60 of 4.0, shadows 0.44 of 1.8, fog 0.55 of 0.9, reflections 0.33 of 0.9, transparents 0.66 of 0.7, the last pass 0.45 of 1.3, the upscale 2.94 of 3.1.
+These were short runs on a cool machine; minute twenty is not measured.
+
+**The alley, with everything on at once**: the whole frame 9.4 ms cool and 10.2 ms at minute twenty (99th
+percentile 10.8). Shadows 1.29 to 1.76 of 1.8; fog 0.44 to 0.55 of 0.9; reflections 0.27 to 0.44 of 0.9;
+water, rain and splashes 0.14 to 0.27 of 0.7; six skinned figures 0.7. Not drawn, and so still estimates:
+ambient occlusion and cones, skin, hair and eyes, post, UI: 3.1 ms of the lines above. Motion vectors were
+zero.
+
+A fanless M3 Air sustains about 10.5 W and loses about a quarter of its GPU throughput under
+prolonged load (a review's measurement). **Budgets are for minute twenty, not minute one.**
+
+Capsule shadows run at quarter resolution, as in The Last of Us. Half resolution for ambient occlusion and
+screen-space cones is our estimate, and so is the 0.8 ms that covers all three.
+
+The shadow line was drawn for a level with a sun. In a night scene without one the 1.8 ms pays for the
+shadowed spots of section 11.
+
+**What a synthetic scene measured** after ten minutes of full load (1.2 million triangles, 300 draws, 24
+materials, 64 lights and a sun):
+
+- G-buffer, lighting and upscale together: 5.0 ms. With three uncached shadow cascades as
+  well: 7.2 ms. Both figures end in the tone map at the output's size. The same four lines of the table above sum to 9.1 ms, so the estimate holds
+  with room, for a scene with no skinning, no hero materials and no baked light.
+- MetalFX costs the same cool or warm. If the frame runs short, the first thing to try is a smaller output
+  (the upscale's cost follows the output size), before a smaller internal resolution.
+- The M3 slowed by about 8 per cent in ten minutes, not a quarter.
+- Deferred was 0.3 ms faster than forward+ with the same lights, so the choice stands.
+- Ray queries run on the M3: 660 to 800 million rays a second, cool, against a static scene.
+
+On other back ends the G-buffer and lighting are two passes. **On Metal they are two passes too**: WGSL has no way to read a colour attachment in the pass that wrote it, so the
+single-pass form that keeps the G-buffer in tile memory cannot be written through bgpu v0.1.3.
+
+## 3. Baked lighting
+
+*Not built. What it must reach, its units, its judge and how it changes in play are in [chapter 18](18-light.md).*
+
+- **Lightmaps**: ambient colour, directional colour, direction, per texel, for large static
+  surfaces. Chosen over spherical harmonics because a person, or an agent looking at a picture,
+  can read and adjust it (Iwanicki 2013).
+- **Probes**: second-order SH, irregularly placed, for everything that moves and for small static
+  things. 40 bytes each in Part II, with 8 bytes of occlusion to stop light leaking through walls.
+- **Per-pixel probe lighting**: for each object the best probes are blended at the eight corners
+  of its box into a small 3D atlas; a pixel takes one trilinear sample.
+- **Dominant direction per pixel**, taken from the SH after masking by the pixel's normal, so
+  characters are not flatly lit.
+- **Reflection probes** and baked bent cones for specular occlusion.
+
+### Seating characters
+
+| Trick | Does |
+|---|---|
+| Capsule shadows | Each character is a few capsules. They occlude ambient light by a closed form and the dominant light by a traced cone, at quarter resolution. |
+| Screen-space cone tracing | Self-shadowing of ambient light against the depth buffer. |
+| Probe occlusion | Stops a character in a dark room from being lit by the bright one next door. |
+
+## 4. Materials and characters
+
+- **One material model**, OpenPBR as in Blood's `materials` package, so the same definition feeds
+  our renderer and Bloodshot's path tracer. One definition, two renderers, a real comparison.
+  One room was sent to both (Bloodshot 0.1.1): the base colour, roughness and glow Bloodshot used were the room's to three places,
+  read back from its own AOVs. The road there is a glTF file, the only thing the installed
+  program takes, so what crosses is what glTF's material extensions carry: a coat's weight and
+  roughness, transmission and index, the strength of a glow. Bloodshot's own wetness field and
+  every light do not cross. The model itself is not built: `pkg/gfx` has simple materials.
+- **A small fixed set of shader variants**, with variety from parameters and textures. Never one
+  generated shader per material: that is the property that hurt The Last of Us Part I on PC.
+- **Skin**: screen-space subsurface scattering.
+- **Eyes and teeth**: forward, still writing the G-buffer. The whole eye shader was under a
+  millisecond in close-up on a PS4.
+- **Hair**: cards with dithered alpha resolved by temporal anti-aliasing, adjusted normals, baked hair shadow.
+- **Cloth**: a sheen model for cotton and wool, an anisotropic one for silk.
+
+Skin, eyes and hair are where a character stops looking like a mannequin. None of the three is built.
+
+### Wet surfaces (D-127)
+
+*Built in part: `pkg/gfx` has wet ground. The placed regions, the drying of characters and the coat for
+Bloodshot are not.*
+
+Wetness is a parameter of the fixed shader variants, never a variant of its own.
+
+- **Where the number comes from.** A `WetRegion` part in placement holds `wet: 0..1` for a volume;
+  a chunk has a default; a script may set either. The part is in the world, so it is in the
+  snapshot and on the tape, but nothing in the simulation reads it. Presentation.
+- **What the G-buffer writers do.** Albedo is darkened and roughness lowered, each scaled by the
+  material's `porosity` (a sidecar value: 0 for glass and metal, high for brick and cloth). Texels
+  that face up take a shared animated ripple normal; the others take a shared streak normal that
+  runs down. Two shared textures, two more reads a pixel.
+- **Glass** takes the streaks on the forward glass variant.
+- **Characters** take the wetness of the region they stand in, eased over seconds, so a coat dries
+  slowly indoors. Hair cards take the lowered roughness only.
+- **Bloodshot is given a coat.** At export the same rule writes a coat's weight and roughness,
+  so the reference is a wet scene too. The animated normals are frozen at the judged moment.
+- **Who darkens is not settled.** glTF has a field for a coat's weight and its
+  roughness and none for its darkening, and Bloodshot darkens what lies under a coat by
+  itself: a coated floor's light fell from 1.464 to 0.733 (Bloodshot 0.1.1). With our own darkening written into the base colour as well (0.775 of it), the floor was darkened
+  twice. One of the two must darken, not both.
+
+The cost sits inside the G-buffer line; the price is paid in reflections (section 12).
+
+### Faces on the GPU (D-134)
+
+*Not built.*
+
+- A head mesh carries **morph targets**: sparse position and normal deltas, about two dozen
+  (chapter 15, section 1). One buffer of deltas per head.
+- Presentation hands over the weights each frame. The vertex stage adds the weighted deltas, then
+  skins. Motion vectors include the morph, so the upscaler does not smear a mouth.
+- Heads only. At most three heads take every target; the rest take visemes and blinks.
+- The tear line is a thin forward mesh along the lower lid with a sharp highlight, part of the
+  eye variant.
+
+Leans on a vertex stage that reads a buffer of deltas by vertex number, which one head in the alley did
+through bgpu v0.1.3. glTF carries the targets.
+
+## 5. The ray-traced tier
+
+- **Ray queries in compute passes**, never hit-shader pipelines. Metal cannot combine mesh shading
+  with ray tracing in one render pipeline, and queries are the only form that maps to all three back ends.
+- Not built. In order of what they give for their cost: shadows, ambient occlusion, reflections, and
+  global illumination last.
+- **Characters**: shipped games leave skinned characters out of the tree or trace proxies. So static
+  geometry comes from low LODs and characters are their capsules; refitting a reduced skinned LOD for a
+  hero character must be measured before it is relied on.
+- **At 60 on the M3 Air, for one carried lamp at most** (D-153). In a trial through WGSL and bgpu it took 1.45 ms with a wet floor: its shadow by its map, and
+  the later bounces, contact dark and wet floors by rays ([chapter 18](18-light.md), section 5). The base must still look finished without it, and traced light
+  for a whole scene of lamps is for stronger GPUs: on consoles, ray-traced diffuse light alone costs 3 to 7 ms.
+- A few large trees beat many small ones; build trees in
+  small bites; on Metal, wait between building object trees and the top tree.
+
+## 6. The baker (D-111)
+
+Not built. Our own, on the GPU, sharing its tracing kernel with the ray-traced tier.
+
+In dependency order:
+
+1. **Lightmap UVs**: charts, texel density per instance, global packing. Baku can unwrap in
+   Blender for the first room; a Blood packer follows.
+2. **Texel samples**: rasterise UV space to world positions and normals; detect texels that see back faces; dilate.
+3. **Integrator**: hemisphere path tracing with next-event estimation, stopping per texel on variance.
+4. **Filter**: chart-aware, written in Blood. (Bloodshot can use an external denoiser; the baker does not link one.)
+5. **Seam stitching** by least squares, as in The Last of Us.
+6. **Encoding** into block-compressed HDR.
+7. **Probes**: placement by rule and by hand, SH with de-ringing, the occlusion cube.
+8. **Incremental**: re-bake only charts whose inputs changed; a progressive preview.
+
+A level section is a few megapixels of lightmap. On a GPU that is minutes.
+
+**Bloodshot is the ground truth** for shape, camera and colour; **for light our own reference is** (D-150, chapter 18, section 3), for the reasons in the table below. It is a separate path tracer with separate code, so agreement
+means something. `judge` is to render the same scene, camera and moment in both and return the
+difference. The baker is to be checked the same way: baked room against path-traced room.
+
+**What Bloodshot can be a reference for** (version 0.1.1 as installed, December 2026):
+
+| Of the scene | What a run showed |
+|---|---|
+| Geometry | The same, dot for dot: no dot away from an edge differs in which thing it shows; depth agrees to 2 cm. A thing 5 cm out or a camera 1 degree out is caught |
+| Camera | The same, when it looks level or down, upright, through a lens of 36 degrees. The viewer has an orbit, not a camera of ours; no other lens, no looking up, no roll |
+| Base colour, roughness, glow | The same, read back from Bloodshot's AOVs |
+| Light | **One kind only.** Lights written into the file are ignored and nothing the program names sets one. A glowing thing of 25 cm or more in a closed room lights it, at 1,024 samples (54 s a picture on an Apple M4). So where light comes from can be compared (shadow place, lit side), in a closed room lit by large glowing things |
+| Brightness | Not compared |
+| A sun, a spot, a sky, the outdoors | Not at all, this way |
+| Fog | None, this way (section 14) |
+| The same picture twice | Bloodshot's picture came out the same bytes on the M3 and the M4 |
+
+So a baker can be checked against it for a closed room lit by glowing panels of 25 cm or more, and for
+nothing lit by a sun, a spot or a small flame. Comparisons are made in linear light from its AOVs:
+Bloodshot's own picture is graded by a curve that is not ours.
+
+## 7. No hitches (D-110)
+
+Shader compilation while playing is a defect, not a setting.
+
+- The pipeline list is an **output of cooking**, derived from materials × passes × vertex layouts.
+  It is never discovered by playing.
+- Each chunk's pack names its pipelines, and they are ready before the chunk is.
+- On Metal the cook writes two things for each GPU family: the shader libraries, compiled
+  ahead by Apple's `metal`, and a binary archive of the pipelines. Each has a hash in the cooked
+  list, which the engine checks before Metal sees the file. Measured: 208 pipelines take 3.6 s to create cold with nothing ahead,
+  2.8 s with the archive alone (three quarters of the time is Metal compiling shader source),
+  and 30 ms with both, nothing compiled. A damaged archive is read by Metal without a word, hence
+  the hash.
+- bgpu v0.1.3 can take neither ([bgpu#10](https://github.com/Joseluk/bgpu/issues/10) asks for it). Until it can, the whole list is compiled at load on every core,
+  behind the loading screen: 1.6 to 3.7 s for those 208. That is a bounded compile at load, not a
+  compile while playing. On Vulkan and Direct3D 12 the same list drives the same bounded compile.
+- A pipeline miss in a shipping build is counted and reported by `trace`, and `lint` fails if the
+  cooked list and the archive differ.
+
+## 8. Shaders (D-109)
+
+WGSL, compiled by bnaga to Metal, HLSL and SPIR-V. Structs shared with Blood are generated by the `abi` derive, so a layout is never numbered by hand: a layout fault shows only as a wrong picture.
+
+Shaders are text in the repository.
+
+### What building the frame taught (`pkg/gfx`)
+
+- MetalFX wants the **negative** of the jitter. As written the error against a still of many samples was 3.20; with one axis or the other turned, 3.78 and 4.92.
+- **A `cut` starts the jitter and the noise again**, or two pictures of one moment differ.
+- A surface nearly edge-on to a lamp shadows itself unless it is moved along its normal by more the more it is turned.
+- A check that a part is drawn must compare it with a plain repeat of the same picture. Before that `frame.sh` said GREEN with shadows, fog, mirrors, rain or glass missing.
+- On Metal a bind group with fewer buffers than the one before it can trap in bgpu v0.1.3 ([bgpu#11](https://github.com/Joseluk/bgpu/issues/11)); the shaders step round it.
+
+## 9. Lessons
+
+- One `discard` in a full-screen shader cost 2.9 of 5.6 ms on an M3, because hidden surfaces
+  could no longer be skipped. Cut the mesh instead.
+- One struct carries all sizes, and tests run at two scales.
+- Judge every effect from the front, the side, behind, and in motion.
+- Blend whatever switches at a threshold, or it pops.
+- An upscaler does not average noise on things that move.
+- A paced game hides its cost: at a steady 60 the chip slows its clock. Compare at full clock;
+  judge smoothness by late frames.
+- Set the triangle budget in the recipe, before the place is built.
+
+## 10. What was measured first
+
+| Question | Answer |
+|---|---|
+| Deferred against forward+ with the same content, warm | Deferred in two passes is 0.3 ms faster; one pass cannot be written through bgpu |
+| MetalFX temporal upscale to 2560×1664 | 2.5 ms without jitter, 2.9 with it |
+| Do ray queries run through bgpu's Metal back end? | Yes: 660 to 800 million rays a second, cool, against a static scene. A skinned refit was not measured |
+| How big is a pipeline archive, and how fast is it read? | 208 pipelines made by rule give an archive of 2.2 MB and libraries of 0.3 MB, read in 6 to 11 ms and 2 to 4 ms. A game's own count is not known |
+
+## 11. Lights the bake does not hold (D-130)
+
+*Moving spots with shadows are built. The flicker over a bake is not, since there is no bake.*
+
+At night there is no sun, many lamps that can be baked, and a few lights that move.
+
+| Kind | Where its light is | Shadow |
+|---|---|---|
+| A baked lamp (kerosene, sodium) | In the lightmaps and probes | Baked |
+| Its flicker | A small unshadowed clustered light at the lamp and an emissive scale, on one curve. The bake holds the steady part: one dominant direction per texel cannot flicker | None |
+| A moving spot (flashlight, searchlight, beacon) | Clustered: deferred, forward and fog | At most N at once |
+
+- A light part says `shadow: Never` or `shadow: Wanted(priority)`.
+- Presentation gives a shadow map to at most **N = 3** `Wanted` spots, by priority, then by size on
+  screen. N is a budget in `gfx`. Three spots took 1.29 to 1.76 ms of the 1.8 in the alley.
+- A shadow fades in and out over about ten frames. Nothing switches in one frame (section 9).
+- A spot's map is 1024² and is redrawn only when the light, or something in its cone, moved. With
+  no sun, the 1.8 ms shadow line pays for the spots. In a level with a sun they share it and N falls.
+- `lint` is to fail a chunk in which more than N lights of the top priority can be seen from one place,
+  and to say where.
+- A spot without a shadow must still not shine through a wall: its reach is cut by one physics ray
+  (section 14).
+- The choice of which spots get maps is presentation. It reads the snapshot and may differ between
+  runs. What an enemy sees is never taken from it.
+- None of this can be judged against Bloodshot as installed: it takes no spot, and a flame is taken only as
+  a glow that lights by chance hits, too dark when small (section 6).
+
+The far view is low LODs in a chunk's pack behind fog. There is no sky system: at night the sky is the
+fog's colour.
+
+## 12. Reflections
+
+One pass, the 0.9 ms line of section 2. The screen-space rays are built; the probes are not.
+
+- Screen-space rays at half resolution against this frame's depth and normals, taking colour from
+  last frame's lit picture, reprojected. Where a ray leaves the screen, or the surface is rough,
+  the nearest reflection probes answer instead. A `Cut` event clears the history (chapter 14,
+  section 6).
+- **Wet changes the load.** Wetness lowers roughness nearly everywhere, so most pixels ask for a
+  ray. Rays are cast only below a roughness threshold and within a distance; beyond, probes alone.
+  That threshold is the first thing to turn when the pass is over its line.
+- Forward surfaces that write the G-buffer (eyes, world type) are seen in reflections.
+  Transparents drawn after this pass (rain, mist) are not.
+
+## 13. Water (D-128)
+
+*The simulation's half is built, the drawing is not.*
+
+The simulation holds the water; presentation draws it. The part is in chapter 12, section 8.
+
+- **What presentation is given.** In the frame value: each `WaterVolume`'s box and level,
+  interpolated between snapshots like everything else.
+- **Drawing.** The top of a volume is one forward surface, drawn after opaque lighting and
+  reflections and before other transparents. Per pixel: absorption by the depth of water behind it;
+  refraction from a copy of the lit opaque picture, offset by the normal; reflection from section
+  12 and the probes; two scrolling normal layers, wind and rain.
+- **The copy** is a cost that no line of section 2 holds: about 0.3 ms. It is made only while a
+  volume is in view.
+- **Wake rings are presentation.** Presentation sees in the snapshot where a walker stands in a
+  volume and how fast it moves. It keeps a fixed pool of 32 rings (place, first frame, strength)
+  and adds each ring's normal in the water's shader by formula. There is no simulated height texture.
+- **Bloodshot** is given a flat dielectric with absorption at the same level; ripples are frozen. It was given a pane of glass (transmission 1, index 1.5): taken, and the noisiest part of the
+  picture at 256 samples. What is behind glass is not in its id and depth pictures, so `judge`
+  cannot compare geometry under water. Absorption was not tried.
+
+Leans on reading the opaque depth while drawing against it (a read-only depth attachment, or a copy
+of depth). The alley did it through bgpu v0.1.3 with a copy. Left open: a camera under the surface, caustics, shore foam.
+
+## 14. Fog (D-129)
+
+*Built in `pkg/gfx`, without the physics ray for unshadowed spots.*
+
+- **Measure along the ray, not along the camera's axis.** A cell's length is the true length of its ray; with depth alone the fog was about 40 per cent too thin at the picture's corners.
+- **A grid of cells in view space**, about 160×104×64, filled by a
+  compute pass: density from placed fog volumes and a chunk default, light from the shared
+  clusters, ambient from the probes on a coarser grid. It is blended with last frame's grid; a
+  `Cut` clears it.
+- **A shadowed spot** samples its shadow map in each cell. Its cone has edges and things inside it
+  throw shafts.
+- **An unshadowed spot** lights cells only as far as its `reach`: one physics ray along its axis,
+  cast by the simulation (chapter 12, section 6) and carried in the snapshot. The cone stops at the
+  wall. It is coarse: the edge of a beam can still cross a thin corner.
+- A second compute pass sums the grid from the camera outward. Deferred lighting and every forward
+  and transparent surface apply it with one lookup.
+- A fast-turning light smears in a blended grid. A light part may say `fast`, which lowers the
+  blend in the cells it lights.
+- **Bloodshot** 0.1.1 gives no fog through the installed program, so a fogged scene is compared with fog off
+  in both renderers.
+
+## 15. Transparents: rain, particles, glass, the surge (D-131, D-132)
+
+*Rain, splashes and glass are built in `pkg/gfx`. Mist, foam and the surge were measured with stand-ins, in
+short runs, and are not built.*
+
+Order: water (section 13) and the surge with its foam, in a pass that writes depth, after a copy of
+the opaque depth; then, in a second pass that this depth hides, glass, particles and rain.
+**As built** glass and particles are one pass, glass first and writing depth. So **rain behind a pane is not drawn**, and it shows when a pane is near.
+Two ways to mend it: rain first where a pane covers it, or panes without depth. (Drawn in one pass without
+depth, mist and rain behind a wave showed through it.) Each applies fog by one lookup. None uses `discard` (section 9): shapes are cut meshes.
+
+- **Particles are presentation.** Fixed pools declared per chunk, nothing allocated while playing,
+  seeded from the frame count and never from the world's generator. The simulation sends only
+  events in the snapshot ("a splash here, this strong"). Nothing in the simulation reads a particle.
+- **Far rain.** Two or three sheets of streaks fixed to the camera, scrolled, lit by ambient and
+  by the fog grid, so that rain flashes inside a beam. `pkg/gfx` has these and drops fixed in the world.
+  Drops fixed in the world read as rain in stills of a fast turn, and sheets fixed to the camera read as
+  scratches on a lens, so the world's drops are what is used. Nobody has yet watched them move.
+- **Near rain.** Splash sprites from a pool on up-facing surfaces near the camera.
+- **Glass.** Forward, refracting, with the streaks of section 4.
+- **Mist and foam.** Soft sprites and scrolling layers. Four sheets of mist over 55 per cent
+  of the picture cost 0.2 ms. A half-size buffer joined by a depth-aware upsample saved nothing
+  there, so it is not built until a dearer mist is measured to need it. What does save is giving a
+  particle pool a weight that a sequence can bring down while something large fills the picture:
+  blended, never switched, or it pops.
+- **The surge front** is an animated-vertex mesh: positions and normals for each frame of a clip,
+  quantised, blended between frames, played by a sequence's time read from the snapshot. Its foam
+  is scrolling layers on that mesh. It is authored offline in Blender through Baku (ba 0.7.5 has
+  `bake.physics` with a fluid solver) and cooked by a new step (chapter 14, section 3). The level
+  it raises and the debris it carries are simulation (chapter 12, section 8).
+
+The vertex stage was shown reading its frames from a buffer through bgpu v0.1.3: 100,000 triangles,
+24.8 MB for 4 s. The front costs 0.83 to 0.91 ms, most of it not overdraw; fewer triangles with
+distance and doing without the depth copy are the two things to try. Not shown: that a fluid bake
+gives one fixed grid of points through a whole clip, which this format needs.
+
+## 16. Type and UI (D-139)
+
+*Not built.*
+
+- **No font system at run time.** A line of type is an asset. Baku sets it in Blender from a font
+  file and exports a mesh, or a distance-field texture for a quad, with its recipe (chapter 14).
+- **World type** (words that stand in the scene): forward surfaces on a locator, drawn with the forward
+  hero pass, so they write the G-buffer, take fog and are seen in reflections.
+- **Screen type** (a title, prompt glyphs): quads in "UI and composite", after the upscale, at the
+  output's size. A fade is a parameter.
+- Left open: text that changes at run time (numbers, subtitles, other languages).
+
+## 17. The frame in weather, and presentation's own budgets (D-142)
+
+*The first table was measured with stand-ins; the second is still estimates.*
+
+What each part of the weather draws on:
+
+| Thing | Line of section 2 | Asked beyond the line (estimate) |
+|---|---|---|
+| Wet surfaces | G-buffer | none |
+| Three spot shadows | Shadows | none without a sun |
+| Rays on wet ground and water | Reflections | none: 0.27 to 0.44 ms of the 0.9 |
+| The copy for refraction | none | 0.2 ms (0.12 to 0.24) |
+| Cones in fog | Volumetric fog | none: 0.44 to 0.55 ms of the 0.9, all seven lamps asked in every cell |
+| Rain, mist, foam, the surge | Transparents and particles | rain and splashes none (0.2 ms); with a surge filling the picture 0.65 ms, or 0.45 with the mist brought down (1.35 and 1.15 ms in all, short runs) |
+| Morph heads | Skin scattering, hair, eyes | small |
+| Skinned figures | G-buffer and Shadows | none: six figures with one morph head 0.7 ms in all |
+
+Added up at the worst moment, the surge in view, what is still asked beyond the lines is the copy and the
+surge: 0.65 to 0.85 ms of the 1.1 of headroom section 2 has. No surge has been measured at minute twenty. If
+a real scene runs short, the output's size gives most back: it touches 4.2 ms of the frame. A third shadowed
+spot gives 0.45 to 0.6, and fog depth, ray distance and particle size 0.5 or less each.
+
+Presentation's share of the CPU and of memory. The tick's table and the whole memory table are in chapter 10, section 12.
+
+| Budget | Estimate | Measured |
+|---|---|---|
+| Interpolation, IK, faces, culling, command encoding: wall time on the performance cores | 3 ms a frame | no |
+| Render targets and history | 0.4 GB | the alley: 95 MB, summed from sizes |
+| Shadow maps | 0.2 GB | the alley's three maps: 12 MB |
+| Fog grids | 0.05 GB | the alley's grid: 25 MB |
+
+## 18. Sources
+
+- Iwanicki, "Lighting Technology of The Last of Us", SIGGRAPH 2013.
+- Doghramachi, "Lighting Technology of The Last of Us Part II"; Saraswat, "Low-Level Optimizations"; Kovalovs, "Volumetric Effects"; Brinck and Tang, "The Technical Art", all of The Last of Us Part II, SIGGRAPH 2020.
+- El Garawany, "Deferred Lighting in Uncharted 4", and Xu, "Temporal Antialiasing in Uncharted 4", SIGGRAPH 2016.
+- McAuley, "Rendering God of War Ragnarök", GDC 2023.
+- O'Donnell, "Precomputed Global Illumination in Frostbite", GDC 2018.
+- Ubisoft, "Raytracing the world of Assassin's Creed Shadows", SIGGRAPH 2025.
+- Apple's sessions on Metal, MetalFX and ray tracing, WWDC 2019 to 2026.

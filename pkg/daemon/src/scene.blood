@@ -1,0 +1,1344 @@
+/// A session's world: a level loaded by name, the tape of everything that has happened to it,
+/// the snapshots that let it go back, and the names of what it holds. Everything here is
+/// between ticks and reads no clock, no random source, no file and no thread: what a tape
+/// says is all that a replay needs.
+///
+/// An edit (`move`, `push`) is done to the world at once and waits to be written into the
+/// tape with the next tick stepped, as that tick's edits. A replay applies them at the start
+/// of that tick, which is the same moment.
+///
+/// A world may stand behind the end of its tape (after `rewind`, or `tape-run --until`).
+/// A `step` from there replays what the tape holds. An edit, an input, or `--fresh` starts
+/// another future: the tape is cut at the world's tick first.
+namespace daemon
+
+/// The most ticks one `step` takes: ten minutes of the world.
+pub const STEP_MOST: u64 = 36000
+
+/// A snapshot is kept every this many ticks, and this many of them: the last 32 seconds are
+/// reached by a snapshot and a short replay; anything older by a replay from the start.
+priv const SNAP_EVERY: u64 = 60
+priv const SNAP_KEEP: u64 = 32
+
+/// `step` names a thing as moved when it ends further than this from where it began, in metres.
+pub const MOVED_MORE_THAN: f32 = 0.01
+
+/// The most hashes one `tape-run` reports; the last tick's hash is always there.
+pub const HASH_ROWS_MOST: u64 = 400
+
+/// The codes of the world's commands.
+@derive(Copy, Eq, std.Variants)
+pub enum Not {
+    NoWorld,
+    NoLevel,
+    WorldKept,
+    NoThing,
+    EditRefused,
+    CannotPush,
+    NoSuchTick,
+    SimStopped,
+    HashDiffers,
+    NotATape,
+    OtherLevel,
+    OutsideProject,
+    FileFailed,
+    BadView,
+    LookFailed,
+    NoGame,
+    GameRefused,
+    ImageMissing,
+}
+
+pub fn Not.code(n: daemon.Not) -> str {
+    match n {
+        .NoWorld => "no_world",
+        .NoLevel => "no_level",
+        .WorldKept => "world_kept",
+        .NoThing => "no_thing",
+        .EditRefused => "edit_refused",
+        .CannotPush => "cannot_push",
+        .NoSuchTick => "no_such_tick",
+        .SimStopped => "sim_stopped",
+        .HashDiffers => "hash_differs",
+        .NotATape => "not_a_tape",
+        .OtherLevel => "other_level",
+        .OutsideProject => "outside_project",
+        .FileFailed => "file_failed",
+        .BadView => "bad_view",
+        .LookFailed => "look_failed",
+        .NoGame => "no_game",
+        .GameRefused => "game_refused",
+        .ImageMissing => "image_missing",
+    }
+}
+
+priv fn not(n: daemon.Not, what: str, next: str) -> cmd.Refusal {
+    cmd.Refusal { code: n.code(), what: what.clone(), next: next.clone(), retry: false }
+}
+
+// ---- the one place for each thing that will move
+
+/// The game half of a world that has no image: none. A world with an image has a
+/// `play.Session` instead, and every tick, snapshot, restore and rewind of either kind goes
+/// through the six functions below and nowhere else.
+priv fn no_game() -> sim.Game { sim.Game.none() }
+
+/// Which of the scene's own snapshots a helper fills or reads.
+@derive(Copy, Eq)
+priv enum Slot { Scratch, BeforeEdits, Trial }
+
+/// Both halves as they are, into one of the scene's snapshots.
+priv fn pack(mut s: daemon.Scene, slot: Slot) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() {
+        let game = no_game()
+        try {
+            match slot {
+                .Scratch => s.world.snapshot(game, mut s.scratch)?,
+                .BeforeEdits => s.world.snapshot(game, mut s.before_edits)?,
+                .Trial => s.world.snapshot(game, mut s.trial)?,
+            }
+        } catch { _ => fail stopped("the world's state could not be read at tick ${s.world.tick}: a number in it is not finite, or the physics refused") }
+        return
+    }
+    match slot {
+        .Scratch => Stage.pack(s.sessions[0], mut s.world, mut s.scratch)?,
+        .BeforeEdits => Stage.pack(s.sessions[0], mut s.world, mut s.before_edits)?,
+        .Trial => Stage.pack(s.sessions[0], mut s.world, mut s.trial)?,
+    }
+}
+
+/// Both halves as one of the scene's snapshots holds them.
+priv fn unpack(mut s: daemon.Scene, slot: Slot) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() {
+        let game = no_game()
+        try {
+            match slot {
+                .Scratch => s.world.restore(game, s.scratch)?,
+                .BeforeEdits => s.world.restore(game, s.before_edits)?,
+                .Trial => s.world.restore(game, s.trial)?,
+            }
+        } catch { _ => fail stopped("the world could not be put back as it was") }
+        return
+    }
+    match slot {
+        .Scratch => Stage.unpack(s.sessions[0], mut s.world, s.scratch)?,
+        .BeforeEdits => Stage.unpack(s.sessions[0], mut s.world, s.before_edits)?,
+        .Trial => Stage.unpack(s.sessions[0], mut s.world, s.trial)?,
+    }
+}
+
+/// Makes the image that the tape names for the world's tick the one that runs: the one that
+/// computes the next tick. A replay calls this before every tick, so each stretch of a tape
+/// runs on the image it ran on the first time.
+priv fn settle_image(mut s: daemon.Scene) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() { return }
+    let .Some(want) = world.image_for(s.images.view_of(), s.world.tick) else { return }
+    if s.sessions[0].id() == want { return }
+    let receipt = Stage.take(mut s.sessions[0], want)
+    if receipt.outcome is .Refused { why, .. } {
+        fail not(.ImageMissing, "the tape says the game's image $want runs from tick ${s.world.tick}, and it could not be taken: ${live.one_line(why)}", "put the game's sources back as they were for $want and swap in another session, which builds and keeps it; then run the tape again")
+    }
+}
+
+/// One tick of both halves, by the tape's record or a new one.
+priv fn tick_both(mut s: daemon.Scene, record: sim.Record) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() {
+        try { sim.step(mut s.world, no_game(), record)? } catch { _ => fail stopped("the physics refused the tick") }
+        return
+    }
+    Stage.step(s.sessions[0], mut s.world, record)?
+}
+
+/// Keeps a snapshot for `rewind` when the tick is one of those kept.
+priv fn note(mut s: daemon.Scene) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() {
+        try { s.rewind.note(mut s.world, no_game())? } catch { _ => fail stopped("the world's state could not be read at tick ${s.world.tick}") }
+        return
+    }
+    Stage.note(mut s.replays[0], s.sessions[0], mut s.world)?
+}
+
+/// Both halves as they were after `to`, from the last snapshot at or before it and a replay
+/// from there. Each tick replayed runs on the image the tape names for it, and the snapshot
+/// is read by the image that wrote it. Fails when no snapshot kept is that old.
+priv fn seek(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() {
+        try { s.rewind.seek(mut s.world, no_game(), s.tape, to)? } catch { _ => fail stopped("no snapshot kept reaches tick $to") }
+        return
+    }
+    if to < s.world.tick {
+        let .Some(from) = s.replays[0].from(to) else { fail stopped("no snapshot kept reaches tick $to") }
+        // The snapshot after tick `from` was written by the image that computed that tick.
+        let wrote = world.image_for(s.images.view_of(), if from == 0 { 0 } else { from - 1 })
+        if wrote is .Some(id) {
+            if s.sessions[0].id() != id {
+                let receipt = Stage.take(mut s.sessions[0], id)
+                if receipt.outcome is .Refused { why, .. } { fail stopped("the image $id of tick $from could not be taken again: ${live.one_line(why)}") }
+            }
+        }
+        Stage.seek(mut s.replays[0], s.sessions[0], mut s.world, s.tape, from)?
+    }
+    while s.world.tick < to {
+        settle_image(mut s)?
+        Stage.step(s.sessions[0], mut s.world, s.tape.at(s.world.tick))?
+        Stage.note(mut s.replays[0], s.sessions[0], mut s.world)?
+    }
+}
+
+/// `Vec3` lives in `phys` today and moves to `core`. This package spells it here, in
+/// `Triple.vec` and in the three readers below; Blood 0.0.24 has no alias to hide it behind.
+priv fn at_of(v: phys.Vec3) -> daemon.At {
+    daemon.At { x: shown(v.x), y: shown(v.y), z: shown(v.z) }
+}
+
+priv fn turn_of(q: phys.Quat) -> daemon.Turn {
+    daemon.Turn { x: shown(q.x), y: shown(q.y), z: shown(q.z), w: shown(q.w) }
+}
+
+priv fn apart(a: phys.Vec3, b: phys.Vec3) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    core.maths.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// A number of the world as a receipt shows it: to four decimals. The world keeps the rest.
+priv fn shown(x: f32) -> f64 {
+    let scaled = x.to_f64() * 10000.0
+    let whole = (if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }).to_i64()
+    whole.to_f64() / 10000.0
+}
+
+/// A hash as every receipt writes it: sixteen hex digits.
+pub fn hash_text(h: u64) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, h, 16)
+    out
+}
+
+// ---- what the commands answer with
+
+/// A place or a direction in the world, in metres along each axis. y is up.
+@derive(std.Json, std.JsonSchema, Copy, Eq)
+pub struct At {
+    /// Along x.
+    pub x: f64,
+    /// Along y, which is up.
+    pub y: f64,
+    /// Along z.
+    pub z: f64,
+}
+
+/// A rotation as a unit quaternion.
+@derive(std.Json, std.JsonSchema, Copy, Eq)
+pub struct Turn {
+    /// The quaternion's x.
+    pub x: f64,
+    /// The quaternion's y.
+    pub y: f64,
+    /// The quaternion's z.
+    pub z: f64,
+    /// The quaternion's w; 1 with x, y and z at 0 is no rotation.
+    pub w: f64,
+}
+
+/// One thing of the world, in a list.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct ThingRow {
+    /// Its name, as `show`, `move` and `push` take it.
+    pub name: str,
+    /// What it is: `fixed body`, `dynamic body`, `kinematic body`, `walker` or `walker, the player`.
+    pub kind: str,
+    /// Where it is.
+    pub at: daemon.At,
+    /// Whether the physics is moving it; a body at rest sleeps.
+    pub awake: bool,
+}
+
+/// The things of the session's world, by name.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Listing {
+    /// The level the world was loaded from.
+    pub level: str,
+    /// The tick the world was read at.
+    pub tick: u64,
+    /// The level's things in the order of the names, then the bodies the game made, oldest first: 40 of them at most.
+    pub things: Vec<daemon.ThingRow>,
+    /// The bodies the game made while the world ran, counted. Null when it never made one.
+    pub made: Option<daemon.MadeHere>,
+}
+
+/// One thing of the world, in full.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Shown {
+    /// Its name.
+    pub name: str,
+    /// What it is: `fixed body`, `dynamic body`, `kinematic body`, `walker` or `walker, the player`.
+    pub kind: str,
+    /// Where it is, in metres.
+    pub position: daemon.At,
+    /// How it is turned. A walker is turned about y by the way it faces.
+    pub rotation: daemon.Turn,
+    /// How fast the physics says it moves, in metres per second. A body held up by a walker reads one tick of gravity here (y about -0.1667) while its position stays: the walker takes that fall back every tick. To know whether a thing moves, compare its position across a step.
+    pub velocity: daemon.At,
+    /// Whether the physics is moving it; a body at rest sleeps.
+    pub awake: bool,
+    /// For a body the game made while the world ran: which of its systems, and in which tick. Null for a thing of the level.
+    pub made_by: Option<str>,
+    /// The tick the world was read at.
+    pub tick: u64,
+    /// How many times `move` or `push` has changed it in this session.
+    pub revision: u64,
+    /// Edits done to the world that the next `step` writes into the tape.
+    pub waiting_edits: u64,
+    /// What the game did to this thing in the ticks of the last `step`. Null when no step was made since the world was loaded, made again by a new daemon, or taken back.
+    pub last_step: Option<daemon.LastStep>,
+}
+
+/// What `load` made.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Loaded {
+    /// The level.
+    pub level: str,
+    /// How many named things the world holds.
+    pub things: u64,
+    /// How many of them are bodies.
+    pub bodies: u64,
+    /// How many of them are walkers.
+    pub walkers: u64,
+    /// The walker that `step --walk forward` moves; empty when the level has no player.
+    pub player: str,
+    /// The world's tick: 0.
+    pub tick: u64,
+    /// The hash of the world's state at tick 0. It is the same on every machine.
+    pub hash: str,
+    /// Ticks of an earlier world in this session that `--replace` dropped.
+    pub dropped_ticks: u64,
+    /// How many worlds this session has held, this one included.
+    pub worlds: u64,
+    /// The id of the game's image that runs in this world: a hash of the project's game sources. Null when the project has no game, or was told to leave it out, and the world then has no game half.
+    pub image: Option<str>,
+    /// The game that runs in this world and its systems, or why none does.
+    pub game: daemon.GameHere,
+}
+
+/// What `move` or `push` did to one thing.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Edited {
+    /// The thing.
+    pub thing: str,
+    /// `move` or `push`.
+    pub edit: str,
+    /// For `move`, where it was; for `push`, how fast it moved, in metres per second.
+    pub from: daemon.At,
+    /// For `move`, where it is now; for `push`, how fast it moves now.
+    pub to: daemon.At,
+    /// The world's tick. The edit is written into the tape as an edit of the next tick stepped.
+    pub tick: u64,
+    /// Edits now waiting for the next `step`, this one included. A body that was woken counts two.
+    pub waiting_edits: u64,
+    /// For `move`: true when the body was asleep and this woke it, so that it does not stay where it was put, hanging; the tape holds the waking as an edit of its own, a push of nothing. False when the body was awake already, as every body is at tick 0, and for `push`.
+    pub was_asleep: bool,
+    /// Ticks cut off the end of the tape because the world stood behind it and this edit starts another future.
+    pub dropped_ticks: u64,
+}
+
+/// One thing that `step` found somewhere else.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Moved {
+    /// The thing.
+    pub name: str,
+    /// Where it was before the first tick.
+    pub from: daemon.At,
+    /// Where it is after the last.
+    pub to: daemon.At,
+    /// How far apart the two are, in metres.
+    pub distance_m: f64,
+    /// The systems of the game that did something to it in these ticks; physics may have moved it as well. Empty: nothing from the game touched it.
+    pub game: Vec<str>,
+}
+
+/// What `step` did.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Stepped {
+    /// The tick before.
+    pub from_tick: u64,
+    /// The tick after.
+    pub to_tick: u64,
+    /// The hash of the world's state after the last tick.
+    pub hash: str,
+    /// How many of the ticks were replayed from the tape, because the world stood behind its end.
+    pub replayed: u64,
+    /// How many edits were written into the tape with the first new tick.
+    pub edits_recorded: u64,
+    /// Ticks cut off the end of the tape first, because an edit, an input or `--fresh` started another future.
+    pub dropped_ticks: u64,
+    /// Whether the hash is the one first reported at this tick: true when a command had reported one there and this is the same, as after a rewind and a replay; false when it differs, a fault in the engine; null when no command had reported a hash at this tick before.
+    pub same_as_first: Option<bool>,
+    /// The named things that ended more than a centimetre from where they began, by name. A thing that moved less, or went away and came back, is not listed, and neither is a body that was made in these ticks.
+    pub moved: Vec<daemon.Moved>,
+    /// The bodies the game made and took away in these ticks, counted. Null when it never made one in this world.
+    pub made: Option<daemon.MadeStep>,
+    /// What the game did to the world in these ticks: each system's total, then the things it did most to.
+    pub game: daemon.GameDid,
+    /// Bodies the physics is still moving: the ones not asleep. A walker is no body of this count; `list` shows a walker as awake always.
+    pub awake: u64,
+}
+
+/// What `rewind` did.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Rewound {
+    /// The tick before.
+    pub from_tick: u64,
+    /// The tick the world is at now.
+    pub to_tick: u64,
+    /// The hash of the world's state now.
+    pub hash: str,
+    /// The hash a command first reported at this tick; null when none had. When it is there it equals `hash`: a rewind that comes to another state is refused.
+    pub first_seen: Option<str>,
+    /// How it got there: from a snapshot and a short replay, or by a replay from tick 0.
+    pub how: str,
+    /// Edits that were waiting for a `step` and were taken back.
+    pub dropped_edits: u64,
+    /// The tick the tape ends at. `step` replays from here to there unless told otherwise.
+    pub tape_ticks: u64,
+}
+
+/// A tape as `tape-save` wrote it.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct TapeOut {
+    /// The whole path of the file.
+    pub path: str,
+    /// Its size in bytes.
+    pub bytes: u64,
+    /// The level it was recorded on. It runs on no other.
+    pub level: str,
+    /// How many ticks it holds.
+    pub ticks: u64,
+    /// How many edits it holds.
+    pub edits: u64,
+    /// The hash of the tape itself.
+    pub tape_hash: str,
+    /// The world's tick when it was saved.
+    pub tick: u64,
+    /// The hash of the world's state at that tick. A replay to the same tick must report it.
+    pub hash: str,
+    /// Edits done and not yet stepped. They are NOT in the file.
+    pub waiting_edits: u64,
+}
+
+/// The state hash at one tick.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct HashAt {
+    /// The tick.
+    pub tick: u64,
+    /// The hash of the world's state after it.
+    pub hash: str,
+}
+
+/// What `tape-run` did.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Played {
+    /// The whole path of the file.
+    pub path: str,
+    /// The level the tape was recorded on, loaded again for this.
+    pub level: str,
+    /// How many ticks the tape holds.
+    pub ticks: u64,
+    /// How many edits it holds.
+    pub edits: u64,
+    /// The tick the world is at now.
+    pub to_tick: u64,
+    /// The hash of the world's state at that tick.
+    pub hash: str,
+    /// The hash at every `--every` ticks, in order, and at the last tick.
+    pub hashes: Vec<daemon.HashAt>,
+    /// How many hashes were left out because the list was full.
+    pub hashes_left_out: u64,
+    /// The tick the world stood at when the tape was saved; null when the tape does not say.
+    pub saved_at_tick: Option<u64>,
+    /// Whether the replay stood at that tick with the hash the tape was saved with. True when it did; null when the tape names no hash or the replay did not come to that tick. A replay that comes to another hash is refused, with both hashes.
+    pub same_as_saved: Option<bool>,
+    /// The id of the game's image that computes the next tick; null when the world has no game half.
+    pub image: Option<str>,
+    /// `runs`, or why no game acts on this world: a tape recorded without the game is played without it.
+    pub game: str,
+}
+
+/// What a session's world is, in one row.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct WorldRow {
+    /// The level; empty when no world is loaded.
+    pub level: str,
+    /// The world's tick.
+    pub tick: u64,
+    /// The tick the tape ends at.
+    pub tape_ticks: u64,
+    /// Edits done and waiting for the next `step`.
+    pub waiting_edits: u64,
+}
+
+/// What `probe` and `measure` read of a world besides the time.
+@derive(Copy, Eq)
+pub struct Sizes {
+    pub tick: u64,
+    pub snapshot_bytes: u64,
+    pub things: u64,
+    pub bodies: u64,
+    pub awake: u64,
+    pub walkers: u64,
+    pub hash: u64,
+}
+
+// ---- three numbers from outside
+
+/// Three numbers as `move --to` and `push --by` take them. Only `from_text` makes one, so
+/// whoever holds one holds three finite numbers of a sane size: what is not a number never
+/// reaches the world.
+@derive(Eq)
+pub struct Triple {
+    priv x: f32,
+    priv y: f32,
+    priv z: f32,
+    priv text: str,
+}
+
+/// How a triple is written, in one line: the help, the schema and the refusal say it.
+pub const TRIPLE_GRAMMAR: str = "three numbers X,Y,Z with commas and no spaces, each finite and within a million either way: 1.5,0.3,-2"
+
+pub fn Triple.from_text(text: str) -> Option<daemon.Triple> {
+    if text.len() > 96 { return .None }
+    let parts = text.split(",")
+    if parts.len() != 3 { return .None }
+    let got: Vec<f32> = []
+    for p in parts {
+        if p.is_empty() { return .None }
+        // Digits, a sign, a point and an exponent: `nan` and `inf` are not numbers here.
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if !((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46 || c == 69 || c == 101) { return .None }
+        }
+        let x = try { std.num.parse_f64(p)? } catch { std.Malformed { .. } => return .None }
+        if !std.f64.is_finite(x) || x > 1000000.0 || x < -1000000.0 { return .None }
+        let small = x.to_f32()
+        if !std.f32.is_finite(small) { return .None }
+        got.push(small)
+    }
+    .Some(daemon.Triple { x: got[0], y: got[1], z: got[2], text: text.clone() })
+}
+
+pub fn Triple.to_text(t: daemon.Triple) -> str { t.text.clone() }
+
+pub fn Triple.vec(t: daemon.Triple) -> phys.Vec3 { phys.Vec3.new(t.x, t.y, t.z) }
+
+impl cmd.Arg for Triple {
+    fn kind() -> cmd.Kind { cmd.written("x,y,z", TRIPLE_GRAMMAR) }
+    fn from_value(v: cmd.Value) -> Option<Triple> { Triple.from_text(v.as_text()?) }
+    fn to_value(t: Triple) -> cmd.Value { cmd.Value.from_text(t.to_text()) }
+}
+
+/// The two edits a command can make.
+@derive(Copy, Eq)
+pub enum EditKind { Move, Push }
+
+// ---- the scene
+
+priv struct Mark {
+    tick: u64,
+    hash: u64,
+}
+
+/// One loaded world and everything that goes with it.
+pub struct Scene {
+    priv level: str,
+    priv world: sim.World,
+    priv names: world.Names,
+    priv tape: sim.Tape,
+    priv rewind: sim.Rewind,
+    /// Edits done to the world since the last tick, in order. The next new tick records them.
+    priv waiting: Vec<sim.Edit>,
+    /// The world as it was before the first waiting edit, so that they can be taken back.
+    priv before_edits: sim.Snapshot,
+    /// The state hash at tick 0: what a tape of this level is held against.
+    priv start: u64,
+    /// The hashes commands have reported, by tick. A world that comes back to a tick must match.
+    priv marks: Vec<Mark>,
+    priv scratch: sim.Snapshot,
+    /// The world as `trial_begin` found it.
+    priv trial: sim.Snapshot,
+    /// The game half: none or one. A list, as a seat's world is.
+    priv sessions: Vec<play.Session>,
+    /// The game half's own ring of snapshots, when there is a game half.
+    priv replays: Vec<play.Rewind>,
+    /// Which image of the game ran from which tick, in the order of the ticks. Empty with no game half.
+    priv images: Vec<world.ImageAt>,
+    /// Where the game's sources and kept images are.
+    priv plan: daemon.GamePlan,
+    /// What `hold` kept: none or one.
+    priv held: Vec<Held>,
+    /// What the game did in the last `step`: none or one. A report and no state.
+    priv last: Vec<LastTold>,
+}
+
+priv fn stopped(what: str) -> cmd.Refusal {
+    not(.SimStopped, what, "status, then `load gym --replace` if the world is of no more use; report it")
+}
+
+/// The hash of the world's state as it is now.
+priv fn hash_now(mut s: daemon.Scene) -> u64 needs { daemon.Stage } fails { cmd.Refusal } {
+    pack(mut s, .Scratch)?
+    s.scratch.hash()
+}
+
+priv fn mark(mut s: daemon.Scene, tick: u64, hash: u64) {
+    for m in mut s.marks {
+        if m.tick == tick {
+            m.hash = hash
+            return
+        }
+    }
+    s.marks.push(Mark { tick, hash })
+}
+
+priv fn marked(s: daemon.Scene, tick: u64) -> Option<u64> {
+    for m in s.marks {
+        if m.tick == tick { return .Some(m.hash) }
+    }
+    .None
+}
+
+/// Builds the level and stands at tick 0. The level's name is held against the grammar of
+/// level names before anything looks it up. `first` says the game half: `.None` for a world
+/// without one, `.Some("")` for the image of the plan's sources as they are now, `.Some(id)`
+/// for a kept image.
+priv fn built(level: str, plan: daemon.GamePlan, first: Option<str>) -> daemon.Scene needs { daemon.Stage } fails { cmd.Refusal } {
+    let known = std.text.join(world.levels(), ", ")
+    if !world.good_level(level) {
+        fail not(.NoLevel, "that is not written as a level's name is (a-z, 0-9 and -, starting with a letter); the levels are: $known", "load ${world.levels()[0]}")
+    }
+    let made = try { world.build(level)? } catch {
+        why => match why {
+            .NoLevel { .. } => fail not(.NoLevel, "no level is called `$level`; the levels are: $known", "load ${world.levels()[0]}"),
+            .Faulty { why: said, .. } => fail stopped("the level `$level` could not be built: $said"),
+        },
+    }
+    let moving = made.moving()
+    let world.Built { level: name, world: fresh, names } = move made
+    let s = daemon.Scene {
+        level: name, world: fresh, names, tape: sim.Tape.new(),
+        rewind: sim.Rewind.new(SNAP_EVERY, SNAP_KEEP), waiting: [], before_edits: sim.Snapshot.new(),
+        start: 0, marks: [], scratch: sim.Snapshot.new(), trial: sim.Snapshot.new(),
+        sessions: [], replays: [], images: [], plan: plan.clone(), held: [], last: [],
+    }
+    if first is .Some(id) {
+        let session = Stage.open(plan.setup(s.level, move moving), id)?
+        s.images.push(world.ImageAt { from_tick: 0, id: session.id() })
+        s.sessions.push(move session)
+        s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
+    }
+    note(mut s)?
+    s.start = hash_now(mut s)?
+    mark(mut s, 0, s.start)
+    s
+}
+
+/// A level at tick 0, with the game half of the project when the project has a game, unless it is to be
+/// left out. A world without it is one whose tape names no image, so a replay, a rewind, a tape and the next daemon keep it so.
+pub fn Scene.open(level: str, plan: daemon.GamePlan, without_game: bool) -> daemon.Scene needs { daemon.Stage } fails { cmd.Refusal } {
+    built(level, plan, if plan.has() && !without_game { .Some("") } else { .None })?
+}
+
+/// Gives the game half back, if there is one. Call before the scene is dropped.
+pub fn Scene.close(mut s: daemon.Scene) needs { daemon.Stage } {
+    loop {
+        let got: Option<play.Session> = try s.sessions.pop()
+        let .Some(session) = move got else { break }
+        Stage.shut(move session)
+    }
+    s.replays.clear()
+}
+
+/// The id of the game's image that computes the next tick; `.None` with no game half.
+pub fn Scene.image(s: daemon.Scene) -> Option<str> {
+    if s.sessions.is_empty() { return .None }
+    world.image_for(s.images.view_of(), s.world.tick)
+}
+
+pub fn Scene.level(s: daemon.Scene) -> str { s.level.clone() }
+
+pub fn Scene.tick(s: daemon.Scene) -> u64 { s.world.tick }
+
+pub fn Scene.tape_ticks(s: daemon.Scene) -> u64 { s.tape.len() }
+
+pub fn Scene.start_hash(s: daemon.Scene) -> u64 { s.start }
+
+/// Whether anything has happened to the world since it was loaded.
+pub fn Scene.touched(s: daemon.Scene) -> bool { s.world.tick > 0 || s.tape.len() > 0 || !s.waiting.is_empty() }
+
+pub fn Scene.row(s: daemon.Scene) -> daemon.WorldRow {
+    daemon.WorldRow { level: s.level.clone(), tick: s.world.tick, tape_ticks: s.tape.len(), waiting_edits: s.waiting.len() }
+}
+
+/// The frame the last tick wrote for presentation: where every walker and body is. A later
+/// `look` draws from this and from nothing else.
+pub fn Scene.frame(s: daemon.Scene) -> view sim.Frame { s.world.frame }
+
+priv struct Pose {
+    kind: str,
+    at: phys.Vec3,
+    turn: phys.Quat,
+    velocity: phys.Vec3,
+    awake: bool,
+}
+
+priv fn gone(name: str) -> cmd.Refusal {
+    stopped("`$name` is in the table of names and the world no longer holds it")
+}
+
+priv fn pose_of(s: daemon.Scene, row: world.Named) -> Pose fails { cmd.Refusal } {
+    match row.thing {
+        .Body { body } => try {
+            let kind = match s.world.physics.kind(body)? {
+                .Fixed => "fixed body",
+                .Kinematic => "kinematic body",
+                .Dynamic => "dynamic body",
+            }
+            Pose {
+                kind, at: s.world.physics.position(body)?, turn: s.world.physics.rotation(body)?,
+                velocity: s.world.physics.linear_velocity(body)?, awake: s.world.physics.is_awake(body)?,
+            }
+        } catch { _ => fail gone(row.name) },
+        .Walker { walker } => {
+            let w = try { s.world.walker(walker)? } catch { _ => fail gone(row.name) }
+            let player = s.world.has_player && s.world.player == walker
+            Pose {
+                kind: if player { "walker, the player" } else { "walker" },
+                at: w.mover.pos, turn: phys.Quat.about(phys.Vec3.new(0.0, 1.0, 0.0), w.facing),
+                velocity: w.mover.vel, awake: true,
+            }
+        },
+    }
+}
+
+pub fn Scene.things(s: daemon.Scene) -> daemon.Listing fails { cmd.Refusal } {
+    let rows: Vec<daemon.ThingRow> = []
+    let made = std.num.min(s.world.made.rows.len(), MADE_LISTED)
+    for row in all_things(s) {
+        if rows.len() == s.names.len() + made { break }
+        let p = pose_of(s, row)?
+        rows.push(daemon.ThingRow { name: row.name.clone(), kind: p.kind.clone(), at: at_of(p.at), awake: p.awake })
+    }
+    daemon.Listing { level: s.level.clone(), tick: s.world.tick, things: rows, made: made_here(s, made) }
+}
+
+/// The row of a name. A text that is not written as a name is refused before
+/// it is compared with anything, and is not repeated.
+priv fn find(s: daemon.Scene, name: str) -> world.Named fails { cmd.Refusal } {
+    if !world.good_name(name) {
+        fail not(.NoThing, "that is not written as a thing's name is: LEVEL/THING in a-z, 0-9 and -, such as ${s.names.rows()[0].name}", "list")
+    }
+    let rows = all_things(s)
+    for r in rows { if r.name == name { return r.clone() } }
+    if world.is_made_name(name) { fail not(.NoThing, made_gone(s, name), "list") }
+    let some: Vec<str> = []
+    for i in 0..std.num.min(rows.len(), 6) { some.push(rows[i].name.clone()) }
+    fail not(.NoThing, "no thing is called `$name` in this world; it holds ${rows.len()}, among them ${std.text.join(some, ", ")}", "list")
+}
+
+pub fn Scene.thing(s: daemon.Scene, name: str) -> daemon.Shown fails { cmd.Refusal } {
+    let row = find(s, name)?
+    let p = pose_of(s, row)?
+    daemon.Shown {
+        name: row.name.clone(), kind: p.kind.clone(), position: at_of(p.at), rotation: turn_of(p.turn),
+        velocity: at_of(p.velocity), awake: p.awake, made_by: made_by(s, row.thing), tick: s.world.tick, revision: edits_of(s, row.thing),
+        waiting_edits: s.waiting.len(), last_step: last_step_of(s, row.thing),
+    }
+}
+
+priv fn names_it(e: sim.Edit, thing: world.Thing) -> bool {
+    match e {
+        .SetBodyPosition { body, .. } => thing is .Body { body: held } && held == body,
+        .PushBody { body, .. } => thing is .Body { body: held } && held == body,
+        .PlaceWalker { walker, .. } => thing is .Walker { walker: held } && held == walker,
+    }
+}
+
+/// A push by nothing. Asked for by hand it is refused, so no edit that waits is one.
+priv fn is_empty_push(e: sim.Edit) -> bool {
+    e is .PushBody { impulse, .. } && impulse.x == 0.0 && impulse.y == 0.0 && impulse.z == 0.0
+}
+
+/// How many times a thing was changed: the edits that name it on the tape up to the world's
+/// tick, and those that wait. A tape recorded before `sim` had an edit that wakes (the committed
+/// pkg/cli/tapes/gym-10000.tape is one) holds an empty push behind the move of a sleeping body:
+/// it is part of that move and is not counted again. It is counted from the tape, so a replay and a rewind come to the same number.
+priv fn edits_of(s: daemon.Scene, thing: world.Thing) -> u64 {
+    let count: u64 = 0
+    // A handle can come back after 65,536 bodies at one place, so of a made body only what came after its own tick is asked: the record at `t` is of tick t + 1.
+    let since = match made_of(s, thing) { .Some(m) => m.tick, .None => 0 }
+    for t in since..std.num.max(since, std.num.min(s.world.tick, s.tape.len())) {
+        for e in s.tape.at(t).edits {
+            if names_it(e, thing) && !is_empty_push(e) { count = count + 1 }
+        }
+    }
+    for e in s.waiting {
+        if names_it(e, thing) { count = count + 1 }
+    }
+    count
+}
+
+/// How many times a thing was edited: the number a receipt's `changed` list carries.
+pub fn Scene.revision(s: daemon.Scene, name: str) -> u64 {
+    for row in all_things(s) {
+        if row.name == name { return edits_of(s, row.thing) }
+    }
+    0
+}
+
+/// Cuts the tape at the world's tick, when the world stands behind its end. Answers how many
+/// ticks went. `sim.Tape` cannot be shortened in place, so the ticks kept are copied.
+priv fn cut(mut s: daemon.Scene) -> u64 fails { cmd.Refusal } {
+    let keep = s.world.tick
+    if s.tape.len() <= keep { return 0 }
+    let dropped = s.tape.len() - keep
+    let short = sim.Tape.with_capacity(keep)
+    for t in 0..keep {
+        let r = s.tape.at(t)
+        try { short.push(r.input, r.edits)? } catch { _ => fail stopped("the tape could not be cut at tick $keep") }
+    }
+    s.tape = move short
+    s.marks.retain { m => m.tick <= keep }
+    // A swap at a tick that is gone is gone with it.
+    s.images.retain { i => i.from_tick <= keep }
+    dropped
+}
+
+/// One edit: done to the world now, and written into the tape with the next tick. It is
+/// tried first: when the world refuses it, nothing has changed and the tape is as it was.
+pub fn Scene.edit(mut s: daemon.Scene, name: str, how: daemon.EditKind, v: daemon.Triple) -> daemon.Edited needs { daemon.Stage } fails { cmd.Refusal } {
+    let row = find(s, name)?
+    let before = pose_of(s, row)?
+    let e: sim.Edit = match row.thing {
+        .Body { body } => match how {
+            // `wake`: a body that sleeps would stay asleep where it is put, and hang in the air.
+            // A fixed body has nothing to fall with and is put as it always was.
+            .Move => .SetBodyPosition { body, position: v.vec(), wake: before.kind != "fixed body" },
+            .Push => {
+                if before.kind == "fixed body" {
+                    fail not(.CannotPush, "`$name` is a fixed body: it has no mass to push; move puts it somewhere else", "`move $name --to 0,1,0`")
+                }
+                .PushBody { body, impulse: v.vec() }
+            },
+        },
+        .Walker { walker } => match how {
+            .Move => {
+                let w = try { s.world.walker(walker)? } catch { _ => fail gone(name) }
+                .PlaceWalker { walker, position: v.vec(), facing: w.facing }
+            },
+            .Push => fail not(.CannotPush, "`$name` is a walker: it walks by input and takes no impulse", "`step --walk forward`, or `move $name --to 0,1,0`"),
+        },
+    }
+    if !e.is_finite() {
+        fail not(.EditRefused, "the edit holds a number that is not finite; nothing was changed", "describe move")
+    }
+    if is_empty_push(e) {
+        fail not(.EditRefused, "a push by 0,0,0 changes nothing; nothing was changed", "`push $name --by 0,40,0`")
+    }
+    let was_asleep = row.thing is .Body { .. } && how is .Move && !before.awake && before.kind != "fixed body"
+    if s.waiting.is_empty() { pack(mut s, .BeforeEdits)? }
+    try { s.world.apply_edit(e)? } catch {
+        _ => fail not(.EditRefused, "the world refused to ${if how is .Move { "move" } else { "push" }} `$name` by ${v.to_text()}; nothing was changed", "show $name"),
+    }
+    let dropped = cut(mut s)?
+    s.waiting.push(e)
+    let after = pose_of(s, row)?
+    daemon.Edited {
+        thing: name.clone(), edit: if how is .Move { "move" } else { "push" },
+        from: at_of(if how is .Move { before.at } else { before.velocity }),
+        to: at_of(if how is .Move { after.at } else { after.velocity }),
+        tick: s.world.tick, waiting_edits: s.waiting.len(), was_asleep, dropped_ticks: dropped,
+    }
+}
+
+/// Puts the world back at a tick that worked, after a tick was refused half way.
+priv fn recover(mut s: daemon.Scene, good: u64, why: str) -> cmd.Refusal needs { daemon.Stage } {
+    s.waiting.clear()
+    s.last.clear()
+    let back = try {
+        seek(mut s, good)?
+        true
+    } catch { _ => false }
+    let now = if back { "the world is back at tick $good" } else { "the world could not be put back: load the level again with `--replace`" }
+    stopped("the simulation refused tick ${good + 1}: $why; $now, and edits not yet stepped were dropped")
+}
+
+/// One tick: the tape's own record when the world stands behind the tape's end, a new record
+/// otherwise. Answers whether it was replayed.
+priv fn tick_once(mut s: daemon.Scene, input: sim.Input) -> bool needs { daemon.Stage } fails { cmd.Refusal } {
+    let good = s.world.tick
+    let replay = good < s.tape.len()
+    if replay {
+        // A tick of the tape runs on the image the tape names for it.
+        settle_image(mut s)?
+        try { tick_both(mut s, s.tape.at(good))? } catch { r => fail recover(mut s, good, "the tape's record could not be played (${r.what})") }
+    } else {
+        // The waiting edits are already in the world; the tape gets them as this tick's edits.
+        let none: Vec<sim.Edit> = []
+        try { tick_both(mut s, sim.Record { input, edits: none.view_of() })? } catch {
+            r => fail recover(mut s, good, "the physics or the game said no (${r.what})"),
+        }
+        try { s.tape.push(input, s.waiting.view_of())? } catch { _ => fail recover(mut s, good, "the tick could not be written into the tape") }
+        s.waiting.clear()
+    }
+    try { note(mut s)? } catch { _ => fail recover(mut s, good, "the world's state could not be read after it") }
+    replay
+}
+
+/// `n` ticks. `steer` says that `input` was asked for; with it, with waiting edits or with
+/// `fresh`, a world behind the end of its tape cuts the tape and goes another way.
+pub fn Scene.step(mut s: daemon.Scene, n: u64, input: sim.Input, steer: bool, fresh: bool) -> daemon.Stepped needs { daemon.Stage } fails { cmd.Refusal } {
+    let from = s.world.tick
+    let rows = all_things(s)
+    let ever = s.world.made.last
+    let were = [m.serial for m in s.world.made.rows]
+    let before: Vec<phys.Vec3> = []
+    for i in 0..rows.len() { before.push(pose_of(s, rows[i])?.at) }
+    let dropped = if steer || fresh || !s.waiting.is_empty() { cut(mut s)? } else { 0 }
+    let edits = s.waiting.len()
+    let replayed: u64 = 0
+    s.last.clear()
+    if !s.sessions.is_empty() { Stage.forget(s.sessions[0]) }
+    for _ in 0..n {
+        if tick_once(mut s, input)? { replayed = replayed + 1 }
+    }
+    let told = if s.sessions.is_empty() { nothing_told() } else { Stage.told(s.sessions[0]) }
+    let hash = hash_now(mut s)?
+    let same_as_first: Option<bool> = match marked(s, s.world.tick) {
+        .Some(seen) => .Some(seen == hash),
+        .None => .None,
+    }
+    mark(mut s, s.world.tick, hash)
+    let moved: Vec<daemon.Moved> = []
+    let (stayed, made_moved): (u64, u64) = (0, 0)
+    for i in 0..rows.len() {
+        let of_level = i < s.names.len()
+        if !of_level {
+            if s.world.made.find(sim.made_number(were[i - s.names.len()])) is .None { continue }
+            stayed += 1
+        }
+        let now = pose_of(s, rows[i])?.at
+        let by = apart(before[i], now)
+        if by > MOVED_MORE_THAN {
+            if !of_level {
+                made_moved += 1
+                if made_moved > MADE_MOVED { continue }
+            }
+            moved.push(daemon.Moved { name: rows[i].name.clone(), from: at_of(before[i]), to: at_of(now), distance_m: shown(by), game: moved_by(s, told, rows[i].thing) })
+        }
+    }
+    let game = game_did(s, told)
+    let there = s.world.made.rows.len()
+    let made: Option<daemon.MadeStep> = if s.world.made.last == 0 { .None } else {
+        let new = s.world.made.last - ever
+        .Some(daemon.MadeStep {
+            made: new, taken_away: were.len() + new - there, there,
+            newest: if there > stayed { world.made_row(s.world.made.rows[there - 1]).name } else { "" },
+            moved_left_out: std.num.max(made_moved, MADE_MOVED) - MADE_MOVED,
+        })
+    }
+    s.last.push(LastTold { from, to: s.world.tick, told })
+    daemon.Stepped {
+        from_tick: from, to_tick: s.world.tick, hash: hash_text(hash), replayed,
+        edits_recorded: if replayed < n { edits } else { 0 }, dropped_ticks: dropped, same_as_first, moved, made, game,
+        awake: s.world.physics.awake_bodies(),
+    }
+}
+
+/// Replays the level from tick 0 to `to`, in place of the world held. A game half starts
+/// again on the first image the tape names.
+priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { cmd.Refusal } {
+    let made = try { world.build(s.level)? } catch { _ => fail stopped("the level `${s.level}` could not be built again") }
+    let moving = made.moving()
+    let world.Built { world: fresh, names, .. } = move made
+    let again = !s.sessions.is_empty()
+    s.last.clear()
+    s.close()
+    s.world = move fresh
+    s.names = move names
+    s.rewind = sim.Rewind.new(SNAP_EVERY, SNAP_KEEP)
+    if again {
+        let session = Stage.open(s.plan.setup(s.level, move moving), s.images[0].id)?
+        s.sessions.push(move session)
+        s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
+    }
+    note(mut s)?
+    while s.world.tick < to {
+        let at = s.world.tick
+        try {
+            settle_image(mut s)?
+            tick_both(mut s, s.tape.at(at))?
+            note(mut s)?
+        } catch { r => fail stopped("the replay from tick 0 was refused at tick ${at + 1} (${r.what}); the world stands there") }
+    }
+}
+
+/// Makes the world the one it was after tick `to`: by the last snapshot at or before it and
+/// a replay from there, or by a replay from tick 0 when no snapshot is old enough. The tape
+/// is kept, so `step` can come back the same way. The hash must be the one first reported
+/// at that tick.
+pub fn Scene.rewind(mut s: daemon.Scene, to: u64) -> daemon.Rewound needs { daemon.Stage } fails { cmd.Refusal } {
+    let from = s.world.tick
+    if to > s.tape.len() {
+        fail not(.NoSuchTick, "tick $to is past the end of the tape, which is at tick ${s.tape.len()}; the world is at tick $from", "step, to go on from here")
+    }
+    let dropped = s.waiting.len()
+    // The last step led to where the world stood, and not to where it goes back to.
+    if to != from { s.last.clear() }
+    if dropped > 0 {
+        try { unpack(mut s, .BeforeEdits)? } catch { _ => fail stopped("the edits not yet stepped could not be taken back") }
+        s.waiting.clear()
+    }
+    let near = try {
+        seek(mut s, to)?
+        true
+    } catch { _ => false }
+    if !near { from_start(mut s, to)? }
+    // The hash of a tick is taken with the image that computed it; then the image that
+    // computes the next one is made ready.
+    let hash = hash_now(mut s)?
+    settle_image(mut s)?
+    let first = marked(s, to)
+    if first is .Some(seen) {
+        if seen != hash {
+            fail not(.HashDiffers, "the world is at tick $to with state hash ${hash_text(hash)}, and the hash first reported at that tick was ${hash_text(seen)}: the replay did not come to the same world", "report it with both hashes; `tape-save tapes/differs.tape` keeps the tape")
+        }
+    }
+    mark(mut s, to, hash)
+    daemon.Rewound {
+        from_tick: from, to_tick: s.world.tick, hash: hash_text(hash),
+        first_seen: match first { .Some(seen) => .Some(hash_text(seen)), .None => .None },
+        how: if near { "the last snapshot at or before tick $to and a replay from there" } else { "a replay from tick 0: no snapshot kept is that old" },
+        dropped_edits: dropped, tape_ticks: s.tape.len(),
+    }
+}
+
+/// The tape as a file's bytes: the level's name, the hash of its tick 0, which image of the
+/// game ran from which tick, `sim`'s tape, and the hash of the world's tick when one was
+/// reported there.
+pub fn Scene.tape_bytes(s: daemon.Scene) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + s.tape.len() * 6)
+    // With edits waiting the world is not the one of its tick, and no hash of the tick is said.
+    let saved: Option<world.Saved> = if !s.waiting.is_empty() || s.world.tick > s.tape.len() { .None } else {
+        match marked(s, s.world.tick) {
+            .Some(hash) => .Some(world.Saved { tick: s.world.tick, hash }),
+            .None => .None,
+        }
+    }
+    world.TapeFile.encode(s.level, s.start, saved, s.images.view_of(), s.tape, mut out)
+    out.into_vec()
+}
+
+/// What `tape-save` says of the tape, the path and the size aside.
+pub fn Scene.tape_facts(mut s: daemon.Scene) -> daemon.TapeOut needs { daemon.Stage } fails { cmd.Refusal } {
+    // With edits waiting the world's state is not the one of its tick; the hash of the tick is the one marked.
+    let hash = match marked(s, s.world.tick) {
+        .Some(seen) => seen,
+        .None => {
+            let now = hash_now(mut s)?
+            if s.waiting.is_empty() { mark(mut s, s.world.tick, now) }
+            now
+        },
+    }
+    daemon.TapeOut {
+        path: "", bytes: 0, level: s.level.clone(), ticks: s.tape.len(), edits: s.tape.edit_count(),
+        tape_hash: hash_text(s.tape.hash()), tick: s.world.tick, hash: hash_text(hash), waiting_edits: s.waiting.len(),
+    }
+}
+
+/// A scene from a tape file's bytes, replayed to `until` (the tape's end when not said), and
+/// the hashes on the way. The bytes are parsed and refused if they are not a tape file; the
+/// level is the one the file names, and it must start in the state the tape was recorded on.
+/// A tape that names images of a game runs each stretch on its own image; one that names
+/// none runs with no game half, whatever the project has. When the replay passes the tick the
+/// tape was saved at, the hash must be the one saved with it.
+pub fn Scene.play(data: [u8], until: Option<u64>, every: u64, plan: daemon.GamePlan) -> (daemon.Scene, daemon.Played) needs { daemon.Stage } fails { cmd.Refusal } {
+    let file = try { world.TapeFile.parse(data)? } catch {
+        why => fail not(.NotATape, "the file is not a tape: ${why.words()}", "`tape-save tapes/try-1.tape` writes one"),
+    }
+    let world.TapeFile { level, start, saved, images, tape } = move file
+    let first: Option<str> = if images.is_empty() { .None } else { .Some(images[0].id.clone()) }
+    let opened: Result<daemon.Scene, cmd.Refusal> = try built(level, plan, first)
+    let s = match move opened {
+        .Ok(s) => s,
+        .Err(refusal) => {
+            if refusal.code != daemon.Not.NoLevel.code() { fail refusal }
+            fail not(.OtherLevel, "the tape was recorded on the level `$level`, which this build does not have; it has ${std.text.join(world.levels(), ", ")}", "a tape runs only on its own level")
+        },
+    }
+    if s.start != start {
+        let was = hash_text(s.start)
+        s.close()
+        fail not(.OtherLevel, "the tape was recorded on a level `$level` that began in state ${hash_text(start)}; this build's `$level` begins in $was, so the tape would not mean the same", "record the tape again on this build")
+    }
+    let end = until ?? tape.len()
+    if end > tape.len() {
+        s.close()
+        fail not(.NoSuchTick, "the tape holds ${tape.len()} ticks and `--until` asks for tick $end", "leave `--until` out to run it all")
+    }
+    s.tape = move tape
+    s.images = move images
+    let run: Result<daemon.Played, cmd.Refusal> = try played(mut s, end, every, saved)
+    match move run {
+        .Ok(played) => (s, played),
+        .Err(refusal) => {
+            s.close()
+            fail refusal
+        },
+    }
+}
+
+priv fn played(mut s: daemon.Scene, end: u64, every: u64, saved: Option<world.Saved>) -> daemon.Played needs { daemon.Stage } fails { cmd.Refusal } {
+    let hashes: Vec<daemon.HashAt> = []
+    let left_out: u64 = 0
+    let same: Option<bool> = .None
+    loop {
+        // The hash a tape was saved with is held when the replay stands at that tick.
+        if saved is .Some(at) {
+            if at.tick == s.world.tick {
+                let h = hash_now(mut s)?
+                if h != at.hash {
+                    fail not(.HashDiffers, "the tape was saved at tick ${at.tick} with state hash ${hash_text(at.hash)}, and this replay came to ${hash_text(h)} there: it is not the same world", "report it with both hashes and the machines they are from")
+                }
+                mark(mut s, s.world.tick, h)
+                same = .Some(true)
+            }
+        }
+        if s.world.tick >= end { break }
+        let at = s.world.tick
+        try {
+            settle_image(mut s)?
+            tick_both(mut s, s.tape.at(at))?
+            note(mut s)?
+        } catch { r => fail stopped("the tape was refused at tick ${at + 1} of ${s.tape.len()} (${r.what}); nothing of it was kept") }
+        if every > 0 && s.world.tick % every == 0 && s.world.tick < end {
+            if hashes.len() + 1 < HASH_ROWS_MOST {
+                let h = hash_now(mut s)?
+                mark(mut s, s.world.tick, h)
+                hashes.push(daemon.HashAt { tick: s.world.tick, hash: hash_text(h) })
+            } else {
+                left_out = left_out + 1
+            }
+        }
+    }
+    let hash = hash_now(mut s)?
+    mark(mut s, s.world.tick, hash)
+    settle_image(mut s)?
+    hashes.push(daemon.HashAt { tick: s.world.tick, hash: hash_text(hash) })
+    daemon.Played {
+        path: "", level: s.level.clone(), ticks: s.tape.len(), edits: s.tape.edit_count(), to_tick: s.world.tick,
+        hash: hash_text(hash), hashes, hashes_left_out: left_out,
+        saved_at_tick: match saved { .Some(at) => .Some(at.tick), .None => .None },
+        same_as_saved: same, image: s.image(), game: game_word(s),
+    }
+}
+
+// ---- a trial: ticks that are measured and then taken back
+
+priv fn sizes(s: daemon.Scene, snapshot_bytes: u64, hash: u64) -> daemon.Sizes {
+    let bodies: u64 = 0
+    let rows = all_things(s)
+    for row in rows {
+        if row.thing is .Body { .. } { bodies = bodies + 1 }
+    }
+    daemon.Sizes {
+        tick: s.world.tick, snapshot_bytes, things: rows.len(), bodies, awake: s.world.physics.awake_bodies(),
+        walkers: rows.len() - bodies, hash,
+    }
+}
+
+/// Keeps the world as it is now, so that `trial_end` can give it back.
+pub fn Scene.trial_begin(mut s: daemon.Scene) -> daemon.Sizes needs { daemon.Stage } fails { cmd.Refusal } {
+    pack(mut s, .Trial)?
+    sizes(s, s.trial.bytes().len, s.trial.hash())
+}
+
+/// Ticks with no input, written into no tape and kept by no snapshot.
+pub fn Scene.trial_run(mut s: daemon.Scene, n: u64) needs { daemon.Stage } fails { cmd.Refusal } {
+    let none: Vec<sim.Edit> = []
+    for _ in 0..n {
+        try { tick_both(mut s, sim.Record { input: sim.Input {}, edits: none.view_of() })? } catch {
+            _ => {
+                let back = try {
+                    unpack(mut s, .Trial)?
+                    true
+                } catch { _ => false }
+                fail stopped("a tick of the trial was refused; ${if back { "the world is as it was before the trial" } else { "and the world could not be put back" }}")
+            },
+        }
+    }
+}
+
+/// Gives the world back as `trial_begin` found it, and says what it is: the hash must be the
+/// one `trial_begin` gave.
+pub fn Scene.trial_end(mut s: daemon.Scene) -> daemon.Sizes needs { daemon.Stage } fails { cmd.Refusal } {
+    try { unpack(mut s, .Trial)? } catch { _ => fail stopped("the world could not be put back after the trial") }
+    let hash = hash_now(mut s)?
+    sizes(s, s.scratch.bytes().len, hash)
+}
+
+// ---- the swap
+
+/// How many images the game half has taken after its first, up to the world's tick: the
+/// revision a receipt's `changed` list carries for it.
+pub fn Scene.swaps(s: daemon.Scene) -> u64 {
+    let n: u64 = 0
+    for i in s.images {
+        if i.from_tick <= s.world.tick { n = n + 1 }
+    }
+    if n == 0 { 0 } else { n - 1 }
+}
+
+/// What `swap` did.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Swapped {
+    /// `kept` (the new code runs and the game's state stayed as it was), `carried` (the state's type changed and every row was carried over) or `refused` (nothing changed: the old image and both halves are as they were).
+    pub how: str,
+    /// The same in one line: `how=kept`, `how=carried rows=N`, or `how=refused stage=... why=...`.
+    pub line: str,
+    /// For `refused`: where the new image was turned away (assemble, build, load, door, rehearsal, carry, names); null otherwise.
+    pub stage: Option<str>,
+    /// For `refused`: why, in the compiler's or the rehearsal's own words; null otherwise.
+    pub why: Option<str>,
+    /// The id of the image that runs now: a hash of the sources it was built from.
+    pub image: str,
+    /// The id of the image that ran before the call. The same as `image` when the swap was refused, or when the sources are the ones that ran already.
+    pub image_before: str,
+    /// The world's tick at the swap. The hash of this tick and of every earlier one is what it was.
+    pub tick: u64,
+    /// The first tick the image that runs now computes: the tick after `tick`.
+    pub runs_from_tick: u64,
+    /// How many rows the game's state held before the call.
+    pub rows_before: u64,
+    /// How many it holds now.
+    pub rows: u64,
+    /// How long the compiler ran, in milliseconds; 0 when these sources were built before and their image was kept.
+    pub build_ms: f64,
+    /// How long the rehearsal ran: the new image on a copy of both halves, in a second process.
+    pub rehearsal_ms: f64,
+    /// How long the whole call took, from its first line to the new image being taken.
+    pub whole_ms: f64,
+    /// Ticks cut off the end of the tape because the world stood behind it and a new image starts another future.
+    pub dropped_ticks: u64,
+}
+
+priv fn stage_word(stage: live.Stage) -> str {
+    match stage {
+        .Assemble => "assemble", .Build => "build", .Load => "load", .Door => "door",
+        .Rehearsal => "rehearsal", .Carry => "carry", .Names => "names",
+    }
+}
+
+priv fn ms_of(ns: u64) -> f64 { ((ns / 100000).to_f64() + 0.0) / 10.0 }
+
+/// Takes the game's sources as they are now, between two ticks. A refusal changes nothing.
+/// The tape records the image and the tick, so that a replay takes it at the same tick.
+pub fn Scene.swap(mut s: daemon.Scene) -> daemon.Swapped needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() {
+        if s.left_out() {
+            fail not(.NoGame, "the game was left out of this world when it was loaded (or its tape was recorded without it), so there is no game here to swap; nothing was changed", "`load ${s.level} --replace` for a world with the game, which has the sources as they are now")
+        }
+        let why = s.plan.why_none.clone()
+        fail not(.NoGame, "this world has no game half to swap: $why", "put the game's sources in the project's game/src and load the level again")
+    }
+    settle_image(mut s)?
+    let tick = s.world.tick
+    // The hash of this tick is said with the image that computed it, before another reads the state.
+    if s.waiting.is_empty() && marked(s, tick) is .None {
+        let h = hash_now(mut s)?
+        mark(mut s, tick, h)
+    }
+    let before = s.sessions[0].id()
+    let rows_before = Stage.rows(s.sessions[0])?
+    let receipt = Stage.swap(mut s.sessions[0], mut s.world)
+    let now = s.sessions[0].id()
+    let rows = Stage.rows(s.sessions[0])?
+    let dropped: u64 = 0
+    if receipt.taken() && now != before {
+        // Another image is another future: what the tape held past this tick is gone.
+        dropped = cut(mut s)?
+        s.images.retain { i => i.from_tick < tick }
+        let same_as_earlier = !s.images.is_empty() && s.images[s.images.len() - 1].id == now
+        if !same_as_earlier { s.images.push(world.ImageAt { from_tick: tick, id: now.clone() }) }
+    }
+    let (how, stage, why): (str, Option<str>, Option<str>) = match receipt.outcome {
+        .Kept => ("kept", .None, .None),
+        .Carried { .. } => ("carried", .None, .None),
+        .Refused { stage, why } => ("refused", .Some(stage_word(stage)), .Some(live.one_line(why))),
+    }
+    let line = match receipt.outcome {
+        .Kept => "how=kept",
+        .Carried { rows: carried } => "how=carried rows=$carried",
+        .Refused { stage, why } => "how=refused stage=${stage_word(stage)} why=${live.one_line(why)}",
+    }
+    daemon.Swapped {
+        how, line, stage, why, image: now, image_before: before, tick, runs_from_tick: tick + 1, rows_before, rows,
+        build_ms: ms_of(receipt.times.build), rehearsal_ms: ms_of(receipt.times.rehearsal), whole_ms: ms_of(receipt.times.edit_to_live),
+        dropped_ticks: dropped,
+    }
+}
+
+// ---- held: a world that can be put back whole
+
+/// What a scene keeps while several commands run as one step (`run`), so that the world can
+/// be put back whole: its tick, its tape with the images, the edits that waited, the hashes
+/// reported, and the hash of the world as it stood.
+priv struct Held {
+    tick: u64,
+    tape: Vec<u8>,
+    waiting: Vec<sim.Edit>,
+    marks: Vec<Mark>,
+    hash: u64,
+}
+
+/// Holds the world as it is now. One hold at a time: a second replaces the first.
+pub fn Scene.hold(mut s: daemon.Scene) -> daemon.Sizes needs { daemon.Stage } fails { cmd.Refusal } {
+    let hash = hash_now(mut s)?
+    let bytes = std.bytes.Bytes.with_capacity(128 + s.tape.len() * 6)
+    world.TapeFile.encode(s.level, s.start, .None, s.images.view_of(), s.tape, mut bytes)
+    s.held.clear()
+    s.held.push(Held {
+        tick: s.world.tick, tape: bytes.into_vec(), waiting: s.waiting.clone(),
+        marks: [Mark { tick: m.tick, hash: m.hash } for m in s.marks], hash,
+    })
+    sizes(s, s.scratch.bytes().len, hash)
+}
+
+/// Lets the hold go: what happened since stays.
+pub fn Scene.let_stand(mut s: daemon.Scene) { s.held.clear() }
+
+/// Puts the world back as `hold` found it: the tape as it was, the world replayed from tick 0
+/// to the tick it stood at, the edits that waited done again. A replay from the start, and not
+/// a snapshot: whatever the commands in between did to the tape and to the snapshots kept, it
+/// comes to the same world, and the hash is held against the one `hold` took.
+pub fn Scene.put_back(mut s: daemon.Scene) -> daemon.Sizes needs { daemon.Stage } fails { cmd.Refusal } {
+    let got: Option<Held> = try s.held.pop()
+    let .Some(held) = move got else { fail stopped("nothing was held to put the world back to") }
+    let file = try { world.TapeFile.parse(held.tape.view_of())? } catch { _ => fail stopped("the tape held for putting the world back does not read") }
+    let world.TapeFile { tape, images, .. } = move file
+    s.tape = move tape
+    s.images = move images
+    s.marks = [Mark { tick: m.tick, hash: m.hash } for m in held.marks]
+    s.waiting.clear()
+    from_start(mut s, held.tick)?
+    settle_image(mut s)?
+    for e in held.waiting {
+        if s.waiting.is_empty() { pack(mut s, .BeforeEdits)? }
+        try { s.world.apply_edit(e)? } catch { _ => fail stopped("an edit that waited could not be done again while the world was put back") }
+        s.waiting.push(e)
+    }
+    let hash = hash_now(mut s)?
+    if hash != held.hash {
+        fail not(.HashDiffers, "the world was put back to tick ${held.tick} and is in state ${hash_text(hash)}, not ${hash_text(held.hash)} as it was", "report it with both hashes; `load gym --replace` starts the level again")
+    }
+    sizes(s, s.scratch.bytes().len, hash)
+}

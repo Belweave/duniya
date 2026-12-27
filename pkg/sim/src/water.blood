@@ -1,0 +1,183 @@
+/// Water: boxes with a surface that moves, what floats in them, and how deep a walker is in one.
+///
+/// The engine moves a surface by a curve or to where the game says, floats what is in the box, and
+/// says when a walker comes into one of the depths the game listed. What a depth is called and what
+/// it does to a walker are the game's, and so is why the water rises.
+namespace sim
+
+/// How a surface goes from one height to another.
+@derive(Copy, Eq, Show)
+pub enum Curve {
+    /// At one speed.
+    Even,
+    /// Slowly at both ends: `3t² - 2t³`.
+    Smooth,
+}
+
+/// A box of water. All of it is state: it is in the snapshot and in its hash.
+@derive(Copy, Eq, Show)
+pub struct WaterVolume {
+    /// The box. The surface is never under `low.y`, where there is no water, nor over `high.y`.
+    pub low: phys.Vec3 = phys.Vec3 {}
+    pub high: phys.Vec3 = phys.Vec3 {}
+    pub fluid: phys.Fluid = phys.Fluid {}
+    /// The layers of the bodies that float in it.
+    pub layers: u32 = phys.ALL_LAYERS
+    /// Where the surface is now, in the world.
+    pub level: f32 = 0.0
+    /// The way it is on, or was: from `from` to `to` in `ticks` ticks, of which `gone` are done.
+    pub from: f32 = 0.0
+    pub to: f32 = 0.0
+    pub gone: u64 = 0
+    pub ticks: u64 = 0
+    pub curve: Curve = .Even
+}
+
+/// A box of water of a `World`.
+@derive(Copy, Eq, Show)
+pub struct WaterId { pub handle: core.Handle }
+
+/// The most boxes of water in a world.
+pub const MAX_WATERS: u32 = 32
+
+pub fn World.add_water(mut w: World, water: WaterVolume) -> WaterId fails { core.PoolFull } {
+    if w.waters.len() >= MAX_WATERS.to_u64() { fail core.PoolFull { budget: MAX_WATERS } }
+    w.waters.push(water)
+    WaterId { handle: core.Handle { index: (w.waters.len() - 1).to_u32(), generation: 1 } }
+}
+
+/// The place of a box of water in `waters`.
+pub fn World.water_index(w: World, id: WaterId) -> u64 fails { core.Stale } {
+    if id.handle.generation != 1 || id.handle.index.to_u64() >= w.waters.len() { fail core.Stale { handle: id.handle } }
+    id.handle.index.to_u64()
+}
+
+/// The surface is at `level` from the next step on, and stays: called every tick it follows any rule of the game's.
+pub fn World.set_level(mut w: World, id: WaterId, level: f32) fails { core.Stale } { w.move_level(id, level, 1, .Even)? }
+
+/// The surface goes from where it is to `to` in the next `ticks` steps, by a curve. 0 is taken as 1.
+/// It takes the place of any way it was on.
+pub fn World.move_level(mut w: World, id: WaterId, to: f32, ticks: u64, curve: Curve) fails { core.Stale } {
+    let i = w.water_index(id)?
+    w.waters[i].from = w.waters[i].level
+    w.waters[i].to = to
+    w.waters[i].gone = 0
+    w.waters[i].ticks = if ticks == 0 { 1 } else { ticks }
+    w.waters[i].curve = curve
+}
+
+/// Moves a surface one tick along its way.
+priv fn WaterVolume.go_on(mut v: WaterVolume) {
+    if v.gone < v.ticks {
+        v.gone += 1
+        // The end is `to` itself, not what the sum comes to.
+        v.level = if v.gone == v.ticks { v.to } else {
+            let t = v.gone.to_f32() / v.ticks.to_f32()
+            let part = match v.curve {
+                .Even => t,
+                .Smooth => t * t * (3.0 - 2.0 * t),
+            }
+            v.from + (v.to - v.from) * part
+        }
+    }
+    v.level = least(most(v.level, v.low.y), v.high.y)
+}
+
+/// Before bbox3d's step: every surface goes to where it is in this tick, wakes what it passed, and
+/// what is in the water floats.
+pub fn phase_water(mut w: World) fails { phys.Refusal } {
+    for i in 0..w.waters.len() {
+        let v = w.waters[i]
+        let was = v.level
+        v.go_on()
+        w.waters[i] = v
+        if v.level != was {
+            let low = phys.Vec3.new(v.low.x, least(v.level, was), v.low.z)
+            w.physics.wake_in(low, phys.Vec3.new(v.high.x, most(v.level, was), v.high.z), v.layers)?
+        }
+        if v.level > v.low.y { let _ = w.physics.float_in(v.low, phys.Vec3.new(v.high.x, v.level, v.high.z), v.fluid, v.layers)? }
+    }
+}
+
+/// How much water is over a point, in metres: the deepest of the boxes it is in. 0 in none.
+pub fn World.water_over(w: World, p: phys.Vec3) -> f32 {
+    let deepest: f32 = 0.0
+    for v in w.waters {
+        if p.x < v.low.x || p.x > v.high.x || p.z < v.low.z || p.z > v.high.z || v.level <= v.low.y { continue }
+        // Standing on the bottom, by a rounding under it, is standing in it.
+        if p.y < v.low.y - 0.01 { continue }
+        deepest = most(deepest, v.level - p.y)
+    }
+    deepest
+}
+
+// ---- how deep a walker is in
+
+/// A short name, kept as data: the engine shows it and never asks what it says.
+@derive(Copy, Eq, Show)
+pub struct Name { pub first: u64 = 0, pub last: u64 = 0 }
+
+/// The first sixteen bytes of a text.
+pub fn Name.of(text: str) -> Name {
+    let b: [u8] = text
+    let n = Name {}
+    for i in 0..b.len {
+        if i < 8 { n.first = n.first | (b[i].to_u64() << (8 * i)) }
+        else if i < 16 { n.last = n.last | (b[i].to_u64() << (8 * (i - 8))) }
+    }
+    n
+}
+
+/// The text again. A copy: for tools, not for a tick.
+pub fn Name.text(n: Name) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        let c = (if i < 8 { n.first >> (8 * i) } else { n.last >> (8 * (i - 8)) }) & 0xFF
+        if c != 0 { out.push_byte(c.to_u8()) }
+    }
+    out.into_str_lossy()
+}
+
+/// One depth: from how much water over its feet a walker is in it, and what it does to the walker.
+@derive(Copy, Eq, Show)
+pub struct Depth {
+    pub name: Name = Name {}
+    /// Metres of water over its feet at which the walker comes into it.
+    pub from: f32 = 0.0
+    /// How much less there has to be for it to go out again, so that a wave does not make it flicker.
+    pub back: f32 = 0.0
+    /// What is left of the walker's speed, of how fast it gets to it, and of its jump.
+    pub speed: f32 = 1.0
+    pub accel: f32 = 1.0
+    pub jump: f32 = 1.0
+}
+
+/// The most depths a walker can have.
+pub const MAX_DEPTHS: u64 = 6
+
+/// The depths a walker knows, from the shallowest to the deepest. None unless the game says so.
+@derive(Copy, Eq, Show)
+pub struct Depths {
+    pub count: u32 = 0
+    pub each: [Depth; 6] = [Depth {}; 6]
+}
+
+/// Adds a deeper one. False when there are `MAX_DEPTHS` already, or when it does not begin deeper than the last.
+pub fn Depths.add(mut d: Depths, depth: Depth) -> bool {
+    let n = d.count.to_u64()
+    if n >= MAX_DEPTHS || (n > 0 && depth.from <= d.each[n - 1].from) { return false }
+    d.each[n] = depth
+    d.count += 1
+    true
+}
+
+/// The depth that a `Walker.depth_state` stands for. 0 is in none of them, and changes nothing.
+pub fn Depths.at(d: Depths, state: u32) -> Depth { if state == 0 || state > d.count { Depth {} } else { d.each[state.to_u64() - 1] } }
+
+/// The state after `state` when there are `water` metres over the feet.
+pub fn Depths.next(d: Depths, state: u32, water: f32) -> u32 {
+    let s = if state > d.count { d.count } else { state }
+    while s < d.count && water >= d.each[s.to_u64()].from { s += 1 }
+    while s > 0 && water < d.each[s.to_u64() - 1].from - d.each[s.to_u64() - 1].back { s -= 1 }
+    s
+}

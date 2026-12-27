@@ -1,0 +1,388 @@
+/// What is known about a command before it runs. Everything here is data made by the derives
+/// from the command's one definition; the surfaces in `surface.blood` are written from it.
+namespace cmd
+
+/// Where a command sits in the loop an agent runs (design chapter 11, section 4).
+@derive(Copy, Eq, std.Variants)
+pub enum Area { Know, Change, Run, Look, Judge, Keep }
+
+pub fn Area.word(a: cmd.Area) -> str {
+    match a {
+        .Know => "know", .Change => "change", .Run => "run",
+        .Look => "look", .Judge => "judge", .Keep => "keep",
+    }
+}
+
+/// What it takes to take a command back.
+@derive(Copy, Eq)
+pub enum Undo {
+    /// The command changes nothing that is kept.
+    NotNeeded,
+    /// The command makes a revision and `undo` takes it back.
+    Undoable,
+    /// The command cannot be taken back; it needs a person's yes.
+    Irreversible,
+}
+
+pub fn Undo.word(u: cmd.Undo) -> str {
+    match u {
+        .NotNeeded => "not needed", .Undoable => "undoable", .Irreversible => "irreversible",
+    }
+}
+
+/// One argument of a command.
+@derive(Eq)
+pub struct Field {
+    pub name: str,
+    pub doc: str,
+    pub unit: str,
+    pub kind: cmd.Kind,
+    /// Given on the command line as a bare word, in declaration order, as well as by name.
+    pub positional: bool,
+    /// The definition gives no default and the type is not an `Option`.
+    pub required: bool,
+    /// The name of the field's refined type, and its rule as the source spells it; both
+    /// empty for a plain type.
+    pub refined: str,
+    pub rule: str,
+    /// For a list: the fewest and the most items it may hold. 0 for `most` is no limit.
+    pub least: u64 = 0,
+    pub most: u64 = 0,
+    /// An option every command of the program takes, such as the session. The front reads
+    /// it before the command runs (`cmd.lift`); `Registry.with_everywhere` puts it here so
+    /// that every surface shows it.
+    pub everywhere: bool = false,
+}
+
+/// The flag's spelling on the command line: `tape_name` is `--tape-name`.
+pub fn Field.flag(f: cmd.Field) -> str { "--${f.name.replace("_", "-")}" }
+
+/// The kind with `Maybe` taken off.
+pub fn Field.base(f: cmd.Field) -> cmd.Kind {
+    match f.kind {
+        .Maybe { inner } => inner.clone(),
+        _ => f.kind.clone(),
+    }
+}
+
+pub fn Field.optional(f: cmd.Field) -> bool { f.kind is .Maybe { .. } }
+
+/// Whether the argument is a list.
+pub fn Field.many(f: cmd.Field) -> bool { f.base() is .Many { .. } }
+
+/// The kind of one value: the kind itself, or the kind of a list's items.
+pub fn Field.element(f: cmd.Field) -> cmd.Kind {
+    match f.base() {
+        .Many { inner } => inner.clone(),
+        kind => kind,
+    }
+}
+
+/// The one-line grammar of a type that is written as text in its own form; empty for others.
+pub fn Field.grammar(f: cmd.Field) -> str {
+    match f.element() {
+        .Written { grammar, .. } => grammar.clone(),
+        _ => "",
+    }
+}
+
+/// How many items a list may hold, as a person reads it: `1 to 4`, `at least 1`, `at most 4`;
+/// empty when there is no limit or the argument is no list.
+pub fn Field.count_text(f: cmd.Field) -> str {
+    if f.least > 0 && f.least == f.most { return "exactly ${f.least}" }
+    if f.least > 0 && f.most > 0 { return "${f.least} to ${f.most}" }
+    if f.least > 0 { return "at least ${f.least}" }
+    if f.most > 0 { return "at most ${f.most}" }
+    ""
+}
+
+/// The limits a refinement rule sets, when the rule is a plain conjunction of comparisons
+/// between `self` and a number. An empty text means no limit on that side.
+@derive(Eq)
+pub struct Range {
+    pub low: str,
+    pub low_open: bool,
+    pub high: str,
+    pub high_open: bool,
+}
+
+priv fn number_text(text: str) -> Option<str> {
+    let t = text.trim().replace("_", "")
+    for suffix in ["f32", "f64", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+        if t.ends_with(suffix) {
+            t = t[0..t.len() - suffix.len()].clone()
+            break
+        }
+    }
+    if t.is_empty() { return .None }
+    let whole = true
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let digit = c >= 48 && c <= 57
+        if !(digit || (i == 0 && c == 45)) { whole = false }
+        if !(digit || c == 45 || c == 46 || c == 101 || c == 69 || c == 43) { return .None }
+    }
+    if whole {
+        if t == "-" { return .None }
+        return .Some(t)
+    }
+    let x = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(x) { return .None }
+    .Some(std.json.encode(x))
+}
+
+/// Reads `self > 0.0 && self <= 1.0` into limits. Answers `.None` for any rule it does not
+/// fully understand, so that a surface shows the whole rule as text and never half a range.
+pub fn Range.from_rule(rule: str) -> Option<cmd.Range> {
+    if rule.trim().is_empty() { return .None }
+    let out = cmd.Range { low: "", low_open: false, high: "", high_open: false }
+    for part in rule.split("&&") {
+        let p = part.trim()
+        let at: u64 = 0
+        let found = false
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if c == 60 || c == 62 {
+                at = i
+                found = true
+                break
+            }
+        }
+        if !found { return .None }
+        let less = p.byte(at) == 60
+        let closed = at + 1 < p.len() && p.byte(at + 1) == 61
+        let left = p[0..at].trim()
+        let right = p[(if closed { at + 2 } else { at + 1 })..p.len()].trim()
+        let self_left = left == "self"
+        if self_left == (right == "self") { return .None }
+        let .Some(number) = number_text(if self_left { right } else { left }) else { return .None }
+        // `self < n` and `n > self` set the high side; `self > n` and `n < self` the low side.
+        if less == self_left {
+            if !out.high.is_empty() { return .None }
+            out.high = number
+            out.high_open = !closed
+        } else {
+            if !out.low.is_empty() { return .None }
+            out.low = number
+            out.low_open = !closed
+        }
+    }
+    .Some(out)
+}
+
+/// The limits of a field as a person reads them: `0.0 < scale <= 1.0`, `0 to 255`, the rule
+/// itself when it is not a plain range, or the empty text when there are none.
+pub fn Field.range_text(f: cmd.Field) -> str {
+    if !f.rule.is_empty() {
+        let .Some(r) = cmd.Range.from_rule(f.rule) else { return f.rule.replace("self", f.name) }
+        let out = ""
+        if !r.low.is_empty() {
+            out.push(r.low)
+            out.push(if r.low_open { " < " } else { " <= " })
+        }
+        out.push(f.name)
+        if !r.high.is_empty() {
+            out.push(if r.high_open { " < " } else { " <= " })
+            out.push(r.high)
+        }
+        return out
+    }
+    match f.element() {
+        .Int { lowest, highest } => "$lowest to $highest",
+        _ => "",
+    }
+}
+
+/// The word for the field's type on the command line.
+pub fn Field.type_word(f: cmd.Field) -> str {
+    match f.element() {
+        .Bool => "true|false",
+        .Int { .. } => "WHOLE",
+        .Num { .. } => "NUMBER",
+        .Text => "TEXT",
+        .Choice { names } => std.text.join(names, "|"),
+        .Written { name, .. } => std.text.ascii_upper_str(name),
+        .Object => "JSON",
+        .Maybe { .. } | .Many { .. } => "TEXT",
+    }
+}
+
+/// The word for the field's type in a sentence.
+pub fn Field.type_name(f: cmd.Field) -> str {
+    let word = match f.element() {
+        .Bool => "true or false",
+        .Int { .. } => "whole number",
+        .Num { .. } => "number",
+        .Text => "text",
+        .Choice { names } => "one of ${std.text.join(names, ", ")}",
+        .Written { name, .. } => name.clone(),
+        .Object => "one JSON object",
+        .Maybe { .. } | .Many { .. } => "text",
+    }
+    if f.many() { word = "list of $word" }
+    if !f.refined.is_empty() { word.push(" (${f.refined})") }
+    if f.optional() { word.push(", may be left out") }
+    word
+}
+
+/// A command's own facts, each written once on its argument struct: the struct's name and
+/// doc comment, and its `@cmd.Command(...)`.
+pub struct Header {
+    pub name: str,
+    pub does: str,
+    pub area: cmd.Area,
+    pub undo: cmd.Undo,
+    pub when: str,
+    pub when_not: str,
+    pub next: str,
+    pub takes: str,
+    pub example: str,
+    pub errors: str,
+}
+
+/// Everything known about one command.
+pub struct Spec {
+    pub name: str,
+    pub does: str,
+    pub area: cmd.Area,
+    pub undo: cmd.Undo,
+    pub when: str,
+    pub when_not: str,
+    pub next: Vec<str>,
+    pub takes: str,
+    pub example: str,
+    pub errors: Vec<cmd.Code>,
+    /// The services the command's function names in its `needs` row, by full name.
+    pub needs: Vec<str>,
+    pub fields: Vec<cmd.Field>,
+    /// What every argument with a default is when the caller leaves it out, read back from
+    /// the argument struct itself.
+    pub defaults: cmd.Bag,
+    /// What is wrong with the definition; empty for a sound one.
+    pub faults: Vec<str>,
+    /// The JSON Schema of the command's result, when its function returns `cmd.Did<R>`;
+    /// empty when the result is not described.
+    pub result: str = "",
+}
+
+pub fn Spec.field(s: cmd.Spec, name: str) -> Option<cmd.Field> {
+    for f in s.fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Reads `no_camera: no camera has that name; stale (retry): it changed since you read it`.
+pub fn codes_of(text: str, mut faults: Vec<str>) -> Vec<cmd.Code> {
+    let out: Vec<cmd.Code> = []
+    for part in text.split(";") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let pair = try { std.text.split_once(p, ":")? } catch {
+            std.NotFound { .. } => {
+                faults.push("error `$p` has no meaning after a colon")
+                continue
+            },
+        }
+        let head = pair.before.trim()
+        let means = pair.after.trim()
+        let retry = head.ends_with("(retry)")
+        let code = if retry { head[0..head.len() - 7].trim() } else { head }
+        if code.is_empty() || means.is_empty() {
+            faults.push("error `$p` needs a code and a meaning")
+            continue
+        }
+        for o in std.Variants.values<cmd.Own>() {
+            if o.code() == code { faults.push("error code `$code` is one of this package's own") }
+        }
+        for c in out {
+            if c.code == code { faults.push("error code `$code` is listed twice") }
+        }
+        out.push(cmd.Code { code, means, retry })
+    }
+    out
+}
+
+pub fn Spec.new(m: cmd.Header, needs: Vec<str>, move fields: Vec<cmd.Field>) -> cmd.Spec {
+    let faults: Vec<str> = []
+    let errors = cmd.codes_of(m.errors, mut faults)
+    let seen: Vec<str> = []
+    let optional_positional = false
+    let list_positional = false
+    for f in fields {
+        if seen.contains(f.name) { faults.push("argument `${f.name}` is declared twice") }
+        seen.push(f.name.clone())
+        if f.positional {
+            if f.base() is .Bool { faults.push("argument `${f.name}` is true or false and cannot be a bare word") }
+            if optional_positional && f.required {
+                faults.push("argument `${f.name}` is a required bare word after one that may be left out")
+            }
+            if list_positional {
+                faults.push("argument `${f.name}` is a bare word after a list, which takes every bare word left")
+            }
+            if !f.required { optional_positional = true }
+            if f.many() { list_positional = true }
+        }
+        if f.element() is .Many { .. } | .Maybe { .. } {
+            faults.push("argument `${f.name}` is a list of lists or of optional values, which the command line cannot spell")
+        }
+        if (f.least > 0 || f.most > 0) && !f.many() {
+            faults.push("argument `${f.name}` has `least` or `most`, which belong on a list")
+        }
+        if f.most > 0 && f.least > f.most {
+            faults.push("argument `${f.name}` needs at least ${f.least} items and takes at most ${f.most}")
+        }
+    }
+    cmd.Spec {
+        name: m.name.clone(),
+        does: m.does.clone(),
+        area: m.area,
+        undo: m.undo,
+        when: m.when.clone(),
+        when_not: m.when_not.clone(),
+        next: std.text.split_whitespace(m.next),
+        takes: m.takes.clone(),
+        example: m.example.clone(),
+        errors,
+        needs: needs.clone(),
+        fields,
+        defaults: cmd.Bag.new(),
+        faults,
+    }
+}
+
+/// Whether a service lets a command change what is kept.
+@derive(Copy, Eq)
+pub enum Effect { Reads, Writes }
+
+/// One service and what holding it lets a command do. The program writes this table once,
+/// for its handful of services; the commands' own `needs` rows say who holds which.
+pub struct Reach { pub service: str, pub effect: cmd.Effect }
+
+/// The hints an MCP client is given about a tool.
+@derive(Copy, Eq)
+pub struct Hints { pub read_only: bool, pub destructive: bool, pub idempotent: bool }
+
+/// The hints, from the command's `needs` row and its `undo`. A service that the table does
+/// not name is a refusal: an unclassified service must not pass as harmless.
+pub fn Spec.hints(s: cmd.Spec, reaches: Vec<cmd.Reach>) -> cmd.Hints fails { cmd.Refusal } {
+    let writes = false
+    for need in s.needs {
+        let known = false
+        for r in reaches {
+            if r.service == need {
+                known = true
+                if r.effect is .Writes { writes = true }
+            }
+        }
+        if !known {
+            fail cmd.refusal(.BrokenCommand, "`${s.name}` needs $need, which the table of services does not classify",
+                "add $need to the table as .Reads or .Writes")
+        }
+    }
+    cmd.Hints {
+        read_only: !writes,
+        destructive: writes && s.undo is .Irreversible,
+        idempotent: !writes,
+    }
+}

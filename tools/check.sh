@@ -1,0 +1,270 @@
+#!/bin/sh
+# The gate: what must hold before a change goes in. Runs the same on every machine.
+# Stops at the first step that does not hold. A step enters here only after a planted
+# fault has shown that it can fail; the fault used is named beside the step.
+#
+# Three levels. What a level leaves out it names, as "left out:".
+#   tools/check.sh --quick      while working: the source rules, types, and the tests of the packages this change
+#                               can have broken (tools/affected.py). Ends QUICK, never GREEN.
+#   tools/check.sh              before a merge: the gate. A time is printed and not judged; `one` runs only when what makes
+#                               the commands has changed since origin/main.
+#   tools/check.sh --full       now and then, on a machine with nothing else to do: every step, and the times are judged.
+#   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
+#                               slower; run it when a package's checks change.
+#   tools/check.sh --only NAME  one step by its short name (clock, check, tests, bits, program,
+#                               lint, one, world, driven, picture, swap, play, sense, scene, ship, plants): for working on that step and for planting a
+#                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
+cd "$(dirname "$0")/.." || exit 1
+export BLOOD_NO_VERDICT_CACHE=1
+# A test's time limit is there to end a hang, not to judge a speed. Blood's own 30 s ended two sound tests at a load of 47
+# (6 and 21 s alone, 27 December 2026). Seen to work: with 2000 here the slow tests end as `timeout` and the step is RED.
+export BLOOD_TEST_TIMEOUT_MS=180000
+# A shell that is not a login shell (ssh HOST command) may not have blood on its path.
+command -v blood >/dev/null 2>&1 || PATH="$HOME/.blood/bin:$PATH"
+export PATH
+plants=0
+only=""
+level=merge
+case "${1:-}" in
+    --quick) level=quick ;;
+    --full) level=full ;;
+    --plants) plants=1 ;;
+    --only) only="${2:?--only needs a step name}" ;;
+    "") ;;
+    *) echo "RED: do not know $1"; exit 2 ;;
+esac
+ran=0
+# Another job may be taking a time on this machine and have asked for quiet: hold, for some minutes at most.
+[ -n "${DUNIYA_QUIET_MINE:-}" ] || tools/quiet.sh wait
+unset DUNIYA_JUDGE_TIMES
+[ "$level" != full ] || export DUNIYA_JUDGE_TIMES=1
+
+# step NAME TITLE COMMAND...
+step() {
+    name=$1; shift
+    [ -z "$only" ] || [ "$only" = "$name" ] || { shift; return 0; }
+    ran=$((ran + 1))
+    echo "== $1"; shift
+    began=$(date +%s)
+    "$@" || { code=$?; echo "RED: $*"; exit "$code"; }
+    # How long the step took, for the reader. Not judged: the gate shares its machine with other
+    # work, and a line here would fail for the wrong reason. Times are judged by `measure`, alone.
+    echo "   ($(( $(date +%s) - began )) s)"
+}
+
+# What the level leaves out is said, so that a short run is never read as a long one.
+left_out() { [ -n "$only" ] || echo "left out: $1 ($2)"; }
+
+# `needs` shows every service, but std.perf reads the clock and names none.
+# Planted fault: a line `let t = std.perf.now_ns()` in pkg/core/src/core.blood.
+no_hidden_clock() {
+    if grep -rnF "std.perf" pkg --include='*.blood'; then
+        echo "std.perf is a clock the checker cannot see"; return 1
+    fi
+    echo "ok: no hidden clock"
+}
+
+# The game image joined to the real world (pkg/play): the tape with the image as the game half, the same
+# hashes as the other machines, a swap at a tick, a refusal, a rewind across a swap, the kept image, no
+# allocation in the game phase. Planted fault: `pkg/play/tools/try.sh --plant chance`: the case `cross` RED.
+# The swap's pass line is a benchmark: judged by --full and not before a merge. A loaded Mac failed it on 27 December 2026 on
+# `main` and on a sound branch alike. Planted fault for the judging: LINE_MS=1 in try.sh, with --full: RED at `time`.
+# drive.sh has a line of its own, under the same switch (its 1000 made a 1: RED with DUNIYA_JUDGE_TIMES=1, GREEN without).
+play() {
+    judge=""; [ -z "${DUNIYA_JUDGE_TIMES:-}" ] || judge=--judge-time
+    out=$(pkg/play/tools/try.sh $judge 2>&1); last=$(echo "$out" | tail -1)
+    echo "$out" | grep -E '^(time:|   Session.swap )' | cut -c1-200
+    echo "$last"
+    case "$last" in "GREEN: every case held") ;; *) echo "$out" | grep -E ': NO' | head -20; return 1 ;; esac
+    # A machine's own file is committed; a run that changed it computed other bits than last time.
+    git diff --quiet -- pkg/play/out || { echo "this run changed pkg/play/out: other bits than the committed ones"; return 1; }
+}
+
+# What an agent sees (pkg/sense): six views of a test room, each a picture and a report counted from its
+# dots; what hides what; the chip against rays on the CPU. `held` is a hash of what must be the same on
+# every chip, and is the same on Metal (M3, M4) and llvmpipe. Planted fault: `try.sh --plant wall-gone`:
+# RED by coin-hidden-by-wall, and another `held`.
+SENSE_HELD="b3:1f659396652c8636"
+sense() {
+    out=$(pkg/sense/tools/try.sh 2>&1 | tail -1)
+    echo "$out" | cut -d'|' -f1,2
+    case "$out" in "try GREEN "*" held=$SENSE_HELD "*) ;; *) echo "$out"; echo "wanted: try GREEN and held=$SENSE_HELD"; return 1 ;; esac
+}
+
+# The 10,000-tick gym tape through the built program (two daemons, a rewind), against every machine's
+# committed hashes in pkg/cli/out. Planted fault: one hash changed in a copy named hashes-planted.txt.
+same_world() {
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" pkg/cli/tools/same.sh 2>&1)
+    echo "$out" | tail -4
+    echo "$out" | tail -1 | grep -q '^GREEN: ' || return 1
+    # A machine's own file is committed; a run that changed it computed other bits than last time.
+    git diff --quiet -- pkg/cli/out || { echo "this run's hashes differ from this machine's committed file"; return 1; }
+}
+
+# Read the counts, not the exit code: a run with tests refused or skipped is a failure.
+# Planted faults: a failing assert; and CC=/nonexistent, which makes every test "refused".
+# With --quick only the packages a change can have broken are tested, and Blood may answer from its cache.
+tests() {
+    what="pkg tools/motion"
+    if [ "$level" = quick ]; then
+        unset BLOOD_NO_VERDICT_CACHE
+        what=$(python3 tools/affected.py) || return 1
+        [ "$what" != ALL ] || what="pkg tools/motion"
+        [ -n "$what" ] || { echo "no package is touched since origin/main: no test to run"; return 0; }
+        echo "testing:" $what
+    fi
+    out=$(blood test $what 2>&1); code=$?
+    echo "$out" | tail -5
+    line=$(echo "$out" | grep -E 'executed=[0-9]+ ' | tail -1)
+    [ -n "$line" ] || { echo "no count line from blood test"; return 1; }
+    num() { echo "$line" | sed -n "s/.*$1=\([0-9][0-9]*\).*/\1/p"; }
+    cached=$(num cached); ran_or_cached=$(( $(num executed) + ${cached:-0} ))
+    [ "$level" = quick ] || [ -z "$cached" ] || { echo "tests were answered from the cache"; return 1; }
+    [ "$ran_or_cached" -gt 0 ] || { echo "no test was executed"; return 1; }
+    [ "$(num failed)" = 0 ] && [ "$(num skipped)" = 0 ] && [ "$(num refused)" = 0 ] \
+        && [ "$ran_or_cached" = "$(num passed)" ] || { echo "tests failed, were skipped or were refused"; return 1; }
+    return "$code"
+}
+
+# The 10,000-tick tape through `sim`, against every other machine's committed hashes
+# (pkg/sim/out). The script also plants its own fault and refuses a cut file each run.
+# Planted fault here: one hash changed in pkg/sim/out/hashes-linux-x86_64.txt.
+same_bits() {
+    out=$(SIM_HOST=$(tools/host.sh) pkg/sim/tools/same.sh 2>&1); code=$?
+    echo "$out" | grep -E '^(CROSS|final|GREEN|RED)' 
+    echo "$out" | tail -1 | grep -q '^GREEN: ' || { echo "$out" | tail -15; return 1; }
+    # A machine's own file is committed; a run that changed it computed other bits than last time.
+    git diff --quiet -- pkg/sim/out || { echo "this run's hashes differ from this machine's committed file:"; git diff --stat -- pkg/sim/out; return 1; }
+    return "$code"
+}
+
+# The program, optimised: the host holds physics and the tick (D-126), and a debug tick costs
+# about 90 times a release one. Planted fault: a stray `)` in pkg/cli/src/main.blood.
+# --export-rt: the program hosts the game's image, which finds Blood's runtime in the program. Without it every
+# load in a project with a game is refused, and `driven` goes RED (seen on 27 December 2026, on the M3).
+program() { mkdir -p bin && blood build --release --export-rt duniya.main -o bin/duniya; }
+
+# One definition: the built program holds its own surfaces against the
+# registry. Planted fault: one `List_for_*` line taken out of `listed` in pkg/cli/src/registry.blood.
+lint() {
+    out=$(bin/duniya lint 2>&1); code=$?
+    echo "$out" | head -1
+    [ "$code" = 0 ] && [ "$(echo "$out" | head -1)" = "ok lint" ] || { echo "$out" | head -20; return 1; }
+}
+
+# One definition, every surface: in a scratch copy one command's definition is changed in one
+# place, and the command line, the MCP schema and the guide must all follow, and nothing else. Two builds of the
+# program. Planted faults: the two of kind `one` in pkg/cli/tools/plant.py.
+one() {
+    out=$(pkg/cli/tools/one.sh 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: one definition changed in one place"*) ;; *) echo "$out" | tail -15; return 1 ;; esac
+}
+
+# The program driven end to end, and handled roughly. Each ends with one line.
+# Planted faults: pkg/cli/tools/plant.py and pkg/daemon/tools/plant.py hold them (kinds drive, rough).
+driven() {
+    for script in drive rough; do
+        out=$(DUNIYA_BIN="$(pwd)/bin/duniya" "pkg/cli/tools/$script.sh" 2>&1)
+        last=$(echo "$out" | tail -1); echo "$last"
+        case "$last" in "$script: GREEN"*) ;; *) echo "$out" | grep -E 'MISMATCH|FAIL|not ok' | head -20; return 1 ;; esac
+    done
+    # What the game did, told apart from physics, and the bodies a game makes. Planted faults: pkg/daemon and pkg/play, plant.py.
+    for script in who-moved made; do
+        out=$(DUNIYA_BIN="$(pwd)/bin/duniya" "pkg/cli/tools/$script.sh" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+        case "$last" in "GREEN: "*) ;; *) echo "$out" | tail -20; return 1 ;; esac
+    done
+}
+
+# A picture drawn off screen by this machine's own chip and looked at by numbers (pkg/gfx): the
+# scene is lit, and all five things in it are seen by their ids. Then the same scene with every
+# light out, which must be called black. Planted fault: `--fault no-light` given to the first run.
+picture() {
+    out=$(pkg/gfx/tools/look.sh 2>&1 | tail -1)
+    echo "$out" | cut -d'|' -f1,3,4
+    case "$out" in *" check=ok "*"instances_seen=5/5"*) ;; *) echo "$out"; return 1 ;; esac
+    dark=$(pkg/gfx/tools/look.sh --fault no-light 2>&1 | tail -1)
+    case "$dark" in *" check=FAIL-black "*) echo "ok: with every light out it is called black" ;; *) echo "$dark"; return 1 ;; esac
+    # The deferred frame: each part is left out in turn and must be missed. Its milliseconds are judged by --full only, on a
+    # quiet machine; a chip that is not the M3's draws it small. Planted faults: pkg/gfx/tools/plant.py.
+    how=--no-time; [ -z "${DUNIYA_JUDGE_TIMES:-}" ] || how=""
+    [ "$(uname)" = Darwin ] || how="--no-time --small"
+    out=$(pkg/gfx/tools/frame.sh $how 2>&1) || { echo "$out" | grep -vE '^ok|: ok' | tail -20; return 1; }
+    echo "$out" | tail -1
+}
+
+# Hot swap end to end (D-126, pkg/live): the stand-in host and the game image are built, and
+# fourteen cases are held: a constant, a field, a column, a trap, a snapshot of both halves.
+# Planted fault: `--plant wrong-tick` given to the script.
+swap() {
+    out=$(pkg/live/tools/try.sh 2>&1); last=$(echo "$out" | tail -1)
+    echo "$out" | grep -E '^   (as built|after a rehearsal) '
+    echo "$last"
+    case "$last" in "GREEN: every case held") ;; *) echo "$out" | grep -E ': NO' | head -20; return 1 ;; esac
+}
+
+# Play, a scene, play (pkg/scene, D-156): the jumps at the hand-overs, a skip that leaves the world of who watched, and every
+# machine's hashes of 35 tapes. Planted faults: `pkg/walk/tools/scene.sh --plants`.
+scene() {
+    out=$(pkg/walk/tools/scene.sh 2>&1) || { echo "$out" | tail -20; return 1; }
+    last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in *GREEN*) ;; *) echo "$out" | tail -20; return 1 ;; esac
+}
+
+# The game as an app that needs nothing of ours (pkg/ship, D-148): made, then played in a sandbox to the development build's
+# hashes. It wants the figure's clips, which are not in Git. Planted faults: its own `--plants`.
+ship() {
+    out=$(pkg/walk/tools/ship.sh --plants 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*" stands alone") ;; *) echo "$out" | tail -20; return 1 ;; esac
+}
+
+step clock   "the world has no hidden clock"           no_hidden_clock
+# A folder of the maintainers' own, not in a published copy, has a check of its own.
+[ ! -d private ] || step private "what stays in private/ stays there" private/tools/check.sh
+step check   "types and ownership"                     blood check pkg tools/motion
+step tests   "tests, by their counts"                  tests
+if [ "$level" = quick ]; then
+    left_out "bits program lint one world driven picture swap play sense" "--quick"
+    echo "QUICK: $(tools/host.sh), $(blood --version). This is not the gate."
+    exit 0
+fi
+step bits    "the same bits as the other machines"     same_bits
+step program "the program builds, optimised"           program
+step lint    "one definition: the program's own lint"  lint
+# Two builds of the program, so only when it can say something: what makes the commands changed, or nobody can tell.
+commands_changed() {
+    base=$(git merge-base origin/main HEAD 2>/dev/null) || return 0
+    paths="pkg/cmd pkg/cli pkg/daemon pkg/mcp workspace.blood package.lock tools/check.sh"
+    ! git diff --quiet "$base" -- $paths || [ -n "$(git ls-files -o --exclude-standard -- $paths)" ]
+}
+if [ "$level" = full ] || [ "$only" = one ] || commands_changed; then
+    step one "one definition: changed once, followed everywhere" one
+else
+    left_out one "nothing that makes the commands changed since origin/main"
+fi
+step world   "the same world through the program"      same_world
+step driven  "the program, driven and handled roughly" driven
+step picture "a picture off screen, and the same in the dark" picture
+step swap    "hot swap, end to end"                    swap
+step play    "the game image on the real world"        play
+step sense   "what an agent sees, by numbers"           sense
+if [ -f pkg/walk/out/clips.anim ]; then step scene "play, a scene, play, with no cut" scene
+else left_out scene "it wants the figure's clips (pkg/walk/tools/clips.sh)"; fi
+if [ "$(uname)" != Darwin ]; then left_out ship "an .app is made on macOS only"
+elif [ "$level" = full ] || [ "$only" = ship ]; then step ship "the game as an app that needs nothing of ours" ship
+else left_out ship "--full: it wants the figure's clips (pkg/walk/tools/clips.sh)"; fi
+[ "$level" = full ] || left_out "the judging of times" "a benchmark: --full, on a quiet machine"
+# Each package proves that its own checks can fail. A fault that survives is a failure here.
+planted() {
+    for script in pkg/*/tools/plant.py; do
+        [ -f "$script" ] || continue
+        echo "-- $script"
+        python3 "$script" | tail -1 | grep -E 'planted=[1-9][0-9]* caught=[0-9]+ survived=0$' || { echo "a planted fault survived, or none was planted: $script"; return 1; }
+    done
+}
+if [ "$plants" = 1 ] || [ "$only" = plants ]; then step plants "planted faults, package by package" planted; fi
+if [ -n "$only" ]; then
+    [ "$ran" = 1 ] || { echo "RED: no step is called $only"; exit 2; }
+    echo "ONLY $only held: $(tools/host.sh), $(blood --version). This is not the gate."
+    exit 0
+fi
+echo "GREEN: $(tools/host.sh), $(uname -sm), $(blood --version), level $level"

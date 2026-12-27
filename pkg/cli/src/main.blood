@@ -1,0 +1,172 @@
+/// The program's entry: `duniya <verb> [args] [--session NAME] [--json] [--host NAME]`.
+/// A line that asks for help is turned into the command that gives it before anything else.
+/// Besides tests, this is the only place that writes `provide`.
+namespace duniya
+
+priv fn put(json: bool, a: daemon.Answer) -> u8 needs { std.sys.Stdio } {
+    let out = if json { "${a.json}\n" } else { a.text.clone() }
+    std.sys.Stdio.write_out_no_sigpipe(out) ?? ()
+    if a.ok { 0 } else { 1 }
+}
+
+priv fn refuse(json: bool, machine: str, command: str, move refusal: cmd.Refusal) -> u8 needs { std.sys.Stdio } {
+    put(json, daemon.Answer.of(daemon.refused(machine, command, move refusal)))
+}
+
+priv fn number_from_env(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return fallback }
+    try { std.num.parse_u64(text)? } catch { _ => fallback }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        // Started by a daemon as the rehearsal of a swap: build the level, run the new image on
+        // the copy of the world that was sent, say the verdict and leave. Nothing else is read.
+        if live.asked(args) is .Some(asked) {
+            return provide { std.Unsafe } {
+                provide { live.Loader, api.Ask, play.Line } { daemon.rehearse(asked, args) }
+            }
+        }
+        let machine = daemon.machine_name()
+        let line = match duniya.read_line(args) {
+            .Ok(line) => line,
+            .Err(refusal) => return refuse(false, machine, PROGRAM, move refusal),
+        }
+        // Every surface is made from the list that describes, which needs no service.
+        let registry = duniya.described()
+        let line = duniya.helped(registry, duniya.joined(registry, move line))
+        if line.host is .Some(host) {
+            return refuse(line.json, machine, line.verb, daemon.refusal(.HostNotBuilt,
+                "`--host` $host was given; reaching a daemon on another machine is not built yet, and nothing was run here instead",
+                "run the command on $host itself, or leave `--host` out"))
+        }
+        let paths = try { daemon.paths()? } catch {
+            e => return refuse(line.json, machine, line.verb, daemon.refusal(.DaemonFailed, "the current folder cannot be resolved: ${e.kind}", "run from the project's folder")),
+        }
+        // The list that runs needs every service. Layers that answer nothing will do: a
+        // listing calls no command. It is kept so that `lint` can hold the two lists equal.
+        let blank = cmd.Turn.registry(cmd.Turn.listing(), PROGRAM)
+        let runs = provide { duniya.Book.Of(move blank, duniya.Surfaces.none(), paths.project.clone(), false), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()) } {
+            duniya.list()
+        }
+        let surfaces = try { duniya.surfaces(registry, move runs)? } catch {
+            refusal => return refuse(line.json, machine, line.verb, move refusal),
+        }
+        let special = duniya.special_of(line.verb)
+        if special is .BeDaemon {
+            let asked: Result<daemon.Daemon, cmd.Refusal> = try {
+                let spec = registry.spec("daemon")?
+                cmd.Command.decode<daemon.Daemon>(cmd.settle(spec, .Words { words: line.rest.clone() })?)?
+            }
+            let a = match move asked {
+                .Ok(a) => a,
+                .Err(refusal) => return refuse(line.json, machine, line.verb, move refusal),
+            }
+            let pid = std.sys.Process.pid().to_u64()
+            let started = std.time.format_rfc3339(std.sys.Clock.wall())
+            let file = daemon.PortFile { pid, socket: paths.socket.clone(), machine: machine.clone(), version: daemon.VERSION, started: started.clone(), why: a.why.clone() }
+            let port = try { daemon.Port.open(paths, file)? } catch {
+                refusal => return refuse(line.json, machine, line.verb, move refusal),
+            }
+            let program = try { std.sys.Process.self_path()? } catch { _ => PROGRAM }
+            let game = daemon.find_game(paths.project, program)
+            let game_said = if game.has() { "its game is ${game.game}" } else { game.why_none.clone() }
+            let state = std.sync.Shared.new_mutex(daemon.State.new(paths.project, pid, machine, a.why, started, a.quiet_limit_s, paths.socket).found_by(paths.found_by).with_game(move game).announced())
+            // Sessions an earlier daemon kept are listed at once; each is replayed when first used.
+            let found: Vec<str> = []
+            for k in move daemon.read_sessions(paths) {
+                let name = k.name.clone()
+                let taken = std.sync.Shared.with_mutex(state) { mut st => st.take_in(move k) }
+                if taken { found.push(name) }
+            }
+            std.sys.Stdio.eprintln("duniya daemon: pid $pid serving ${paths.project} on ${paths.socket}; ${a.why}")
+            std.sys.Stdio.eprintln("duniya daemon: $game_said")
+            if !found.is_empty() { std.sys.Stdio.eprintln("duniya daemon: found ${found.len()} kept session(s): ${std.text.join(found, ", ")}") }
+            let limits = daemon.Limits { stall_ms: a.stall_ms }
+            // The game half and the graphics device are reached through foreign code: only here.
+            let (ended, kept) = provide { std.Unsafe } { provide { live.Loader, api.Ask, play.Line, daemon.Stage.Play, duniya.Book.Of(move registry, move surfaces, paths.project.clone(), false), daemon.Engine.Live(state.share()), daemon.Files.In(paths.project.clone()) } {
+                match daemon.Serving.open(move port, state, limits) {
+                    .Err(ended) => (ended, ""),
+                    .Ok(opened) => {
+                        let serving = opened
+                        // No graphics device yet: the loop comes back at the first `look`, which waits.
+                        let went = provide { daemon.Eyes.Shut } {
+                            serving.run(state, { move req => duniya.ran(req.command, move req.input) }, { req => duniya.is_look(req.command, req.input) })
+                        }
+                        let ended = match move went {
+                            .Ended { ended } => ended,
+                            .Paused => {
+                                // The device is made now and kept until the daemon ends.
+                                let no_device = ""
+                                let with_chip: Option<daemon.Went> = try {
+                                    provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } {
+                                        std.sys.Stdio.eprintln("duniya daemon: pid $pid made its graphics device for the first look: ${gfx.Gpu.chip()}")
+                                        provide { daemon.Eyes.Chip } {
+                                            .Some(serving.run(state, { move req => duniya.ran(req.command, move req.input) }, { _ => false }))
+                                        }
+                                    }
+                                } catch {
+                                    gfx.GpuError { why } => {
+                                        no_device = why.clone()
+                                        .None
+                                    },
+                                }
+                                let rest = match move with_chip {
+                                    .Some(went) => went,
+                                    .None => {
+                                        std.sys.Stdio.eprintln("duniya daemon: pid $pid has no graphics device (${no_device.replace("\n", " ")}); looks are made by rays")
+                                        provide { daemon.Eyes.Rays(no_device.clone()) } {
+                                            serving.run(state, { move req => duniya.ran(req.command, move req.input) }, { _ => false })
+                                        }
+                                    },
+                                }
+                                match move rest {
+                                    .Ended { ended } => ended,
+                                    .Paused => daemon.Ended.Failed { what: "the loop paused with nothing to wait for" },
+                                }
+                            },
+                        }
+                        let kept = daemon.Serving.close(move serving, state)
+                        (ended, kept)
+                    },
+                }
+            } }
+            std.sync.Shared.release_mutex(move state)
+            std.sys.Stdio.eprintln("duniya daemon: pid $pid ${ended.words()}; $kept")
+            return if ended is .Failed { .. } { 1 } else { 0 }
+        }
+        let program = try { std.sys.Process.self_path()? } catch { _ => PROGRAM }
+        let caller = duniya.Caller {
+            session: line.session.clone(),
+            from: if special is .BeMcp { "mcp" } else { "cli" },
+            machine: machine.clone(),
+            paths: paths.clone(),
+            program,
+            quiet_s: number_from_env("DUNIYA_QUIET_S", 900),
+            wait_ms: 30000,
+        }
+        if special is .BeMcp {
+            let checked: Result<mcpd.Mcp, cmd.Refusal> = try {
+                let spec = registry.spec("mcp")?
+                cmd.Command.decode<mcpd.Mcp>(cmd.settle(spec, .Words { words: line.rest.clone() })?)?
+            }
+            if checked is .Err(refusal) { return refuse(line.json, machine, line.verb, move refusal) }
+            let catalog = try { duniya.mcp_catalog(registry)? } catch {
+                refusal => return refuse(line.json, machine, line.verb, move refusal),
+            }
+            let instructions = duniya.greeting(surfaces.pages)
+            let voice = duniya.over_mcp(registry)
+            return provide { duniya.Book.Of(move registry, move surfaces, paths.project.clone(), true), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()) } {
+                mcpd.serve(move catalog, daemon.VERSION, instructions) { name, json =>
+                    let a = duniya.answer_over_mcp(voice, duniya.deliver(caller, name, .Json { text: json.clone() }))
+                    let pictures = duniya.pictures_of(caller.paths.project, a.json)
+                    mcpd.Reply { ok: a.ok, json: a.json, text: a.text, pictures }
+                }
+            }
+        }
+        provide { duniya.Book.Of(move registry, move surfaces, paths.project.clone(), false), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()) } {
+            put(line.json, duniya.deliver(caller, line.verb, .Words { words: line.rest.clone() }))
+        }
+    }
+}

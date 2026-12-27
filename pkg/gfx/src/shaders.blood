@@ -1,0 +1,139 @@
+/// The shaders, in WGSL. One pass draws every instance into three pictures at once (light, id, depth) with the sun's
+/// shadow read from a picture of its own; a second pass turns light into what a screen shows.
+namespace gfx
+
+/// `Globals` and `Instance` as `pack` writes them, and the turn the processor also does (`Quat.turn`).
+const SHARED_WGSL: str = "
+struct Globals {
+    view_proj: mat4x4<f32>,
+    // Where a place of the world falls in the sun's picture.
+    sun_vp: mat4x4<f32>,
+    // Where the camera is; w is the exposure.
+    eye: vec4<f32>,
+    // Towards the sun; w is 1 if the sun's picture was drawn.
+    sun_dir: vec4<f32>,
+    // w is the width of one dot of the sun's picture in the world, in metres.
+    sun_colour: vec4<f32>,
+    ambient: vec4<f32>,
+    sky: vec4<f32>,
+};
+struct Instance {
+    position: vec4<f32>,
+    rotation: vec4<f32>,
+    // The mesh is scaled by xyz; w pulls a capsule's two halves apart.
+    dims: vec4<f32>,
+    // a is 1 for the ground, which is drawn in squares.
+    colour: vec4<f32>,
+    // Where the ground's squares are counted from.
+    origin: vec4<f32>,
+    // x is the id.
+    info: vec4<u32>,
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<storage, read> instances: array<Instance>;
+
+fn turn(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn place(it: Instance, pos: vec3<f32>, cap: f32) -> vec3<f32> {
+    return turn(it.rotation, pos * it.dims.xyz + vec3<f32>(0.0, cap * it.dims.w, 0.0)) + it.position.xyz;
+}
+"
+
+const SCENE_WGSL: str = "
+@group(1) @binding(0) var sun_map: texture_depth_2d;
+@group(1) @binding(1) var sun_sampler: sampler_comparison;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) @interpolate(flat) instance: u32,
+    // Metres ahead of the camera.
+    @location(3) ahead: f32,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) cap: f32, @builtin(instance_index) index: u32) -> VsOut {
+    let it = instances[index];
+    let world = place(it, pos, cap);
+    var out: VsOut;
+    out.clip = globals.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
+    out.normal = turn(it.rotation, normal);
+    out.instance = index;
+    out.ahead = out.clip.w;
+    return out;
+}
+
+// How much of the sun reaches a place: four looks at the sun's picture around where the place falls in it.
+fn sunlit(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (globals.sun_dir.w == 0.0) { return 1.0; }
+    let q = globals.sun_vp * vec4<f32>(p + n * (globals.sun_colour.w * 2.0), 1.0);
+    let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }
+    // What lies behind everything that throws a shadow is still in its shadow.
+    let z = min(q.z, 1.0);
+    let t = 0.5 / f32(textureDimensions(sun_map).x);
+    var lit = textureSampleCompareLevel(sun_map, sun_sampler, uv + vec2<f32>(-t, -t), z);
+    lit += textureSampleCompareLevel(sun_map, sun_sampler, uv + vec2<f32>(t, -t), z);
+    lit += textureSampleCompareLevel(sun_map, sun_sampler, uv + vec2<f32>(-t, t), z);
+    lit += textureSampleCompareLevel(sun_map, sun_sampler, uv + vec2<f32>(t, t), z);
+    return lit * 0.25;
+}
+
+struct FsOut {
+    @location(0) light: vec4<f32>,
+    @location(1) id: u32,
+    @location(2) ahead: f32,
+};
+
+@fragment
+fn fs_main(in: VsOut) -> FsOut {
+    let it = instances[in.instance];
+    let n = normalize(in.normal);
+    // The ground's squares, one metre each, counted in the ground's own frame. Where a square is smaller than a
+    // dot or two the two tones run together, so that the distance does not flicker.
+    let local = turn(vec4<f32>(-it.rotation.xyz, it.rotation.w), in.world - it.origin.xyz);
+    let cell = floor(local.xz);
+    let sum = cell.x + cell.y;
+    let odd = sum - 2.0 * floor(sum * 0.5);
+    let w = fwidth(local.xz);
+    let tone = mix(mix(1.0, 0.55, odd), 0.775, smoothstep(0.25, 0.75, max(w.x, w.y)));
+    let albedo = it.colour.rgb * select(1.0, tone, it.colour.a > 0.5);
+    let facing = max(dot(n, globals.sun_dir.xyz), 0.0);
+    let light = globals.ambient.rgb + globals.sun_colour.rgb * (facing * sunlit(in.world, n));
+    var out: FsOut;
+    out.light = vec4<f32>(albedo * light * globals.eye.w, 1.0);
+    out.id = it.info.x;
+    out.ahead = in.ahead;
+    return out;
+}
+
+// For the sun's picture: only where things are.
+@vertex
+fn vs_sun(@location(0) pos: vec3<f32>, @location(2) cap: f32, @builtin(instance_index) index: u32) -> @builtin(position) vec4<f32> {
+    return globals.sun_vp * vec4<f32>(place(instances[index], pos, cap), 1.0);
+}
+"
+
+/// From light to what a screen shows. The target is sRGB, so the chip does the last curve.
+const TONEMAP_WGSL: str = "
+@group(0) @binding(0) var light: texture_2d<f32>;
+
+@vertex
+fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+
+@fragment
+fn fs_tonemap(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(light, vec2<i32>(pos.xy), 0).rgb;
+    // Brightness is pressed into what a screen has, and the colour keeps its hue: a red thing in full sun stays red.
+    let bright = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return vec4<f32>(c / (1.0 + bright), 1.0);
+}
+"

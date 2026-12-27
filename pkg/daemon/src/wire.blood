@@ -1,0 +1,104 @@
+/// What travels over the command port: one line of JSON each way. A request names a session
+/// and a command and carries the command's arguments, by words or as one JSON object. The
+/// answer is `cmd`'s receipt as JSON, and nothing else: the front makes the text form.
+namespace daemon
+
+/// The session a request means when it names none.
+pub const MAIN: str = "main"
+
+/// One request.
+pub struct Request {
+    /// The session's name; empty means `main`.
+    pub session: str,
+    pub command: str,
+    pub input: cmd.Input,
+    /// Who asks, for `status`: "cli", "mcp".
+    pub from: str,
+}
+
+priv fn texts_json(items: Vec<str>) -> str {
+    "[${std.text.join([std.json.encode(i) for i in items], ",")}]"
+}
+
+/// The request as one line, without its newline. A JSON object travels as text inside a
+/// string, so that a caller's broken JSON is still a whole line and is refused by `cmd` with
+/// its own code.
+pub fn Request.to_line(r: daemon.Request) -> str {
+    let head = "{\"session\":${std.json.encode(r.session)},\"command\":${std.json.encode(r.command)},\"from\":${std.json.encode(r.from)}"
+    match r.input {
+        .Words { words } => "$head,\"words\":${texts_json(words)}}",
+        .Json { text } => "$head,\"json\":${std.json.encode(text)}}",
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(inner) = v.get_view(key) else { return .None }
+    inner.as_str()
+}
+
+/// Reads one request line. What is wrong with it is said in words; the caller turns that
+/// into the refusal `bad_request`.
+pub fn Request.from_line(line: [u8]) -> Result<daemon.Request, str> {
+    let parsed = try { std.json.Value.parse_bytes(line)? } catch {
+        bad => return .Err("the line is not JSON: ${bad.format()}"),
+    }
+    if !parsed.is_object() { return .Err("the line is JSON but not an object") }
+    let .Some(command) = text_of(parsed, "command") else {
+        return .Err("the request has no `command`, or it is not text")
+    }
+    if command.is_empty() { return .Err("the request's `command` is empty") }
+    let session = match parsed.get_view("session") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .Err("the request's `session` is not text"),
+        },
+        .None => "",
+    }
+    let from = text_of(parsed, "from") ?? "unnamed"
+    let has_words = parsed.get_view("words") is .Some(_)
+    let has_json = parsed.get_view("json") is .Some(_)
+    if has_words && has_json { return .Err("the request has both `words` and `json`; send one") }
+    if has_json {
+        let .Some(text) = text_of(parsed, "json") else {
+            return .Err("the request's `json` must be the JSON object as text inside a string")
+        }
+        return .Ok(daemon.Request { session, command, input: .Json { text }, from })
+    }
+    let words: Vec<str> = []
+    if parsed.get_view("words") is .Some(list) {
+        if !list.is_array() { return .Err("the request's `words` is not a list") }
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { break }
+            let .Some(word) = item.as_str() else { return .Err("the request's `words` holds something that is not text") }
+            words.push(word)
+        }
+    }
+    .Ok(daemon.Request { session, command, input: .Words { words }, from })
+}
+
+/// The answer to one request, as every front holds it: the receipt as JSON, the receipt as
+/// one screen of text, and whether the command was done. Over the port only the JSON
+/// travels; the front that reads it makes the text.
+pub struct Answer {
+    pub ok: bool,
+    pub code: str,
+    pub json: str,
+    pub text: str,
+}
+
+pub fn Answer.of(r: cmd.Receipt) -> daemon.Answer {
+    daemon.Answer { ok: r.ok(), code: r.code(), json: r.to_json(), text: r.to_text() }
+}
+
+/// The answer as one line, without its newline: the receipt, and nothing beside it.
+pub fn Answer.to_line(a: daemon.Answer) -> str { a.json.clone() }
+
+/// Reads an answer line: one receipt. Its JSON is kept byte for byte as it came, and the
+/// text form is made here from what it says.
+pub fn Answer.from_line(line: [u8]) -> Result<daemon.Answer, str> {
+    let receipt = match cmd.Receipt.from_json(line) {
+        .Ok(r) => r,
+        .Err(what) => return .Err("the answer is not a receipt: $what"),
+    }
+    .Ok(daemon.Answer { ok: receipt.ok(), code: receipt.code(), json: std.text.from_utf8_lossy(line), text: receipt.to_text() })
+}

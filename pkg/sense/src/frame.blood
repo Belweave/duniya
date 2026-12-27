@@ -1,0 +1,361 @@
+/// From a view to a camera, and from a thing to the part of the picture it could be on. Sums only: no chip.
+namespace sense
+
+/// The ball that holds every thing but the ground: its middle and its radius. With nothing but ground, or
+/// nothing at all, a ball of five metres about the ground's position or the world's middle.
+fn ball_of(things: Vec<Thing>) -> (gfx.V3, f32) {
+    let (low, high) = (gfx.v3(1.0e30, 1.0e30, 1.0e30), gfx.v3(-1.0e30, -1.0e30, -1.0e30))
+    let (solid, ground): (u64, gfx.V3) = (0, gfx.v3(0.0, 0.0, 0.0))
+    for t in things {
+        if t.shape is .Ground {
+            ground = t.position
+            continue
+        }
+        let r = t.shape.reach()
+        low = gfx.v3(std.f32.min(low.x, t.position.x - r), std.f32.min(low.y, t.position.y - r), std.f32.min(low.z, t.position.z - r))
+        high = gfx.v3(std.f32.max(high.x, t.position.x + r), std.f32.max(high.y, t.position.y + r), std.f32.max(high.z, t.position.z + r))
+        solid += 1
+    }
+    if solid == 0 { return (ground, 5.0) }
+    let middle = low.add(high).scale(0.5)
+    let radius: f32 = 0.25
+    for t in things {
+        if t.shape is .Ground { continue }
+        radius = std.f32.max(radius, t.position.sub(middle).length() + t.shape.reach())
+    }
+    (middle, radius)
+}
+
+/// The angle seen from top to bottom when no camera is given: sixty degrees.
+pub const FOV_Y: f32 = 1.0471976
+
+/// How far a camera must stand from the middle of a ball to hold all of it, with a little room around.
+fn stand_off(radius: f32, size: gfx.Size) -> f32 {
+    let (s, k) = core.maths.sin_cos(FOV_Y * 0.5)
+    let up = s / k
+    let across = up * size.width.to_f32() / std.f32.max(size.height.to_f32(), 1.0)
+    let narrow = std.f32.min(up, across)
+    // The sine of the half angle of the narrower way.
+    radius / (narrow / core.maths.sqrt(1.0 + narrow * narrow)) * 1.08
+}
+
+fn is_number(x: f32) -> bool { x == x && x > -1.0e18 && x < 1.0e18 }
+fn is_place(p: gfx.V3) -> bool { is_number(p.x) && is_number(p.y) && is_number(p.z) }
+
+/// The thing `View.Behind` means: by its name, or by `#` and its number.
+fn named(things: Vec<Thing>, text: str) -> u64 fails { Error } {
+    let (found, at): (u64, u64) = (0, 0)
+    for i in 0..things.len() {
+        if things[i].name == text || "#${things[i].number}" == text {
+            found += 1
+            at = i
+        }
+    }
+    if found == 0 { fail Error { code: "no_such_thing", why: "no thing given is called `$text`: name one of the things, or write # and its number" } }
+    if found > 1 { fail Error { code: "two_such_things", why: "$found things given are called `$text`: write # and the number of the one you mean" } }
+    at
+}
+
+/// A camera that looks at `middle` from `away` metres off along `way`.
+fn camera_from(middle: gfx.V3, way: gfx.V3, up: gfx.V3, away: f32, radius: f32) -> gfx.Camera {
+    // Near enough to see a small thing close by; far enough for the ground to run to the horizon.
+    gfx.Camera { eye: middle.add(way.scale(away)), target: middle, up, near: std.f32.min(0.1, std.f32.max(0.001, away * 0.02)), far: std.f32.max(200.0, (away + radius) * 4.0) }
+}
+
+/// Whether a camera holds every thing but the ground: all of each, ahead of it, with a twenty-fifth of the
+/// picture's smaller side to spare at every edge.
+fn holds(all: Vec<Solid>, camera: gfx.Camera, size: gfx.Size) -> bool {
+    // Checked with twice the near distance, so nothing held comes anywhere near being cut by it.
+    let lens = gfx.Camera { eye: camera.eye, target: camera.target, up: camera.up, fov_y: camera.fov_y, near: camera.near * 4.0, far: camera.far }.lens(size)
+    let (w, h) = (size.width.to_f32(), size.height.to_f32())
+    let spare = std.f32.min(w, h) * 0.04
+    for s in all {
+        if s.shape is .Ground { continue }
+        let r = reach_of(s, lens, size)
+        if r.behind || r.beyond || r.whole || r.left < spare || r.top < spare || r.right > w - spare || r.bottom > h - spare { return false }
+    }
+    true
+}
+
+/// The camera that looks at the middle of the things from along `way` and stands as near as it can while it
+/// still holds them all: found by halving, the same for the same things.
+fn framed(things: Vec<Thing>, way: gfx.V3, up: gfx.V3, size: gfx.Size) -> gfx.Camera {
+    let (middle, radius) = ball_of(things)
+    let all = solids(things)
+    let solid = false
+    for s in all { if !(s.shape is .Ground) { solid = true } }
+    let off = stand_off(radius, size)
+    if !solid { return camera_from(middle, way, up, off, radius) }
+    let (too_near, enough): (f32, f32) = (0.0, off * 1.25)
+    for _ in 0..24 {
+        let between = (too_near + enough) * 0.5
+        if holds(all, camera_from(middle, way, up, between, radius), size) { enough = between } else { too_near = between }
+    }
+    camera_from(middle, way, up, enough, radius)
+}
+
+/// The directions tried to get a clear sight of things, in order: four corners at a slope of about 37 degrees, the
+/// same at 52 and at 68, then nearly straight down. From the front and the right first, as `Fit` stands.
+fn ways() -> Vec<gfx.V3> {
+    let out: Vec<gfx.V3> = []
+    for up in [0.92f32, 1.56, 3.0] {
+        for (x, z) in [(0.7f32, 1.0f32), (-0.7, 1.0), (0.7, -1.0), (-0.7, -1.0)] { out.push(gfx.v3(x, up, z).unit()) }
+    }
+    out.push(gfx.v3(0.07, 1.0, 0.1).unit())
+    out
+}
+
+/// Whether a place is inside a thing: a camera there would see through it.
+fn holds_place(s: Solid, p: gfx.V3) -> bool {
+    let v = s.rotation.back().turn(p.sub(s.position))
+    match s.shape {
+        .Ground => v.y <= 0.0
+        .Sphere(radius) => v.length() <= radius
+        .Box(half) => std.f32.abs(v.x) <= half.x && std.f32.abs(v.y) <= half.y && std.f32.abs(v.z) <= half.z
+        .Capsule { radius, half_height } => {
+            let over = std.f32.max(std.f32.abs(v.y) - half_height, 0.0)
+            v.x * v.x + v.z * v.z + over * over <= radius * radius
+        }
+    }
+}
+
+/// How much of a thing a camera sees, by rays: the share, from 0 to 1, of the dots it would cover on the picture
+/// that nothing nearer covers, and how many dots it would cover. The part outside the picture counts as not seen.
+fn clear_share(all: Vec<Solid>, at: u64, camera: gfx.Camera, size: gfx.Size) -> (f32, u64) {
+    let s = all[at]
+    let lens = camera.lens(size)
+    let r = reach_of(s, lens, size)
+    let (w, h) = (size.width.to_f32(), size.height.to_f32())
+    if r.behind || r.beyond || r.right < 0.0 || r.bottom < 0.0 || r.left > w || r.top > h { return (0.0, 0) }
+    let (x0, x1) = (std.f32.max(r.left, 0.0), std.f32.min(r.right + 1.0, w))
+    let (y0, y1) = (std.f32.max(r.top, 0.0), std.f32.min(r.bottom + 1.0, h))
+    let (would, clear): (u64, u64) = (0, 0)
+    for y in y0.to_u64()..y1.to_u64() {
+        for x in x0.to_u64()..x1.to_u64() {
+            let step = lens.through(size, x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let .Some(ahead) = enters(s, lens, step) else { continue }
+            would += 1
+            let free = true
+            for k in 0..all.len() {
+                if k == at { continue }
+                if enters(all[k], lens, step) is .Some(t) { if t < ahead - clear_of(ahead) { free = false } }
+                if !free { break }
+            }
+            if free { clear += 1 }
+        }
+    }
+    if would == 0 { return (0.0, 0) }
+    // What of its outline lies off the picture is not seen.
+    let whole = std.f32.max((r.right - r.left) * (r.bottom - r.top), 1.0)
+    let on = std.f32.max((std.f32.min(r.right, w) - std.f32.max(r.left, 0.0)) * (std.f32.min(r.bottom, h) - std.f32.max(r.top, 0.0)), 0.0)
+    (clear.to_f32() / would.to_f32() * (if r.whole { 1.0 } else { std.f32.min(on / whole, 1.0) }), would)
+}
+
+/// A sight is clear when at least this share of a thing is seen. In a stack each crate still shows its front and
+/// one side past the crate above it, from a slope.
+const CLEAR: f32 = 0.6
+
+/// The size a sight is judged at: the picture's own form, 150 dots on its smaller side at most.
+fn judged_at(size: gfx.Size) -> gfx.Size {
+    let small = std.num.min(size.width, size.height)
+    if small <= 150 { return size }
+    gfx.Size { width: std.num.max(size.width * 150 / small, 1), height: std.num.max(size.height * 150 / small, 1) }
+}
+
+/// The camera of `View.Moving`: the things that can move framed, from the first way that shows each of them clearly,
+/// or else from the way whose worst-seen thing is seen best.
+fn over_moving(things: Vec<Thing>, size: gfx.Size) -> gfx.Camera {
+    let upright = gfx.v3(0.0, 1.0, 0.0)
+    let moving: Vec<Thing> = []
+    let places: Vec<u64> = []
+    for i in 0..things.len() {
+        if !things[i].moves || things[i].shape is .Ground { continue }
+        moving.push(things[i].clone())
+        places.push(i)
+    }
+    if moving.is_empty() { return framed(things, gfx.v3(0.7, 0.5, 1.0).unit(), upright, size) }
+    let all = solids(things)
+    let judged = judged_at(size)
+    let best: Option<gfx.Camera> = .None
+    let most: f32 = -1.0
+    for way in ways() {
+        let camera = framed(moving, way, upright, size)
+        let worst: f32 = 1.0
+        for i in places {
+            // A thing too small to cover a dot at this size takes no part: no way shows it better.
+            let (share, would) = clear_share(all, i, camera, judged)
+            if would > 0 { worst = std.f32.min(worst, share) }
+        }
+        for s in all { if holds_place(s, camera.eye) { worst = 0.0 } }
+        if worst > most {
+            most = worst
+            best = .Some(camera)
+        }
+        if worst >= CLEAR { break }
+    }
+    best ?? framed(moving, ways()[0], upright, size)
+}
+
+fn hundredth(x: f32) -> f32 {
+    let whole = (std.f32.abs(x) * 100.0 + 0.5).to_i64().to_f32() / 100.0
+    if x < 0.0 { 0.0 - whole } else { whole }
+}
+
+fn rounded(p: gfx.V3) -> gfx.V3 { gfx.v3(hundredth(p.x), hundredth(p.y), hundredth(p.z)) }
+
+/// A view that shows the things with these numbers, or, if one view for all of them is not found, the first of
+/// them: for whoever holds a report that says one is hidden or outside. It is tried by rays before it is named, at
+/// this size, so what it shows is not a guess. `.None` when nothing tried shows the first: it is shut in, say.
+pub fn view_showing(things: Vec<Thing>, numbers: Vec<u32>, size: gfx.Size) -> Option<View> {
+    let wanted: Vec<u64> = []
+    for n in numbers { for i in 0..things.len() { if things[i].number == n { wanted.push(i) } } }
+    if wanted.is_empty() { return .None }
+    let all = solids(things)
+    let judged = judged_at(size)
+    if things[wanted[0]].moves {
+        let camera = over_moving(things, size)
+        let every = true
+        for i in wanted {
+            let (share, would) = clear_share(all, i, camera, judged)
+            if share < CLEAR || would < SMALL_DOTS { every = false }
+        }
+        if every { return .Some(.Moving) }
+    }
+    let s = all[wanted[0]]
+    if s.shape is .Ground || !is_place(s.position) { return .None }
+    let at = rounded(s.position)
+    let reach = std.f32.max(s.shape.reach(), 0.05)
+    // From far enough to see what is round it, then nearer: a place may be too narrow for the first.
+    for away in [reach * 4.0 + 2.0, reach * 4.0, reach * 2.0] {
+        for way in ways() {
+            let eye = rounded(s.position.add(way.scale(away)))
+            let inside = false
+            for k in all { if holds_place(k, eye) { inside = true } }
+            if inside { continue }
+            let view = View.From { eye, at }
+            let camera = try { camera_for(things, view, size)? } catch { _ => continue }
+            let (share, would) = clear_share(all, wanted[0], camera, judged)
+            if share >= CLEAR && would >= SMALL_DOTS { return .Some(view) }
+        }
+    }
+    .None
+}
+
+/// The camera a view means for these things and this size. The same input gives the same camera.
+pub fn camera_for(things: Vec<Thing>, view: View, size: gfx.Size) -> gfx.Camera fails { Error } {
+    let (middle, radius) = ball_of(things)
+    let upright = gfx.v3(0.0, 1.0, 0.0)
+    let c = match view {
+        .Moving => over_moving(things, size),
+        .Fit => framed(things, gfx.v3(0.7, 0.5, 1.0).unit(), upright, size),
+        .Above => framed(things, upright, gfx.v3(0.0, 0.0, -1.0), size),
+        .Front => framed(things, gfx.v3(0.0, 0.0, 1.0), upright, size),
+        .Side => framed(things, gfx.v3(1.0, 0.0, 0.0), upright, size),
+        .From { eye, at } => {
+            if !is_place(eye) || !is_place(at) { fail Error { code: "bad_view", why: "a place in the view is not a number" } }
+            let way = at.sub(eye)
+            if way.length() < 1.0e-5 { fail Error { code: "bad_view", why: "the camera looks at the place where it stands: give two different places" } }
+            // Looking straight down or up, "up" on the picture is away along -z, as in `above`.
+            let steep = std.f32.abs(way.unit().y) > 0.999
+            gfx.Camera { eye, target: at, up: if steep { gfx.v3(0.0, 0.0, -1.0) } else { upright }, far: std.f32.max(200.0, (eye.sub(middle).length() + radius) * 4.0) }
+        }
+        .Behind { thing } => {
+            let t = things[named(things, thing)?]
+            let forwards = t.rotation.turn(gfx.v3(0.0, 0.0, 1.0))
+            let flat = gfx.v3(forwards.x, 0.0, forwards.z)
+            let way = if flat.length() < 1.0e-4 { gfx.v3(0.0, 0.0, 1.0) } else { flat.unit() }
+            let reach = std.f32.max(t.shape.reach(), 0.5)
+            let eye = t.position.sub(way.scale(reach * 3.0 + 2.0)).add(gfx.v3(0.0, reach * 1.5 + 1.0, 0.0))
+            gfx.Camera { eye, target: t.position.add(way.scale(reach)), up: upright, far: std.f32.max(200.0, (eye.sub(middle).length() + radius) * 4.0) }
+        }
+        .Exact(camera) => camera,
+    }
+    if !is_place(c.eye) || !is_place(c.target) || !is_place(c.up) || !is_number(c.fov_y) || !is_number(c.near) || !is_number(c.far) {
+        fail Error { code: "bad_view", why: "the camera holds something that is not a number" }
+    }
+    if c.target.sub(c.eye).length() < 1.0e-5 { fail Error { code: "bad_view", why: "the camera looks at the place where it stands" } }
+    if c.target.sub(c.eye).unit().cross(c.up).length() < 1.0e-4 { fail Error { code: "bad_view", why: "the camera's up is along the way it looks: nothing says which way the picture is turned" } }
+    if c.fov_y <= 0.01 || c.fov_y >= 3.1 || c.near <= 0.0 || c.far <= c.near { fail Error { code: "bad_view", why: "the camera's angle must be between 0.01 and 3.1 radians, near above 0, and far beyond near" } }
+    c
+}
+
+/// The part of a picture a thing could be on, worked out from its shape: the box its outline fits in, in dots,
+/// which may reach outside the picture; and how near and far it is ahead of the camera.
+@derive(Copy)
+struct Reach {
+    /// The thing is wholly where the camera cannot see: behind it or nearer than `near`, or beyond `far`.
+    behind: bool
+    beyond: bool
+    /// The thing comes nearer than `near` in part, so its outline cannot be told: the whole picture is taken.
+    whole: bool
+    left: f32
+    top: f32
+    right: f32
+    bottom: f32
+}
+
+/// A place as the camera has it: to the right, upwards, ahead.
+fn before(lens: gfx.Lens, p: gfx.V3) -> gfx.V3 {
+    let v = p.sub(lens.eye)
+    gfx.v3(v.dot(lens.side), v.dot(lens.up), v.dot(lens.ahead))
+}
+
+/// The two edges of a ball's outline along one way of the picture, as "to the side over ahead". The ball is at
+/// `side` and `ahead` with radius `r`, and wholly ahead of the camera.
+fn outline(side: f32, ahead: f32, r: f32) -> (f32, f32) {
+    let root = r * core.maths.sqrt(std.f32.max(side * side + ahead * ahead - r * r, 0.0))
+    let under = ahead * ahead - r * r
+    ((side * ahead - root) / under, (side * ahead + root) / under)
+}
+
+fn reach_of(s: Solid, lens: gfx.Lens, size: gfx.Size) -> Reach {
+    let (w, h) = (size.width.to_f32(), size.height.to_f32())
+    let all = Reach { behind: false, beyond: false, whole: true, left: 0.0, top: 0.0, right: w, bottom: h }
+    // Balls to be held: one for a ball, two for a capsule. Corners to be held: eight for a box.
+    let balls: Vec<(gfx.V3, f32)> = []
+    let corners: Vec<gfx.V3> = []
+    match s.shape {
+        .Ground => return all,
+        .Sphere(radius) => balls.push((before(lens, s.position), radius)),
+        .Capsule { radius, half_height } => {
+            let along = s.rotation.turn(gfx.v3(0.0, half_height, 0.0))
+            balls.push((before(lens, s.position.add(along)), radius))
+            balls.push((before(lens, s.position.sub(along)), radius))
+        }
+        .Box(half) => {
+            for sx in [-1.0f32, 1.0] { for sy in [-1.0f32, 1.0] { for sz in [-1.0f32, 1.0] {
+                corners.push(before(lens, s.position.add(s.rotation.turn(gfx.v3(half.x * sx, half.y * sy, half.z * sz)))))
+            } } }
+        }
+    }
+    let (nearest, farthest): (f32, f32) = (1.0e30, -1.0e30)
+    for (c, r) in balls {
+        nearest = std.f32.min(nearest, c.z - r)
+        farthest = std.f32.max(farthest, c.z + r)
+    }
+    for c in corners {
+        nearest = std.f32.min(nearest, c.z)
+        farthest = std.f32.max(farthest, c.z)
+    }
+    if farthest < lens.near { return Reach { behind: true, beyond: false, whole: false, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+    if nearest > lens.far { return Reach { behind: false, beyond: true, whole: false, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+    // A thing that comes up to the camera, or round it, has no outline that these sums can give.
+    if nearest <= std.f32.max(lens.near * 0.5, 1.0e-4) { return all }
+    let (left, top, right, bottom): (f32, f32, f32, f32) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    for (c, r) in balls {
+        let (x0, x1) = outline(c.x, c.z, r)
+        let (y0, y1) = outline(c.y, c.z, r)
+        left = std.f32.min(left, (x0 * lens.scale_x * 0.5 + 0.5) * w)
+        right = std.f32.max(right, (x1 * lens.scale_x * 0.5 + 0.5) * w)
+        top = std.f32.min(top, (0.5 - y1 * lens.scale_y * 0.5) * h)
+        bottom = std.f32.max(bottom, (0.5 - y0 * lens.scale_y * 0.5) * h)
+    }
+    for c in corners {
+        let (x, y) = ((c.x / c.z * lens.scale_x * 0.5 + 0.5) * w, (0.5 - c.y / c.z * lens.scale_y * 0.5) * h)
+        left = std.f32.min(left, x)
+        right = std.f32.max(right, x)
+        top = std.f32.min(top, y)
+        bottom = std.f32.max(bottom, y)
+    }
+    Reach { behind: false, beyond: false, whole: false, left, top, right, bottom }
+}

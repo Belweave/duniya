@@ -1,0 +1,472 @@
+/// The retarget: a take of a CMU actor put on the skeleton of `skeleton.blood`.
+///
+/// What comes out is a `Bvh`: a motion on 100STYLE's own joints, as if its actor had
+/// made it. What reads that dataset's files then takes it like any other. Everything here works at CMU's 120 frames a second.
+///
+/// **The method.** (1) Every bone's turn in the world is smoothed over a few frames. (2) Our joint
+/// takes the turn of the bone that drives it, times a fixed correction for the two rest poses:
+/// legs 20 degrees apart in CMU's and straight down in ours; elbows that hinge 30 degrees off
+/// ours; trunk, neck and head pitched so that both actors stand alike; feet flat when standing.
+/// (3) The hips' path is scaled by leg length. (4) The ball of the foot goes where CMU's toe joint
+/// is, scaled the same way. While that joint is still and low the foot is on the ground: the ball
+/// is held at one place and one height, and what that moved it dies away in the frames around.
+/// (5) Where a leg would be too short for its foot the hips come down, a few centimetres at most,
+/// smoothly over the frames around. (6) The leg is bent to reach (two-bone IK, `bend_leg`).
+namespace motion
+
+/// Where the ball of a planted foot is, metres above the ground: the mean of 100STYLE's planted feet.
+pub const BALL_HEIGHT: f32 = 0.02
+/// CMU's toe joint counts as on the ground when slower than this (m/s)...
+pub const STILL: f32 = 1.0
+/// ...and no higher than this (metres) above its lowest twentieth...
+pub const LOW: f32 = 0.05
+/// ...for at least this many frames of 120 a second. Shorter gaps than `GAP` are closed.
+pub const LEAST: u64 = 6
+pub const GAP: u64 = 5
+/// Frames (of 120 a second) over which what a contact moved the foot by dies away on each side.
+pub const EASE: u64 = 14
+/// Frames each side of the smoothing: 25 ms for the body, 50 ms for toes and hands, which CMU's own page calls noisy.
+pub const SMOOTH_BODY: u64 = 3
+pub const SMOOTH_ENDS: u64 = 6
+
+/// The CMU bone that drives each of ours, and a second one to go halfway to.
+priv const DRIVES: [str; 24] = [
+    "", "root", "lowerback", "upperback", "upperback", "thorax", "lowerneck", "head",
+    "rclavicle", "rhumerus", "rradius", "rhand", "lclavicle", "lhumerus", "lradius", "lhand",
+    "rfemur", "rtibia", "rfoot", "rtoes", "lfemur", "ltibia", "lfoot", "ltoes",
+]
+priv const HALFWAY: [str; 24] = [
+    "", "", "", "", "thorax", "", "upperneck", "",
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "",
+]
+
+/// What is known of an actor beside 100STYLE's: found once from the actor standing.
+pub struct Match {
+    pub driver: Vec<u64>
+    pub halfway: Vec<u64>
+    /// Our joint's turn is its driver's times this.
+    pub fix: Vec<Quat>
+    /// Our leg's length over the actor's.
+    pub scale: f32
+    /// How far the actor's ankle is above its toe joint when it stands, metres.
+    pub drop: f32
+    /// How far ahead of the scaled toe joint our longer foot's ball lies, metres.
+    pub ahead: f32
+}
+
+/// Which frames of a take the actor stands still in.
+pub struct Standing { pub take: u64, pub first: u64, pub last: u64 }
+
+/// The pitch of a turn: how far its upright leans forwards, radians, seen along the facing.
+priv fn pitch(q: Quat) -> f32 {
+    let up = q.rotate(V3.new(0.0, 1.0, 0.0))
+    core.maths.atan2(up.z, up.y)
+}
+
+priv fn heading(v: V3) -> f32 { core.maths.atan2(v.x, v.z) }
+
+/// The way an actor's hips face: across the two hip joints, turned a quarter.
+priv fn facing(ends: Vec<V3>, left: u64, right: u64) -> f32 {
+    let across = ends[left].sub(ends[right])
+    core.maths.atan2(-across.z, across.x)
+}
+
+priv fn bone(a: Actor, name: str) -> u64 fails { BadFile } {
+    let .Some(b) = a.find(name) else { fail BadFile { why: "the actor has no bone `$name`" } }
+    b
+}
+
+pub fn Match.find(a: Actor, takes: Vec<Take>, standing: Vec<Standing>, skel: Skeleton, wanted: Vec<f32>) -> Match fails { BadFile } {
+    let m = Match { driver: [0], halfway: [0], fix: Vec.filled(JOINTS, Quat {}), scale: 1.0, drop: 0.0, ahead: 0.0 }
+    for j in 1..JOINTS {
+        let d = bone(a, DRIVES[j])?
+        m.driver.push(d)
+        m.halfway.push(if HALFWAY[j].is_empty() { d } else { bone(a, HALFWAY[j])? })
+    }
+    let (lh, rh) = (bone(a, "lhipjoint")?, bone(a, "rhipjoint")?)
+    let theirs: f32 = 0.0
+    for name in ["lfemur", "ltibia", "rfemur", "rtibia"] { theirs += a.bones[bone(a, name)?].along.length() * 0.5 }
+    m.scale = (skel.offsets[THIGH_L + 1].length() + skel.offsets[THIGH_L + 2].length()) / theirs
+
+    let turn: Vec<Quat> = Vec.filled(a.bones.len(), Quat {})
+    let ends: Vec<V3> = Vec.filled(a.bones.len(), V3 {})
+    let lean: Vec<f32> = Vec.filled(JOINTS, 0.0)
+    let flat: Vec<Quat> = Vec.filled(JOINTS, Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
+    let n: f32 = 0.0
+    for s in standing {
+        for f in s.first..s.last {
+            takes[s.take].stand(a, f, mut turn, mut ends)
+            let yaw = Quat.about(1, -facing(ends, lh, rh))
+            for j in 1..8u64 { lean[j] = lean[j] + pitch(yaw.mul(turn[m.driver[j]].nlerp(turn[m.halfway[j]], 0.5))) }
+            for thigh in [THIGH_R, THIGH_L] {
+                let foot = m.driver[thigh + 2]
+                let ankle = ends[a.bones[foot].parent.to_u64()]
+                let sole = ends[foot].sub(ankle)
+                m.drop += (ankle.y - ends[foot].y) * 0.5
+                let level = Quat.about(1, heading(sole))
+                for j in [thigh + 2, thigh + 3] {
+                    let q = turn[m.driver[j]].conj().mul(level).normalised()
+                    let was = flat[j]
+                    let sign: f32 = if q.x * was.x + q.y * was.y + q.z * was.z + q.w * was.w < 0.0 { -1.0 } else { 1.0 }
+                    flat[j] = Quat { x: was.x + q.x * sign, y: was.y + q.y * sign, z: was.z + q.z * sign, w: was.w + q.w * sign }
+                }
+                m.ahead += (skel.offsets[thigh + 3].z - m.scale * core.maths.sqrt(sole.x * sole.x + sole.z * sole.z)) * 0.5
+            }
+            n += 1.0
+        }
+    }
+    if n == 0.0 { fail BadFile { why: "no frame of the actor standing is given" } }
+    m.drop = m.drop / n
+    m.ahead = m.ahead / n
+    for j in 1..8u64 { m.fix[j] = Quat.about(0, wanted[j] - lean[j] / n) }
+    for thigh in [THIGH_R, THIGH_L] {
+        let side: f32 = if thigh == THIGH_L { 1.0 } else { -1.0 }
+        // CMU's rest legs point 20 degrees outwards, and the knee's hinge with them.
+        let out = Quat.about(2, side * 20.0 * (core.maths.PI / 180.0))
+        m.fix[thigh] = out
+        m.fix[thigh + 1] = out
+        m.fix[thigh + 2] = flat[thigh + 2].normalised()
+        m.fix[thigh + 3] = flat[thigh + 3].normalised()
+    }
+    // CMU's elbow hinges 30 degrees from the upright with the arm along x; ours about the upright.
+    for j in [9u64, 10, 11] { m.fix[j] = Quat.about(0, -30.0 * (core.maths.PI / 180.0)) }
+    for j in [13u64, 14, 15] { m.fix[j] = Quat.about(0, -30.0 * (core.maths.PI / 180.0)) }
+    m
+}
+
+/// A take on our skeleton before it is written out: for each frame every joint's turn in the world,
+/// the pelvis's place, and where each foot's ball should be.
+pub struct Fitted {
+    pub frames: u64
+    pub turns: Vec<Quat>
+    pub pelvis: Vec<V3>
+    /// Per frame: left, right.
+    pub ball: Vec<V3>
+    pub down: Vec<bool>
+    /// How far a contact moved a foot from where the take has it: mean and most, metres.
+    pub moved_mean: f32
+    pub moved_most: f32
+}
+
+/// A weighted mean of turns over `window` frames each side, weights falling in a straight line.
+priv fn smooth(all: Vec<Quat>, frames: u64, stride: u64, at: u64, f: u64, window: u64) -> Quat {
+    let c = all[f * stride + at]
+    let s = Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    let a = if f > window { f - window } else { 0 }
+    for k in a..std.num.min(f + window + 1, frames) {
+        let far = if k > f { k - f } else { f - k }
+        let q = all[k * stride + at]
+        let dot = q.x * c.x + q.y * c.y + q.z * c.z + q.w * c.w
+        let w = (window + 1 - far).to_f32() * (if dot < 0.0 { -1.0f32 } else { 1.0f32 })
+        s = Quat { x: s.x + q.x * w, y: s.y + q.y * w, z: s.z + q.z * w, w: s.w + q.w * w }
+    }
+    s.normalised()
+}
+
+priv fn smooth_place(all: Vec<V3>, frames: u64, stride: u64, at: u64, f: u64, window: u64) -> V3 {
+    let s = V3 {}
+    let sum: f32 = 0.0
+    let a = if f > window { f - window } else { 0 }
+    for k in a..std.num.min(f + window + 1, frames) {
+        let w = (window + 1 - (if k > f { k - f } else { f - k })).to_f32()
+        s = s.add(all[k * stride + at].scale(w))
+        sum += w
+    }
+    s.scale(1.0 / sum)
+}
+
+/// The stretches in which a foot is on the ground, first and one past the last.
+priv fn contacts(still: Vec<bool>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = still.len()
+    let f: u64 = 0
+    while f < n {
+        if !still[f] {
+            f += 1
+            continue
+        }
+        let end = f
+        let last = f
+        while end < n && end - last <= GAP {
+            if still[end] { last = end }
+            end += 1
+        }
+        if last + 1 - f >= LEAST { out.push((f, last + 1)) }
+        f = last + 1
+    }
+    out
+}
+
+pub fn Match.fit(m: Match, a: Actor, t: Take, skel: Skeleton) -> Fitted fails { BadFile } {
+    let n = t.frames
+    let turn: Vec<Quat> = Vec.filled(t.bones, Quat {})
+    let ends: Vec<V3> = Vec.filled(t.bones, V3 {})
+    let (lh, rh) = (bone(a, "lhipjoint")?, bone(a, "rhipjoint")?)
+    let raw: Vec<Quat> = Vec.with_capacity(n * JOINTS)
+    let hips: Vec<V3> = Vec.with_capacity(n)
+    let toes: Vec<V3> = Vec.with_capacity(2 * n)
+    for f in 0..n {
+        t.stand(a, f, mut turn, mut ends)
+        raw.push(Quat {})
+        for j in 1..JOINTS { raw.push(turn[m.driver[j]].nlerp(turn[m.halfway[j]], 0.5).mul(m.fix[j]).normalised()) }
+        hips.push(ends[lh].add(ends[rh]).scale(0.5))
+        toes.push(ends[m.driver[THIGH_L + 2]])
+        toes.push(ends[m.driver[THIGH_R + 2]])
+    }
+    let r = Fitted { frames: n, turns: Vec.with_capacity(n * JOINTS), pelvis: Vec.with_capacity(n), ball: Vec.filled(2 * n, V3 {}), down: Vec.filled(2 * n, false), moved_mean: 0.0, moved_most: 0.0 }
+    for f in 0..n {
+        r.turns.push(Quat {})
+        for j in 1..JOINTS {
+            let ends_of_limb = j == 11 || j == 15 || j == THIGH_L + 3 || j == THIGH_R + 3
+            r.turns.push(smooth(raw, n, JOINTS, j, f, if ends_of_limb { SMOOTH_ENDS } else { SMOOTH_BODY }))
+        }
+    }
+    let floors: [f32; 2] = [0.0, 0.0]
+    let (moves, sum): (u64, f64) = (0, 0.0)
+    for side in 0..2u64 {
+        let own: Vec<V3> = Vec.with_capacity(n)
+        for f in 0..n { own.push(smooth_place(toes, n, 2, side, f, SMOOTH_BODY)) }
+        let heights: Vec<f32> = Vec.with_capacity(n)
+        for f in 0..n { heights.push(own[f].y) }
+        let low = percentile(mut heights, 5)
+        let still: Vec<bool> = Vec.with_capacity(n)
+        for f in 0..n {
+            let (b, e) = (if f == 0 { 0 } else { f - 1 }, std.num.min(f + 1, n - 1))
+            let speed = own[e].sub(own[b]).length() * CMU_HZ.to_f32() / (e - b).to_f32()
+            still.push(speed < STILL && own[f].y < low + LOW)
+        }
+        let list = contacts(still)
+        // The floor under this foot in this take: where its toe joint is, in the middle, while it is down.
+        let planted: Vec<f32> = []
+        for (b, e) in list { for f in b..e { planted.push(own[f].y) } }
+        floors[side] = if planted.len() == 0 { low } else { percentile(mut planted, 50) }
+        // Where the ball goes if nothing is on the ground.
+        let thigh = if side == 0 { THIGH_L } else { THIGH_R }
+        let free: Vec<V3> = Vec.with_capacity(n)
+        for f in 0..n {
+            let ahead = r.turns[f * JOINTS + thigh + 2].rotate(V3.new(0.0, 0.0, 1.0))
+            let level = V3.new(ahead.x, 0.0, ahead.z).unit().scale(m.ahead)
+            free.push(V3.new(own[f].x * m.scale + level.x, (own[f].y - floors[side]) * m.scale + BALL_HEIGHT, own[f].z * m.scale + level.z))
+        }
+        // On the ground it is held at the mean of where it was, at one height.
+        let off: Vec<V3> = Vec.filled(n, V3 {})
+        for (b, e) in list {
+            let mean = V3 {}
+            for f in b..e { mean = mean.add(free[f]) }
+            mean = mean.scale(1.0 / (e - b).to_f32())
+            for f in b..e {
+                off[f] = V3.new(mean.x, BALL_HEIGHT, mean.z).sub(free[f])
+                r.down[2 * f + side] = true
+                let size = off[f].length()
+                sum += size.to_f64()
+                moves += 1
+                if size > r.moved_most { r.moved_most = size }
+            }
+        }
+        for (b, e) in list {
+            for k in 1..=EASE {
+                let x = k.to_f32() / (EASE + 1).to_f32()
+                let w = 1.0 - x * x * (3.0 - 2.0 * x)
+                if b >= k && !r.down[2 * (b - k) + side] { off[b - k] = off[b - k].add(off[b].scale(w)) }
+                if e - 1 + k < n && !r.down[2 * (e - 1 + k) + side] { off[e - 1 + k] = off[e - 1 + k].add(off[e - 1].scale(w)) }
+            }
+        }
+        for f in 0..n {
+            let p = free[f].add(off[f])
+            // Neither the ball nor the toe's tip goes under the ground.
+            let tip = r.turns[f * JOINTS + thigh + 3].rotate(skel.tips[thigh + 3])
+            let under = std.f32.max(BALL_HEIGHT - p.y, -(p.y + tip.y))
+            if under > 0.0 && !r.down[2 * f + side] { p.y += under }
+            r.ball[2 * f + side] = p
+        }
+    }
+    if moves > 0 { r.moved_mean = (sum / moves.to_f64()).to_f32() }
+    // The hips over the ankles as the actor had them, and the ankles over the ground as ours are.
+    let floor = (floors[0] + floors[1]) * 0.5
+    let lift = BALL_HEIGHT - skel.offsets[THIGH_L + 3].y - m.scale * m.drop
+    for f in 0..n {
+        let h = smooth_place(hips, n, 1, 0, f, SMOOTH_BODY)
+        r.pelvis.push(V3.new(h.x * m.scale, (h.y - floor) * m.scale + lift, h.z * m.scale))
+    }
+    r
+}
+
+/// Frames (of 120 a second) put on at each end of a clip: a reader finds the root by a mean over 30 frames of 60 each side.
+pub const PAD: u64 = 80
+
+/// The same motion with `PAD` frames before and after it, in which the hips go on as they went over
+/// the nearest 0.6 s and the pose holds. They are never played: without them a mean over the
+/// frames around would find the root slowing at a cut made in the middle of a run.
+pub fn Fitted.padded(r: Fitted) -> Fitted {
+    let n = r.frames
+    let span = std.num.min(72, n - 1)
+    let per = 1.0 / span.to_f32()
+    let first = r.pelvis[span].sub(r.pelvis[0]).scale(per)
+    let last = r.pelvis[n - 1].sub(r.pelvis[n - 1 - span]).scale(per)
+    let o = Fitted { frames: n + 2 * PAD, turns: [], pelvis: [], ball: [], down: [], moved_mean: r.moved_mean, moved_most: r.moved_most }
+    for k in 0..(n + 2 * PAD) {
+        let f = if k < PAD { 0 } else if k >= n + PAD { n - 1 } else { k - PAD }
+        let go = if k < PAD { first.scale(-(PAD - k).to_f32()) } else if k >= n + PAD { last.scale((k + 1 - n - PAD).to_f32()) } else { V3 {} }
+        go.y = 0.0
+        for j in 0..JOINTS { o.turns.push(r.turns[f * JOINTS + j]) }
+        o.pelvis.push(r.pelvis[f].add(go))
+        for side in 0..2u64 {
+            o.ball.push(r.ball[2 * f + side].add(go))
+            o.down.push(r.down[2 * f + side])
+        }
+    }
+    o
+}
+
+/// What the leg bending could not do, and how far the hips came down to help it: mean and most, metres.
+@derive(Copy)
+pub struct Reach { pub misses: u64 = 0, pub worst: f32 = 0.0, pub lowered: f32 = 0.0, pub lowest: f32 = 0.0 }
+
+/// Frames (of 120 a second) each side over which the hips come down and go up again.
+pub const SINK: u64 = 12
+/// How much shorter than its bones a leg is let be, metres: `bend_leg`'s own slack and a little more.
+pub const SHORT: f32 = LEG_SLACK + 0.002
+
+/// One frame's turns, each against the joint above it, in the order a pose has: x, y, z, w from the pelvis on.
+priv fn Fitted.pose(r: Fitted, skel: Skeleton, f: u64, mut pose: Vec<f32>) {
+    for j in 1..JOINTS {
+        let above = if j == PELVIS { Quat {} } else { r.turns[f * JOINTS + skel.parents[j].to_u64()] }
+        let q = above.conj().mul(r.turns[f * JOINTS + j]).normalised()
+        let at = (j - 1) * 4
+        pose[at] = q.x
+        pose[at + 1] = q.y
+        pose[at + 2] = q.z
+        pose[at + 3] = q.w
+    }
+}
+
+/// How far down the hips must come in each frame for both legs to reach their feet, made smooth.
+priv fn Fitted.sink(r: Fitted, skel: Skeleton) -> Vec<f32> {
+    let need: Vec<f32> = Vec.filled(r.frames, 0.0)
+    let pose: Vec<f32> = Vec.filled(TURNING * 4, 0.0)
+    let places: Vec<V3> = Vec.filled(JOINTS, V3 {})
+    let turns: Vec<Quat> = Vec.filled(JOINTS, Quat {})
+    for f in 0..r.frames {
+        r.pose(skel, f, mut pose)
+        skel.places(r.pelvis[f], pose, mut places, mut turns)
+        for side in 0..2u64 {
+            let thigh = if side == 0 { THIGH_L } else { THIGH_R }
+            let to = r.ball[2 * f + side].sub(turns[thigh + 2].rotate(skel.offsets[thigh + 3])).sub(places[thigh])
+            let long = skel.offsets[thigh + 1].length() + skel.offsets[thigh + 2].length() - SHORT
+            let flat = to.x * to.x + to.z * to.z
+            if to.length() <= long || flat >= long * long { continue }
+            need[f] = std.f32.max(need[f], -to.y - core.maths.sqrt(long * long - flat))
+        }
+    }
+    let widest: Vec<f32> = Vec.filled(r.frames, 0.0)
+    let out: Vec<f32> = Vec.with_capacity(r.frames)
+    for f in 0..r.frames { for k in (if f > SINK { f - SINK } else { 0 })..std.num.min(f + SINK + 1, r.frames) { widest[f] = std.f32.max(widest[f], need[k]) } }
+    for f in 0..r.frames {
+        let (s, n): (f32, f32) = (0.0, 0.0)
+        for k in (if f > SINK { f - SINK } else { 0 })..std.num.min(f + SINK + 1, r.frames) {
+            s += widest[k]
+            n += 1.0
+        }
+        out.push(s / n)
+    }
+    out
+}
+
+/// Degrees about y, x and z whose turns `Ry * Rx * Rz` make `q`.
+priv fn yxz(q: Quat) -> V3 {
+    let (x, y, z) = (q.rotate(V3.new(1.0, 0.0, 0.0)), q.rotate(V3.new(0.0, 1.0, 0.0)), q.rotate(V3.new(0.0, 0.0, 1.0)))
+    let d = 180.0 / core.maths.PI
+    V3.new(core.maths.atan2(-z.y, core.maths.sqrt(x.y * x.y + y.y * y.y)) * d, core.maths.atan2(z.x, z.z) * d, core.maths.atan2(x.y, y.y) * d)
+}
+
+/// Brings the hips down where a leg is too short, bends the legs to the feet and writes the motion out on 100STYLE's joints, in centimetres and degrees.
+pub fn Fitted.write(r: Fitted, skel: Skeleton, frame_time: f64, mut reach: Reach) -> Bvh {
+    let b = Bvh { joints: [], channels: 0, frames: r.frames, frame_time: frame_time, values: [] }
+    for j in 1..JOINTS {
+        let list: Vec<Channel> = if j == PELVIS { [.Xposition, .Yposition, .Zposition, .Yrotation, .Xrotation, .Zrotation] } else { [.Yrotation, .Xrotation, .Zrotation] }
+        let first = b.channels
+        b.channels += list.len()
+        b.joints.push(BvhJoint { name: skel.sources[j].clone(), parent: skel.parents[j] - 1, offset: if j == PELVIS { V3 {} } else { skel.offsets[j].scale(1.0 / SOURCE_UNIT) }, channels: move list, first: first, tip: .None })
+    }
+    let down = r.sink(skel)
+    let pose: Vec<f32> = Vec.filled(TURNING * 4, 0.0)
+    let places: Vec<V3> = Vec.filled(JOINTS, V3 {})
+    let turns: Vec<Quat> = Vec.filled(JOINTS, Quat {})
+    for f in 0..r.frames {
+        r.pose(skel, f, mut pose)
+        let p = r.pelvis[f]
+        p.y -= down[f]
+        if f >= PAD && f + PAD < r.frames {
+            reach.lowered += down[f] / (r.frames - 2 * PAD).to_f32()
+            if down[f] > reach.lowest { reach.lowest = down[f] }
+        }
+        skel.places(p, pose, mut places, mut turns)
+        for side in 0..2u64 {
+            let thigh = if side == 0 { THIGH_L } else { THIGH_R }
+            let ankle = r.ball[2 * f + side].sub(turns[thigh + 2].rotate(skel.offsets[thigh + 3]))
+            let miss = bend_leg(mut pose, places, turns, skel, thigh, ankle, 0.0)
+            if f >= PAD && f + PAD < r.frames && miss > 0.001 {
+                reach.misses += 1
+                if miss > reach.worst { reach.worst = miss }
+            }
+        }
+        for x in [p.x, p.y, p.z] { b.values.push(x / SOURCE_UNIT) }
+        for j in 1..JOINTS {
+            let at = (j - 1) * 4
+            let e = yxz(Quat { x: pose[at], y: pose[at + 1], z: pose[at + 2], w: pose[at + 3] })
+            b.values.push(e.y)
+            b.values.push(e.x)
+            b.values.push(e.z)
+        }
+    }
+    b
+}
+
+/// How much shorter than its bones a bent leg stays, metres: a straight one has no plane to bend in.
+pub const LEG_SLACK: f32 = 0.002
+
+/// Bends one leg so that its ankle comes to `target`, in the root's space: the hip and the knee
+/// turn in the plane the leg is already bent in, the hip then swings the leg to the target, and
+/// the foot keeps the turn it had in the root's space. `places` and `turns` are the pose's, as
+/// `Skeleton.places` left them; only `pose` is changed. Returns how far short of the target the
+/// straight leg ends: 0 if it reaches. `twist` turns the foot about the upright by that much more.
+pub fn bend_leg(mut pose: Vec<f32>, places: Vec<V3>, turns: Vec<Quat>, skel: Skeleton, thigh: u64, target: V3, twist: f32) -> f32 {
+    let (calf, foot) = (thigh + 1, thigh + 2)
+    let (a, b, c) = (places[thigh], places[calf], places[foot])
+    let lab = b.sub(a).length()
+    let lcb = c.sub(b).length()
+    let to = target.sub(a)
+    let far = to.length()
+    let reach = lab + lcb - LEG_SLACK
+    if far < 0.05 || lab < 0.01 || lcb < 0.01 { return 0.0 }
+    let miss = if far > reach { far - reach } else { 0.0 }
+    let lat = if far > reach { reach } else { far }
+    let down = c.sub(a).unit()
+    // The way the knee points: its part across the line from hip to ankle. A straight leg has none, and bends forwards.
+    let across = b.sub(a).sub(down.scale(b.sub(a).dot(down)))
+    if across.length() < 0.001 {
+        let ahead = turns[thigh].rotate(V3.new(0.0, 0.0, 1.0))
+        across = ahead.sub(down.scale(ahead.dot(down)))
+    }
+    let axis = down.cross(across).unit()
+    let hip_was = down.angle_to(b.sub(a))
+    let knee_was = a.sub(b).angle_to(c.sub(b))
+    let hip_now = arc_cos((lab * lab + lat * lat - lcb * lcb) / (2.0 * lab * lat))
+    let knee_now = arc_cos((lab * lab + lcb * lcb - lat * lat) / (2.0 * lab * lcb))
+    let r0 = Quat.about_axis(axis, hip_now - hip_was)
+    let r1 = Quat.about_axis(axis, knee_now - knee_was)
+    let r2 = Quat.from_to(down, to.unit())
+    let above = turns[skel.parents[thigh].to_u64()]
+    let thigh_now = r2.mul(r0).mul(turns[thigh])
+    let calf_now = r2.mul(r0).mul(r1).mul(turns[calf])
+    let locals: [Quat; 3] = [above.conj().mul(thigh_now).normalised(), thigh_now.conj().mul(calf_now).normalised(), calf_now.conj().mul(Quat.about(1, twist).mul(turns[foot])).normalised()]
+    for k in 0..3u64 {
+        let at = (thigh + k - 1) * 4
+        pose[at] = locals[k].x
+        pose[at + 1] = locals[k].y
+        pose[at + 2] = locals[k].z
+        pose[at + 3] = locals[k].w
+    }
+    miss
+}

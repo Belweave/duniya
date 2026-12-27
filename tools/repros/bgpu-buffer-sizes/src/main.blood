@@ -1,0 +1,58 @@
+/// bgpu v0.1.3 on Metal traps in `CommandEncoder.update_sizes` (bgpu-hal/metal/command_pass.blood:158) when a shader asks
+/// for the length of an array in a bind group with fewer buffers than the group before it had: the place where the last
+/// buffer was found is kept as a hint for the next group, and `hint + k - n` is then still past the end of its list.
+///
+/// The shader need not ask for a length: every array it declares without one is measured.
+/// Expected: `last = 5`. Seen: a trap, `index 2 out of bounds for len 1`. With `--short` two of the first group's arrays
+/// have a fixed length, so they are not measured, and it prints what it should.
+namespace buffer_sizes
+
+fn shader(b: str, c: str) -> str { "
+@group(0) @binding(0) var<storage, read> a: array<u32>;
+@group(0) @binding(1) var<storage, read> b: array<u32$b>;
+@group(0) @binding(2) var<storage, read> c: array<u32$c>;
+@group(0) @binding(3) var<storage, read_write> out: array<u32, 4>;
+@group(1) @binding(0) var<storage, read> last: array<u32>;
+@compute @workgroup_size(1) fn main() { out[0] = arrayLength(&a) + b[0] + c[0]; out[1] = arrayLength(&last); }
+" }
+
+fn list(d: bgpu.Device, words: u64) -> bgpu.Buffer needs { bgpu.Gpu, std.Log } {
+    d.create_buffer(label: "list", size: words * 4, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_SRC)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let short = std.os.args().len() > 0
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } {
+        try {
+            let instance = bgpu.Instance.new()
+            defer instance.close()
+            let adapter = instance.request_adapter()?
+            defer adapter.close()
+            let d = adapter.request_device()?
+            defer d.close()
+            let read: bgpu_types.BindingType = .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: .None }
+            let write: bgpu_types.BindingType = .Buffer { ty: .Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: .None }
+            let stage = bgpu_types.ShaderStages.COMPUTE
+            let l0 = d.create_bind_group_layout(label: "four", entries: [.{ binding: 0, visibility: stage, ty: read }, .{ binding: 1, visibility: stage, ty: read }, .{ binding: 2, visibility: stage, ty: read }, .{ binding: 3, visibility: stage, ty: write }])
+            let l1 = d.create_bind_group_layout(label: "one", entries: [.{ binding: 0, visibility: stage, ty: read }])
+            let out = list(d, 4)
+            let g0 = d.create_bind_group(label: "four", layout: l0, entries: [.{ binding: 0, resource: list(d, 2).as_entire_binding() }, .{ binding: 1, resource: list(d, 3).as_entire_binding() }, .{ binding: 2, resource: list(d, 4).as_entire_binding() }, .{ binding: 3, resource: out.as_entire_binding() }])
+            let g1 = d.create_bind_group(label: "one", layout: l1, entries: [.{ binding: 0, resource: list(d, 5).as_entire_binding() }])
+            let m = d.create_shader_module(label: "sizes", source: .Wgsl(if short { shader(", 3", ", 4") } else { shader("", "") }))
+            let p = d.create_compute_pipeline(label: "sizes", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(l0), .Some(l1)])), module: m, entry_point: "main")
+            let e = d.create_command_encoder()
+            let pass = e.begin_compute_pass(label: "sizes")
+            pass.set_pipeline(p)
+            pass.set_bind_group(0, g0)
+            pass.set_bind_group(1, g1)
+            pass.dispatch_workgroups(1)
+            pass.end(mut e)
+            let copy = d.create_buffer(label: "copy", size: 16, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+            e.copy_buffer_to_buffer(out, 0, copy, 0, .Some(16))
+            let _ = d.submit([e.finish()])
+            let bytes = d.read_buffer(copy)?
+            std.sys.Stdio.eprintln("first = ${bytes[0]}, last = ${bytes[4]}")
+            0
+        } catch { _ => 1 }
+    } }
+}

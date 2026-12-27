@@ -1,0 +1,145 @@
+/// How a script is written: one value, a table. States, signals, variables, actions and events are enums of the game's own, so
+/// a misspelt one is a compile error at the line that misspells it. `compile` makes a `Def` of it, `book` a `Book` of those.
+namespace script
+
+/// For a script that has none of one kind: `script.Script<St, script.No, script.No, Act, Ev>`.
+@derive(Copy, Eq, Show, std.Enum)
+pub enum No { None }
+
+/// A wait, as written.
+pub enum W<G, E> {
+    /// So many ticks, sixty to a second.
+    Ticks(u32),
+    /// A signal of this state is up. It may have been raised before the wait began.
+    Signal(G),
+    /// An event comes while it waits.
+    Event(E, Who),
+    /// All of these, or the first of these. They nest.
+    All(Vec<W<G, E>>),
+    Any(Vec<W<G, E>>),
+}
+
+/// A step, as written.
+pub enum Op<S, G, V, A, E> {
+    /// Sleep until the wait holds. One that holds already does not sleep.
+    Wait(W<G, E>),
+    /// Leave this state (its tracks stop, its `Exit` block runs) and enter another, in this tick.
+    Go(S),
+    /// Raise a signal for the other tracks of this state.
+    Raise(G),
+    /// Carry out one of the script's actions.
+    Do(A),
+    /// `If(var, cmp, k, state)`: go to `state` when `var cmp k`, else carry on.
+    If(V, Cmp, i64, S),
+}
+
+/// When the tracks of a block start. Each inner list is one track; the tracks of a block run side by side.
+pub enum On<S, G, V, A, E> {
+    Enter(Vec<Vec<Op<S, G, V, A, E>>>),
+    /// Every tick, once the run before has come to its end.
+    Update(Vec<Vec<Op<S, G, V, A, E>>>),
+    /// Each time the event comes. One that still runs starts over.
+    Event(E, Who, Vec<Vec<Op<S, G, V, A, E>>>),
+    /// When the state is left. No `Wait`, `Go` or `If` here.
+    Exit(Vec<Vec<Op<S, G, V, A, E>>>),
+}
+
+pub struct State<S, G, V, A, E> {
+    name: S,
+    /// A script ends in a `last` state, once its tracks have run out. Every other state needs a way out.
+    last: bool = false,
+    on: Vec<On<S, G, V, A, E>> = [],
+}
+
+pub struct Script<S, G, V, A, E> {
+    name: str,
+    start: S,
+    /// The signals the game sends from outside (`Scripts.send`), and the events it posts (`Scripts.post`).
+    inputs: Vec<G> = [],
+    hears: Vec<E> = [],
+    /// Variables start at 0 unless given a value here.
+    init: Vec<(V, i64)> = [],
+    /// The most ticks it may run. One that takes the player's hands has one: whatever goes wrong, they come back.
+    limit: u32 = 0,
+    states: Vec<State<S, G, V, A, E>>,
+}
+
+fn names_of<T: std.Variants + std.Name>() -> Vec<str> {
+    if std.mem.same_type<T, No>() { return [] }
+    std.Variants.values<T>().map { x => x.name() }
+}
+
+fn at<T: std.arena.Ordinal>(x: T) -> u32 { x.index().to_u32() }
+
+fn wait_of<G: std.arena.Ordinal, E: std.arena.Ordinal>(w: W<G, E>) -> Wait {
+    match w {
+        .Ticks(n) => .Ticks(n),
+        .Signal(g) => .Signal(at(g)),
+        .Event(kind, who) => .Event(at(kind), who),
+        .All(of) => .All(of.map { x => wait_of(x) }),
+        .Any(of) => .Any(of.map { x => wait_of(x) }),
+    }
+}
+
+fn tracks_of<S: std.arena.Ordinal, G: std.arena.Ordinal, V: std.arena.Ordinal, A: std.arena.Ordinal, E: std.arena.Ordinal>(tracks: Vec<Vec<Op<S, G, V, A, E>>>) -> Vec<Vec<Step>> {
+    let out: Vec<Vec<Step>> = []
+    for track in tracks {
+        let steps: Vec<Step> = []
+        for op in track {
+            steps.push(match op {
+                .Wait(w) => Step.Wait(wait_of(w)),
+                .Go(s) => Step.Go(at(s)),
+                .Raise(g) => Step.Raise(at(g)),
+                .Do(a) => Step.Do(at(a)),
+                .If(v, cmp, k, s) => Step.If { var: at(v), cmp, k, to: at(s) },
+            })
+        }
+        out.push(move steps)
+    }
+    out
+}
+
+/// The table as plain data. States come out in the order of their enum; one that the table never describes comes out empty,
+/// and `check` then says that it has no way out.
+pub fn compile<
+    S: std.arena.Ordinal + std.Variants + std.Name,
+    G: std.arena.Ordinal + std.Variants + std.Name,
+    V: std.arena.Ordinal + std.Variants + std.Name,
+    A: std.arena.Ordinal + std.Variants + std.Name,
+    E: std.arena.Ordinal + std.Variants + std.Name,
+>(s: Script<S, G, V, A, E>) -> Def {
+    let states: Vec<StateDef> = names_of<S>().map { n => StateDef { name: n.clone(), last: false, blocks: [] } }
+    for st in s.states {
+        let i = st.name.index()
+        if st.last { states[i].last = true }
+        for on in st.on {
+            states[i].blocks.push(match on {
+                .Enter(tracks) => BlockDef { on: .Enter, tracks: tracks_of(tracks) },
+                .Update(tracks) => BlockDef { on: .Update, tracks: tracks_of(tracks) },
+                .Event(kind, who, tracks) => BlockDef { on: .Event(at(kind), who), tracks: tracks_of(tracks) },
+                .Exit(tracks) => BlockDef { on: .Exit, tracks: tracks_of(tracks) },
+            })
+        }
+    }
+    let vars: Vec<VarDef> = names_of<V>().map { n => VarDef { name: n.clone(), init: 0 } }
+    for pair in s.init { vars[pair.0.index()].init = pair.1 }
+    Def {
+        name: s.name.clone(), start: at(s.start), limit: s.limit, states, signals: names_of<G>(), inputs: s.inputs.map { g => at(g) },
+        hears: s.hears.map { e => at(e) }, vars, actions: names_of<A>(), events: names_of<E>(),
+    }
+}
+
+/// The scripts of a game. As a constant it is made by the compiler, so a book with a fault in it is not built: the compiler
+/// says `assertion_failed` at the constant, and `faults` of the same list says which script, which state and what.
+pub fn book(defs: Vec<Def>) -> Book {
+    assert faults(defs).is_empty()
+    bound(defs)
+}
+
+/// The same without the check: for tests that need a wrong script to run.
+pub fn bound(defs: Vec<Def>) -> Book {
+    let shapes = defs.map { d => d.shape() }
+    let stamp = START
+    for s in shapes { stamp = s.mix(stamp) }
+    Book { defs: defs.clone(), shapes, stamp }
+}

@@ -1,0 +1,180 @@
+/// What is searched: a row of numbers for every frame, and the brute-force search over them.
+///
+/// Every number of a row is seen from the frame's root:
+///
+/// | Columns | What | Group |
+/// |---|---|---|
+/// | 0-5 | where the root will be in 20, 40 and 60 frames: x, z | 0: the way |
+/// | 6-11 | which way it will face then: sine and cosine of the turn | 1: the facing |
+/// | 12-17 | where the left and the right ankle are | 2: the feet |
+/// | 18-23 | how fast they move | 3: the feet's speed |
+/// | 24-26 | how fast the pelvis moves | 4: the hips' speed |
+///
+/// A column has its mean taken off and is divided by the spread of its group, so every group counts alike; what a group counts
+/// is given with each search. The matrix is kept a column after a column, and each row's cost is the same sum in the
+/// same order whatever the width of the processor's vectors: the answer has the same bits on every machine.
+namespace anim
+
+pub const FEATURES: u64 = 27
+/// How far ahead the way is asked for, in frames. A clip's last `HORIZON` frames can be played, not chosen.
+pub const AHEAD: [u64; 3] = [20, 40, 60]
+pub const HORIZON: u64 = 60
+pub const GROUPS: u64 = 5
+priv const GROUP_AT: [u64; 6] = [0, 6, 12, 18, 24, 27]
+/// From this column on it is the pose; before it, the way.
+priv const POSE_AT: u64 = 12
+/// And from this one on how fast it moves.
+priv const SPEED_AT: u64 = 18
+priv const BLOCK: u64 = 256
+
+@derive(Copy)
+priv struct Rows { first: u64, count: u64, frames: u64, tags: u32 }
+
+pub struct Matrix {
+    pub rows: u64
+    priv stride: u64
+    /// `FEATURES * stride` numbers: column 0, then column 1, and so on.
+    priv cols: Vec<f32>
+    priv mean: Vec<f32>
+    priv scale: Vec<f32>
+    priv clips: Vec<Rows>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Found { pub row: u64, pub cost: f32 }
+
+/// `around` is the sine and cosine of every frame's facing: they are asked for five times a frame.
+fn pose_features(l: Library, g: u64, around: Vec<(f32, f32)>, mut out: Vec<f32>) {
+    // Speed is from the frame before, or to the frame after for a clip's first.
+    let from = if g == l.clips[l.clip_of[g].to_u64()].first { g } else { g - 1 }
+    let to = from + 1
+    let (sn, cs) = around[g]
+    for k in 0..3u64 {
+        let (at, a, b) = if k < 2 { (l.ankles[2 * g + k], l.ankles[2 * from + k], l.ankles[2 * to + k]) } else { (V3 {}, l.pelvis[from], l.pelvis[to]) }
+        let v = l.captured(to, around[to], b).sub(l.captured(from, around[from], a)).scale(HZ).turned(0.0 - sn, cs)
+        if k < 2 { for (i, x) in [(0u64, at.x), (1, at.y), (2, at.z)] { out[12 + 3 * k + i] = x } }
+        for (i, x) in [(0u64, v.x), (1, v.y), (2, v.z)] { out[18 + 3 * k + i] = x }
+    }
+}
+
+fn way_features(l: Library, g: u64, around: Vec<(f32, f32)>, mut out: Vec<f32>) {
+    let (sn, cs) = around[g]
+    for k in 0..3u64 {
+        let (now, then) = (l.root[g], l.root[g + AHEAD[k]])
+        let d = V3.new(then.x - now.x, 0.0, then.z - now.z).turned(0.0 - sn, cs)
+        let (ts, tc) = core.maths.sin_cos(then.y - now.y)
+        for (i, x) in [(2 * k, d.x), (2 * k + 1, d.z), (6 + 2 * k, ts), (7 + 2 * k, tc)] { out[i] = x }
+    }
+}
+
+pub fn Matrix.build(l: Library) -> Matrix {
+    let rows = l.frames
+    let stride = (rows + 7) / 8 * 8
+    let m = Matrix { rows, stride, cols: Vec.filled(FEATURES * stride, 0.0), mean: Vec.filled(FEATURES, 0.0), scale: Vec.filled(FEATURES, 1.0), clips: [] }
+    let one: Vec<f32> = Vec.filled(FEATURES, 0.0)
+    let sum: Vec<f64> = Vec.filled(FEATURES, 0.0)
+    let n: u64 = 0
+    let around: Vec<(f32, f32)> = Vec.with_capacity(rows)
+    for r in l.root { around.push(core.maths.sin_cos(r.y)) }
+    for c in l.clips {
+        let count = if c.frames > HORIZON { c.frames - HORIZON } else { 0 }
+        m.clips.push(Rows { first: c.first, count, frames: c.frames, tags: c.tags })
+        for g in c.first..(c.first + c.frames) {
+            for f in 0..FEATURES { one[f] = 0.0 }
+            pose_features(l, g, around, mut one)
+            if g < c.first + count {
+                way_features(l, g, around, mut one)
+                for f in 0..FEATURES { sum[f] += one[f].to_f64() }
+                n += 1
+            }
+            for f in 0..FEATURES { m.cols[f * stride + g] = one[f] }
+        }
+    }
+    if n == 0 { return m }
+    // Means and spreads over the rows that can be chosen, in f64, in one fixed order.
+    for k in 0..GROUPS {
+        let all: f64 = 0.0
+        for f in GROUP_AT[k]..GROUP_AT[k + 1] {
+            m.mean[f] = (sum[f] / n.to_f64()).to_f32()
+            for r in m.clips { for g in r.first..(r.first + r.count) {
+                let d = (m.cols[f * stride + g] - m.mean[f]).to_f64()
+                all += d * d
+            } }
+        }
+        let spread = core.maths.sqrt((all / (n * (GROUP_AT[k + 1] - GROUP_AT[k])).to_f64()).to_f32())
+        for f in GROUP_AT[k]..GROUP_AT[k + 1] { m.scale[f] = if spread > 0.000001 { 1.0 / spread } else { 0.0 } }
+    }
+    for f in 0..FEATURES { for r in m.clips { for g in r.first..(r.first + r.frames) {
+        // A row that cannot be chosen keeps its pose, for the question; its way is nothing.
+        m.cols[f * stride + g] = if f < POSE_AT && g >= r.first + r.count { 0.0 } else { (m.cols[f * stride + g] - m.mean[f]) * m.scale[f] }
+    } } }
+    m
+}
+
+/// A measured number as the matrix keeps it.
+fn Matrix.kept(m: Matrix, column: u64, measured: f32) -> f32 { (measured - m.mean[column]) * m.scale[column] }
+fn Matrix.at(m: Matrix, row: u64, column: u64) -> f32 { m.cols[column * m.stride + row] }
+
+/// Whether the row of a frame may be chosen at all, by one who may have the clips of these tags.
+fn Matrix.may(m: Matrix, l: Library, row: u64, tags: u32) -> bool {
+    let r = m.clips[l.clip_of[row].to_u64()]
+    row < r.first + r.count && r.tags & tags != 0
+}
+
+/// The cost of one row: over the columns, in order, the squared difference by the weight of its group.
+fn Matrix.cost(m: Matrix, row: u64, query: Vec<f32>, weights: [f32; 5]) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..GROUPS { for f in GROUP_AT[k]..GROUP_AT[k + 1] {
+        let d = (m.cols[f * m.stride + row] - query[f]) * weights[k]
+        sum += d * d
+    } }
+    sum
+}
+
+/// The row of least cost among the clips that have one of `tags`; of equal costs the first. `costs` is working room of
+/// `search_room()` numbers. Nothing is allocated. `row` is `rows` if nothing could be chosen.
+pub fn Matrix.search(m: Matrix, query: Vec<f32>, weights: [f32; 5], tags: u32, mut costs: Vec<f32>) -> Found {
+    let (best, at): (f32, u64) = (std.f32.INFINITY, m.rows)
+    let cols: [f32] = m.cols
+    let room: [f32] = costs.items.slice_mut(0, BLOCK)
+    for r in m.clips {
+        if r.tags & tags == 0 { continue }
+        let (lo, end) = (r.first, r.first + r.count)
+        while lo < end {
+            let n = std.num.min(BLOCK, end - lo)
+            let wide = n / 8 * 8
+            let low = std.simd.f32x8.splat(std.f32.INFINITY)
+            let i: u64 = 0
+            // Eight rows at a time, each in its own lane.
+            while i < wide {
+                let sum = std.simd.f32x8.splat(0.0)
+                let col = lo + i
+                for k in 0..GROUPS {
+                    let w = std.simd.f32x8.splat(weights[k])
+                    for f in GROUP_AT[k]..GROUP_AT[k + 1] {
+                        let d = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(cols, col), std.simd.f32x8.splat(query[f])), w)
+                        sum = std.simd.f32x8.add(sum, std.simd.f32x8.mul(d, d))
+                        col += m.stride
+                    }
+                }
+                std.simd.f32x8.store_slice(sum, mut room, i)
+                low = std.simd.f32x8.min(sum, low)
+                i += 8
+            }
+            let least = std.simd.f32x8.reduce_min(low)
+            while i < n {
+                room[i] = m.cost(lo + i, query, weights)
+                if room[i] < least { least = room[i] }
+                i += 1
+            }
+            // Only a block that holds something better is looked through for where it is.
+            if least < best {
+                for k in 0..n { if room[k] == least { best = least; at = lo + k; break } }
+            }
+            lo += n
+        }
+    }
+    Found { row: at, cost: best }
+}
+
+pub fn search_room() -> u64 { BLOCK }

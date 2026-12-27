@@ -1,0 +1,121 @@
+/// What `render` gives back: three pictures of the same scene from the same camera, dot for dot.
+namespace gfx
+
+pub struct Picture {
+    pub size: Size
+    /// Colour: lit, tone-mapped, sRGB. Four bytes a dot (red, green, blue, 255), by rows from the top.
+    pub colour: Vec<u8>
+    /// Metres ahead of the camera to what is seen at each dot, measured along the way the camera looks.
+    /// 0.0 where nothing is seen.
+    pub depth: Vec<f32>
+    /// The id of the instance seen at each dot, exactly: no dot holds a blend of two. `NOTHING` where none is.
+    pub ids: Vec<u32>
+}
+
+/// Which instance is under the dot `x` from the left and `y` from the top. `.None` for no instance, or a dot outside.
+pub fn Picture.id_at(p: Picture, x: u32, y: u32) -> Option<u32> {
+    if x >= p.size.width || y >= p.size.height { return .None }
+    let id = p.ids[y.to_u64() * p.size.width.to_u64() + x.to_u64()]
+    if id == NOTHING { .None } else { .Some(id) }
+}
+
+/// How far ahead of the camera the thing under a dot is, in metres. `.None` where nothing is seen, or outside.
+pub fn Picture.depth_at(p: Picture, x: u32, y: u32) -> Option<f32> {
+    if p.id_at(x, y) is .None { return .None }
+    .Some(p.depth[y.to_u64() * p.size.width.to_u64() + x.to_u64()])
+}
+
+/// The colour bytes of a dot: red, green, blue. Black outside the picture.
+pub fn Picture.colour_at(p: Picture, x: u32, y: u32) -> (u8, u8, u8) {
+    if x >= p.size.width || y >= p.size.height { return (0, 0, 0) }
+    let at = (y.to_u64() * p.size.width.to_u64() + x.to_u64()) * 4
+    (p.colour[at], p.colour[at + 1], p.colour[at + 2])
+}
+
+/// How many dots show the instance `id`.
+pub fn Picture.dots_of(p: Picture, id: u32) -> u64 {
+    let n: u64 = 0
+    for x in p.ids { if x == id { n += 1 } }
+    n
+}
+
+/// The pixel bytes of all three pictures, one after another: colour, then depth and ids as little-endian words.
+/// This is what `hash` is the hash of.
+pub fn Picture.bytes(p: Picture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.colour.len() * 3)
+    out.push_bytes(p.colour)
+    for d in p.depth { out.push_u32_le(d.to_bits()) }
+    for id in p.ids { out.push_u32_le(id) }
+    out
+}
+
+/// A name for exactly these pixels: `b3:` and the first sixteen bytes of the BLAKE3 hash of `bytes()`, in hex.
+/// The same scene on the same machine gives the same hash, run after run.
+pub fn Picture.hash(p: Picture) -> str {
+    let all = std.hash.blake3(p.bytes())
+    "b3:${std.enc.hex_str_in(all[0..16], .Lower)}"
+}
+
+/// The colour picture as a PNG file.
+pub fn Picture.colour_png(p: Picture) -> Vec<u8> { png(p.colour, p.size) }
+
+/// The depth picture as a PNG file for eyes: the nearest thing seen is white, the farthest a dark grey, and where
+/// nothing is seen it is black. The grey follows one over the distance, so that what is near keeps most of the greys,
+/// and it is spread between the nearest and the farthest depth in this picture: two pictures cannot be compared by
+/// their greys. `depth_at` has the metres.
+pub fn Picture.depth_png(p: Picture) -> Vec<u8> {
+    let (near, far) = p.depth_range()
+    let span = if far > near { 1.0 / near - 1.0 / far } else { 1.0 }
+    let out: Vec<u8> = Vec.with_capacity(p.depth.len() * 4)
+    for i in 0..p.depth.len() {
+        let grey: u8 = if p.ids[i] == NOTHING || far <= near { if p.ids[i] == NOTHING { 0 } else { 255 } } else { (64.0 + (1.0 / p.depth[i] - 1.0 / far) / span * 191.0 + 0.5).to_u8() }
+        for b in [grey, grey, grey, 255u8] { out.push(b) }
+    }
+    png(out, p.size)
+}
+
+/// The nearest and the farthest depth of anything seen, in metres. `(0, 0)` if nothing is.
+pub fn Picture.depth_range(p: Picture) -> (f32, f32) {
+    let (near, far, any) = (0.0f32, 0.0f32, false)
+    for i in 0..p.depth.len() {
+        if p.ids[i] == NOTHING { continue }
+        let d = p.depth[i]
+        if !any || d < near { near = d }
+        if !any || d > far { far = d }
+        any = true
+    }
+    (near, far)
+}
+
+/// The colour an id is shown in: bright, and far around the colour wheel from the ids next to it in number.
+/// Whole numbers only, so that it is the same on every machine.
+pub fn id_colour(id: u32) -> (u8, u8, u8) {
+    if id == NOTHING { return (0, 0, 0) }
+    // 137 of 360 degrees is the golden angle: no few neighbours land near each other.
+    let hue = (id.to_u64() * 137) % 360
+    let (sector, within) = (hue / 60, (hue % 60) * 255 / 60)
+    // Every third id is paler, so that two ids a whole turn apart still differ.
+    let low: u64 = if id % 3 == 0 { 130 } else { 50 }
+    let rise = low + within * (255 - low) / 255
+    let fall = 255 - within * (255 - low) / 255
+    let (r, g, b): (u64, u64, u64) = match sector {
+        0 => (255, rise, low),
+        1 => (fall, 255, low),
+        2 => (low, 255, rise),
+        3 => (low, fall, 255),
+        4 => (rise, low, 255),
+        _ => (255, low, fall),
+    }
+    (r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+/// The id picture as a PNG file for eyes: each instance in a colour of its own (`id_colour`), black where there is none.
+/// `id_at` has the ids themselves.
+pub fn Picture.ids_png(p: Picture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.ids.len() * 4)
+    for id in p.ids {
+        let (r, g, b) = id_colour(id)
+        for x in [r, g, b, 255u8] { out.push(x) }
+    }
+    png(out, p.size)
+}

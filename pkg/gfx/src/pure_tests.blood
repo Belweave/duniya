@@ -1,0 +1,311 @@
+/// Tests that need no chip: they run on every machine the gate runs on.
+namespace gfx
+
+fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+test "a quarter turn about y takes x to minus z, and back undoes it" {
+    let q = Quat.about(v3(0.0, 1.0, 0.0), core.maths.PI * 0.5)
+    let p = q.turn(v3(1.0, 0.0, 0.0))
+    assert near(p.x, 0.0, 0.00001) && near(p.y, 0.0, 0.00001) && near(p.z, -1.0, 0.00001)
+    let home = q.back().turn(p)
+    assert near(home.x, 1.0, 0.00001) && near(home.z, 0.0, 0.00001)
+    // One turn after another is the two together.
+    let half = q.then(q).turn(v3(1.0, 0.0, 0.0))
+    assert near(half.x, -1.0, 0.00001) && near(half.z, 0.0, 0.00001)
+}
+
+test "the middle of the view lands on the middle of the picture, at its distance" {
+    let c = Camera { eye: v3(0.0, 2.0, 10.0), target: v3(0.0, 2.0, 0.0) }
+    let size = Size { width: 640, height: 400 }
+    let .Some(s) = c.project(size, v3(0.0, 2.0, 3.0)) else { assert false; return }
+    assert near(s.x, 320.0, 0.001) && near(s.y, 200.0, 0.001) && near(s.depth, 7.0, 0.0001)
+    // Higher in the world is nearer the top of the picture; to the camera's right is to the right.
+    let .Some(up) = c.project(size, v3(0.0, 3.0, 3.0)) else { assert false; return }
+    let .Some(right) = c.project(size, v3(1.0, 2.0, 3.0)) else { assert false; return }
+    assert up.y < 200.0 && near(up.x, 320.0, 0.001)
+    assert right.x > 320.0 && near(right.y, 200.0, 0.001)
+    assert c.project(size, v3(0.0, 2.0, 11.0)) is .None
+}
+
+test "the edge of the field of view is the edge of the picture, whatever its shape" {
+    // A camera that sees ninety degrees from top to bottom: at one metre ahead, one metre up is the top edge.
+    let c = Camera { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -1.0), fov_y: core.maths.PI * 0.5 }
+    for size in [Size { width: 640, height: 400 }, Size { width: 400, height: 400 }, Size { width: 300, height: 900 }] {
+        let .Some(top) = c.project(size, v3(0.0, 1.0, -1.0)) else { assert false; return }
+        assert near(top.y, 0.0, 0.01)
+        // To the side the view is wider or narrower by the picture's shape: a square dot stays square.
+        let aspect = size.width.to_f32() / size.height.to_f32()
+        let .Some(side) = c.project(size, v3(aspect, 0.0, -1.0)) else { assert false; return }
+        assert near(side.x, size.width.to_f32(), 0.01)
+        let .Some(one) = c.project(size, v3(0.1, 0.1, -1.0)) else { assert false; return }
+        assert near(one.x - size.width.to_f32() * 0.5, size.height.to_f32() * 0.5 - one.y, 0.01)
+    }
+}
+
+test "the way through a dot leads to places that land on that dot, as far ahead as was gone" {
+    let c = Camera { eye: v3(7.0, 5.0, 10.0), target: v3(0.0, 0.8, 0.0), fov_y: 0.9 }
+    for size in [Size { width: 640, height: 400 }, Size { width: 300, height: 900 }] {
+        let l = c.lens(size)
+        for (x, y) in [(0.5f32, 0.5f32), (320.25, 17.0), (12.5, 399.5), (299.0, 200.0)] {
+            for d in [0.5f32, 3.0, 40.0] {
+                let .Some(spot) = c.project(size, l.eye.add(l.through(size, x, y).scale(d))) else { assert false; return }
+                assert near(spot.x, x, 0.02) && near(spot.y, y, 0.02)
+                assert near(spot.depth, d, d * 0.0001)
+            }
+        }
+        // The middle of the picture is straight ahead.
+        let mid = l.through(size, size.width.to_f32() * 0.5, size.height.to_f32() * 0.5)
+        assert near(mid.sub(l.ahead).length(), 0.0, 0.00001)
+    }
+}
+
+fn corner(m: Meshes, part: Part, k: u64) -> (V3, V3) {
+    let at = (part.base_point.to_u64() + m.corners[part.first_corner.to_u64() + k].to_u64()) * POINT_FLOATS
+    // As the shader places it, with the halves of a capsule pulled half a metre apart each.
+    (v3(m.points[at], m.points[at + 1] + m.points[at + 6] * 0.5, m.points[at + 2]), v3(m.points[at + 3], m.points[at + 4], m.points[at + 5]))
+}
+
+test "every triangle of every mesh turns counter-clockwise seen from outside" {
+    let m = meshes()
+    assert m.points.len() % POINT_FLOATS == 0
+    for mesh in [Mesh.Box, Mesh.Sphere, Mesh.Capsule, Mesh.Ground] {
+        let part = m.parts[mesh.index()]
+        assert part.corners > 0 && part.corners % 3 == 0
+        let (facing_out, flat): (u64, u64) = (0, 0)
+        for t in 0..part.corners.to_u64() / 3 {
+            let ((a, na), (b, nb), (c, nc)) = (corner(m, part, t * 3), corner(m, part, t * 3 + 1), corner(m, part, t * 3 + 2))
+            for n in [na, nb, nc] { assert near(n.length(), 1.0, 0.0001) }
+            let turn = b.sub(a).cross(c.sub(a))
+            // At a ball's two poles a triangle has two corners in one place and no area.
+            if turn.length() < 0.0000001 {
+                flat += 1
+                continue
+            }
+            assert turn.dot(na.add(nb).add(nc)) > 0.0
+            facing_out += 1
+        }
+        match mesh {
+            .Box => assert facing_out == 12 && flat == 0,
+            .Ground => assert facing_out == 2 && flat == 0,
+            .Sphere => assert flat == 96 && facing_out == 48 * 24 * 2 - 96,
+            // One more row of squares around the waist.
+            .Capsule => assert flat == 96 && facing_out == 48 * 25 * 2 - 96,
+        }
+    }
+}
+
+test "a capsule's halves are a ball's halves: only the mark that pulls them apart differs" {
+    let m = meshes()
+    let part = m.parts[Mesh.Capsule.index()]
+    let (above, below): (u64, u64) = (0, 0)
+    for k in 0..part.corners.to_u64() {
+        let at = (part.base_point.to_u64() + m.corners[part.first_corner.to_u64() + k].to_u64()) * POINT_FLOATS
+        let (y, cap) = (m.points[at + 1], m.points[at + 6])
+        assert cap == 1.0 || cap == -1.0
+        // The upper half is lifted and the lower one dropped: never the other way round.
+        assert (cap == 1.0 && y >= -0.0001) || (cap == -1.0 && y <= 0.0001)
+        if cap == 1.0 { above += 1 } else { below += 1 }
+    }
+    assert above > 0 && below > 0
+}
+
+fn float(bytes: [u8], at: u64) -> f32 { f32.from_bits(word(bytes, at)) }
+
+test "a packed frame has the shader's sizes, its instances by mesh, and each id in its place" {
+    let scene = test_scene(0.0)
+    // In the scene the ground comes first; packed, it comes last.
+    assert scene.instances[0].id == TEST_GROUND
+    let p = pack(scene, Size { width: 320, height: 200 })?
+    assert p.globals.len() == GLOBALS_BYTES
+    assert p.instances.len() == scene.instances.len() * INSTANCE_BYTES
+    assert p.runs[Mesh.Box.index()] == Run { first: 0, count: 2 }
+    assert p.runs[Mesh.Sphere.index()] == Run { first: 2, count: 1 }
+    assert p.runs[Mesh.Capsule.index()] == Run { first: 3, count: 1 }
+    assert p.runs[Mesh.Ground.index()] == Run { first: 4, count: 1 }
+    let ids: Vec<u32> = [word(p.instances, i * INSTANCE_BYTES + 80) for i in 0..5]
+    assert ids == [TEST_BOX, TEST_SLAB, TEST_BALL, TEST_CAPSULE, TEST_GROUND]
+    // The capsule: scaled by its radius, pulled apart by half its straight part.
+    let capsule = 3 * INSTANCE_BYTES
+    assert float(p.instances, capsule + 32) == 0.45 && float(p.instances, capsule + 44) == 0.55
+    assert p.shadows
+    assert p.clear == scene.sky
+}
+
+test "the ground is drawn under the camera and keeps its squares where it stands" {
+    let scene = test_scene(0.0)
+    scene.instances[0].position = v3(3.0, -2.0, 1.0)
+    let size = Size { width: 320, height: 200 }
+    let a = pack(scene, size)?
+    scene.camera.eye = v3(40.0, 9.0, -25.0)
+    let b = pack(scene, size)?
+    let ground = 4 * INSTANCE_BYTES
+    // Drawn where the camera stands, at the ground's height.
+    assert float(a.instances, ground) == 7.0 && float(a.instances, ground + 4) == -2.0 && float(a.instances, ground + 8) == 10.0
+    assert float(b.instances, ground) == 40.0 && float(b.instances, ground + 4) == -2.0 && float(b.instances, ground + 8) == -25.0
+    // As wide as the camera sees far, and marked as the thing that is drawn in squares.
+    assert float(a.instances, ground + 32) == scene.camera.far && float(a.instances, ground + 60) == 1.0
+    // The squares are counted from the instance's position, wherever the camera is.
+    for p in [a, b] { assert float(p.instances, ground + 64) == 3.0 && float(p.instances, ground + 68) == -2.0 && float(p.instances, ground + 72) == 1.0 }
+}
+
+test "a scene over the budget, and a picture of no dots, are refused with the number" {
+    let scene = test_scene(0.0)
+    let none = try { pack(scene, Size { width: 0, height: 200 })? }
+    assert none is .Err(e) && e.why.contains("0x200")
+    for i in 0..INSTANCE_BUDGET { scene.instances.push(Instance { shape: .Sphere(1.0), position: v3(0.0, 0.0, 0.0), colour: rgb(1.0, 1.0, 1.0), id: i.to_u32() }) }
+    let many = try { pack(scene, Size { width: 320, height: 200 })? }
+    assert many is .Err(e) && e.why.contains("4101") && e.why.contains("4096")
+}
+
+test "the sun's picture holds everything that throws a shadow, and nothing is drawn of it when nothing does" {
+    let scene = test_scene(0.0)
+    let .Some((sun, dot)) = sun_view(scene) else { assert false; return }
+    assert dot > 0.0 && dot < 0.02
+    for it in scene.instances {
+        if it.shape is .Ground { continue }
+        let r = it.shape.reach()
+        // The eight corners of the box around each thing fall inside the picture and between its near and its far.
+        for (x, y, z) in [(-1.0f32, -1.0f32, -1.0f32), (1.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (1.0, 1.0, -1.0), (-1.0, -1.0, 1.0), (1.0, -1.0, 1.0), (-1.0, 1.0, 1.0), (1.0, 1.0, 1.0)] {
+            let q = m4_point(sun, it.position.add(v3(x * r, y * r, z * r)))
+            assert q[3] == 1.0
+            assert q[0] > -1.0 && q[0] < 1.0 && q[1] > -1.0 && q[1] < 1.0 && q[2] > 0.0 && q[2] < 1.0
+        }
+    }
+    let bare = Scene { camera: scene.camera, sun: scene.sun, ambient: scene.ambient, sky: scene.sky, instances: [scene.instances[0]] }
+    assert sun_view(bare) is .None
+    assert !pack(bare, Size { width: 64, height: 64 })?.shadows
+    scene.sun.shadows = false
+    assert sun_view(scene) is .None
+}
+
+test "a black picture and a flat one fail the check, a varied one passes" {
+    let black: Vec<u8> = Vec.filled(64 * 64 * 4, 0u8)
+    assert check(black) == .Black && check(black).word() == "FAIL-black"
+    let flat: Vec<u8> = Vec.filled(64 * 64 * 4, 128u8)
+    assert check(flat) == .Flat && check(flat).word() == "FAIL-flat"
+    // Two greys in stripes: bright enough, and still not a picture.
+    let striped: Vec<u8> = [if (i / 4) % 2 == 0 { 100u8 } else { 104u8 } for i in 0u64..64 * 64 * 4]
+    assert check(striped) == .Flat
+    let varied: Vec<u8> = [((i * 7) % 251).to_u8() for i in 0u64..64 * 64 * 4]
+    assert check(varied) == .Ok && check(varied).word() == "ok"
+    let looked = Looked.at(varied)
+    assert looked.brightest > 200 && looked.darkest < 50 && looked.colours > 100
+}
+
+/// The chunks of a PNG file: kind, where the data starts, how long it is, and the checksum the file gives for it.
+fn chunks(file: [u8]) -> Vec<(str, u64, u64, u32)> {
+    let out: Vec<(str, u64, u64, u32)> = []
+    let at: u64 = 8
+    while at + 12 <= file.len() {
+        let length = (file[at].to_u64() << 24) | (file[at + 1].to_u64() << 16) | (file[at + 2].to_u64() << 8) | file[at + 3].to_u64()
+        let kind = std.text.from_utf8_slice(file[at + 4..at + 8]) ?? "?"
+        let end = at + 8 + length
+        let sum = (file[end].to_u32() << 24) | (file[end + 1].to_u32() << 16) | (file[end + 2].to_u32() << 8) | file[end + 3].to_u32()
+        out.push((kind, at + 8, length, sum))
+        at = end + 4
+    }
+    out
+}
+
+test "a PNG has its signature, its size, and rows that unpack to the dots" {
+    let dots: Vec<u8> = [((i * 13) % 256).to_u8() for i in 0u64..8 * 4 * 4]
+    let file = png(dots, Size { width: 8, height: 4 })
+    assert file[0..8] == [137u8, 80, 78, 71, 13, 10, 26, 10]
+    let found = chunks(file)
+    assert found.len() == 3 && found[0].0 == "IHDR" && found[1].0 == "IDAT" && found[2].0 == "IEND"
+    // Width, height, eight bits, colour with alpha, and nothing else.
+    assert file[found[0].1..found[0].1 + found[0].2] == [0u8, 0, 0, 8, 0, 0, 0, 4, 8, 6, 0, 0, 0]
+    // Inflating also checks the Adler sum that ends the data.
+    let rows = std.compress.deflate.inflate_zlib(file[found[1].1..found[1].1 + found[1].2], .{})?
+    assert rows.len() == (8 * 4 + 1) * 4
+    for y in 0u64..4 {
+        assert rows[y * 33] == 0
+        assert rows[y * 33 + 1..y * 33 + 33] == dots[y * 32..y * 32 + 32]
+    }
+    assert png(dots, Size { width: 8, height: 4 }) == file
+}
+
+test "every chunk of a PNG carries the checksum of its kind and data" {
+    let dots: Vec<u8> = [((i * 29) % 256).to_u8() for i in 0u64..16 * 16 * 4]
+    let file = png(dots, Size { width: 16, height: 16 })
+    let found = chunks(file)
+    assert found.len() == 3
+    for (kind, start, length, sum) in found {
+        let _ = kind
+        // The kind is the four bytes before the data.
+        assert std.hash.crc32(file[start - 4..start + length]) == sum
+    }
+    // The last chunk has no data, so its checksum is the same in every PNG file there is: AE 42 60 82.
+    assert found[2].3 == 0xAE426082u32
+    assert file.len() == found[2].1 + 4
+}
+
+fn tiny() -> Picture {
+    Picture { size: Size { width: 2, height: 2 }, colour: [10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255], depth: [0.0f32, 2.0, 4.0, 8.0], ids: [NOTHING, 7, 7, 9] }
+}
+
+test "a picture answers which instance is under a dot, and how far" {
+    let p = tiny()
+    assert p.id_at(0, 0) is .None && p.id_at(1, 0) == .Some(7) && p.id_at(0, 1) == .Some(7) && p.id_at(1, 1) == .Some(9)
+    assert p.id_at(2, 0) is .None && p.id_at(0, 2) is .None
+    assert p.depth_at(0, 0) is .None && p.depth_at(1, 0) == .Some(2.0) && p.depth_at(1, 1) == .Some(8.0) && p.depth_at(5, 5) is .None
+    assert p.colour_at(0, 1) == (70, 80, 90) && p.colour_at(9, 9) == (0, 0, 0)
+    assert p.dots_of(7) == 2 && p.dots_of(9) == 1 && p.dots_of(8) == 0
+    assert p.depth_range() == (2.0, 8.0)
+}
+
+test "a picture's hash is the same for the same dots and changes with any one of them" {
+    let p = tiny()
+    assert p.bytes().len() == 2 * 2 * 4 * 3
+    assert p.hash() == tiny().hash()
+    assert p.hash().starts_with("b3:") && p.hash().len() == 35
+    let colour = tiny()
+    colour.colour[5] = 51
+    let depth = tiny()
+    depth.depth[3] = 8.5
+    let ids = tiny()
+    ids.ids[1] = 8
+    assert colour.hash() != p.hash() && depth.hash() != p.hash() && ids.hash() != p.hash()
+    assert colour.hash() != depth.hash() && depth.hash() != ids.hash()
+}
+
+test "the pictures for eyes: near is white, nothing is black, and ids next to each other differ" {
+    let p = tiny()
+    let depth = chunks(p.depth_png())
+    let greys = std.compress.deflate.inflate_zlib(p.depth_png()[depth[1].1..depth[1].1 + depth[1].2], .{})?
+    // Two rows of two dots, each row after its filter byte: nothing, 2 m, then 4 m, 8 m.
+    assert greys[1] == 0 && greys[5] == 255 && greys[10] > 64 && greys[10] < greys[5] && greys[14] == 64
+    assert id_colour(NOTHING) == (0, 0, 0)
+    let seen: Set<u32> = Set.new()
+    for id in 0u32..64 {
+        let (r, g, b) = id_colour(id)
+        // Bright enough to be told from nothing.
+        assert r == 255 || g == 255 || b == 255
+        assert seen.insert(r.to_u32() << 16 | g.to_u32() << 8 | b.to_u32())
+    }
+    let ids = chunks(p.ids_png())
+    let colours = std.compress.deflate.inflate_zlib(p.ids_png()[ids[1].1..ids[1].1 + ids[1].2], .{})?
+    let (r, g, b) = id_colour(7)
+    assert colours[1..5] == [0u8, 0, 0, 255] && colours[5..9] == [r, g, b, 255]
+}
+
+test "without light a scene has no sun, no light from around and a black sky, and all its instances" {
+    let lit = test_scene(0.3)
+    let dark = lit.without_light()
+    let black = rgb(0.0, 0.0, 0.0)
+    assert dark.sun.colour == black && dark.ambient == black && dark.sky == black
+    assert dark.instances == lit.instances && dark.camera == lit.camera
+}
+
+test "the test box Gpu draws without a chip: one flat colour that fails the check, as a test box should" {
+    provide { Gpu.TestBox } {
+        let size = Size { width: 20, height: 10 }
+        let p = render(test_scene(0.0), size)?
+        assert p.colour.len() == 800 && p.depth.len() == 200 && p.ids.len() == 200
+        // The first packed instance is the test box.
+        assert p.dots_of(TEST_BOX) == 200 && p.depth_at(3, 3) == .Some(1.0)
+        assert check(p.colour) == .Flat
+        assert show(test_scene(0.0), size)? == .Presented
+        assert Gpu.chip().contains("test box")
+    }
+}

@@ -1,0 +1,134 @@
+/// The door: the one function an image exports, what it says about itself, and what a host
+/// checks before it lets the image run. An image exports a table of names, not its functions.
+///
+/// The C shape of the door, which a game writes once (game/src/door.blood) and a host calls by
+/// address (`api.Ask.door`):
+///   @export("duniya_image")
+///   pub fn door(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64
+/// `what` is `VERSION`, `CARD` or `CALL`; `slot` is an entry's place in THIS image's card, good
+/// until the next swap; `state` is the box of the game's half; `arg` belongs to the entry;
+/// `hands` are the host's services.
+namespace api
+
+/// What a door answers when it cannot do what was asked.
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The version of the door: its C shape, the meaning of `what`, and the types below. A host
+/// takes only an image whose door answers this number.
+pub const DOOR: u64 = 1
+
+/// The symbol every image exports.
+pub const SYMBOL: str = "duniya_image"
+
+/// `what`: the door's version. Nothing else of the image is touched before this is right.
+pub const VERSION: u32 = 0
+/// `what`: the image's `Card`, in a box the caller takes.
+pub const CARD: u32 = 1
+/// `what`: call the entry `slot` with `(state, arg)`.
+pub const CALL: u32 = 2
+
+/// A service an image was built against: its full name and the hash of its definition.
+pub struct Need { name: str, shape: u64 }
+
+/// What an image says about itself: the names of its entries in slot order, and the services
+/// it will ask for.
+pub struct Card { door: u64, entries: Vec<str>, needs: Vec<Need> }
+
+/// A host's call of an image's door, by address.
+pub extern service Ask {
+    @indirect fn door(fp: u64, what: u32, slot: u32, state: u64, arg: u64, hands: Hands) -> u64
+}
+
+/// Why a host does not take an image.
+@derive(std.Eq, std.Show)
+pub struct Refused { why: str }
+
+/// What a host offers and asks: its services, and the entries it will call by name.
+pub struct Offer { services: Vec<Shape>, entries: Vec<str> }
+
+/// The check before an image runs. It fails, by name, when the image lacks an entry the host
+/// calls, asks for a service the host does not have, or was built against another definition
+/// of one.
+pub fn accept(card: Card, offer: Offer) fails { Refused } {
+    if card.door != DOOR { fail Refused { why: "its door is version ${card.door}, this host speaks $DOOR" } }
+    for want in offer.entries {
+        if !card.entries.contains(want) { fail Refused { why: "the image has no entry named '$want'" } }
+    }
+    for need in card.needs {
+        let found = false
+        for have in offer.services {
+            if have.name == need.name {
+                found = true
+                if have.hash != need.shape {
+                    fail Refused { why: "the image was built against another definition of ${need.name}; the host's is ${have.text}" }
+                }
+            }
+        }
+        if !found { fail Refused { why: "the image asks for ${need.name}, which this host does not offer" } }
+    }
+}
+
+/// The place of `name` in a card. A slot is looked up again after every swap.
+pub fn Card.slot(card: Card, name: str) -> u32 fails { Refused } {
+    for i in 0..card.entries.len() {
+        if card.entries[i] == name { return i.to_u32() }
+    }
+    fail Refused { why: "the image has no entry named '$name'" }
+}
+
+// ---- the image's side ---------------------------------------------------------------------
+
+/// One call through the door, as the image sees it. A game's table is one function that takes
+/// a `Turn` and names every entry in turn; the turn runs the one that was called, or collects
+/// the names for the card. (A stored function cannot carry a `needs` row; a function that
+/// calls each entry can.)
+pub struct Turn {
+    priv what: u32,
+    priv slot: u32,
+    priv state: u64,
+    priv arg: u64,
+    priv hands: Hands,
+    priv seen: u32,
+    priv entries: Vec<str>,
+    priv needs: Vec<Need>,
+    priv missing: bool,
+    priv answer: u64,
+}
+
+pub fn Turn.open(what: u32, slot: u32, state: u64, arg: u64, hands: Hands) -> Turn {
+    Turn { what, slot, state, arg, hands, seen: 0, entries: [], needs: [], missing: false, answer: NONE }
+}
+
+/// The box of the game's half this call is about.
+pub fn Turn.state(t: Turn) -> u64 { t.state }
+/// The entry's own argument.
+pub fn Turn.arg(t: Turn) -> u64 { t.arg }
+
+/// The host's table for a service, and a note on the card that this image asks for it. Called
+/// by the generated `S_table(mut turn)`, inside the door's `provide`, so that what an image
+/// wires and what its card lists are the same line of source.
+pub fn Turn.table(mut t: Turn, name: str, name_hash: u64, shape: u64) -> Table {
+    // Only a card lists needs: a call must not ask for memory to say them again.
+    if t.what == CARD { t.needs.push(Need { name: name.clone(), shape }) }
+    let found = t.hands.find(name_hash, shape)
+    if found.fp == 0 { t.missing = true }
+    found
+}
+
+/// Names one entry. True when it is the one being called: the caller then runs it and gives
+/// its result to `answer`. With a service missing nothing runs.
+pub fn Turn.entry(mut t: Turn, name: str) -> bool {
+    let here = t.seen
+    t.seen += 1
+    if t.what == CARD { t.entries.push(name.clone()) }
+    t.what == CALL && here == t.slot && !t.missing
+}
+
+pub fn Turn.answer(mut t: Turn, value: u64) { t.answer = value }
+
+/// What the door returns.
+pub fn Turn.close(move t: Turn) -> u64 {
+    if t.what == VERSION { return DOOR }
+    if t.what == CARD { return std.hot.box_new(Card { door: DOOR, entries: t.entries, needs: t.needs }) }
+    t.answer
+}

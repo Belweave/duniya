@@ -1,0 +1,280 @@
+/// One tick: the phases, in the order of chapter 12, section 6.
+///
+/// Written are input, the game's first call, physics, the game's second call, snapshot (D-145). The
+/// first call is where chapter 12's scripts, ai-decide and motion-select sit: it says what is to be
+/// done. The second sees what came of it, as events in one fixed order (`World.event`). The four
+/// phases after physics that are not written have their place marked in `step_in_two`.
+///
+/// **Two halves.** The host's half is `World`: the tick, the generator, the physics world, the
+/// walkers. The other half belongs to the game, lives in the game's hot-swapped image, and the host
+/// never names its type. The host is given a `Game`: four function pointers and one
+/// number that means something only to the game.
+namespace sim
+
+/// What the host holds of a game: plain function pointers and one opaque number. It is `Copy`, has
+/// no type parameter, and says nothing of what the game's state is. After a hot swap the daemon
+/// makes a new one from the new image's names; `World` does not hold it.
+@derive(Copy)
+pub struct Game {
+    /// Names the game's own state to the game: in a real image, a `std.hot` box. The host never
+    /// looks at it. It hands it back as the first argument of every call.
+    pub state: u64
+    /// The game phase of one tick: after input, before physics. It may change the host's half
+    /// through `World`'s public calls, and its own half as it likes. It returns 0, or its own code
+    /// for why the tick cannot go on, which stops `step` with `GameStopped`.
+    /// It must read no clock, no random source but `World.draw`, no file and no thread's identity.
+    pub phase: fn(u64, mut World) -> u32
+    /// The game's second call of a tick, after physics, under the same rules: what happened is in
+    /// `World.events`. What it does to the world's bodies is carried out in the next tick. A game
+    /// with nothing to do here gives `no_phase`.
+    pub after: fn(u64, mut World) -> u32
+    /// Appends all of the game's half that its future depends on, as bytes. The same state must
+    /// give the same bytes on every machine: no NaN, no pointer, no padding.
+    pub pack: fn(u64, mut std.bytes.Bytes) -> ()
+    /// Makes the game's half what `pack` wrote. False if the bytes are not its own; then it must
+    /// have changed nothing.
+    pub unpack: fn(u64, [u8]) -> bool
+}
+
+/// A call that does nothing.
+pub fn no_phase(_state: u64, mut _w: World) -> u32 { 0 }
+priv fn no_pack(_state: u64, mut _out: std.bytes.Bytes) {}
+priv fn no_unpack(_state: u64, data: [u8]) -> bool { data.len == 0 }
+
+/// No game half at all: the phase does nothing and the snapshot's game section is empty.
+pub fn Game.none() -> Game { Game { state: 0, phase: no_phase, after: no_phase, pack: no_pack, unpack: no_unpack } }
+
+/// The game's phase said the tick cannot go on. `code` is the game's own.
+@derive(Copy, Eq, Show)
+pub struct GameStopped { pub tick: u64, pub code: u32 }
+
+/// Radians that one unit of `Input.turn` turns a walker.
+pub const TURN_STEP: f32 = 0.006
+/// The stick pushed all the way.
+priv const STICK_FULL: f32 = 127.0
+
+priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Moves both halves on by one tick. `record` is the tape's record for this tick: `tape.at(w.tick)`.
+pub fn step(mut w: World, game: Game, record: Record) fails { phys.Refusal, core.Stale, GameStopped } {
+    step_in_two(mut w, record) { when, mut world => game.call(when, mut world) }?
+}
+
+/// Calls the half of a game's tick that `when` names.
+fn Game.call(g: Game, when: When, mut w: World) -> u32 {
+    let f = match when {
+        .Before => g.phase,
+        .After => g.after,
+    }
+    f(g.state, mut w)
+}
+
+/// `step_in_two` for a game that has nothing to do after physics: the closure is its first call.
+pub fn step_with(mut w: World, record: Record, game: (mut World) -> u32) fails { phys.Refusal, core.Stale, GameStopped } {
+    step_in_two(mut w, record) { when, mut world => if when == .Before { game(mut world) } else { 0 } }?
+}
+
+/// `step` with the game given as a closure, for a game half that no `Game` can reach: a stored
+/// function has no `needs` row, and a hot image is called through a service. It is called twice,
+/// where `Game.phase` stands and where `Game.after` stands, and told which; under the same
+/// rules it answers 0, or its own code for why the tick cannot go on.
+pub fn step_in_two(mut w: World, record: Record, game: (When, mut World) -> u32) fails { phys.Refusal, core.Stale, GameStopped } {
+    w.tick += 1
+    phase_input(mut w, record)?
+    // scripts, ai-decide, motion-select: in the game's half.
+    phase_game_with(mut w) { mut world => game(.Before, mut world) }?
+    phase_physics(mut w)?
+    // animation-pose, attach, perception, logical-sound: not written. Each goes on a line here, in that order.
+    phase_game_with(mut w) { mut world => game(.After, mut world) }?
+    phase_end(mut w)?
+}
+
+/// The end of a tick, after both of the game's calls. Shapes made in it get their numbers now,
+/// whether a snapshot is taken after it or not; then the frame value.
+pub fn phase_end(mut w: World) fails { phys.Refusal } {
+    w.physics.list_shapes()
+    phase_snapshot(mut w)?
+}
+
+/// Game: the game's half moves on, and may command the host's half. Everything after carries it out.
+pub fn phase_game(mut w: World, game: Game) fails { GameStopped } { phase_game_with(mut w) { mut world => game.call(.Before, mut world) }? }
+
+/// The game's second call, after physics.
+pub fn phase_after(mut w: World, game: Game) fails { GameStopped } { phase_game_with(mut w) { mut world => game.call(.After, mut world) }? }
+
+/// One of the two calls, given as a closure.
+pub fn phase_game_with(mut w: World, game: (mut World) -> u32) fails { GameStopped } {
+    let code = game(mut w)
+    if code != 0 { fail GameStopped { tick: w.tick, code: code } }
+}
+
+/// Does to the world what one edit says.
+pub fn World.apply_edit(mut w: World, e: Edit) fails { phys.Refusal, core.Stale } {
+    match e {
+        .SetBodyPosition { body, position, wake } => {
+            let rotation = w.physics.rotation(body)?
+            if wake { w.physics.move_to(body, position, rotation)? } else { w.physics.set_pose(body, position, rotation)? }
+        }
+        .PushBody { body, impulse } => w.physics.push(body, impulse)?,
+        .PlaceWalker { walker, position, facing } => {
+            let i = w.walker_index(walker)?
+            w.walkers[i].mover.pos = position
+            w.walkers[i].mover.vel = phys.Vec3 {}
+            // It is in the air until it is put onto what is there: its old ground is not to carry it.
+            w.walkers[i].mover.on_ground = false
+            w.walkers[i].mover.ground = phys.Body.none()
+            w.walkers[i].facing = facing
+        }
+    }
+}
+
+/// The stick as a unit direction in the world and how hard it is pushed, from 0 to 1.
+/// Forwards in the world is `(sin facing, 0, cos facing)`.
+priv fn wish_of(input: Input, sin_facing: f32, cos_facing: f32) -> (phys.Vec3, f32) {
+    let lx = input.move_x.to_f32()
+    let lz = input.move_y.to_f32()
+    let len2 = lx * lx + lz * lz
+    if !(len2 > 0.0) { return (phys.Vec3 {}, 0.0) }
+    let len = core.maths.sqrt(len2)
+    let inv = 1.0 / len
+    let nx = lx * inv
+    let nz = lz * inv
+    (phys.Vec3.new(nx * cos_facing + nz * sin_facing, 0.0, nz * cos_facing - nx * sin_facing), least(1.0, len / STICK_FULL))
+}
+
+priv fn apply_edits(mut w: World, edits: [Edit]) fails { phys.Refusal, core.Stale } {
+    for e in edits { w.apply_edit(e)? }
+}
+
+/// Turns the player's hands into what its walker wants in this tick.
+priv fn steer_player(mut w: World, input: Input) fails { core.Stale } {
+    if !w.has_player { return }
+    let i = w.walker_index(w.player)?
+    let walker = w.walkers[i]
+    // Forwards is where the camera looks, if the input says where that is, and else where the walker faces.
+    let forwards = if input.hands is .Some(h) { h.yaw_radians() } else {
+        // The aim is quantised: the turn is a whole number of steps.
+        walker.facing = core.maths.wrap_angle(walker.facing + input.turn.to_f32() * TURN_STEP)
+        walker.facing
+    }
+    let (sin_facing, cos_facing) = core.maths.sin_cos(forwards)
+    // Without hands a stick to the right goes to +x of a walker that faces +z, which is its left: the recorded tapes have
+    // it so. With them right is right, as whoever looks along the camera sees it.
+    let stick = if input.hands is .Some(_) { Input { move_x: (0 - input.move_x.to_i32()).to_i8(), move_y: input.move_y } } else { input }
+    let (wish, push) = wish_of(stick, sin_facing, cos_facing)
+    walker.wish = wish
+    walker.wish_speed = walker.def.speed * push
+    walker.wants_jump = input.buttons & BUTTON_JUMP != 0
+    w.walkers[i] = walker
+}
+
+/// Input: what happened in the tick before is forgotten; then the record's edits, then its input. Everything after sees one input.
+pub fn phase_input(mut w: World, record: Record) fails { phys.Refusal, core.Stale } {
+    w.clear_events()
+    w.made.gone.clear()
+    w.input = record.input
+    apply_edits(mut w, record.edits)?
+    steer_player(mut w, record.input)?
+}
+
+/// One walker's move: with its ground, friction, jump, acceleration, gravity, then the mover against the world.
+priv fn walk(mut walker: Walker, id: WalkerId, mut physics: phys.World, mut frame: Frame) fails { phys.Refusal } {
+    let m = walker.mover
+    let def = walker.def
+    // The water it stood in at the end of the last tick.
+    let wet = def.depths.at(walker.depth_state)
+    let wish_speed = walker.wish_speed * wet.speed
+    let was_on_ground = m.on_ground
+    let yaw = m.carry(physics, def.gait.stops_at)?
+    if yaw != 0.0 { walker.facing = core.maths.wrap_angle(walker.facing + yaw) }
+    if m.on_ground {
+        let speed = core.maths.sqrt(m.vel.x * m.vel.x + m.vel.z * m.vel.z)
+        if speed > 0.0 {
+            // The floor under friction is for coming to a stop. Under a walker that wants to go
+            // slowly it would be more than its legs give, and it would never start.
+            let felt = if wish_speed > 0.0 { speed } else { most(speed, def.stop_speed) }
+            let drop = felt * def.friction * DT
+            let keep = most(speed - drop, 0.0) / speed
+            m.vel.x = m.vel.x * keep
+            m.vel.z = m.vel.z * keep
+        }
+        if walker.wants_jump && wet.jump > 0.0 {
+            m.leave_ground(physics, def.gait.keeps_ground_velocity)?
+            m.vel.y = m.vel.y + def.jump_speed * wet.jump
+            frame.jumps += 1
+        }
+    }
+    let accel = wet.accel * if m.on_ground { def.ground_accel } else { def.air_accel }
+    let short = wish_speed - (m.vel.x * walker.wish.x + m.vel.z * walker.wish.z)
+    if short > 0.0 {
+        let gain = least(accel * wish_speed * DT, short)
+        m.vel.x = m.vel.x + gain * walker.wish.x
+        m.vel.z = m.vel.z + gain * walker.wish.z
+    }
+    if !m.on_ground { m.vel.y = m.vel.y - def.gait.gravity * DT }
+    let went = m.travel(mut physics, DT, def.gait)?
+    frame.pushes += went.pushes
+    if went.landed { frame.note(Happened { walker: id, did: .Landed, body: m.ground, speed: went.landing_speed }) }
+    else if was_on_ground && !m.on_ground { frame.note(Happened { walker: id, did: .Left }) }
+    physics.touched_by(m, phys.ALL_LAYERS, true, { _shape, body =>
+        frame.note(Happened { walker: id, did: .IsIn, body: body })
+        true
+    })?
+    walker.mover = m
+    if physics.holds(walker.watch) {
+        let to = physics.position(walker.watch)?.sub(m.pos)
+        walker.look = core.maths.wrap_angle(core.maths.atan2(to.x, to.z) - walker.facing)
+    }
+}
+
+/// Adds to what happened, if there is room.
+priv fn Frame.note(mut f: Frame, h: Happened) {
+    if f.happened.len() < f.happened.cap() { f.happened.push(h) } else { f.missed += 1 }
+}
+
+/// After it moved: how deep it is in, and whether that is another of its depths.
+priv fn measure_depth(mut walker: Walker, id: WalkerId, water: f32, mut frame: Frame) {
+    let next = walker.def.depths.next(walker.depth_state, water)
+    if next != walker.depth_state { frame.note(Happened { walker: id, did: .ChangedDepth, speed: water, was: walker.depth_state, now: next }) }
+    walker.water = water
+    walker.depth_state = next
+}
+
+/// The part of the physics phase that is ours: every walker moves, in the order of `walkers`.
+pub fn move_walkers(mut w: World) fails { phys.Refusal } {
+    w.frame.pushes = 0
+    w.frame.jumps = 0
+    for i in 0..w.walkers.len() {
+        let walker = w.walkers[i]
+        let id = WalkerId { handle: core.Handle { index: i.to_u32(), generation: 1 } }
+        walk(mut walker, id, mut w.physics, mut w.frame)?
+        let feet = walker.mover.pos
+        feet.y = feet.y - walker.mover.half_height - walker.mover.radius
+        measure_depth(mut walker, id, w.water_over(feet), mut w.frame)
+        w.walkers[i] = walker
+    }
+}
+
+/// Physics: the water moves and pushes, bbox3d steps, then the walkers move (D-133). So a walker is
+/// carried by where its ground is now and put onto it there, and its feet are on it in the frame that is shown. What a walker
+/// pushes moves in the next tick's step.
+pub fn phase_physics(mut w: World) fails { phys.Refusal } {
+    phase_water(mut w)?
+    w.physics.step(DT, SUB_STEPS)?
+    move_walkers(mut w)?
+}
+
+/// Snapshot: writes the frame value, which is what presentation reads of this tick.
+/// (The packed state that rewind keeps is `Snapshot`, and is taken between ticks.)
+pub fn phase_snapshot(mut w: World) fails { phys.Refusal } {
+    w.frame.tick = w.tick
+    w.frame.walkers.clear()
+    for walker in w.walkers { w.frame.walkers.push(WalkerPose { position: walker.mover.pos, facing: walker.facing }) }
+    w.frame.bodies.clear()
+    let bodies = w.physics.bodies()
+    for i in 0..bodies.len {
+        let b = bodies[i]
+        w.frame.bodies.push(BodyPose { body: b, position: w.physics.position(b)?, rotation: w.physics.rotation(b)? })
+    }
+}

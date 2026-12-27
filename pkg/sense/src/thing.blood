@@ -1,0 +1,162 @@
+/// What `look` is given: things as plain data, a view, a size and a light. Nothing here knows the simulation:
+/// whoever holds the world hands its bodies over as `Thing`s.
+namespace sense
+
+/// One thing to look at.
+pub struct Thing {
+    /// A number the caller chose. No two things given together may share it, and it may not be `gfx.NOTHING`.
+    pub number: u32
+    /// What the caller calls it. The report says it back; `View.Behind` finds a thing by it.
+    pub name: str
+    pub shape: gfx.Shape
+    pub colour: gfx.Colour
+    /// Metres, y up.
+    pub position: gfx.V3
+    /// Its own z is its forwards, as in the simulation: a walker that faces `f` is turned `f` about y.
+    pub rotation: gfx.Quat = gfx.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    /// Whether it can move, as the caller knows it. `View.Moving` frames these and looks past the rest.
+    pub moves: bool = false
+}
+
+/// The light a look is taken in.
+@derive(Copy)
+pub struct Light {
+    pub sun: gfx.Sun
+    pub ambient: gfx.Colour
+    pub sky: gfx.Colour
+}
+
+/// A plain day: a sun from the upper right in front, a little light from all around, a blue sky.
+pub fn Light.day() -> Light {
+    Light {
+        sun: gfx.Sun { towards: gfx.v3(0.45, 0.8, 0.35), colour: gfx.rgb(2.2, 2.1, 1.9) }
+        ambient: gfx.rgb(0.22, 0.26, 0.34)
+        sky: gfx.rgb(0.32, 0.5, 0.85)
+    }
+}
+
+/// Every light out and a black sky: what a look would show if the light were lost. The report calls it `black`.
+pub fn Light.out() -> Light {
+    let black = gfx.rgb(0.0, 0.0, 0.0)
+    Light { sun: gfx.Sun { towards: gfx.v3(0.0, 1.0, 0.0), colour: black }, ambient: black, sky: black }
+}
+
+/// From where to look.
+pub enum View {
+    /// All the things, framed from in front, to the right and above. The same things give the same camera.
+    Fit,
+    /// The things that can move, framed as `Fit` frames all of them, but from the first of a fixed list of
+    /// directions, steeper and steeper, from which nothing stands before any of them; from the best of the list if
+    /// something always does. With no thing that can move it is `Fit`.
+    Moving,
+    /// All the things from straight above: x to the right of the picture, z towards its bottom.
+    Above,
+    /// All the things from the front: the camera stands on the z side and looks back along z; x to the right, y up.
+    Front,
+    /// All the things from the side: the camera stands on the x side and looks back along x; y up.
+    Side,
+    /// From a point, at a point.
+    From { eye: gfx.V3, at: gfx.V3 },
+    /// From behind and above one thing, looking the way it faces. The text is its name, or `#` and its number.
+    Behind { thing: str },
+    /// Exactly this camera: what a report's `camera` gives, to take the same look again.
+    Exact(gfx.Camera),
+}
+
+/// The picture's size when none is asked for.
+pub const WIDTH: u32 = 960
+pub const HEIGHT: u32 = 600
+
+/// Everything a look takes.
+pub struct Ask {
+    pub things: Vec<Thing>
+    pub view: View
+    pub size: gfx.Size
+    pub light: Light
+}
+
+/// These things, all in view, 960 by 600, by day. Change a field for anything else: `ask.view = .Above`.
+pub fn Ask.of(move things: Vec<Thing>) -> Ask {
+    Ask { things, view: .Fit, size: gfx.Size { width: WIDTH, height: HEIGHT }, light: Light.day() }
+}
+
+/// Why a look was not taken. `code` is one word a program can branch on; `why` is for the reader.
+///
+/// Codes: `same_number` (two things share a number), `bad_number` (a thing's number is `gfx.NOTHING`),
+/// `no_such_thing` (`View.Behind` names none of the things), `two_such_things` (it names more than one),
+/// `bad_view` (a camera that looks at where it stands, or a number that is not one), `gpu` (the renderer refused:
+/// no adapter, too many things, a picture of no dots).
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub why: str
+}
+
+fn number_text(x: f32) -> str { "$x" }
+
+fn place_text(p: gfx.V3) -> str { "${number_text(p.x)},${number_text(p.y)},${number_text(p.z)}" }
+
+fn place_from(text: str) -> Option<gfx.V3> {
+    let parts = std.text.split(text, ",")
+    if parts.len() != 3 { return .None }
+    let x = try { std.num.parse_f32(parts[0].trim())? } catch { _ => return .None }
+    let y = try { std.num.parse_f32(parts[1].trim())? } catch { _ => return .None }
+    let z = try { std.num.parse_f32(parts[2].trim())? } catch { _ => return .None }
+    .Some(gfx.v3(x, y, z))
+}
+
+/// How the view's text is written, for a help line.
+pub const VIEW_FORM: str = "`moving`, `fit`, `above`, `front`, `side`, `behind:NAME` (or `behind:#NUMBER`), `from:X,Y,Z:at:X,Y,Z`, or `camera:` and the twelve numbers a report's camera_text gives"
+
+/// A view from its text: `moving`, `fit`, `above`, `front`, `side`, `behind:NAME`, `from:X,Y,Z:at:X,Y,Z`, or `camera:` and
+/// twelve numbers (eye, target, up, the angle in radians, near, far). `.None` for anything else.
+pub fn View.from_text(text: str) -> Option<View> {
+    match text {
+        "moving" => return .Some(.Moving),
+        "fit" => return .Some(.Fit),
+        "above" => return .Some(.Above),
+        "front" => return .Some(.Front),
+        "side" => return .Some(.Side),
+        _ => (),
+    }
+    if text.starts_with("behind:") && text.len() > 7 { return .Some(.Behind { thing: text[7..text.len()].clone() }) }
+    if text.starts_with("from:") {
+        let parts = std.text.split(text, ":")
+        if parts.len() != 4 || parts[2] != "at" { return .None }
+        let .Some(eye) = place_from(parts[1]) else { return .None }
+        let .Some(at) = place_from(parts[3]) else { return .None }
+        return .Some(.From { eye, at })
+    }
+    if text.starts_with("camera:") {
+        let rest = text[7..text.len()].clone()
+        let parts = std.text.split(rest, ":")
+        if parts.len() != 6 { return .None }
+        let .Some(eye) = place_from(parts[0]) else { return .None }
+        let .Some(target) = place_from(parts[1]) else { return .None }
+        let .Some(up) = place_from(parts[2]) else { return .None }
+        let fov_y = try { std.num.parse_f32(parts[3])? } catch { _ => return .None }
+        let near = try { std.num.parse_f32(parts[4])? } catch { _ => return .None }
+        let far = try { std.num.parse_f32(parts[5])? } catch { _ => return .None }
+        return .Some(.Exact(gfx.Camera { eye, target, up, fov_y, near, far }))
+    }
+    .None
+}
+
+/// The text `from_text` reads back to the same view.
+pub fn View.to_text(v: View) -> str {
+    match v {
+        .Moving => "moving",
+        .Fit => "fit",
+        .Above => "above",
+        .Front => "front",
+        .Side => "side",
+        .From { eye, at } => "from:${place_text(eye)}:at:${place_text(at)}",
+        .Behind { thing } => "behind:$thing",
+        .Exact(c) => camera_text(c),
+    }
+}
+
+/// A camera as the text `View.from_text` reads back to exactly that camera (exposure apart, which is 1).
+pub fn camera_text(c: gfx.Camera) -> str {
+    "camera:${place_text(c.eye)}:${place_text(c.target)}:${place_text(c.up)}:${number_text(c.fov_y)}:${number_text(c.near)}:${number_text(c.far)}"
+}

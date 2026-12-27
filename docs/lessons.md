@@ -1,0 +1,102 @@
+# Lessons
+
+Mistakes we made, so that you need not. One line each, for whoever writes Blood, an engine, or checks for one. The numbers were taken in December 2026 with Blood 0.0.24 and 0.0.25.
+
+## Blood
+
+- **Build and test before you say it works.** A clean `blood check` is not a build.
+- **Read the counts of `blood test`, not its exit code.** It ended with 0 and said `executed=0 refused=362`, because no C compiler was on the path. A run with refused or skipped tests is a failure.
+- **Two `blood` commands at once in one checkout can make tests come out as refused.** Run them one after another, or give each a checkout of its own.
+- **Blood takes every `.blood` file under a package's folder as its source.** Copies left in an `out/` folder gave `duplicate_definition`. Scratch goes outside the checkout, or into a folder with its own `package.blood`.
+- **A member of a workspace must be a real folder inside the checkout.** A path upward and a symbolic link are both refused.
+- **A missing `allow_ffi` shows up in the wrong package.** A package that names `Dep { name: "api" }` without `allow_ffi: true` checks clean, and the tests of `api` are refused instead ([blood#2623](https://github.com/anomalyco/blood/issues/2623)).
+- **A `@c_symbol` and a provided layer's call do not go in one test.** A test that reads the address of a C symbol in place, and also calls through a layer, was refused by the back end: `multiple definition of local value named 'cfa_0'` ([blood#8580](https://github.com/anomalyco/blood/issues/8580)). Read the address in a function of its own.
+- **A derive on a function sees its signature and its doc comment, never its body.**
+- **What a deriver is handed can depend on what the folder built before.** The `needs` row of one function came in two orders from one commit ([blood#8538](https://github.com/anomalyco/blood/issues/8538)). Sort what you write out for a reader. Do not say "it differs by machine" until a fresh folder on the same machine has been tried.
+- **To move a linear value out of a field, use `std.mem.replace`.** `move r.step` is refused, and the first message does not say so.
+- **A closure given to a world query may not capture a field of the struct that holds the world.** Take the field out with `std.mem.take` first and put it back after.
+- **Native Blood has no fibers.** The deterministic task runtime suspends only in the test machine. In a built program a fork runs in place.
+- **"First-party" does not mean pure Blood.** Blood's `ui` package carries C and Objective-C. Read what a package links.
+- **A newer compiler can close a gap that an older library leaned on.** Before you call it a compiler's fault, try the smallest form on both versions.
+
+## Hot swap
+
+- **Never unload an image.** Text over 23 bytes that an image wrote lives inside it, also after `.clone()`. The next tick after unloading crashed. Another time one variable quietly took another's value ([blood#8481](https://github.com/anomalyco/blood/issues/8481)).
+- **Count the rows after you carry a table over.** A struct-of-arrays table that is read back as text with one new column has no rows, and raises no error.
+- **Build the game's code from a folder of its own.** The same edit built in 0.34 s alone and in 1.9 s as a member of the large workspace (MacBook Air M3).
+- **Two programs that assemble a game in one scratch folder break each other.** Give each its own.
+
+## The same bits everywhere
+
+- **A NaN has different bits on x86-64 and arm64**, `ffc00000` and `7fc00000`. Two machines that agree on every number still disagree on a hash that holds one.
+- **bbox3d and `std` do not agree on `sin` and `atan2`.** Each is the same on every chip, and they differ from each other. Use one, from one module.
+- **bbox3d stays on one thread under 256 awake bodies.** A test of its thread pool with a small world tests nothing unless you call `set_work_sizes(WorkSizes.LEAST)`.
+- **Text from a script is not text from a tape.** The direction of a look is rounded on its way to the tape, so the same tick drawn from each differs in its picture while every hash agrees. Compare pictures of two replays.
+
+## Checks
+
+- **A check that has never failed is a guess.** Plant a fault, see it caught, take it out.
+- **A planted fault can be caught by the wrong rule.** One went red because the shortened `PATH` had lost `grep`. Read why a check went red before you count it as proof.
+- **A table of planted faults must build the program it judges.** One used a program that was an hour old and lacked the rule under test, so a sound check looked blind.
+- **A runner of planted faults that is killed leaves its fault in the tree.** Read `git status` after it. Never `git add -A` while one runs.
+- **To prove that something is absent, first find it where it is present.** We searched a program for a word that was never in any program, so the rule could not fail.
+- **A check that leans on a tool that one machine lacks is a check that machine does not make.** Say `NOT CHECKED`, never pass in silence.
+- **A benchmark is not a gate.** One line about time held up 6,310 sound lines on a busy Mac.
+- **A limit that ends a hang must be far above what a busy machine takes.** 20 s was too short for a session of 18 s.
+- **A script that waits for "tick 180" hangs when a busy machine prints 181.** Wait for that tick or a later one.
+- **A check must prove that its subject happened.** The first test of skipping a scene passed, though the scene never began.
+- **Two builds of a game that share a scratch folder mix their sources.** The wrong image is then kept under a right id, and a planted fault "survived" by that.
+- **A comparison with not-a-number is false.** `d > limit` passed while the thing was nowhere. Ask `!(d < limit)`.
+- **Delete the old picture before you draw the new one.** After a failed shader the old file was judged as the new.
+- **A picture and its reference come from one run, with one setup, and lie in one folder under one name.** Two rooms once seemed far apart because one had a wet floor and the other another exposure.
+
+## Scripts on two systems
+
+- **A script that works on Linux has not worked on macOS until it has run there.** There is no `/proc`, `wc -l` pads its number, and `/bin/sh` is bash 3.2, which broke on an odd backtick inside `$( )`. `/bin/bash -n` finds that in a second.
+- **On macOS, a program copied over an existing copy of itself is killed at its next start** ("Code Signature Invalid"). Copy it to a new name and move it into place.
+- **`pgrep -f WORD` in a script given on the command line finds the script itself**, so a wait for other work never ends.
+- **Every `rm` names its folder as `"${X:?}/build"`.** A lost variable once made it `rm -rf /build`.
+
+## A program on macOS
+
+- **Answering "cancel" to `applicationShouldTerminate:` also cancels a log-out.** Take the quit event yourself, answer it with no error, and end the program from its own loop.
+- **AppKit can be tested with no window.** Key events made in memory go through the real menu, and a made quit event goes through `dispatchRawAppleEvent:`.
+- **An icon needs a second drawing for 32 and 16 dots.** macOS wants those two sizes as `ic05` and `ic04`, in `ARGB`.
+
+## Measuring
+
+- **Time a thing by switching it on and off inside one run.** Two runs drift by more than the thing costs.
+- **A low load on the processor does not say that the GPU is free.** Wait for the chip's own idle figure too.
+- **An idle chip slows its clock until the work nearly fills the frame**, so the GPU times of a paced run hide a saving. Compare costs at full clock, and judge smoothness by late frames.
+- **Measure full screen, as the player starts it.** A window had a third fewer dots.
+- **Time a mend while it does its work.** One for turning was timed with a still camera, and called free.
+
+## Metal
+
+- **A binary archive alone does not stop the stutter.** Three quarters of a cold pipeline's cost is compiling shader source, which an archive does not hold: 3.6 s with nothing, 2.8 s with the archive, 30 ms with libraries and archive (M3).
+- **`xcrun metal` without `-mmacosx-version-min` targets the newest system**, and an archive made from those libraries was read 25 times slower.
+- **Timestamps resolved in the submission of their own pass are sometimes the frame before's** ([bgpu#9](https://github.com/Joseluk/bgpu/issues/9)). Resolve them in a submission of their own.
+- **macOS keeps one shader cache for all programs without a bundle identifier.** For a true cold start, use a throwaway `.app` with a new identifier.
+- **One `discard` in a shader that covers the picture cost 2.9 of 5.6 ms** (M3). Use a clip distance.
+
+## Pictures
+
+- **Ask the drawing which triangle a dot is.** Four guesses at what a spot was, three of them wrong.
+- **A check on the whole picture can pass with the lighting gone**, because glass and rain draw over the black. Check the opaque frame by itself.
+- **A stand-in that looks like a fault is a fault.** Rain made of equal bars passed its checks and was taken for a failing GPU. A stand-in may be plain; it must still read as what it stands for.
+- **Noise that is stretched one way needs its own repeat for each way**, or it becomes a comb.
+- **A turn of the camera alone changes yesterday's depth by more than any limit.** Work out what the depth was, never read outside the picture, and give each dot an age.
+- **Motion counts everything that carries a thing**, or the last pass smears it.
+- **Limit a light as one colour, by its strongest part.** Limited colour by colour, oak turned green.
+- **A missing value must look wrong on purpose**, not quietly plain.
+
+## Characters and cameras
+
+- **Choose the clips before the weights.** One style of walking gave every start a crouching lunge. Without it the start was good, with no number changed.
+- **A clip for one moment must not sit among the everyday clips.** The matcher takes it for other things and leaves it half way. Give it a tag, ask for it by name, and play it out.
+- **A foot that must be let go is lifted, not slid.** Sliding in an about-turn fell from 94 to 0.4 cm a second.
+- **When a clip must end facing one way, correct its turn at every tick.** The blend at its start eats a part of the turn.
+- **When you feel for the ground ahead, take off the slope you stand on**, or every slope is a step.
+- **Look ahead by distance, not by time.** By time you miss thin things at speed.
+- **Measure play alone before you set a bound for a hand-over.** 40 mm a tick was written down for the hips, and the figure does 126 with no scene at all.
+- **Limit the camera's arm last**, after the smoothing, or the smoothing pushes it through the wall.

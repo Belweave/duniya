@@ -1,0 +1,71 @@
+/// A second process that the tick loop does not wait for: started, asked now and then whether
+/// it has ended, and read once it has. Its words go to a file, so it can never stand still
+/// waiting for the host to read them.
+namespace live
+
+/// Why a step that reaches outside could not be done.
+@derive(std.Eq, std.Show)
+pub struct Failed { why: str }
+
+/// How a process ended, and what it said.
+pub struct Ended {
+    /// Its exit code; 101 is a Blood trap. `SIGNALLED` when a signal ended it.
+    code: u32,
+    said: str,
+}
+
+/// `Ended.code` for a process a signal killed.
+pub const SIGNALLED: u32 = 1000
+
+pub linear struct Job {
+    priv child: std.sys.IoChild,
+    priv log: str,
+    priv ended: Option<u32>,
+}
+
+/// Starts `argv` in the folder `cwd`; everything it prints goes to the file `log`.
+pub fn Job.start(argv: Vec<str>, cwd: str, log: str) -> Job needs { std.sys.Process } fails { Failed } {
+    if argv.is_empty() { fail Failed { why: "no program to run" } }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone() },
+        stderr: .MergeStdout,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { kind, path } => fail Failed { why: "${argv[0]} could not be started: $kind $path" } }
+    Job { child, log: log.clone(), ended: .None }
+}
+
+priv fn code_of(exit: std.sys.Exit) -> u32 {
+    match exit {
+        .Code { code } => code.to_u32(),
+        .Signal { number } => SIGNALLED + number.to_u32(),
+        .Unknown => SIGNALLED,
+    }
+}
+
+/// True once the process has ended. Never waits.
+pub fn Job.done(mut j: Job) -> bool {
+    if j.ended is .Some(_) { return true }
+    let seen = try { j.child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    if seen is .Some(exit) { j.ended = .Some(code_of(exit)) }
+    j.ended is .Some(_)
+}
+
+/// Waits for the process and reads what it said.
+pub fn Job.end(move j: Job) -> Ended needs { std.sys.Process, std.sys.Fs } {
+    let Job { child, log, ended } = move j
+    let exit = try { child.close_exit()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    let said = try { std.sys.Fs.read_text(log)? } catch { _ => "" }
+    Ended { code: ended ?? code_of(exit), said }
+}
+
+/// Ends the process now, whatever it was doing.
+pub fn Job.stop(move j: Job) needs { std.sys.Process } {
+    let Job { child, .. } = move j
+    child.abort()
+}

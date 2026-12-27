@@ -1,0 +1,574 @@
+/// The program. With no word but the folders it opens the window and plays; with `script=` it plays what a file says a pad
+/// did, with `play=` it plays a tape and holds every tick against the hashes that were written beside it. The last two open no
+/// window, and draw the ticks named by `shots=` into files. `tools/walk.sh` gives the folders.
+namespace walk.main
+
+priv const USAGE: str = r#"words, each key=value:
+  root=DIR out=DIR      the checkout, and where tapes, hashes, pictures and images go
+  scratch=DIR           where the game half is built: outside the checkout
+  toolchain=V           the compiler it is built with
+  script=FILE           no window: the pad does what the file says (see host.PadScript)
+  play=FILE             no window: plays that tape against FILE's own .log
+  live=FILE             no window: the same script by the clock, through the frames the window has, edits taken as they come
+  game=DIR              the game half's sources, if not pkg/walk/game/src
+  name=WORD             what the tape, the log and the pictures are called (session)
+  shots=T,T,..          ticks to draw, without a window
+  swap=K:DIR            with script=: the game half is that folder from tick K on
+  skip=no               with play=: whoever skipped a scene on that tape watches it: the button that ends one is taken out
+  from=X,Z,YAW          with script= or live=: the walker begins there; the tape plays again only with the same word
+  body=capsule          the capsule of the world is drawn, and not the figure that follows it
+  view=WAY              where shots, sheets and films are taken from: play (the player's camera), side, other (the other side), front
+  sheet=FROM:EVERY:N    N pictures from that tick on beside one another, in OUT/NAME-WAY.png
+  film=DIR              every second tick is drawn into DIR, numbered from 00000.png
+  cook=DIR              makes OUT/clips.anim of pkg/walk/clips.txt, the files in DIR and DIR/runs/runs.txt, and leaves"#
+
+struct Bad { why: str }
+
+struct Asked {
+    root: str = "."
+    out: str = ""
+    scratch: str = ""
+    toolchain: str = ""
+    script: str = ""
+    play: str = ""
+    live: str = ""
+    game: str = ""
+    name: str = "session"
+    shots: Vec<u64> = []
+    swap_at: u64 = 0
+    swap_to: str = ""
+    capsule: bool = false
+    watches: bool = false
+    from: Vec<f32> = []
+    view: str = "play"
+    sheet: [u64; 3] = [0; 3]
+    film: str = ""
+    cook: str = ""
+}
+
+/// From tick `at` on, the image `id` ran.
+struct Taken { at: u64, id: str }
+
+/// What a tape cannot say by itself: the room it was made in, which images it ran on, and the hash after every tick.
+struct Log { room: Option<u64> = .None, first: str = "", taken: Vec<walk.main.Taken> = [], hashes: Vec<u64> = [], figure: Vec<u64> = [] }
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () }
+
+fn number(text: str) -> u64 fails { Bad } { try { std.num.parse_u64(text)? } catch { _ => fail Bad { why: "'$text' is not a number" } } }
+
+fn hex(x: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_hex(x, 16, .Lower)
+    b.to_str() ?? "?"
+}
+
+fn unhex(text: str) -> u64 fails { Bad } {
+    let bytes: [u8] = text
+    if bytes.len != 16 || !std.enc.is_lower_hex(text) { fail Bad { why: "'$text' is not a hash" } }
+    let x: u64 = 0
+    for b in bytes { x = x << 4 | (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_u64() }
+    x
+}
+
+fn asked(args: Vec<str>) -> Asked fails { Bad } {
+    let a = Asked {}
+    for word in args {
+        let kv = try { std.text.split_once(word, "=")? } catch { _ => fail Bad { why: "'$word' is not key=value" } }
+        let value = kv.after.clone()
+        match kv.before.clone() {
+            "root" => a.root = value,
+            "out" => a.out = value,
+            "scratch" => a.scratch = value,
+            "toolchain" => a.toolchain = value,
+            "script" => a.script = value,
+            "play" => a.play = value,
+            "live" => a.live = value,
+            "game" => a.game = value,
+            "name" => a.name = value,
+            "shots" => { for t in value.split(",") { a.shots.push(number(t)?) } },
+            "swap" => {
+                let at = try { std.text.split_once(value, ":")? } catch { _ => fail Bad { why: "swap wants K:DIR" } }
+                a.swap_at = number(at.before)?
+                a.swap_to = at.after.clone()
+            },
+            "from" => {
+                for n in value.split(",") { a.from.push((try { std.num.parse_f64(n)? } catch { _ => fail Bad { why: "from wants X,Z,YAW" } }).to_f32()) }
+                if a.from.len() != 3 { fail Bad { why: "from wants X,Z,YAW" } }
+            },
+            "skip" => a.watches = value == "no",
+            "body" => a.capsule = value == "capsule",
+            "view" => { if value != "play" && value != "side" && value != "other" && value != "front" { fail Bad { why: "no view is called '$value'" } }; a.view = value },
+            "sheet" => {
+                let n: Vec<str> = []
+                for w in value.split(":") { n.push(w.clone()) }
+                if n.len() != 3 { fail Bad { why: "sheet wants FROM:EVERY:N" } }
+                for i in 0..3u64 { a.sheet[i] = number(n[i])? }
+                for i in 0..a.sheet[2] { a.shots.push(a.sheet[0] + i * a.sheet[1]) }
+            },
+            "film" => a.film = value,
+            "cook" => a.cook = value,
+            _ => fail Bad { why: "unknown word '$word'" },
+        }
+    }
+    if a.out.is_empty() || a.scratch.is_empty() || a.toolchain.is_empty() { fail Bad { why: "out=, scratch= and toolchain= are required" } }
+    a
+}
+
+fn Log.text(l: Log) -> str {
+    let b = std.bytes.Bytes.with_capacity(64 + 22 * l.hashes.len())
+    if l.room is .Some(mark) { b.push_str("room ${hex(mark)}\n") }
+    b.push_str("image ${l.first}\n")
+    for t in l.taken { b.push_str("swap ${t.at} ${t.id}\n") }
+    for i in 0..l.hashes.len() {
+        b.push_u64(i + 1)
+        b.push_byte(' ')
+        b.push_hex(l.hashes[i], 16, .Lower)
+        if i < l.figure.len() { b.push_byte(' '); b.push_hex(l.figure[i], 16, .Lower) }
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+fn log_of(text: str) -> Log fails { Bad } {
+    let l = Log {}
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let words: Vec<str> = []
+        for w in line.split(" ") { words.push(w.clone()) }
+        if words[0] == "room" && words.len() == 2 { l.room = .Some(unhex(words[1])?) }
+        else if words[0] == "image" && words.len() == 2 { l.first = words[1].clone() }
+        else if words[0] == "swap" && words.len() == 3 { l.taken.push(walk.main.Taken { at: number(words[1])?, id: words[2].clone() }) }
+        else if (words.len() == 2 || words.len() == 3) && number(words[0])? == l.hashes.len() + 1 {
+            l.hashes.push(unhex(words[1])?)
+            if words.len() == 3 { l.figure.push(unhex(words[2])?) }
+        }
+        else { fail Bad { why: "the log's line '$line' is not understood" } }
+    }
+    l
+}
+
+/// Writes the tape and its log: what `play=` takes.
+fn keep(a: Asked, r: walk.Run, log: Log) needs { std.sys.Fs } fails { Bad } {
+    let bytes = std.bytes.Bytes.new()
+    r.tape.encode(mut bytes)
+    let at = std.path.join(a.out, a.name)
+    try {
+        std.sys.Fs.write("$at.tape", bytes.view_of().to_vec())?
+        std.sys.write_text("$at.log", log.text())?
+    } catch { _ => fail Bad { why: "$at.tape or its .log could not be written" } }
+}
+
+/// The engine packages the game half uses, as its `package.blood` lists them.
+const BESIDE: [str; 4] = ["camera", "core", "scene", "script"]
+
+fn sources(a: Asked) -> live.Sources {
+    let beside: Vec<live.Beside> = []
+    for n in BESIDE { beside.push(live.Beside { name: n.clone(), from: std.path.join(a.root, "pkg/$n/src") }) }
+    live.Sources { beside, api: std.path.join(a.root, "pkg/api/src"), game: if a.game.is_empty() { std.path.join(a.root, "pkg/walk/game/src") } else { a.game.clone() }, scratch: a.scratch.clone(), toolchain: a.toolchain.clone(), kept: std.path.join(a.out, "kept") }
+}
+
+/// The run and its game half. `image` is the kept one to start on, or nothing for the sources as they are.
+fn begin(a: Asked, move room: walk.Room, image: str) -> (walk.Run, play.Session) needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Bad } {
+    let me = try { std.sys.Process.self_path()? } catch { _ => fail Bad { why: "this program does not know its own path, and a rehearsal runs it" } }
+    let setup = play.Setup { sources: sources(a), rehearser: [me], bodies: room.named.clone() }
+    let began = std.sys.Clock.now()
+    let started = if image.is_empty() { try play.start(setup) { => std.sys.Clock.now() } } else { try play.start_kept(setup, image) }
+    let s = match move started {
+        .Ok(s) => s,
+        .Err(live.Failed { why }) => fail Bad { why: "the game half: $why" },
+    }
+    say("game id=${s.id()} ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
+    if a.from.len() == 3 {
+        let w = room.world.walkers[0]
+        w.mover.pos = phys.Vec3.new(a.from[0], w.mover.pos.y, a.from[1])
+        w.facing = a.from[2]
+        room.world.walkers[0] = w
+    }
+    let r = try { walk.Run.start(move room)? } catch { _ => fail Bad { why: "the room could not be begun" } }
+    r.figure = figure(a, r)?
+    (move r, move s)
+}
+
+fn tenths(x: f32) -> str { "${(x * 100.0).to_i64().to_f64() / 100.0}" }
+
+/// A picture to be drawn once the run is over.
+struct Shot { tick: u64, scene: gfx.Scene, at: str }
+
+/// The size of a picture, and of one in a sheet.
+const WHOLE: gfx.Size = gfx.Size { width: 960, height: 600 }
+const PANEL: gfx.Size = gfx.Size { width: 330, height: 440 }
+const FILM: gfx.Size = gfx.Size { width: 960, height: 540 }
+
+/// Where a picture of the figure is taken from that is not the player's: level, always from the same way in the world, and
+/// far enough to see all of it. `side` sees one who faces +z from their left.
+fn posed(view: str, r: walk.Run) -> camera.Seen {
+    // The figure, where there is one: it may lag behind the walker.
+    let me = r.now.walker.position
+    if r.figure is .Some(m) { me = phys.Vec3.new(m.figure.root.x, me.y, m.figure.root.z) }
+    let yaw: f32 = match view.clone() { "side" => -1.5707964, "other" => 1.5707964, _ => 3.1415927 }
+    let look = camera.Look { yaw, pitch: -0.08 }
+    let eye = camera.v3(me.x, me.y - 0.1, me.z).sub(look.ahead().scale(3.6))
+    camera.Seen { pose: camera.Pose { eye, look, fov_y: 0.62 }, away: 3.6, blocked: false }
+}
+
+/// What the camera did over a whole run without a window: two looks a tick.
+struct Watched { looks: u64 = 0, blocked: u64 = 0, in_wall: u64 = 0, in_wall_at: u64 = 0, furthest: f32 = 0.0, jumps: u64 = 0, jumped_at: u64 = 0, last: Option<camera.V3> = .None, shots: Vec<Shot> = [], handover: walk.Handover = walk.Handover {} }
+
+fn Watched.watch(mut w: Watched, a: Asked, mut r: walk.Run, was: camera.Look, look: camera.Look, shoot: bool) {
+    // Ticks that were skipped lie before this one: the picture is a cut, and the only one that was asked for.
+    let cut = r.hurried > 0
+    if cut { w.last = .None }
+    for t in [0.5f32, 1.0] {
+        let between = camera.Look { yaw: was.yaw + core.maths.wrap_angle(look.yaw - was.yaw) * t, pitch: was.pitch + (look.pitch - was.pitch) * t }
+        let seen = r.look(between, t, 0.5 * sim.DT)
+        w.looks += 1
+        if seen.blocked { w.blocked += 1 }
+        if r.is_in_wall(seen.pose.eye) { w.in_wall += 1; w.in_wall_at = r.room.world.tick }
+        if seen.jumped { w.jumps += 1; w.jumped_at = r.room.world.tick }
+        // A cut is counted, and the bound is of all the others.
+        if w.last is .Some(eye) && !seen.jumped { w.furthest = std.f32.max(w.furthest, seen.pose.eye.sub(eye).length()) }
+        w.last = .Some(seen.pose.eye)
+        if t == 1.0 { w.handover.note(r, seen, cut) }
+        if shoot && t == 1.0 { 
+            let p = r.now.walker.position
+            let sheet = a.sheet[2] > 0
+            let from = if a.view == "play" { seen } else { posed(a.view, r) }
+            let label = if sheet { "TEST BOX ${r.room.world.tick}" } else { "TEST BOX" }
+            w.shots.push(Shot { tick: r.room.world.tick, scene: walk.scene(r.room, r.before, r.now, r.figure, t, from, label, if sheet { 0.55 } else { 1.0 }, if sheet { 0.8 } else { 1.0 }), at: "walker=${tenths(p.x)},${tenths(p.y)},${tenths(p.z)} yaw=${tenths(look.yaw)} eye_away=${tenths(seen.away)} blocked=${seen.blocked}" })
+         }
+    }
+}
+
+fn Watched.line(w: Watched) -> str { "camera looks=${w.looks} blocked=${w.blocked} in_wall=${w.in_wall} last_in_wall_at=${w.in_wall_at} jumps=${w.jumps} last_jump_at=${w.jumped_at} furthest_between_looks_mm=${(w.furthest * 1000.0).to_u64()}" }
+
+fn drawn(a: Asked, shots: Vec<Shot>) needs { gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let sheet = a.sheet[2] > 0
+    let across = if a.sheet[2] % 6 == 0 || a.sheet[2] > 10 { 6u64 } else { 5 }
+    let down = (shots.len() + across - 1) / across
+    let (wide, high) = (PANEL.width.to_u64(), PANEL.height.to_u64())
+    let whole: Vec<u8> = if sheet { Vec.filled(across * wide * down * high * 4, 255) } else { [] }
+    for n in 0..shots.len() {
+        let shot = shots[n]
+        let size = if sheet { PANEL } else if a.film.is_empty() { WHOLE } else { FILM }
+        let p = try { gfx.render(shot.scene, size)? } catch { _ => fail Bad { why: "tick ${shot.tick} could not be drawn" } }
+        if sheet {
+            let corner = (n / across * high * across + n % across) * wide * 4
+            for y in 0..high { for x in 0..(wide * 4 - 8) { whole[corner + y * across * wide * 4 + x] = p.colour[y * wide * 4 + x] } }
+            continue
+        }
+        let number = "0000$n"
+        let file = if a.film.is_empty() { std.path.join(a.out, "${a.name}-${shot.tick}.png") } else { std.path.join(a.film, "${number[(number.len() - 5)..number.len()]}.png") }
+        try { std.sys.Fs.write(file, p.colour_png())? } catch { _ => fail Bad { why: "$file could not be written" } }
+        if a.film.is_empty() { say("picture $file check=${gfx.check(p.colour).word()} walker_dots=${p.dots_of(walk.WALKER)} ${shot.at}") }
+    }
+    if sheet {
+        let file = std.path.join(a.out, "${a.name}-${a.view}.png")
+        try { std.sys.Fs.write(file, gfx.png(whole, gfx.Size { width: (across * wide).to_u32(), height: (down * high).to_u32() }))? } catch { _ => fail Bad { why: "$file could not be written" } }
+        say("sheet $file ticks=${shots[0].tick}..${shots[shots.len() - 1].tick} every=${a.sheet[1]}")
+    }
+    if !a.film.is_empty() { say("film ${a.film} pictures=${shots.len()}") }
+}
+
+/// Makes the library of clips from the files, once: reading text takes seconds, reading the library does not.
+fn cook(a: Asked) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, walk.Stopped } {
+    let s = walk.skeleton()
+    let l = anim.Library.new(s)
+    let list = walk.listed(text_at(std.path.join(a.root, "pkg/walk/clips.txt"))?)?
+    // The runs say which of their frames are the clip themselves.
+    for line in text_at(std.path.join(a.cook, "runs/runs.txt"))?.lines() {
+        let w: Vec<str> = []
+        for x in line.split(" ") { w.push(x.clone()) }
+        if w.len() == 3 { list.push(walk.Listed { name: w[0].clone(), file: "runs/${w[0]}.bvh", first: number(w[1])?, last: number(w[2])?, tags: walk.tags_of(w[0]) }) }
+    }
+    for c in list {
+        let at = std.path.join(a.cook, c.file)
+        let bytes = try { std.sys.Fs.read(at)? } catch { _ => fail Bad { why: "$at could not be read" } }
+        walk.take_in(mut l, s, c, bytes)?
+    }
+    let out = std.bytes.Bytes.new()
+    l.encode(mut out)
+    try { std.sys.Fs.write(clips_file(a), out.view_of().to_vec())? } catch { _ => fail Bad { why: "${clips_file(a)} could not be written" } }
+    say("cooked ${l.clips.len()} clips, ${l.frames} frames, ${out.len() / 1000} kB: ${clips_file(a)}")
+}
+
+fn clips_file(a: Asked) -> str { std.path.join(a.out, "clips.anim") }
+fn text_at(at: str) -> str needs { std.sys.Fs } fails { Bad } { try { std.sys.Fs.read_text(at)? } catch { _ => fail Bad { why: "$at could not be read" } } }
+
+/// The figure, if its clips are there and the capsule was not asked for.
+fn figure(a: Asked, r: walk.Run) -> Option<walk.Moving> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Bad } {
+    if a.capsule { return .None }
+    if !(std.sys.Fs.exists(clips_file(a)) ?? false) {
+        say("NOTE no clips at ${clips_file(a)}: the capsule is drawn. pkg/walk/tools/clips.sh makes them")
+        return .None
+    }
+    let began = std.sys.Clock.now()
+    let bytes = try { std.sys.Fs.read(clips_file(a))? } catch { _ => fail Bad { why: "${clips_file(a)} could not be read" } }
+    let s = walk.skeleton()
+    try { s.check()? } catch { anim.Misfit { why } => fail Bad { why } }
+    let l = try { anim.Library.decode(bytes, s)? } catch { anim.BadLibrary { why } => fail Bad { why: "${clips_file(a)}: $why" } }
+    l.mirror(s)
+    let m = walk.Moving.new(r.room.world, move l)
+    say("figure clips=${m.library.clips.len()} frames=${m.library.frames} ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
+    .Some(move m)
+}
+
+/// What a replay in another room ends with.
+priv const ANOTHER_ROOM: u8 = 3
+
+/// Plays a script or a tape with no window. Answers the exit status and the pictures to be drawn.
+fn unseen(a: Asked, move room: walk.Room, mark: u64) -> (u8, Vec<Shot>) needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Bad, walk.Stopped } {
+    let replay = !a.play.is_empty()
+    let script: Option<host.PadScript> = .None
+    let tape = sim.Tape.new()
+    let want = Log {}
+    if replay {
+        let bytes = try { std.sys.Fs.read(a.play)? } catch { _ => fail Bad { why: "${a.play} could not be read" } }
+        tape = try { sim.Tape.parse(bytes)? } catch { _ => fail Bad { why: "${a.play} is not a tape" } }
+        let beside = "${a.play.strip_suffix(".tape") ?? a.play}.log"
+        want = log_of(try { std.sys.Fs.read_text(beside)? } catch { _ => fail Bad { why: "$beside could not be read" } })?
+        if want.hashes.len() != tape.len() { fail Bad { why: "$beside has ${want.hashes.len()} hashes and the tape ${tape.len()} ticks" } }
+        let (can, why) = walk.same_room(want.room, mark)
+        if !can {
+            say("ANOTHER ROOM $why. Nothing was played. (Its log names the room ${hex(want.room ?? 0)}; this one is ${hex(mark)}.)")
+            return (ANOTHER_ROOM, [])
+        }
+        if !why.is_empty() { say("NOTE $why") }
+    } else {
+        let text = try { std.sys.Fs.read_text(a.script)? } catch { _ => fail Bad { why: "${a.script} could not be read" } }
+        script = .Some(try { host.PadScript.parse(text)? } catch { _ => fail Bad { why: "${a.script} is not a script" } })
+    }
+    let image = if replay && (std.sys.Fs.exists(live.kept_file(sources(a).kept, want.first)) ?? false) { want.first.clone() } else { "" }
+    let (r, s) = begin(a, move room, image)?
+    let log = Log { room: .Some(mark), first: s.id() }
+    if replay && s.id() != want.first { say("NOTE the tape was made on the image ${want.first}, which is not kept here: the sources as they are now play it") }
+    let (touch, look, keys, watched) = (walk.Touch {}, camera.Look { yaw: if a.from.len() == 3 { a.from[2] } else { 0.0 } }, host.Input.new(), Watched {})
+    let ticks = if replay { tape.len() } else if script is .Some(p) { p.len() } else { 0 }
+    let (differs, last_differs, skipped): (u64, u64, u64) = (0, 0, 0)
+    // The last tick at which a scene had anything of the picture, and the last with the button in the tape that ends one.
+    let (scene_until, button_until): (u64, u64) = (0, 0)
+    for i in 0..ticks {
+        for t in want.taken {
+            if t.at != i + 1 { continue }
+            let receipt = s.take_kept(t.id) { => std.sys.Clock.now() }
+            say("tick ${i + 1} ${receipt.line()}")
+            if !receipt.taken() { fail Bad { why: "the image ${t.id} is not kept here" } }
+        }
+        if a.swap_at == i + 1 {
+            s.plan.sources.game = a.swap_to.clone()
+            let receipt = s.swap(mut r.room.world) { => std.sys.Clock.now() }
+            say("tick ${i + 1} ${receipt.line()}")
+            if receipt.taken() { log.taken.push(walk.main.Taken { at: i + 1, id: s.id() }) }
+        }
+        let was = look
+        let input = if replay {
+            let input = tape.at(i).input
+            if a.watches && input.hands is .Some(h) {
+                if h.buttons & host.PadButton.East.bit() != 0 { button_until = i + 1 }
+                let other = h; other.buttons = h.buttons & ~host.PadButton.East.bit(); input.hands = .Some(other)
+            }
+            if input.hands is .Some(h) { look = camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } }
+            input
+        } else {
+            let pad = if script is .Some(p) { p.at(i) } else { host.PadState {} }
+            look = r.turned(look, walk.look_on(touch, look, pad, keys, host.Stick {}, sim.DT))
+            walk.record_of(touch, look, pad, mut keys)
+        }
+        r.tick(input, s)?
+        if replay && r.hashes[i] != want.hashes[i] {
+            if differs == 0 { say("DIFFERS first at tick ${i + 1}: ${hex(r.hashes[i])}, written ${hex(want.hashes[i])}") }
+            differs += 1
+            last_differs = i + 1
+        }
+        if r.seen.eyes > 0.0 { scene_until = i + 1 }
+        // What the player skips is shown to nobody, here too.
+        if r.seen.hurry { skipped += 1; continue }
+        watched.watch(a, mut r, was, look, a.shots.contains(i + 1) || (!a.film.is_empty() && i % 2 == 1))
+    }
+    s.close()
+    log.hashes = r.hashes.clone()
+    if r.figure is .Some(m) {
+        let odd: u64 = 0
+        for i in 0..std.num.min(m.hashes.len(), want.figure.len()) { if m.hashes[i] != want.figure[i] { odd += 1 } }
+        log.figure = m.hashes.clone()
+        if want.figure.len() > 0 { say("figure ticks_that_differ=$odd of $ticks"); differs += odd }
+        say("figure chain=${hex(walk.chain(m.hashes))} slips=${m.figure.slips} not_a_number=${m.figure.not_a_number() is .Some(_)}")
+        try { std.sys.Fs.write(std.path.join(a.out, "${a.name}.fig"), m.diary.view_of().to_vec())? } catch { _ => fail Bad { why: "the figure's diary could not be written" } }
+    }
+    let at = r.now.walker.position
+    say("ran ticks=$ticks chain=${hex(walk.chain(r.hashes))} tape=${hex(r.tape.hash())} walker=${at.x},${at.y},${at.z}")
+    say(watched.line())
+    if watched.handover.times > 0 { say(watched.handover.lines()) }
+    if skipped > 0 { say("skipped ticks_not_shown=$skipped") }
+    if a.watches {
+        // Whoever skipped and whoever watched have the same world from the tick on at which the scene has given everything back.
+        let may = std.num.max(scene_until, button_until)
+        let same = last_differs <= may && may < ticks
+        say("watched differs=$last_differs scene_until=$scene_until button_until=$button_until of $ticks same_world_after=$same last=${hex(r.hashes[ticks - 1])}")
+        return (if watched.in_wall > 0 || !same { 1 } else { 0 }, std.mem.take(mut watched.shots))
+    }
+    if replay { say("replay ticks_that_differ=$differs of $ticks") } else { keep(a, r, log)? }
+    let status: u8 = if differs > 0 || watched.in_wall > 0 { 1 } else { 0 }
+    (status, std.mem.take(mut watched.shots))
+}
+
+// ---- by hand ------------------------------------------------------------------------------
+
+/// Every so many pictures the game's sources are looked at.
+const LOOK_AT_SOURCES: u64 = 20
+
+/// One number for the game's sources as they are on the disk.
+fn sources_now(folder: str) -> u64 needs { std.sys.Fs } {
+    let h = std.hash.Xxh64.new(0)
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.ends_with(".blood") { continue }
+        h.update(std.bytes.of_str(e.name))
+        h.update(std.sys.Fs.read(std.path.join(folder, e.name)) ?? [])
+    }
+    h.finish()
+}
+
+/// The hand of `walk`, which plays, and the game's sources as they were when last looked at.
+struct Bench { hand: walk.Hand, folder: str, on_disk: u64 }
+
+fn Bench.new(s: play.Session) -> Bench needs { std.sys.Fs } {
+    let folder = s.plan.sources.game.clone()
+    Bench { hand: walk.Hand.new(), folder: folder.clone(), on_disk: sources_now(folder) }
+}
+
+/// One picture of a run by hand (`walk.Hand.frame`), with edits of the game taken as they come. The window's loop calls it, and `live=` with no window.
+fn Bench.frame(mut b: Bench, a: Asked, mut reload: live.Reload, mut r: walk.Run, mut s: play.Session, mut log: Log, mut frame: host.Frame) -> host.Next needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    // ---- an edit of the game, on its way without a wait ----
+    if frame.number % LOOK_AT_SOURCES == 0 {
+        let is_now = sources_now(b.folder)
+        if is_now != b.on_disk {
+            b.on_disk = is_now
+            say("edit seen at tick ${r.room.world.tick}: building")
+            let t = std.sys.Clock.now()
+            if reload.edited(s.live, t, t) is .Some(refused) { say("NOT TAKEN, the old code goes on: ${refused.line()}") }
+        }
+    }
+    if reload.busy() {
+        let ended = reload.poll(s.live, std.sys.Clock.now()) { => play.host_half(mut r.room.world) ?? [] }
+        if ended is .Some(refused) { say("NOT TAKEN, the old code goes on: ${refused.line()}") }
+    }
+    if frame.pad_change != .Same { say("gamepad ${if frame.pad.there { "there" } else { "gone: keyboard and mouse" }}") }
+    let next = b.hand.frame(mut r, mut frame, std.sys.Clock.now()) { mut run, input =>
+        if reload.ready() {
+            let receipt = reload.swap(mut s.live, std.sys.Clock.now()) { => std.sys.Clock.now() }
+            if receipt.taken() { log.taken.push(walk.main.Taken { at: run.room.world.tick + 1, id: s.id() }) }
+            receipt.live(std.sys.Clock.now())
+            say("tick ${run.room.world.tick + 1} ${receipt.line()}")
+        }
+        if (try run.tick(input, s)) is .Err(e) { .Some(e) } else { .None }
+    }
+    if b.hand.is_due(r) {
+        let kept = try keep_now(a, r, mut log)
+        if kept is .Err(e) { say(e.why) }
+    }
+    next
+}
+
+/// The tape as it is now, and its log.
+fn keep_now(a: Asked, r: walk.Run, mut log: Log) needs { std.sys.Fs } fails { Bad } {
+    log.hashes = r.hashes.clone()
+    log.figure = r.figure_hashes()
+    keep(a, r, log)?
+}
+
+fn by_hand(a: Asked, mut window: host.Window, mut r: walk.Run, mut s: play.Session, mut log: Log) -> host.Ran needs { gfx.Gpu, host.System, live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
+    let (b, reload) = (Bench.new(s), live.Reload.new(s.plan.clone()))
+    let ran = try host.run(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.Next => b.frame(a, mut reload, mut r, mut s, mut log, mut frame) }
+    reload.close()
+    if !b.hand.broke.is_empty() { say("STOPPED ${b.hand.broke}") }
+    ran?
+}
+
+/// The same frames with no window, about sixty a second by the clock, the pad doing what the script says at that second.
+/// What it takes to go through a swap while playing without anybody at the screen.
+fn with_no_window(a: Asked, mut r: walk.Run, mut s: play.Session, mut log: Log) -> u8 needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Bad } {
+    let text = try { std.sys.Fs.read_text(a.live)? } catch { _ => fail Bad { why: "${a.live} could not be read" } }
+    let script = try { host.PadScript.parse(text)? } catch { _ => fail Bad { why: "${a.live} is not a script" } }
+    let (b, reload) = (Bench.new(s), live.Reload.new(s.plan.clone()))
+    if a.from.len() == 3 { b.hand.look = camera.Look { yaw: a.from[2] } }
+    let frame = host.Frame { number: 0, size: gfx.Size { width: 960, height: 600 }, input: host.Input.new(), seen: .None }
+    let (frames, longest, said): (u64, u64, u64) = (0, 0, 0)
+    while r.room.world.tick < script.len() && b.hand.broke.is_empty() {
+        let began = std.sys.Clock.now()
+        frame.number = frames
+        frame.pad = script.at(r.room.world.tick)
+        let _ = b.frame(a, mut reload, mut r, mut s, mut log, mut frame)
+        let took = std.sys.Clock.now() - began
+        longest = std.num.max(longest, took)
+        if r.room.world.tick / 60 != said {
+            said = r.room.world.tick / 60
+            let (p, q) = (r.before.walker.position, r.now.walker.position)
+            say("tick ${r.room.world.tick} speed=${tenths(camera.v3(q.x - p.x, q.y - p.y, q.z - p.z).length() / sim.DT)}")
+        }
+        frames += 1
+        if took < 16_000_000 { std.sys.Clock.sleep(std.time.nanos(16_000_000 - took)) }
+    }
+    reload.close()
+    say("no window: frames=$frames ticks=${r.room.world.tick} longest_frame_us=${longest / 1000}")
+    if !b.hand.broke.is_empty() { fail Bad { why: b.hand.broke.clone() } }
+    0
+}
+
+fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    say("STOPPED ${live.one_line(why)}")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, live.Loader, api.Ask, play.Line, host.System } {
+        let args = std.os.args()
+        let made: Option<walk.Room> = try walk.build()
+        let Option.Some(room) = move made else { return stopped("the room could not be built") }
+        // This program is also the one its own rehearsals run.
+        if live.asked(args) is .Some(rehearsal) {
+            let walk.Room { world, named, .. } = move room
+            return play.rehearse(rehearsal, move world, named)
+        }
+        let a = try { asked(args)? } catch { Bad { why } => { std.sys.Stdio.eprintln("walk: $why\n$USAGE"); return 2 } }
+
+        if !a.cook.is_empty() {
+            return try { cook(a)?; 0 } catch { Bad { why } => stopped(why), walk.Stopped { why } => stopped(why) }
+        }
+        let marked: Option<u64> = try room.mark()
+        let Option.Some(mark) = marked else { return stopped("the room as built could not be packed") }
+        if !a.script.is_empty() || !a.play.is_empty() {
+            let (status, shots) = try { unseen(a, move room, mark)? } catch {
+                Bad { why } => return stopped(why),
+                walk.Stopped { why } => return stopped(why),
+            }
+            if shots.len() == 0 { return status }
+            try { provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } { drawn(a, shots)? } } catch {
+                Bad { why } => return stopped(why),
+                gfx.GpuError { why } => return stopped(why),
+            }
+            return status
+        }
+
+        say("building the game half (the first time takes some seconds)")
+        let (r, s) = try { begin(a, move room, "")? } catch { Bad { why } => return stopped(why) }
+        let log = Log { room: .Some(mark), first: s.id() }
+        if !a.live.is_empty() {
+            let ended = try with_no_window(a, mut r, mut s, mut log)
+            s.close()
+            let kept = try keep_now(a, r, mut log)
+            if ended is .Err(e) { return stopped(e.why) }
+            return if kept is .Err(e) { stopped(e.why) } else { 0 }
+        }
+        let window = try { host.Window.open(title: "TEST BOX: duniya, a grey room", width: 1440, height: 900, takes_focus: true)? } catch { host.Error { why } => return stopped(why) }
+        // The Gpu presents to the window, so it goes first: its `provide` is left before the window is closed.
+        let shown = try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { by_hand(a, mut window, mut r, mut s, mut log)? } }
+        window.close()
+        s.close()
+        let kept = try keep_now(a, r, mut log)
+        if kept is .Err(e) { return stopped(e.why) }
+        say("tape ${std.path.join(a.out, a.name)}.tape ticks=${r.tape.len()} chain=${hex(walk.chain(r.hashes))}")
+        match shown {
+            .Ok(ran) => { say("window frames=${ran.frames} skipped=${ran.skipped} stopped=${ran.stopped.word()}"); 0 },
+            .Err(e) => stopped("the window's run ended: ${e.why}"),
+        }
+    } }
+}

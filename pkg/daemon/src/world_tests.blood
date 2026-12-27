@@ -1,0 +1,571 @@
+/// Tests of a session's world, through the daemon's own answering of one line: what a cold
+/// agent meets first, what must never reach the world, replay, rewind, files, and a session
+/// that outlives its daemon. They run a few hundred ticks; the built program runs the long
+/// ones (`pkg/cli/tools/drive.sh`, `same.sh`).
+namespace daemon_tests
+
+/// The command's result out of an answer that must be ok.
+pub fn result(a: daemon.Answer) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    std.json.Value.parse(a.json)?.get("result")?
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+pub fn whole_at(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.as_u64() ?? 999999, .None => 999999 } }
+
+pub fn is_hash(text: str) -> bool {
+    if text.len() != 16 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+/// What `show` says of a thing as it stands: all of its answer but what the last step did, which is a
+/// report of the steps that were made, and not of the world.
+pub fn as_it_stands(a: daemon.Answer) -> str fails { std.json.Bad, std.NotFound } {
+    std.text.split_once(result(a)?.encode(), ",\"last_step\":")?.before.clone()
+}
+
+test "a cold start: no world, then load, list, show, move and step, each receipt leading to the next" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        // With no world every command of the world says so, and says what to run.
+        for name in ["list", "step", "rewind", "probe"] {
+            let none = send(line("", name, []), cell)
+            assert none.code == "no_world" && none.json.contains("\"next\":\"load gym\"")
+        }
+        let no_level = send(line("", "load", ["attic"]), cell)
+        assert no_level.code == "no_level" && no_level.json.contains("the levels are: gym")
+        let loaded = send(line("", "load", ["gym"]), cell)
+        assert loaded.ok
+        let made = result(loaded)?
+        assert whole_at(made, "things") == 13 && whole_at(made, "bodies") == 12 && whole_at(made, "walkers") == 1
+        assert text_at(made, "player") == "gym/walker" && whole_at(made, "tick") == 0
+        assert is_hash(text_at(made, "hash"))
+        assert loaded.json.contains("\"next\":[\"list\",\"show\",\"move\",\"step\"]")
+        assert loaded.json.contains("\"proof\":[{\"kind\":\"state-hash\",\"path\":\"main/world@tick/0\",\"hash\":\"${text_at(made, "hash")}\"}]")
+        // The names come out in their own order, whatever order the level made the things in.
+        let listed = result(send(line("", "list", []), cell))?
+        let things = listed.get("things")?
+        let names: Vec<str> = []
+        for i in 0..things.len() { names.push(text_at(things.at(i)?, "name")) }
+        assert names == ["gym/ball", "gym/crate-1", "gym/crate-2", "gym/crate-3", "gym/crate-4", "gym/crate-5", "gym/floor", "gym/ramp", "gym/walker", "gym/wall-east", "gym/wall-north", "gym/wall-south", "gym/wall-west"]
+        assert text_at(things.at(6)?, "kind") == "fixed body" && text_at(things.at(8)?, "kind") == "walker, the player"
+        let shown = send(line("", "show", ["gym/crate-1"]), cell)
+        assert shown.json.contains("\"kind\":\"dynamic body\",\"position\":{\"x\":3.0,\"y\":0.3,\"z\":-2.0},\"rotation\":{\"x\":0.0,\"y\":0.0,\"z\":0.0,\"w\":1.0}")
+        assert shown.json.contains("\"tick\":0,\"revision\":0,\"waiting_edits\":0")
+        // An edit says from and to, and the revision of the thing it changed.
+        let moved = send(line("", "move", ["gym/crate-1", "--to", "0,3,-4.5"]), cell)
+        assert moved.ok
+        assert moved.json.contains("\"changed\":[{\"thing\":\"main/gym/crate-1/edits\",\"from\":0,\"to\":1}]")
+        assert moved.json.contains("\"from\":{\"x\":3.0,\"y\":0.3,\"z\":-2.0},\"to\":{\"x\":0.0,\"y\":3.0,\"z\":-4.5},\"tick\":0,\"waiting_edits\":1,\"was_asleep\":false,\"dropped_ticks\":0")
+        assert send(line("", "show", ["gym/crate-1"]), cell).json.contains("\"position\":{\"x\":0.0,\"y\":3.0,\"z\":-4.5}")
+        assert moved.json.contains("the thing is there now, and show says so already; no tick has run since")
+        assert moved.json.contains("the tape takes the edit with the next step: until then a tape that is saved, or a daemon that ends, is without it")
+        // A step says from where to where, the hash after, and which things moved.
+        let stepped = send(line("", "step", ["90"]), cell)
+        assert stepped.ok
+        let did = result(stepped)?
+        assert whole_at(did, "from_tick") == 0 && whole_at(did, "to_tick") == 90 && whole_at(did, "edits_recorded") == 1
+        assert is_hash(text_at(did, "hash")) && text_at(did, "hash") != text_at(made, "hash")
+        assert stepped.json.contains("\"changed\":[{\"thing\":\"main/world/tick\",\"from\":0,\"to\":90}]")
+        let fell = did.get("moved")?
+        let who: Vec<str> = []
+        for i in 0..fell.len() { who.push(text_at(fell.at(i)?, "name")) }
+        // The crate that was put in the air fell; the crates it was taken from under came down.
+        assert who.contains("gym/crate-1") && who.contains("gym/crate-2") && who.contains("gym/crate-3")
+        assert !who.contains("gym/floor") && !who.contains("gym/crate-5")
+        assert !stepped.json.contains("\"not_checked\":[]")
+        // A push is in the thing's speed at once too, as its receipt says, and the thing has not moved.
+        let pushed = send(line("", "push", ["gym/crate-5", "--by", "0,65,0"]), cell)
+        assert pushed.json.contains("the body has its new speed now, and show says so already; it has not moved yet")
+        let quick = result(send(line("", "show", ["gym/crate-5"]), cell))?
+        assert (quick.get("velocity")?.get("y")?.as_f64() ?? 0.0) > 0.5 && (quick.get("position")?.get("y")?.as_f64() ?? 9.0) < 0.31
+    }
+}
+
+test "what is not three finite numbers never reaches the world" {
+    for bad in ["nan,0,0", "0,NaN,0", "inf,0,0", "0,-inf,0", "0,0,infinity", "1e99,0,0", "1e400,0,0", "2000000,0,0", "1,2", "1,2,3,4", "a,b,c", "1, 2, 3", ",,", "", "1;2;3", "0x10,0,0"] {
+        assert daemon.Triple.from_text(bad) is .None
+    }
+    let good = daemon.Triple.from_text("1.5,0,-2e1")
+    assert good is .Some(t) && t.vec().x == 1.5 && t.vec().y == 0.0 && t.vec().z == -20.0 && t.to_text() == "1.5,0,-2e1"
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "load", ["gym"]), cell).ok
+        let before = send(line("", "show", ["gym/ball"]), cell).json
+        for bad in ["nan,0,0", "inf,0,0", "1e99,0,0", "1,2"] {
+            for command in ["move", "push"] {
+                let refused = send(line("", command, ["gym/ball", if command == "move" { "--to" } else { "--by" }, bad.clone()]), cell)
+                assert refused.code == "bad_text" && refused.json.contains("three numbers X,Y,Z")
+            }
+        }
+        // The same by JSON, where a number could be sent as a number: it is still text, and refused.
+        let by_json = daemon.Request { session: "", command: "move", input: .Json { text: "{\"thing\":\"gym/ball\",\"to\":[1,2,3]}" }, from: "test" }.to_line()
+        assert send(by_json, cell).code == "wrong_type"
+        let nan_json = daemon.Request { session: "", command: "move", input: .Json { text: "{\"thing\":\"gym/ball\",\"to\":\"NaN,NaN,NaN\"}" }, from: "test" }.to_line()
+        assert send(nan_json, cell).code == "bad_text"
+        // Nothing changed, and nothing waits to be written into the tape.
+        let after = send(line("", "show", ["gym/ball"]), cell).json
+        assert result(send(line("", "show", ["gym/ball"]), cell))?.encode() == std.json.Value.parse(before)?.get("result")?.encode()
+        assert after.contains("\"revision\":0,\"waiting_edits\":0")
+    }
+}
+
+test "an edit the world cannot do is refused, changes nothing, and leaves the tape alone" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "load", ["gym"]), cell).ok
+        assert send(line("", "push", ["gym/floor", "--by", "0,5,0"]), cell).code == "cannot_push"
+        assert send(line("", "push", ["gym/walker", "--by", "0,5,0"]), cell).code == "cannot_push"
+        let ghost = send(line("", "move", ["gym/ghost", "--to", "0,1,0"]), cell)
+        assert ghost.code == "no_thing" && ghost.json.contains("gym/ball") && ghost.json.contains("\"next\":\"list\"")
+        // A name that is not written as one is a caller's text: it is refused and not repeated.
+        for odd in ["Gym/Ball", "gym", "gym/ball/x", "../etc", "gym/ball\nok step", "gym/\u{1b}[2J"] {
+            let refused = send(line("", "show", [odd.clone()]), cell)
+            assert refused.code == "no_thing" && !refused.text.contains("ok step") && !refused.json.contains("etc")
+        }
+        let saved = send(line("", "tape-save", ["t.tape"]), cell)
+        assert saved.ok && saved.json.contains("\"ticks\":0,\"edits\":0,") && saved.json.contains("\"waiting_edits\":0")
+        // A walker is moved by being placed; it keeps the way it faces.
+        let placed = send(line("", "move", ["gym/walker", "--to", "1,0.95,1"]), cell)
+        assert placed.ok && placed.json.contains("\"to\":{\"x\":1.0,\"y\":0.95,\"z\":1.0}")
+    }
+}
+
+test "a tape replayed in another session comes to the same hash at the same tick as the run that recorded it" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "session-new", ["a"]), cell).ok
+        assert send(line("", "session-new", ["b"]), cell).ok
+        assert send(line("a", "load", ["gym"]), cell).ok
+        // Edits before the first tick, in the middle, two in one tick, and an input held.
+        assert send(line("a", "move", ["gym/crate-3", "--to", "-1,2,1"]), cell).ok
+        let h30 = text_at(result(send(line("a", "step", ["30"]), cell))?, "hash")
+        assert send(line("a", "push", ["gym/ball", "--by", "-60,20,-90"]), cell).ok
+        assert send(line("a", "move", ["gym/walker", "--to", "2,0.95,-3"]), cell).ok
+        let h60 = text_at(result(send(line("a", "step", ["30", "--walk", "forward", "--turn", "3", "--jump"]), cell))?, "hash")
+        // The jump was held: half a second later the walker is off the floor it was put on.
+        let up = result(send(line("a", "show", ["gym/walker"]), cell))?
+        assert (up.get("position")?.get("y")?.as_f64() ?? 0.0) > 1.1
+        let h90 = text_at(result(send(line("a", "step", ["30"]), cell))?, "hash")
+        assert is_hash(h30) && h30 != h60 && h60 != h90
+        let saved = send(line("a", "tape-save", ["tapes/a.tape"]), cell)
+        assert saved.ok
+        let tape = result(saved)?
+        assert text_at(tape, "path") == "/project/tapes/a.tape" && text_at(tape, "level") == "gym"
+        assert whole_at(tape, "ticks") == 90 && whole_at(tape, "edits") == 3 && whole_at(tape, "tick") == 90 && text_at(tape, "hash") == h90
+        assert whole_at(tape, "bytes") == std.sys.Fs.read("/project/tapes/a.tape")?.len()
+        // Session b knows nothing of a. It replays the file and reports the same three hashes.
+        let played = send(line("b", "tape-run", ["tapes/a.tape", "--every", "30"]), cell)
+        assert played.ok
+        let run = result(played)?
+        assert whole_at(run, "to_tick") == 90 && text_at(run, "hash") == h90 && text_at(run, "level") == "gym"
+        assert run.get("hashes")?.encode() == "[{\"tick\":30,\"hash\":\"$h30\"},{\"tick\":60,\"hash\":\"$h60\"},{\"tick\":90,\"hash\":\"$h90\"}]"
+        // The two worlds are the same thing for thing.
+        for name in ["gym/ball", "gym/crate-3", "gym/walker"] {
+            assert as_it_stands(send(line("a", "show", [name.clone()]), cell))? == as_it_stands(send(line("b", "show", [name.clone()]), cell))?
+        }
+        // Stopped half way, the rest of the tape is still there, and step goes on along it.
+        assert send(line("", "session-new", ["c"]), cell).ok
+        let half = result(send(line("c", "tape-run", ["tapes/a.tape", "--until", "45"]), cell))?
+        assert whole_at(half, "to_tick") == 45 && whole_at(half, "ticks") == 90
+        let rest = result(send(line("c", "step", ["45"]), cell))?
+        assert whole_at(rest, "replayed") == 45 && text_at(rest, "hash") == h90
+    }
+}
+
+test "rewind comes back to the hash first seen at a tick, and step comes forward again to the same" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "load", ["gym"]), cell).ok
+        let h0 = text_at(result(send(line("", "tape-save", ["zero.tape"]), cell))?, "hash")
+        assert send(line("", "push", ["gym/crate-4", "--by", "0,300,0"]), cell).ok
+        let first70 = result(send(line("", "step", ["70"]), cell))?
+        let h70 = text_at(first70, "hash")
+        assert first70.get("same_as_first")?.is_null()
+        assert send(line("", "move", ["gym/ball", "--to", "0,4,0"]), cell).ok
+        let h130 = text_at(result(send(line("", "step", ["60"]), cell))?, "hash")
+        // Back to a tick a command reported: the hash is held against that report.
+        let back = send(line("", "rewind", ["60"]), cell)
+        assert back.ok
+        let at70 = result(back)?
+        assert whole_at(at70, "from_tick") == 130 && whole_at(at70, "to_tick") == 70 && whole_at(at70, "tape_ticks") == 130
+        assert text_at(at70, "hash") == h70 && text_at(at70, "first_seen") == h70
+        assert back.json.contains("\"changed\":[{\"thing\":\"main/world/tick\",\"from\":130,\"to\":70}]")
+        // Forward again along the tape: the edit at tick 70 is replayed with it.
+        let forward = result(send(line("", "step", ["60"]), cell))?
+        assert whole_at(forward, "replayed") == 60 && whole_at(forward, "to_tick") == 130 && text_at(forward, "hash") == h130
+        // A step along the tape says that it came to the hash first reported there; a first step has none to hold.
+        assert forward.get("same_as_first")?.as_bool() == .Some(true)
+        assert back.json.contains("\"given\":{\"session\":\"main\",\"n\":60,\"to\":null}")
+        // To a tick nobody reported: there is nothing to hold it against, and the receipt says so.
+        let odd = send(line("", "rewind", ["--to", "33"]), cell)
+        assert odd.ok && result(odd)?.get("first_seen")?.is_null()
+        assert odd.json.contains("held against nothing")
+        assert text_at(result(send(line("", "step", ["97"]), cell))?, "hash") == h130
+        // To the very start, and then another way: the rest of the tape is cut, and said to be.
+        let start = result(send(line("", "rewind", ["--to", "0"]), cell))?
+        assert text_at(start, "hash") == h0 && text_at(start, "first_seen") == h0
+        let other = result(send(line("", "step", ["10", "--fresh"]), cell))?
+        assert whole_at(other, "dropped_ticks") == 130 && whole_at(other, "replayed") == 0 && whole_at(other, "to_tick") == 10
+        assert text_at(other, "hash") != h70
+        // An edit that waited for a step is taken back by a rewind, and the receipt counts it.
+        assert send(line("", "move", ["gym/ball", "--to", "5,5,5"]), cell).ok
+        let undone = result(send(line("", "rewind", ["0"]), cell))?
+        assert whole_at(undone, "dropped_edits") == 1 && whole_at(undone, "to_tick") == 10 && text_at(undone, "hash") == text_at(other, "hash")
+        assert send(line("", "show", ["gym/ball"]), cell).json.contains("\"waiting_edits\":0")
+        // Ticks that are not there.
+        assert send(line("", "rewind", ["11"]), cell).code == "no_such_tick"
+        assert send(line("", "rewind", ["--to", "11"]), cell).code == "no_such_tick"
+        assert send(line("", "rewind", ["3", "--to", "2"]), cell).code == "one_of_two"
+    }
+}
+
+test "a body moved while it sleeps is woken, so it falls from where it was put, and a replay wakes it too" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "session-new", ["b"]), cell).ok
+        assert send(line("", "load", ["gym"]), cell).ok
+        // At tick 0 everything is awake: a move is one edit and wakes nothing.
+        let first = send(line("", "move", ["gym/crate-5", "--to", "0,0.3,5"]), cell)
+        assert first.ok && first.json.contains("\"waiting_edits\":1,\"was_asleep\":false")
+        assert send(line("", "step", ["240"]), cell).ok
+        assert send(line("", "show", ["gym/crate-4"]), cell).json.contains("\"awake\":false")
+        // Asleep, and put in the air. Left asleep it would hang there.
+        let moved = send(line("", "move", ["gym/crate-4", "--to", "-2,3,-3"]), cell)
+        assert moved.ok && moved.json.contains("\"waiting_edits\":1,\"was_asleep\":true")
+        assert moved.json.contains("\"changed\":[{\"thing\":\"main/gym/crate-4/edits\",\"from\":0,\"to\":1}]")
+        let shown = send(line("", "show", ["gym/crate-4"]), cell)
+        assert shown.json.contains("\"awake\":true") && shown.json.contains("\"revision\":1,\"waiting_edits\":1")
+        let after = result(send(line("", "step", ["120"]), cell))?
+        let shown = send(line("", "show", ["gym/crate-4"]), cell)
+        let fell = result(shown)?
+        assert (fell.get("position")?.get("y")?.as_f64() ?? 9.0) < 0.5
+        assert whole_at(fell, "revision") == 1
+        // The move that wakes is one edit on the tape, and the replay comes to the same world.
+        let tape = result(send(line("", "tape-save", ["woken.tape"]), cell))?
+        assert whole_at(tape, "edits") == 2
+        let run = result(send(line("b", "tape-run", ["woken.tape"]), cell))?
+        assert text_at(run, "hash") == text_at(after, "hash")
+        assert as_it_stands(send(line("b", "show", ["gym/crate-4"]), cell))? == as_it_stands(shown)?
+        // A fixed body is moved and not woken: it has nothing to fall with.
+        assert send(line("", "move", ["gym/ramp", "--to", "-3.5,0.55,3"]), cell).json.contains("\"was_asleep\":false")
+        // A push of nothing is no edit.
+        let nothing = send(line("", "push", ["gym/ball", "--by", "0,0,0"]), cell)
+        assert nothing.code == "edit_refused" && nothing.json.contains("changes nothing")
+    }
+}
+
+test "a tape recorded before a move could wake counts the push behind the move as part of it" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        // The bytes `move` wrote then: a move that does not wake and a push of nothing behind it.
+        let b = world.build("gym")?
+        let .Some(.Body { body }) = b.names.find("gym/crate-4") else { return std.test.fail_msg("no crate") }
+        let tape = sim.Tape.new()
+        tape.push(sim.Input {}, [])?
+        tape.push(sim.Input {}, [.SetBodyPosition { body, position: phys.Vec3.new(-2.0, 3.0, -3.0) }, .PushBody { body, impulse: phys.Vec3.new(0.0, 0.0, 0.0) }])?
+        tape.push(sim.Input {}, [.PushBody { body, impulse: phys.Vec3.new(0.0, 40.0, 0.0) }])?
+        let at_start = sim.Snapshot.new()
+        b.world.snapshot(sim.Game.none(), mut at_start)?
+        let start = at_start.hash()
+        let file = std.bytes.Bytes.new()
+        let none: Vec<world.ImageAt> = []
+        world.TapeFile.encode("gym", start, .None, none.view_of(), tape, mut file)
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write_atomic("/project/old.tape", file.view_of())?
+        assert send(line("", "tape-run", ["old.tape", "--until", "2"]), cell).ok
+        assert whole_at(result(send(line("", "show", ["gym/crate-4"]), cell))?, "revision") == 1
+        // The push that pushes is an edit of its own.
+        assert send(line("", "step", ["1"]), cell).ok
+        assert whole_at(result(send(line("", "show", ["gym/crate-4"]), cell))?, "revision") == 2
+    }
+}
+
+test "a world that has ticks is not dropped without --replace, and a tape runs only on its own level" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "load", ["gym"]), cell).ok
+        // A world nothing has happened to may be loaded over.
+        assert send(line("", "load", ["gym"]), cell).ok
+        assert send(line("", "step", ["3"]), cell).ok
+        assert send(line("", "tape-save", ["three.tape"]), cell).ok
+        let kept = send(line("", "load", ["gym"]), cell)
+        assert kept.code == "world_kept" && kept.json.contains("at tick 3") && kept.json.contains("--replace")
+        assert send(line("", "tape-run", ["three.tape"]), cell).code == "world_kept"
+        assert send(line("", "show", ["gym/ball"]), cell).json.contains("\"tick\":3,")
+        let again = send(line("", "load", ["gym", "--replace"]), cell)
+        assert again.ok && again.json.contains("\"dropped_ticks\":3,\"worlds\":3") && again.json.contains("\"changed\":[{\"thing\":\"main/level/loads\",\"from\":2,\"to\":3}]")
+        // What is not a tape file is refused before any world is touched.
+        std.sys.Fs.write_atomic("/project/junk.tape", std.bytes.of_str("{\"command\":\"load\"} not a tape").view_of())?
+        assert send(line("", "tape-run", ["junk.tape"]), cell).code == "not_a_tape"
+        assert send(line("", "tape-run", ["nothing.tape"]), cell).code == "file_failed"
+        // A tape of a level this build does not have, and one of a gym that began in another state.
+        let good = std.sys.Fs.read("/project/three.tape")?
+        let parsed = world.TapeFile.parse(good.view_of())?
+        let elsewhere = std.bytes.Bytes.new()
+        world.TapeFile.encode("attic", parsed.start, parsed.saved, parsed.images.view_of(), parsed.tape, mut elsewhere)
+        std.sys.Fs.write_atomic("/project/attic.tape", elsewhere.view_of())?
+        let attic = send(line("", "tape-run", ["attic.tape"]), cell)
+        assert attic.code == "other_level" && attic.json.contains("`attic`")
+        let other_start = std.bytes.Bytes.new()
+        world.TapeFile.encode("gym", parsed.start + 1, parsed.saved, parsed.images.view_of(), parsed.tape, mut other_start)
+        std.sys.Fs.write_atomic("/project/other.tape", other_start.view_of())?
+        assert send(line("", "tape-run", ["other.tape"]), cell).code == "other_level"
+        assert send(line("", "tape-run", ["three.tape", "--until", "4"]), cell).code == "no_such_tick"
+        // A tape says the hash it was saved with, and a replay that comes to another is refused with both.
+        assert parsed.saved is .Some(at) && at.tick == 3
+        let lying = std.bytes.Bytes.new()
+        world.TapeFile.encode("gym", parsed.start, .Some(world.Saved { tick: 3, hash: 7 }), parsed.images.view_of(), parsed.tape, mut lying)
+        std.sys.Fs.write_atomic("/project/lying.tape", lying.view_of())?
+        let differs = send(line("", "tape-run", ["lying.tape"]), cell)
+        assert differs.code == "hash_differs" && differs.json.contains("0000000000000007")
+        let honest = send(line("", "tape-run", ["three.tape"]), cell)
+        assert honest.ok && honest.json.contains("\"saved_at_tick\":3,\"same_as_saved\":true")
+        assert honest.json.contains("with the hash the tape was saved with")
+        // Stopped before the tick it was saved at, the replay holds its hash against nothing, and says so.
+        let short = send(line("", "tape-run", ["three.tape", "--until", "2", "--replace"]), cell)
+        assert short.ok && short.json.contains("\"saved_at_tick\":3,\"same_as_saved\":null") && short.json.contains("the tape names no hash for a tick this replay came to")
+        assert send(line("", "load", ["gym", "--replace"]), cell).ok
+        // A tape that is refused, allowed to replace the world or not, leaves the world it would
+        // have replaced: at its tick, with its hash, and no load counted.
+        let stood = text_at(result(send(line("", "step", ["5"]), cell))?, "hash")
+        let before = send(line("", "show", ["gym/ball"]), cell).json
+        assert before.contains("\"tick\":5,")
+        for (tape, until, code) in [("junk.tape", "3", "not_a_tape"), ("nothing.tape", "3", "file_failed"), ("attic.tape", "3", "other_level"), ("other.tape", "3", "other_level"), ("three.tape", "4", "no_such_tick"), ("lying.tape", "3", "hash_differs")] {
+            std.test.assert_eq(tape, send(line("", "tape-run", [tape.clone(), "--until", until.clone(), "--replace"]), cell).code, code)
+            std.test.assert_eq("the thing after $tape", send(line("", "show", ["gym/ball"]), cell).json, before)
+            std.test.assert_eq("the hash after $tape", text_at(result(send(line("", "rewind", ["--to", "5"]), cell))?, "hash"), stood)
+        }
+        assert send(line("", "load", ["gym", "--replace"]), cell).ok
+        assert send(line("", "tape-run", ["three.tape"]), cell).ok
+    }
+}
+
+test "a file's path stays inside the project unless the command says otherwise, and the receipt shows it whole" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/project/tapes")?
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        // A folder beside the project whose name begins as the project's does is not in it.
+        std.sys.Fs.make_dir_all("/projectile")?
+        assert daemon.place("/project", "tapes/a.tape", false)? == "/project/tapes/a.tape"
+        assert daemon.place("/project", "new/deep/a.tape", false)? == "/project/new/deep/a.tape"
+        assert daemon.place("/project", "tapes/../b.tape", false)? == "/project/b.tape"
+        for out in ["../a.tape", "tapes/../../a.tape", "/elsewhere/a.tape", "/project/../elsewhere/a.tape", "/projectile/a.tape", ".", "/project"] {
+            let refused: Result<str, cmd.Refusal> = try daemon.place("/project", out, false)
+            assert refused is .Err(r) && r.code == "outside_project"
+            // The refusal does not claim the path is inside by its spelling: none of these is.
+            assert refused is .Err(said) && said.what.contains("is not inside the project") && !said.what.contains("by its spelling")
+        }
+        assert daemon.place("/project", "../elsewhere/a.tape", true)? == "/elsewhere/a.tape"
+        for bad in ["", "a\nb.tape", "a\u{7}.tape"] {
+            let refused: Result<str, cmd.Refusal> = try daemon.place("/project", bad, true)
+            assert refused is .Err(r) && r.code == "file_failed" && !r.what.contains("\n")
+        }
+    }
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        assert send(line("", "load", ["gym"]), cell).ok
+        assert send(line("", "tape-save", ["../elsewhere/a.tape"]), cell).code == "outside_project"
+        assert send(line("", "tape-save", ["/elsewhere/a.tape"]), cell).code == "outside_project"
+        assert !std.sys.Fs.exists("/elsewhere/a.tape")?
+        let out = send(line("", "tape-save", ["../elsewhere/a.tape", "--outside"]), cell)
+        assert out.ok && out.json.contains("\"path\":\"/elsewhere/a.tape\"") && std.sys.Fs.exists("/elsewhere/a.tape")?
+        assert send(line("", "tape-run", ["/elsewhere/a.tape"]), cell).code == "outside_project"
+        assert send(line("", "tape-run", ["/elsewhere/a.tape", "--outside"]), cell).ok
+    }
+}
+
+test "probe and measure take their ticks back, and measure keeps one line with the machine and the version" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(4))
+        assert send(line("", "load", ["gym"]), cell).ok
+        assert send(line("", "push", ["gym/ball", "--by", "0,200,0"]), cell).ok
+        let h20 = text_at(result(send(line("", "step", ["20"]), cell))?, "hash")
+        let probed = send(line("", "probe", ["--ticks", "30"]), cell)
+        assert probed.ok
+        let p = result(probed)?
+        assert whole_at(p, "ticks") == 30 && whole_at(p, "tick") == 20 && text_at(p, "hash") == h20
+        assert whole_at(p, "things") == 13 && whole_at(p, "bodies") == 12 && whole_at(p, "walkers") == 1 && whole_at(p, "snapshot_bytes") > 1000
+        // The clock of the test moves 4 ms at every reading: 30 ticks in 4 ms is 7500 a second.
+        assert p.get("ticks_per_second")?.as_f64() == .Some(7500.0) && p.get("times_real_time")?.as_f64() == .Some(125.0)
+        let measured = send(line("", "measure", ["--rounds", "3", "--ticks", "60"]), cell)
+        assert measured.ok
+        let m = result(measured)?
+        assert m.get("median_ticks_per_second")?.as_f64() == .Some(15000.0) && whole_at(m, "rounds") == 3 && whole_at(m, "tick") == 20
+        assert text_at(m, "path") == "/project/metrics/step.jsonl" && text_at(m, "level") == "gym"
+        let wrote = std.sys.Fs.read_text("/project/metrics/step.jsonl")?
+        assert wrote == "${text_at(m, "line")}\n"
+        let row = std.json.Value.parse(text_at(m, "line"))?
+        assert text_at(row, "machine") == "test box" && text_at(row, "version") == daemon.VERSION && text_at(row, "level") == "gym"
+        assert send(line("", "measure", ["--rounds", "3", "--ticks", "60"]), cell).ok
+        assert std.sys.Fs.read_text("/project/metrics/step.jsonl")?.lines().len() == 2
+        // The world is where it was, in the state it was, and the tape knows nothing of the measured ticks.
+        let tape = result(send(line("", "tape-save", ["after.tape"]), cell))?
+        assert whole_at(tape, "ticks") == 20 && whole_at(tape, "tick") == 20 && text_at(tape, "hash") == h20
+        assert text_at(result(send(line("", "rewind", ["0"]), cell))?, "hash") == h20
+        assert send(line("", "measure", ["--rounds", "2"]), cell).code == "out_of_range"
+        assert send(line("", "step", ["36001"]), cell).code == "out_of_range"
+    }
+}
+
+/// The plan of a project that has a game.
+fn gameful() -> daemon.GamePlan {
+    let plan = daemon.GamePlan.none("")
+    plan.game = "/project/game/src"
+    plan
+}
+
+test "a world whose game was left out stays without it: in step, after rewind, on its tape, in the next daemon; and swap says how to have it back" {
+    let first = std.sync.Shared.new_mutex(state().with_game(gameful()))
+    defer std.sync.Shared.release_mutex(move first)
+    let kept: Vec<daemon.KeptSession> = []
+    let left = "left out: only physics, your edits and your input act here"
+    let h = ""
+    provide { daemon.Engine.Live(first.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        // The project has a game, and this process can run none: a plain load has to refuse, so what follows ran none.
+        assert send(line("", "load", ["gym"]), first).code == "daemon_only"
+        let made = result(send(line("", "load", ["gym", "--without-game"]), first))?
+        assert made.get("image")?.is_null() && text_at(made.get("game")?, "says") == left && made.encode().contains("\"runs\":false")
+        let went = result(send(line("", "step", ["70"]), first))?
+        h = text_at(went, "hash")
+        assert text_at(went.get("game")?, "state") == left && went.encode().contains("\"did\":[]")
+        let no = send(line("", "swap", []), first)
+        assert no.code == "no_game" && no.json.contains("was left out of this world") && no.json.contains("load gym --replace")
+        assert send(line("", "rewind", ["30"]), first).ok
+        // The last step is not of the world as it stands now.
+        assert send(line("", "show", ["gym/ball"]), first).json.contains("\"last_step\":null")
+        let again = result(send(line("", "step", ["30"]), first))?
+        assert text_at(again, "hash") == h && text_at(again.get("game")?, "state") == left
+        assert text_at(result(send(line("", "step", ["1"]), first))?, "hash").len() == 16
+        assert send(line("", "tape-save", ["tapes/bare.tape"]), first).ok
+        let ran = result(send(line("", "tape-run", ["tapes/bare.tape", "--replace"]), first))?
+        assert text_at(ran, "game") == left
+        kept = std.sync.Shared.with_mutex(first) { mut st => st.keep() }
+    }
+    let second = std.sync.Shared.new_mutex(state().with_game(gameful()))
+    defer std.sync.Shared.release_mutex(move second)
+    let _ = std.sync.Shared.with_mutex(second) { mut st => st.take_in(daemon.KeptSession { name: kept[0].name.clone(), bytes: kept[0].bytes.clone() }) }
+    provide { daemon.Engine.Live(second.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let woke = send(line("", "step", ["1"]), second)
+        assert woke.ok && woke.json.contains(", with the game left out as before") && woke.json.contains(left)
+    }
+}
+
+test "a session kept by one daemon is made again by replay on its first use, and that receipt says so" {
+    let first = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move first)
+    let h = ""
+    let ball = ""
+    let kept: Vec<daemon.KeptSession> = []
+    provide { daemon.Engine.Live(first.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "session-new", ["a"]), first).ok
+        assert send(line("", "session-new", ["idle"]), first).ok
+        assert send(line("a", "load", ["gym"]), first).ok
+        assert send(line("a", "push", ["gym/ball", "--by", "30,90,-40"]), first).ok
+        h = text_at(result(send(line("a", "step", ["75"]), first))?, "hash")
+        ball = result(send(line("a", "show", ["gym/ball"]), first))?.encode()
+        assert ball.contains("\"last_step\":{\"from_tick\":0,\"to_tick\":75,\"game_did\":[]}")
+        // What the last step did is a report and no state: the next daemon has made no step yet.
+        ball = ball.replace("{\"from_tick\":0,\"to_tick\":75,\"game_did\":[]}", "null")
+        kept = std.sync.Shared.with_mutex(first) { mut st => st.keep() }
+    }
+    // Only a session that holds a world is kept.
+    assert kept.len() == 1 && kept[0].name == "a"
+    let second = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move second)
+    let junk = daemon.KeptSession { name: "junk", bytes: std.bytes.of_str("this is no tape") }
+    let odd = daemon.KeptSession { name: "../odd", bytes: kept[0].bytes.clone() }
+    let again = daemon.KeptSession { name: "a", bytes: kept[0].bytes.clone() }
+    let taken = std.sync.Shared.with_mutex(second) { mut st => (st.take_in(move again), st.take_in(move junk), st.take_in(move odd)) }
+    assert taken == (true, true, false)
+    provide { daemon.Engine.Live(second.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        // It is listed at once, asleep; status does not wake it.
+        let status = send(line("", "status", []), second)
+        assert status.json.contains("\"name\":\"a\",\"calls\":0,\"idle_s\":0,\"level\":\"\",\"tick\":0,\"asleep\":true")
+        assert !status.json.contains("notes")
+        // The first command that needs the world makes it again, and says so on its own receipt.
+        let woke = send(line("a", "show", ["gym/ball"]), second)
+        assert woke.ok && result(woke)?.encode() == ball
+        assert woke.json.contains("\"notes\":[\"session `a` was kept by an earlier daemon and has been made again by replay: level `gym`, 75 ticks replayed, state hash $h\"]")
+        assert woke.text.contains("note: session `a` was kept by an earlier daemon and has been made again by replay: level `gym`, 75 ticks replayed, state hash $h\n")
+        // Only the first.
+        assert !send(line("a", "show", ["gym/ball"]), second).json.contains("notes")
+        assert send(line("", "status", []), second).json.contains("\"level\":\"gym\",\"tick\":75,\"asleep\":false")
+        // It goes on from there as the first daemon's would have.
+        assert text_at(result(send(line("a", "rewind", ["0"]), second))?, "hash") == h
+        // What was kept and is no tape is said to be none, once, and the session then holds no world.
+        let lost = send(line("junk", "list", []), second)
+        assert lost.code == "no_world" && lost.json.contains("could NOT be made again") && lost.json.contains("not_a_tape")
+        assert !send(line("junk", "list", []), second).json.contains("notes")
+    }
+}
+
+test "the frame the last tick wrote can be reached from a session, and the game half comes from one place" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.with_frame("main") { f => f.tick } } == .None
+        assert send(line("", "load", ["gym"]), cell).ok
+        assert send(line("", "step", ["5"]), cell).ok
+        let seen = std.sync.Shared.with_mutex(cell) { mut st => st.with_frame("main") { f => (f.tick, f.bodies.len(), f.walkers.len()) } }
+        assert seen == .Some((5, 12, 1))
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.with_frame("nobody") { f => f.tick } } == .None
+    }
+    // One place makes the game half, `Scene.game`: when `live` exists it is the one line to change.
+    // The source is read for it, as the compiler has no rule for "once".
+    provide { std.sys.SystemFs } {
+        let dir = if (try { std.sys.Fs.exists("pkg/daemon/src")? } catch { _ => false }) { "pkg/daemon/src" } else { "src" }
+        let places: Vec<str> = []
+        for entry in std.sys.Fs.list(dir)? {
+            if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+            let text = std.sys.Fs.read_text(std.path.join(dir, entry.name))?
+            for _ in 1..text.split("sim.Game.none()").len() { places.push(entry.name.clone()) }
+        }
+        assert places == ["scene.blood"]
+    }
+}
+
+test "the project is the nearest folder upward that holds duniya.project, or else the folder asked from" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/home/a/game/world/levels")?
+        std.sys.Fs.make_dir_all("/home/a/other")?
+        let (plain, rule) = daemon.project_of("/home/a/game/world/levels")
+        assert plain == "/home/a/game/world/levels" && rule.starts_with("the current folder")
+        std.sys.Fs.write_atomic("/home/a/game/duniya.project", std.bytes.of_str("").view_of())?
+        let (found, how) = daemon.project_of("/home/a/game/world/levels")
+        assert found == "/home/a/game" && how == "the nearest folder upward that holds a file named duniya.project"
+        assert daemon.project_of("/home/a/game").0 == "/home/a/game"
+        // The nearest one wins over one further up, and a folder beside it is not under it.
+        std.sys.Fs.write_atomic("/home/duniya.project", std.bytes.of_str("").view_of())?
+        assert daemon.project_of("/home/a/game/world").0 == "/home/a/game"
+        assert daemon.project_of("/home/a/other").0 == "/home"
+    }
+}
+
+test "the version names the Blood that the workspace pins" {
+    provide { std.sys.SystemFs } {
+        let text = try { std.sys.Fs.read_text("workspace.blood")? } catch { _ => std.sys.Fs.read_text("../../workspace.blood")? }
+        let at = text.find("toolchain: \"")?
+        let rest: str = text[at + 12..text.len()].clone()
+        let pin: str = rest[0..rest.find("\"")?].clone()
+        assert !pin.is_empty()
+        assert daemon.VERSION.ends_with("+blood$pin")
+    }
+}

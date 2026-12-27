@@ -1,0 +1,414 @@
+/// A figure at work: one tick after another it chooses a frame, goes over to it, keeps up with its Motion Model, and stands on
+/// the ground there is. `Figure.tick` asks for no memory and reads no clock; the same ticks give the same bits.
+///
+/// 1. **Choosing.** Every few ticks the library is searched for the frame whose pose is most like this one and whose way
+///    ahead is most like the model's. It goes there only if that is clearly better than playing on.
+/// 2. **Going over.** What the old frame showed and the new one does not is kept, with how fast it changed, and dies away.
+///    The root's step does the same, so its speed does not change at once.
+/// 3. **Keeping up.** The root moves by the clip's own step, and the clip is played a little slower or faster to go as fast
+///    as the model. What distance is left is made up while it steps, and is never more than `hold_radius`.
+///    One who is sent back where it came from is given a clip of turning about, if the caller names any: it is played out, and the
+///    root may lag further so long, since no legs turn as fast as a model does.
+/// 4. **Standing.** A heel or a ball that the clip has on the ground stays where it stands; the foot turns about it, flat when
+///    both are down; the leg is bent to it and the hips come down for it (`feet.blood`).
+/// 5. **What no clip shows:** giving way at a landing, feet drawn up in the air, feet lifted higher in water.
+namespace anim
+
+/// What is under the one who is followed, and what happened to it in this tick.
+@derive(Copy, Eq, Show)
+pub struct Footing {
+    pub grounded: bool = true
+    /// How far the ground took it in this tick, and turned it.
+    pub carried: V3 = V3 {}
+    pub turned: f32 = 0.0
+    /// How fast it came down, if it did in this tick.
+    pub landed: f32 = 0.0
+    /// Metres of water over the ground it stands on.
+    pub water: f32 = 0.0
+}
+
+/// What a figure is told in a tick: where its model is now, what is wanted of it, and which clips it may use.
+@derive(Copy, Eq, Show)
+pub struct Asked {
+    pub model: Model
+    pub drive: Drive = Drive {}
+    pub law: Law = Law {}
+    pub footing: Footing = Footing {}
+    pub tags: u32 = 1
+    /// The clips for one who is sent back where it came from, by their tags. They need not be in `tags`. 0: it has none.
+    pub about: u32 = 0
+    /// How far the root may be from the model, if a wall leaves it less than `Tuning.hold_radius`.
+    pub room: f32 = 1000.0
+}
+
+/// Whether it stands and nothing is wanted of it.
+fn Asked.rests(a: Asked) -> bool { level(a.drive.velocity) == 0.0 && level(a.model.velocity) < 0.1 }
+
+/// Ticks it has stood before it puts its feet right.
+priv const SETTLES: u32 = 15
+/// Ticks off the ground before it counts as in the air: a mover that leaves the ground for a tick at an edge does not jump.
+priv const ALOFT: u32 = 4
+/// A clip's turn is made this much narrower and wider, and no more.
+priv const WIDER_LEAST: f32 = 0.6
+priv const WIDER_MOST: f32 = 1.5
+priv const NOTHING: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub struct Figure {
+    /// The root in the world: on the ground under the figure, `y` its height.
+    pub root: V3 = V3 {}
+    pub facing: f32 = 0.0
+    /// The frame that shows, how far it is to the next, and how fast the clip is played.
+    pub row: u64 = 0
+    pub part: f32 = 0.0
+    pub rate: f32 = 1.0
+    /// How much longer its strides are than the clip's.
+    pub stride: f32 = 1.0
+    /// Whether this tick went over to another frame, and how often a planted foot had to be let go so far.
+    pub jumped: bool = false
+    /// Whether it is turning about by a clip that is played out.
+    pub about: bool = false
+    pub slips: u64 = 0
+    /// What the clip has on the ground, for the left and the right foot: `HEEL`, `BALL`, both, or nothing.
+    pub down: [u8; 2] = [0; 2]
+    /// Every joint in the world: what is drawn.
+    pub places: Vec<V3>
+    pub turns: Vec<Quat>
+    priv began: bool = false
+    priv since: u32 = 0
+    priv last: Asked
+    priv aloft: u32 = 0
+    priv still: u32 = 0
+    /// What is left of the last changes, and how fast it goes.
+    priv pelvis_off: V3 = V3 {}
+    priv pelvis_rate: V3 = V3 {}
+    priv turn_off: Vec<V3>
+    priv turn_rate: Vec<V3>
+    priv step_off: V3 = V3 {}
+    /// Which way it was sent when it began to turn about, and how loosely the model holds it for that: 1, and 0 when all is over.
+    priv sent: V3 = V3 {}
+    /// How much wider than the clip's its turn is, so that it ends where it was sent.
+    priv wider: f32 = 1.0
+    /// The frame at which the clip has turned.
+    priv until: u64 = 0
+    priv loose: f32 = 0.0
+    priv rise: f32 = 0.0
+    priv rise_rate: f32 = 0.0
+    priv feet: [Foot; 2]
+    priv hips: f32 = 0.0
+    priv hips_rate: f32 = 0.0
+    priv sink: f32 = 0.0
+    priv sink_rate: f32 = 0.0
+    priv air: f32 = 0.0
+    priv ahead: u64 = 0
+    // Working room, kept so that a tick asks for none.
+    priv query: Vec<f32>
+    priv costs: Vec<f32>
+    priv pose: Vec<Quat>
+    priv local: Vec<V3>
+    priv spun: Vec<Quat>
+}
+
+/// A figure that stands where the model is, on the frame that is most like standing still.
+pub fn Figure.new(l: Library, m: Matrix, s: Skeleton, t: Tuning, a: Asked) -> Figure {
+    let n = s.joints()
+    let f = Figure {
+        root: a.model.at, facing: a.model.facing, last: a, places: Vec.filled(n, V3 {}), turns: Vec.filled(n, Quat {}), turn_off: Vec.filled(n, V3 {}), turn_rate: Vec.filled(n, V3 {}), feet: [Foot {}; 2]
+        query: Vec.filled(FEATURES, 0.0), costs: Vec.filled(search_room(), 0.0), pose: Vec.filled(n, Quat {}), local: Vec.filled(n, V3 {}), spun: Vec.filled(n, Quat {})
+    }
+    for i in 0..POSE_AT { f.query[i] = m.kept(i, if i >= 6 && i % 2 == 1 { 1.0 } else { 0.0 }) }
+    let found = m.search(f.query, t.weights(), a.tags, mut f.costs)
+    if found.row < m.rows { f.row = found.row }
+    // It can be drawn before its first tick.
+    for j in 1..n { f.pose[j] = l.turn(f.row, j) }
+    s.places(l.pelvis[f.row], f.pose, mut f.local, mut f.spun)
+    f.into_world()
+    f
+}
+
+/// The finished pose, from the root's space into the world.
+fn Figure.into_world(mut f: Figure) {
+    let yaw = Quat.about(1, f.facing)
+    let (sn, cs) = core.maths.sin_cos(f.facing)
+    for j in 0..f.places.len() {
+        f.places[j] = f.local[j].turned(sn, cs).add(f.root)
+        f.turns[j] = yaw.mul(f.spun[j])
+    }
+}
+
+/// The two frames a speed at `g` is measured between.
+fn beside(l: Library, g: u64) -> (u64, u64) { if g == l.clips[l.clip_of[g].to_u64()].first { (g, g + 1) } else { (g - 1, g) } }
+
+/// The frame after the one that shows, or that one at the end of its clip.
+fn Figure.next(f: Figure, l: Library) -> u64 { if f.row + 1 < l.clip_end(f.row) { f.row + 1 } else { f.row } }
+
+fn Figure.joint_now(f: Figure, l: Library, j: u64) -> Quat {
+    if f.part == 0.0 { l.turn(f.row, j) } else { l.turn(f.row, j).nlerp(l.turn(f.next(l), j), f.part) }
+}
+fn Figure.pelvis_now(f: Figure, l: Library) -> V3 { let a = l.pelvis[f.row]; a.add(l.pelvis[f.next(l)].sub(a).scale(f.part)) }
+fn Figure.step_now(f: Figure, l: Library) -> V3 { let a = l.step[f.row]; a.add(l.step[f.next(l)].sub(a).scale(f.part)).scaled(f.rate, f.rate * f.stride) }
+
+/// A step with its turn and its way each by a number.
+fn V3.scaled(d: V3, turn: f32, way: f32) -> V3 { V3.new(d.x * way, d.y * turn, d.z * way) }
+
+/// The way ahead as seen from the figure, and the pose that shows: the question of a search. With `ease` under 1 the model is
+/// taken to answer so much slower than it does.
+fn Figure.ask(mut f: Figure, m: Matrix, a: Asked, ease: f32) {
+    let future = a.model
+    let law = Law { start: a.law.start * ease, stop: a.law.stop * ease, stop_speed: a.law.stop_speed, turn: a.law.turn * ease }
+    let (sn, cs) = core.maths.sin_cos(f.facing)
+    let k: u64 = 0
+    for i in 1..=HORIZON {
+        future.step(law, a.drive)
+        if k < 3 && i == AHEAD[k] {
+            let d = V3.new(future.at.x - f.root.x, 0.0, future.at.z - f.root.z).turned(0.0 - sn, cs)
+            let (ts, tc) = core.maths.sin_cos(angle_between(future.facing, f.facing))
+            for (c, x) in [(2 * k, d.x), (2 * k + 1, d.z), (6 + 2 * k, ts), (7 + 2 * k, tc)] { f.query[c] = m.kept(c, x) }
+            k += 1
+        }
+    }
+    // One who stands and wants nothing is asked to be still: with the feet where they are and no speed of theirs or of the hips.
+    for c in POSE_AT..FEATURES { f.query[c] = if a.rests() && c >= SPEED_AT { m.kept(c, 0.0) } else { m.at(f.row, c) } }
+}
+
+/// Leaves the frame that shows for frame `to`, and keeps the difference to die away.
+fn Figure.go_over(mut f: Figure, l: Library, to: u64) {
+    let (a0, a1) = beside(l, f.row)
+    let (b0, b1) = beside(l, to)
+    f.pelvis_off = f.pelvis_off.add(f.pelvis_now(l)).sub(l.pelvis[to])
+    f.pelvis_rate = f.pelvis_rate.add(l.pelvis[a1].sub(l.pelvis[a0]).scale(HZ * f.rate)).sub(l.pelvis[b1].sub(l.pelvis[b0]).scale(HZ))
+    for j in 1..l.joints {
+        let showing = Quat.from_scaled_axis(f.turn_off[j]).mul(f.joint_now(l, j))
+        f.turn_off[j] = showing.mul(l.turn(to, j).conj()).to_scaled_axis()
+        let was = l.turn(a1, j).mul(l.turn(a0, j).conj()).to_scaled_axis().scale(HZ * f.rate)
+        let is_now = l.turn(b1, j).mul(l.turn(b0, j).conj()).to_scaled_axis().scale(HZ)
+        f.turn_rate[j] = f.turn_rate[j].add(was).sub(is_now)
+    }
+    f.step_off = f.step_off.add(f.step_now(l)).sub(l.step[to].scaled(f.rate, f.rate * f.stride))
+    f.row = to
+    f.part = 0.0
+}
+
+/// Whether what is wanted changed so much that the search should not wait.
+fn much(a: Drive, b: Drive) -> bool {
+    let (was, now) = (level(a.velocity), level(b.velocity))
+    if (was > 0.0) != (now > 0.0) { return true }
+    level(b.velocity.sub(a.velocity)) > 0.3 + 0.3 * most(was, now) || size(angle_between(a.facing, b.facing)) > 0.5
+}
+
+/// Whether it is sent back where it came from: the way it is to go and the way it is to face are both far from what it does.
+fn Figure.sent_back(f: Figure, l: Library, t: Tuning, a: Asked) -> bool {
+    let (step, to) = (f.step_now(l).add(f.step_off), a.drive.velocity)
+    let (own, wanted) = (level(step), level(to))
+    if a.about == 0 || f.aloft >= ALOFT || wanted == 0.0 || own * HZ < t.about_speed || own == 0.0 { return false }
+    let (sn, cs) = core.maths.sin_cos(f.facing)
+    let way = step.turned(sn, cs)
+    size(angle_between(core.maths.atan2(to.x, to.z), core.maths.atan2(way.x, way.z))) > t.about_angle && size(angle_between(a.drive.facing, f.facing)) > t.about_angle
+}
+
+/// The frame at which the clip that shows has done nearly all it turns in the way ahead.
+fn Figure.turned_at(f: Figure, l: Library) -> u64 {
+    let most_of: f32 = 0.0
+    for i in 1..=HORIZON { most_of = most(most_of, size(l.root[f.row + i].y - l.root[f.row].y)) }
+    for i in 1..=HORIZON { if size(l.root[f.row + i].y - l.root[f.row].y) >= 0.95 * most_of { return f.row + i } }
+    f.row + HORIZON
+}
+
+/// How much wider than what is left of the clip's own turn the figure's must be to face the way it is sent: round the way the
+/// clip goes round. Asked anew at every tick, since the root's step is not the clip's until what was before has died away. When
+/// hardly anything is left it stays as it was.
+fn Figure.widening(f: Figure, l: Library, a: Asked) -> f32 {
+    let own = l.root[f.until].y - l.root[f.row].y
+    if size(own) < 0.3 { return f.wider }
+    let need = angle_between(core.maths.atan2(a.drive.velocity.x, a.drive.velocity.z), f.facing)
+    if need * own < 0.0 && size(need) > 1.0 { need += if own > 0.0 { core.maths.TAU } else { 0.0 - core.maths.TAU } }
+    within(need / own, WIDER_LEAST, WIDER_MOST)
+}
+
+/// Whether the turn it is in goes on: until the clip has turned, or it faces the way it was sent, or is sent another way, or
+/// leaves the ground.
+fn Figure.still_about(f: Figure, l: Library, t: Tuning, a: Asked) -> bool {
+    let to = a.drive.velocity
+    if f.aloft >= ALOFT || f.row >= f.until || level(to) == 0.0 { return false }
+    let (now, then) = (core.maths.atan2(to.x, to.z), core.maths.atan2(f.sent.x, f.sent.z))
+    size(angle_between(now, then)) < 1.0 && size(angle_between(now, f.facing)) > t.about_done
+}
+
+/// Whether the clip's own step goes the way it was sent.
+fn Figure.goes_back(f: Figure, l: Library) -> bool {
+    let (sn, cs) = core.maths.sin_cos(f.facing)
+    let way = l.step[f.row].turned(sn, cs)
+    way.x * f.sent.x + way.z * f.sent.z > 0.0
+}
+
+fn Figure.choose(mut f: Figure, l: Library, m: Matrix, t: Tuning, a: Asked) {
+    f.jumped = false
+    f.since += 1
+    if f.about {
+        if f.still_about(l, t, a) { return }
+        // It is over: at once to a clip that goes on from here.
+        f.about = false
+        f.since = 1000000
+    }
+    if f.sent_back(l, t, a) {
+        f.ask(m, a, t.about_ease)
+        let found = m.search(f.query, t.weights(), a.about, mut f.costs)
+        if found.row < m.rows {
+            f.go_over(l, found.row)
+            f.until = f.turned_at(l)
+            f.wider = 1.0
+            f.about = true
+            f.jumped = true
+            f.sent = a.drive.velocity
+            f.loose = 1.0
+            f.since = 0
+            return
+        }
+    }
+    let may_stay = m.may(l, f.row, a.tags)
+    let ends = f.row + 2 >= l.clip_end(f.row)
+    if !ends && (f.aloft >= ALOFT || (f.since.to_f32() < t.search_every && !much(f.last.drive, a.drive))) { return }
+    f.since = 0
+    f.ask(m, a, 1.0)
+    let found = m.search(f.query, t.weights(), a.tags, mut f.costs)
+    if found.row >= m.rows { return }
+    let apart = if found.row > f.row { found.row - f.row } else { f.row - found.row }
+    let near = l.clip_of[found.row] == l.clip_of[f.row] && apart.to_f32() <= t.near
+    let stay: f32 = if may_stay && !ends { m.cost(f.row, f.query, t.weights()) } else { std.f32.INFINITY }
+    if ends || (!near && found.cost < stay * t.keep) {
+        f.go_over(l, found.row)
+        f.jumped = true
+    }
+}
+
+/// The root's way in this tick: by the clip, and towards the model.
+fn Figure.move_root(mut f: Figure, l: Library, t: Tuning, a: Asked) {
+    let m = a.model
+    f.root = f.root.add(a.footing.carried)
+    f.facing += a.footing.turned
+    let (went, turned): (f32, f32) = (0.0, 0.0)
+    if f.aloft >= ALOFT {
+        // In the air nothing steps: it goes with the model, and the clip nearly stands.
+        f.root = V3.new(f.root.x + m.velocity.x * DT, f.root.y, f.root.z + m.velocity.z * DT)
+        went = level(m.velocity) * DT
+        f.rate = f.rate * 0.9
+        f.step_off = V3 {}
+    } else {
+        let (own, wanted) = (l.speed(f.row), level(m.velocity))
+        // Half of what is wanted more or less by quicker steps and half by longer ones, as people do it.
+        let more = if own > 0.3 && wanted > 0.3 { wanted / own } else { 1.0 }
+        let quick = within(core.maths.sqrt(more), t.rate_least, t.rate_most)
+        let long = within(more / quick, t.stride_least, t.stride_most)
+        // A turn about goes at a pace of its own: through a standstill there is no speed to go by. Once it goes the way it was
+        // sent it hurries as any other clip does.
+        if f.about {
+            quick = most(quick, t.about_rate)
+            if !f.goes_back(l) { quick = t.about_rate; long = 1.0 }
+        }
+        f.rate += (quick - f.rate) * 0.15
+        f.stride += (long - f.stride) * 0.15
+        let own_step = f.step_now(l)
+        if f.about {
+            f.wider = f.widening(l, a)
+            own_step.y = own_step.y * f.wider
+        }
+        let d = own_step.add(f.step_off)
+        let (sn, cs) = core.maths.sin_cos(f.facing)
+        f.root = f.root.add(V3.new(d.x, 0.0, d.z).turned(sn, cs))
+        f.facing += d.y
+        went = level(d)
+        turned = size(d.y)
+        f.step_off = f.step_off.scale(left(t.root_half))
+        if level(f.step_off) + size(f.step_off.y) < 0.0000001 { f.step_off = V3 {} }
+    }
+    f.part += f.rate
+    while f.part >= 1.0 {
+        f.part -= 1.0
+        f.row = f.next(l)
+    }
+    if f.next(l) == f.row { f.part = 0.0 }
+    // The hold: no faster than a part of the root's own way, and never left too far.
+    let pace = 1.0 - left(t.hold_half)
+    // Turning about it lags, and may go round the other way than the model; when that is over the hold closes little by little.
+    f.loose = if f.about { 1.0 } else { f.loose * left(t.about_half) }
+    if f.loose < 0.001 { f.loose = 0.0 }
+    let radius = part_way(t.hold_radius, most(t.about_radius, t.hold_radius), f.loose)
+    let gap = V3.new(m.at.x - f.root.x, 0.0, m.at.z - f.root.z)
+    let far = level(gap)
+    if far > 0.000001 { f.root = f.root.add(gap.scale(most(least(far * pace, went * t.hold_share), far - least(radius, a.room)) / far)) }
+    let round = angle_between(m.facing, f.facing)
+    let wide = size(round)
+    if wide > 0.000001 && !f.about { f.facing += round / wide * most(least(wide * pace, turned * t.hold_share + went * t.hold_turn), wide - part_way(t.hold_angle, core.maths.PI, f.loose)) }
+    f.facing = core.maths.wrap_angle(f.facing)
+    // The height: the ground's, and what is left of a height that changed at once under one who stands.
+    if f.aloft == 0 && f.last.footing.grounded { f.rise = within(f.rise - (m.at.y - f.last.model.at.y - a.footing.carried.y), -0.4, 0.4) }
+    fade(mut f.rise, mut f.rise_rate, t.rise_half)
+    f.root.y = m.at.y + f.rise
+}
+
+/// One tick. `under(place, reach)` answers how high the ground is under a place, looked for from `reach` above it to `reach` below.
+pub fn Figure.tick(mut f: Figure, l: Library, m: Matrix, s: Skeleton, t: Tuning, a: Asked, under: (V3, f32) -> Option<f32>) {
+    let footing = a.footing
+    let was_aloft = f.aloft >= ALOFT
+    f.aloft = if footing.grounded { 0 } else { std.num.min(f.aloft + 1, 1000000) }
+    let aloft = f.aloft >= ALOFT
+    f.still = if a.rests() && !aloft { std.num.min(f.still + 1, 1000000) } else { 0 }
+    f.choose(l, m, t, a)
+    f.move_root(l, t, a)
+
+    // ---- the pose: the frame's, with what is left of the changes on top ----
+    fade3(mut f.pelvis_off, mut f.pelvis_rate, t.blend_half)
+    let pelvis = f.pelvis_now(l).add(f.pelvis_off)
+    for j in 1..l.joints {
+        fade3(mut f.turn_off[j], mut f.turn_rate[j], t.blend_half)
+        let q = f.joint_now(l, j)
+        let off = f.turn_off[j]
+        f.pose[j] = if off == NOTHING { q } else { Quat.from_scaled_axis(off).mul(q).normalised() }
+    }
+    // ---- giving way at a landing, and the air ----
+    if footing.landed > 0.0 {
+        // The spring goes furthest at this part of its first speed.
+        let deep = least(footing.landed * t.land_give, t.land_most)
+        f.sink_rate += deep * 1.3862944 / most(t.land_half, 0.01) * 2.7182818
+    }
+    fade(mut f.sink, mut f.sink_rate, t.land_half)
+    if s.trunk != 0 { f.pose[s.trunk] = Quat.about(0, t.land_bend * f.sink).mul(f.pose[s.trunk]).normalised() }
+    f.air += ((if aloft { 1.0f32 } else { 0.0 }) - f.air) * (1.0 - left(if aloft { t.air_half } else { 0.4 * t.air_half }))
+    if f.air < 0.0001 { f.air = 0.0 }
+
+    s.places(pelvis, f.pose, mut f.local, mut f.spun)
+    if aloft && !was_aloft { f.ahead = if f.local[s.legs[LEFT].foot].z > f.local[s.legs[RIGHT].foot].z { LEFT } else { RIGHT } }
+    f.stand(l, s, t, a, pelvis, under)
+
+    f.into_world()
+    for side in 0..2u64 {
+        let leg = s.legs[side]
+        f.feet[side].shown = [f.places[leg.foot].add(f.turns[leg.foot].rotate(leg.heel)), f.places[leg.foot].add(f.turns[leg.foot].rotate(leg.tread))]
+    }
+    f.last = a
+    f.began = true
+}
+
+/// Where the heel and the ball of a foot are in the world, and whether each is held to the ground: for whoever measures.
+pub fn Figure.sole(f: Figure, side: u64) -> ([V3; 2], bool, bool) { (f.feet[side].shown, f.feet[side].on == HEEL, f.feet[side].on == BALL) }
+
+/// A number made of everything the next tick depends on that shows: equal on two machines that did the same.
+pub fn Figure.hash(f: Figure) -> u64 {
+    let h = std.hash.Xxh64.new(f.row)
+    let word = std.bytes.Bytes.with_capacity(32)
+    for i in 0..f.places.len() {
+        let (p, q) = (f.places[i], f.turns[i])
+        word.clear()
+        for x in [p.x, p.y, p.z, q.x, q.y, q.z, q.w] { word.push_u32_le(x.to_bits()) }
+        h.update(word)
+    }
+    h.finish()
+}
+
+/// The first joint whose place or turn is not a number, if there is one.
+pub fn Figure.not_a_number(f: Figure) -> Option<u64> {
+    for j in 0..f.places.len() {
+        let (p, q) = (f.places[j], f.turns[j])
+        if core.maths.is_nan(p.x + p.y + p.z + q.x + q.y + q.z + q.w) { return .Some(j) }
+    }
+    .None
+}

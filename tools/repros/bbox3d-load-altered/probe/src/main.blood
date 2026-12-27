@@ -1,0 +1,126 @@
+namespace probe
+
+/// One float of a saved state: what it is called and where it lies.
+struct Field { name: str, at: u64 }
+
+priv fn make() -> (bbox3d.World, Vec<bbox3d.BodyId>) fails { bbox3d.WorldError } {
+    let world = bbox3d.World.new(bbox3d.WorldDef { enable_sleep: false })?
+    let ground = world.create_body(bbox3d.BodyDef { position: bbox3d.Pos.new(0.0, -1.0, 0.0) })?
+    let _ = world.create_hull(ground, bbox3d.ShapeDef {}, bbox3d.Hull.from_box(30.0, 1.0, 30.0))?
+    let boxes: Vec<bbox3d.BodyId> = []
+    for k in 0..3i32 {
+        let b = world.create_body(bbox3d.BodyDef { body_type: .Dynamic, position: bbox3d.Pos.new(0.3 * k.to_f32(), 0.5 + 1.1 * k.to_f32(), 0.0) })?
+        let _ = world.create_hull(b, bbox3d.ShapeDef { density: 1.0 }, bbox3d.Hull.from_cube(0.5))?
+        boxes.push(b)
+    }
+    for _i in 0..30 { world.step(1.0 / 60.0, 4)? }
+    (world, boxes)
+}
+
+/// Which numbers of the boxes are not finite, as the public calls give them, and of how many boxes.
+priv fn not_finite(world: bbox3d.World, boxes: [bbox3d.BodyId]) -> str fails { bbox3d.WorldError } {
+    let (position, rotation, linear, angular, count) = (false, false, false, false, 0u64)
+    for b in boxes {
+        let p = world.body_position(b)?
+        let q = world.body_rotation(b)?
+        let v = world.body_linear_velocity(b)?
+        let a = world.body_angular_velocity(b)?
+        let bad = [
+            !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()), !(q.v.x.is_finite() && q.v.y.is_finite() && q.v.z.is_finite() && q.s.is_finite()),
+            !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()), !(a.x.is_finite() && a.y.is_finite() && a.z.is_finite()),
+        ]
+        position = position || bad[0]
+        rotation = rotation || bad[1]
+        linear = linear || bad[2]
+        angular = angular || bad[3]
+        if bad[0] || bad[1] || bad[2] || bad[3] { count += 1 }
+    }
+    if count == 0 { return "all finite" }
+    let out = "not finite:"
+    if position { out.push(" position") }
+    if rotation { out.push(" rotation") }
+    if linear { out.push(" linear_velocity") }
+    if angular { out.push(" angular_velocity") }
+    out.push(" of $count of ${boxes.len} boxes")
+    out
+}
+
+/// Where the sims and the states of the awake set (set 2) begin in an image.
+priv fn awake_set(b: [u8]) -> (u64, u64) {
+    let at: u64 = 16 + 97
+    for _pool in 0..6 { at += 8 + 4 * std.bytes.load_u32_le(b, at + 4).to_u64() }
+    let sets = std.bytes.load_u32_le(b, at).to_u64()
+    at += 4
+    let (sims_at, states_at) = (0u64, 0u64)
+    for k in 0..sets {
+        let sims = std.bytes.load_u32_le(b, at + 4).to_u64()
+        if k == 2 { sims_at = at + 8 }
+        at += 8 + 252 * sims
+        let states = std.bytes.load_u32_le(b, at).to_u64()
+        if k == 2 { states_at = at + 4 }
+        at += 4 + 64 * states
+        at += 4 + 460 * std.bytes.load_u32_le(b, at).to_u64()
+        at += 4 + 4 * std.bytes.load_u32_le(b, at).to_u64()
+        at += 4 + 4 * std.bytes.load_u32_le(b, at).to_u64()
+    }
+    (sims_at, states_at)
+}
+
+priv fn run() -> u64 needs { std.sys.Stdio } fails { bbox3d.WorldError } {
+    let (world, boxes) = make()?
+    let shapes = bbox3d.GeometryTable.new()
+    let good = std.bytes.Bytes.new()
+    world.save_state(mut shapes, mut good)
+    let (sim, state) = awake_set(good.view_of())
+    std.sys.Stdio.eprintln("a world of one floor and three boxes after 30 steps: ${good.len()} bytes; the first awake body's sim is at byte $sim, its state at byte $state")
+    let fields: Vec<Field> = [
+        Field { name: "nothing altered", at: 0 },
+        Field { name: "world gravity.y", at: 16 + 4 },
+        Field { name: "world contact_hertz", at: 16 + 36 },
+        Field { name: "sim transform.p.x", at: sim },
+        Field { name: "sim transform.q.x", at: sim + 12 },
+        Field { name: "sim center.x", at: sim + 28 },
+        Field { name: "sim min_extent", at: sim + 44 },
+        Field { name: "sim max_extent.x", at: sim + 48 },
+        Field { name: "sim rotation0.x", at: sim + 60 },
+        Field { name: "sim center0.x", at: sim + 76 },
+        Field { name: "sim local_center.x", at: sim + 88 },
+        Field { name: "sim force.x", at: sim + 100 },
+        Field { name: "sim torque.x", at: sim + 112 },
+        Field { name: "sim inv_mass", at: sim + 124 },
+        Field { name: "sim inertia.cx.x", at: sim + 128 },
+        Field { name: "sim inv_inertia_local.cx.x", at: sim + 164 },
+        Field { name: "sim inv_inertia_world.cx.x", at: sim + 200 },
+        Field { name: "sim linear_damping", at: sim + 236 },
+        Field { name: "sim angular_damping", at: sim + 240 },
+        Field { name: "sim gravity_scale", at: sim + 244 },
+        Field { name: "sim body (an index)", at: sim + 248 },
+        Field { name: "state linear_velocity.x", at: state },
+        Field { name: "state angular_velocity.x", at: state + 16 },
+        Field { name: "state delta_position.x", at: state + 32 },
+        Field { name: "state delta_rotation.x", at: state + 48 },
+    ]
+    let hidden: u64 = 0
+    for f in fields {
+        let bad = good.clone()
+        if f.at > 0 { bad.put_u32_le(f.at, 0x7FC00000) }
+        let other = bbox3d.World.new(bbox3d.WorldDef { enable_sleep: false })?
+        if (try { other.load_state(mut shapes, bad.view_of())? }).is_err() {
+            std.sys.Stdio.eprintln("${f.name} (byte ${f.at}): refused")
+            continue
+        }
+        let at_once = not_finite(other, boxes)?
+        other.step(1.0 / 60.0, 4)?
+        let later = not_finite(other, boxes)?
+        if at_once == "all finite" && later != "all finite" { hidden += 1 }
+        std.sys.Stdio.eprintln("${f.name} (byte ${f.at}): taken; after the load: $at_once; one step later: $later")
+    }
+    hidden
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    try {
+        let hidden = run()?
+        std.sys.Stdio.eprintln("hidden=$hidden")
+    } catch { _ => std.sys.Stdio.eprintln("the world refused a call") }
+}

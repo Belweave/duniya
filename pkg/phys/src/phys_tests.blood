@@ -1,0 +1,276 @@
+/// The checks of `phys`. Each one that guards a rule has a planted fault in `tools/plant.py` that it must catch.
+namespace phys
+
+priv const DT: f32 = 1.0 / 60.0
+
+priv fn room(sleep: bool) -> World fails { Refusal } {
+    let w = World.new(WorldDef { sleep: sleep })?
+    let _ = phys.testworld.build(mut w)?
+    w
+}
+
+priv fn steps(mut w: World, n: u64) fails { Refusal } {
+    for _ in 0..n { w.step(DT, 4)? }
+}
+
+priv fn state(mut w: World) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    w.save_state(mut out)
+    out
+}
+
+/// Why a call was refused, or `.None` if it was not.
+priv fn refusal_of_position(w: World, b: Body) -> Option<Refusal> {
+    try {
+        let _ = w.position(b)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+priv fn bad_load(mut w: World, data: [u8]) -> Option<BadState> {
+    try {
+        w.load_state(data)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+test "the room has its bodies and they fall" {
+    let w = World.new(WorldDef {})?
+    let r = phys.testworld.build(mut w)?
+    assert r.moving.len() == 51
+    assert w.bodies().len == 60
+    let before = w.position(r.head)?
+    steps(mut w, 30)?
+    assert w.position(r.head)?.y < before.y
+    assert w.name(r.head)? == "ragdoll-head"
+    assert w.kind(r.head)? == BodyKind.Dynamic
+    assert w.kind(w.bodies()[0])? == BodyKind.Fixed
+    assert w.mass(r.head)? > 0.0
+}
+
+test "a handle is stale once its body is removed, also after the place is used again, and in another world" {
+    let w = World.new(WorldDef {})?
+    let r = phys.testworld.build(mut w)?
+    assert w.holds(r.head)
+    w.remove_body(r.head)?
+    assert !w.holds(r.head)
+    assert refusal_of_position(w, r.head) == Option.Some(Refusal.Stale)
+    assert w.bodies().len == 59
+    // bbox3d hands the place out again, with another generation.
+    let again = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 5.0, 0.0) })?
+    assert again.handle.index == r.head.handle.index
+    assert again.handle.generation != r.head.handle.generation
+    assert w.holds(again) && !w.holds(r.head)
+    // The handle that names nothing, and one that no bbox3d id could have made.
+    assert !w.holds(Body.none())
+    assert refusal_of_position(w, Body.none()) == Option.Some(Refusal.Stale)
+    assert refusal_of_position(w, Body { handle: core.Handle { index: 0x8000_0000u32, generation: 1 } }) == Option.Some(Refusal.Stale)
+    // A world with another number holds the same room, and none of this one's handles name a body of it.
+    let other = World.new(WorldDef { number: 1 })?
+    let theirs = phys.testworld.build(mut other)?
+    assert theirs.moving[0].handle.index == r.moving[0].handle.index
+    assert other.holds(theirs.moving[0]) && !other.holds(r.moving[0])
+    assert refusal_of_position(other, r.moving[0]) == Option.Some(Refusal.Stale)
+    assert refusal_of_position(w, theirs.moving[0]) == Option.Some(Refusal.Stale)
+}
+
+priv fn refusal_of_push(mut w: World, b: Body, impulse: Vec3) -> Option<Refusal> {
+    try {
+        w.push(b, impulse)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+priv fn refusal_of_pose(mut w: World, b: Body, position: Vec3) -> Option<Refusal> {
+    try {
+        w.set_pose(b, position, Quat {})?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+test "a sleeping body put in the air by set_pose hangs there asleep; put there by move_to it wakes and falls; waking one that is awake changes nothing" {
+    let w = World.new(WorldDef {})?
+    let r = phys.testworld.build(mut w)?
+    // The first of the ten spheres. After ten seconds it lies still and sleeps.
+    let ball = r.moving[18]
+    steps(mut w, 600)?
+    assert !w.is_awake(ball)?
+    let up = Vec3.new(0.0, 6.0, 0.0)
+    let turn = w.rotation(ball)?
+    w.set_pose(ball, up, turn)?
+    steps(mut w, 120)?
+    assert !w.is_awake(ball)? && w.position(ball)?.y == 6.0
+    w.move_to(ball, up, turn)?
+    assert w.is_awake(ball)?
+    steps(mut w, 60)?
+    assert w.position(ball)?.y < 3.0
+    // Awake, it is woken again: the world's state is the same bytes.
+    let before = state(mut w)
+    w.wake(ball)?
+    assert state(mut w).view_of() == before.view_of()
+}
+
+test "bbox3d refuses a number that is not finite, and the refusal has our name" {
+    let w = World.new(WorldDef {})?
+    let r = phys.testworld.build(mut w)?
+    let zero: f32 = 0.0
+    assert refusal_of_push(mut w, r.head, Vec3.new(zero / zero, 0.0, 0.0)) == Option.Some(Refusal.Invalid)
+    assert refusal_of_pose(mut w, r.head, Vec3.new(0.0, 1.0 / zero, 0.0)) == Option.Some(Refusal.Invalid)
+    assert refusal_of_push(mut w, r.head, Vec3.new(1.0, 0.0, 0.0)) is .None
+    // A world's number goes into every handle with one to spare, so the last one is not to be had.
+    assert (try World.new(WorldDef { number: 65535 })).is_err()
+    assert (try World.new(WorldDef { number: 65534 })).is_ok()
+}
+
+test "save, step, load, step gives the same bytes as the first time" {
+    let w = room(true)?
+    steps(mut w, 100)?
+    let saved = state(mut w)
+    steps(mut w, 150)?
+    let first = state(mut w)
+    assert first.view_of() != saved.view_of()
+    w.load_state(saved.view_of())?
+    // Gone back, it is the world that was saved, to the byte.
+    assert state(mut w).view_of() == saved.view_of()
+    steps(mut w, 150)?
+    assert state(mut w).view_of() == first.view_of()
+    // And a second time, from a world that has gone on further.
+    steps(mut w, 77)?
+    w.load_state(saved.view_of())?
+    steps(mut w, 150)?
+    assert state(mut w).view_of() == first.view_of()
+}
+
+test "going back brings back the list of bodies and their handles" {
+    let w = World.new(WorldDef {})?
+    let r = phys.testworld.build(mut w)?
+    steps(mut w, 40)?
+    let saved = state(mut w)
+    let at = w.position(r.head)?
+    w.remove_body(r.head)?
+    let extra = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 6.0, 0.0) })?
+    let _ = w.add_sphere(extra, 0.3, Material {})?
+    let _ = w.add_body(BodyDef { position: Vec3.new(4.0, 6.0, 0.0) })?
+    steps(mut w, 20)?
+    assert w.bodies().len == 61
+    w.load_state(saved.view_of())?
+    assert w.bodies().len == 60
+    assert w.holds(r.head) && !w.holds(extra)
+    assert w.position(r.head)? == at
+    assert w.bodies()[59] == r.moving[50]
+    // Nine fixed bodies are made before the fifty-one that move; the head is the forty-third of those.
+    assert w.bodies()[9 + 42] == r.head
+    assert state(mut w).view_of() == saved.view_of()
+}
+
+test "a world that has never written its state loads the state of a world built the same way, and steps the same" {
+    let w = room(true)?
+    steps(mut w, 100)?
+    let saved = state(mut w)
+    // Built by the same calls, as a second process would, and never saved.
+    let other = room(true)?
+    // Bytes that are no state are refused first, and it is still the room at its start.
+    assert bad_load(mut other, saved.view_range(0, saved.len() - 1)) == Option.Some(BadState.Broken)
+    other.load_state(saved.view_of())?
+    assert state(mut other).view_of() == saved.view_of()
+    steps(mut w, 120)?
+    steps(mut other, 120)?
+    assert state(mut other).view_of() == state(mut w).view_of()
+}
+
+test "a whole world goes into another world value and steps the same" {
+    let w = World.new(WorldDef { number: 7 })?
+    let r = phys.testworld.build(mut w)?
+    steps(mut w, 100)?
+    let whole = std.bytes.Bytes.new()
+    w.save_whole(mut whole)
+    let other = World.from_whole(whole.view_of())?
+    assert other.bodies().len == 60
+    assert other.holds(r.head)
+    assert other.position(r.head)? == w.position(r.head)?
+    steps(mut w, 120)?
+    steps(mut other, 120)?
+    assert state(mut other).view_of() == state(mut w).view_of()
+    assert other.name(r.head)? == "ragdoll-head"
+}
+
+test "bytes that are not a state are refused, and the world is as it was" {
+    let w = room(true)?
+    steps(mut w, 60)?
+    let saved = state(mut w)
+    steps(mut w, 30)?
+    let now = state(mut w)
+    assert bad_load(mut w, [1u8, 2, 3]) == Option.Some(BadState.NotAState)
+    let renamed = saved.view_of().to_vec()
+    renamed[0] = 'X'
+    assert bad_load(mut w, renamed) == Option.Some(BadState.NotAState)
+    let newer = saved.view_of().to_vec()
+    newer[7] = '3'
+    assert bad_load(mut w, newer) == Option.Some(BadState.OtherVersion)
+    let cut = saved.view_of().to_vec()
+    cut.truncate(cut.len() - 100)
+    assert bad_load(mut w, cut) == Option.Some(BadState.Broken)
+    // bbox3d's own bytes, changed in the middle. bbox3d alone takes these (README.md); our hash refuses them.
+    let torn = saved.view_of().to_vec()
+    for i in 600..700u64 { torn[i] = 0xFF }
+    assert bad_load(mut w, torn) == Option.Some(BadState.Broken)
+    let one = saved.view_of().to_vec()
+    one[5000] = one[5000] ^ 1
+    assert bad_load(mut w, one) == Option.Some(BadState.Broken)
+    // After every refusal the world is as it was, and its list of bodies too.
+    assert state(mut w).view_of() == now.view_of()
+    assert w.bodies().len == 60
+}
+
+test "a float that is not a number is found by the name of its field" {
+    let zero: f32 = 0.0
+    let nan = zero / zero
+    assert first_nan([1.0, 2.0, 3.0], ["a", "b", "c"]) is .None
+    assert first_nan([1.0, nan, nan], ["a", "b", "c"]) == Option.Some("b")
+    // Both chips' patterns are a NaN, and an infinity is not.
+    assert first_nan([std.f32.from_bits(0xffc00000u32)], ["x86"]) == Option.Some("x86")
+    assert first_nan([std.f32.from_bits(0x7fc00000u32)], ["arm"]) == Option.Some("arm")
+    assert first_nan([1.0 / zero], ["inf"]) is .None
+    let w = room(true)?
+    steps(mut w, 50)?
+    assert w.find_nan()? is .None
+}
+
+test "a turn about an axis uses core.maths' sine and cosine, not bbox3d's" {
+    let q = Quat.about(Vec3.new(0.0, 0.0, 1.0), 0.3)
+    let (s, c) = core.maths.sin_cos(0.15)
+    assert q.z.to_bits() == s.to_bits() && q.w.to_bits() == c.to_bits()
+    assert q.x == 0.0 && q.y == 0.0
+    // The two libraries do differ here, so this test can tell them apart.
+    let theirs = bbox3d.cos_sin(0.15)
+    assert theirs.sine.to_bits() != s.to_bits()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_steps(mut w: World, n: u64) fails { Refusal } { steps(mut w, n)? }
+
+/// What bbox3d's step asks for in ticks 21 to 400 of the room left alone, sleeping on: measured on
+/// an M4 with Blood 0.0.24, debug and release. The same number is a ceiling and a floor here: one
+/// more fails this test, and so does the planted one.
+priv const SLEEP_ALLOCATIONS: u64 = 103
+
+@budget(max_heap_allocs: 103)
+priv fn steps_while_falling_asleep(mut w: World, n: u64) fails { Refusal } { steps(mut w, n)? }
+
+test "with sleeping off, the room's step asks for no memory once its lists have grown" {
+    let w = room(false)?
+    // The last list grows in tick 78.
+    steps(mut w, 100)?
+    budgeted_steps(mut w, 300)?
+    assert w.awake_bodies() == 51
+}
+
+test "bodies falling asleep are what asks for memory in a step: 103 times, and none after" {
+    assert SLEEP_ALLOCATIONS == 103
+    let w = room(true)?
+    steps(mut w, 20)?
+    steps_while_falling_asleep(mut w, 380)?
+    assert w.awake_bodies() < 3
+    // Asleep, a step asks for nothing.
+    budgeted_steps(mut w, 200)?
+}

@@ -1,0 +1,579 @@
+/// The one envelope every command answers with (design chapter 11, section 5), and the
+/// refusal that takes its place when a command says no.
+namespace cmd
+
+/// A command saying no: a stable code, what was wrong, what to do next, and whether sending
+/// the same call again can help. Commands raise it with `fail cmd.Refusal { .. }`.
+@derive(Eq)
+pub struct Refusal {
+    pub code: str,
+    pub what: str,
+    pub next: str,
+    pub retry: bool = false,
+}
+
+/// One error code as `describe --errors` lists it.
+@derive(Eq)
+pub struct Code {
+    pub code: str,
+    pub means: str,
+    pub retry: bool,
+}
+
+/// The codes this package raises by itself, on every surface.
+@derive(Copy, Eq, std.Variants)
+pub enum Own {
+    UnknownCommand,
+    UnknownArgument,
+    DuplicateArgument,
+    MissingArgument,
+    MissingValue,
+    WrongType,
+    UnknownChoice,
+    OutOfRange,
+    BadText,
+    WrongCount,
+    BadJson,
+    UndeclaredCode,
+    BrokenCommand,
+}
+
+pub fn Own.code(o: cmd.Own) -> str {
+    match o {
+        .UnknownCommand => "unknown_command",
+        .UnknownArgument => "unknown_argument",
+        .DuplicateArgument => "duplicate_argument",
+        .MissingArgument => "missing_argument",
+        .MissingValue => "missing_value",
+        .WrongType => "wrong_type",
+        .UnknownChoice => "unknown_choice",
+        .OutOfRange => "out_of_range",
+        .BadText => "bad_text",
+        .WrongCount => "wrong_count",
+        .BadJson => "bad_json",
+        .UndeclaredCode => "undeclared_code",
+        .BrokenCommand => "broken_command",
+    }
+}
+
+pub fn Own.means(o: cmd.Own) -> str {
+    match o {
+        .UnknownCommand => "no command has that name",
+        .UnknownArgument => "the command has no argument of that name, or a word was left over",
+        .DuplicateArgument => "one argument was given twice",
+        .MissingArgument => "an argument without a default was not given",
+        .MissingValue => "a flag on the command line was not followed by its value",
+        .WrongType => "a value is not of the argument's type",
+        .UnknownChoice => "a value is not one of the argument's named choices",
+        .OutOfRange => "a number is outside the limits of its type or breaks the rule of its refined type",
+        .BadText => "a text does not follow the grammar of its argument's type",
+        .WrongCount => "a list has fewer or more items than its argument allows",
+        .BadJson => "the arguments are not one JSON object",
+        .UndeclaredCode => "a command refused with a code its definition does not list; a fault in the command",
+        .BrokenCommand => "a command's own definition does not hold together; a fault in the command",
+    }
+}
+
+/// The package's own codes, in declaration order.
+pub fn own_codes() -> Vec<cmd.Code> {
+    [cmd.Code { code: o.code(), means: o.means(), retry: false } for o in std.Variants.values<cmd.Own>()]
+}
+
+pub fn refusal(o: cmd.Own, what: str, next: str) -> cmd.Refusal {
+    cmd.Refusal { code: o.code(), what: what.clone(), next: next.clone(), retry: false }
+}
+
+/// A count of a thing that a command changed, before and after. The thing's last word says
+/// what is counted: `main/world/tick`, `main/level/loads`, `main/gym/ball/edits`.
+@derive(Eq)
+pub struct Change { pub thing: str, pub from: u64, pub to: u64 }
+
+/// Something a command leaves behind that a later check can open: a picture, a tape, a hash.
+@derive(Eq)
+pub struct Proof { pub kind: str, pub path: str, pub hash: str }
+
+/// What only the caller knows about a call: how long it took, on which machine, which build.
+/// `took_us` is how long the command ran in the process that answered it, in microseconds:
+/// from the moment that process had read the call to the moment the answer was made. The
+/// way to that process and back (starting the program, the socket) is not in it.
+/// This package reads no clock. `notes` is what the front itself has to say about the call
+/// and no command could: that the session was made again from its tape before the command
+/// ran, say. Most calls have none.
+@derive(Eq)
+pub struct Stamp {
+    pub took_us: u64,
+    pub machine: str,
+    pub version: str,
+    pub notes: Vec<str> = [],
+}
+
+/// What a command did not check. It cannot be built empty: either it names at least one
+/// thing, or it says in words why nothing is left unchecked.
+pub struct Unchecked {
+    priv items: Vec<str>,
+    priv because: str,
+}
+
+priv const BLANK_ITEM: str = "(blank: the command did not say what it left unchecked)"
+priv const BLANK_REASON: str = "(blank: the command did not say why nothing is left unchecked)"
+
+priv fn said(text: str, blank: str) -> str {
+    if text.trim().is_empty() { blank.clone() } else { text.clone() }
+}
+
+/// One thing nobody checked, in words: "nobody has looked at this picture".
+pub fn Unchecked.of(what: str) -> cmd.Unchecked {
+    cmd.Unchecked { items: [said(what, BLANK_ITEM)], because: "" }
+}
+
+/// One more thing nobody checked.
+pub fn Unchecked.and(move u: cmd.Unchecked, what: str) -> cmd.Unchecked {
+    if u.items.is_empty() {
+        return cmd.Unchecked.of(what)
+    }
+    u.items.push(said(what, BLANK_ITEM))
+    u
+}
+
+/// The explicit way to say that nothing is left unchecked, with the reason.
+pub fn Unchecked.nothing(because: str) -> cmd.Unchecked {
+    cmd.Unchecked { items: [], because: said(because, BLANK_REASON) }
+}
+
+pub fn Unchecked.items(u: cmd.Unchecked) -> Vec<str> { u.items.clone() }
+
+/// Why nothing is left unchecked; empty when something is.
+pub fn Unchecked.because(u: cmd.Unchecked) -> str { u.because.clone() }
+
+/// What a command hands back when it has done its work. The only way to make one is
+/// `Done.new`, which takes an `Unchecked`.
+pub struct Done {
+    priv changed: Vec<cmd.Change>,
+    priv proof: Vec<cmd.Proof>,
+    priv not_checked: cmd.Unchecked,
+    priv result: str,
+    /// The result as a screen of text, when the command wrote one.
+    priv page: str,
+    /// What to do next, when this answer says it in place of the command's definition.
+    priv next: Vec<str>,
+}
+
+pub fn Done.new(move not_checked: cmd.Unchecked) -> cmd.Done {
+    cmd.Done { changed: [], proof: [], not_checked, result: "", page: "", next: [] }
+}
+
+/// What to do after this answer, when the answer itself knows better than the command's
+/// definition: the receipt's `next` is these names in place of the definition's.
+pub fn Done.with_next(move d: cmd.Done, names: Vec<str>) -> cmd.Done {
+    d.next = names.clone()
+    d
+}
+
+/// The result once more as a screen of text, for a result too large to read as one line of
+/// JSON. The text form shows it in place of the JSON; the JSON form carries both, the text
+/// as `result_text`.
+pub fn Done.with_page(move d: cmd.Done, text: str) -> cmd.Done {
+    d.page = text.clone()
+    d
+}
+
+pub fn Done.with_change(move d: cmd.Done, thing: str, from: u64, to: u64) -> cmd.Done {
+    d.changed.push(cmd.Change { thing: thing.clone(), from, to })
+    d
+}
+
+pub fn Done.with_proof(move d: cmd.Done, kind: str, path: str, hash: str) -> cmd.Done {
+    d.proof.push(cmd.Proof { kind: kind.clone(), path: path.clone(), hash: hash.clone() })
+    d
+}
+
+/// The command's own answer, as any type that writes itself as JSON.
+pub fn Done.with_result<R: std.Json>(move d: cmd.Done, result: R) -> cmd.Done {
+    d.result = std.json.encode(result)
+    d
+}
+
+/// What a command hands back when its answer has a type: a `Done` and the answer itself.
+/// A function that returns `cmd.Did<R>` names `R` as the command's result, so `describe`
+/// shows its fields and MCP gets its schema. Made with `done.answer(result)`.
+pub struct Did<R> {
+    priv done: cmd.Done,
+    pub result: R,
+}
+
+/// The command's typed answer. `R` writes itself as JSON and describes itself as a JSON
+/// Schema: `@derive(std.Json, std.JsonSchema)`, with a doc comment on the struct and on each
+/// field.
+pub fn Done.answer<R: std.Json + std.JsonSchema>(move d: cmd.Done, move result: R) -> cmd.Did<R> {
+    cmd.Did { done: d, result }
+}
+
+/// The `Done` with the answer written into it as JSON.
+pub fn Did.into_done<R: std.Json + std.JsonSchema>(move d: cmd.Did<R>) -> cmd.Done {
+    let cmd.Did { done, result } = move d
+    done.with_result(result)
+}
+
+pub enum Outcome {
+    Done { given: cmd.Bag, done: cmd.Done, next: Vec<str> },
+    Refused { refusal: cmd.Refusal },
+}
+
+/// The answer to one call.
+pub struct Receipt {
+    priv command: str,
+    priv outcome: cmd.Outcome,
+    priv stamp: cmd.Stamp,
+}
+
+pub fn Receipt.new(command: str, move outcome: cmd.Outcome, move stamp: cmd.Stamp) -> cmd.Receipt {
+    cmd.Receipt { command: command.clone(), outcome, stamp }
+}
+
+pub fn Receipt.ok(r: cmd.Receipt) -> bool { r.outcome is .Done { .. } }
+
+pub fn Receipt.command(r: cmd.Receipt) -> str { r.command.clone() }
+
+/// The refusal's code, or the empty text for a call that was done.
+pub fn Receipt.code(r: cmd.Receipt) -> str {
+    match r.outcome {
+        .Refused { refusal } => refusal.code.clone(),
+        .Done { .. } => "",
+    }
+}
+
+pub fn Receipt.refusal(r: cmd.Receipt) -> Option<cmd.Refusal> {
+    match r.outcome {
+        .Refused { refusal } => .Some(refusal.clone()),
+        .Done { .. } => .None,
+    }
+}
+
+/// What the command used, defaults included; empty for a refusal.
+pub fn Receipt.given(r: cmd.Receipt) -> cmd.Bag {
+    match r.outcome {
+        .Done { given, .. } => given.clone(),
+        .Refused { .. } => cmd.Bag.new(),
+    }
+}
+
+/// The receipt with one more thing the call was given, put first: what the front settled
+/// for the command and no argument of its own says, such as the session it was answered in.
+/// A refusal has no `given` and comes back as it was.
+pub fn Receipt.given_also(move r: cmd.Receipt, name: str, move value: cmd.Value) -> cmd.Receipt {
+    let cmd.Receipt { command, outcome, stamp } = move r
+    let outcome = match move outcome {
+        .Done { given, done, next } => {
+            let first = cmd.Bag.new()
+            first.set(name, move value)
+            for i in 0..given.names.len() {
+                if given.names[i] != name { first.set(given.names[i], given.values[i].clone()) }
+            }
+            cmd.Outcome.Done { given: first, done, next }
+        },
+        .Refused { refusal } => cmd.Outcome.Refused { refusal },
+    }
+    cmd.Receipt { command, outcome, stamp }
+}
+
+pub fn Receipt.not_checked(r: cmd.Receipt) -> Vec<str> {
+    match r.outcome {
+        .Done { done, .. } => done.not_checked.items.clone(),
+        .Refused { .. } => [],
+    }
+}
+
+/// The command's own answer as JSON text; empty when it gave none.
+pub fn Receipt.result(r: cmd.Receipt) -> str {
+    match r.outcome {
+        .Done { done, .. } => done.result.clone(),
+        .Refused { .. } => "",
+    }
+}
+
+// ---- JSON
+
+pub fn Value.to_json(v: cmd.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Int { negative, size } => if negative && size != 0 { "-$size" } else { "$size" },
+        .Num { value } => std.json.encode(value),
+        .Text { value } => std.json.encode(value),
+        .List { items } => "[${std.text.join([i.to_json() for i in items], ",")}]",
+    }
+}
+
+/// The value as a person or a model reads it on the command line: text without quotes.
+pub fn Value.to_text(v: cmd.Value) -> str {
+    match v {
+        .Null => "none",
+        .Text { value } => value.clone(),
+        .List { items } => "[${std.text.join([i.to_text() for i in items], ", ")}]",
+        _ => v.to_json(),
+    }
+}
+
+pub fn Bag.to_json(b: cmd.Bag) -> str {
+    let out = "{"
+    for i in 0..b.names.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(b.names[i]))
+        out.push(":")
+        out.push(b.values[i].to_json())
+    }
+    out.push("}")
+    out
+}
+
+priv fn texts_json(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn Refusal.to_json(r: cmd.Refusal) -> str {
+    let retry = if r.retry { "true" } else { "false" }
+    "{\"code\":${std.json.encode(r.code)},\"what\":${std.json.encode(r.what)},\"next\":${std.json.encode(r.next)},\"retry\":$retry}"
+}
+
+/// The stamp's keys. `notes` is written only when the front said something.
+priv fn stamp_json(s: cmd.Stamp) -> str {
+    let notes = if s.notes.is_empty() { "" } else { "\"notes\":${texts_json(s.notes)}," }
+    "$notes\"took_us\":${s.took_us},\"machine\":${std.json.encode(s.machine)},\"version\":${std.json.encode(s.version)}"
+}
+
+priv fn thousandth(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+priv fn stamp_text(s: cmd.Stamp) -> str {
+    let out = ""
+    for note in s.notes { out.push("note: $note\n") }
+    out.push("${s.took_us / 1000}.${thousandth(s.took_us % 1000)} ms to run, on ${s.machine}, ${s.version}\n")
+    out
+}
+
+/// The result as the text form shows it. A result that is one piece of text (a guide page)
+/// is shown as that text under `result:`, and not as a JSON string full of `\n`.
+priv fn result_text(raw: str) -> str {
+    if raw.starts_with("\"") {
+        let page: Option<str> = try { .Some(std.json.decode<str>(raw)?) } catch { _ => .None }
+        if page is .Some(text) {
+            return "result:\n$text${if text.ends_with("\n") { "" } else { "\n" }}"
+        }
+    }
+    "result: $raw\n"
+}
+
+/// The receipt as one line of JSON, keys in the order of the design's example.
+pub fn Receipt.to_json(r: cmd.Receipt) -> str {
+    match r.outcome {
+        .Refused { refusal } => {
+            "{\"ok\":false,\"command\":${std.json.encode(r.command)},\"error\":${refusal.to_json()},${stamp_json(r.stamp)}}"
+        },
+        .Done { given, done, next } => {
+            let out = "{\"ok\":true,\"command\":${std.json.encode(r.command)},\"given\":${given.to_json()},\"changed\":["
+            for i in 0..done.changed.len() {
+                let c = done.changed[i]
+                if i > 0 { out.push(",") }
+                out.push("{\"thing\":${std.json.encode(c.thing)},\"from\":${c.from},\"to\":${c.to}}")
+            }
+            out.push("],\"proof\":[")
+            for i in 0..done.proof.len() {
+                let p = done.proof[i]
+                if i > 0 { out.push(",") }
+                out.push("{\"kind\":${std.json.encode(p.kind)},\"path\":${std.json.encode(p.path)},\"hash\":${std.json.encode(p.hash)}}")
+            }
+            out.push("],\"not_checked\":${texts_json(done.not_checked.items)}")
+            if done.not_checked.items.is_empty() {
+                out.push(",\"all_checked_because\":${std.json.encode(done.not_checked.because)}")
+            }
+            if !done.result.is_empty() {
+                out.push(",\"result\":${done.result}")
+            }
+            if !done.page.is_empty() {
+                out.push(",\"result_text\":${std.json.encode(done.page)}")
+            }
+            out.push(",\"next\":${texts_json(next)},${stamp_json(r.stamp)}}")
+            out
+        },
+    }
+}
+
+// ---- one screen of text
+
+/// Rows of one list shown in the text form before the rest is counted and left out.
+pub const TEXT_ROWS: u64 = 8
+
+priv fn push_left_out(mut out: str, total: u64) {
+    if total > TEXT_ROWS {
+        out.push("  and ${total - TEXT_ROWS} more rows left out; the JSON form has them all\n")
+    }
+}
+
+/// The receipt as one screen of text for a model to read: dense, no decoration, and it says
+/// how many rows it left out.
+pub fn Receipt.to_text(r: cmd.Receipt) -> str {
+    let s = r.stamp
+    match r.outcome {
+        .Refused { refusal } => {
+            let retry = if refusal.retry { "yes" } else { "no" }
+            "refused ${r.command}: ${refusal.code}\nwhat: ${refusal.what}\nnext: ${refusal.next}\nretry: $retry\n${stamp_text(s)}"
+        },
+        .Done { given, done, next } => {
+            let out = "ok ${r.command}\ngiven:"
+            if given.len() == 0 { out.push(" nothing") }
+            for i in 0..given.len() {
+                out.push(" ${given.names[i]}=${given.values[i].to_text()}")
+            }
+            out.push("\n")
+            if !done.changed.is_empty() {
+                out.push("changed: ${done.changed.len()}\n")
+                for i in 0..std.num.min(done.changed.len(), TEXT_ROWS) {
+                    let c = done.changed[i]
+                    out.push("  ${c.thing} ${c.from} -> ${c.to}\n")
+                }
+                push_left_out(mut out, done.changed.len())
+            }
+            if !done.proof.is_empty() {
+                out.push("proof: ${done.proof.len()}\n")
+                for i in 0..std.num.min(done.proof.len(), TEXT_ROWS) {
+                    let p = done.proof[i]
+                    out.push("  ${p.kind} ${p.path} ${p.hash}\n")
+                }
+                push_left_out(mut out, done.proof.len())
+            }
+            if done.not_checked.items.is_empty() {
+                out.push("not checked: nothing, because ${done.not_checked.because}\n")
+            } else {
+                out.push("not checked: ${done.not_checked.items.len()}\n")
+                for i in 0..std.num.min(done.not_checked.items.len(), TEXT_ROWS) {
+                    out.push("  ${done.not_checked.items[i]}\n")
+                }
+                push_left_out(mut out, done.not_checked.items.len())
+            }
+            if !done.page.is_empty() {
+                out.push("result:\n${done.page}${if done.page.ends_with("\n") { "" } else { "\n" }}")
+            } else if !done.result.is_empty() {
+                out.push(result_text(done.result))
+            }
+            if !next.is_empty() {
+                out.push("next: ${std.text.join(next, ", ")}\n")
+            }
+            out.push(stamp_text(s))
+            out
+        },
+    }
+}
+
+// ---- back from JSON
+
+priv fn json_text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_whole(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn json_texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) { out.push(item.as_str() ?? item.encode()) }
+        }
+    }
+    out
+}
+
+/// One value of `given`, back from JSON. A number written without a point or an exponent
+/// is a whole number, as `Value.to_json` wrote it.
+priv fn json_given(v: std.json.Value) -> cmd.Value {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Str { value } => .Text { value: value.clone() },
+        .List { items } => {
+            let out: Vec<cmd.Value> = []
+            for i in 0..items.len() { out.push(json_given(items[i])) }
+            .List { items: out }
+        },
+        .Number { value } => {
+            let text = value.text.clone()
+            let negative = text.starts_with("-")
+            let digits: str = if negative { text[1..text.len()].clone() } else { text.clone() }
+            let whole: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+            match whole {
+                .Some(size) => .Int { negative: negative && size != 0, size },
+                .None => .Num { value: v.as_f64() ?? 0.0 },
+            }
+        },
+        _ => .Text { value: v.encode() },
+    }
+}
+
+/// Reads a receipt back from the line `to_json` wrote, so that a front which was sent the
+/// JSON alone can still show the text form. What is wrong with the line is said in words.
+/// The result comes back as the JSON it was; `to_json` of what this returns says the same
+/// as the line did.
+pub fn Receipt.from_json(line: [u8]) -> Result<cmd.Receipt, str> {
+    let v = try { std.json.Value.parse_bytes(line)? } catch {
+        bad => return .Err("the receipt is not JSON: ${bad.format()}"),
+    }
+    if !v.is_object() { return .Err("the receipt is JSON but not an object") }
+    let .Some(ok_value) = v.get_view("ok") else { return .Err("the receipt does not say `ok`") }
+    let .Some(ok) = ok_value.as_bool() else { return .Err("the receipt's `ok` is not true or false") }
+    let .Some(command_value) = v.get_view("command") else { return .Err("the receipt names no command") }
+    let .Some(command) = command_value.as_str() else { return .Err("the receipt's `command` is not text") }
+    let stamp = cmd.Stamp {
+        took_us: json_whole(v, "took_us"), machine: json_text(v, "machine"),
+        version: json_text(v, "version"), notes: json_texts(v, "notes"),
+    }
+    if !ok {
+        let .Some(e) = v.get_view("error") else { return .Err("the receipt says it was refused and holds no `error`") }
+        let retry = match e.get_view("retry") {
+            .Some(r) => r.as_bool() ?? false,
+            .None => false,
+        }
+        let refusal = cmd.Refusal { code: json_text(e, "code"), what: json_text(e, "what"), next: json_text(e, "next"), retry }
+        if refusal.code.is_empty() { return .Err("the receipt's `error` has no code") }
+        return .Ok(cmd.Receipt.new(command, .Refused { refusal }, move stamp))
+    }
+    let given = cmd.Bag.new()
+    if v.get_view("given") is .Some(g) {
+        if g is .Object { keys, values } {
+            for i in 0..keys.len() { given.set(keys[i], json_given(values[i])) }
+        }
+    }
+    let items = json_texts(v, "not_checked")
+    let because = json_text(v, "all_checked_because")
+    if items.is_empty() && because.is_empty() {
+        return .Err("the receipt leaves `not_checked` empty and does not say why")
+    }
+    let done = cmd.Done { changed: [], proof: [], not_checked: cmd.Unchecked { items, because }, result: "", page: json_text(v, "result_text"), next: [] }
+    if v.get_view("changed") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(c) {
+                done.changed.push(cmd.Change { thing: json_text(c, "thing"), from: json_whole(c, "from"), to: json_whole(c, "to") })
+            }
+        }
+    }
+    if v.get_view("proof") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(p) {
+                done.proof.push(cmd.Proof { kind: json_text(p, "kind"), path: json_text(p, "path"), hash: json_text(p, "hash") })
+            }
+        }
+    }
+    if v.get_view("result") is .Some(r) { done.result = r.encode() }
+    .Ok(cmd.Receipt.new(command, .Done { given, done, next: json_texts(v, "next") }, move stamp))
+}

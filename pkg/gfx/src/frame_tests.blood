@@ -1,0 +1,711 @@
+/// Tests of the deferred path that draw on a real chip through `Frames.Bgpu`, off screen. On a machine with no adapter
+/// each fails and names it; none is skipped.
+namespace gfx
+
+/// Sizes small enough for a test, and a second set whose rows need filling up and whose shape is another.
+fn small() -> Sizes { Sizes { inner: Size { width: 320, height: 208 }, output: Size { width: 640, height: 416 }, fog: [40, 26, 32], shadow_dots: 512, points: 60000, corners: 200000, images: 2, image_dots: 64, solids: 16, things: 64, materials: 16, lamps: 160 } }
+fn other() -> Sizes { Sizes { inner: Size { width: 250, height: 300 }, output: Size { width: 250, height: 300 }, fog: [32, 24, 24], shadows: 2, shadow_dots: 256, points: 60000, corners: 200000, images: 2, image_dots: 64, solids: 16, things: 64, materials: 16, lamps: 160 } }
+
+/// Two halves of a half float each, from four bytes.
+fn half(bytes: [u8], at: u64) -> f32 {
+    let b = bytes[at].to_u32() | bytes[at + 1].to_u32() << 8
+    let (sign, e, m) = (if b & 0x8000 != 0 { -1.0f32 } else { 1.0 }, (b >> 10) & 31, (b & 0x3FF).to_f32())
+    if e == 0 { return sign * m / 16777216.0 }
+    sign * f32.from_bits((e + 112) << 23) * (1.0 + m / 1024.0)
+}
+
+/// A ball, a box and a ground, a camera that moves and a box that moves and turns.
+struct Bench { ball: SolidId, box: SolidId, ground: SolidId }
+fn Bench.new() -> Bench needs { Frames } fails { GpuError } {
+    Bench { ball: Frames.add_solid(Solid.ball(1.0))?, box: Frames.add_solid(Solid.box(v3(1.0, 1.0, 1.0), 2))?, ground: Frames.add_solid(Solid.sheet(20, 20, [40.0, 40.0], { (u: f32, v: f32) -> V3 => v3(u * 40.0 - 20.0, 0.0, 20.0 - v * 40.0) }))? }
+}
+
+fn bare(b: Bench) -> Frame {
+    let camera = Camera { eye: v3(1.0, 3.0, 9.0), target: v3(0.0, 1.0, 0.0), near: 0.1, far: 60.0 }
+    Frame {
+        camera, camera_before: camera
+        things: [
+            Thing.still(b.ground, 0, Place { position: v3(0.0, 0.0, 0.0) })
+            Thing.still(b.ball, 1, Place { position: v3(-2.0, 1.0, 0.0) })
+            Thing.still(b.box, 2, Place { position: v3(2.0, 1.2, -1.0), scale: v3(1.0, 1.2, 0.5) })
+        ]
+        materials: [Material { base: rgb(0.4, 0.4, 0.4), rough: 0.9 }, Material { base: rgb(0.7, 0.2, 0.1), rough: 0.5 }, Material { base: rgb(0.2, 0.4, 0.7), rough: 0.6 }]
+        lamps: [Lamp { id: 1, position: v3(0.0, 5.0, 3.0), colour: rgb(60.0, 55.0, 50.0), radius: 20.0 }]
+        ambient: Ambient { from_above: rgb(0.3, 0.3, 0.35), from_below: rgb(0.1, 0.1, 0.1) }
+        sky: rgb(0.02, 0.03, 0.05)
+        parts: Parts { fog: false, reflections: false, shadows: false, transparents: false }
+    }
+}
+
+test "a dot's motion is where its place was on the picture before, for a camera that moves and a thing that moves and turns" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How {}) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        let _ = Frames.draw(f)?
+        // The camera went to the side and turned; the box was elsewhere, turned otherwise.
+        f.camera_before = Camera { eye: v3(0.8, 3.1, 9.2), target: v3(0.1, 1.1, 0.0), near: 0.1, far: 60.0 }
+        f.things[2].now.rotation = Quat.about(v3(0.0, 1.0, 0.3), 0.5)
+        f.things[2].before = Place { position: v3(1.7, 1.3, -1.1), rotation: Quat.about(v3(0.0, 1.0, 0.3), 0.35), scale: v3(1.0, 1.2, 0.5) }
+        let _ = Frames.draw(f)?
+        let motion = Frames.read(.Motion)?
+        let depth = Frames.read(.Depth)?
+        let size = sizes.inner
+        let lens = f.camera.lens(size)
+        let (looked, moved, ground, sky, far): (u32, u32, u32, u32, u32) = (0, 0, 0, 0, 0)
+        for y in 0..size.height / 7 { for x in 0..size.width / 7 {
+            let (px, py) = (x * 7 + 3, y * 7 + 3)
+            let at = (py.to_u64() * size.width.to_u64() + px.to_u64()) * 4
+            let seen = [half(motion, at) * size.width.to_f32(), half(motion, at + 2) * size.height.to_f32()]
+            let d = number(depth, at)
+            let through = lens.through(size, px.to_f32() + 0.5, py.to_f32() + 0.5)
+            // The same place twice: where the depth picture says it is now, and where it was, put on the picture by the
+            // other path's camera, which shares no shader and no matrix with this one.
+            let place = f.camera.eye.add(through.scale(if d > 0.0 { f.camera.near / d } else { 100000.0 }))
+            let was = place
+            let box = f.things[2]
+            let local = box.now.rotation.back().turn(place.sub(box.now.position))
+            let inside = std.f32.abs(local.x) < 1.02 && std.f32.abs(local.y) < 1.22 && std.f32.abs(local.z) < 0.52
+            // At the box's rim a dot's middle may be either's.
+            let rim = !inside && std.f32.abs(local.x) < 1.2 && std.f32.abs(local.y) < 1.4 && std.f32.abs(local.z) < 0.7
+            if d > 0.0 && rim { continue }
+            if d > 0.0 && inside { was = box.before.position.add(box.before.rotation.turn(local)) }
+            let .Some(then) = f.camera_before.project(size, was) else { continue }
+            let want = [then.x - px.to_f32() - 0.5, then.y - py.to_f32() - 0.5]
+            if std.f32.abs(seen[0] - want[0]) > 0.06 || std.f32.abs(seen[1] - want[1]) > 0.06 { std.test.fail_msg("dot $px,$py of ${size.width}x${size.height} moved ${seen[0]}, ${seen[1]} and should have ${want[0]}, ${want[1]}") }
+            looked += 1
+            if d <= 0.0 { sky += 1 } else if inside { moved += 1 } else { ground += 1 }
+            if std.f32.abs(want[0]) + std.f32.abs(want[1]) > 0.5 { far += 1 }
+        } }
+        // Enough of each was looked at, and most of it did move: a picture of zeros would not pass.
+        assert looked > 500 && moved > 15 && ground > 200 && sky > 50 && far * 10 > looked * 9
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+/// Red, green and blue of a dot of the `Light` picture.
+fn light_at(light: [u8], size: Size, x: u32, y: u32) -> [f32; 3] {
+    let at = (y.to_u64() * size.width.to_u64() + x.to_u64()) * 8
+    [half(light, at), half(light, at + 2), half(light, at + 4)]
+}
+
+/// Smith's lambda.
+fn half_hidden(c: f32, a2: f32) -> f32 { 0.0 - 0.5 + 0.5 * std.f32.sqrt(1.0 + a2 * (1.0 - c * c) / (c * c)) }
+
+/// The light one lamp makes a surface send to the eye, by the textbook: Lambert, and GGX with Smith's shadowing and Schlick's
+/// Fresnel, each written out in full. The shader has the same rule in another form.
+fn by_hand(l: Lamp, p: V3, n: V3, eye: V3, m: Material) -> [f32; 3] {
+    let to = l.position.sub(p)
+    let d = to.length()
+    if d >= l.radius { return [0.0, 0.0, 0.0] }
+    let (way, v) = (to.unit(), eye.sub(p).unit())
+    let (nl, nv) = (n.dot(way), n.dot(v))
+    if nl <= 0.0 || nv <= 0.0 { return [0.0, 0.0, 0.0] }
+    let part = d / l.radius
+    let edge = 1.0 - part * part * part * part
+    let falls = edge * edge / (d * d)
+    if l.kind is .Cone { towards, inner, outer } {
+        let (_, c) = core.maths.sin_cos(outer)
+        let (_, full) = core.maths.sin_cos(inner)
+        let k = std.f32.clamp((way.scale(-1.0).dot(towards.unit()) - c) / (full - c), 0.0, 1.0)
+        falls = falls * k * k * (3.0 - 2.0 * k)
+    }
+    let h = v.add(way).unit()
+    let (nh, vh, a) = (n.dot(h), v.dot(h), m.rough * m.rough)
+    let a2 = a * a
+    let spread = a2 / (core.maths.PI * (nh * nh * (a2 - 1.0) + 1.0) * (nh * nh * (a2 - 1.0) + 1.0))
+    let hides = 1.0 / (1.0 + half_hidden(nl, a2) + half_hidden(nv, a2))
+    let left = 1.0 - vh
+    let grows = left * left * left * left * left
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0u64..3 {
+        let (base, colour) = ([m.base.r, m.base.g, m.base.b][i], [l.colour.r, l.colour.g, l.colour.b][i])
+        let f0 = 0.04 * (1.0 - m.metal) + base * m.metal
+        let f = f0 + (1.0 - f0) * grows
+        out[i] = ((1.0 - f) * (1.0 - m.metal) * base / core.maths.PI + spread * hides * f / (4.0 * nl * nv)) * nl * colour * falls
+    }
+    out
+}
+
+test "every dot has the light that all lamps in reach give it, added one after another on the processor" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let f = bare(Bench.new()?)
+        f.ambient = Ambient { from_above: rgb(0.0, 0.0, 0.0), from_below: rgb(0.0, 0.0, 0.0) }
+        f.materials[0] = Material { base: rgb(0.6, 0.3, 0.1), rough: 0.45, metal: 0.3 }
+        f.lamps.clear()
+        // Ninety lamps strewn over the ground, more than two of a cluster's four words hold, and every fifth a cone.
+        for i in 0u32..90 {
+            let (a, b, c) = (halton(i + 1, 2), halton(i + 1, 3), halton(i + 1, 5))
+            let kind: LampKind = if i % 5 == 0 { .Cone { towards: v3(b - 0.5, -1.0, c - 0.5), inner: 0.3, outer: 0.8 } } else { .Round }
+            f.lamps.push(Lamp { id: i + 1, position: v3(a * 24.0 - 12.0, 0.4 + c * 2.5, b * 26.0 - 18.0), colour: rgb(1.0 + a * 6.0, 1.0 + b * 6.0, 1.0 + c * 6.0), radius: 1.5 + b * 4.5, kind })
+        }
+        let drew = Frames.draw(f)?
+        assert drew.packs.lamps_left_out == 0 && drew.packs.lamps > 64
+        let (light, depth) = (Frames.read(.Light)?, Frames.read(.Depth)?)
+        let size = sizes.inner
+        let lens = f.camera.lens(size)
+        let (looked, lit): (u32, u32) = (0, 0)
+        for y in 0..size.height / 5 { for x in 0..size.width / 5 {
+            let (px, py) = (x * 5 + 2, y * 5 + 2)
+            let d = number(depth, (py.to_u64() * size.width.to_u64() + px.to_u64()) * 4)
+            if d <= 0.0 { continue }
+            let p = f.camera.eye.add(lens.through(size, px.to_f32() + 0.5, py.to_f32() + 0.5).scale(f.camera.near / d))
+            if std.f32.abs(p.y) > 0.002 { continue }
+            let want: [f32; 3] = [0.0; 3]
+            for l in f.lamps {
+                let one = by_hand(l, p, v3(0.0, 1.0, 0.0), f.camera.eye, f.materials[0])
+                for i in 0u64..3 { want[i] += one[i] }
+            }
+            let seen = light_at(light, size, px, py)
+            for i in 0u64..3 { if std.f32.abs(seen[i] - want[i]) > 0.004 + want[i] * 0.03 { std.test.fail_msg("dot $px,$py of ${size.width}x${size.height}, part $i of its colour: light ${seen[i]}, by hand ${want[i]}") } }
+            looked += 1
+            if want[0] > 0.05 { lit += 1 }
+        } }
+        assert looked > 400 && lit > 200
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "what glows is as bright as its material says, and the screen shows it by the tone map's curve and the exposure" {
+    provide { std.Unsafe } { for sizes in [Sizes { materials: 300, ..small() }, Sizes { materials: 300, ..other() }] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        f.ambient = Ambient { from_above: rgb(0.0, 0.0, 0.0), from_below: rgb(0.0, 0.0, 0.0) }
+        f.lamps.clear()
+        // The number of its material is more than one byte holds.
+        while f.materials.len() < 290 { f.materials.push(Material { base: rgb(0.0, 0.0, 0.0) }) }
+        f.materials.push(Material { base: rgb(0.0, 0.0, 0.0), glow: rgb(0.1, 0.4, 1.5) })
+        f.things = [Thing.still(b.box, 290, Place { position: v3(0.0, 1.0, 0.0), scale: v3(1.5, 1.5, 1.5) })]
+        for exposure in [1.0f32, 0.5] {
+            f.camera.exposure = exposure
+            let _ = Frames.draw(f)?
+            let seen = light_at(Frames.read(.Light)?, sizes.inner, sizes.inner.width / 2, sizes.inner.height / 2)
+            let shown = Frames.read(.Shown)?
+            let at = (sizes.output.height.to_u64() / 2 * sizes.output.width.to_u64() + sizes.output.width.to_u64() / 2) * 4
+            for i in 0u64..3 {
+                let glow = [0.1f32, 0.4, 1.5][i]
+                assert std.f32.abs(seen[i] - glow) < 0.002
+                let c = glow * exposure
+                let bright = std.f32.clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0)
+                let byte = if bright <= 0.0031308 { bright * 12.92 * 255.0 } else { (1.055 * std.f32.pow(bright, 1.0 / 2.4) - 0.055) * 255.0 }
+                let got = shown[at + i].to_f32()
+                if std.f32.abs(got - byte) > 2.0 { std.test.fail_msg("part $i at exposure $exposure is $got on the screen and by the curve $byte") }
+            }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+/// Every pass has something to do in it.
+fn everything(b: Bench) -> Frame {
+    let f = bare(b)
+    f.things.push(Thing.still(b.ball, 3, Place { position: v3(0.0, 1.0, 3.0) }))
+    f.materials.push(Material { base: rgb(0.8, 0.9, 0.9), rough: 0.1, clear: 0.9 })
+    f.lamps.push(Lamp { id: 2, position: v3(2.0, 5.0, 0.0), colour: rgb(40.0, 40.0, 40.0), radius: 15.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.3, outer: 0.6 }, shadow: .Wanted(1) })
+    f.fog = Fog { density: 0.02 }
+    f.pools = [Pool { look: .Drops, within: .AroundCamera { half: v3(5.0, 5.0, 5.0) }, count: 100, velocity: v3(0.0, -8.0, 0.0), size: 0.01 }]
+    f.parts = Parts {}
+    f
+}
+
+test "every pipeline is made before the first frame and none after it, whatever a frame has in it" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let f = everything(b)
+        for bits in 0u32..16 {
+            f.parts = Parts { shadows: bits & 1 != 0, fog: bits & 2 != 0, reflections: bits & 4 != 0, transparents: bits & 8 != 0 }
+            let drew = Frames.draw(f)?
+            assert drew.pipelines.to_u64() == PIPELINES.len()
+            assert (drew.particles > 0) == (bits & 8 != 0) && (drew.packs.held > 0) == (bits & 1 != 0)
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// What bgpu asks for by itself in a frame, on Metal with the upscale: about 90 times, and once in a while a few more (Apple M3,
+/// bgpu v0.1.3, Blood 0.0.25); fewer on Vulkan. Our own part is none (frame_pure_tests.blood).
+@budget(max_heap_allocs: 130)
+priv fn drawn_warm(f: Frame) -> Drew needs { Frames } fails { GpuError } { Frames.draw(f)? }
+
+test "a warm frame asks for memory only as often as bgpu does by itself" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let f = everything(b)
+        for _ in 0u32..12 { let _ = Frames.draw(f)? }
+        assert drawn_warm(f)?.packs.things == 4
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "what comes after a cut is the same whatever came before it" {
+    provide { std.Unsafe } { try { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How {}) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        f.lamps.push(Lamp { id: 2, position: v3(2.0, 5.0, 0.0), colour: rgb(60.0, 60.0, 60.0), radius: 15.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.3, outer: 0.6 }, shadow: .Wanted(1) })
+        f.materials[0].rough = 0.1
+        f.fog = Fog { density: 0.03 }
+        f.parts = Parts {}
+        let seen: Vec<(Vec<u8>, Vec<u8>)> = []
+        // Five frames of a camera that walks, after nothing; then after seven others, of another place, the same five.
+        for turn in 0u32..2 {
+            for i in 0u32..5 {
+                f.cut = i == 0
+                f.camera_before = Camera { eye: v3(1.0 + i.to_f32() * 0.05, 3.0, 9.0), ..f.camera }
+                f.camera = Camera { eye: v3(1.05 + i.to_f32() * 0.05, 3.0, 9.0), ..f.camera }
+                let _ = Frames.draw(f)?
+            }
+            seen.push((Frames.read(.Light)?, Frames.read(.Shown)?))
+            f.cut = false
+            f.camera.eye = v3(-6.0, 2.0, 5.0)
+            for _ in 0u32..7 { let _ = Frames.draw(f)? }
+        }
+        let (light, shown) = (bytes_apart(seen[0].0, seen[1].0), bytes_apart(seen[0].1, seen[1].1))
+        if light > 0 || shown > 0 { std.test.fail_msg("$light bytes of the light and $shown of what is shown are not what they were") }
+    } } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+/// How many bytes of two pictures are not the same.
+fn bytes_apart(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() { if a[i] != b[i] { n += 1 } }
+    n
+}
+
+test "a timed frame says what each part that ran took, and says of a part that did not run that it did not" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { timed: true, plain: true }) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        f.lamps.push(Lamp { id: 2, position: v3(2.0, 5.0, 0.0), colour: rgb(40.0, 40.0, 40.0), radius: 15.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.3, outer: 0.6 }, shadow: .Wanted(1) })
+        f.fog = Fog { density: 0.02 }
+        for all in [false, true, false] {
+            f.parts = Parts { shadows: all, fog: all, reflections: all, transparents: false }
+            f.cut = true
+            let _ = Frames.draw(f)?
+            let t = Frames.times()
+            assert t.chip > 0.0 && t.chip < 60000.0
+            for i in 0..PASSES.len() {
+                let ran = match PASSES[i] { "clusters" | "gbuffer" | "lighting" | "tone map" => true, "shadow maps" | "fog fill" | "fog sum" | "reflections" => all, _ => false }
+                // A part can be over within one step of the chip's clock, and none takes longer than the whole.
+                if ran { assert t.passes[i] >= 0.0 && t.passes[i] <= t.chip * 1.001 } else { assert t.passes[i] == -1.0 }
+            }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "no shader throws a dot away: it would cost the chip its early depth test" {
+    for text in [GLOBALS_WGSL, FULL_WGSL, CLUSTERS_WGSL, MESH_WGSL, CAST_WGSL, SURFACE_WGSL, GBUFFER_WGSL, LIGHT_WGSL, LIGHTING_WGSL, FOG_FILL_WGSL, FOG_SUM_WGSL, MIRROR_WGSL, OVER_WGSL, CLEAR_WGSL, PARTICLES_WGSL, FRAME_TONEMAP_WGSL] {
+        assert !text.contains("discard")
+    }
+}
+
+fn dark() -> Ambient { Ambient { from_above: rgb(0.0, 0.0, 0.0), from_below: rgb(0.0, 0.0, 0.0) } }
+
+/// Where each dot's surface is in the world. The sky is far below everything.
+fn places(depth: [u8], f: Frame, size: Size) -> Vec<V3> {
+    let lens = f.camera.lens(size)
+    let out: Vec<V3> = Vec.with_capacity(size.dots())
+    for y in 0..size.height { for x in 0..size.width {
+        let d = number(depth, out.len() * 4)
+        out.push(if d > 0.0 { f.camera.eye.add(lens.through(size, x.to_f32() + 0.5, y.to_f32() + 0.5).scale(f.camera.near / d)) } else { v3(0.0, -1000.0, 0.0) })
+    } }
+    out
+}
+
+/// A ground, a ball over it, and one cone that looks straight down on both from six metres.
+fn under_a_cone(b: Bench, ball: V3, shadow: Shadow) -> Frame {
+    let f = bare(b)
+    f.ambient = dark()
+    f.materials[1].rough = 0.8
+    f.things = [Thing.still(b.ground, 0, Place { position: v3(0.0, 0.0, 0.0) }), Thing.still(b.ball, 1, Place { position: ball, scale: v3(0.6, 0.6, 0.6) })]
+    f.lamps = [Lamp { id: 9, position: v3(0.0, 6.0, 0.0), colour: rgb(90.0, 90.0, 90.0), radius: 15.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.5, outer: 0.7 }, shadow }]
+    f.parts.shadows = true
+    f
+}
+
+/// Holds a picture against the same one with nothing in shadow: dark behind the ball, and everywhere else the same.
+fn only_behind_the_ball_is_dark(on: [u8], off: [u8], at: [V3], size: Size, centre: f32) needs { std.test.Asserts } {
+    let (behind, beside, top): (u32, u32, u32) = (0, 0, 0)
+    for i in 0..at.len() {
+        let p = at[i]
+        let (a, b) = (half(on, i * 8), half(off, i * 8))
+        let from = std.f32.sqrt((p.x - centre) * (p.x - centre) + p.z * p.z)
+        if std.f32.abs(p.y) < 0.002 && b > 0.02 {
+            if from < 0.55 {
+                if a > b * 0.02 { std.test.fail_msg("$p is behind the ball and has $a of $b") }
+                behind += 1
+            } else if from > 1.4 {
+                if std.f32.abs(a - b) > b * 0.02 + 0.001 { std.test.fail_msg("$p is in the open and has $a of $b") }
+                beside += 1
+            }
+        } else if p.y > 1.8 && b > 0.02 {
+            if std.f32.abs(a - b) > b * 0.03 + 0.001 { std.test.fail_msg("$p on the ball's lit side has $a of $b") }
+            top += 1
+        }
+    }
+    assert behind > 40 && beside > 1000 && top > 40
+}
+
+test "what stands in a cone is dark behind it and nowhere else, and its shadow goes with it" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        for (ball, centre) in [(v3(0.0, 1.5, 0.0), 0.0f32), (v3(1.0, 1.5, 0.0), 1.333)] {
+            let open = under_a_cone(b, ball, .Never)
+            open.cut = true
+            let _ = Frames.draw(open)?
+            let off = Frames.read(.Light)?
+            let f = under_a_cone(b, ball, .Wanted(1))
+            // First with the ball somewhere else: the map is there already when the ball moves, and has to be drawn anew.
+            // After that it is kept, and must still be right.
+            let _ = Frames.draw(under_a_cone(b, v3(-1.0, 1.0, 0.5), .Wanted(1)))?
+            for i in 0u32..13 { assert Frames.draw(f)?.packs.redrawn == if i == 0 { 1u32 } else { 0 } }
+            only_behind_the_ball_is_dark(Frames.read(.Light)?, off, places(Frames.read(.Depth)?, f, sizes.inner), sizes.inner, centre)
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "a surface that a lamp only grazes throws no shadow on itself" {
+    provide { std.Unsafe } { try { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        // A slab that stands almost along the light, its face to the camera, by how far it leans back in radians.
+        for lean in [0.06f32, 0.12, 0.25, 0.6] {
+            let slab = Place { position: v3(0.3, 1.6, 0.0), rotation: Quat.about(v3(0.0, 1.0, 0.0), 0.3).then(Quat.about(v3(1.0, 0.0, 0.0), 0.0 - lean)), scale: v3(1.2, 1.2, 0.1) }
+            let seen: Vec<Vec<u8>> = []
+            for shadow in [Shadow.Never, Shadow.Wanted(1)] {
+                let f = under_a_cone(b, v3(0.0, 1.5, 0.0), shadow)
+                f.things[1] = Thing.still(b.box, 2, slab)
+                f.cut = true
+                let _ = Frames.draw(f)?
+                seen.push(Frames.read(.Light)?)
+            }
+            let at = places(Frames.read(.Depth)?, under_a_cone(b, v3(0.0, 1.5, 0.0), .Never), sizes.inner)
+            let looked: u32 = 0
+            for i in 0..at.len() {
+                let local = slab.rotation.back().turn(at[i].sub(slab.position))
+                if std.f32.abs(local.z - 0.1) > 0.004 || std.f32.abs(local.x) > 1.12 || std.f32.abs(local.y) > 1.12 { continue }
+                let (on, off) = (half(seen[1], i * 8), half(seen[0], i * 8))
+                if off < 0.004 { continue }
+                if on < off * 0.97 { std.test.fail_msg("leaning $lean the slab has $on of $off at $local") }
+                looked += 1
+            }
+            if looked < 400 { std.test.fail_msg("leaning $lean only $looked dots of the slab were lit") }
+        }
+    } } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a shadow comes over ten frames" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        let _ = Frames.draw(under_a_cone(b, v3(0.0, 1.5, 0.0), .Never))?
+        let f = under_a_cone(b, v3(0.0, 1.5, 0.0), .Wanted(1))
+        let full = seen_at(f, small().inner, v3(0.0, 0.0, 0.2))?[0]
+        let last = full
+        for i in 1u32..11 {
+            let _ = Frames.draw(f)?
+            let now = seen_at(f, small().inner, v3(0.0, 0.0, 0.2))?[0]
+            assert now < last
+            if i == 5 { assert now > full * 0.3 && now < full * 0.7 }
+            last = now
+        }
+        assert last < full * 0.02
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "with no map a cone's light ends at the first wall along its axis" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = under_a_cone(b, v3(0.0, 1.5, 0.0), .Never)
+        let _ = Frames.draw(f)?
+        let free = Frames.read(.Light)?
+        // The ball's top is 3.9 metres below the lamp.
+        f.lamps[0].reach = 3.9
+        let _ = Frames.draw(f)?
+        let held = Frames.read(.Light)?
+        let at = places(Frames.read(.Depth)?, f, small().inner)
+        let (ground, top): (u32, u32) = (0, 0)
+        for i in 0..at.len() {
+            let (a, b) = (half(held, i * 8), half(free, i * 8))
+            if b < 0.02 { continue }
+            if std.f32.abs(at[i].y) < 0.002 {
+                assert a == 0.0
+                ground += 1
+            }
+            if at[i].y > 1.95 {
+                assert std.f32.abs(a - b) < b * 0.01
+                top += 1
+            }
+        }
+        assert ground > 1000 && top > 10
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// A wall of light ten metres ahead that fills the picture, and nothing else but air.
+fn walled(b: Bench, ahead: f32) -> Frame {
+    let f = bare(b)
+    f.camera = Camera { eye: v3(0.0, 1.0, 0.0), target: v3(0.0, 1.0, -1.0), near: 0.1, far: 60.0 }
+    f.camera_before = f.camera
+    f.lamps.clear()
+    f.materials.push(Material { base: rgb(0.0, 0.0, 0.0), glow: rgb(1.0, 1.0, 1.0) })
+    f.things = [Thing.still(b.box, 3, Place { position: v3(0.0, 1.0, 0.0 - ahead - 0.5), scale: v3(30.0, 30.0, 0.5) })]
+    f.ambient = Ambient { from_above: rgb(0.0, 0.0, 0.4), from_below: rgb(0.0, 0.0, 0.4) }
+    f.fog = Fog { density: 0.1, colour: rgb(1.0, 1.0, 0.5) }
+    f.parts.fog = true
+    f
+}
+
+test "fog takes of the light what its density and the way's length say, and gives what it throws on" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let size = sizes.inner
+        for ahead in [2.0f32, 10.0, 31.0] {
+            let f = walled(b, ahead)
+            let _ = Frames.draw(f)?
+            let light = Frames.read(.Light)?
+            let lens = f.camera.lens(size)
+            for y in 0..size.height / 20 { for x in 0..size.width / 20 {
+                let (px, py) = (x * 20 + 10, y * 20 + 10)
+                let way = lens.through(size, px.to_f32() + 0.5, py.to_f32() + 0.5).length() * ahead
+                let kept = std.f32.exp(way * -0.1)
+                let seen = light_at(light, size, px, py)
+                // The wall itself is black but for its glow, so its own mirroring of the blue around it is all it adds there.
+                if std.f32.abs(seen[0] - kept) > 0.02 { std.test.fail_msg("through $way metres came ${seen[0]} and should have come $kept") }
+                let blue = kept + 0.2 * (1.0 - kept)
+                if std.f32.abs(seen[2] - blue) > 0.035 { std.test.fail_msg("after $way metres the blue is ${seen[2]} and should be $blue") }
+            } }
+        }
+        // Thicker near the ground: along a level way half a metre up it is the same all the way.
+        let low = walled(b, 10.0)
+        low.fog = Fog { low_density: 0.2, low_from: 0.5, low_height: 1.0 }
+        low.cut = true
+        let _ = Frames.draw(low)?
+        low.cut = false
+        for _ in 0..40 { let _ = Frames.draw(low)? }
+        let level = light_at(Frames.read(.Light)?, size, size.width / 2, size.height / 2)[0]
+        assert std.f32.abs(level - std.f32.exp(-2.0 * std.f32.exp(-0.5))) < 0.02
+        // A box of it four metres deep, somewhere before the wall.
+        let boxed = walled(b, 10.0)
+        boxed.fog = Fog { boxes: [FogBox { centre: v3(0.0, 1.0, -6.0), half: v3(30.0, 30.0, 2.0), density: 0.25, edge: 0.01 }] }
+        boxed.cut = true
+        let _ = Frames.draw(boxed)?
+        boxed.cut = false
+        for _ in 0..40 { let _ = Frames.draw(boxed)? }
+        let through = light_at(Frames.read(.Light)?, size, size.width / 2, size.height / 2)[0]
+        assert std.f32.abs(through - std.f32.exp(-1.0)) < 0.05
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "a cone lights the air, a ball in it keeps the air behind it dark, and so does a reach when there is no map" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        f.ambient = dark()
+        f.sky = rgb(0.0, 0.0, 0.0)
+        f.camera = Camera { eye: v3(0.0, 3.0, 4.0), target: v3(0.0, 3.0, -6.0), near: 0.1, far: 60.0 }
+        f.camera_before = f.camera
+        f.materials[1].base = rgb(0.0, 0.0, 0.0)
+        f.things = [Thing.still(b.ball, 1, Place { position: v3(0.0, 3.0, -6.0), scale: v3(1.2, 1.2, 1.2) })]
+        f.fog = Fog { density: 0.03 }
+        f.parts.fog = true
+        f.parts.shadows = true
+        let cone = Lamp { id: 4, position: v3(0.0, 6.0, -6.0), colour: rgb(200.0, 200.0, 200.0), radius: 12.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.4, outer: 0.5 } }
+        let shaded = cone
+        shaded.shadow = .Wanted(1)
+        let short = cone
+        short.reach = 1.8
+        let above: [f32; 3] = [0.0; 3]
+        let below: [f32; 3] = [0.0; 3]
+        for i in 0u64..3 {
+            f.lamps = [[cone, shaded, short][i]]
+            f.cut = true
+            let _ = Frames.draw(f)?
+            f.cut = false
+            // The blend evens out where in its cell each frame looks.
+            for _ in 0..40 { let _ = Frames.draw(f)? }
+            let light = Frames.read(.Light)?
+            let (.Some(up), .Some(down)) = (f.camera.project(sizes.inner, v3(0.0, 4.8, -6.0)), f.camera.project(sizes.inner, v3(0.0, 1.2, -6.0))) else { assert false; return }
+            above[i] = light_at(light, sizes.inner, up.x.to_u32(), up.y.to_u32())[0]
+            below[i] = light_at(light, sizes.inner, down.x.to_u32(), down.y.to_u32())[0]
+        }
+        assert above[0] > 0.02 && below[0] > 0.02
+        assert std.f32.abs(above[1] - above[0]) < above[0] * 0.15 && std.f32.abs(above[2] - above[0]) < above[0] * 0.15
+        assert below[1] < below[0] * 0.5
+        assert below[2] < below[0] * 0.1
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+fn ahead_from(x: f32) -> Camera { Camera { eye: v3(x, 1.0, 0.0), target: v3(x, 1.0, -1.0), near: 0.1, far: 60.0 } }
+
+test "fog stays where it is in the world while the camera goes by" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let f = bare(Bench.new()?)
+        f.lamps.clear()
+        f.things.clear()
+        f.sky = rgb(0.0, 0.0, 0.0)
+        f.fog = Fog { boxes: [FogBox { centre: v3(0.0, 1.0, -6.0), half: v3(1.0, 6.0, 1.0), density: 0.5, edge: 0.3 }] }
+        f.parts.fog = true
+        for i in 0u32..30 {
+            f.camera_before = ahead_from(i.to_f32() * 0.08 - 2.48)
+            f.camera = ahead_from(i.to_f32() * 0.08 - 2.4)
+            let _ = Frames.draw(f)?
+        }
+        let .Some(there) = f.camera.project(small().inner, v3(0.0, 1.0, -6.0)) else { assert false; return }
+        // The middle of the bright band, in dots from the left.
+        let light = Frames.read(.Light)?
+        let (sum, by): (f32, f32) = (0.0, 0.0)
+        for x in 0u32..320 {
+            let b = light_at(light, small().inner, x, 104)[0]
+            sum += b
+            by += b * (x.to_f32() + 0.5)
+        }
+        let seen = by / sum
+        if std.f32.abs(seen - there.x) > 3.0 { std.test.fail_msg("the fog is seen at $seen and stands at ${there.x}") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a smooth floor mirrors what stands on it, where the camera was or is, and a rough one does not" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        f.lamps.clear()
+        f.ambient = Ambient { from_above: rgb(0.0, 0.2, 0.0), from_below: rgb(0.0, 0.2, 0.0) }
+        f.materials = [Material { base: rgb(1.0, 1.0, 1.0), rough: 0.05, metal: 1.0 }, Material { base: rgb(0.0, 0.0, 0.0), glow: rgb(2.0, 0.0, 0.0) }]
+        f.things = [Thing.still(b.ground, 0, Place { position: v3(0.0, 0.0, 0.0) }), Thing.still(b.box, 1, Place { position: v3(0.0, 1.5, -2.0), scale: v3(0.5, 0.5, 0.5) })]
+        f.parts.reflections = true
+        // What a mirror shows is what stands as far under it as the thing stands over it.
+        let (under, by_it) = (v3(0.0, -1.5, -1.5), v3(2.5, -1.5, -1.5))
+        let _ = Frames.draw(f)?
+        let _ = Frames.draw(f)?
+        assert seen_at(f, sizes.inner, under)?[0] > 1.6
+        let beside = seen_at(f, sizes.inner, by_it)?
+        assert beside[0] < 0.02 && beside[1] > 0.15
+        // The colour comes from the frame before's picture, in which the thing was elsewhere.
+        let step = v3(1.2, 0.0, 0.0)
+        f.camera = Camera { eye: f.camera.eye.add(step), target: f.camera.target.add(step), ..f.camera }
+        let _ = Frames.draw(f)?
+        assert seen_at(f, sizes.inner, under)?[0] > 1.6
+        f.camera_before = f.camera
+        f.materials[0].rough = 0.8
+        let _ = Frames.draw(f)?
+        assert seen_at(f, sizes.inner, under)?[0] < 0.02
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+/// The wall of light of `walled` with no fog, a pane of glass before it, and before that a ball that glows blue.
+fn glazed(b: Bench) -> Frame {
+    let f = walled(b, 6.0)
+    f.ambient = dark()
+    f.parts.fog = false
+    f.parts.transparents = true
+    f.materials.push(Material { base: rgb(0.5, 1.0, 1.0), rough: 0.05, clear: 1.0 })
+    f.materials.push(Material { base: rgb(0.0, 0.0, 0.0), glow: rgb(0.0, 0.0, 1.0) })
+    f.things.push(Thing.still(b.box, 4, Place { position: v3(0.0, 1.0, -4.0), scale: v3(1.0, 1.0, 0.02) }))
+    f.things.push(Thing.still(b.ball, 5, Place { position: v3(0.6, 1.0, -3.0), scale: v3(0.2, 0.2, 0.2) }))
+    f
+}
+fn seen_at(f: Frame, size: Size, p: V3) -> [f32; 3] needs { Frames } fails { GpuError } {
+    let .Some(s) = f.camera.project(size, p) else { fail GpuError { why: "$p is behind the camera" } }
+    light_at(Frames.read(.Light)?, size, s.x.to_u32(), s.y.to_u32())
+}
+
+fn all_green(size: Size) -> f32 needs { Frames } fails { GpuError } {
+    let light = Frames.read(.Light)?
+    let all: f32 = 0.0
+    for i in 0..size.dots() { all += half(light, i * 8 + 2) }
+    all
+}
+
+test "glass tints what is behind it and nothing before it, and particles are hidden behind it and seen before it" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let f = glazed(b)
+        let _ = Frames.draw(f)?
+        let (glass, ball, wall) = (seen_at(f, sizes.inner, v3(-0.4, 1.0, -4.0))?, seen_at(f, sizes.inner, v3(0.6, 1.0, -2.8))?, seen_at(f, sizes.inner, v3(1.4, 1.0, -4.0))?)
+        // Four hundredths are thrown back at each look through.
+        assert glass[0] > 0.45 && glass[0] < 0.5 && glass[1] > 0.92 && glass[1] < 0.98
+        assert ball[0] == 0.0 && ball[2] > 0.99 && wall[0] > 0.99
+        // Puffs that hide much and give no light: what they stand before gets darker.
+        let clean = all_green(sizes.inner)?
+        for (z, hidden) in [(-3.4f32, false), (-5.0, true), (-7.5, true)] {
+            f.pools = [Pool { look: .Puffs, within: .In { centre: v3(-0.4, 1.0, z), half: v3(0.1, 0.1, 0.1) }, count: 30, size: 0.25, life: 2.0, opacity: 0.4 }]
+            let _ = Frames.draw(f)?
+            let with = all_green(sizes.inner)?
+            if hidden { assert with == clean } else { assert with < clean - 50.0 }
+        }
+        // With no glass the second place is before the wall, and seen.
+        f.pools[0].within = .In { centre: v3(-0.4, 1.0, -5.0), half: v3(0.1, 0.1, 0.1) }
+        f.things.truncate(1)
+        let _ = Frames.draw(f)?
+        let bare_wall = all_green(sizes.inner)?
+        f.pools.clear()
+        let _ = Frames.draw(f)?
+        assert bare_wall < all_green(sizes.inner)? - 50.0
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "a pool brought down by its weight goes with no jump, and at none it is gone" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let f = glazed(Bench.new()?)
+        f.things.truncate(1)
+        f.pools = [Pool { look: .Puffs, within: .In { centre: v3(0.0, 1.0, -3.0), half: v3(1.0, 1.0, 0.5) }, count: 40, size: 0.4, life: 2.0, opacity: 0.4 }]
+        let clean = small().inner.dots().to_f32()
+        let _ = Frames.draw(f)?
+        let full = clean - all_green(small().inner)?
+        let last = full
+        let steps: u32 = 160
+        for i in 0..steps {
+            f.pools[0].weight = 1.0 - (i + 1).to_f32() / steps.to_f32()
+            let _ = Frames.draw(f)?
+            let now = clean - all_green(small().inner)?
+            if last - now > full * 0.02 || now > last + full * 0.0001 { std.test.fail_msg("from weight ${f.pools[0].weight + 1.0 / steps.to_f32()} to ${f.pools[0].weight} the pool went from $last to $now of $full") }
+            last = now
+        }
+        assert full > 500.0 && last == 0.0
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// Thin posts, rails, balls and a ground, seen by a camera that goes sideways and up and turns, with a ball that rolls: all that an
+/// upscale over time can smear or shake.
+fn busy(b: Bench, i: u32) -> Frame {
+    let f = bare(b)
+    f.camera = busy_camera(i.to_f32())
+    f.camera_before = busy_camera(i.to_f32() - 1.0)
+    f.materials.push(Material { base: rgb(0.8, 0.8, 0.8), rough: 0.7 })
+    f.ambient = Ambient { from_above: rgb(0.5, 0.5, 0.5), from_below: rgb(0.2, 0.2, 0.2) }
+    for k in 0u32..24 { f.things.push(Thing.still(b.box, 3, Place { position: v3(k.to_f32() * 0.5 - 6.0, 1.0, -3.0 + (k % 3).to_f32()), rotation: Quat.about(v3(0.0, 0.0, 1.0), 0.12), scale: v3(0.035, 1.6, 0.035) })) }
+    // And rails across, so that a wrong sign up and down shows as much as one from side to side.
+    for k in 0u32..12 { f.things.push(Thing.still(b.box, 3, Place { position: v3(0.0, 0.2 + k.to_f32() * 0.28, -3.6), rotation: Quat.about(v3(0.0, 0.0, 1.0), 0.05), scale: v3(9.0, 0.03, 0.03) })) }
+    f.things.push(Thing { solid: b.ball, material: 1, now: rolling(i.to_f32()), before: rolling(i.to_f32() - 1.0) })
+    f
+}
+fn busy_camera(t: f32) -> Camera { Camera { eye: v3(-1.0 + t * 0.03, 1.4 + t * 0.012, 7.0), target: v3(-1.0 + t * 0.045, 1.2 + t * 0.02, 0.0), near: 0.1, far: 60.0 } }
+fn rolling(t: f32) -> Place { Place { position: v3(-3.0 + t * 0.09, 0.5, 2.0), scale: v3(0.5, 0.5, 0.5) } }
+
+/// How far, in steps of a byte and as a mean, a picture's green lies from one of twice its width and height.
+fn off_by(shown: [u8], large: [u8], size: Size) -> f32 {
+    let w = size.width.to_u64()
+    let sum: u64 = 0
+    for y in 0..size.height.to_u64() { for x in 0..w {
+        let four: u64 = 0
+        for k in 0u64..4 { four += large[((y * 2 + k / 2) * w * 2 + x * 2 + k % 2) * 4 + 1].to_u64() }
+        let one = shown[(y * w + x) * 4 + 1].to_u64() * 4
+        sum += if one > four { one - four } else { four - one }
+    } }
+    sum.to_f32() / (size.dots() * 4).to_f32()
+}
+
+test "in motion the upscale over time is nearer to a picture of four times the dots than a plain filter is" {
+    let large = Size { width: 1280, height: 832 }
+    let shown: Vec<Vec<u8>> = []
+    let said: Vec<str> = []
+    let metal = false
+    provide { std.Unsafe } { for (sizes, how) in [(Sizes { inner: large, output: large, ..small() }, How { plain: true }), (small(), How { plain: true }), (small(), How {})] { provide { FramesBelow, Frames.Bgpu(sizes, how) } {
+        let b = Bench.new()?
+        for i in 0u32..40 { let _ = Frames.draw(busy(b, i))? }
+        shown.push(Frames.read(.Shown)?)
+        said.push(Frames.enlarged_by())
+        metal = Frames.chip().contains("(Metal)")
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+    let (plain, scaled) = (off_by(shown[1], shown[0], small().output), off_by(shown[2], shown[0], small().output))
+    assert said[1] == "plain: asked for"
+    if !metal {
+        // Anywhere else the plain filter does it, and says so.
+        assert said[2] == "plain: MetalFX is only on Metal" && shown[2] == shown[1]
+        return
+    }
+    assert said[2] == "metalfx"
+    // On an Apple M3: 3.20 against 4.08. With the jitter's x turned about it was 3.78, with its y 4.92, and with no motion
+    // up and down 7.34.
+    if scaled > plain * 0.85 { std.test.fail_msg("the upscale is off by $scaled and the plain filter by $plain") }
+}

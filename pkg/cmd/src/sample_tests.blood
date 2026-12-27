@@ -1,0 +1,207 @@
+/// Sample commands for the tests, shaped like real ones. They draw nothing and simulate
+/// nothing: the services behind them are test boxes. Three commands, three `needs` rows.
+namespace cmd_tests
+
+/// Stands in for the renderer. A test box.
+pub service Gpu { fn draw(scale: f32) -> u64; }
+pub layer Gpu.TestBox: Gpu { fn draw(scale: f32) -> u64 { (scale * 1000.0).to_u64() } }
+
+/// Stands in for the simulation. A test box.
+pub service World { fn advance(n: u32) -> u64; }
+pub layer World.TestBox: World { fn advance(n: u32) -> u64 { 100 + n.to_u64() } }
+
+/// A fraction of the full picture's size.
+pub type Scale = f32 where self > 0.0 && self <= 1.0
+
+@derive(cmd.Arg, Copy, Eq)
+pub enum Aov { Colour, Depth, Normals }
+
+/// Take a picture of the world as a camera sees it.
+@derive(cmd.Command)
+@cmd.Command(area: .Look,
+    when: "you changed something that can be seen",
+    when_not: "you want to know what a thing is: use show",
+    next: "show step",
+    example: "look --aov depth --scale 0.25",
+    errors: "no_camera: no camera has that name; busy (retry): the renderer is in the middle of a frame")
+pub struct Look {
+    /// The camera to look through.
+    camera: str = "active",
+    /// What to draw for each pixel.
+    aov: Aov = .Colour,
+    /// Several moments on one picture.
+    sheet: Option<str> = .None,
+    /// How much smaller than the full picture.
+    @cmd.Command(unit: "fraction of full size")
+    scale: Scale = 0.5f32,
+}
+
+@derive(cmd.Run)
+pub fn look(a: Look) -> cmd.Done needs { Gpu } fails { cmd.Refusal } {
+    if a.camera == "lost" {
+        fail cmd.Refusal { code: "no_camera", what: "no camera is called `lost`", next: "show cameras" }
+    }
+    if a.camera == "busy" {
+        fail cmd.Refusal { code: "busy", what: "the renderer is drawing", next: "" }
+    }
+    if a.camera == "cracked" {
+        fail cmd.Refusal { code: "lens_cracked", what: "a code the definition does not list", next: "" }
+    }
+    let texels = Gpu.draw(a.scale)
+    cmd.Done.new(cmd.Unchecked.of("nobody has looked at this picture").and("sound was not rendered"))
+        .with_proof("picture", "out/look/0001.png", "b3:$texels")
+}
+
+/// Advance the world by whole ticks.
+@derive(cmd.Command)
+@cmd.Command(area: .Run, undo: .Undoable,
+    when: "you want the world to move on without a window",
+    when_not: "a person is playing: use play",
+    next: "look",
+    example: "step 3")
+pub struct Step {
+    /// How many ticks to advance.
+    @cmd.Command(unit: "ticks", positional: true)
+    n: u32 = 1,
+}
+
+/// Where the world is after the step.
+@derive(std.Json, std.JsonSchema)
+pub struct Stepped {
+    /// The tick the world is at now.
+    tick: u64,
+}
+
+@derive(cmd.Run)
+pub fn step(a: Step) -> cmd.Did<Stepped> needs { World } {
+    let tick = World.advance(a.n)
+    cmd.Done.new(cmd.Unchecked.nothing("stepping checks nothing and claims nothing"))
+        .with_change("world", tick - a.n.to_u64(), tick)
+        .answer(Stepped { tick })
+}
+
+/// Say every value of a thing.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "you want to know what a thing is",
+    when_not: "you want to see it: use look",
+    example: "show hall/lamp-desk --full")
+pub struct Show {
+    /// The thing's path in the world.
+    @cmd.Command(positional: true)
+    thing: str,
+    /// The revision to show; the newest when left out. An `Option` needs no default.
+    revision: Option<u64>,
+    /// Whether to list every field, not only the changed ones.
+    full: bool = false,
+    /// How many rows at most.
+    rows: u8 = 20,
+}
+
+@derive(cmd.Run)
+pub fn show(a: Show) -> cmd.Done {
+    let done = cmd.Done.new(cmd.Unchecked.of("the values were read, not looked at"))
+    for i in 0..a.rows.to_u64() {
+        done = done.with_change("${a.thing}/part-$i", i, i + 1)
+    }
+    done
+}
+
+/// The program's commands: the registry. Its `needs` row is every command's, together.
+pub fn commands(mut t: cmd.Turn) needs { Gpu, World } {
+    Run_for_look(mut t)
+    Run_for_step(mut t)
+    Run_for_show(mut t)
+}
+
+pub fn registry() -> cmd.Registry needs { Gpu, World } {
+    let t = cmd.Turn.listing()
+    commands(mut t)
+    cmd.Turn.registry(move t, "duniya")
+}
+
+/// The one table that says what each service lets a command do.
+pub fn reaches() -> Vec<cmd.Reach> {
+    [
+        cmd.Reach { service: "cmd_tests.Gpu", effect: .Reads },
+        cmd.Reach { service: "cmd_tests.World", effect: .Writes },
+    ]
+}
+
+pub fn stamp() -> cmd.Stamp { cmd.Stamp { took_us: 7, machine: "test box", version: "0.0.0+test" } }
+
+/// One command line, word for word: the first word is the command.
+pub fn by_words(line: str) -> cmd.Receipt needs { Gpu, World } {
+    let words = cmd.words_of(line)
+    let t = cmd.Turn.call(words[0], .Words { words: [words[i].clone() for i in 1..words.len()] })
+    commands(mut t)
+    cmd.Turn.receipt(move t, stamp())
+}
+
+/// One call as MCP's `call` makes it: a name and a JSON object.
+pub fn by_json(name: str, text: str) -> cmd.Receipt needs { Gpu, World } {
+    let t = cmd.Turn.call(name, .Json { text: text.clone() })
+    commands(mut t)
+    cmd.Turn.receipt(move t, stamp())
+}
+
+/// A front as thin as the design wants: `describe [NAME] [--errors]`, `call NAME JSON`, or a
+/// command's own words. `--json` anywhere asks for JSON. A command line program, an MCP
+/// server and a console are each this loop with a different way of reading and writing.
+pub fn front(line: str) -> str needs { Gpu, World } {
+    let words: Vec<str> = []
+    let json = false
+    for w in cmd.words_of(line) {
+        if w == "--json" { json = true } else { words.push(w.clone()) }
+    }
+    if words.is_empty() { return registry().menu() }
+    if words[0] == "describe" {
+        let r = registry()
+        let answer = try {
+            if words.len() == 1 {
+                r.menu()
+            } else if words[1] == "--errors" {
+                if json { r.errors_json() } else { r.errors_text() }
+            } else if json {
+                r.describe_json(words[1])?
+            } else {
+                r.page(words[1])?
+            }
+        } catch {
+            refusal => {
+                let receipt = cmd.Receipt.new("describe", .Refused { refusal }, stamp())
+                if json { receipt.to_json() } else { receipt.to_text() }
+            },
+        }
+        return answer
+    }
+    let receipt = if words[0] == "call" && words.len() == 3 {
+        by_json(words[1], words[2])
+    } else {
+        let t = cmd.Turn.call(words[0], .Words { words: [words[i].clone() for i in 1..words.len()] })
+        commands(mut t)
+        cmd.Turn.receipt(move t, stamp())
+    }
+    if json { receipt.to_json() } else { receipt.to_text() }
+}
+
+// ---- commands with faults, kept out of the registry above
+
+pub type Small = u32 where self <= 10
+
+/// A command whose example breaks its own rule.
+@derive(cmd.Command)
+@cmd.Command(area: .Know, when: "never", when_not: "always", next: "nowhere", example: "stale-example --n 99")
+pub struct StaleExample {
+    n: Small = 1,
+}
+
+@derive(cmd.Run)
+pub fn stale_example(a: StaleExample) -> cmd.Done {
+    cmd.Done.new(cmd.Unchecked.nothing("it never runs"))
+}
+
+pub fn broken_commands(mut t: cmd.Turn) {
+    Run_for_stale_example(mut t)
+    Run_for_stale_example(mut t)
+}

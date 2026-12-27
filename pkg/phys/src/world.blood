@@ -1,0 +1,502 @@
+/// A physics world: bbox3d's world and its geometry table, behind handles.
+///
+/// A world steps on the calling thread only. Measured: bbox3d keeps a world with fewer than
+/// 256 awake bodies there in any case, and that it is faster there (30 µs against 70 µs a tick, M3).
+namespace phys
+
+/// How a body moves.
+@derive(Copy, Eq, Show)
+pub enum BodyKind {
+    /// Never moves unless it is told where to be.
+    Fixed,
+    /// Moves at the velocity it is given; no force changes it.
+    Kinematic,
+    /// Has mass and moves by forces and contacts.
+    Dynamic,
+}
+
+/// What a new world is like.
+@derive(Copy, Eq, Show)
+pub struct WorldDef {
+    pub gravity: Vec3 = Vec3 { x: 0.0, y: -10.0, z: 0.0 }
+    /// Whether bodies that lie still fall asleep. With `false` every moving body is solved on every
+    /// step, and bbox3d's step asks for no memory once its lists have grown (see README.md).
+    pub sleep: bool = true
+    /// Goes into every handle, so that the handles of one world are stale in another.
+    /// At most `MAX_WORLD_NUMBER`.
+    pub number: u16 = 0
+    /// Room to make at the start, so that building the world does not grow lists one by one.
+    pub fixed_bodies: u32 = 16
+    pub moving_bodies: u32 = 64
+    pub contacts: u32 = 256
+    /// The most contacts told of one step, and the most crossings of sensors: see `World.contacts`.
+    pub events: u32 = 256
+    /// A contact that goes on is told again when its shapes meet faster than this, in metres per second.
+    pub hit_speed: f32 = 1.0
+}
+
+/// What a new body is like.
+pub struct BodyDef {
+    pub kind: BodyKind = .Fixed
+    pub position: Vec3 = Vec3 {}
+    pub rotation: Quat = Quat {}
+    pub linear_velocity: Vec3 = Vec3 {}
+    /// In radians per second.
+    pub angular_velocity: Vec3 = Vec3 {}
+    pub linear_damping: f32 = 0.0
+    pub angular_damping: f32 = 0.0
+    /// For people and tools. It is saved with the world.
+    pub name: str = ""
+}
+
+/// Every layer there is. A shape is in the layers whose bits it has; what they mean is the game's.
+pub const ALL_LAYERS: u32 = 0xFFFF_FFFF
+
+/// What a shape is made of, and what it has to do with other shapes.
+@derive(Copy, Eq, Show)
+pub struct Material {
+    /// Kilograms per cubic metre.
+    pub density: f32 = 1000.0
+    pub friction: f32 = 0.6
+    /// How much of the speed a bounce gives back: 0 none, 1 all.
+    pub restitution: f32 = 0.0
+    /// The layers it is in.
+    pub layers: u32 = ALL_LAYERS
+    /// The layers it collides with. Two shapes collide if each is in a layer the other collides with.
+    pub hits: u32 = ALL_LAYERS
+    /// It stops nothing and no ray, ball or mover finds it: `World.crossings` tells what comes in
+    /// and goes out, of the layers in `hits`. It weighs nothing. `layers` is not asked.
+    pub sensor: bool = false
+    /// What it meets is told in `World.contacts`. One of the two shapes is enough.
+    pub tells: bool = false
+}
+
+/// The bit of bbox3d's filter that sensors are in, and nothing else: no question of ours has it.
+priv const SENSOR_BIT: u64 = 1u64 << 63
+
+/// A question about shapes in these layers.
+priv fn only(layers: u32) -> bbox3d.QueryFilter { bbox3d.QueryFilter { mask_bits: layers.to_u64() } }
+
+/// What the mover leant on in its last move: kept so that `Mover.advance` can push it.
+@derive(Copy)
+priv struct Touch {
+    shape: bbox3d.ShapeId, normal: bbox3d.Vec3, point: bbox3d.Pos
+    /// A loose body's plane that gave way so that fixed things could hold the mover.
+    yields: bool = false
+}
+
+pub struct World {
+    priv inner: bbox3d.World
+    /// What the shapes are made of, by number: one table for every snapshot of this world.
+    priv geometry: bbox3d.GeometryTable
+    /// A hash for every entry of `geometry`: of it and of all before it.
+    priv known: Vec<u64>
+    /// Whether a shape was made of something that may not be in `geometry` yet. See `list_shapes`.
+    priv unlisted: bool = false
+    /// Every body there is, by bbox3d's index, lowest first. It is made from bbox3d's own tables
+    /// and is no state of its own: `load_state` makes it again.
+    priv bodies: Vec<Body>
+    priv number: u16
+    /// The mover's two lists. They are here and not in `Mover` so that a mover is plain data.
+    priv planes: Vec<bbox3d.CollisionPlane>
+    priv touches: Vec<Touch>
+    /// What happened in the last step: made from bbox3d's events, no state.
+    priv contacts: Vec<Contact>
+    priv crossings: Vec<Crossing>
+    priv events_most: u64
+    priv missed: u32
+    /// The hulls of boxes made before, by their size. Making one is most of what a box costs, and
+    /// while another box of the size is in the world bbox3d asks for no memory for the next.
+    priv boxes: Vec<KeptBox>
+    /// The shapes found in a box of water, lowest first. Here for its room.
+    priv found: Vec<bbox3d.ShapeId>
+}
+
+/// `listed` is whether the world's table has it.
+priv struct KeptBox { half: Vec3, hull: bbox3d.Hull, listed: bool }
+
+/// The most sizes of box that are kept. One more is made anew each time.
+priv const KEPT_BOXES: u64 = 32
+
+/// The most planes a mover is given room for at the start. More than this in one move grows the list.
+priv const MOVER_PLANES: u64 = 64
+
+pub fn World.new(def: WorldDef) -> World fails { Refusal } {
+    if def.number > MAX_WORLD_NUMBER { fail .Invalid }
+    let capacity = bbox3d.Capacity {
+        static_body_count: def.fixed_bodies.to_i32(), dynamic_body_count: def.moving_bodies.to_i32(),
+        static_shape_count: def.fixed_bodies.to_i32(), dynamic_shape_count: def.moving_bodies.to_i32(), contact_count: def.contacts.to_i32(),
+    }
+    let inner = try { bbox3d.World.new(bbox3d.WorldDef { gravity: v3(def.gravity), enable_sleep: def.sleep, world: def.number, capacity: capacity, hit_event_threshold: def.hit_speed })? } catch { e => fail refused(e) }
+    World {
+        inner: move inner, geometry: bbox3d.GeometryTable.new(), known: [], bodies: Vec.with_capacity<Body>((def.fixed_bodies + def.moving_bodies).to_u64()), number: def.number,
+        planes: Vec.with_capacity<bbox3d.CollisionPlane>(MOVER_PLANES), touches: Vec.with_capacity<Touch>(MOVER_PLANES),
+        contacts: Vec.with_capacity<Contact>(def.events.to_u64()), crossings: Vec.with_capacity<Crossing>(def.events.to_u64()),
+        events_most: def.events.to_u64(), missed: 0, boxes: Vec.with_capacity<KeptBox>(KEPT_BOXES),
+        found: Vec.with_capacity<bbox3d.ShapeId>((def.fixed_bodies + def.moving_bodies).to_u64() * 2),
+    }
+}
+
+priv fn body_id(w: World, b: Body) -> bbox3d.BodyId fails { Refusal } {
+    bbox3d.BodyId { index1: b.handle.index.to_i32(), world: w.number, generation: generation(b.handle, w.number)? }
+}
+
+priv fn shape_id(w: World, s: Shape) -> bbox3d.ShapeId fails { Refusal } {
+    bbox3d.ShapeId { index1: s.handle.index.to_i32(), world: w.number, generation: generation(s.handle, w.number)? }
+}
+
+priv fn kind_of(k: BodyKind) -> bbox3d.BodyType {
+    match k {
+        .Fixed => .Static,
+        .Kinematic => .Kinematic,
+        .Dynamic => .Dynamic,
+    }
+}
+
+/// `fixed`: the shape is on a fixed body. Those are part of the place, and no sensor tells of them.
+priv fn shape_def(m: Material, fixed: bool) -> bbox3d.ShapeDef {
+    bbox3d.ShapeDef {
+        density: if m.sensor { 0.0 } else { m.density }, material: bbox3d.SurfaceMaterial { friction: m.friction, restitution: m.restitution },
+        filter: bbox3d.Filter {
+            category_bits: if m.sensor { SENSOR_BIT } else { m.layers.to_u64() },
+            mask_bits: if m.sensor { m.hits.to_u64() } else { m.hits.to_u64() | SENSOR_BIT },
+        },
+        is_sensor: m.sensor, enable_sensor_events: m.sensor || !fixed, enable_contact_events: m.tells, enable_hit_events: m.tells,
+    }
+}
+
+// ---- making and removing
+
+pub fn World.add_body(mut w: World, def: BodyDef) -> Body fails { Refusal } {
+    let id = try {
+        w.inner.create_body(bbox3d.BodyDef {
+            body_type: kind_of(def.kind), position: at(def.position), rotation: turn(def.rotation), linear_velocity: v3(def.linear_velocity),
+            angular_velocity: v3(def.angular_velocity), linear_damping: def.linear_damping, angular_damping: def.angular_damping, name: def.name.clone(),
+        })?
+    } catch { e => fail refused(e) }
+    let b = body_of(id)
+    // Kept in the order of the index: bbox3d may have handed out a place that was given back.
+    w.bodies.push(b)
+    let i = w.bodies.len() - 1
+    while i > 0 && w.bodies[i - 1].handle.index > b.handle.index {
+        w.bodies[i] = w.bodies[i - 1]
+        i -= 1
+    }
+    w.bodies[i] = b
+    b
+}
+
+/// Makes the list of bodies again from bbox3d's own tables. bbox3d has no call that lists its
+/// bodies, but it says how many there are and which id sits at a place: every body is at a place
+/// below the last one that is in use, so counting up until all are found never leaves its table.
+priv fn list_bodies(mut w: World) {
+    w.bodies.clear()
+    let count = w.inner.counters().body_count.to_u64()
+    let place: i32 = 0
+    while w.bodies.len() < count {
+        let id = w.inner.body_id(place)
+        if w.inner.is_body_valid(id) { w.bodies.push(body_of(id)) }
+        place += 1
+    }
+}
+
+/// Removes a body with its shapes and joints. Its handle, and theirs, are stale from now on.
+pub fn World.remove_body(mut w: World, b: Body) fails { Refusal } {
+    let id = body_id(w, b)?
+    // What it is made of goes into the table while it is still there, whether a state is saved before this or not.
+    w.list_shapes()
+    try { w.inner.destroy_body(id)? } catch { e => fail refused(e) }
+    w.bodies.retain { other => other != b }
+}
+
+/// A box around the body's origin, from half of its widths.
+pub fn World.add_box(mut w: World, b: Body, half: Vec3, m: Material) -> Shape fails { Refusal } {
+    let id = body_id(w, b)?
+    let i: u64 = 0
+    while i < w.boxes.len() && w.boxes[i].half != half { i += 1 }
+    let new = i == w.boxes.len()
+    if new {
+        // The room is there from the start; when it is full the last one makes way.
+        if i == KEPT_BOXES {
+            i -= 1
+            w.boxes.truncate(i)
+        }
+        w.boxes.push(KeptBox { half: half, hull: bbox3d.Hull.from_box(half.x, half.y, half.z), listed: false })
+    }
+    let made = try { w.inner.create_hull(id, shape_def(m, w.inner.body_type(id)? == .Static), w.boxes[i].hull)? } catch { e => {
+        if new { w.boxes.truncate(i) }
+        fail refused(e)
+    } }
+    if !w.boxes[i].listed { w.unlisted = true }
+    shape_of(made)
+}
+
+/// A box whose middle is at `middle` from the body's origin, turned by `turned`: several make one body of many parts.
+pub fn World.add_box_at(mut w: World, b: Body, half: Vec3, middle: Vec3, turned: Quat, m: Material) -> Shape fails { Refusal } {
+    let id = body_id(w, b)?
+    let hull = bbox3d.Hull.from_transformed_box(half.x, half.y, half.z, bbox3d.Transform { p: v3(middle), q: turn(turned) })
+    w.unlisted = true
+    shape_of(try { w.inner.create_hull(id, shape_def(m, w.inner.body_type(id)? == .Static), hull)? } catch { e => fail refused(e) })
+}
+
+/// A ball around the body's origin.
+pub fn World.add_sphere(mut w: World, b: Body, radius: f32, m: Material) -> Shape fails { Refusal } {
+    let id = body_id(w, b)?
+    shape_of(try { w.inner.create_sphere(id, shape_def(m, w.inner.body_type(id)? == .Static), bbox3d.Sphere { radius: radius })? } catch { e => fail refused(e) })
+}
+
+/// A capsule between two points counted from the body's origin.
+pub fn World.add_capsule(mut w: World, b: Body, from: Vec3, to: Vec3, radius: f32, m: Material) -> Shape fails { Refusal } {
+    let id = body_id(w, b)?
+    shape_of(try { w.inner.create_capsule(id, shape_def(m, w.inner.body_type(id)? == .Static), bbox3d.Capsule { center1: v3(from), center2: v3(to), radius: radius })? } catch { e => fail refused(e) })
+}
+
+/// The ground of a level: triangles, three places in `points` each, their front to whoever sees
+/// them turn left (counter-clockwise). A mesh stops what comes from its front only, has no mass, and
+/// two meshes do not touch. Points nearer than a millimetre become one, and edges inside a flat
+/// piece catch nothing. A loose body cannot have one, nor become loose with one: `NotStatic`.
+pub fn World.add_mesh(mut w: World, b: Body, points: [Vec3], triangles: [u32], m: Material) -> Shape fails { Refusal } {
+    let id = body_id(w, b)?
+    if w.kind(b)? == .Dynamic { fail .NotStatic }
+    let vertices: Vec<bbox3d.Vec3> = Vec.with_capacity<bbox3d.Vec3>(points.len)
+    for p in points { vertices.push(v3(p)) }
+    let made = bbox3d.Mesh.from_triangles(vertices, triangles, bbox3d.MeshOptions { weld_tolerance: 0.001, use_median_split: true, identify_edges: true })
+    let .Some(mesh) = made else { fail .Invalid }
+    w.unlisted = true
+    shape_of(try { w.inner.create_mesh(id, shape_def(m, w.inner.body_type(id)? == .Static), mesh, bbox3d.Vec3.new(1.0, 1.0, 1.0))? } catch { e => fail refused(e) })
+}
+
+/// Where a joint sits on one of its bodies, counted from that body's origin, and how it is turned.
+@derive(Copy, Eq, Show)
+pub struct Frame { pub at: Vec3 = Vec3 {}, pub turn: Quat = Quat {} }
+
+/// A joint that lets two bodies turn about a point. The angles are in radians.
+@derive(Eq, Show)
+pub struct BallJoint {
+    pub a: Body
+    pub b: Body
+    pub frame_a: Frame = Frame {}
+    pub frame_b: Frame = Frame {}
+    /// How far the z axis of `frame_b` may lean from that of `frame_a`, if `limit_cone`. Not above half of pi.
+    pub limit_cone: bool = false
+    pub cone: f32 = 0.0
+    /// How far it may twist about that axis either way, if `limit_twist`.
+    pub limit_twist: bool = false
+    pub twist: f32 = 0.0
+}
+
+/// A joint that lets two bodies turn about the z axis of its frames.
+@derive(Eq, Show)
+pub struct HingeJoint {
+    pub a: Body
+    pub b: Body
+    pub frame_a: Frame = Frame {}
+    pub frame_b: Frame = Frame {}
+    pub limit: bool = false
+    pub lower: f32 = 0.0
+    pub upper: f32 = 0.0
+}
+
+priv fn joint_base(w: World, a: Body, b: Body, frame_a: Frame, frame_b: Frame) -> bbox3d.JointDef fails { Refusal } {
+    bbox3d.JointDef {
+        body_a: body_id(w, a)?, body_b: body_id(w, b)?,
+        local_frame_a: bbox3d.Transform { p: v3(frame_a.at), q: turn(frame_a.turn) }, local_frame_b: bbox3d.Transform { p: v3(frame_b.at), q: turn(frame_b.turn) },
+    }
+}
+
+pub fn World.join_ball(mut w: World, j: BallJoint) -> Joint fails { Refusal } {
+    let base = joint_base(w, j.a, j.b, j.frame_a, j.frame_b)?
+    let def = bbox3d.SphericalJointDef {
+        base: base, enable_cone_limit: j.limit_cone, cone_angle: j.cone, enable_twist_limit: j.limit_twist, lower_twist_angle: -j.twist, upper_twist_angle: j.twist,
+    }
+    joint_of(try { w.inner.create_spherical_joint(def)? } catch { e => fail refused(e) })
+}
+
+pub fn World.join_hinge(mut w: World, j: HingeJoint) -> Joint fails { Refusal } {
+    let base = joint_base(w, j.a, j.b, j.frame_a, j.frame_b)?
+    let def = bbox3d.RevoluteJointDef { base: base, enable_limit: j.limit, lower_angle: j.lower, upper_angle: j.upper }
+    joint_of(try { w.inner.create_revolute_joint(def)? } catch { e => fail refused(e) })
+}
+
+// ---- reading
+
+/// Every body there is, by bbox3d's index, lowest first: the order they were made in, until a
+/// body is removed and its place is used again.
+pub fn World.bodies(w: World) -> [Body] from { w } { w.bodies.view_of() }
+
+/// Whether a handle names a body of this world.
+pub fn World.holds(w: World, b: Body) -> bool {
+    let id = try body_id(w, b)
+    if id is .Ok(found) { w.inner.is_body_valid(found) } else { false }
+}
+
+pub fn World.position(w: World, b: Body) -> Vec3 fails { Refusal } {
+    let id = body_id(w, b)?
+    from_at(try { w.inner.body_position(id)? } catch { e => fail refused(e) })
+}
+
+pub fn World.rotation(w: World, b: Body) -> Quat fails { Refusal } {
+    let id = body_id(w, b)?
+    from_turn(try { w.inner.body_rotation(id)? } catch { e => fail refused(e) })
+}
+
+pub fn World.linear_velocity(w: World, b: Body) -> Vec3 fails { Refusal } {
+    let id = body_id(w, b)?
+    from_v3(try { w.inner.body_linear_velocity(id)? } catch { e => fail refused(e) })
+}
+
+/// In radians per second.
+pub fn World.angular_velocity(w: World, b: Body) -> Vec3 fails { Refusal } {
+    let id = body_id(w, b)?
+    from_v3(try { w.inner.body_angular_velocity(id)? } catch { e => fail refused(e) })
+}
+
+/// In kilograms. 0 for a body that is not dynamic.
+pub fn World.mass(w: World, b: Body) -> f32 fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.body_mass(id)? } catch { e => fail refused(e) }
+}
+
+pub fn World.kind(w: World, b: Body) -> BodyKind fails { Refusal } {
+    let id = body_id(w, b)?
+    match (try { w.inner.body_type(id)? } catch { e => fail refused(e) }) {
+        .Static => .Fixed,
+        .Kinematic => .Kinematic,
+        .Dynamic => .Dynamic,
+    }
+}
+
+pub fn World.is_awake(w: World, b: Body) -> bool fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.is_body_awake(id)? } catch { e => fail refused(e) }
+}
+
+/// The name the body was given. A copy: for tools, not for a tick.
+pub fn World.name(w: World, b: Body) -> str fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.body_name(id)? } catch { e => fail refused(e) }
+}
+
+/// The body a shape belongs to.
+pub fn World.body_of_shape(w: World, s: Shape) -> Body fails { Refusal } {
+    let id = shape_id(w, s)?
+    body_of(try { w.inner.shape_body(id)? } catch { e => fail refused(e) })
+}
+
+/// How many bodies are awake.
+pub fn World.awake_bodies(w: World) -> u64 { w.inner.awake_body_count().to_u64() }
+
+/// How many contacts are between bodies that are awake.
+pub fn World.awake_contacts(w: World) -> u64 { w.inner.counters().awake_contact_count.to_u64() }
+
+// ---- changing
+
+/// Puts a body somewhere, turned some way. Its velocity stays. A body that sleeps stays asleep
+/// where it is put, in the air too (bbox3d's `set_transform` says so of itself): the committed
+/// tapes replay through that, so it stays so. `move_to` is the one that wakes.
+pub fn World.set_pose(mut w: World, b: Body, position: Vec3, rotation: Quat) fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.set_transform(id, at(position), turn(rotation))? } catch { e => fail refused(e) }
+}
+
+/// Wakes a body and all that sleeps with it. One that is awake is left as it is, to the bit.
+pub fn World.wake(mut w: World, b: Body) fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.set_awake(id, true)? } catch { e => fail refused(e) }
+}
+
+/// `set_pose`, and the body wakes: put in the air, it falls.
+pub fn World.move_to(mut w: World, b: Body, position: Vec3, rotation: Quat) fails { Refusal } {
+    w.set_pose(b, position, rotation)?
+    w.wake(b)?
+}
+
+pub fn World.set_linear_velocity(mut w: World, b: Body, v: Vec3) fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.set_linear_velocity(id, v3(v))? } catch { e => fail refused(e) }
+}
+
+/// How fast it turns, in radians per second. Anything but no turning at all wakes it.
+pub fn World.set_angular_velocity(mut w: World, b: Body, v: Vec3) fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.set_angular_velocity(id, v3(v))? } catch { e => fail refused(e) }
+}
+
+/// How near a kinematic body is to its target, in metres, to be there and allowed to sleep. The
+/// same number is the most that its turn may be off, as the sine of half the angle.
+priv const TARGET_NEAR: f32 = 0.00001
+
+/// Gives a kinematic body the velocities that take it to a place in the next step of `dt` seconds.
+/// Call it before every step: with no new target the body goes on as it went. While its target is
+/// somewhere else it is kept awake: bbox3d does not wake a sleeper for a target that is near, and it
+/// would follow by jerks of up to 0.8 mm. At its target it may sleep, and what lies on it with it.
+pub fn World.set_target(mut w: World, b: Body, position: Vec3, rotation: Quat, dt: f32) fails { Refusal } {
+    let id = body_id(w, b)?
+    if w.kind(b)? != .Kinematic { fail .NotKinematic }
+    let now = w.rotation(b)?
+    let way = position.sub(w.position(b)?)
+    // As long as the sine of half the angle between them.
+    let left = turn(rotation).mul(turn(now).conjugate()).v
+    let there = way.length_squared() < TARGET_NEAR * TARGET_NEAR && left.length_squared() < TARGET_NEAR * TARGET_NEAR
+    try { w.inner.enable_body_sleep(id, there)? } catch { e => fail refused(e) }
+    try { w.inner.set_target_transform(id, bbox3d.WorldTransform { p: at(position), q: turn(rotation) }, dt, true)? } catch { e => fail refused(e) }
+}
+
+/// An impulse through the centre of mass, in kilogram metres per second. Wakes the body.
+pub fn World.push(mut w: World, b: Body, impulse: Vec3) fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.apply_linear_impulse_to_center(id, v3(impulse), true)? } catch { e => fail refused(e) }
+}
+
+/// An impulse at a point of the world, which also turns the body. Wakes it.
+pub fn World.push_at(mut w: World, b: Body, impulse: Vec3, point: Vec3) fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.apply_linear_impulse(id, v3(impulse), at(point), true)? } catch { e => fail refused(e) }
+}
+
+/// An impulse that only turns the body. Wakes it.
+pub fn World.twist(mut w: World, b: Body, impulse: Vec3) fails { Refusal } {
+    let id = body_id(w, b)?
+    try { w.inner.apply_angular_impulse(id, v3(impulse), true)? } catch { e => fail refused(e) }
+}
+
+/// Makes a body fixed, kinematic or loose, from the next step on. It keeps its place and loses its
+/// contacts, which the step finds again; made loose it is awake, and falls if nothing holds it.
+/// A fixed body has no velocity, and has none when it is made loose: give it one after.
+pub fn World.set_kind(mut w: World, b: Body, kind: BodyKind) fails { Refusal } {
+    let id = body_id(w, b)?
+    if w.kind(b)? == kind { return }
+    let shapes = try { w.inner.shapes_of(id)? } catch { e => fail refused(e) }
+    if kind == .Dynamic {
+        for s in shapes {
+            let geometry = try { w.inner.shape_geometry(s)? } catch { e => fail refused(e) }
+            if geometry is .Mesh { .. } { fail .NotStatic }
+        }
+    }
+    try {
+        w.inner.set_body_type(id, kind_of(kind))?
+        for s in shapes { w.inner.enable_sensor_events(s, kind != .Fixed || w.inner.is_sensor(s)?)? }
+    } catch { e => fail refused(e) }
+}
+
+/// Has what meets the body told in `World.contacts`, or not: `Material.tells` of every shape it has
+/// now. It holds for what comes near it from the next step on. What is at it already is not told as
+/// met, only if it hits it again fast.
+pub fn World.set_tells(mut w: World, b: Body, on: bool) fails { Refusal } {
+    let id = body_id(w, b)?
+    try {
+        for s in w.inner.shapes_of(id)? {
+            w.inner.enable_contact_events(s, on)?
+            w.inner.enable_hit_events(s, on)?
+        }
+    } catch { e => fail refused(e) }
+}
+
+/// Moves the world on by `dt` seconds in `sub_steps` sub-steps, on the calling thread, and lists
+/// what happened: `contacts` and `crossings`. The first step after a shape of something new also
+/// writes it into the world's table, which asks for memory (`list_shapes`).
+pub fn World.step(mut w: World, dt: f32, sub_steps: i32) fails { Refusal } {
+    w.list_shapes()
+    try { w.inner.step(dt, sub_steps)? } catch { e => fail refused(e) }
+    try { list_events(mut w)? } catch { e => fail refused(e) }
+}

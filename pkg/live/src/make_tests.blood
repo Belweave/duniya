@@ -1,0 +1,128 @@
+/// The parts of building and rehearsing that need no compiler: the copy, the manifest, the
+/// words a rehearsal is sent and the reason it gives.
+namespace live_tests
+
+fn scratch_dir(leaf: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    std.path.join(dir, "duniya-live-test-${std.sys.Process.pid()}-$leaf")
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    names.sort()
+    names
+}
+
+test "the image's package is assembled from copies: no tests, nothing stale, nothing written twice" {
+    provide { std.sys.Host } {
+        let root = scratch_dir("assemble")
+        let (api_dir, game_dir) = (std.path.join(root, "api"), std.path.join(root, "game"))
+        std.sys.Fs.make_dir_all(api_dir)?
+        std.sys.Fs.make_dir_all(game_dir)?
+        std.sys.write_text(std.path.join(api_dir, "wire.blood"), "namespace api\n")?
+        std.sys.write_text(std.path.join(api_dir, "wire_tests.blood"), "namespace api_tests\n")?
+        std.sys.write_text(std.path.join(api_dir, "notes.txt"), "not source\n")?
+        std.sys.write_text(std.path.join(game_dir, "game.blood"), "namespace game\n")?
+        std.sys.write_text(std.path.join(game_dir, "old.blood"), "namespace game\n")?
+        let s = live.Sources { api: api_dir.clone(), game: game_dir.clone(), scratch: std.path.join(root, "scratch"), toolchain: "9.9.9" }
+        let first = live.assemble(s)?
+        let again = live.assemble(s)?
+        std.sys.Fs.remove(std.path.join(game_dir, "old.blood"))?
+        std.sys.write_text(std.path.join(game_dir, "game.blood"), "namespace game\n// edited\n")?
+        let edited = live.assemble(s)?
+        let api_now = names_in(std.path.join(s.package(), "src/api"))?
+        let game_now = names_in(std.path.join(s.package(), "src/game"))?
+        let copy = std.sys.Fs.read_text(std.path.join(s.package(), "src/game/game.blood"))?
+        let manifest = std.sys.Fs.read_text(std.path.join(s.package(), "package.blood"))?
+        std.sys.Fs.remove_tree(root)?
+        // Three sources and the manifest; then nothing; then one file written and one removed.
+        assert first == 4
+        assert again == 0
+        assert edited == 2
+        assert api_now == ["wire.blood"]
+        assert game_now == ["game.blood"]
+        assert copy == "namespace game\n// edited\n"
+        assert manifest == live.manifest("9.9.9")
+    }
+}
+
+test "an engine package the game uses is copied beside api, counts in the id, and goes when it is no longer used" {
+    provide { std.sys.Host } {
+        let root = scratch_dir("beside")
+        for leaf in ["api", "game", "script"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, leaf))?
+            std.sys.write_text(std.path.join(root, "$leaf/a.blood"), "namespace $leaf\n")?
+        }
+        let alone = live.Sources { api: std.path.join(root, "api"), game: std.path.join(root, "game"), scratch: std.path.join(root, "scratch"), toolchain: "9.9.9" }
+        let _ = live.assemble(alone)?
+        let without = alone.id()?
+        let s = live.Sources { beside: [live.Beside { name: "script", from: std.path.join(root, "script") }], ..alone.clone() }
+        let _ = live.assemble(s)?
+        let with_it = s.id()?
+        std.sys.write_text(std.path.join(root, "script/a.blood"), "namespace script\n// edited\n")?
+        let changed = live.assemble(s)?
+        let edited = s.id()?
+        let there = names_in(std.path.join(s.package(), "src"))?
+        let _ = live.assemble(alone)?
+        let after = names_in(std.path.join(s.package(), "src"))?
+        let again = alone.id()?
+        std.sys.Fs.remove_tree(root)?
+        assert there == ["api", "game", "script"] && after == ["api", "game"]
+        assert with_it != without && edited != with_it && changed == 1
+        assert again == without
+        assert s.named("no (src/script/a.blood:3)") == "no (${root}/script/a.blood:3)"
+    }
+}
+
+test "a folder with no source in it is refused by name" {
+    provide { std.sys.Host } {
+        let root = scratch_dir("empty")
+        std.sys.Fs.make_dir_all(std.path.join(root, "api"))?
+        let s = live.Sources { api: std.path.join(root, "api"), game: std.path.join(root, "nowhere"), scratch: std.path.join(root, "scratch"), toolchain: "9.9.9" }
+        let got = try live.assemble(s)
+        std.sys.Fs.remove_tree(root)?
+        assert got is .Err(live.Failed { why }) && why.ends_with("api holds no Blood source")
+    }
+}
+
+test "the image's manifest pins the compiler and gives the image no access" {
+    let m = live.manifest("0.0.24")
+    assert m.contains("toolchain: \"0.0.24\"")
+    assert m.contains("caps: []")
+    assert m.contains("ffi: Ffi { symbols: [\"duniya_image\", \"@indirect\"] }")
+    assert !m.contains("deps")
+}
+
+test "a message about the copy names the file that was edited" {
+    let s = live.Sources { api: "/repo/pkg/api/src", game: "/repo/game/src", scratch: "/s", toolchain: "t" }
+    assert s.named("PUSHH is not bound (src/game/game.blood) at src/game/game.blood:90:20") == "PUSHH is not bound (/repo/game/src/game.blood) at /repo/game/src/game.blood:90:20"
+    assert s.named("src/api/wire.blood:3: no") == "/repo/pkg/api/src/wire.blood:3: no"
+    assert s.named("--> src/game/door.blood:1:1") == "--> /repo/game/src/door.blood:1:1"
+    assert s.named("in /elsewhere/src/game/x.blood") == "in /elsewhere/src/game/x.blood"
+}
+
+test "an image of each generation has a file of its own" {
+    let s = live.Sources { api: "a", game: "g", scratch: "/s", toolchain: "t" }
+    assert s.image(1) == "/s/gen-1${live.image_suffix()}"
+    assert s.image(2) == "/s/gen-2${live.image_suffix()}"
+    assert live.image_suffix() == (if std.os.linux() { ".so" } else { ".dylib" })
+    assert s.package() == "/s/package"
+}
+
+test "the words of a rehearsal arrive as they were sent" {
+    let a = live.Asked { image: "/s/gen-3.dylib", game: "/s/rehearse-3.game.json", host: "/s/rehearse-3.host.bin", rows: 96, ticks: 30 }
+    let words: Vec<str> = ["seed=1"]
+    for w in a.words() { words.push(w.clone()) }
+    let back = live.asked(words)
+    assert back is .Some(b) && b.image == a.image && b.game == a.game && b.host == a.host && b.rows == 96 && b.ticks == 30
+    assert live.asked(["seed=1", "ticks=4"]) is .None
+}
+
+test "the reason a rehearsal gives names a trap, an unfit image and a signal apart" {
+    assert live.verdict_why(live.Ended { code: 0, said: "rehearsed ticks=30 rows=96 game=1\n" }) == ""
+    assert live.verdict_why(live.Ended { code: 101, said: "rehearsing\nblood trap: index out of bounds\nbacktrace:\n  #0 0x1\n\n" }) == "the new code trapped in the rehearsal (exit 101): blood trap: index out of bounds"
+    assert live.verdict_why(live.Ended { code: live.UNFIT.to_u32(), said: "unfit: reading the state lost rows: 4 before, 0 after\n" }) == "reading the state lost rows: 4 before, 0 after"
+    assert live.verdict_why(live.Ended { code: live.SIGNALLED + 9, said: "" }) == "the rehearsal was ended by signal 9: "
+    assert live.verdict_why(live.Ended { code: 2, said: "usage\n" }) == "the rehearsal ended with exit 2: usage"
+}

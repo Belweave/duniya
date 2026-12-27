@@ -1,0 +1,204 @@
+/// A tape as a file that says which level it was recorded on.
+///
+/// `sim`'s tape is inputs and edits and nothing else, and an edit names a body by its handle.
+/// The same handle is another body in another level, so a tape played on the wrong level would
+/// move the wrong things without a word. This file puts the level's name and the hash of that
+/// level at tick 0 in front of `sim`'s own bytes, and both are held before a tick is played.
+///
+/// It also says what a replay cannot know from inputs and edits: which image of the game
+/// ran from which tick (a world with a game half), and the hash the world had when the tape
+/// was saved, so that a replay can say by itself whether it came to the same world.
+///
+/// Layout, little-endian. Version 2 is written; version 1 is still read.
+///
+///     0   "DUNLTAP2"              the last byte is the version
+///     8   u8 length of the level's name, 1 to 32
+///     9   the level's name
+///     ..  u64 the state hash of the level at tick 0
+///     ..  u8 1 when a hash was saved, else 0; then, when 1:
+///           u64 the tick the world stood at when the tape was saved
+///           u64 the state hash of the world at that tick
+///     ..  u16 how many images, then for each:
+///           u64 the tick after which it ran: 0 for the first, the tick of a swap for the rest
+///           16 bytes: its id, as small hex digits
+///     ..  the tape, as `sim.Tape.encode` writes it
+///
+/// Version 1 ("DUNLTAP1") has the level's name, the hash of tick 0 and the tape: a world
+/// with no game half, saved with no hash.
+namespace world
+
+priv const FILE_MAGIC: [u8; 8] = b"DUNLTAP2"
+priv const VERSION_ONE: u8 = 49
+
+/// The most images one tape names.
+pub const IMAGES_MOST: u64 = 4096
+
+/// An image of the game and the tick after which it ran. The first of a tape is at tick 0;
+/// a later one is at the tick of its swap: tick `from_tick + 1` is the first it computed.
+@derive(Eq, Show)
+pub struct ImageAt {
+    pub from_tick: u64
+    /// The image's id: 16 small hex digits, a hash of the sources it was built from.
+    pub id: str
+}
+
+/// The world's tick when a tape was saved, and the state hash it had there.
+@derive(Copy, Eq, Show)
+pub struct Saved {
+    pub tick: u64
+    pub hash: u64
+}
+
+/// What a tape file holds.
+pub struct TapeFile {
+    pub level: str
+    /// The state hash of the level at tick 0, when the tape was recorded.
+    pub start: u64
+    /// What the world was when the tape was saved, if that was said.
+    pub saved: Option<Saved>
+    /// Which image ran from which tick, in the order of the ticks. Empty: no game half.
+    pub images: Vec<ImageAt>
+    pub tape: sim.Tape
+}
+
+/// Whether `id` is written as an image's id is: 16 of 0-9 and a-f.
+pub fn good_image(id: str) -> bool {
+    if id.len() != 16 { return false }
+    for i in 0..16u64 {
+        let c = id.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+/// Whether a list of images can stand in a tape of `ticks` ticks: none, or the first at tick
+/// 0 and each later one at a later tick, none past the end, every id written as one.
+pub fn good_images(images: [ImageAt], ticks: u64) -> bool {
+    if images.len > IMAGES_MOST { return false }
+    for i in 0..images.len {
+        if !good_image(images[i].id) || images[i].from_tick > ticks { return false }
+        if i == 0 && images[i].from_tick != 0 { return false }
+        if i > 0 && images[i].from_tick <= images[i - 1].from_tick { return false }
+    }
+    true
+}
+
+/// The image that computes tick `tick + 1`: the last one at or before `tick`. `.None` for a
+/// tape with no images.
+pub fn image_for(images: [ImageAt], tick: u64) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..images.len {
+        if images[i].from_tick <= tick { found = .Some(images[i].id.clone()) }
+    }
+    found
+}
+
+/// Why some bytes are not a tape file.
+@derive(Copy, Eq, Show)
+pub enum BadTapeFile {
+    TooShort,
+    NotATapeFile,
+    /// It is a tape file of another version of this layout.
+    OtherVersion,
+    /// The level's name is empty, too long, or not written as a level's name is.
+    BadLevelName,
+    /// The list of images is not one: an id that is no id, ticks out of order or past the end.
+    BadImages,
+    /// The saved hash is said to be of a tick past the tape's end.
+    BadSaved,
+    /// The tape inside is not one. `why` is `sim`'s own reason.
+    BadTape { why: sim.BadTape },
+}
+
+/// The reason in words, for a refusal.
+pub fn BadTapeFile.words(b: BadTapeFile) -> str {
+    match b {
+        .TooShort => "it is too short to be a tape file",
+        .NotATapeFile => "it does not start as a tape file does",
+        .OtherVersion => "it is a tape file of another version",
+        .BadLevelName => "the level's name in it is not written as a level's name is",
+        .BadImages => "the list of the game's images in it is not one",
+        .BadSaved => "it says it was saved at a tick past its own end",
+        .BadTape { why } => "the tape inside it is not one: $why",
+    }
+}
+
+/// Whether `name` is written as a level's name is: a-z, 0-9 and `-`, starting with a letter,
+/// at most 32 bytes.
+pub fn good_level(name: str) -> bool {
+    if name.len() == 0 || name.len() > 32 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 97 && c <= 122
+        if !(letter || (i > 0 && ((c >= 48 && c <= 57) || c == 45))) { return false }
+    }
+    true
+}
+
+/// Appends the file. `level` must be written as a level's name is, and the images must be
+/// able to stand in the tape.
+pub fn TapeFile.encode(level: str, start: u64, saved: Option<Saved>, images: [ImageAt], tape: sim.Tape, mut out: std.bytes.Bytes) requires good_level(level) && good_images(images, tape.len()) {
+    out.push_bytes(FILE_MAGIC)
+    out.push_byte(level.len().to_u8())
+    for i in 0..level.len() { out.push_byte(level.byte(i)) }
+    out.push_u64_le(start)
+    match saved {
+        .Some(at) => {
+            out.push_byte(1)
+            out.push_u64_le(at.tick)
+            out.push_u64_le(at.hash)
+        },
+        .None => out.push_byte(0),
+    }
+    out.push_u16_le(images.len.to_u16())
+    for i in 0..images.len {
+        out.push_u64_le(images[i].from_tick)
+        for k in 0..16u64 { out.push_byte(images[i].id.byte(k)) }
+    }
+    tape.encode(mut out)
+}
+
+/// The file that `encode` wrote, or a file of version 1. Anything else is refused.
+pub fn TapeFile.parse(data: [u8]) -> TapeFile fails { BadTapeFile } {
+    if data.len < 9 { fail .TooShort }
+    for i in 0..7u64 { if data[i] != FILE_MAGIC[i] { fail .NotATapeFile } }
+    let old = data[7] == VERSION_ONE
+    if !old && data[7] != FILE_MAGIC[7] { fail .OtherVersion }
+    let length = data[8].to_u64()
+    if length == 0 || length > 32 { fail .BadLevelName }
+    if data.len < 9 + length + 8 { fail .TooShort }
+    // A byte that is no text becomes a mark that `good_level` refuses.
+    let level = std.text.from_utf8_lossy(data[9..9 + length])
+    if !good_level(level) { fail .BadLevelName }
+    let start = std.bytes.load_u64_le(data, 9 + length)
+    let at = 17 + length
+    let saved: Option<Saved> = .None
+    let images: Vec<ImageAt> = []
+    if !old {
+        if data.len < at + 1 { fail .TooShort }
+        let has = data[at]
+        at += 1
+        if has > 1 { fail .BadSaved }
+        if has == 1 {
+            if data.len < at + 16 { fail .TooShort }
+            saved = .Some(Saved { tick: std.bytes.load_u64_le(data, at), hash: std.bytes.load_u64_le(data, at + 8) })
+            at += 16
+        }
+        if data.len < at + 2 { fail .TooShort }
+        let count = data[at].to_u64() | (data[at + 1].to_u64() << 8)
+        at += 2
+        if count > IMAGES_MOST { fail .BadImages }
+        if data.len < at + count * 24 { fail .TooShort }
+        for _ in 0..count {
+            let from_tick = std.bytes.load_u64_le(data, at)
+            let id = std.text.from_utf8_lossy(data[at + 8..at + 24])
+            images.push(ImageAt { from_tick: from_tick, id: id })
+            at += 24
+        }
+    }
+    let tape = try { sim.Tape.parse(data[at..data.len])? } catch { why => fail BadTapeFile.BadTape { why: why } }
+    // Held once, here, with the tape's length known: every id, the order of the ticks, the end.
+    if !good_images(images.view_of(), tape.len()) { fail .BadImages }
+    if saved is .Some(s) { if s.tick > tape.len() { fail .BadSaved } }
+    TapeFile { level: level, start: start, saved: saved, images: images, tape: move tape }
+}

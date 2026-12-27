@@ -1,0 +1,226 @@
+/// Tests of the levels, the names and the tape file.
+namespace world_tests
+
+pub fn hash_of(mut w: sim.World) -> u64 fails { sim.Nan, phys.Refusal } {
+    let s = sim.Snapshot.new()
+    w.snapshot(sim.Game.none(), mut s)?
+    s.hash()
+}
+
+test "the gym builds, and every thing in it has one name that finds it again" {
+    let b = world.build("gym")?
+    assert b.level == "gym"
+    assert b.world.tick == 0
+    let names = [r.name.clone() for r in b.names.rows()]
+    assert names == ["gym/ball", "gym/crate-1", "gym/crate-2", "gym/crate-3", "gym/crate-4", "gym/crate-5", "gym/floor", "gym/ramp",
+        "gym/walker", "gym/wall-east", "gym/wall-north", "gym/wall-south", "gym/wall-west"]
+    // Every body of the physics world has a name, and so has the one walker, the player.
+    assert b.world.physics.bodies().len + b.world.walkers.len() == b.names.len()
+    for body in b.world.physics.bodies() { assert b.names.of_body(body) is .Some(_) }
+    for r in b.names.rows() {
+        assert b.names.find(r.name) == .Some(r.thing)
+        match r.thing {
+            .Body { body } => assert b.world.physics.holds(body),
+            .Walker { walker } => assert b.world.has_player && b.world.player == walker,
+        }
+    }
+    assert b.names.find("gym/nothing") is .None
+    // What the names say is where the level put it.
+    let .Some(.Body { body: ball }) = b.names.find("gym/ball") else { return std.test.fail_msg("no ball") }
+    assert b.world.physics.position(ball)? == phys.Vec3.new(2.0, 0.3, 2.0)
+    assert b.world.physics.kind(ball)? == phys.BodyKind.Dynamic
+}
+
+test "what a thing of the gym is said to look like is the shape that collides, and no two things share a colour" {
+    let b = world.build("gym")?
+    let seen: Vec<world.Tint> = []
+    for r in b.names.rows() {
+        for t in seen { if t == r.tint { return std.test.fail_msg("two things of the gym have one colour: ${r.name}") } }
+        seen.push(r.tint)
+        assert r.tint.r >= 0.0 && r.tint.r <= 1.0 && r.tint.g >= 0.0 && r.tint.g <= 1.0 && r.tint.b >= 0.0 && r.tint.b <= 1.0
+        // A ray straight down from a little above the top of the shape as said meets the body's own shape there.
+        let (at, top) = match r.thing {
+            .Body { body } => {
+                // The ramp is tilted: its top is not straight above its middle.
+                if r.name == "gym/ramp" { continue }
+                let top: f32 = match r.shape {
+                    .Box { half } => half.y,
+                    .Sphere { radius } => radius,
+                    .Capsule { radius, half_height } => radius + half_height,
+                }
+                (b.world.physics.position(body)?, top)
+            },
+            .Walker { walker } => {
+                // A walker is no body of the physics: its capsule is the mover's own.
+                let w = b.world.walker(walker)?
+                assert r.shape == world.Shape.Capsule { radius: w.mover.radius, half_height: w.mover.half_height }
+                continue
+            },
+        }
+        let hit = b.world.physics.ray(phys.Vec3.new(at.x, at.y + top + 0.25, at.z), phys.Vec3.new(0.0, -1.0, 0.0))?
+        let .Some(h) = hit else { return std.test.fail_msg("nothing under ${r.name}") }
+        let .Body { body: own } = r.thing else { continue }
+        if b.world.physics.body_of_shape(h.shape)? != own { return std.test.fail_msg("the ray above ${r.name} met another body") }
+        let gap = h.point.y - (at.y + top)
+        if gap < -0.01 || gap > 0.01 { return std.test.fail_msg("${r.name} is said to end at ${at.y + top} and the physics ends it at ${h.point.y}") }
+        // And out towards a corner of its top (not at it: the walls overlap at theirs): a box is met
+        // there at the same height, a round thing lower or not at all.
+        let is_box = r.shape is .Box { .. }
+        let out_x: f32 = match r.shape {
+            .Box { half } => half.x * 0.6,
+            .Sphere { radius } => radius * 0.6,
+            .Capsule { radius, .. } => radius * 0.6,
+        }
+        let out_z: f32 = match r.shape {
+            .Box { half } => half.z * 0.6,
+            .Sphere { radius } => radius * 0.6,
+            .Capsule { radius, .. } => radius * 0.6,
+        }
+        let corner = b.world.physics.ray(phys.Vec3.new(at.x + out_x, at.y + top + 0.25, at.z + out_z), phys.Vec3.new(0.0, -1.0, 0.0))?
+        let met = match corner {
+            .Some(c) => b.world.physics.body_of_shape(c.shape)? == own && c.point.y - (at.y + top) > -0.01 && c.point.y - (at.y + top) < 0.01,
+            .None => false,
+        }
+        if met != is_box { return std.test.fail_msg("${r.name} is said to be ${if is_box { "a box" } else { "round" }}, and near the corner of its top the physics says otherwise") }
+    }
+}
+
+test "the gym is the same world every time it is built, at tick 0 and after 300 ticks" {
+    let a = world.build("gym")?
+    let b = world.build("gym")?
+    let first = hash_of(mut a.world)?
+    assert first == hash_of(mut b.world)?
+    let still = sim.Input {}
+    let walking = sim.Input { move_y: 127 }
+    for i in 0..300u64 {
+        let input = if i < 150 { walking } else { still }
+        sim.step(mut a.world, sim.Game.none(), sim.Record { input: input, edits: [] })?
+        sim.step(mut b.world, sim.Game.none(), sim.Record { input: input, edits: [] })?
+    }
+    let after = hash_of(mut a.world)?
+    assert after == hash_of(mut b.world)?
+    // The two hashes are written out: this test then says on each machine whether it builds
+    // and steps the gym to the same bits as the machine that wrote them (Linux, x86-64).
+    assert first == 0xe80b6a7f1792f095u64
+    assert after == 0xa42f640d8b9ac221u64
+    // The walk did something: the world is not the one it started as.
+    assert after != first
+    assert a.world.walkers[0].mover.pos.z > 1.0
+}
+
+test "an unknown level is refused with the list of those there are" {
+    let got = try world.build("cellar")
+    assert got is .Err(.NoLevel { .. })
+    if got is .Err(.NoLevel { level, known }) { assert level == "cellar" && known == ["gym"] }
+    // The table is in the order of the names.
+    let sorted = world.levels()
+    sorted.sort()
+    assert sorted == world.levels()
+}
+
+test "a name is level/thing in small letters, digits and dashes, and no name is taken twice" {
+    for good in ["gym/ball", "gym/crate-1", "a/b", "hall-2/lamp-desk"] { assert world.good_name(good) }
+    for bad in ["", "ball", "gym/", "/ball", "gym//ball", "gym/a/b", "Gym/ball", "gym/Ball", "gym/1ball", "gym/-a", "gym/ball ", "gym/b all", "../gym/ball", "gym/é"] {
+        assert !world.good_name(bad)
+    }
+    let n = world.Names.new()
+    let thing = world.Thing.Body { body: phys.Body.none() }
+    let shape = world.Shape.Sphere { radius: 1.0 }
+    let grey = world.tint(0.5, 0.5, 0.5)
+    n.add("gym/b", thing, shape, grey)?
+    n.add("gym/a", thing, shape, grey)?
+    n.add("gym/c", thing, shape, grey)?
+    assert [r.name.clone() for r in n.rows()] == ["gym/a", "gym/b", "gym/c"]
+    assert (try n.add("gym/a", thing, shape, grey)) == .Err(world.BadName.Taken { name: "gym/a" })
+    assert (try n.add("Gym/A", thing, shape, grey)) == .Err(world.BadName.NotAName { name: "Gym/A" })
+    // What a game makes is called so, and nothing of a level.
+    assert world.good_name("made/ball-1") && (try n.add("made/ball-1", thing, shape, grey)) == .Err(world.BadName.NotAName { name: "made/ball-1" })
+    assert n.len() == 3
+}
+
+test "a tape file says its level and comes back the same; anything else is refused" {
+    let tape = sim.Tape.new()
+    tape.push(sim.Input { move_y: 127 }, [sim.Edit.PushBody { body: phys.Body.none(), impulse: phys.Vec3.new(0.0, 80.0, 0.0) }])?
+    tape.push(sim.Input { buttons: sim.BUTTON_JUMP }, [])?
+    let file = std.bytes.Bytes.new()
+    world.TapeFile.encode("gym", 0x1122334455667788u64, .None, [], tape, mut file)
+    let back = world.TapeFile.parse(file.view_of())?
+    assert back.level == "gym" && back.start == 0x1122334455667788u64
+    assert back.saved is .None && back.images.is_empty()
+    assert back.tape.len() == 2 && back.tape.edit_count() == 1 && back.tape.hash() == tape.hash()
+    let again = std.bytes.Bytes.new()
+    world.TapeFile.encode(back.level, back.start, back.saved, back.images.view_of(), back.tape, mut again)
+    assert again.view_of() == file.view_of()
+    // Bytes that are not this file.
+    assert (try world.TapeFile.parse(b"DUNL")) is .Err(.TooShort)
+    assert (try world.TapeFile.parse(b"this is not a tape file at all")) is .Err(.NotATapeFile)
+    let other = file.view_of().to_vec()
+    other[7] = 51
+    assert (try world.TapeFile.parse(other.view_of())) is .Err(.OtherVersion)
+    let named = file.view_of().to_vec()
+    named[9] = 71
+    assert (try world.TapeFile.parse(named.view_of())) is .Err(.BadLevelName)
+    let cut = file.view_of()[0..file.len() - 1]
+    assert (try world.TapeFile.parse(cut)) is .Err(.BadTape { .. })
+    // A plain `sim` tape with no level in front of it is not one either.
+    let plain = std.bytes.Bytes.new()
+    tape.encode(mut plain)
+    assert (try world.TapeFile.parse(plain.view_of())) is .Err(.NotATapeFile)
+    // 32 bytes is the longest a level's name gets; 33 is refused.
+    for good in ["gym", "hall-2", "abcdefghijklmnopqrstuvwxyzabcdef"] { assert world.good_level(good) }
+    for bad in ["", "Gym", "2hall", "a/b", "abcdefghijklmnopqrstuvwxyzabcdefg"] { assert !world.good_level(bad) }
+}
+
+test "a tape file says which image ran from which tick and the hash it was saved with, and a file of version 1 is still read" {
+    let tape = sim.Tape.new()
+    for _ in 0..5u64 { tape.push(sim.Input {}, [])? }
+    let images: Vec<world.ImageAt> = [world.ImageAt { from_tick: 0, id: "92f6f840903a5e70" }, world.ImageAt { from_tick: 3, id: "00112233445566aa" }]
+    let saved = world.Saved { tick: 5, hash: 0xfeedfacecafebeefu64 }
+    let file = std.bytes.Bytes.new()
+    world.TapeFile.encode("gym", 7, .Some(saved), images.view_of(), tape, mut file)
+    let back = world.TapeFile.parse(file.view_of())?
+    assert back.saved == .Some(saved) && back.images == images && back.tape.len() == 5 && back.start == 7
+    // The image that computes a tick is the last one at or before the tick it starts from.
+    assert world.image_for(images.view_of(), 0) == .Some("92f6f840903a5e70")
+    assert world.image_for(images.view_of(), 2) == .Some("92f6f840903a5e70")
+    assert world.image_for(images.view_of(), 3) == .Some("00112233445566aa")
+    assert world.image_for(images.view_of(), 5) == .Some("00112233445566aa")
+    let none: Vec<world.ImageAt> = []
+    assert world.image_for(none.view_of(), 3) is .None
+    // What cannot stand in a tape: an id that is none, a first image not at tick 0, ticks out of order, a tick past the end.
+    assert world.good_images(images.view_of(), 5) && world.good_images(none.view_of(), 0)
+    assert !world.good_images(images.view_of(), 2)
+    assert !world.good_images([world.ImageAt { from_tick: 1, id: "92f6f840903a5e70" }], 5)
+    assert !world.good_images([world.ImageAt { from_tick: 0, id: "92F6F840903A5E70" }], 5)
+    assert !world.good_images([world.ImageAt { from_tick: 0, id: "92f6f840903a5e7" }], 5)
+    assert !world.good_images([world.ImageAt { from_tick: 0, id: "92f6f840903a5e70" }, world.ImageAt { from_tick: 0, id: "00112233445566aa" }], 5)
+    // The same in a file: each is refused when it is read.
+    let bytes = file.view_of().to_vec()
+    let id_at: u64 = 8 + 1 + 3 + 8 + 1 + 16 + 2 + 8
+    let spoiled = bytes.clone()
+    spoiled[id_at] = 71
+    assert (try world.TapeFile.parse(spoiled.view_of())) is .Err(.BadImages)
+    let late = bytes.clone()
+    late[id_at - 8] = 9
+    assert (try world.TapeFile.parse(late.view_of())) is .Err(.BadImages)
+    let past = bytes.clone()
+    past[8 + 1 + 3 + 8 + 1] = 6
+    assert (try world.TapeFile.parse(past.view_of())) is .Err(.BadSaved)
+    // Version 1: the name, the hash of tick 0, and the tape. No image, no saved hash.
+    let one = std.bytes.Bytes.new()
+    one.push_bytes(b"DUNLTAP1")
+    one.push_byte(3)
+    one.push_bytes(b"gym")
+    one.push_u64_le(7)
+    tape.encode(mut one)
+    let first = world.TapeFile.parse(one.view_of())?
+    assert first.level == "gym" && first.start == 7 && first.saved is .None && first.images.is_empty() && first.tape.hash() == tape.hash()
+}
+
+test "the bodies a game may act on are the level's dynamic bodies, in the order of the names" {
+    let b = world.build("gym")?
+    let moving = b.moving()
+    let names: Vec<str> = []
+    for body in moving { names.push(b.names.of_body(body) ?? "") }
+    assert names == ["gym/ball", "gym/crate-1", "gym/crate-2", "gym/crate-3", "gym/crate-4", "gym/crate-5"]
+}

@@ -1,0 +1,567 @@
+/// What the daemon knows about itself and its sessions, and the services through which a
+/// command may ask. A command never reads a clock or a socket: the loop in `serve.blood`
+/// writes the time and the session of the call here before the command runs.
+namespace daemon
+
+/// The engine's version and the Blood it was built for.
+pub const VERSION: str = "0.1.0+blood0.0.25"
+
+/// The codes the fronts raise by themselves, before or around a command.
+@derive(Copy, Eq, std.Variants)
+pub enum Own {
+    HostNotBuilt,
+    NoSession,
+    SessionExists,
+    SessionKept,
+    BadRequest,
+    LineTooLong,
+    DaemonOnly,
+    ModeOnly,
+    CallInCall,
+    AlreadyRunning,
+    DaemonUnreachable,
+    DaemonFailed,
+    MissingValue,
+}
+
+pub fn Own.code(o: daemon.Own) -> str {
+    match o {
+        .HostNotBuilt => "host_not_built",
+        .NoSession => "no_session",
+        .SessionExists => "session_exists",
+        .SessionKept => "session_kept",
+        .BadRequest => "bad_request",
+        .LineTooLong => "line_too_long",
+        .DaemonOnly => "daemon_only",
+        .ModeOnly => "mode_only",
+        .CallInCall => "call_in_call",
+        .AlreadyRunning => "already_running",
+        .DaemonUnreachable => "daemon_unreachable",
+        .DaemonFailed => "daemon_failed",
+        .MissingValue => "missing_value",
+    }
+}
+
+pub fn Own.means(o: daemon.Own) -> str {
+    match o {
+        .HostNotBuilt => "`--host` was given, and reaching a daemon on another machine is not built yet",
+        .NoSession => "no session has that name in this project's daemon",
+        .SessionExists => "a session of that name already exists",
+        .SessionKept => "the session `main` is always there and cannot be dropped",
+        .BadRequest => "a line sent to the command port was not one request",
+        .LineTooLong => "a line sent to the command port was longer than the port accepts",
+        .DaemonOnly => "the command needs a session and was run where there is none; a fault in the front",
+        .ModeOnly => "the command is a way of starting the program, not something to call",
+        .CallInCall => "call was asked to run call",
+        .AlreadyRunning => "a daemon is already running for this project on this machine",
+        .DaemonUnreachable => "the project's daemon did not start or did not answer in time",
+        .DaemonFailed => "the daemon could not open its command port",
+        .MissingValue => "an option for every command was not followed by its value",
+    }
+}
+
+pub fn Own.retry(o: daemon.Own) -> bool { o is .DaemonUnreachable }
+
+/// The fronts' own codes, in declaration order, for `describe --errors`.
+pub fn own_codes() -> Vec<cmd.Code> {
+    [cmd.Code { code: o.code(), means: o.means(), retry: o.retry() } for o in std.Variants.values<daemon.Own>()]
+}
+
+pub fn refusal(o: daemon.Own, what: str, next: str) -> cmd.Refusal {
+    cmd.Refusal { code: o.code(), what: what.clone(), next: next.clone(), retry: o.retry() }
+}
+
+/// Whether `name` can be a session's name.
+pub fn good_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        if !(plain || (i > 0 && (c == 45 || c == 95))) { return false }
+    }
+    true
+}
+
+/// How a session's name is written, in one line: the help, the schema and the refusal say it.
+pub const NAME_GRAMMAR: str = "1 to 32 of a-z, 0-9, - and _, starting with a letter or a digit"
+
+/// A session's name. Only `Name.from_text` makes one, so whoever holds one holds a good name.
+@derive(Eq)
+pub struct Name {
+    priv text: str,
+}
+
+pub fn Name.from_text(text: str) -> Option<daemon.Name> {
+    if daemon.good_name(text) { .Some(daemon.Name { text: text.clone() }) } else { .None }
+}
+
+pub fn Name.to_text(n: daemon.Name) -> str { n.text.clone() }
+
+impl cmd.Arg for Name {
+    fn kind() -> cmd.Kind { cmd.written("session name", NAME_GRAMMAR) }
+    fn from_value(v: cmd.Value) -> Option<Name> { Name.from_text(v.as_text()?) }
+    fn to_value(n: Name) -> cmd.Value { cmd.Value.from_text(n.to_text()) }
+}
+
+/// One session as `status` and `session-list` show it.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct SessionRow {
+    /// The session's name.
+    pub name: str,
+    /// Calls answered in this session since it was made.
+    pub calls: u64,
+    /// Seconds since the last call in it.
+    pub idle_s: u64,
+    /// The level of the world it holds; empty when it holds none.
+    pub level: str,
+    /// The tick its world is at.
+    pub tick: u64,
+    /// Whether its world is still on disk, kept by an earlier daemon. The first command that
+    /// needs the world makes it again by replaying its tape, and says so in a note.
+    pub asleep: bool,
+}
+
+/// What runs for this project, as `status` says it. With no daemon running, `running` is
+/// false, `note` says what was found instead, and the rest is empty.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Report {
+    /// Whether a daemon runs for this project.
+    pub running: bool,
+    /// The project's folder: where `.duniya/` is, and what a file's path is counted from.
+    pub project: str,
+    /// Which rule made that folder the project's: a file named `duniya.project` in it or above, or the current folder.
+    pub project_rule: str,
+    /// With no daemon running: what was found instead. Empty otherwise.
+    pub note: str,
+    /// Always false: status starts nothing.
+    pub started_one: bool,
+    /// The daemon's process.
+    pub pid: u64,
+    /// The machine it runs on.
+    pub machine: str,
+    /// The engine's version and the Blood it was built for.
+    pub version: str,
+    /// Why this daemon is running: what started it, and for which command.
+    pub why: str,
+    /// When it started.
+    pub started: str,
+    /// Seconds since then.
+    pub up_s: u64,
+    /// The session this call was answered in.
+    pub session: str,
+    /// One row for each session, `main` first.
+    pub sessions: Vec<daemon.SessionRow>,
+    /// Fronts connected to the port right now, this caller included.
+    pub fronts: u64,
+    /// Calls answered since it started.
+    pub calls: u64,
+    /// The daemon ends by itself after this many seconds with no front connected and no call. It then writes each session's tape under .duniya/sessions/.
+    pub quiet_limit_s: u64,
+    /// The command port.
+    pub port: str,
+}
+
+/// What `status` says when nothing runs.
+pub fn Report.absent(project: str, found_by: str, note: str) -> daemon.Report {
+    daemon.Report {
+        running: false, project: project.clone(), project_rule: found_by.clone(), note: note.clone(), started_one: false,
+        pid: 0, machine: "", version: "", why: "", started: "", up_s: 0, session: "", sessions: [],
+        fronts: 0, calls: 0, quiet_limit_s: 0, port: "",
+    }
+}
+
+priv struct Kept {
+    name: str,
+    calls: u64,
+    last_ms: u64,
+    seat: daemon.Seat,
+}
+
+priv fn kept(name: str, last_ms: u64) -> Kept {
+    Kept { name: name.clone(), calls: 0, last_ms, seat: daemon.Seat.fresh() }
+}
+
+/// The daemon's own state. One value for the daemon's life, shared by the loop and by the
+/// layer that answers commands.
+pub struct State {
+    priv project: str,
+    priv found_by: str,
+    priv pid: u64,
+    priv machine: str,
+    priv why: str,
+    priv started: str,
+    priv started_ms: u64,
+    priv quiet_s: u64,
+    priv port: str,
+    priv sessions: Vec<Kept>,
+    priv current: str,
+    priv now_ms: u64,
+    priv fronts: u64,
+    priv calls: u64,
+    priv stop: Option<str>,
+    /// What the front itself has to say about the call being answered. The loop takes them
+    /// for the receipt's stamp.
+    priv notes: Vec<str>,
+    /// Where the project's game is, if it has one.
+    priv game: daemon.GamePlan,
+}
+
+pub fn State.new(project: str, pid: u64, machine: str, why: str, started: str, quiet_s: u64, port: str) -> daemon.State {
+    daemon.State {
+        project: project.clone(), found_by: "", pid, machine: machine.clone(), why: why.clone(),
+        started: started.clone(), started_ms: 0, quiet_s, port: port.clone(),
+        sessions: [kept(MAIN, 0)],
+        current: MAIN, now_ms: 0, fronts: 0, calls: 0, stop: .None, notes: [],
+        game: daemon.GamePlan.none("the daemon was told of no game"),
+    }
+}
+
+/// The state with the rule that found the project's folder, for `status`.
+pub fn State.found_by(move s: daemon.State, rule: str) -> daemon.State {
+    s.found_by = rule.clone()
+    s
+}
+
+/// The state with the project's game, as `main` found it.
+pub fn State.with_game(move s: daemon.State, move plan: daemon.GamePlan) -> daemon.State {
+    s.game = plan
+    s
+}
+
+/// What was said about the call just answered; the list is empty afterwards.
+pub fn State.take_notes(mut s: daemon.State) -> Vec<str> { std.mem.take(mut s.notes) }
+
+/// The first call this daemon answers says that a daemon now runs, and how it ends: a
+/// caller who started it by its first command did not ask for one by name.
+pub fn State.announced(move s: daemon.State) -> daemon.State {
+    s.notes.push("this is the first call answered by the project's daemon, pid ${s.pid}, which was ${s.why}; `duniya daemon-stop` ends it, and it ends by itself after ${s.quiet_s} s with no call and no front connected; sessions that hold a world are kept as tapes and come back with the next daemon")
+    s
+}
+
+pub fn State.machine(s: daemon.State) -> str { s.machine.clone() }
+
+pub fn State.quiet_s(s: daemon.State) -> u64 { s.quiet_s }
+
+pub fn State.has(s: daemon.State, name: str) -> bool {
+    for k in s.sessions {
+        if k.name == name { return true }
+    }
+    false
+}
+
+pub fn State.names(s: daemon.State) -> Vec<str> { [k.name.clone() for k in s.sessions] }
+
+/// The loop's part before a call: the time, the fronts connected, and whose call it is.
+pub fn State.enter(mut s: daemon.State, session: str, now_ms: u64, fronts: u64) {
+    if s.started_ms == 0 { s.started_ms = now_ms }
+    s.now_ms = now_ms
+    s.fronts = fronts
+    s.current = session.clone()
+    s.calls = s.calls + 1
+    for k in mut s.sessions {
+        if k.name == session {
+            k.calls = k.calls + 1
+            k.last_ms = now_ms
+        }
+    }
+}
+
+/// Why the daemon was asked to stop, once it was.
+pub fn State.stop_asked(s: daemon.State) -> Option<str> { s.stop.clone() }
+
+pub fn State.report(s: daemon.State) -> daemon.Report {
+    let rows: Vec<daemon.SessionRow> = []
+    for k in s.sessions {
+        let idle = if k.last_ms == 0 { s.now_ms - s.started_ms } else { s.now_ms - k.last_ms }
+        let w = k.seat.row()
+        rows.push(daemon.SessionRow {
+            name: k.name.clone(), calls: k.calls, idle_s: idle / 1000,
+            level: w.level.clone(), tick: w.tick, asleep: k.seat.asleep(),
+        })
+    }
+    daemon.Report {
+        running: true, project: s.project.clone(), project_rule: s.found_by.clone(), note: "", started_one: false, pid: s.pid, machine: s.machine.clone(),
+        version: VERSION, why: s.why.clone(), started: s.started.clone(),
+        up_s: (s.now_ms - s.started_ms) / 1000, session: s.current.clone(), sessions: rows,
+        fronts: s.fronts, calls: s.calls, quiet_limit_s: s.quiet_s, port: s.port.clone(),
+    }
+}
+
+priv fn session_open(mut s: daemon.State, name: str) fails { cmd.Refusal } {
+    if s.has(name) {
+        fail daemon.refusal(.SessionExists, "a session called `$name` already exists", "work in it with `list --session $name`; `duniya session-list` shows every session")
+    }
+    s.sessions.push(kept(name, s.now_ms))
+}
+
+priv fn session_close(mut s: daemon.State, name: str) needs { daemon.Stage } fails { cmd.Refusal } {
+    if name == MAIN {
+        fail daemon.refusal(.SessionKept, "`main` is the session every call without `--session` uses; it stays", "session-list")
+    }
+    if !s.has(name) {
+        fail daemon.refusal(.NoSession, "no session is called `$name`; there are ${std.text.join(s.names(), ", ")}", "session-list")
+    }
+    for k in mut s.sessions {
+        if k.name == name { let_go(mut k.seat) }
+    }
+    s.sessions.retain { k => k.name != name }
+}
+
+/// What a front sees when it looks for the daemon.
+pub enum Seen {
+    Running { report: daemon.Report },
+    /// Nothing is running. `note` says what was found instead: nothing, or what a daemon
+    /// that ended without tidying up left behind.
+    Absent { project: str, found_by: str, note: str },
+}
+
+/// Reads the daemon. Looking starts nothing.
+pub service Watch {
+    fn look() -> daemon.Seen;
+}
+
+/// Ends the daemon. Outside a daemon the answer is false: there was nothing to end.
+pub service Helm {
+    fn stop(why: str) -> bool;
+}
+
+/// Makes and drops sessions, and says which session a call is for. Only a daemon has them.
+pub service Sessions {
+    fn current() -> str fails { cmd.Refusal };
+    fn open(name: daemon.Name) fails { cmd.Refusal };
+    fn drop(name: daemon.Name) fails { cmd.Refusal };
+}
+
+/// A tape and what `tape-save` says of it.
+pub struct Taped {
+    pub facts: daemon.TapeOut,
+    pub bytes: Vec<u8>,
+}
+
+/// Reads the world of the session a call is for, and changes nothing in it.
+pub service WorldRead {
+    fn things() -> daemon.Listing fails { cmd.Refusal };
+    fn thing(name: str) -> daemon.Shown fails { cmd.Refusal };
+    fn tape() -> daemon.Taped fails { cmd.Refusal };
+    /// The world as a picture is drawn from it.
+    fn sight() -> daemon.Sight fails { cmd.Refusal };
+}
+
+/// Changes the world of the session a call is for. Only a daemon holds one. Nothing behind
+/// this service or `WorldRead` reads a clock, a random source or a file.
+pub service Worlds {
+    fn load(level: str, replace: bool, without_game: bool) -> daemon.Loaded fails { cmd.Refusal };
+    /// The revision of a thing before the edit, and what the edit did.
+    fn edit(name: str, how: daemon.EditKind, by: daemon.Triple) -> (u64, daemon.Edited) fails { cmd.Refusal };
+    fn step(n: u64, input: sim.Input, steer: bool, fresh: bool) -> daemon.Stepped fails { cmd.Refusal };
+    /// Back by `back` ticks, or to the tick `to`; one of the two.
+    fn rewind(back: Option<u64>, to: Option<u64>) -> daemon.Rewound fails { cmd.Refusal };
+    /// A world from a tape file's bytes, in place of the session's. The tick the world it
+    /// replaced was at, and what the replay came to.
+    fn play(data: Vec<u8>, until: Option<u64>, every: u64, replace: bool) -> (u64, daemon.Played) fails { cmd.Refusal };
+    /// A trial: `trial_run` steps the world with no input and writes no tape, and
+    /// `trial_end` gives the world back as `trial_begin` found it.
+    fn trial_begin() -> daemon.Sizes fails { cmd.Refusal };
+    fn trial_run(n: u64) fails { cmd.Refusal };
+    fn trial_end() -> daemon.Sizes fails { cmd.Refusal };
+    /// Takes the game's sources as they are now. The revision of the game half before, and what happened.
+    fn swap() -> (u64, daemon.Swapped) fails { cmd.Refusal };
+    /// Holds the world as it is, so that `put_back` can make it this again whatever is done
+    /// to it in between; `let_stand` lets the hold go.
+    fn hold() -> daemon.Sizes fails { cmd.Refusal };
+    fn put_back() -> daemon.Sizes fails { cmd.Refusal };
+    fn let_stand();
+}
+
+/// The daemon's layer over its own state.
+pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Watch, Helm, Sessions, WorldRead, Worlds, Counter needs { daemon.Stage } {
+    fn look() -> daemon.Seen {
+        .Running { report: std.sync.Shared.with_mutex(s) { mut st => st.report() } }
+    }
+    fn stop(why: str) -> bool {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            if st.stop is .None { st.stop = .Some(why.clone()) }
+            true
+        }
+    }
+    fn current() -> str fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st => st.current.clone() }
+    }
+    fn open(name: daemon.Name) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st => session_open(mut st, name.to_text())? }
+    }
+    fn drop(name: daemon.Name) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st => session_close(mut st, name.to_text())? }
+    }
+    fn load(level: str, replace: bool, without_game: bool) -> daemon.Loaded fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st => world_load(mut st, level, replace, without_game)? }
+    }
+    fn things() -> daemon.Listing fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            st.sessions[i].seat.scenes[0].things()?
+        }
+    }
+    fn thing(name: str) -> daemon.Shown fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            st.sessions[i].seat.scenes[0].thing(name)?
+        }
+    }
+    fn edit(name: str, how: daemon.EditKind, by: daemon.Triple) -> (u64, daemon.Edited) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            let before = st.sessions[i].seat.scenes[0].revision(name)
+            (before, daemon.Scene.edit(mut st.sessions[i].seat.scenes[0], name, how, by)?)
+        }
+    }
+    fn step(n: u64, input: sim.Input, steer: bool, fresh: bool) -> daemon.Stepped fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.step(mut st.sessions[i].seat.scenes[0], n, input, steer, fresh)?
+        }
+    }
+    fn rewind(back: Option<u64>, to: Option<u64>) -> daemon.Rewound fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            let now = st.sessions[i].seat.scenes[0].tick()
+            let target = match to {
+                .Some(tick) => tick,
+                .None => {
+                    let n = back ?? 1
+                    if n > now {
+                        fail not(.NoSuchTick, "the world is at tick $now and cannot go back $n ticks", "`rewind --to 0` for the start")
+                    }
+                    now - n
+                },
+            }
+            daemon.Scene.rewind(mut st.sessions[i].seat.scenes[0], target)?
+        }
+    }
+    fn tape() -> daemon.Taped fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            let facts = daemon.Scene.tape_facts(mut st.sessions[i].seat.scenes[0])?
+            daemon.Taped { facts, bytes: st.sessions[i].seat.scenes[0].tape_bytes() }
+        }
+    }
+    fn sight() -> daemon.Sight fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            st.sessions[i].seat.scenes[0].sight(st.current)?
+        }
+    }
+    fn play(data: Vec<u8>, until: Option<u64>, every: u64, replace: bool) -> (u64, daemon.Played) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st => world_play(mut st, data, until, every, replace)? }
+    }
+    fn trial_begin() -> daemon.Sizes fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.trial_begin(mut st.sessions[i].seat.scenes[0])?
+        }
+    }
+    fn trial_run(n: u64) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.trial_run(mut st.sessions[i].seat.scenes[0], n)?
+        }
+    }
+    fn trial_end() -> daemon.Sizes fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.trial_end(mut st.sessions[i].seat.scenes[0])?
+        }
+    }
+    fn swap() -> (u64, daemon.Swapped) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            let before = st.sessions[i].seat.scenes[0].swaps()
+            (before, daemon.Scene.swap(mut st.sessions[i].seat.scenes[0])?)
+        }
+    }
+    fn hold() -> daemon.Sizes fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.hold(mut st.sessions[i].seat.scenes[0])?
+        }
+    }
+    fn put_back() -> daemon.Sizes fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.put_back(mut st.sessions[i].seat.scenes[0])?
+        }
+    }
+    fn let_stand() {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            for k in mut st.sessions {
+                if k.name == st.current && !k.seat.scenes.is_empty() { k.seat.scenes[0].let_stand() }
+            }
+        }
+    }
+    fn add(by: u64) -> (daemon.CounterBox, daemon.CounterBox) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = current_at(st)?
+            let before = st.sessions[i].seat.counter
+            let after = daemon.CounterBox { count: std.u64.saturating_add(before.count, by), revision: before.revision + 1 }
+            st.sessions[i].seat.counter = after
+            (before, after)
+        }
+    }
+}
+
+priv fn elsewhere(what: str) -> cmd.Refusal {
+    daemon.refusal(.DaemonOnly, "$what needs a session, and this process is not the daemon", "report it; the front must send this command to the daemon")
+}
+
+/// The layer of a front that is not a daemon and found none to ask.
+pub layer Engine.Absent(move p: daemon.Paths): Watch, Helm, Sessions, WorldRead, Worlds, Eyes, Counter needs { std.sys.Fs } {
+    fn look() -> daemon.Seen {
+        let note = match daemon.read_port_file(p) {
+            .Some(f) => "a port file is left from pid ${f.pid}, started ${f.started}, and nothing listens there: that daemon ended without tidying up",
+            .None => "no port file",
+        }
+        .Absent { project: p.project.clone(), found_by: p.found_by.clone(), note }
+    }
+    fn stop(_why: str) -> bool { false }
+    fn current() -> str fails { cmd.Refusal } { fail elsewhere("the call") }
+    fn open(_name: daemon.Name) fails { cmd.Refusal } { fail elsewhere("session-new") }
+    fn drop(_name: daemon.Name) fails { cmd.Refusal } { fail elsewhere("session-drop") }
+    fn load(_level: str, _replace: bool, _without_game: bool) -> daemon.Loaded fails { cmd.Refusal } { fail elsewhere("load") }
+    fn things() -> daemon.Listing fails { cmd.Refusal } { fail elsewhere("list") }
+    fn thing(_name: str) -> daemon.Shown fails { cmd.Refusal } { fail elsewhere("show") }
+    fn edit(_name: str, _how: daemon.EditKind, _by: daemon.Triple) -> (u64, daemon.Edited) fails { cmd.Refusal } { fail elsewhere("an edit") }
+    fn step(_n: u64, _input: sim.Input, _steer: bool, _fresh: bool) -> daemon.Stepped fails { cmd.Refusal } { fail elsewhere("step") }
+    fn rewind(_back: Option<u64>, _to: Option<u64>) -> daemon.Rewound fails { cmd.Refusal } { fail elsewhere("rewind") }
+    fn tape() -> daemon.Taped fails { cmd.Refusal } { fail elsewhere("tape-save") }
+    fn sight() -> daemon.Sight fails { cmd.Refusal } { fail elsewhere("look") }
+    fn see(_ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } { fail elsewhere("look") }
+    fn play(_data: Vec<u8>, _until: Option<u64>, _every: u64, _replace: bool) -> (u64, daemon.Played) fails { cmd.Refusal } { fail elsewhere("tape-run") }
+    fn trial_begin() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("a trial") }
+    fn trial_run(_n: u64) fails { cmd.Refusal } { fail elsewhere("a trial") }
+    fn trial_end() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("a trial") }
+    fn swap() -> (u64, daemon.Swapped) fails { cmd.Refusal } { fail elsewhere("swap") }
+    fn hold() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("run") }
+    fn put_back() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("run") }
+    fn let_stand() {}
+    fn add(_by: u64) -> (daemon.CounterBox, daemon.CounterBox) fails { cmd.Refusal } { fail elsewhere("count") }
+}
+
+// ---- the test box
+
+/// TEST BOX. What a session owns of the counter that `count` adds to. It exists to prove
+/// that sessions are isolated, and goes when the simulation arrives.
+@derive(Copy, Eq)
+pub struct CounterBox {
+    pub count: u64,
+    /// How many times it was changed: the revision the receipt's `changed` list shows.
+    pub revision: u64,
+}
+
+pub fn CounterBox.new() -> daemon.CounterBox { daemon.CounterBox { count: 0, revision: 0 } }
+
+/// TEST BOX. The one thing a command can do to the session's counter. The daemon's layer
+/// answers it from the seat of the session the call is for.
+pub service Counter {
+    /// Adds `by` and answers the box as it was before and as it is now.
+    fn add(by: u64) -> (daemon.CounterBox, daemon.CounterBox) fails { cmd.Refusal };
+}

@@ -1,0 +1,336 @@
+/// A camera that follows someone from behind and does not go through walls.
+///
+/// One look at a time (`Follow.look`), it is given where the followed one is, which way the player looks, the seconds since the
+/// look before, and a way to ask how far a ball gets. It answers a `Pose`. Kept between looks: the place it follows, which
+/// lags; the length of the boom and the share of the shoulder, which give way fast and come back slowly; and the eye.
+///
+/// **Out of walls is a promise.** The eye is only ever put where a ball of `Rig.ball` metres got to: from inside the followed
+/// one round every corner of the way, or straight from where the eye was. **No jump is a promise with one exception:** a look
+/// moves the eye by what the turn and the walk do and `Rig.give` on top, unless something came between that leaves no free
+/// way. Then the eye is before it in that look, and `Seen.jumped` says so.
+namespace camera
+
+/// A place or a way, in metres. Right-handed, y up.
+@derive(Copy, Eq, Show, std.Json)
+pub struct V3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn V3.scale(a: V3, k: f32) -> V3 { v3(a.x * k, a.y * k, a.z * k) }
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V3.length(a: V3) -> f32 { core.maths.sqrt(a.dot(a)) }
+
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn size(x: f32) -> f32 { if x < 0.0 { 0.0 - x } else { x } }
+fn within(x: f32, low: f32, high: f32) -> f32 { most(low, least(x, high)) }
+
+/// Which way the player looks, in radians. `yaw` 0 looks along +z and grows towards +x; `pitch` is up.
+@derive(Copy, Eq, Show)
+pub struct Look { pub yaw: f32 = 0.0, pub pitch: f32 = 0.0 }
+
+/// The way a look goes, one metre long.
+pub fn Look.ahead(l: Look) -> V3 {
+    let (sy, cy) = core.maths.sin_cos(l.yaw)
+    let (sp, cp) = core.maths.sin_cos(l.pitch)
+    v3(sy * cp, sp, cy * cp)
+}
+
+/// To the right of a look, level.
+pub fn Look.right(l: Look) -> V3 {
+    let (s, c) = core.maths.sin_cos(l.yaw)
+    v3(0.0 - c, 0.0, s)
+}
+
+/// The look turned to the right and up by so many radians, and held between two pitches.
+pub fn Look.turned(l: Look, right: f32, up: f32, lowest: f32, highest: f32) -> Look {
+    Look { yaw: core.maths.wrap_angle(l.yaw - right), pitch: within(l.pitch + up, lowest, highest) }
+}
+
+/// What a camera is like: a game's numbers. The defaults are for a test room.
+@derive(Copy, Eq, Show)
+pub struct Rig {
+    /// How far behind, in metres, when nothing is in the way.
+    pub boom: f32 = 3.4
+    /// To the right of the followed place, in metres; negative is over the left shoulder.
+    pub shoulder: f32 = 0.45
+    /// Above the followed place.
+    pub above: f32 = 0.1
+    /// How long the camera takes to have gone half the way to where the followed one is now: level, and up or down.
+    /// Longer up and down, so that stairs do not shake the picture.
+    pub lag: f32 = 0.05
+    pub lag_up: f32 = 0.11
+    /// How far behind it may ever fall, in metres.
+    pub lag_most: f32 = 0.6
+    /// The half-times of the boom: when it has to be shorter, and when it may be longer again.
+    pub pull_in: f32 = 0.035
+    pub ease_out: f32 = 0.35
+    /// The turn, in radians a second, from which on what it feels to the sides counts in full.
+    pub brisk: f32 = 1.5
+    /// The most the eye is moved, in metres a second, beyond what the turn and the walk move it: a wall that is suddenly in
+    /// the way pulls it in at this speed. At sixty looks a second, 15 is a quarter of a metre a look.
+    pub give: f32 = 15.0
+    /// How many metres ahead it feels, the way the followed one goes, for a place too narrow for the shoulder.
+    pub foresee: f32 = 1.2
+    /// The ball that is swept, in metres. More than from the eye to a corner of the near plane, or a wall shows its inside.
+    pub ball: f32 = 0.2
+    /// How far to each side, in radians, it feels for a wall it is about to turn into.
+    pub feel: f32 = 0.35
+    /// The angle from the top of the picture to the bottom, in radians.
+    pub fov_y: f32 = 1.0
+}
+
+/// Where a picture is taken from.
+@derive(Copy, Eq, Show)
+pub struct Pose { pub eye: V3 = V3 {}, pub look: Look = Look {}, pub fov_y: f32 = 1.0 }
+
+/// Who is followed, at one look.
+@derive(Copy, Eq, Show)
+pub struct Subject {
+    /// A place well inside them: the way of every ball begins here, so a ball of `Rig.ball` must fit here at all times.
+    pub inside: V3
+    /// True when they were put somewhere and did not go there: the camera is there at once. THE one stated cut.
+    pub cut: bool = false
+}
+
+/// What a look came to.
+@derive(Copy, Eq, Show)
+pub struct Seen {
+    pub pose: Pose
+    /// How far the eye is from `Subject.inside`. Nearer than the followed one is thick, it is best not drawn.
+    pub away: f32
+    /// Whether something is in the way of the whole boom.
+    pub blocked: bool
+    /// Whether the eye went further in this look than `Rig.give` allows, because something came between them and there was no
+    /// free way round: a cut, and the only one that was not asked for.
+    pub jumped: bool = false
+}
+
+/// A camera at work: what it keeps from one look to the next.
+@derive(Copy, Eq, Show)
+pub struct Follow {
+    pub rig: Rig = Rig {}
+    /// The place it follows, which lags, and how fast that goes.
+    pub at: V3 = V3 {}
+    pub speed: V3 = V3 {}
+    /// The boom as it is.
+    pub boom: f32 = 0.0
+    /// How much of the way to the shoulder it is, 0 to 1.
+    pub share: f32 = 1.0
+    /// The look before: where the eye was, what it turned about, and which way it looked.
+    pub eye: V3 = V3 {}
+    pub pivot: V3 = V3 {}
+    pub looked: Look = Look {}
+    pub began: bool = false
+}
+
+/// The part that is left after `seconds` of something that halves every `half`.
+fn left_after(seconds: f32, half: f32) -> f32 { if !(half > 0.0) { 0.0 } else { std.f32.exp(-0.6931472 * seconds / half) } }
+
+/// A spring that never swings over, from `x` with speed `v` towards `to`, after `seconds`. It is the exact answer and no
+/// step of a sum, so sixty looks a second and thirty end in one place.
+fn spring(x: f32, v: f32, to: f32, half: f32, seconds: f32) -> (f32, f32) {
+    if !(half > 0.0) { return (to, 0.0) }
+    // Of a critically damped spring half the way is gone when w * t is 1.6783.
+    let w = 1.6783 / half
+    let k = std.f32.exp(0.0 - w * seconds)
+    let off = x - to
+    let b = v + w * off
+    (to + (off + b * seconds) * k, (v - w * b * seconds) * k)
+}
+
+/// How much of a way a ball gets, kept a hair short of what it met.
+fn part_of(way: V3, met: f32) -> f32 {
+    let long = way.length()
+    if met >= 1.0 || !(long > 0.0) { 1.0 } else { most(0.0, met - 0.01 / long) }
+}
+
+/// The next picture. `free(from, radius, along)` answers how much of the way `along` the middle of a ball gets from `from`, from 0
+/// to 1: `phys.World.cast_sphere`'s `fraction`, or 1 when it met nothing. It is asked some twenty times: eight, and once for each ball's width of the boom and of `Rig.foresee`.
+pub fn Follow.look(mut c: Follow, who: Subject, look: Look, seconds: f32, free: (V3, f32, V3) -> f32) -> Seen {
+    let rig = c.rig
+    let dt = within(seconds, 0.0, 0.25)
+    let fresh = who.cut || !c.began
+    if fresh {
+        c.at = who.inside
+        c.speed = V3 {}
+    } else {
+        let (x, vx) = spring(c.at.x, c.speed.x, who.inside.x, rig.lag, dt)
+        let (y, vy) = spring(c.at.y, c.speed.y, who.inside.y, rig.lag_up, dt)
+        let (z, vz) = spring(c.at.z, c.speed.z, who.inside.z, rig.lag, dt)
+        c.at = v3(x, y, z)
+        c.speed = v3(vx, vy, vz)
+        let behind = c.at.sub(who.inside)
+        let long = behind.length()
+        if long > rig.lag_most { c.at = who.inside.add(behind.scale(rig.lag_most / long)) }
+    }
+    // From inside them to the place that lags, from there to the shoulder, and from there back along the boom.
+    let lagging = c.at.sub(who.inside)
+    let pivot = who.inside.add(lagging.scale(part_of(lagging, free(who.inside, rig.ball, lagging))))
+    let back = look.ahead().scale(0.0 - rig.boom)
+    let aside = look.right().scale(rig.shoulder).add(v3(0.0, rig.above, 0.0))
+    let room = part_of(aside, free(pivot, rig.ball, aside))
+    // The shoulder is given up before it must be: where the way there is short soon, going on as now, or further back
+    // along the boom, the boom would meet the side of the doorway a moment later.
+    let share = room
+    let going = V3 { x: c.speed.x, y: 0.0, z: c.speed.z }
+    let pace = going.length()
+    for way in [going.scale(if pace > 0.2 { rig.foresee / pace } else { 0.0 }), back] {
+        let long = way.length()
+        if !(long > 0.01) { continue }
+        let got = long * part_of(way, free(pivot, rig.ball, way))
+        // A ball's width from one place to the next, by distance and not by time: nothing is so thin that it lies between.
+        let far = 2.0 * rig.ball
+        while far <= got + 0.02 && share > 0.0 {
+            share = least(share, part_of(aside, free(pivot.add(way.scale(least(far, got) / long)), rig.ball, aside)))
+            far += 2.0 * rig.ball
+        }
+    }
+    c.share = if fresh { share } else { share + (c.share - share) * left_after(dt, if share < c.share { rig.pull_in } else { rig.ease_out }) }
+    c.share = least(c.share, room)
+    let shoulder = pivot.add(aside.scale(c.share))
+    let clear = rig.boom * part_of(back, free(shoulder, rig.ball, back))
+    let want = clear
+    let turned = if fresh { 0.0 } else { most(size(core.maths.wrap_angle(look.yaw - c.looked.yaw)), size(look.pitch - c.looked.pitch)) }
+    // What is felt to the side is not in the way yet: the further aside, the more boom is left. One who does not turn is not
+    // about to meet it: in a doorway, with a wall to both sides, the boom stays.
+    let slow = 1.0 - within(turned / most(dt, 0.001) / rig.brisk, 0.0, 1.0)
+    let leave = 0.5 * rig.boom * (1.0 + 3.0 * slow)
+    for side in [-1.0f32, -0.5, 0.5, 1.0] {
+        let way = Look { yaw: look.yaw + side * rig.feel, pitch: look.pitch }.ahead().scale(0.0 - rig.boom)
+        let felt = rig.boom * part_of(way, free(shoulder, rig.ball, way))
+        want = least(want, felt + leave * size(side))
+    }
+    // Whatever was wished, not past what the ball met.
+    c.boom = if fresh { clear } else { least(clear, want + (c.boom - want) * left_after(dt, if want < c.boom { rig.pull_in } else { rig.ease_out })) }
+    let eye = shoulder.add(back.scale(c.boom / most(rig.boom, 0.001)))
+    let jumped = false
+    if !fresh {
+        // What the turn and the walk move it by themselves, and no more than `give` on top.
+        let may = rig.give * dt + turned * c.eye.sub(c.pivot).length() + pivot.sub(c.pivot).length()
+        let way = eye.sub(c.eye)
+        let long = way.length()
+        if long > may {
+            let step = way.scale(may / long)
+            let there = c.eye.add(step)
+            // Only through free air, and only where the followed one is still seen from; or it is there at once, and says so.
+            if free(c.eye, rig.ball - 0.005, step) >= 1.0 && free(pivot, 0.5 * rig.ball, there.sub(pivot)) >= 1.0 { eye = there } else { jumped = true }
+        }
+    }
+    c.began = true
+    c.eye = eye
+    c.pivot = pivot
+    c.looked = look
+    Seen { pose: Pose { eye, look, fov_y: rig.fov_y }, away: eye.sub(who.inside).length(), blocked: clear < rig.boom, jumped }
+}
+
+// ---- handing over ---------------------------------------------------------------------------
+
+/// A picture as a place looked at, and from how far away: what a hand-over goes between, so that the eye goes round what it looks at.
+@derive(Copy, Eq, Show)
+pub struct Aim { pub pose: Pose = Pose {}, pub reach: f32 = 1.0 }
+
+/// The aim of a camera at `eye` that looks at `at`. `fallback` is the yaw of one that looks straight up or down.
+pub fn aim(eye: V3, at: V3, fov_y: f32, fallback: f32) -> Aim {
+    let way = at.sub(eye)
+    let level = core.maths.sqrt(way.x * way.x + way.z * way.z)
+    let yaw = if level > 0.0001 { core.maths.atan2(way.x, way.z) } else { fallback }
+    Aim { pose: Pose { eye, look: Look { yaw, pitch: core.maths.atan2(way.y, level) }, fov_y }, reach: way.length() }
+}
+
+/// The picture between the player's camera and another one's, by who has control (D-124): 0 is the player's, 1 the other's. At both ends it
+/// is exactly the one of whoever has it, so a hand-over that moves the authority slowly has no jump, though both cameras move.
+///
+/// Which way round is the short way is asked once, when the hand-over begins, and then kept: a player who turns
+/// while it lasts would otherwise pass the point where the other way becomes the shorter, and the picture would jump there. And the eye goes
+/// round the place that is looked at, which itself goes straight from the one to the other: a straight way for the eye would lead through the
+/// followed one when the two cameras stand on either side of them.
+@derive(Copy, Eq, Show)
+pub struct Handing {
+    /// How far the other's look is from the player's, in radians, more than half round if it has come to that.
+    pub turn: f32 = 0.0
+    pub begun: bool = false
+}
+
+/// Any angle as the same turn within half round.
+fn turned_in(a: f32) -> f32 { core.maths.wrap_angle(a - core.maths.TAU * std.f32.floor(a / core.maths.TAU + 0.5)) }
+
+/// The picture at `authority`, eased by the caller: 0 is the player's to the bit, 1 the other's. Call it for every picture, at 0 and 1 too: there it
+/// forgets which way round it went.
+pub fn Handing.picture(mut h: Handing, player: Aim, other: Aim, authority: f32) -> Pose {
+    let a = within(authority, 0.0, 1.0)
+    if a == 0.0 || a == 1.0 {
+        h.begun = false
+        return if a == 0.0 { player.pose } else { other.pose }
+    }
+    let off = other.pose.look.yaw - player.pose.look.yaw
+    h.turn = if h.begun { h.turn + turned_in(off - h.turn) } else { turned_in(off) }
+    h.begun = true
+    on_the_way(player, other, h.turn, a)
+}
+
+/// The picture at `a` when it turns by `turn` on the whole way from the player's to the other's.
+fn on_the_way(player: Aim, other: Aim, turn: f32, a: f32) -> Pose {
+    let look = Look {
+        yaw: turned_in(player.pose.look.yaw + turn * a)
+        pitch: player.pose.look.pitch + (other.pose.look.pitch - player.pose.look.pitch) * a
+    }
+    let from = player.pose.eye.add(player.pose.look.ahead().scale(player.reach))
+    let to = other.pose.eye.add(other.pose.look.ahead().scale(other.reach))
+    let at = from.add(to.sub(from).scale(a))
+    let reach = player.reach + (other.reach - player.reach) * a
+    Pose { eye: at.sub(look.ahead().scale(reach)), look, fov_y: player.pose.fov_y + (other.pose.fov_y - player.pose.fov_y) * a }
+}
+
+/// Chooses the way round before the first picture of a hand-over, by what is in the way: the short one, or the long one where the short one is walled off
+/// and the long one is not much longer. Without it the short one is taken. It asks some thirty times, once for each hand-over.
+pub fn Handing.choose(mut h: Handing, player: Aim, other: Aim, inside: V3, ball: f32, free: (V3, f32, V3) -> f32) {
+    if h.begun { return }
+    let short = turned_in(other.pose.look.yaw - player.pose.look.yaw)
+    let long = if short > 0.0 { short - core.maths.TAU } else { short + core.maths.TAU }
+    let (best, cost) = (short, 1.0e9f32)
+    for turn in [short, long] {
+        // A long way of more than five radians is a pirouette, whatever is in the way.
+        if size(turn) > 5.0 { continue }
+        let drawn_in: f32 = 0.0
+        for i in 1..16i32 {
+            let way = on_the_way(player, other, turn, i.to_f32() / 16.0).eye.sub(inside)
+            drawn_in = most(drawn_in, way.length() * (1.0 - part_of(way, free(inside, ball, way))))
+        }
+        // A metre drawn in is as bad as two radians more to turn.
+        let c = size(turn) + 2.0 * drawn_in
+        if c < cost { best = turn; cost = c }
+    }
+    h.turn = best
+    h.begun = true
+}
+
+/// The eye of a picture on its way, drawn in towards `inside`, a place in the followed one, as far as a wall between them asks: a hand-over goes
+/// round without looking where it goes, and a player with a wall behind would be shown the inside of it. `free` is as for `Follow.look`. Over the last
+/// part of the way to the other's picture it lets go, for that one was put where it is by hand, and it may be out of sight of the followed one.
+pub fn in_sight(eye: V3, inside: V3, ball: f32, authority: f32, free: (V3, f32, V3) -> f32) -> V3 {
+    let way = eye.sub(inside)
+    let short = 1.0 - part_of(way, free(inside, ball, way))
+    inside.add(way.scale(1.0 - short * within((1.0 - authority) / 0.2, 0.0, 1.0)))
+}
+
+/// An authority on its way to `to`, after `seconds`, taking `over` seconds for the whole way. It goes evenly; `eased` makes the
+/// number to give to `Handing.picture`, slow at both ends.
+pub fn moved(authority: f32, to: f32, seconds: f32, over: f32) -> f32 {
+    if !(over > 0.0) { return to }
+    let step = seconds / over
+    if to > authority { least(to, authority + step) } else { most(to, authority - step) }
+}
+
+pub fn eased(authority: f32) -> f32 {
+    let a = within(authority, 0.0, 1.0)
+    a * a * (3.0 - 2.0 * a)
+}
+
+/// How much of what the player's look stick asks for still counts at `authority`: all of it at 0 and nothing at 1. It is given up sooner than the
+/// picture goes, or a stick that is held over would swing the picture round on top of the hand-over's own turn.
+pub fn look_left(authority: f32) -> f32 {
+    let left = 1.0 - eased(authority)
+    left * left
+}

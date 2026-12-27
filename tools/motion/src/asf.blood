@@ -1,0 +1,225 @@
+/// A reader for CMU's own files: ASF, one actor's skeleton, and AMC, one take on it.
+///
+/// ASF gives each bone a direction and a length in the actor's rest pose, a frame of axes, and the
+/// ways it can turn. AMC gives, a frame after a frame, the root's place and turn and each bone's
+/// turns in degrees. Lengths are inches times 0.45 (CMU's own page says so), 120 frames a second.
+namespace motion
+
+/// CMU's lengths to metres: `(1.0/0.45)*2.54/100.0`, as its FAQ gives it.
+pub const CMU_UNIT: f32 = 0.056444444
+pub const CMU_HZ: u64 = 120
+
+/// Why a file is not one this reader takes.
+pub struct BadFile { pub why: str }
+
+pub struct Bone {
+    pub name: str
+    /// The bone above it, or -1 for the root.
+    pub parent: i64
+    /// From where it begins to where it ends in the rest pose, metres.
+    pub along: V3
+    /// The turn of its own axes in the rest pose.
+    pub axes: Quat
+    /// Which of rx (0), ry (1), rz (2) the take gives, in the file's order.
+    pub ways: Vec<u8>
+    /// The least and most of each way, degrees, as the actor's own file states them.
+    pub limits: Vec<(f32, f32)>
+}
+
+/// Bone 0 is the root: no length, turned by all three.
+pub struct Actor { pub bones: Vec<Bone> }
+
+/// One take on an actor: for each frame the root's place (metres) and every bone's turn against the bone above.
+pub struct Take {
+    pub frames: u64
+    pub bones: u64
+    pub root: Vec<V3>
+    pub turns: Vec<Quat>
+    /// Per frame and bone: the file turns this bone past the limits its actor's file gives it.
+    pub past: Vec<bool>
+}
+
+pub fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.replace("\t", " ").replace("\r", " ").replace("(", " ").replace(")", " ").split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+priv fn real(text: str, what: str) -> f32 fails { BadFile } {
+    let v = try { std.num.parse_f64(text)?.to_f32() } catch { _ => fail BadFile { why: "$what: `$text` is not a number" } }
+    if core.maths.is_nan(v) || std.f32.abs(v) > 1000000.0 { fail BadFile { why: "$what: `$text` is out of range" } }
+    v
+}
+
+/// Turns in degrees about x, then y, then z: the order `XYZ` of every CMU file.
+priv fn turn_xyz(x: f32, y: f32, z: f32) -> Quat {
+    let r = core.maths.PI / 180.0
+    Quat.about(2, z * r).mul(Quat.about(1, y * r)).mul(Quat.about(0, x * r))
+}
+
+pub fn Actor.find(a: Actor, name: str) -> Option<u64> {
+    for i in 0..a.bones.len() { if a.bones[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Actor.parse(text: str) -> Actor fails { BadFile } {
+    let a = Actor { bones: [Bone { name: "root", parent: -1, along: V3 {}, axes: Quat {}, ways: [0, 1, 2], limits: [] }] }
+    let part = ""
+    let (name, direction, length) = ("", V3 {}, 0.0f32)
+    let axes = Quat {}
+    let ways: Vec<u8> = []
+    let limits: Vec<(f32, f32)> = []
+    for line in text.lines() {
+        let w = words_of(line)
+        if w.len() == 0 || w[0].starts_with("#") { continue }
+        if w[0].starts_with(":") {
+            part = w[0].clone()
+            continue
+        }
+        if part == ":units" {
+            if w[0] == "length" && w[1] != "0.45" { fail BadFile { why: "a length unit of `${w[1]}`, not CMU's 0.45" } }
+            if w[0] == "angle" && w[1] != "deg" { fail BadFile { why: "angles that are not in degrees" } }
+        } else if part == ":root" {
+            if w[0] == "order" && std.text.join(w, " ") != "order TX TY TZ RX RY RZ" { fail BadFile { why: "a root order that is not CMU's" } }
+            if w[0] == "axis" && w[1] != "XYZ" { fail BadFile { why: "a root axis that is not XYZ" } }
+        } else if part == ":bonedata" {
+            if w[0] == "begin" {
+                name = ""
+                length = 0.0
+                ways = []
+                limits = []
+            } else if w[0] == "name" && w.len() == 2 { name = w[1].clone() }
+            else if w[0] == "direction" && w.len() == 4 { direction = V3.new(real(w[1], name)?, real(w[2], name)?, real(w[3], name)?) }
+            else if w[0] == "length" && w.len() == 2 { length = real(w[1], name)? }
+            else if w[0] == "axis" && w.len() == 5 {
+                if w[4] != "XYZ" { fail BadFile { why: "$name: an axis order that is not XYZ" } }
+                axes = turn_xyz(real(w[1], name)?, real(w[2], name)?, real(w[3], name)?)
+            } else if w[0] == "dof" {
+                for k in 1..w.len() { ways.push(if w[k] == "rx" { 0 } else if w[k] == "ry" { 1 } else if w[k] == "rz" { 2 } else { fail BadFile { why: "$name: a way of moving `${w[k]}`" } }) }
+            } else if w[0] == "limits" && w.len() == 3 { limits.push((real(w[1], name)?, real(w[2], name)?)) }
+            else if w.len() == 2 && limits.len() > 0 && limits.len() < ways.len() { limits.push((real(w[0], name)?, real(w[1], name)?)) }
+            else if w[0] == "end" {
+                if limits.len() != ways.len() { fail BadFile { why: "$name: ${ways.len()} ways of moving and ${limits.len()} limits" } }
+                if name.is_empty() || !(length > 0.0) { fail BadFile { why: "a bone without a name or a length" } }
+                a.bones.push(Bone { name: name.clone(), parent: -2, along: direction.unit().scale(length * CMU_UNIT), axes: axes, ways: std.mem.take(mut ways), limits: std.mem.take(mut limits) })
+            }
+        } else if part == ":hierarchy" {
+            if w[0] == "begin" || w[0] == "end" { continue }
+            let .Some(p) = a.find(w[0]) else { fail BadFile { why: "the hierarchy names `${w[0]}`, which is no bone" } }
+            for k in 1..w.len() {
+                let .Some(c) = a.find(w[k]) else { fail BadFile { why: "the hierarchy names `${w[k]}`, which is no bone" } }
+                if c <= p { fail BadFile { why: "`${w[k]}` comes before the bone above it" } }
+                a.bones[c].parent = p.to_i64()
+            }
+        }
+    }
+    if a.bones.len() < 2 { fail BadFile { why: "no bones" } }
+    for i in 1..a.bones.len() { if a.bones[i].parent < 0 { fail BadFile { why: "`${a.bones[i].name}` hangs from nothing" } } }
+    a
+}
+
+pub fn Take.parse(a: Actor, text: str) -> Take fails { BadFile } {
+    let n = a.bones.len()
+    let t = Take { frames: 0, bones: n, root: [], turns: [], past: [] }
+    let seen: u64 = 0
+    for line in text.lines() {
+        let w = words_of(line)
+        if w.len() == 0 || w[0].starts_with("#") || w[0].starts_with(":") { continue }
+        if w.len() == 1 {
+            // A frame's number, counted from 1. A gap in it would be a gap in the capture.
+            if w[0] != "${t.frames + 1}" { fail BadFile { why: "frame `${w[0]}` follows frame ${t.frames}" } }
+            t.frames += 1
+            for _ in 0..n {
+                t.turns.push(Quat {})
+                t.past.push(false)
+            }
+            seen = 0
+            continue
+        }
+        let .Some(b) = a.find(w[0]) else { fail BadFile { why: "frame ${t.frames}: `${w[0]}` is no bone of this actor" } }
+        if t.frames == 0 { fail BadFile { why: "numbers before the first frame" } }
+        let skip: u64 = if b == 0 { 4 } else { 1 }
+        if w.len() != skip + a.bones[b].ways.len() { fail BadFile { why: "frame ${t.frames}, `${w[0]}`: ${w.len() - 1} numbers" } }
+        if b == 0 { t.root.push(V3.new(real(w[1], "root")?, real(w[2], "root")?, real(w[3], "root")?).scale(CMU_UNIT)) }
+        let angle: [f32; 3] = [0.0, 0.0, 0.0]
+        for k in 0..a.bones[b].ways.len() {
+            let x = real(w[skip + k], w[0])?
+            angle[a.bones[b].ways[k].to_u64()] = x
+            if b == 0 { continue }
+            // The files let an angle run on past a full turn: 527 is 167.
+            let (least, most) = a.bones[b].limits[k]
+            let whole = x - 360.0 * std.f32.floor((x + 180.0) / 360.0)
+            if whole < least || whole > most { t.past[(t.frames - 1) * n + b] = true }
+        }
+        // The file's turns are about the bone's own axes: into them, turn, and out again.
+        let q = turn_xyz(angle[0], angle[1], angle[2])
+        t.turns[(t.frames - 1) * n + b] = a.bones[b].axes.mul(q).mul(a.bones[b].axes.conj()).normalised()
+        seen += 1
+        if seen == 1 && b != 0 { fail BadFile { why: "frame ${t.frames} does not begin with the root" } }
+    }
+    if t.frames < 2 || t.root.len() != t.frames { fail BadFile { why: "fewer than two whole frames" } }
+    t
+}
+
+/// How many turns of a take pass the limits of their actor's own file, and at which bone the first of them is.
+/// In a run's fast swing CMU's solver loses the lower leg of some actors: the foot then points
+/// backwards for about 0.15 s, half a turn past what its file allows, and the shin swings wrong with it.
+pub fn Take.beyond(t: Take, a: Actor) -> (u64, str) {
+    let (n, where): (u64, str) = (0, "")
+    for f in 0..t.frames {
+        for name in ["lfoot", "rfoot"] {
+            let .Some(b) = a.find(name) else { continue }
+            if !t.past[f * t.bones + b] { continue }
+            if n == 0 { where = "$name, frame $f" }
+            n += 1
+        }
+    }
+    (n, where)
+}
+
+/// Every bone of one frame in the world: how it is turned and where it ends. The root ends where it is.
+pub fn Take.stand(t: Take, a: Actor, f: u64, mut turn: Vec<Quat>, mut ends: Vec<V3>) {
+    turn[0] = t.turns[f * t.bones]
+    ends[0] = t.root[f]
+    for b in 1..t.bones {
+        let p = a.bones[b].parent.to_u64()
+        turn[b] = turn[p].mul(t.turns[f * t.bones + b])
+        ends[b] = ends[p].add(turn[b].rotate(a.bones[b].along))
+    }
+}
+
+/// Frames `first` up to `last` of a take.
+pub fn Take.cut(t: Take, first: u64, last: u64) -> Take fails { BadFile } {
+    if first + 2 > last || last > t.frames { fail BadFile { why: "frames $first to $last are not in a take of ${t.frames}" } }
+    let o = Take { frames: last - first, bones: t.bones, root: [], turns: [], past: [] }
+    for f in first..last {
+        o.root.push(t.root[f])
+        for b in 0..t.bones {
+            o.turns.push(t.turns[f * t.bones + b])
+            o.past.push(t.past[f * t.bones + b])
+        }
+    }
+    o
+}
+
+/// One stride played `times` over. Frame `last` is the same moment of the stride as `first`. What
+/// the two differ by, in the hips' height and in every turn, is spread evenly over the stride, half
+/// before and half after, so that the end meets the beginning; along the ground each stride goes on from the last.
+pub fn Take.looped(t: Take, first: u64, last: u64, times: u64) -> Take fails { BadFile } {
+    if first + 2 > last || last >= t.frames { fail BadFile { why: "a stride from $first to $last is not in a take of ${t.frames}" } }
+    let n = last - first
+    let o = Take { frames: n * times, bones: t.bones, root: [], turns: [], past: [] }
+    let on = t.root[last].sub(t.root[first])
+    let seam: Vec<V3> = []
+    for b in 0..t.bones { seam.push(t.turns[last * t.bones + b].mul(t.turns[first * t.bones + b].conj()).to_scaled_axis()) }
+    for k in 0..times {
+        for f in 0..n {
+            let part = 0.5 - f.to_f32() / n.to_f32()
+            let p = t.root[first + f]
+            o.root.push(V3.new(p.x + on.x * k.to_f32(), p.y + on.y * part, p.z + on.z * k.to_f32()))
+            for b in 0..t.bones { o.turns.push(Quat.from_scaled_axis(seam[b].scale(part)).mul(t.turns[(first + f) * t.bones + b]).normalised()) }
+            for b in 0..t.bones { o.past.push(t.past[(first + f) * t.bones + b]) }
+        }
+    }
+    o
+}

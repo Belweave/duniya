@@ -1,0 +1,229 @@
+/// The game half of a session's world: the hot image of the project's game, run by `play` as
+/// the game phase of every tick, snapshotted and rewound with the world, and swapped for a new
+/// image between two ticks.
+///
+/// Everything that reaches an image goes through the service `Stage`. The layer that really
+/// runs one (`Stage.Play`) needs the system's loader, the door of an image, the file system,
+/// a second process and a clock: only the program's `main` provides those, and only in a
+/// daemon. Everywhere else (`Stage.None`) a world has no game half, as it always had.
+namespace daemon
+
+/// The compiler an image is built with: the workspace's own pin.
+pub const TOOLCHAIN: str = "0.0.25"
+
+/// The word that tells this program, started as a rehearsal, which level to build.
+pub const REHEARSE_LEVEL: str = "rehearse-level="
+
+/// Where a daemon finds the game of its project and keeps what it builds of it. Plain data,
+/// made once when the daemon starts.
+pub struct GamePlan {
+    /// The folder of the game's sources; empty when the project has no game.
+    pub game: str,
+    /// The folder of the engine's `api` sources, which every image is built with.
+    pub api: str,
+    /// A folder for the copy the compiler is given and for what a rehearsal reads.
+    pub scratch: str,
+    /// The folder that keeps every image built, as a file named by the id of its sources.
+    pub kept: str,
+    /// This program: it rehearses a new image as a second process.
+    pub program: str,
+    /// The compiler.
+    pub blood: str,
+    /// Why the project has no game half, in words; empty when it has one.
+    pub why_none: str,
+}
+
+/// The plan of a process that has no game: a front that is no daemon, a test.
+pub fn GamePlan.none(why: str) -> daemon.GamePlan {
+    daemon.GamePlan { game: "", api: "", scratch: "", kept: "", program: "", blood: "blood", why_none: why.clone() }
+}
+
+pub fn GamePlan.has(p: daemon.GamePlan) -> bool { !p.game.is_empty() }
+
+/// What `play` is given for a level: the sources, this program as the rehearser with the
+/// level's name, and the bodies the game may act on.
+pub fn GamePlan.setup(p: daemon.GamePlan, level: str, move bodies: Vec<phys.Body>) -> play.Setup {
+    play.Setup {
+        sources: live.Sources { api: p.api.clone(), game: p.game.clone(), scratch: p.scratch.clone(), toolchain: TOOLCHAIN, blood: p.blood.clone(), kept: p.kept.clone() },
+        rehearser: [p.program.clone(), "$REHEARSE_LEVEL$level"],
+        bodies,
+    }
+}
+
+priv fn stage_said(what: str) -> cmd.Refusal {
+    not(.SimStopped, what, "status, then `load gym --replace` if the world is of no more use; report it")
+}
+
+/// Runs the game half of a world. Nothing behind it reads a clock in a tick: only `open` and
+/// `swap`, which build, do.
+pub service Stage {
+    /// A fresh game for a level. With `id` empty the image is built from the plan's sources
+    /// (or found kept, when these very sources were built before); otherwise the kept image
+    /// `id` is taken, and built only if the sources are the ones it was made from.
+    fn open(setup: play.Setup, id: str) -> play.Session fails { cmd.Refusal };
+    fn shut(move s: play.Session);
+    /// One tick of both halves. `record` is the tape's record for it.
+    fn step(s: play.Session, mut w: sim.World, record: sim.Record) fails { cmd.Refusal };
+    /// Both halves as they are, into a snapshot.
+    fn pack(s: play.Session, mut w: sim.World, mut into: sim.Snapshot) fails { cmd.Refusal };
+    fn unpack(s: play.Session, mut w: sim.World, snap: sim.Snapshot) fails { cmd.Refusal };
+    fn note(mut r: play.Rewind, s: play.Session, mut w: sim.World) fails { cmd.Refusal };
+    /// Both halves as they were after `tick`, by the image that runs now.
+    fn seek(mut r: play.Rewind, s: play.Session, mut w: sim.World, tape: sim.Tape, tick: u64) fails { cmd.Refusal };
+    /// The kept image `id`, taken between two ticks as a swap takes a new one.
+    fn take(mut s: play.Session, id: str) -> live.Receipt;
+    /// THE swap: the sources as they are now, built, rehearsed and taken; or refused, with nothing changed.
+    fn swap(mut s: play.Session, mut w: sim.World) -> live.Receipt;
+    /// Counts what the game does from nothing again; and what it did since.
+    fn forget(s: play.Session);
+    fn told(s: play.Session) -> play.Told;
+    /// How many rows the game's state holds.
+    fn rows(s: play.Session) -> u64 fails { cmd.Refusal };
+}
+
+priv fn no_stage(what: str) -> cmd.Refusal {
+    daemon.refusal(.DaemonOnly, "$what needs a game half, and this process runs none", "report it; only the daemon runs a game")
+}
+
+/// The layer of every process that runs no image.
+pub layer Stage.None: Stage {
+    fn open(_setup: play.Setup, _id: str) -> play.Session fails { cmd.Refusal } { fail no_stage("starting a game") }
+    fn shut(move s: play.Session) { let _ = move s }
+    fn step(_s: play.Session, mut _w: sim.World, _record: sim.Record) fails { cmd.Refusal } { fail no_stage("a tick") }
+    fn pack(_s: play.Session, mut _w: sim.World, mut _into: sim.Snapshot) fails { cmd.Refusal } { fail no_stage("a snapshot") }
+    fn unpack(_s: play.Session, mut _w: sim.World, _snap: sim.Snapshot) fails { cmd.Refusal } { fail no_stage("a restore") }
+    fn note(mut _r: play.Rewind, _s: play.Session, mut _w: sim.World) fails { cmd.Refusal } { fail no_stage("a snapshot") }
+    fn seek(mut _r: play.Rewind, _s: play.Session, mut _w: sim.World, _tape: sim.Tape, _tick: u64) fails { cmd.Refusal } { fail no_stage("a rewind") }
+    fn take(mut s: play.Session, _id: str) -> live.Receipt { live.Receipt.refused(.Load, "this process runs no image", "", 0) }
+    fn swap(mut s: play.Session, mut _w: sim.World) -> live.Receipt { live.Receipt.refused(.Load, "this process runs no image", "", 0) }
+    fn forget(_s: play.Session) {}
+    fn told(_s: play.Session) -> play.Told { nothing_told() }
+    fn rows(_s: play.Session) -> u64 fails { cmd.Refusal } { fail no_stage("reading the game's state") }
+}
+
+/// The daemon's layer: `play`, with the real loader and the real compiler under it.
+pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn open(setup: play.Setup, id: str) -> play.Session fails { cmd.Refusal } {
+        let build = if id.is_empty() {
+            true
+        } else {
+            let there = try { std.sys.Fs.exists(live.kept_file(setup.sources.kept, id))? } catch { _ => false }
+            if there {
+                false
+            } else {
+                // The file is this machine's own. If the sources are the ones the id names, it is built again.
+                let now = try { setup.sources.id()? } catch { _ => "" }
+                if now != id {
+                    fail not(.ImageMissing, "the game's image $id is not kept on this machine (${setup.sources.kept}), and the game's sources here would build ${if now.is_empty() { "nothing" } else { now }}, another image", "put the game's sources back as they were for $id; or load the level again for a new world")
+                }
+                true
+            }
+        }
+        let started = if build { try play.start(setup) { => std.sys.Clock.now() } } else { try play.start_kept(setup, id) }
+        match move started {
+            .Ok(s) => s,
+            .Err(live.Failed { why }) => {
+                let said = live.one_line(why)
+                // An image finds the runtime in the program that loads it, and only a program built to show it has one to find.
+                let no_runtime = said.contains("as a library")
+                let hint = if no_runtime { " (if the file is there and whole, this program was built without `--export-rt` and can load no image)" } else { "" }
+                // The sources are not at fault then, so the way on is another program, not another game.
+                let next = if no_runtime { "build the program again with `blood build --release --export-rt duniya.main -o bin/duniya`, run `duniya daemon-stop`, then load again; only if the image file named above is missing or cut short, mend the game's sources (${setup.sources.game})" } else { "mend the game's sources (${setup.sources.game}), then load again" }
+                fail not(.GameRefused, "the game could not be started: $said$hint", next)
+            },
+        }
+    }
+    fn shut(move s: play.Session) { s.close() }
+    fn step(s: play.Session, mut w: sim.World, record: sim.Record) fails { cmd.Refusal } {
+        try { s.step(mut w, record)? } catch {
+            sim.GameStopped { tick, code } => fail stage_said("the game stopped tick $tick with code $code"),
+            _ => fail stage_said("the physics refused the tick"),
+        }
+    }
+    fn pack(s: play.Session, mut w: sim.World, mut into: sim.Snapshot) fails { cmd.Refusal } {
+        try { s.snapshot(mut w, mut into)? } catch { _ => fail stage_said("the two halves could not be read at tick ${w.tick}") }
+    }
+    fn unpack(s: play.Session, mut w: sim.World, snap: sim.Snapshot) fails { cmd.Refusal } {
+        try { s.restore(mut w, snap)? } catch { _ => fail stage_said("the two halves could not be put back") }
+    }
+    fn note(mut r: play.Rewind, s: play.Session, mut w: sim.World) fails { cmd.Refusal } {
+        try { r.note(s, mut w)? } catch { _ => fail stage_said("the two halves could not be read at tick ${w.tick}") }
+    }
+    fn seek(mut r: play.Rewind, s: play.Session, mut w: sim.World, tape: sim.Tape, tick: u64) fails { cmd.Refusal } {
+        try { r.seek(s, mut w, tape, tick)? } catch { _ => fail stage_said("no snapshot kept reaches tick $tick") }
+    }
+    fn take(mut s: play.Session, id: str) -> live.Receipt {
+        // A replay takes an image at the tick the tape says. No time is measured: nothing in a replay reads a clock.
+        s.take_kept(id) { => 0 }
+    }
+    fn swap(mut s: play.Session, mut w: sim.World) -> live.Receipt {
+        s.swap(mut w) { => std.sys.Clock.now() }
+    }
+    fn forget(s: play.Session) { s.forget() }
+    fn told(s: play.Session) -> play.Told { s.told() }
+    fn rows(s: play.Session) -> u64 fails { cmd.Refusal } {
+        try { s.live.rows()? } catch { api.Refused { why } => fail stage_said("the game's state could not be counted: $why") }
+    }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+/// Where the daemon of a project finds its game. The game's sources are the project's
+/// `game/src`. The engine's `api` sources, which every image is built with, are the project's
+/// own `pkg/api/src` when the project is the engine's repository, and otherwise the ones
+/// beside this program (`<the program's folder>/../pkg/api/src`). What is built is kept under
+/// `.duniya/game/` in the project.
+pub fn find_game(project: str, program: str) -> daemon.GamePlan needs { std.sys.Fs, std.sys.Env } {
+    let game = std.path.join(project, "game/src")
+    if !there(game) {
+        return daemon.GamePlan.none("the project has no game: no folder $game")
+    }
+    let own = std.path.join(project, "pkg/api/src")
+    let bin: str = try { std.path.parent(program)? } catch { _ => "" }
+    let root: str = if bin.is_empty() { "" } else { try { std.path.parent(bin)? } catch { _ => "" } }
+    let beside = if root.is_empty() { "" } else { std.path.join(root, "pkg/api/src") }
+    let api = if there(own) { own.clone() } else if !beside.is_empty() && there(beside) { beside.clone() } else {
+        return daemon.GamePlan.none("the project has a game in $game, and the engine's api sources, which every image is built with, are neither at $own nor at $beside")
+    }
+    // The compiler: the one on the path, or the one a toolchain installs in the home folder.
+    let blood = "blood"
+    let on_path = false
+    if std.sys.Env.var("PATH") is .Some(path) {
+        for dir in std.path.split_paths(path) {
+            if !dir.is_empty() && there(std.path.join(dir, "blood")) { on_path = true }
+        }
+    }
+    if !on_path {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let installed = std.path.join(home, ".blood/bin/blood")
+            if there(installed) { blood = installed }
+        }
+    }
+    daemon.GamePlan {
+        game, api, scratch: std.path.join(project, ".duniya/game/scratch"), kept: std.path.join(project, ".duniya/game/kept"),
+        program: program.clone(), blood, why_none: "",
+    }
+}
+
+priv fn unfit(why: str) -> u8 needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("unfit: $why\n"))
+    live.UNFIT
+}
+
+/// THE rehearsal of a swap, when this program was started as one (`live.asked` saw its
+/// words): the level the daemon named is built as it always is, and `play` runs the new image
+/// on the copy of both halves it was sent. Answers the exit code.
+pub fn rehearse(a: live.Asked, args: Vec<str>) -> u8 needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio } {
+    let level = ""
+    for word in args {
+        if word.starts_with(REHEARSE_LEVEL) { level = word[REHEARSE_LEVEL.len()..word.len()].clone() }
+    }
+    if !world.good_level(level) { return unfit("the rehearsal was not told which level to build") }
+    let made = try world.build(level)
+    let Result.Ok(built) = move made else { return unfit("the level `$level` could not be built for the rehearsal") }
+    let moving = built.moving()
+    let world.Built { world: fresh, .. } = move built
+    play.rehearse(a, move fresh, moving.view_of())
+}

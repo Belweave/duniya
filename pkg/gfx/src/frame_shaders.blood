@@ -1,0 +1,733 @@
+/// The shaders of the deferred path, in WGSL. `frame_text` puts the shared structs before each. No shader here uses
+/// `discard` (chapter 13, section 9): it would throw away the chip's early depth test. What switches at a threshold is blended.
+namespace gfx
+
+/// A shader's whole text: the structs, the switches' bits, the globals, and then `parts` in their order.
+pub fn frame_text(parts: [str]) -> str {
+    let out = "${FRAME_LAYOUT_WGSL}const PART_SHADOWS: u32 = ${PART_SHADOWS}u;\nconst PART_FOG: u32 = ${PART_FOG}u;\nconst PART_REFLECTIONS: u32 = ${PART_REFLECTIONS}u;\nconst PART_BEFORE: u32 = ${PART_BEFORE}u;\nconst POOL_SHIFT: u32 = ${POOL_SHIFT}u;\n"
+    for p in parts { out = "$out$p" }
+    out
+}
+
+/// What every shader but the shadow maps' begins with.
+const GLOBALS_WGSL: str = "
+const PI: f32 = 3.14159265;
+@group(0) @binding(0) var<uniform> g: Globals;
+
+fn on(bit: u32) -> bool { return (g.counts.w & bit) != 0u; }
+
+// Metres ahead of the camera, from the depth picture's number: near over the metres.
+fn ahead_of(depth: f32) -> f32 { return g.lens.z / max(depth, 0.0000001); }
+
+// The place, seen from the camera, that a dot shows at a distance. The jitter that the picture was moved by is taken off.
+fn view_at(px: vec2<f32>, ahead: f32) -> vec3<f32> {
+    let c = vec2<f32>(px.x * g.inner.z * 2.0 - 1.0, 1.0 - px.y * g.inner.w * 2.0) - g.jitter.xy;
+    return vec3<f32>(c.x * ahead / g.lens.x, c.y * ahead / g.lens.y, -ahead);
+}
+
+// A number from 0 to 1 that differs between neighbouring dots and from frame to frame, evenly spread over a few of each.
+fn grain(px: vec2<f32>) -> f32 {
+    let p = px + vec2<f32>(5.588238 * f32(g.counts.z % 64u));
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+"
+
+/// One triangle over the whole picture.
+const FULL_WGSL: str = "
+@vertex
+fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+"
+
+/// The lamps of each cluster, a bit each. A cluster is a tile of the picture between two distances.
+const CLUSTERS_WGSL: str = "
+@group(0) @binding(1) var<storage, read> lamps: array<Lamp>;
+@group(0) @binding(2) var<storage, read_write> clusters: array<vec4<u32>>;
+
+@compute @workgroup_size(64)
+fn build(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = g.grid.xyz;
+    if (id.x >= dims.x * dims.y * dims.z) { return; }
+    let cx = id.x % dims.x;
+    let cy = (id.x / dims.x) % dims.y;
+    let cz = id.x / (dims.x * dims.y);
+    let near = g.lens.z;
+    let ratio = g.lens.w / near;
+    let z0 = near * pow(ratio, f32(cz) / f32(dims.z));
+    // The last slice has no end.
+    let z1 = select(near * pow(ratio, f32(cz + 1u) / f32(dims.z)), 1000000.0, cz + 1u == dims.z);
+    // A dot more on each side, for the jitter.
+    let tile = f32(g.grid.w);
+    let x0 = ((f32(cx) * tile - 1.0) * g.inner.z * 2.0 - 1.0) / g.lens.x;
+    let x1 = ((f32(cx + 1u) * tile + 1.0) * g.inner.z * 2.0 - 1.0) / g.lens.x;
+    let y1 = (1.0 - (f32(cy) * tile - 1.0) * g.inner.w * 2.0) / g.lens.y;
+    let y0 = (1.0 - (f32(cy + 1u) * tile + 1.0) * g.inner.w * 2.0) / g.lens.y;
+    let lo = vec3<f32>(min(x0 * z0, x0 * z1), min(y0 * z0, y0 * z1), -z1);
+    let hi = vec3<f32>(max(x1 * z0, x1 * z1), max(y1 * z0, y1 * z1), -z0);
+    var words = vec4<u32>(0u);
+    for (var i = 0u; i < g.counts.x; i++) {
+        let ball = lamps[i].bound;
+        let c = (g.view * vec4<f32>(ball.xyz, 1.0)).xyz;
+        let d = c - clamp(c, lo, hi);
+        if (dot(d, d) <= ball.w * ball.w) { words[i >> 5u] |= 1u << (i & 31u); }
+    }
+    clusters[id.x] = words;
+}
+"
+
+/// The meshes: read from storage buffers by a point's number, so a mesh that a compute pass bends each frame is drawn by
+/// this same stage.
+const MESH_WGSL: str = "
+@group(1) @binding(0) var<storage, read> points: array<Point>;
+@group(1) @binding(1) var<storage, read> things: array<Thing>;
+@group(1) @binding(2) var<storage, read> lists: array<u32>;
+
+fn unfold(w: u32) -> vec3<f32> {
+    let f = unpack2x16snorm(w);
+    var n = vec3<f32>(f, 1.0 - abs(f.x) - abs(f.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(t, -t, n.x >= 0.0);
+    n.y += select(t, -t, n.y >= 0.0);
+    return normalize(n);
+}
+
+fn placed(rows: array<vec4<f32>, 3>, p: vec4<f32>) -> vec3<f32> { return vec3<f32>(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p)); }
+"
+
+const CAST_WGSL: str = "
+@group(0) @binding(0) var<uniform> cast_view: mat4x4<f32>;
+
+@vertex
+fn vs_cast(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32) -> @builtin(position) vec4<f32> {
+    return cast_view * vec4<f32>(placed(things[lists[slot]].now, vec4<f32>(points[point].place_u.xyz, 1.0)), 1.0);
+}
+"
+
+/// What the opaque and the clear meshes share: the vertex stage, and what a surface is at a dot (chapter 13, section 4;
+/// water on it by D-127).
+const SURFACE_WGSL: str = "
+@group(1) @binding(4) var pictures: texture_2d_array<f32>;
+@group(1) @binding(5) var details: texture_2d_array<f32>;
+@group(1) @binding(6) var wrap_sampler: sampler;
+@group(1) @binding(7) var water: texture_2d_array<f32>;
+
+struct Seen {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    // Where the point is on the picture now and where it was in the frame before, x, y and w, both without jitter.
+    @location(4) now: vec3<f32>,
+    @location(5) before: vec3<f32>,
+    @location(6) @interpolate(flat) material: u32,
+};
+
+@vertex
+fn vs_mesh(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32) -> Seen {
+    let it = things[lists[slot]];
+    let p = points[point];
+    let old = points[point + it.info.z];
+    let world = placed(it.now, vec4<f32>(p.place_u.xyz, 1.0));
+    var out: Seen;
+    out.clip = g.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
+    out.normal = placed(it.now, vec4<f32>(unfold(p.turns_v.x) * it.unscale.xyz, 0.0));
+    out.tangent = placed(it.now, vec4<f32>(unfold(p.turns_v.y), 0.0));
+    out.uv = vec2<f32>(p.place_u.w, bitcast<f32>(p.turns_v.z));
+    out.now = (g.view_proj_still * vec4<f32>(world, 1.0)).xyw;
+    out.before = (g.view_proj_before * vec4<f32>(placed(it.before, vec4<f32>(old.place_u.xyz, 1.0)), 1.0)).xyw;
+    out.material = it.info.x;
+    return out;
+}
+
+struct Surface { base: vec3<f32>, normal: vec3<f32>, rough: f32, metal: f32 };
+
+// A number of a detail picture, whose 128 is none.
+fn both_ways(x: f32) -> f32 { return (x * 255.0 - 128.0) / 127.0; }
+
+fn surface(in: Seen) -> Surface {
+    let m = materials[in.material];
+    // Every slope is taken here, before anything branches: what follows reads pictures inside branches.
+    let uv = in.uv * m.repeats.x;
+    let ux = dpdx(uv);
+    let uy = dpdy(uv);
+    let wx = dpdx(in.world);
+    let wy = dpdy(in.world);
+    let n = normalize(in.normal);
+    let t = normalize(in.tangent - n * dot(n, in.tangent) + vec3<f32>(0.00001, 0.0, 0.0));
+    let b = cross(n, t);
+    var base = m.base.rgb;
+    var rough = m.base.w;
+    var lean = vec2<f32>(0.0);
+    var height = 0.5;
+    if (m.pictures.x > 0u) { base *= textureSampleGrad(pictures, wrap_sampler, uv, m.pictures.x - 1u, ux, uy).rgb; }
+    if (m.pictures.y > 0u) {
+        let d = textureSampleGrad(details, wrap_sampler, uv, m.pictures.y - 1u, ux, uy);
+        lean = vec2<f32>(both_ways(d.x), both_ways(d.y)) * m.wet.w;
+        rough += both_ways(d.z) * 0.5;
+        height = d.a;
+    }
+    var push = vec3<f32>(0.0);
+    let wet = m.wet.x;
+    if (wet > 0.0) {
+        let seconds = g.eye.w;
+        let up = smoothstep(0.6, 0.92, n.y);
+        // Water stands where the ground is low: low in the material's own picture, and low in a slow unevenness of the place.
+        let place = in.world.xz * 0.11;
+        let broad = textureSampleGrad(water, wrap_sampler, place, 0u, wx.xz * 0.11, wy.xz * 0.11).a;
+        let stands = up * smoothstep(0.0, 0.16, wet * 1.05 - mix(height, broad, 0.7));
+        base *= 1.0 - 0.6 * m.wet.y * wet;
+        rough = mix(mix(rough, rough * 0.55 + 0.03, wet), 0.045, stands);
+        lean *= 1.0 - 0.92 * stands;
+        // Two sets of ripples that drift across each other where water lies, and streaks that run down everything steep.
+        let r0 = textureSampleGrad(water, wrap_sampler, in.world.xz * 0.45 + vec2<f32>(seconds * 0.031, seconds * 0.047), 0u, wx.xz * 0.45, wy.xz * 0.45).xy;
+        let r1 = textureSampleGrad(water, wrap_sampler, in.world.zx * 1.15 + vec2<f32>(-seconds * 0.071, seconds * 0.043), 0u, wx.zx * 1.15, wy.zx * 1.15).xy;
+        let ripple = (r0 + r1 - vec2<f32>(1.00392)) * 2.0;
+        push += vec3<f32>(ripple.x, 0.0, ripple.y) * (0.035 * stands);
+        let along = vec2<f32>(dot(in.world, vec3<f32>(b.z + t.x, 0.0, t.z + b.x)) * 0.8, in.world.y * 0.3 + seconds * 0.12);
+        let ax = vec2<f32>(dot(wx, vec3<f32>(b.z + t.x, 0.0, t.z + b.x)) * 0.8, wx.y * 0.3);
+        let ay = vec2<f32>(dot(wy, vec3<f32>(b.z + t.x, 0.0, t.z + b.x)) * 0.8, wy.y * 0.3);
+        let streak = (textureSampleGrad(water, wrap_sampler, along, 1u, ax, ay).xy - vec2<f32>(0.50196)) * 2.0;
+        push += (t * streak.x + b * streak.y) * (0.12 * wet * (1.0 - up));
+    }
+    var s: Surface;
+    s.normal = normalize(n + t * lean.x + b * lean.y + push);
+    // A surface whose way turns a lot within one dot is rougher as seen from here: without this small shiny shapes glitter.
+    let nx = dpdx(s.normal);
+    let ny = dpdy(s.normal);
+    let turn = min(0.5 * (dot(nx, nx) + dot(ny, ny)), 0.18);
+    rough = clamp(rough, 0.045, 1.0);
+    s.rough = sqrt(sqrt(clamp(rough * rough * rough * rough + turn, 0.0, 1.0)));
+    s.base = base;
+    s.metal = m.glow.w;
+    return s;
+}
+"
+
+/// The four pictures the lighting reads. `materials` is named here because this pass knows no lamps.
+const GBUFFER_WGSL: str = "
+@group(1) @binding(3) var<storage, read> materials: array<Material>;
+
+struct Kept {
+    @location(0) base: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    // Roughness, metal, and the material's number in two bytes: what glows is looked up by it.
+    @location(2) surface: vec4<f32>,
+    // From where the dot's place is now to where it was in the frame before, as parts of the picture, y down.
+    @location(3) motion: vec2<f32>,
+};
+
+fn motion_of(now: vec3<f32>, before: vec3<f32>) -> vec2<f32> {
+    return (before.xy / max(before.z, 0.0001) - now.xy / max(now.z, 0.0001)) * vec2<f32>(0.5, -0.5);
+}
+
+@fragment
+fn fs_gbuffer(in: Seen) -> Kept {
+    let s = surface(in);
+    var out: Kept;
+    out.base = vec4<f32>(s.base, 1.0);
+    out.normal = vec4<f32>(s.normal * 0.5 + vec3<f32>(0.5), 1.0);
+    out.surface = vec4<f32>(s.rough, s.metal, f32(in.material & 255u) / 255.0, f32(in.material >> 8u) / 255.0);
+    out.motion = motion_of(in.now, in.before);
+    return out;
+}
+
+// Where nothing is drawn: no surface, and the motion of what is without end, which only a turn of the camera moves.
+@fragment
+fn fs_nothing(@builtin(position) pos: vec4<f32>) -> Kept {
+    let way = (g.inv_view * vec4<f32>(view_at(pos.xy, 1.0), 0.0)).xyz;
+    var out: Kept;
+    out.base = vec4<f32>(0.0);
+    out.normal = vec4<f32>(0.5, 0.5, 0.5, 0.0);
+    out.surface = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    out.motion = motion_of((g.view_proj_still * vec4<f32>(way, 0.0)).xyw, (g.view_proj_before * vec4<f32>(way, 0.0)).xyw);
+    return out;
+}
+"
+
+/// Light: the lamps of a cluster, their cones and shadow maps, light from around, and the fog in front of a place.
+/// The lighting pass, the fog, the clear things and the particles all read these same functions.
+const LIGHT_WGSL: str = "
+@group(0) @binding(2) var<storage, read> lamps: array<Lamp>;
+@group(0) @binding(7) var<storage, read> clusters: array<vec4<u32>>;
+@group(0) @binding(3) var shadow_maps: texture_depth_2d_array;
+@group(0) @binding(4) var shadow_sampler: sampler_comparison;
+@group(0) @binding(5) var fog_sum: texture_3d<f32>;
+@group(0) @binding(6) var smooth_sampler: sampler;
+@group(0) @binding(1) var<storage, read> materials: array<Material>;
+@group(0) @binding(8) var mirror: texture_2d<f32>;
+
+fn cluster_of(px: vec2<f32>, ahead: f32) -> vec4<u32> {
+    let dims = g.grid.xyz;
+    let tile = min(vec2<u32>(max(px, vec2<f32>(0.0))) / g.grid.w, dims.xy - vec2<u32>(1u, 1u));
+    let slice = min(u32(max(log(ahead / g.lens.z) / log(g.lens.w / g.lens.z), 0.0) * f32(dims.z)), dims.z - 1u);
+    return clusters[(slice * dims.y + tile.y) * dims.x + tile.x];
+}
+
+// How much of a lamp passes everything in its map on the way to a place: four looks, each over four dots.
+fn shadow_at(map: i32, p: vec3<f32>, n: vec3<f32>, towards: vec3<f32>) -> f32 {
+    let m = g.maps[map];
+    let dots = f32(g.cells.w);
+    // How wide a dot of the map is at this place. The looks below reach two and a half dots to the side,
+    // and on a surface that the lamp grazes what lies there is that much nearer to the lamp: so the place is moved out of
+    // its surface by as much there, and by less where the lamp stands over it.
+    let wide = (m * vec4<f32>(p, 1.0)).w * 2.0 / (length(vec3<f32>(m[0].x, m[1].x, m[2].x)) * dots);
+    let q = m * vec4<f32>(p + n * (wide * (0.7 + 2.0 * length(cross(n, towards)))), 1.0);
+    if (q.w <= 0.0) { return 1.0; }
+    let uv = vec2<f32>(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }
+    let here = q.z / q.w * 1.003;
+    let s = 0.75 / dots;
+    var lit = textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(-s, -s), map, here);
+    lit += textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(s, -s), map, here);
+    lit += textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(-s, s), map, here);
+    lit += textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(s, s), map, here);
+    return lit * 0.25;
+}
+
+struct Arrives { towards: vec3<f32>, light: vec3<f32> };
+
+// The light of one lamp at a place. `loose` is 1 on a surface: the wall that a cone's reach was measured to is itself lit.
+fn arrives(l: Lamp, p: vec3<f32>, n: vec3<f32>, loose: f32) -> Arrives {
+    var out: Arrives;
+    let to = l.place.xyz - p;
+    let d2 = dot(to, to);
+    let r2 = l.place.w * l.place.w;
+    if (d2 >= r2) { return out; }
+    out.towards = to * inverseSqrt(max(d2, 0.000001));
+    var k = 1.0;
+    if (l.axis.w > -1.5) {
+        k = clamp((dot(-out.towards, l.axis.xyz) - l.axis.w) * l.shape.x, 0.0, 1.0);
+        k = k * k * (3.0 - 2.0 * k);
+        if (k <= 0.0) { return out; }
+        // Without a map the light ends at the first wall that was met along the axis; with one the map says where. The
+        // two are blended by how much of the shadow is there.
+        let ends = l.shape.z + loose * (0.15 + 0.06 * l.shape.z);
+        let free = 1.0 - smoothstep(ends, ends + 0.1 + 0.3 * loose, dot(-to, l.axis.xyz));
+        var held = 1.0;
+        if (l.shape.y > 0.0 && on(PART_SHADOWS)) { held = shadow_at(i32(l.colour.w), p, n, out.towards); }
+        k *= mix(free, held, l.shape.y);
+    }
+    let far = d2 / r2;
+    let w = clamp(1.0 - far * far, 0.0, 1.0);
+    out.light = l.colour.rgb * (k * w * w / max(d2, 0.02));
+    return out;
+}
+
+// What a surface throws back of light that comes from `l`, for each part of light that falls on it from straight above.
+fn thrown(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
+    let nl = dot(n, l);
+    if (nl <= 0.0) { return vec3<f32>(0.0); }
+    let h = normalize(v + l);
+    let nv = max(dot(n, v), 0.001);
+    let nh = max(dot(n, h), 0.0);
+    let vh = max(dot(v, h), 0.0);
+    let a = rough * rough;
+    let a2 = a * a;
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    let spread = a2 / (PI * d * d);
+    let hidden = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
+    let f0 = mix(vec3<f32>(0.04), base, metal);
+    let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
+    return ((vec3<f32>(1.0) - f) * (1.0 - metal) * base / PI + min(spread * hidden, 60.0) * f) * nl;
+}
+
+// THE PLACE FOR BAKED LIGHT. Light at a place that comes from the way `n` faces and no lamp of the frame gives. Probes and
+// lightmaps go here and nowhere else.
+fn ambient_at(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> { return mix(g.from_below.rgb, g.from_above.rgb, n.y * 0.5 + 0.5); }
+
+// How much a surface mirrors of light from all around, by roughness and by how flat it is seen (Karis's fit).
+fn mirrored(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
+    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return f0 * (-1.04 * a + r.z) + vec3<f32>(1.04 * a + r.w);
+}
+
+// The light a surface sends to the camera: what it throws back and, apart from that, what it mirrors.
+struct Lit { thrown: vec3<f32>, mirrored: vec3<f32> };
+fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32, px: vec2<f32>, ahead: f32) -> Lit {
+    let v = normalize(g.eye.xyz - p);
+    var out: Lit;
+    out.thrown = ambient_at(p, n) * base * (1.0 - metal);
+    let words = cluster_of(px, ahead);
+    for (var w = 0u; w < 4u; w++) {
+        var bits = words[w];
+        while (bits != 0u) {
+            let i = w * 32u + firstTrailingBit(bits);
+            bits &= bits - 1u;
+            let a = arrives(lamps[i], p, n, 1.0);
+            if (a.light.x + a.light.y + a.light.z > 0.0) { out.thrown += thrown(n, v, a.towards, base, rough, metal) * a.light; }
+        }
+    }
+    let nv = max(dot(n, v), 0.0);
+    var around = ambient_at(p, reflect(-v, n));
+    if (on(PART_REFLECTIONS)) {
+        // The mirror is half as wide as the picture and has one ray a dot: four looks smooth what single rays leave ragged.
+        let uv = px * g.inner.zw;
+        let s = g.inner.zw;
+        let m = (textureSampleLevel(mirror, smooth_sampler, uv + vec2<f32>(-s.x, -s.y), 0.0) + textureSampleLevel(mirror, smooth_sampler, uv + vec2<f32>(s.x, -s.y), 0.0)
+            + textureSampleLevel(mirror, smooth_sampler, uv + vec2<f32>(-s.x, s.y), 0.0) + textureSampleLevel(mirror, smooth_sampler, uv + s, 0.0)) * 0.25;
+        around = around * (1.0 - m.a) + m.rgb;
+    }
+    out.mirrored = around * mirrored(mix(vec3<f32>(0.04), base, metal), rough, nv);
+    return out;
+}
+
+// Light in the air at a place, as one who looks along `v` towards the camera sees it thrown on by what floats there. `w`
+// is how much of it comes from lamps that turn fast.
+fn air_light(p: vec3<f32>, v: vec3<f32>, words: vec4<u32>) -> vec4<f32> {
+    var sum = (g.from_above.rgb + g.from_below.rgb) * 0.5;
+    var fast = 0.0;
+    for (var w = 0u; w < 4u; w++) {
+        var bits = words[w];
+        while (bits != 0u) {
+            let i = w * 32u + firstTrailingBit(bits);
+            bits &= bits - 1u;
+            let a = arrives(lamps[i], p, vec3<f32>(0.0), 0.0);
+            // What floats throws light on mostly ahead: a lamp is brightest when one looks into it.
+            let gg = 0.55;
+            let phase = (1.0 - gg * gg) / (4.0 * PI * pow(1.0 + gg * gg - 2.0 * gg * dot(-a.towards, v), 1.5));
+            let got = a.light * (phase * lamps[i].shape.w);
+            sum += got;
+            fast += (got.x + got.y + got.z) * lamps[i].more.x;
+        }
+    }
+    return vec4<f32>(sum, fast / max(sum.x + sum.y + sum.z, 0.00001));
+}
+
+// What the fog in front of a place adds, and in `w` what it lets through.
+fn fog_before(px: vec2<f32>, ahead: f32) -> vec4<f32> {
+    if (!on(PART_FOG)) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    let w = log(clamp(ahead, g.fog.x, g.fog.y) / g.fog.x) / log(g.fog.y / g.fog.x);
+    // A cell holds the sum up to its far side, so the sum up to here lies half a cell before.
+    let f = textureSampleLevel(fog_sum, smooth_sampler, vec3<f32>(px * g.inner.zw, w - 0.5 / f32(g.cells.z)), 0.0);
+    // The first cell is all there or not at all; nearer than its end only a part of it is.
+    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), f, clamp(w * f32(g.cells.z), 0.0, 1.0));
+}
+"
+
+/// Lights the four pictures in one pass over the whole.
+const LIGHTING_WGSL: str = "
+@group(1) @binding(0) var kept_base: texture_2d<f32>;
+@group(1) @binding(1) var kept_normal: texture_2d<f32>;
+@group(1) @binding(2) var kept_surface: texture_2d<f32>;
+@group(1) @binding(3) var kept_depth: texture_depth_2d;
+
+@fragment
+fn fs_lighting(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(pos.xy);
+    let depth = textureLoad(kept_depth, at, 0);
+    var colour = g.sky.rgb;
+    var ahead = 1000000.0;
+    if (depth > 0.0) {
+        ahead = ahead_of(depth);
+        let s = textureLoad(kept_surface, at, 0);
+        let n = normalize(textureLoad(kept_normal, at, 0).xyz * 2.0 - vec3<f32>(1.0));
+        let p = (g.inv_view * vec4<f32>(view_at(pos.xy, ahead), 1.0)).xyz;
+        let l = lit_surface(p, n, textureLoad(kept_base, at, 0).rgb, s.x, s.y, pos.xy, ahead);
+        colour = l.thrown + l.mirrored + materials[u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u)].glow.rgb;
+    }
+    let f = fog_before(pos.xy, ahead);
+    return vec4<f32>(colour * f.w + f.rgb, 1.0);
+}
+"
+
+/// The fog's cells (D-129): how much fog, and how much light it throws towards the camera, blended with where the same
+/// place was in the frame before.
+const FOG_FILL_WGSL: str = "
+@group(1) @binding(0) var cells_before: texture_3d<f32>;
+@group(1) @binding(1) var cells_now: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(2) var<storage, read> boxes: array<FogBox>;
+
+fn cell_at(uvw: vec3<f32>) -> vec4<f32> {
+    let ahead = g.fog.x * pow(g.fog.y / g.fog.x, uvw.z);
+    let c = vec2<f32>(uvw.x * 2.0 - 1.0, 1.0 - uvw.y * 2.0);
+    return vec4<f32>((g.inv_view * vec4<f32>(c.x * ahead / g.lens.x, c.y * ahead / g.lens.y, -ahead, 1.0)).xyz, ahead);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = g.cells.xyz;
+    if (any(id >= dims)) { return; }
+    // Another place inside the cell each frame, which the blend evens out.
+    let spread = fract(vec3<f32>(0.5) + f32(g.counts.z % 32u) * vec3<f32>(0.8191725, 0.6710436, 0.5497005));
+    let at = cell_at((vec3<f32>(id) + spread) / vec3<f32>(dims));
+    var density = g.fog.w + g.fog_low.x * exp(-max(at.y - g.fog_low.y, 0.0) * g.fog_low.z);
+    for (var i = 0u; i < g.counts.y; i++) {
+        let inside = boxes[i].half_edge.xyz - abs(at.xyz - boxes[i].centre.xyz);
+        density += boxes[i].centre.w * smoothstep(0.0, boxes[i].half_edge.w, min(inside.x, min(inside.y, inside.z)));
+    }
+    density = max(density, 0.0);
+    let light = air_light(at.xyz, normalize(g.eye.xyz - at.xyz), cluster_of((vec2<f32>(id.xy) + spread.xy) / vec2<f32>(dims.xy) * g.inner.xy, at.w));
+    let now = vec4<f32>(light.rgb * g.fog_colour.rgb * density, density);
+    var fresh = max(g.fog.z, light.w);
+    // Where the middle of this cell was in the frame before. What was outside the picture has no history.
+    let middle = cell_at((vec3<f32>(id) + vec3<f32>(0.5)) / vec3<f32>(dims));
+    let old = g.view_proj_before * vec4<f32>(middle.xyz, 1.0);
+    let uvw = vec3<f32>(old.x / old.w * 0.5 + 0.5, 0.5 - old.y / old.w * 0.5, log(max(old.w, 0.0001) / g.fog.x) / log(g.fog.y / g.fog.x));
+    if (old.w <= 0.0 || any(uvw.xy < vec2<f32>(0.0)) || any(uvw.xy > vec2<f32>(1.0)) || uvw.z > 1.0) { fresh = 1.0; }
+    var before = vec4<f32>(0.0);
+    if (fresh < 1.0) { before = textureSampleLevel(cells_before, smooth_sampler, uvw, 0.0); }
+    textureStore(cells_now, vec3<i32>(id), mix(before, now, fresh));
+}
+"
+
+/// Sums the cells from the camera outward, so that one look gives all the fog in front of any distance.
+const FOG_SUM_WGSL: str = "
+@group(1) @binding(0) var cells: texture_3d<f32>;
+@group(1) @binding(1) var summed: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn sum(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (any(id.xy >= g.cells.xy)) { return; }
+    var light = vec3<f32>(0.0);
+    var through = 1.0;
+    let ratio = g.fog.y / g.fog.x;
+    // A way to the picture's corner is longer than the metres ahead that it covers.
+    let c2 = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / vec2<f32>(g.cells.xy) * 2.0 - vec2<f32>(1.0);
+    let slant = length(vec3<f32>(c2 / g.lens.xy, 1.0));
+    var start = 0.0;
+    for (var z = 0u; z < g.cells.z; z++) {
+        let at = vec3<i32>(vec3<u32>(id.xy, z));
+        let c = textureLoad(cells, at, 0);
+        let to = g.fog.x * pow(ratio, f32(z + 1u) / f32(g.cells.z));
+        let kept = exp(-c.a * (to - start) * slant);
+        light += through * c.rgb * (1.0 - kept) / max(c.a, 0.00001);
+        through *= kept;
+        start = to;
+        textureStore(summed, at, vec4<f32>(light, through));
+    }
+}
+"
+
+/// What a smooth surface mirrors of the picture itself (chapter 13, section 12): a ray on the screen at half size against
+/// this frame's depth, its colour from the frame before's lit picture. `a` is how much was found; the rest is `ambient_at`.
+const MIRROR_WGSL: str = "
+@group(1) @binding(0) var kept_depth: texture_depth_2d;
+@group(1) @binding(1) var kept_normal: texture_2d<f32>;
+@group(1) @binding(2) var kept_surface: texture_2d<f32>;
+@group(1) @binding(3) var lit_before: texture_2d<f32>;
+@group(1) @binding(4) var smooth_sampler: sampler;
+
+fn uv_of(p: vec3<f32>) -> vec2<f32> {
+    let c = vec2<f32>(p.x * g.lens.x, p.y * g.lens.y) / -p.z + g.jitter.xy;
+    return vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+}
+fn there(uv: vec2<f32>) -> f32 { return -ahead_of(textureLoad(kept_depth, vec2<i32>(uv * g.inner.xy), 0)); }
+
+@fragment
+fn fs_mirror(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    if (!on(PART_BEFORE)) { return vec4<f32>(0.0); }
+    // Of the four dots under this one another each frame.
+    let at = min(vec2<i32>(pos.xy) * 2 + vec2<i32>(i32(g.counts.z & 1u), i32((g.counts.z >> 1u) & 1u)), vec2<i32>(g.inner.xy) - vec2<i32>(1));
+    let depth = textureLoad(kept_depth, at, 0);
+    let rough = textureLoad(kept_surface, at, 0).x;
+    // A rough surface has no picture in it: it fades to light from around.
+    var strength = 1.0 - smoothstep(0.35, 0.6, rough);
+    if (depth <= 0.0 || strength <= 0.0) { return vec4<f32>(0.0); }
+    let n = (g.view * vec4<f32>(normalize(textureLoad(kept_normal, at, 0).xyz * 2.0 - vec3<f32>(1.0)), 0.0)).xyz;
+    let start = view_at(vec2<f32>(at) + vec2<f32>(0.5), ahead_of(depth));
+    let way = reflect(normalize(start), n);
+    // Steps that grow. Where the first one ends differs from dot to dot, so that steps do not show as bands.
+    var step = 0.12 + 0.012 * -start.z;
+    var q = start + n * (0.02 + 0.004 * -start.z) + way * (step * grain(pos.xy));
+    var last = q;
+    var found = false;
+    for (var i = 0; i < 20; i++) {
+        last = q;
+        q += way * step;
+        if (q.z >= -g.lens.z) { break; }
+        let uv = uv_of(q);
+        if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
+        let z = there(uv);
+        if (z > q.z && z < q.z + step * 1.6 + 0.25) {
+            found = true;
+            break;
+        }
+        step *= 1.28;
+    }
+    if (!found) { return vec4<f32>(0.0); }
+    // Between the last two steps the place is halved in on.
+    for (var i = 0; i < 5; i++) {
+        let mid = (last + q) * 0.5;
+        if (there(uv_of(mid)) > mid.z) { q = mid; } else { last = mid; }
+    }
+    // The place that was met, as the frame before saw it.
+    let old = g.view_proj_before * (g.inv_view * vec4<f32>(q, 1.0));
+    let uv = vec2<f32>(old.x / old.w * 0.5 + 0.5, 0.5 - old.y / old.w * 0.5);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    strength *= smoothstep(0.0, 0.08, edge) * smoothstep(0.0, 0.25, -way.z + 0.5);
+    // One dot that is very bright would glitter in every wave; a lamp's own shine on the surface is reckoned by the light.
+    let seen = textureSampleLevel(lit_before, smooth_sampler, uv, 0.0).rgb;
+    return vec4<f32>(seen * (strength * min(1.0, 3.0 / max(max(seen.r, seen.g), max(seen.b, 0.001)))), strength);
+}
+"
+
+/// What is drawn over the lit picture reads a copy of it and of its depth. The second target is what the upscale is told
+/// not to trust its history for.
+const OVER_WGSL: str = "
+@group(2) @binding(0) var behind: texture_2d<f32>;
+@group(2) @binding(1) var behind_depth: texture_depth_2d;
+
+struct Over { @location(0) light: vec4<f32>, @location(1) loose: vec4<f32> };
+"
+
+/// Clear things (chapter 13, section 15): lit as they are drawn, over a bent look at what is behind them. They write
+/// depth, so that particles behind them are hidden and those in front are not.
+const CLEAR_WGSL: str = "
+@fragment
+fn fs_clear(in: Seen) -> Over {
+    let s = surface(in);
+    let m = materials[in.material];
+    let ahead = in.clip.w;
+    let px = in.clip.xy;
+    let uv = px * g.inner.zw;
+    // Flat glass bends nothing to speak of: what bends is where the surface leans from its own shape, and a round shape's rim.
+    let shape = normalize(in.normal);
+    let n = (g.view * vec4<f32>((s.normal - shape) * 1.5 + shape * 0.12, 0.0)).xyz;
+    let deep = ahead_of(textureLoad(behind_depth, vec2<i32>(px), 0)) - ahead;
+    // The bend grows with what lies behind, and a look that lands on something in front is not taken.
+    let bent = clamp(uv + n.xy * vec2<f32>(-1.0, 1.0) * (0.06 * clamp(deep, 0.0, 1.0) / (1.0 + ahead * 0.3)), vec2<f32>(0.0), vec2<f32>(0.9999));
+    let there = ahead_of(textureLoad(behind_depth, vec2<i32>(bent * g.inner.xy), 0));
+    let seen = textureSampleLevel(behind, smooth_sampler, select(uv, bent, there > ahead), 0.0).rgb;
+    let l = lit_surface(in.world, s.normal, s.base, s.rough, s.metal, px, ahead);
+    let f = fog_before(px, ahead);
+    let v = normalize(g.eye.xyz - in.world);
+    let through = m.wet.z * (1.0 - mirrored(vec3<f32>(0.04), s.rough, max(dot(s.normal, v), 0.0)).x);
+    var out: Over;
+    // What is behind has the fog in front of it in it already; only what this surface adds is fogged here.
+    out.light = vec4<f32>(seen * s.base * through + (l.thrown * (1.0 - through) + l.mirrored + m.glow.rgb) * f.w + f.rgb * (1.0 - through), 1.0);
+    out.loose = vec4<f32>(0.35, 0.0, 0.0, 1.0);
+    return out;
+}
+"
+
+/// The particle pools (D-131). A particle is reckoned from its number, never kept: two triangles each, no buffer of its own.
+const PARTICLES_WGSL: str = "
+@group(1) @binding(0) var<storage, read> pools: array<Pool>;
+
+struct Mote {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) at: vec2<f32>,
+    // Its light, and how much it hides.
+    @location(1) @interpolate(flat) light: vec4<f32>,
+    // Metres ahead, how soft it is against what is behind it, its look.
+    @location(2) side: vec3<f32>,
+};
+
+// Three numbers from 0 to 1 from three whole numbers, well mixed (PCG).
+fn three(a: vec3<u32>) -> vec3<f32> {
+    var v = a * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return vec3<f32>(v & vec3<u32>(0xffffffu)) / 16777216.0;
+}
+
+@vertex
+fn vs_particle(@builtin(vertex_index) corner: u32, @builtin(instance_index) slot: u32) -> Mote {
+    let k = slot >> POOL_SHIFT;
+    let i = slot & ((1u << POOL_SHIFT) - 1u);
+    let p = pools[k];
+    let look = p.corner.w;
+    let c = vec2<f32>(f32((0x32u >> corner) & 1u) * 2.0 - 1.0, f32((0x2cu >> corner) & 1u) * 2.0 - 1.0);
+    let seed = u32(p.more.w);
+    // Of a ring or a puff: which of its lives this is, and how much of it has gone. A drop has one life without end.
+    let lives = g.eye.w / p.side.w + three(vec3<u32>(i, seed, 77u)).x;
+    let life = select(floor(lives), 0.0, look < 0.5);
+    let gone = select(fract(lives), 0.0, look < 0.5);
+    let h = three(vec3<u32>(i, seed, u32(life) + 1u));
+    // Its place in the box: it is moved along with the pool, and what leaves at one side comes in at the other.
+    var place = p.corner.xyz + fract(h + p.shift.xyz / p.side.xyz) * p.side.xyz;
+    // The last few of those that are there are fading: `weight` never takes one away at once.
+    var there = clamp((p.more.y - f32(i)) / p.more.z, 0.0, 1.0);
+    // At its box's sides a pool ends softly.
+    let from_middle = abs(place - p.corner.xyz - p.side.xyz * 0.5) / (p.side.xyz * 0.5);
+    there *= 1.0 - smoothstep(0.8, 1.0, max(from_middle.x, from_middle.z));
+    var world = place;
+    var size = p.more.x;
+    var soft = 0.02;
+    if (look < 0.5) {
+        // A drop, as a shutter that is open for a while sees it. No thinner than a dot: thinner, it gets fainter instead.
+        let streak = p.velocity.xyz * (p.velocity.w * (0.75 + 0.5 * h.x));
+        let to_eye = g.eye.xyz - place;
+        let one_dot = 2.0 * length(to_eye) / (g.lens.y * g.inner.y);
+        let wide = max(size, one_dot * 0.9);
+        there *= size / wide;
+        // Close to the eye a drop would be a bar across the picture.
+        there *= smoothstep(0.35, 1.2, length(to_eye));
+        world += normalize(cross(streak, to_eye) + vec3<f32>(0.0000001)) * (c.x * wide * 0.5) - streak * (c.y * 0.5 + 0.5);
+    } else if (look < 1.5) {
+        place.y = p.shift.w;
+        size *= 0.15 + 0.85 * sqrt(gone);
+        there *= (1.0 - gone) * (1.0 - gone);
+        world = place + vec3<f32>(c.x * size, 0.0, c.y * size);
+    } else {
+        size *= 0.5 + 0.5 * gone;
+        soft = size * 0.7;
+        there *= sin(gone * PI) * smoothstep(0.2, 1.0 + size, length(g.eye.xyz - place));
+        let side = vec3<f32>(g.view[0].x, g.view[1].x, g.view[2].x);
+        let up = vec3<f32>(g.view[0].y, g.view[1].y, g.view[2].y);
+        let turned = vec2<f32>(c.x * cos(h.y * 6.28) - c.y * sin(h.y * 6.28), c.x * sin(h.y * 6.28) + c.y * cos(h.y * 6.28));
+        world = place + (side * turned.x + up * turned.y) * size;
+    }
+    var out: Mote;
+    let middle = g.view_proj_still * vec4<f32>(place, 1.0);
+    let px = (vec2<f32>(middle.x, -middle.y) / max(middle.w, 0.01) * 0.5 + vec2<f32>(0.5)) * g.inner.xy;
+    // Light is reckoned once a particle, with the lamps' maps: rain is seen where a cone meets it.
+    let light = air_light(place, normalize(g.eye.xyz - place), cluster_of(px, max(middle.w, g.lens.z)));
+    let f = fog_before(clamp(px, vec2<f32>(0.0), g.inner.xy), max(middle.w, g.lens.z));
+    out.clip = g.view_proj * vec4<f32>(world, 1.0);
+    // Nothing of it is there: no triangle, so no dots are worked for it.
+    if (there <= 0.0 || middle.w <= 0.0) { out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0); }
+    out.at = c;
+    out.light = vec4<f32>(light.rgb * p.colour.rgb * f.w, p.colour.w * there);
+    out.side = vec3<f32>(out.clip.w, soft, look);
+    return out;
+}
+
+@fragment
+fn fs_particle(in: Mote) -> Over {
+    let there = ahead_of(textureLoad(behind_depth, vec2<i32>(in.clip.xy), 0));
+    var a = in.light.w * clamp((there - in.side.x) / in.side.y, 0.0, 1.0);
+    let d = length(in.at);
+    if (in.side.z < 0.5) {
+        a *= (1.0 - in.at.x * in.at.x) * (1.0 - in.at.y * in.at.y);
+    } else if (in.side.z < 1.5) {
+        a *= smoothstep(0.55, 0.8, d) * (1.0 - smoothstep(0.8, 1.0, d));
+    } else {
+        let w = max(1.0 - d * d, 0.0);
+        a *= w * w;
+    }
+    var out: Over;
+    out.light = vec4<f32>(in.light.rgb * a, a);
+    out.loose = vec4<f32>(a, 0.0, 0.0, a);
+    return out;
+}
+"
+
+/// From light to what a screen shows (Narkowicz's fit of the ACES curve), read from a picture of any size. The target is
+/// sRGB, so the chip does the last curve.
+const FRAME_TONEMAP_WGSL: str = "
+@group(1) @binding(0) var light: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+
+struct Shown { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex
+fn vs_show(@builtin(vertex_index) i: u32) -> Shown {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return Shown(vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
+}
+
+@fragment
+fn fs_tonemap(in: Shown) -> @location(0) vec4<f32> {
+    let c = max(textureSampleLevel(light, smooth_sampler, in.uv, 0.0).rgb, vec3<f32>(0.0)) * g.jitter.z;
+    let shown = clamp(c * (2.51 * c + vec3<f32>(0.03)) / (c * (2.43 * c + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Less than one step of a byte, so that slow gradients in the dark do not show as bands.
+    return vec4<f32>(shown + vec3<f32>((grain(in.clip.xy) - 0.5) / 255.0 * (0.2 + 0.8 * shown.g)), 1.0);
+}
+"

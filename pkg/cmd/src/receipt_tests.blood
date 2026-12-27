@@ -1,0 +1,116 @@
+/// The receipt: what it echoes, what it cannot leave out, and how it reads.
+namespace cmd_tests
+
+test "given echoes the defaults the caller did not send" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let look = by_words("look")
+        assert look.ok()
+        assert look.given().to_json() == "{\"camera\":\"active\",\"aov\":\"colour\",\"sheet\":null,\"scale\":0.5}"
+        assert by_json("look", "{}").given().to_json() == look.given().to_json()
+        assert by_words("step").given().to_json() == "{\"n\":1}"
+        let show = by_json("show", "{\"thing\":\"hall\"}")
+        assert show.given().to_json() == "{\"thing\":\"hall\",\"revision\":null,\"full\":false,\"rows\":20}"
+        assert look.to_json().contains("\"given\":{\"camera\":\"active\",\"aov\":\"colour\",\"sheet\":null,\"scale\":0.5}")
+        assert look.to_text().contains("given: camera=active aov=colour sheet=none scale=0.5\n")
+    }
+}
+
+test "not_checked is never empty by omission" {
+    // Saying that nothing is left unchecked takes a reason, and the receipt carries it.
+    let none = cmd.Unchecked.nothing("the hash of the pack was compared")
+    assert none.items().is_empty()
+    assert none.because() == "the hash of the pack was compared"
+    // A blank is not a way round: it is written down as a blank.
+    assert cmd.Unchecked.nothing("  ").because().contains("did not say why")
+    assert cmd.Unchecked.of("").items()[0].contains("did not say what")
+    assert cmd.Unchecked.of("a").and("").items().len() == 2
+    assert cmd.Unchecked.nothing("x").and("the sound").items() == ["the sound"]
+
+    provide { Gpu.TestBox, World.TestBox } {
+        let look = by_words("look")
+        assert look.not_checked() == ["nobody has looked at this picture", "sound was not rendered"]
+        assert look.to_json().contains("\"not_checked\":[\"nobody has looked at this picture\",\"sound was not rendered\"]")
+        assert !look.to_json().contains("all_checked_because")
+        let step = by_words("step")
+        assert step.to_json().contains("\"not_checked\":[],\"all_checked_because\":\"stepping checks nothing and claims nothing\"")
+        assert step.to_text().contains("not checked: nothing, because stepping checks nothing and claims nothing\n")
+    }
+}
+
+priv fn key(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? std.json.Value.Str { value: "ABSENT" } }
+
+priv fn text_at(v: std.json.Value, name: str) -> str { key(v, name).as_str() ?? "NOT TEXT" }
+
+priv fn whole_at(v: std.json.Value, name: str) -> u64 { key(v, name).as_u64() ?? 999999 }
+
+test "the JSON receipt has the envelope of the design, and parses" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let v = std.json.Value.parse(by_words("step 3").to_json())?
+        assert key(v, "ok") == std.json.Value.Bool { value: true }
+        assert text_at(v, "command") == "step"
+        assert whole_at(key(v, "given"), "n") == 3
+        let change = key(v, "changed").at(0)?
+        assert text_at(change, "thing") == "world"
+        assert whole_at(change, "from") == 100 && whole_at(change, "to") == 103
+        assert key(v, "proof").is_array() && key(v, "not_checked").is_array()
+        assert whole_at(key(v, "result"), "tick") == 103
+        assert (key(v, "next").at(0)?.as_str() ?? "") == "look"
+        assert whole_at(v, "took_us") == 7
+        assert text_at(v, "machine") == "test box"
+        assert text_at(v, "version") == "0.0.0+test"
+
+        let p = std.json.Value.parse(by_words("look").to_json())?
+        let proof = key(p, "proof").at(0)?
+        assert text_at(proof, "kind") == "picture"
+        assert text_at(proof, "path") == "out/look/0001.png"
+        assert text_at(proof, "hash") == "b3:500"
+
+        let no = std.json.Value.parse(by_words("look --scale 1.5").to_json())?
+        assert key(no, "ok") == std.json.Value.Bool { value: false }
+        let error = key(no, "error")
+        assert text_at(error, "code") == "out_of_range"
+        assert text_at(error, "what") == "scale is 1.5; Scale needs scale > 0.0 && scale <= 1.0"
+        assert text_at(error, "next") == "describe look"
+        assert key(error, "retry") == std.json.Value.Bool { value: false }
+        assert key(no, "given") == std.json.Value.Str { value: "ABSENT" }
+    }
+}
+
+test "the text receipt is one screen and says what it left out" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let all = by_words("show hall --rows 8").to_text()
+        assert all.contains("changed: 8\n") && !all.contains("left out")
+        let cut = by_words("show hall --rows 11").to_text()
+        assert cut.contains("changed: 11\n")
+        assert cut.contains("  hall/part-7 7 -> 8\n") && !cut.contains("hall/part-8")
+        assert cut.contains("  and 3 more rows left out; the JSON form has them all\n")
+        assert by_words("show hall --rows 11").to_json().contains("hall/part-10")
+        let refused = by_words("step three").to_text()
+        assert refused == "refused step: wrong_type\nwhat: n must be whole number, got \"three\"\nnext: describe step\nretry: no\n0.007 ms to run, on test box, 0.0.0+test\n"
+    }
+}
+
+test "a command can refuse only with a code its definition lists" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let lost = by_words("look --camera lost")
+        assert lost.code() == "no_camera"
+        assert lost.refusal() == .Some(cmd.Refusal { code: "no_camera", what: "no camera is called `lost`", next: "show cameras", retry: false })
+        // `retry` is what the definition says for the code, whatever the function wrote.
+        let busy = by_words("look --camera busy")
+        assert busy.refusal() == .Some(cmd.Refusal { code: "busy", what: "the renderer is drawing", next: "describe look", retry: true })
+        let cracked = by_words("look --camera cracked")
+        assert cracked.code() == "undeclared_code"
+        assert (cracked.refusal() ?? cmd.refusal(.BadJson, "", "")).what.contains("lens_cracked")
+    }
+}
+
+test "the command's function is also the Blood API, with the struct's own defaults" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let done = look(Look { scale: Scale(0.25) })?
+        let receipt = cmd.Receipt.new("look", .Done { given: cmd.Command.given<Look>(Look { scale: Scale(0.25) }), done, next: [] }, stamp())
+        assert receipt.to_json().contains("\"given\":{\"camera\":\"active\",\"aov\":\"colour\",\"sheet\":null,\"scale\":0.25}")
+        assert receipt.to_json().contains("\"hash\":\"b3:250\"")
+        assert cmd.Command.given<Step>(Step {}).to_json() == "{\"n\":1}"
+        assert Scale.check(1.5) is .None
+    }
+}

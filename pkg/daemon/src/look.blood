@@ -1,0 +1,277 @@
+/// `look`: a picture of the session's world as it stands, and a report counted from the
+/// picture's dots. The world's things are handed to `sense` as plain data: every body of the
+/// level with its name, its shape and its colour, a walker as a capsule turned the way it faces.
+///
+/// The picture is drawn by the service `Eyes`. The daemon makes its graphics device when the
+/// first `look` arrives and keeps it for its life (the program's `main` does that: see
+/// `Serving.run`); a daemon that never looks makes none. On a machine with no adapter the
+/// picture is made by rays on the processor, and the receipt says so.
+namespace daemon
+
+/// The folder the pictures go to, from the project's folder.
+pub const LOOKS_FOLDER: str = ".duniya/looks"
+
+/// How `--view` is written. The words are `sense`'s own.
+pub const VIEW_GRAMMAR: str = "one of moving, fit, above, front, side; behind:NAME for a thing's name as list gives it; from:X,Y,Z:at:X,Y,Z; or camera: and the twelve numbers an earlier look's report gives as camera.again"
+
+/// From where to look, as text. Only `from_text` makes one, so whoever holds one holds a
+/// view that `sense` reads.
+@derive(Eq)
+pub struct ViewText {
+    priv text: str,
+}
+
+pub fn ViewText.from_text(text: str) -> Option<daemon.ViewText> {
+    if text.is_empty() || text.len() > 400 { return .None }
+    if sense.View.from_text(text) is .None { return .None }
+    .Some(daemon.ViewText { text: text.clone() })
+}
+
+/// The view a look takes when none is asked for.
+pub fn ViewText.moving() -> daemon.ViewText { daemon.ViewText { text: "moving" } }
+
+pub fn ViewText.to_text(v: daemon.ViewText) -> str { v.text.clone() }
+
+impl cmd.Arg for ViewText {
+    fn kind() -> cmd.Kind { cmd.written("view", VIEW_GRAMMAR) }
+    fn from_value(v: cmd.Value) -> Option<ViewText> { ViewText.from_text(v.as_text()?) }
+    fn to_value(t: ViewText) -> cmd.Value { cmd.Value.from_text(t.to_text()) }
+}
+
+/// How many things the text form of a look lists; the JSON form has every one.
+pub const LOOK_ROWS: u64 = 40
+
+/// A picture's width or height, in dots.
+pub type Dots = u64 where self >= 64 && self <= 2048
+
+/// The session's world as `sense` takes it, and what a picture of it is named by.
+pub struct Sight {
+    pub session: str,
+    pub level: str,
+    pub tick: u64,
+    pub waiting_edits: u64,
+    pub things: Vec<sense.Thing>,
+}
+
+priv fn seen_shape(s: world.Shape) -> gfx.Shape {
+    match s {
+        .Box { half } => .Box { half: gfx.v3(half.x, half.y, half.z) },
+        .Sphere { radius } => .Sphere { radius },
+        .Capsule { radius, half_height } => .Capsule { radius, half_height },
+    }
+}
+
+/// Whether the physics or its own input can take a thing somewhere else: a walker, or a dynamic body.
+priv fn can_move(s: daemon.Scene, thing: world.Thing) -> bool {
+    match thing {
+        .Walker { .. } => true,
+        .Body { body } => (try { s.world.physics.kind(body)? == phys.BodyKind.Dynamic } catch { _ => false }),
+    }
+}
+
+/// Every thing as it stands now, the level's in the order of the names and then the made ones by age. A thing's number is its
+/// place in that order, from 1: the same world gives the same numbers on every machine.
+pub fn Scene.sight(s: daemon.Scene, session: str) -> daemon.Sight fails { cmd.Refusal } {
+    let things: Vec<sense.Thing> = []
+    let rows = all_things(s)
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let p = pose_of(s, row)?
+        things.push(sense.Thing {
+            number: (i + 1).to_u32(), name: row.name.clone(), shape: seen_shape(row.shape),
+            colour: gfx.rgb(row.tint.r, row.tint.g, row.tint.b),
+            position: gfx.v3(p.at.x, p.at.y, p.at.z),
+            rotation: gfx.Quat { x: p.turn.x, y: p.turn.y, z: p.turn.z, w: p.turn.w },
+            moves: can_move(s, row.thing),
+        })
+    }
+    daemon.Sight { session: session.clone(), level: s.level.clone(), tick: s.world.tick, waiting_edits: s.waiting.len(), things }
+}
+
+/// A picture as `Eyes` made it.
+pub struct Sighted {
+    pub seen: sense.Seen,
+    /// `chip` or `rays`.
+    pub drawn_by: str,
+    /// Why it was made by rays; empty when the chip drew it.
+    pub note: str,
+}
+
+/// Draws a look. Only a daemon holds one that draws.
+pub service Eyes {
+    fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal };
+}
+
+priv fn not_seen(e: sense.Error, things: u64) -> cmd.Refusal {
+    match e.code {
+        "no_such_thing" => not(.NoThing, "the view names a thing this world does not hold: ${e.why}", "list"),
+        "two_such_things" => not(.NoThing, "the view names more than one thing: ${e.why}", "list"),
+        "bad_view" => not(.BadView, "the view cannot be looked from: ${e.why}", "`look --view moving`"),
+        _ => not(.LookFailed, "the picture of $things things could not be made (${e.code}): ${e.why}", "look again; status says whether the daemon still runs"),
+    }
+}
+
+/// The layer of a daemon whose machine has a graphics chip: the device `main` made.
+pub layer Eyes.Chip: Eyes needs { gfx.Gpu } {
+    fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } {
+        let seen = try { sense.look(ask)? } catch { e => fail not_seen(e, ask.things.len()) }
+        daemon.Sighted { seen, drawn_by: "chip", note: "" }
+    }
+}
+
+/// The layer of a daemon on a machine with no adapter: rays on the processor. `why` is what
+/// making the device said.
+pub layer Eyes.Rays(move why: str): Eyes {
+    fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } {
+        let seen = try { sense.look_by_rays(ask)? } catch { e => fail not_seen(e, ask.things.len()) }
+        daemon.Sighted { seen, drawn_by: "rays", note: "this machine gave no graphics device (${why.replace("\n", " ")}), so the picture was made by rays on the processor: the same things and camera, no chip's shading" }
+    }
+}
+
+/// The layer of a daemon before its first look: the loop waits at a `look` and comes back
+/// with a layer that draws, so this one is never asked.
+pub layer Eyes.Shut: Eyes {
+    fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } {
+        fail daemon.refusal(.DaemonOnly, "look needs the daemon's graphics device, and this process has none open", "report it; the front must send this command to the daemon")
+    }
+}
+
+/// A thing that can move and that a picture does not show, and a look that shows it.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Missed {
+    /// The first such thing, in the order of the names.
+    pub thing: str,
+    /// `hidden`, `outside`, `too-small` or `not-drawn`, as its row of the report says.
+    pub state: str,
+    /// How many more things that can move this picture does not show.
+    pub more: u64,
+    /// The look that shows it, tried by rays before it was named; empty when none was found, as for a thing shut in all round.
+    pub look: str,
+}
+
+/// What `look` saw and wrote.
+@derive(std.Json, std.JsonSchema)
+pub struct Looked {
+    /// The level.
+    pub level: str,
+    /// The world's tick when it was looked at.
+    pub tick: u64,
+    /// Edits done and not yet stepped. The picture shows the world with them.
+    pub waiting_edits: u64,
+    /// The first thing that can move and is not in this picture, with a look that shows it; null when every one is seen, in part at least.
+    pub missed: Option<daemon.Missed>,
+    /// The whole path of the picture with every thing it shows outlined and numbered, as a PNG. Over MCP this one is also sent with the answer, as an image.
+    pub marked: str,
+    /// The whole path of the plain picture, as a PNG. It is never sent with the answer.
+    pub plain: str,
+    /// The hash of what was drawn, before anything was marked on it: the colour, the distance and the thing at every dot. It is neither file's own; those are under `proof`, each beside its path.
+    pub hash: str,
+    /// The chip that drew it and the API it was reached through, or `rays (no chip)`.
+    pub chip: str,
+    /// `chip` when this machine's graphics chip drew the picture; `rays` when it gave no device and the picture was made on the processor.
+    pub drawn_by: str,
+    /// What was counted from the picture's dots: which things are seen, hidden or outside, how bright it is, and the camera to take the same look again.
+    pub report: sense.Report,
+}
+
+/// A view's text as part of a file's name: a-z, 0-9 and `-`, at most 40 bytes. A longer one
+/// keeps its start and ends in a hash of the whole.
+priv fn file_word(view: str) -> str {
+    let out = ""
+    for i in 0..view.len() {
+        let c = view.byte(i)
+        let kept = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        if kept { out.push(view[i..i + 1]) } else if !out.ends_with("-") { out.push("-") }
+    }
+    if out.len() <= 40 { return out }
+    let short = out[0..23].clone()
+    std.text.push_hex_u64(mut short, std.hash.xxh64(std.bytes.of_str(view).view_of(), 0), 16)
+    short
+}
+
+/// The hash of a file's own bytes, as `b3sum` gives it, cut to its first sixteen bytes.
+pub fn file_hash(bytes: [u8]) -> str {
+    let out = "b3:"
+    let whole = std.hash.blake3(bytes)
+    for i in 0..16u64 { std.text.push_hex_u64(mut out, whole[i].to_u64(), 2) }
+    out
+}
+
+/// The things that can move and that a report does not show, as `look` answers with them.
+priv fn missed_of(things: Vec<sense.Thing>, report: sense.Report, size: gfx.Size) -> Option<daemon.Missed> {
+    let rows: Vec<u64> = []
+    for i in 0..report.things.len() {
+        let state = report.things[i].state.clone()
+        if i < things.len() && things[i].moves && state != "seen" && state != "partly-hidden" { rows.push(i) }
+    }
+    if rows.is_empty() { return .None }
+    let first = report.things[rows[0]].clone()
+    let numbers: Vec<u32> = [report.things[i].number for i in rows]
+    let look = match sense.view_showing(things, numbers, size) {
+        .Some(view) => "`look --view ${view.to_text()}`",
+        .None => "",
+    }
+    .Some(daemon.Missed { thing: first.name.clone(), state: first.state.clone(), more: rows.len() - 1, look })
+}
+
+priv fn missed_line(m: Option<daemon.Missed>) -> str {
+    let .Some(it) = m else { return "" }
+    let others = if it.more == 0 { "" } else { ", and ${it.more} more that can move are not shown either" }
+    let shows = if it.look.is_empty() { "no view that shows it was found" } else { "${it.look} shows it" }
+    "${it.thing} can move and is ${it.state} here$others: $shows\n"
+}
+
+/// Look at the session's world: a picture of it as it stands, and a report counted from the picture's dots.
+@derive(cmd.Command)
+@cmd.Command(area: .Look,
+    when: "you want to see the world, or to know by numbers which things a camera sees, which are hidden and by what",
+    when_not: "you want a thing's exact place or speed: show reads the simulation itself",
+    next: "show step rewind",
+    example: "look",
+    errors: "no_world: the session holds no world, so load a level first; no_thing: the view names a thing the world does not hold, or more than one; bad_view: the camera looks at where it stands; look_failed: the picture could not be made, and the refusal says why; outside_project: the picture's file is not inside the project; file_failed: a picture could not be written; sim_stopped: the world could not be read, a fault in the engine; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct Look {
+    /// From where to look. `moving` is the things that can move, from above and from a side where no wall stands before them; all things when none can move. `fit` frames every thing, the walls too.
+    view: daemon.ViewText = ViewText.moving(),
+    /// The picture's width.
+    @cmd.Command(unit: "dots")
+    width: Dots = 960,
+    /// The picture's height.
+    @cmd.Command(unit: "dots")
+    height: Dots = 600,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn look(a: Look) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
+    let sight = WorldRead.sight()?
+    let daemon.Sight { session, level, tick, waiting_edits, things } = move sight
+    let ask = sense.Ask.of(move things)
+    let view_text = a.view.to_text()
+    ask.view = sense.View.from_text(view_text) ?? .Moving
+    let width: u64 = a.width
+    let height: u64 = a.height
+    ask.size = gfx.Size { width: width.to_u32(), height: height.to_u32() }
+    let sighted = Eyes.see(ask)?
+    let daemon.Sighted { seen, drawn_by, note } = move sighted
+    let report = seen.report.clone()
+    // Named by session, tick and view, and by the picture's own hash: a file is never
+    // written over by another picture.
+    let tail = if report.hash.len() > 11 { report.hash[3..11].clone() } else { "0" }
+    let stem = "$LOOKS_FOLDER/$session-t$tick-${file_word(view_text)}-$tail"
+    let (marked_png, plain_png) = (seen.marked_png(), seen.colour_png())
+    let (marked_hash, plain_hash) = (daemon.file_hash(marked_png.view_of()), daemon.file_hash(plain_png.view_of()))
+    let marked = Files.write("$stem-marked.png", marked_png, false)?
+    let plain = Files.write("$stem.png", plain_png, false)?
+    let missed = missed_of(ask.things, report, ask.size)
+    // The report's own lines of what it does not tell; the first is that nobody has looked at the picture.
+    let unchecked = cmd.Unchecked.nothing("")
+    for line in report.not_told { unchecked = unchecked.and(line) }
+    if !note.is_empty() { unchecked = unchecked.and(note) }
+    let page = "level $level at tick $tick${if waiting_edits > 0 { ", with $waiting_edits edits not yet stepped" } else { "" }}, drawn by $drawn_by\n${missed_line(missed)}marked (over MCP, the picture sent with this answer): $marked\nplain (a file only): $plain\n${report.text(LOOK_ROWS)}"
+    cmd.Done.new(move unchecked)
+        .with_proof("picture", marked, marked_hash)
+        .with_proof("picture-plain", plain, plain_hash)
+        .with_page(page)
+        .answer(daemon.Looked {
+            level, tick, waiting_edits, missed, marked, plain, hash: report.hash.clone(), chip: report.chip.clone(), drawn_by, report,
+        })
+}

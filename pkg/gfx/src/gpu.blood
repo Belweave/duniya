@@ -1,0 +1,98 @@
+/// The `Gpu` service: the one way the engine reaches a graphics chip. Packages above `gfx` write `needs { gfx.Gpu }`
+/// and never name bgpu. The real layer is `Gpu.Bgpu` (bgpu.blood); `Gpu.TestBox` here needs no chip.
+namespace gfx
+
+/// What the chip drew of a frame, as it came back: `size.dots() * 4` bytes each.
+pub struct Drawn {
+    /// Red, green, blue, 255: sRGB bytes.
+    pub colour: Vec<u8>
+    /// One `f32` a dot, little-endian: metres ahead of the camera.
+    pub depth: Vec<u8>
+    /// One `u32` a dot, little-endian: the id, or `NOTHING`.
+    pub ids: Vec<u8>
+}
+
+/// Whether a frame reached the window.
+@derive(Copy, Eq, Show)
+pub enum Shown {
+    Presented,
+    /// The window could not take a frame just now (hidden, or changing size). Nothing is wrong; try the next one.
+    Skipped,
+}
+
+pub service Gpu {
+    /// The chip's name and the API it is reached through, for a report: `Apple M3 (Metal)`.
+    fn chip() -> str;
+    /// Draws a packed frame off screen and reads it back.
+    fn draw(frame: Packed) -> Drawn fails { GpuError };
+    /// Draws a packed frame to the window the layer was given, and shows it at the display's next refresh.
+    fn present(frame: Packed) -> Shown fails { GpuError };
+    /// Does what `present` does and also reads back what the window was given: red, green, blue, 255 for each dot.
+    /// `.None` if the window could not take a frame just now. For looking at a window; slower than `present`.
+    fn present_and_read(frame: Packed) -> Option<Vec<u8>> fails { GpuError };
+}
+
+/// Four bytes as one number, low byte first.
+fn word(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24 }
+
+/// Draws a scene off screen, with no window: colour, depth and ids of the same view, dot for dot.
+pub fn render(scene: Scene, size: Size) -> Picture needs { Gpu } fails { GpuError } {
+    let drawn = Gpu.draw(pack(scene, size)?)?
+    let dots = size.dots()
+    if drawn.colour.len() != dots * 4 || drawn.depth.len() != dots * 4 || drawn.ids.len() != dots * 4 {
+        fail GpuError { why: "the chip gave back ${drawn.colour.len()}, ${drawn.depth.len()} and ${drawn.ids.len()} bytes for a picture of ${size.width}x${size.height}" }
+    }
+    let depth: Vec<f32> = Vec.with_capacity(dots)
+    let ids: Vec<u32> = Vec.with_capacity(dots)
+    for i in 0..dots {
+        let at = i * 4
+        depth.push(f32.from_bits(word(drawn.depth, at)))
+        ids.push(word(drawn.ids, at))
+    }
+    Picture { size, colour: drawn.colour.clone(), depth, ids }
+}
+
+/// Draws a scene to the window and shows it. `size` is the window's size in dots.
+pub fn show(scene: Scene, size: Size) -> Shown needs { Gpu } fails { GpuError } {
+    Gpu.present(pack(scene, size)?)?
+}
+
+/// Draws a scene to the window, shows it, and gives back what the window was given: `size.dots() * 4` bytes, red,
+/// green, blue, 255, which `check` and `png` take. `.None` if the window could not take a frame just now.
+pub fn show_and_read(scene: Scene, size: Size) -> Option<Vec<u8>> needs { Gpu } fails { GpuError } {
+    Gpu.present_and_read(pack(scene, size)?)?
+}
+
+/// The id of the first instance in a packed frame, or `NOTHING` if it has none.
+fn first_id(frame: Packed) -> u32 {
+    if frame.instances.len() < INSTANCE_BYTES { return NOTHING }
+    word(frame.instances, 80)
+}
+
+/// A `Gpu` that has no chip and draws nothing, for tests of what stands around a renderer. Its "picture" is one flat
+/// colour: every dot has the first packed instance's id and a grey made from it (`64 + id % 128`), one metre ahead.
+/// What it "gives a window" is the same grey. It fails the picture check, as a test box should.
+pub layer Gpu.TestBox: Gpu {
+    fn chip() -> str { "test box (no chip)" }
+    fn draw(frame: Packed) -> Drawn fails { GpuError } {
+        let id = first_id(frame)
+        let grey = (64 + id % 128).to_u8()
+        let (colour, depth, ids): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+        for _ in 0..frame.size.dots() {
+            for b in [grey, grey, grey, 255u8] { colour.push(b) }
+            depth.push_u32_le((1.0f32).to_bits())
+            ids.push_u32_le(id)
+        }
+        Drawn { colour, depth, ids }
+    }
+    fn present(frame: Packed) -> Shown fails { GpuError } {
+        let _ = frame
+        .Presented
+    }
+    fn present_and_read(frame: Packed) -> Option<Vec<u8>> fails { GpuError } {
+        let grey = (64 + first_id(frame) % 128).to_u8()
+        let colour: Vec<u8> = []
+        for _ in 0..frame.size.dots() { for b in [grey, grey, grey, 255u8] { colour.push(b) } }
+        .Some(colour)
+    }
+}

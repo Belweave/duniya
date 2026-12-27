@@ -1,0 +1,216 @@
+/// The MCP server: the same commands over MCP, shaped for a model's context. It speaks
+/// through Blood's own `mcp` and `mcp.stdio` packages. Every tool it offers is a command of
+/// the registry, and its entry is the one `cmd` generates from the command's definition.
+namespace mcpd
+
+/// The commands every program offers as tools of their own. A program adds the few of its
+/// own that an agent uses all the time; every other command is reached through `call`.
+pub fn curated() -> Vec<str> { ["guide", "describe", "status", "call"] }
+
+/// One tool as the server offers it.
+@derive(Eq)
+pub struct Shown {
+    pub name: str,
+    pub description: str,
+    pub schema: str,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+}
+
+priv fn bad(what: str) -> cmd.Refusal {
+    cmd.Refusal { code: "broken_command", what: what.clone(), next: "report it; the tool list could not be built from the registry" }
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool fails { cmd.Refusal } {
+    let .Some(hints) = v.get_view("annotations") else { fail bad("a tool entry has no annotations") }
+    let .Some(one) = hints.get_view(key) else { fail bad("a tool entry has no $key") }
+    one.as_bool() ?? false
+}
+
+/// Reads one tool entry as `cmd` wrote it.
+pub fn Shown.from_entry(entry: std.json.Value) -> mcpd.Shown fails { cmd.Refusal } {
+    let .Some(name_value) = entry.get_view("name") else { fail bad("a tool entry has no name") }
+    let .Some(name) = name_value.as_str() else { fail bad("a tool entry's name is not text") }
+    let .Some(about_value) = entry.get_view("description") else { fail bad("tool $name has no description") }
+    let .Some(description) = about_value.as_str() else { fail bad("tool $name's description is not text") }
+    let .Some(schema) = entry.get_view("inputSchema") else { fail bad("tool $name has no inputSchema") }
+    mcpd.Shown {
+        name, description, schema: schema.encode(),
+        read_only: flag(entry, "readOnlyHint")?,
+        destructive: flag(entry, "destructiveHint")?,
+        idempotent: flag(entry, "idempotentHint")?,
+    }
+}
+
+/// What the registry generates for every command, by name: the list a tool must come from.
+pub fn generated(registry: cmd.Registry, reaches: Vec<cmd.Reach>) -> Vec<mcpd.Shown> fails { cmd.Refusal } {
+    let text = registry.tools_json(reaches)?
+    let parsed = try { std.json.Value.parse(text)? } catch { b => fail bad("the registry's tool list is not JSON: ${b.format()}") }
+    let out: Vec<mcpd.Shown> = []
+    for i in 0..parsed.len() {
+        let .Some(entry) = parsed.at_view(i) else { break }
+        out.push(mcpd.Shown.from_entry(entry)?)
+    }
+    out
+}
+
+/// The tools this server offers: the commands named, in that order, each exactly as generated.
+pub fn offered(registry: cmd.Registry, reaches: Vec<cmd.Reach>, names: Vec<str>) -> Vec<mcpd.Shown> fails { cmd.Refusal } {
+    let all = mcpd.generated(registry, reaches)?
+    let out: Vec<mcpd.Shown> = []
+    for name in names {
+        let found = false
+        for one in all {
+            if one.name == name {
+                out.push(one.clone())
+                found = true
+            }
+        }
+        if !found { fail bad("the curated tool `$name` is no command of the registry") }
+    }
+    out
+}
+
+/// The catalog handed to the MCP session.
+pub fn catalog(tools: Vec<mcpd.Shown>) -> mcp.Catalog fails { mcp.Error } {
+    let out: Vec<mcp.Tool> = []
+    for t in tools {
+        let tool = mcp.Tool.new(t.name.clone(), t.description.clone(), mcp.Schema.parse(t.schema)?)
+        out.push(tool.with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(t.read_only),
+            destructive_hint: .Some(t.destructive),
+            idempotent_hint: .Some(t.idempotent),
+            open_world_hint: .Some(false),
+        }))
+    }
+    mcp.Catalog.new(tools: out)?
+}
+
+/// The tools a catalog really holds, read back from it: what a client is sent.
+pub fn shown(c: mcp.Catalog) -> Vec<mcpd.Shown> {
+    let out: Vec<mcpd.Shown> = []
+    for t in c.tools() {
+        let hints = t.annotations.clone() ?? mcp.Tool.Annotations {}
+        let description = match t.description {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        out.push(mcpd.Shown {
+            name: t.name.clone(),
+            description,
+            schema: t.input_schema.as_str().to_owned(),
+            read_only: hints.read_only_hint ?? false,
+            destructive: hints.destructive_hint ?? false,
+            idempotent: hints.idempotent_hint ?? false,
+        })
+    }
+    out
+}
+
+/// A picture to send beside the text of an answer, so that an agent with nothing but this
+/// server can see it.
+pub struct Picture {
+    /// `image/png`.
+    pub mime: str,
+    /// The file's bytes in base64, with padding.
+    pub base64: str,
+}
+
+/// The kind of a receipt's proof that is sent as image content.
+pub const PICTURE_PROOF: str = "picture"
+
+/// The largest picture file sent as image content. A larger one is named in the text only.
+pub const PICTURE_BYTES_MOST: u64 = 4194304
+
+/// The paths of the pictures a receipt names as proof of the kind `picture`, in order.
+/// Nothing is read here: the front reads the files, and decides which it may.
+pub fn pictures_named(receipt_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = try { std.json.Value.parse(receipt_json)? } catch { _ => return out }
+    let .Some(proof) = v.get_view("proof") else { return out }
+    for i in 0..proof.len() {
+        let .Some(p) = proof.at_view(i) else { break }
+        let .Some(kind) = p.get_view("kind") else { continue }
+        if (kind.as_str() ?? "") != PICTURE_PROOF { continue }
+        let .Some(path) = p.get_view("path") else { continue }
+        if path.as_str() is .Some(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+/// A PNG file's bytes as a picture; `.None` for bytes that do not start as a PNG does.
+pub fn Picture.png(bytes: [u8]) -> Option<mcpd.Picture> {
+    let magic: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    if bytes.len < 8 { return .None }
+    for i in 0..8u64 { if bytes[i] != magic[i] { return .None } }
+    .Some(mcpd.Picture { mime: "image/png", base64: std.enc.base64_str(bytes, .Standard) })
+}
+
+/// The answer to one tool call, as the front made it: the receipt as JSON and as text, and
+/// the pictures it names.
+pub struct Reply {
+    pub ok: bool,
+    pub json: str,
+    pub text: str,
+    pub pictures: Vec<mcpd.Picture> = [],
+}
+
+/// The MCP result of a reply: the text first, then each picture as image content, and the
+/// receipt as structured content.
+pub fn result_of(reply: mcpd.Reply) -> mcp.Tool.Result {
+    let structured: Option<mcp.JsonObject> = try { .Some(mcp.JsonObject.parse(reply.json)?) } catch { _ => .None }
+    let content: Vec<mcp.Content> = [mcp.Content.Text { text: reply.text.clone() }]
+    for p in reply.pictures { content.push(mcp.Content.Image { data_base64: p.base64.clone(), mime_type: p.mime.clone() }) }
+    mcp.Tool.Result {
+        content,
+        structured,
+        status: if reply.ok { .Ok } else { .Error },
+    }
+}
+
+/// Speaks MCP over stdio until the client goes away. `call` runs one command by name with
+/// its arguments as a JSON object; what a call's text contains is data and is never run.
+pub fn serve(move catalog: mcp.Catalog, version: str, instructions: str, call: (str, str) -> mcpd.Reply) -> u8 needs { std.sys.Stdio } {
+    try {
+        let config = mcp.Session.Config { instructions: .Some(instructions.clone()), ..mcp.Session.Config.new("duniya", version.clone()) }
+        let session = mcp.Session.new(move config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(one) => {
+                    let reply = call(one.name, one.arguments_raw)
+                    let _ = session.reply_tool(one.id, result_of(reply))
+                },
+                _ => (),
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("duniya mcp: $message")
+            1
+        },
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("duniya mcp: $message")
+            1
+        },
+    }
+}
+
+/// Be the MCP server for this project, over standard input and output.
+@derive(cmd.Command)
+@cmd.Command(area: .Run,
+    when: "an MCP client starts this program to drive the project; put `duniya mcp` in the client's list of servers",
+    when_not: "you are at a shell: run the commands themselves",
+    next: "guide status",
+    example: "mcp",
+    errors: "mode_only: this is a way of starting the program and cannot be called")
+pub struct Mcp {}
+
+/// The program's entry runs the server itself. Reaching this function means someone tried
+/// to call the mode as a command.
+@derive(cmd.Run, cmd.List)
+pub fn mcp_mode(a: Mcp) -> cmd.Done fails { cmd.Refusal } {
+    fail cmd.Refusal { code: "mode_only", what: "mcp is a way of starting the program, not a command to call", next: "start `duniya mcp` from an MCP client" }
+}

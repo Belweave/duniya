@@ -1,0 +1,256 @@
+/// Standing: feet that stay where they stand, on ground as it is, and the hips and legs that go with them.
+///
+/// A foot touches the ground with two places, the heel and the ball. The clip says when each is down. A foot is held by its
+/// heel from when that lands until the ball is down, and from then on by its ball, until that lifts. Between, the foot turns
+/// about the place it is held by as the clip has it; with both down it lies flat on the ground, whatever the clip's angle was.
+namespace anim
+
+@derive(Copy)
+struct Foot {
+    /// What holds it: nothing, `HEEL` or `BALL`; where in the world, and which way the foot pointed.
+    on: u8 = 0
+    at: V3 = V3 {}
+    yaw: f32 = 0.0
+    /// Let go because the leg or the clip went too far: it is not held again before this has died away.
+    waits: bool = false
+    /// Then it does not glide back over the ground but steps: how high it is lifted for that, and how fast that changes.
+    step: f32 = 0.0
+    step_rate: f32 = 0.0
+    /// What is left of a hold let go: a way in x and z, a twist; in `y`, what is left of a change of height.
+    off: V3 = V3 {}
+    off_rate: V3 = V3 {}
+    twist: f32 = 0.0
+    twist_rate: f32 = 0.0
+    /// The ground under the ball, and how it slopes from the heel to there.
+    ground: f32 = 0.0
+    ground_rate: f32 = 0.0
+    slope: f32 = 0.0
+    slope_rate: f32 = 0.0
+    /// How much the heel and the ball are pressed to the ground, 0 to 1.
+    press: [f32; 2] = [0.0; 2]
+    /// Which of the two the foot is placed by: 0 the heel, 1 the ball.
+    by: u64 = 1
+    /// Where the clip had heel and ball a tick ago, and where they were shown, in the world; and the clip's way of pointing.
+    was: [V3; 2] = [V3 {}; 2]
+    shown: [V3; 2] = [V3 {}; 2]
+    was_yaw: f32 = 0.0
+    /// What the leg is bent to: the ankle and the turns of foot and toes, in the root's space.
+    ankle: V3 = V3 {}
+    turn: Quat = Quat {}
+    toes: Quat = Quat {}
+}
+
+fn at_height(p: V3, y: f32) -> V3 { V3.new(p.x, y, p.z) }
+/// Which of a foot's two places a bit names; the ball, if none.
+fn place_of(bit: u8) -> u64 { if bit == HEEL { 0 } else { 1 } }
+fn part_way(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Lets a held foot go: it goes on from where it is, and the difference from the clip's foot dies away.
+fn Foot.let_go(mut o: Foot, now: [V3; 2], yaw: f32) {
+    let k = place_of(o.on)
+    // It stood still while the clip's foot moved: that is how fast the difference grew.
+    let (gone, went) = (if k == 1 { o.at.sub(now[1]) } else { o.shown[1].sub(now[1]) }, o.was[1].sub(now[1]).scale(HZ))
+    o.off = V3.new(gone.x, o.off.y, gone.z)
+    o.off_rate = V3.new(went.x, o.off_rate.y, went.z)
+    o.twist = angle_between(o.yaw, yaw)
+    o.twist_rate = angle_between(o.was_yaw, yaw) * HZ
+    o.on = 0
+}
+
+/// Places both feet, lowers the hips as far as they need, and bends the legs. `f.local` and `f.spun` are the pose's when it is
+/// called, and the finished ones when it returns.
+fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pelvis: V3, under: (V3, f32) -> Option<f32>) {
+    let aloft = f.aloft >= ALOFT
+    let (sn, cs) = core.maths.sin_cos(f.facing)
+    // The way it goes, in its own space: along it, a longer stride takes each foot further from the hips.
+    let going = l.step[f.row]
+    let way = if level(going) * HZ > 0.3 { V3.new(going.x, 0.0, going.z).unit() } else { V3 {} }
+    let speed = level(a.model.velocity)
+    let before = if speed > 0.2 { a.model.velocity.scale(t.foresee / speed) } else { V3 {} }
+    for side in 0..2u64 {
+        let leg = s.legs[side]
+        let o = f.feet[side]
+        let (ankle, spun) = (f.local[leg.foot], f.spun[leg.foot])
+        ankle = ankle.add(way.scale((f.stride - 1.0) * (ankle.x * way.x + ankle.z * way.z)))
+        let own = [ankle.add(spun.rotate(leg.heel)), ankle.add(spun.rotate(leg.tread))]
+        let now = [own[0].turned(sn, cs).add(f.root), own[1].turned(sn, cs).add(f.root)]
+        let along = now[1].sub(now[0])
+        let yaw = if level(along) < 0.03 { o.was_yaw } else { core.maths.atan2(along.x, along.z) }
+        let length = leg.tread.z - leg.heel.z
+        if !f.began {
+            o.was = now
+            o.shown = now
+            o.was_yaw = yaw
+            o.ground = a.model.at.y
+        }
+        // Held to ground that moves, it moves with it.
+        o.at = o.at.add(a.footing.carried)
+        o.yaw += a.footing.turned
+        // In the air the ground it knows is the body's own height, and goes with it.
+        let with = if aloft { V3.new(0.0, a.model.at.y - f.last.model.at.y, 0.0) } else { a.footing.carried }
+        o.ground += with.y
+        for k in 0..2u64 { o.shown[k] = o.shown[k].add(with) }
+
+        // ---- what holds it ----
+        let down = if aloft { 0 } else { of_foot(l.contacts[f.row], side) }
+        let want: u8 = if down & BALL != 0 { BALL } else { down }
+        if o.on != 0 {
+            let k = place_of(o.on)
+            let too_far = level(o.at.sub(now[k])) > t.foot_pull || size(angle_between(o.yaw, yaw)) > t.foot_twist
+            // One who stands puts a foot that is not where the clip has it there with a small step: one foot after the other.
+            let settles = f.still > SETTLES && level(o.at.sub(now[k])) > t.settle && !f.feet[1 - side].waits
+            if want == 0 || too_far || settles {
+                o.let_go(now, yaw)
+                if want != 0 { o.waits = true }
+                if want != 0 && too_far { f.slips += 1 }
+            } else if want != o.on {
+                o.on = want
+                o.at = o.shown[place_of(want)]
+            }
+        }
+        if o.on == 0 {
+            fade(mut o.off.x, mut o.off_rate.x, t.blend_half)
+            fade(mut o.off.z, mut o.off_rate.z, t.blend_half)
+            fade(mut o.twist, mut o.twist_rate, t.blend_half)
+            if want == 0 { o.waits = false }
+            if want != 0 && (!o.waits || (level(o.off) < 0.03 && size(o.twist) < 0.1)) {
+                o.on = want
+                o.waits = false
+                o.at = o.shown[place_of(want)]
+                o.yaw = yaw + o.twist
+            }
+        }
+        // What carries it: nothing while it steps to where the clip has it.
+        let carries = if o.waits { 0 } else { down }
+        f.down[side] = carries
+        let (st, str_) = spring(o.step, o.step_rate, if o.waits { least(0.5 * level(o.off), t.step_most) } else { 0.0 }, t.press_half)
+        o.step = most(st, 0.0)
+        o.step_rate = str_
+        let k = place_of(o.on)
+        let off = if o.on != 0 { o.at.sub(now[k]) } else { o.off }
+        let twist = if o.on != 0 { angle_between(o.yaw, yaw) } else { o.twist }
+
+        // ---- the ground under it ----
+        let shift = V3.new(off.x, 0.0, off.z)
+        let ball = under(at_height(now[1].add(shift), a.model.at.y), t.foot_reach) ?? a.model.at.y
+        let heel = under(at_height(now[0].add(shift), a.model.at.y), t.foot_reach) ?? ball
+        let (ground, slope): (f32, f32) = (ball, 0.0)
+        if size(ball - heel) > t.edge { ground = most(ball, heel) } else { slope = core.maths.atan2(ball - heel, length) }
+        // One that is on its way is over a step before it is there. What only goes on as this slope does is no step.
+        let way_of = V3.new(along.x, 0.0, along.z).unit()
+        let incline = core.maths.sin_cos(slope)
+        let rising = incline.0 / most(incline.1, 0.1) * before.dot(way_of)
+        if o.on == 0 { for part in [0.5f32, 1.0] { ground = most(ground, (under(at_height(now[1].add(shift).add(before.scale(part)), a.model.at.y), t.foot_reach) ?? ground) - rising * part) } }
+        if aloft { ground = most(ground, f.root.y); slope = 0.0 }
+        if !f.began { o.ground = ground; o.slope = slope }
+        // Up or down a slope the ground rises with the way the foot goes: that is no change to be smoothed.
+        if o.on == 0 && !aloft { o.ground += incline.0 / most(incline.1, 0.1) * now[1].sub(o.was[1]).dot(way_of) }
+        let (g, gr) = spring(o.ground, o.ground_rate, ground, t.ground_half)
+        let (sl, slr) = spring(o.slope, o.slope_rate, slope, t.ground_half)
+        o.ground = g; o.ground_rate = gr; o.slope = sl; o.slope_rate = slr
+        let quick = 1.0 - left(t.press_half)
+        for i in 0..2u64 { o.press[i] = part_way(o.press[i], if carries & (1u8 << i.to_u8()) != 0 { 1.0 } else { 0.0 }, quick) }
+
+        // ---- how it is tilted: as the clip has it, but no part of it that is down leaves the ground for the other ----
+        let tilt = core.maths.atan2(along.y, level(along))
+        let bent = part_way(tilt, least(tilt, 0.0), o.press[1])
+        bent = part_way(bent, most(bent, 0.0), o.press[0]) + o.slope
+        let (ts, tc) = core.maths.sin_cos(twist)
+        let flat = own[1].sub(own[0]).turned(ts, tc)
+        let ahead = V3.new(flat.x, 0.0, flat.z).unit()
+        let across = V3.new(0.0 - ahead.z, 0.0, ahead.x)
+        let turn = Quat.about_axis(across, bent - tilt).mul(Quat.about(1, twist)).mul(spun).normalised()
+        // Toes that carry lie on the ground while the heel is up.
+        let level_toes = turn.conj().mul(Quat.about_axis(across, o.slope - bent)).mul(turn)
+        o.toes = f.pose[leg.ball].nlerp(level_toes, o.press[1])
+
+        // ---- where: by the place that holds it, and never into the ground ----
+        let grounds = [o.ground - length * o.slope, o.ground]
+        let high = most(now[k].y - f.root.y, 0.0)
+        let lift = high + t.wade_lift * a.footing.water * least(high * 8.0, 1.0)
+        let y = grounds[k] + lift * (1.0 - o.press[k]) + o.step
+        if k != o.by && f.began {
+            o.by = k
+            o.off.y = o.shown[k].y - y
+            o.off_rate.y = 0.0
+        }
+        fade(mut o.off.y, mut o.off_rate.y, t.ground_half)
+        let to = V3.new(now[k].x + off.x - f.root.x, y + o.off.y - f.root.y, now[k].z + off.z - f.root.z).turned(0.0 - sn, cs)
+        o.ankle = to.sub(turn.rotate(if k == 0 { leg.heel } else { leg.tread }))
+        let other = o.ankle.y + turn.rotate(if k == 0 { leg.tread } else { leg.heel }).y + f.root.y - grounds[1 - k]
+        if other < 0.0 { o.ankle.y -= other }
+        o.turn = turn
+        // In the air the feet come up, and one goes ahead of the other if it goes anywhere.
+        o.ankle = o.ankle.add(V3.new(0.0, t.air_tuck * f.air, (if side == f.ahead { t.air_part } else { 0.0 - t.air_part }) * f.air * least(0.5 * speed, 1.0)))
+        o.was = now
+        o.was_yaw = yaw
+        f.feet[side] = o
+    }
+
+    // ---- the hips come down as far as a held foot needs, at once, and rise again slowly ----
+    let need: f32 = 0.0
+    for side in 0..2u64 {
+        if f.feet[side].on == 0 { continue }
+        let leg = s.legs[side]
+        let hip = f.local[leg.thigh]
+        let to = f.feet[side].ankle.sub(hip)
+        let reach = s.offsets[leg.calf].length() + s.offsets[leg.foot].length() - SLACK
+        let flat = level(to)
+        if flat < reach { need = most(need, 0.0 - to.y - f.sink - core.maths.sqrt(reach * reach - flat * flat)) }
+    }
+    need = least(need, t.hips_drop)
+    if need >= f.hips { f.hips = need; f.hips_rate = 0.0 } else {
+        let (h, r) = spring(f.hips, f.hips_rate, need, t.blend_half)
+        f.hips = most(h, need)
+        f.hips_rate = r
+    }
+    let low = V3.new(pelvis.x, pelvis.y - f.hips - f.sink, pelvis.z)
+    if low != pelvis { s.places(low, f.pose, mut f.local, mut f.spun) }
+    for side in 0..2u64 {
+        let leg = s.legs[side]
+        let o = f.feet[side]
+        let short = f.bend(s, leg, o.ankle, o.turn)
+        f.pose[leg.ball] = o.toes
+        if short > 0.02 && o.on != 0 {
+            // The leg does not reach it: let go. This tick shows the straight leg, and the rest dies away.
+            f.feet[side].let_go(o.was, o.was_yaw)
+            f.feet[side].waits = true
+            f.slips += 1
+        }
+    }
+    s.places(low, f.pose, mut f.local, mut f.spun)
+}
+
+/// A leg is never made quite straight: so much is kept back.
+priv const SLACK: f32 = 0.002
+
+/// Bends one leg so that its ankle comes to `target` and its foot is turned as `turn`, both in the root's space. The knee stays in
+/// the plane it is bent in. Only the pose is changed. Answers how far short of it the straight leg ends.
+fn Figure.bend(mut f: Figure, s: Skeleton, leg: Leg, target: V3, turn: Quat) -> f32 {
+    let (hip, knee, ankle) = (f.local[leg.thigh], f.local[leg.calf], f.local[leg.foot])
+    let (upper, lower) = (knee.sub(hip).length(), ankle.sub(knee).length())
+    let to = target.sub(hip)
+    let far = to.length()
+    let reach = upper + lower - SLACK
+    if far < 0.05 { return 0.0 }
+    let long = most(least(far, reach), size(upper - lower) + SLACK)
+    let down = ankle.sub(hip).unit()
+    // The way the knee points: its part across the line from hip to ankle. A straight leg has none, and bends forwards.
+    let aside = knee.sub(hip).sub(down.scale(knee.sub(hip).dot(down)))
+    if aside.length() < 0.001 {
+        let ahead = f.spun[leg.thigh].rotate(V3.new(0.0, 0.0, 1.0))
+        aside = ahead.sub(down.scale(ahead.dot(down)))
+    }
+    let axis = down.cross(aside).unit()
+    let hip_was = down.angle_to(knee.sub(hip))
+    let knee_was = hip.sub(knee).angle_to(ankle.sub(knee))
+    let hip_now = arc_cos((upper * upper + long * long - lower * lower) / (2.0 * upper * long))
+    let knee_now = arc_cos((upper * upper + lower * lower - long * long) / (2.0 * upper * lower))
+    let swing = Quat.from_to(down, to.unit()).mul(Quat.about_axis(axis, hip_now - hip_was))
+    let thigh = swing.mul(f.spun[leg.thigh])
+    let calf = swing.mul(Quat.about_axis(axis, knee_now - knee_was)).mul(f.spun[leg.calf])
+    f.pose[leg.thigh] = f.spun[s.parents[leg.thigh].to_u64()].conj().mul(thigh).normalised()
+    f.pose[leg.calf] = thigh.conj().mul(calf).normalised()
+    f.pose[leg.foot] = calf.conj().mul(turn).normalised()
+    most(far - reach, 0.0)
+}

@@ -1,0 +1,366 @@
+/// The test host of `play`: the room and the tape of `sim.testworld` with the image of `game/`
+/// as the game half. `tools/try.sh` runs it; it is also the program its own rehearsals run.
+///
+/// Standard output is the hash file: one line every so many ticks, `tick whole host game`
+/// (`whole` is the hash of the snapshot of both halves, `host` of the host's half alone, `game`
+/// the image's own hash of its state), then `final` and the hash of every `whole` in turn.
+/// The standard error has one `E ...` line for everything that happened.
+namespace play.room
+
+priv const USAGE: str = r#"words, each key=value:
+  api=DIR game=DIR      the sources of the image (pkg/api/src and game/src, or copies of them)
+  scratch=DIR kept=DIR  where the image's package is assembled, and where every image is kept by its id
+  toolchain=V           the compiler the image is built with
+  tape=FILE             the tape (pkg/sim/tape/world.tape)
+  ticks=N every=N       how many ticks to run (the whole tape unless said), a hash line every N (100)
+  image=ID              starts on the kept image ID instead of building the sources
+  swap=K:GAME[,API]     the sources are now those folders; swapped so that tick K is the first on the new code
+  take=K:ID             the kept image ID is taken so that tick K is the first on it; again on every pass over K
+  remove=K:PLACE        before tick K the body at that place of the game's list is removed from the world
+  rewind=AT:TO[:ID]     after tick AT, goes back to tick TO (taking the kept image ID first, if said) and runs on
+  budget=FROM           from tick FROM + 1 on, the game phase runs under a budget of no memory (play.steady)
+  rehearse=N            how many ticks a rehearsal runs (30); 0 is none
+  bench=N               times N reads of a body's position across the line, three times
+  seed=N                the seed of the game's half (1)"#
+
+struct Swap { at: u64, game: str, api: str }
+struct Take { at: u64, id: str }
+
+struct Config {
+    api: str = "",
+    game: str = "",
+    scratch: str = "",
+    kept: str = "",
+    toolchain: str = "",
+    tape: str = "",
+    ticks: u64 = 0,
+    every: u64 = 100,
+    image: str = "",
+    swaps: Vec<Swap> = [],
+    takes: Vec<Take> = [],
+    remove_at: u64 = 0,
+    remove_place: u64 = 0,
+    rewind_at: u64 = 0,
+    rewind_to: u64 = 0,
+    rewind_take: str = "",
+    budget: u64 = 0,
+    budgeted: bool = false,
+    rehearse: u64 = 30,
+    bench: u64 = 0,
+    seed: u64 = 1,
+}
+
+struct Bad { why: str }
+
+fn number(text: str) -> u64 fails { Bad } {
+    try { std.num.parse_u64(text)? } catch { _ => fail Bad { why: "'$text' is not a number" } }
+}
+
+/// `K:REST`.
+fn at_tick(v: str, word: str) -> (u64, str) fails { Bad } {
+    let kv = try { std.text.split_once(v, ":")? } catch { NotFound { .. } => fail Bad { why: "$word wants K:..." } }
+    let k = number(kv.before)?
+    if k == 0 { fail Bad { why: "$word names a tick, and the first tick is 1" } }
+    (k, kv.after.clone())
+}
+
+fn config(args: Vec<str>) -> Config fails { Bad } {
+    let c = Config {}
+    for a in args {
+        let kv = try { std.text.split_once(a, "=")? } catch { NotFound { .. } => fail Bad { why: "'$a' is not key=value" } }
+        let (k, v) = (kv.before.clone(), kv.after.clone())
+        if k == "api" { c.api = v }
+        else if k == "game" { c.game = v }
+        else if k == "scratch" { c.scratch = v }
+        else if k == "kept" { c.kept = v }
+        else if k == "toolchain" { c.toolchain = v }
+        else if k == "tape" { c.tape = v }
+        else if k == "ticks" { c.ticks = number(v)? }
+        else if k == "every" { c.every = number(v)? }
+        else if k == "image" { c.image = v }
+        else if k == "seed" { c.seed = number(v)? }
+        else if k == "rehearse" { c.rehearse = number(v)? }
+        else if k == "bench" { c.bench = number(v)? }
+        else if k == "budget" { c.budget = number(v)?; c.budgeted = true }
+        else if k == "swap" {
+            let (at, dirs) = at_tick(v, "swap")?
+            let two = try std.text.split_once(dirs, ",")
+            match two {
+                .Ok(d) => c.swaps.push(Swap { at, game: d.before.clone(), api: d.after.clone() }),
+                .Err(_) => c.swaps.push(Swap { at, game: dirs, api: "" }),
+            }
+        }
+        else if k == "take" {
+            let (at, id) = at_tick(v, "take")?
+            c.takes.push(Take { at, id })
+        }
+        else if k == "remove" {
+            let (at, place) = at_tick(v, "remove")?
+            c.remove_at = at
+            c.remove_place = number(place)?
+        }
+        else if k == "rewind" {
+            let (at, rest) = at_tick(v, "rewind")?
+            c.rewind_at = at
+            let two = try std.text.split_once(rest, ":")
+            match two {
+                .Ok(d) => { c.rewind_to = number(d.before)?; c.rewind_take = d.after.clone() },
+                .Err(_) => c.rewind_to = number(rest)?,
+            }
+            if c.rewind_to >= c.rewind_at { fail Bad { why: "rewind goes back: TO is before AT" } }
+        }
+        else { fail Bad { why: "unknown word '$k'" } }
+    }
+    if c.scratch.is_empty() || c.kept.is_empty() || c.toolchain.is_empty() || c.tape.is_empty() { fail Bad { why: "scratch=, kept=, toolchain= and tape= are required" } }
+    if c.image.is_empty() && (c.api.is_empty() || c.game.is_empty()) { fail Bad { why: "api= and game= are required unless image= names a kept image" } }
+    if c.every == 0 { fail Bad { why: "every is at least 1" } }
+    c
+}
+
+// ---- what it says -------------------------------------------------------------------------
+
+fn event(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("E $text") }
+
+fn flush(mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => event("lost standard output could not be written") }
+    out.clear()
+}
+
+fn hex(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_hex(v, 16, .Lower)
+    b.to_str() ?? "?"
+}
+
+/// A counter of the game's, read out of its state as text: the state is the image's, and
+/// text by field name is the one way a host reads it.
+fn counter(s: play.Session, name: str) -> str needs { api.Ask } {
+    let text = try { s.live.text()? } catch { _ => return "?" }
+    let found = try std.text.split_once(text, "\"$name\":")
+    let Result.Ok(cut) = found else { return "?" }
+    let digits = ""
+    for ch in cut.after.chars() {
+        if ch < '0' || ch > '9' { break }
+        digits.push_char(ch)
+    }
+    if digits.is_empty() { "?" } else { digits }
+}
+
+/// The game's own count of its phases.
+fn game_tick(s: play.Session) -> str needs { api.Ask } { counter(s, "tick") }
+
+fn rows(s: play.Session) -> str needs { api.Ask } {
+    let n = try s.live.rows()
+    match n {
+        .Ok(v) => "$v",
+        .Err(_) => "?",
+    }
+}
+
+fn host_hash(mut w: sim.World) -> u64 {
+    let h: Option<u64> = try play.host_hash(mut w)
+    h ?? 0
+}
+
+/// What stops a run, with the exit status.
+struct Lost { why: str, status: u8 }
+
+fn lost(why: str) -> Lost { Lost { why: why.clone(), status: 1 } }
+
+/// A receipt as an event: the tick that is the first on the new image, the host's half and
+/// the game's rows and tick around the swap, the id that runs now, then the receipt's own line.
+fn said_receipt(first_tick: u64, s: play.Session, before: (u64, str, str), mut w: sim.World, r: live.Receipt) needs { api.Ask, std.sys.Stdio } {
+    let (host_before, rows_before, tick_before) = before
+    event("receipt tick=$first_tick id=${s.id()} host_before=${hex(host_before)} host_after=${hex(host_hash(mut w))} rows_before=$rows_before rows_after=${rows(s)} game_tick_before=$tick_before game_tick_after=${game_tick(s)} ${r.line()}")
+}
+
+fn around(s: play.Session, mut w: sim.World) -> (u64, str, str) needs { api.Ask } { (host_hash(mut w), rows(s), game_tick(s)) }
+
+// ---- the run ------------------------------------------------------------------------------
+
+const REWIND_KEEP: u64 = 32
+
+fn line(mut out: std.bytes.Bytes, mut chain: std.hash.Xxh64, s: play.Session, mut w: sim.World, mut snap: sim.Snapshot) needs { api.Ask } fails { Lost } {
+    try { s.snapshot(mut w, mut snap)? } catch {
+        sim.Nan { field, index } => fail lost("tick ${w.tick}: $field of number $index is not a number. A NaN is never hashed"),
+        api.Refused { why } => fail lost("tick ${w.tick}: the game's half could not be packed: $why"),
+        _ => fail lost("tick ${w.tick}: the physics world refused its snapshot"),
+    }
+    out.push_u64(w.tick)
+    out.push_byte(' ')
+    out.push_hex(snap.hash(), 16, .Lower)
+    out.push_byte(' ')
+    out.push_hex(host_hash(mut w), 16, .Lower)
+    out.push_byte(' ')
+    out.push_hex(s.live.hash(), 16, .Lower)
+    out.push_byte('\n')
+    let word = std.bytes.Bytes.with_capacity(8)
+    word.push_u64_le(snap.hash())
+    chain.update(word)
+}
+
+fn session(cfg: Config, tape: sim.Tape, mut s: play.Session, mut w: sim.World, bodies: [phys.Body], mut out: std.bytes.Bytes) needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Lost } {
+    let ticks = if cfg.ticks == 0 { tape.len() } else { cfg.ticks }
+    if ticks > tape.len() { fail Lost { why: "the tape has only ${tape.len()} ticks", status: 2 } }
+    out.push_str("# duniya play hashes v1\n# tape ")
+    out.push_hex(tape.hash(), 16, .Lower)
+    out.push_str(" ticks $ticks every ${cfg.every}\n# image ${s.id()}\n")
+    event("start id=${s.id()} systems=${std.text.join(s.live.systems(), ",")} after=${std.text.join(s.live.systems_after(), ",")} bodies=${bodies.len} rows=${rows(s)} ticks=$ticks rehearse=${cfg.rehearse}")
+
+    if cfg.bench > 0 {
+        // Three times; the first pays for whatever is cold.
+        for round in 0..3 {
+            let a = std.sys.Clock.now()
+            let got = s.ask(mut w, "bench.calls", cfg.bench)
+            let b = std.sys.Clock.now()
+            event("bench round=$round calls=${cfg.bench} ns_per_call=${(b - a) / cfg.bench} answered=${if got is .Some(_) { "yes" } else { "no" }}")
+        }
+        // The host's side of that call alone, and of that the opening of the stage's box alone.
+        let a = std.sys.Clock.now()
+        let sum = s.served_alone(mut w, cfg.bench)
+        let b = std.sys.Clock.now()
+        event("bench-host calls=${cfg.bench} ns_per_call=${(b - a) / cfg.bench} sum=$sum")
+        let a = std.sys.Clock.now()
+        let sum = s.box_alone(cfg.bench)
+        let b = std.sys.Clock.now()
+        event("bench-box calls=${cfg.bench} ns_per_call=${(b - a) / cfg.bench} sum=$sum")
+        // An entry that makes no call: the world lent and taken back, and the door crossed once.
+        let a = std.sys.Clock.now()
+        for _ in 0..1000 { let _ = s.ask(mut w, "bench.calls", 0) }
+        let b = std.sys.Clock.now()
+        event("bench-lend calls=1000 ns_per_call=${(b - a) / 1000}")
+        // The game's first call alone, with no physics between: every mover's calls, 1,000 times.
+        let a = std.sys.Clock.now()
+        let stopped: u64 = 0
+        for _ in 0..1000 { if s.phase(.Before, mut w) != api.GO { stopped += 1 } }
+        let b = std.sys.Clock.now()
+        event("bench-phase phases=1000 ns_per_phase=${(b - a) / 1000} stopped=$stopped")
+    }
+
+    let rewind = play.Rewind.new(cfg.every, REWIND_KEEP)
+    let rewinding = cfg.rewind_at != 0
+    let rewound = false
+    let snap = sim.Snapshot.new()
+    let chain = std.hash.Xxh64.new(0)
+    let plan: u64 = 0
+    let removed = false
+    let swaps: u64 = 0
+    let refusals: u64 = 0
+    let phase_ns: u64 = 0
+    let began = std.sys.Clock.now()
+    let noted: Option<()> = if rewinding { try rewind.note(s, mut w) } else { .Some(()) }
+    if noted is .None { fail lost("tick 0: the first snapshot could not be taken") }
+    while w.tick < ticks {
+        let next = w.tick + 1
+        // ---- the tick boundary ----
+        if cfg.remove_at == next && !removed {
+            removed = true
+            if cfg.remove_place >= bodies.len { fail Lost { why: "remove names place ${cfg.remove_place} of ${bodies.len}", status: 2 } }
+            let gone = try w.physics.remove_body(bodies[cfg.remove_place])
+            event("removed tick=$next place=${cfg.remove_place} body=${play.number_of(bodies[cfg.remove_place])} done=${if gone is .Ok(_) { "yes" } else { "no" }}")
+        }
+        for t in cfg.takes {
+            if t.at != next { continue }
+            let before = around(s, mut w)
+            let r = s.take_kept(t.id) { => std.sys.Clock.now() }
+            if r.taken() { swaps += 1 } else { refusals += 1 }
+            said_receipt(next, s, before, mut w, r)
+        }
+        while plan < cfg.swaps.len() && cfg.swaps[plan].at <= next {
+            if cfg.swaps[plan].at == next && !rewound {
+                s.plan.sources.game = cfg.swaps[plan].game.clone()
+                if !cfg.swaps[plan].api.is_empty() { s.plan.sources.api = cfg.swaps[plan].api.clone() }
+                let before = around(s, mut w)
+                let r = s.swap(mut w) { => std.sys.Clock.now() }
+                if r.taken() { swaps += 1 } else { refusals += 1 }
+                said_receipt(next, s, before, mut w, r)
+            }
+            plan += 1
+        }
+
+        // ---- the tick ----
+        let a = std.sys.Clock.now()
+        let stepped = try {
+            if cfg.budgeted && w.tick >= cfg.budget { play.steady(s, mut w, tape, next)? } else { s.step(mut w, tape.at(w.tick))? }
+            0u32
+        } catch {
+            sim.GameStopped { tick, code } => {
+                event("stopped tick=$tick code=$code")
+                fail Lost { why: "the game stopped tick $tick with its code $code", status: 4 }
+            },
+            _ => fail lost("tick $next: the physics world or a walker refused"),
+        }
+        let _ = stepped
+        phase_ns += std.sys.Clock.now() - a
+        if rewinding {
+            let kept: Option<()> = try rewind.note(s, mut w)
+            if kept is .None { fail lost("tick ${w.tick}: rewind's snapshot could not be taken") }
+        }
+        if rewinding && w.tick == cfg.rewind_at && !rewound {
+            rewound = true
+            // The line of AT itself is printed first: the pass that went there.
+            if w.tick % cfg.every == 0 { line(mut out, mut chain, s, mut w, mut snap)? }
+            if !cfg.rewind_take.is_empty() {
+                let before = around(s, mut w)
+                let r = s.take_kept(cfg.rewind_take) { => std.sys.Clock.now() }
+                said_receipt(next, s, before, mut w, r)
+            }
+            let from = rewind.from(cfg.rewind_to) ?? 0
+            let back: Option<()> = try rewind.seek(s, mut w, tape, cfg.rewind_to)
+            if back is .None { fail lost("rewind could not go from tick ${cfg.rewind_at} back to ${cfg.rewind_to}") }
+            out.push_str("# back from ${cfg.rewind_at} to ${cfg.rewind_to}\n")
+            event("back from=${cfg.rewind_at} to=${cfg.rewind_to} snapshot=$from id=${s.id()} rows=${rows(s)} game_tick=${game_tick(s)}")
+            continue
+        }
+        if w.tick % cfg.every == 0 { line(mut out, mut chain, s, mut w, mut snap)? }
+        if out.len() > 4096 { flush(mut out) }
+    }
+    out.push_str("final ")
+    out.push_hex(chain.finish(), 16, .Lower)
+    out.push_byte('\n')
+    let ran = std.sys.Clock.now() - began
+    if cfg.budgeted { event("budget held from=${cfg.budget + 1} to=${w.tick}: the game phase of every one of those ticks ran under a budget of no memory") }
+    event("done ticks=${w.tick} swaps=$swaps refused=$refusals id=${s.id()} rows=${rows(s)} game_tick=${game_tick(s)} game_lost=${counter(s, "lost")} game_met=${counter(s, "met")} game_landed=${counter(s, "landed")} generation=${s.live.generation} run_ms=${ran / 1_000_000} tick_us_mean=${phase_ns / 1000 / std.num.max(w.tick, 1)}")
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let made: Option<sim.testworld.Built> = try sim.testworld.build(true)
+    let Option.Some(built) = move made else {
+        event("lost the test world could not be built")
+        return 1
+    }
+    sim.testworld.close(built.game)
+    let w = built.world
+    let bodies = built.moving
+    if live.asked(args) is .Some(a) { return play.rehearse(a, move w, bodies) }
+    let cfg = try { config(args)? } catch { Bad { why } => { event("usage $why"); std.sys.Stdio.eprintln(USAGE); return 2 } }
+    let me = try { std.sys.Process.self_path()? } catch { _ => { event("lost this program does not know its own path, and a rehearsal runs it"); return 1 } }
+    let bytes = try { std.sys.Fs.read(cfg.tape)? } catch { _ => { event("lost the tape could not be read from ${cfg.tape}"); return 1 } }
+    let tape = try { sim.Tape.parse(bytes)? } catch { _ => { event("lost ${cfg.tape} is not a tape"); return 1 } }
+    let setup = play.Setup {
+        sources: live.Sources { api: cfg.api.clone(), game: cfg.game.clone(), scratch: cfg.scratch.clone(), toolchain: cfg.toolchain.clone(), kept: cfg.kept.clone() },
+        rehearser: [me],
+        rehearse_ticks: cfg.rehearse,
+        seed: cfg.seed,
+        bodies: bodies.clone(),
+    }
+    let t0 = std.sys.Clock.now()
+    let started = if cfg.image.is_empty() { try play.start(setup) { => std.sys.Clock.now() } } else { try play.start_kept(setup, cfg.image) }
+    let s = match move started {
+        .Ok(s) => s,
+        .Err(live.Failed { why }) => { event("refused ${live.one_line(why)}"); return 1 },
+    }
+    event("built id=${s.id()} start_ms=${(std.sys.Clock.now() - t0) / 1_000_000}")
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let ended = try session(cfg, tape, mut s, mut w, bodies, mut out)
+    flush(mut out)
+    s.close()
+    match ended {
+        .Ok(_) => 0,
+        .Err(Lost { why, status }) => { event("lost $why"); status },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, live.Loader, api.Ask, play.Line } { run(std.os.args()) } }
+}

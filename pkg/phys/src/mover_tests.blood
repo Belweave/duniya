@@ -1,0 +1,506 @@
+/// The checks of the mover: its ground, steps, slopes, walls, and what carries it. Each one that
+/// guards a rule has a planted fault in `tools/plant.py` that it must catch.
+namespace phys
+
+/// From the middle of the default mover to its feet.
+priv const FEET: f32 = 0.9
+/// How fast the mover of these tests falls, in metres per second squared.
+priv const FALL: f32 = 10.0
+
+/// One tick of a mover that wants to go at `want` over its ground: carried, steered, moved.
+priv fn go(mut m: Mover, mut w: World, want: Vec3, gait: Gait) -> Travelled fails { Refusal } {
+    let _ = m.carry(w, gait.stops_at)?
+    if m.on_ground { m.vel = want } else { m.vel.y = m.vel.y - FALL * DT }
+    m.travel(mut w, DT, gait)?
+}
+
+priv fn still() -> Vec3 { Vec3 {} }
+
+priv fn fixed(mut w: World, at: Vec3, half: Vec3) -> Body fails { Refusal } {
+    let b = w.add_body(BodyDef { position: at })?
+    let _ = w.add_box(b, half, Material {})?
+    b
+}
+
+/// An empty world with a floor whose top is at 0.
+priv fn floored() -> World fails { Refusal } {
+    let w = World.new(WorldDef {})?
+    let _ = fixed(mut w, Vec3.new(0.0, -0.5, 0.0), Vec3.new(20.0, 0.5, 20.0))?
+    w.step(DT, 4)?
+    w
+}
+
+/// A mover that stands on the floor at `x`, `z`.
+priv fn standing(mut w: World, x: f32, z: f32, gait: Gait) -> Mover fails { Refusal } {
+    let m = Mover { pos: Vec3.new(x, FEET + 0.05, z) }
+    for _ in 0..20 { let _ = go(mut m, mut w, still(), gait)? }
+    m
+}
+
+priv fn off(a: f32, b: f32) -> f32 { bbox3d.abs_f32(a - b) }
+
+test "a mover let go in the air falls, lands once, says how fast, and stands with its feet on the floor" {
+    let w = floored()?
+    let m = Mover { pos: Vec3.new(0.0, FEET + 1.0, 0.0) }
+    let gait = Gait {}
+    let landings: u32 = 0
+    let speed: f32 = 0.0
+    for i in 0..120 {
+        let t = go(mut m, mut w, still(), gait)?
+        if t.landed {
+            landings += 1
+            speed = t.landing_speed
+        }
+        if i == 10 { assert !m.on_ground }
+    }
+    assert m.on_ground && landings == 1
+    // A metre of fall: the square root of 2 * 10 * 1 is 4.47.
+    assert speed > 4.3 && speed < 4.7
+    assert off(m.pos.y, FEET) < 0.0001 && m.vel == Vec3 {}
+    assert m.ground == w.bodies()[0]
+    // Rising, it is in the air whatever is under it.
+    m.leave_ground(w, true)?
+    m.vel.y = 3.0
+    let _ = m.travel(mut w, DT, gait)?
+    assert !m.on_ground
+}
+
+test "a mover walks into a wall, stops there, and loses the speed that went into it" {
+    let w = room(true)?
+    w.step(DT, 4)?
+    // Along z = -8.5 nothing stands between the middle and the east wall, whose face is at x = 9.
+    let m = Mover { pos: Vec3.new(6.0, 0.95, -8.5) }
+    for _ in 0..120 { let _ = go(mut m, mut w, Vec3.new(5.0, 0.0, 0.2), Gait {})? }
+    assert m.pos.x > 8.5 && m.pos.x < 8.61
+    assert m.vel.x < 0.01
+    // What ran along the wall is kept.
+    assert m.vel.z > 0.19
+}
+
+test "a mover pushes a box it leans on, and not a wall" {
+    let w = World.new(WorldDef {})?
+    let r = phys.testworld.build(mut w)?
+    let box = r.moving[0]
+    // stack-a stands at (3, _, 3); its lowest box reaches from x = 2.7.
+    let m = Mover { pos: Vec3.new(1.5, 0.95, 3.0) }
+    let pushes: u32 = 0
+    for _ in 0..60 {
+        w.step(DT, 4)?
+        pushes += go(mut m, mut w, Vec3.new(5.0, 0.0, 0.0), Gait {})?.pushes
+    }
+    assert pushes > 0
+    assert w.position(box)?.x > 3.05
+    let wall = Mover { pos: Vec3.new(8.0, 0.95, -8.5) }
+    let none: u32 = 0
+    for _ in 0..30 { none += go(mut wall, mut w, Vec3.new(5.0, 0.0, 0.0), Gait {})?.pushes }
+    assert none == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_moves(mut m: Mover, mut w: World, want: Vec3, n: u64) -> u32 fails { Refusal } {
+    let pushes: u32 = 0
+    for _ in 0..n { pushes += go(mut m, mut w, want, Gait {})?.pushes }
+    pushes
+}
+
+test "a mover's move asks for no memory: against loose bodies, and up and down stairs" {
+    let w = room(true)?
+    w.step(DT, 4)?
+    let m = Mover { pos: Vec3.new(1.5, 0.95, 3.0) }
+    // Against the stack, pushing it, with the world standing still.
+    assert budgeted_moves(mut m, mut w, Vec3.new(5.0, 0.0, 0.0), 60)? > 0
+    let s = staircase(0.2)?
+    let climber = standing(mut s, 0.0, 0.0, Gait {})?
+    let _ = budgeted_moves(mut climber, mut s, Vec3.new(3.0, 0.0, 0.0), 120)?
+    assert climber.pos.y > FEET + 1.0
+    let _ = budgeted_moves(mut climber, mut s, Vec3.new(-3.0, 0.0, 0.0), 120)?
+    assert off(climber.pos.y, FEET) < 0.001
+}
+
+// ---- the ground that moves
+
+/// A platform 3 m square on a path of 12 m up and 4 m aside, held at each end: 45 s there and back.
+priv const RIDE: u64 = 2700
+
+priv fn along_path(tick: u64) -> f32 {
+    let t = tick % RIDE
+    if t < 1200 { t.to_f32() / 1200.0 }
+    else if t < 1350 { 1.0 }
+    else if t < 2550 { 1.0 - (t - 1350).to_f32() / 1200.0 }
+    else { 0.0 }
+}
+
+priv fn path(tick: u64) -> Vec3 { Vec3.new(4.0 * along_path(tick), 1.0 + 12.0 * along_path(tick), 0.0) }
+
+priv fn platform(mut w: World, at: Vec3) -> Body fails { Refusal } {
+    let b = w.add_body(BodyDef { kind: .Kinematic, position: at, name: "platform" })?
+    let _ = w.add_box(b, Vec3.new(1.5, 0.1, 1.5), Material {})?
+    b
+}
+
+test "a mover that stands on a platform keeps its feet within 1 mm of it, up and down and aside, over a ride of 45 s" {
+    let w = floored()?
+    let lift = platform(mut w, path(0))?
+    w.step(DT, 4)?
+    let m = Mover { pos: path(0).add(Vec3.new(0.5, 0.1 + FEET + 0.005, -0.4)) }
+    let least: f32 = 1.0
+    let most: f32 = -1.0
+    let slid: f32 = 0.0
+    let x0: f32 = 0.0
+    let z0: f32 = 0.0
+    let highest: f32 = 0.0
+    for t in 1..RIDE + 1 {
+        w.set_target(lift, path(t), Quat {}, DT)?
+        w.step(DT, 4)?
+        let _ = go(mut m, mut w, still(), Gait {})?
+        let p = w.position(lift)?
+        if t < 5 { continue }
+        if t == 5 {
+            x0 = m.pos.x - p.x
+            z0 = m.pos.z - p.z
+        }
+        assert m.on_ground && m.ground == lift
+        let gap = m.pos.y - FEET - (p.y + 0.1)
+        least = bbox3d.min_f32(least, gap)
+        most = bbox3d.max_f32(most, gap)
+        slid = bbox3d.max_f32(slid, bbox3d.max_f32(off(m.pos.x - p.x, x0), off(m.pos.z - p.z, z0)))
+        highest = bbox3d.max_f32(highest, p.y)
+    }
+    assert highest > 12.9
+    assert least > -0.001 && most < 0.001
+    assert slid < 0.001
+}
+
+test "a mover walks on ground that moves as on ground that does not, and leaves it with its velocity if the gait says so" {
+    let w = floored()?
+    let belt = platform(mut w, Vec3.new(0.0, 1.0, 0.0))?
+    w.step(DT, 4)?
+    let m = Mover { pos: Vec3.new(-1.0, 1.1 + FEET + 0.005, 0.0) }
+    let to: f32 = 0.0
+    for _ in 0..60 {
+        // 2 m/s along x, and 1.5 m/s up.
+        to += 1.0
+        w.set_target(belt, Vec3.new(to * 2.0 * DT, 1.0 + to * 1.5 * DT, 0.0), Quat {}, DT)?
+        w.step(DT, 4)?
+        let _ = go(mut m, mut w, Vec3.new(1.0, 0.0, 0.0), Gait {})?
+    }
+    // A second at 1 m/s over the platform, which went 2 m itself. The first ticks are the landing.
+    assert m.on_ground && off(m.pos.x - w.position(belt)?.x, 0.0) < 0.08
+    assert off(m.vel.x, 1.0) < 0.001 && m.vel.y == 0.0
+    let v = m.world_velocity(w)?
+    assert off(v.x, 3.0) < 0.01 && off(v.y, 1.5) < 0.01
+    let kept = m
+    kept.leave_ground(w, true)?
+    assert !kept.on_ground && kept.vel == v
+    let dropped = m
+    dropped.leave_ground(w, false)?
+    assert !dropped.on_ground && dropped.vel == m.vel
+    // Taken away from under it, the ground is gone and the mover falls.
+    w.remove_body(belt)?
+    let _ = go(mut m, mut w, still(), Gait {})?
+    assert !m.on_ground
+    // And walking off its edge does what leaving does.
+    let ledge = platform(mut w, Vec3.new(0.0, 1.0, 8.0))?
+    let walker = Mover { pos: Vec3.new(1.0, 1.1 + FEET + 0.005, 8.0) }
+    let left = false
+    for i in 1..60 {
+        w.set_target(ledge, Vec3.new(0.0, 1.0, 8.0 + i.to_f32() * 2.0 * DT), Quat {}, DT)?
+        w.step(DT, 4)?
+        if go(mut walker, mut w, Vec3.new(3.0, 0.0, 0.0), Gait {})?.left {
+            left = true
+            break
+        }
+    }
+    assert left && off(walker.vel.z, 2.0) < 0.01 && off(walker.vel.x, 3.0) < 0.01
+}
+
+test "ground that turns carries the mover round and turns it" {
+    let w = floored()?
+    let disc = platform(mut w, Vec3.new(0.0, 1.0, 0.0))?
+    w.step(DT, 4)?
+    let m = Mover { pos: Vec3.new(1.0, 1.1 + FEET + 0.005, 0.0) }
+    let turned: f32 = 0.0
+    let axis = Vec3.new(0.0, 1.0, 0.0)
+    for i in 1..91 {
+        // A quarter turn in a second and a half.
+        w.set_target(disc, Vec3.new(0.0, 1.0, 0.0), Quat.about(axis, i.to_f32() / 90.0 * 0.5 * core.maths.PI), DT)?
+        w.step(DT, 4)?
+        turned += m.carry(w, ALL_LAYERS)?
+        if m.on_ground { m.vel = still() } else { m.vel.y = m.vel.y - FALL * DT }
+        let _ = m.travel(mut w, DT, Gait {})?
+    }
+    // About y from +x a quarter turn goes to -z. The first tick, in which it lands, is not ridden.
+    assert m.on_ground && off(turned, 89.0 / 90.0 * 0.5 * core.maths.PI) < 0.003
+    assert off(m.pos.x, 0.0) < 0.03 && off(m.pos.z, -1.0) < 0.01
+    assert off(m.pos.y, 1.1 + FEET) < 0.001
+}
+
+test "a wall holds a mover that its ground carries into it, and the ground goes on under it" {
+    let w = floored()?
+    let _ = fixed(mut w, Vec3.new(3.0, 3.0, 0.0), Vec3.new(0.5, 1.8, 3.0))?
+    let belt = platform(mut w, Vec3.new(0.0, 1.0, 0.0))?
+    w.step(DT, 4)?
+    let m = Mover { pos: Vec3.new(0.5, 1.1 + FEET + 0.005, 0.0) }
+    for i in 1..121 {
+        w.set_target(belt, Vec3.new(i.to_f32() * 1.5 * DT, 1.0, 0.0), Quat {}, DT)?
+        w.step(DT, 4)?
+        let _ = go(mut m, mut w, still(), Gait {})?
+        assert m.pos.x < 2.12
+    }
+    // The wall's face is at 2.5 and the mover is 0.4 m thick.
+    assert m.on_ground && m.pos.x > 2.05 && w.position(belt)?.x > 2.9
+    // Ground so fast that it goes farther in a tick than the wall and the mover are thick.
+    let fast = floored()?
+    let _ = fixed(mut fast, Vec3.new(3.0, 3.0, 0.0), Vec3.new(0.05, 1.8, 3.0))?
+    let sled = platform(mut fast, Vec3.new(0.0, 1.0, 0.0))?
+    fast.step(DT, 4)?
+    let rider = Mover { pos: Vec3.new(0.0, 1.1 + FEET, 0.0) }
+    for i in 1..5 {
+        fast.set_target(sled, Vec3.new((i - 1).to_f32() * 1.3, 1.0, 0.0), Quat {}, DT)?
+        fast.step(DT, 4)?
+        let _ = go(mut rider, mut fast, still(), Gait {})?
+        assert rider.pos.x < 2.57
+    }
+    assert rider.pos.x > 2.5
+}
+
+test "a platform at its target sleeps with what lies on it, and goes with it from the first tick of a target near by" {
+    let w = floored()?
+    let b = platform(mut w, Vec3.new(0.0, 1.0, 0.0))?
+    let crate = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 1.41, 0.0) })?
+    let _ = w.add_box(crate, Vec3.new(0.3, 0.3, 0.3), Material {})?
+    for _ in 0..300 {
+        w.set_target(b, Vec3.new(0.0, 1.0, 0.0), Quat {}, DT)?
+        w.step(DT, 4)?
+    }
+    assert !w.is_awake(b)? && !w.is_awake(crate)?
+    for i in 1..121 {
+        // 12 mm a second: slower than what bbox3d lets fall asleep.
+        let y = 1.0 + 0.0002 * i.to_f32()
+        w.set_target(b, Vec3.new(0.0, y, 0.0), Quat {}, DT)?
+        w.step(DT, 4)?
+        assert off(w.position(b)?.y, y) < 0.00001
+    }
+    assert off(w.position(crate)?.y, 1.4 + 0.0002 * 120.0) < 0.002
+    // A slow turn too: a hundredth of a radian in two seconds.
+    for i in 1..121 {
+        let q = Quat.about(Vec3.new(0.0, 1.0, 0.0), 0.0001 * i.to_f32())
+        w.set_target(b, Vec3.new(0.0, 1.024, 0.0), q, DT)?
+        w.step(DT, 4)?
+        assert off(w.rotation(b)?.y, q.y) < 0.00006
+    }
+    // Only a kinematic body has a target.
+    let floor = w.bodies()[0]
+    let refused = try w.set_target(floor, Vec3 {}, Quat {}, DT)
+    assert refused is .Err(why) && why == Refusal.NotKinematic
+}
+
+// ---- steps
+
+priv const STAIRS: i32 = 8
+
+/// Stairs that go up along +x from x = 1: eight steps, each 0.3 m deep and `rise` high, and a landing.
+priv fn staircase(rise: f32) -> World fails { Refusal } {
+    let w = floored()?
+    for k in 0..STAIRS {
+        let top = rise * (k + 1).to_f32()
+        let from = 1.0 + 0.3 * k.to_f32()
+        let deep = if k == STAIRS - 1 { 4.0 } else { 0.3 }
+        let _ = fixed(mut w, Vec3.new(from + 0.5 * deep, 0.5 * top, 0.0), Vec3.new(0.5 * deep, 0.5 * top, 2.0))?
+    }
+    w.step(DT, 4)?
+    w
+}
+
+/// Walks along `want` for `n` ticks. Says whether it was on the ground at every tick, and whether its height only went one way.
+priv fn walk_stairs(mut m: Mover, mut w: World, want: Vec3, n: u64, gait: Gait, up: bool) -> (bool, bool) fails { Refusal } {
+    let grounded = true
+    let one_way = true
+    for _ in 0..n {
+        let before = m.pos.y
+        let _ = go(mut m, mut w, want, gait)?
+        grounded = grounded && m.on_ground
+        one_way = one_way && if up { m.pos.y >= before - 0.001 } else { m.pos.y <= before + 0.001 }
+    }
+    (grounded, one_way)
+}
+
+test "a mover walks up stairs and down again with its feet on them all the way, straight and at an angle, slow and fast" {
+    let gait = Gait {}
+    for speed in [1.5f32, 5.0, 8.0] {
+        for aside in [0.0f32, 0.1] {
+            let w = staircase(0.25)?
+            let m = standing(mut w, 0.0, -0.3, gait)?
+            let ticks = (4.5 / speed / DT).to_u64()
+            let (grounded, rose) = walk_stairs(mut m, mut w, Vec3.new(speed, 0.0, speed * aside), ticks, gait, true)?
+            assert grounded && rose
+            // At the top, eight times 0.25 m up, and no slower for it than a third.
+            assert off(m.pos.y, 2.0 + FEET) < 0.001 && m.pos.x > 3.0
+            let (stayed, fell) = walk_stairs(mut m, mut w, Vec3.new(-speed, 0.0, -speed * aside), ticks, gait, false)?
+            assert stayed && fell
+            assert off(m.pos.y, FEET) < 0.001 && m.pos.x < 1.0
+        }
+    }
+}
+
+/// How high a mover gets that walks for two seconds against one step.
+priv fn climbs(rise: f32, gait: Gait, loose: bool) -> f32 fails { Refusal } {
+    let w = floored()?
+    let half = Vec3.new(1.0, 0.5 * rise, 1.5)
+    if loose {
+        // As heavy as lead, so that pushing it does not move it far.
+        let b = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(2.0, 0.5 * rise, 0.0) })?
+        let _ = w.add_box(b, half, Material { density: 11000.0, friction: 1.0 })?
+    } else {
+        let _ = fixed(mut w, Vec3.new(2.0, 0.5 * rise, 0.0), half)?
+    }
+    let m = standing(mut w, 0.0, 0.0, gait)?
+    let highest: f32 = 0.0
+    for _ in 0..60 {
+        w.step(DT, 4)?
+        let _ = go(mut m, mut w, Vec3.new(2.0, 0.0, 0.0), gait)?
+        highest = bbox3d.max_f32(highest, m.pos.y - FEET)
+    }
+    highest
+}
+
+test "a mover steps up as high as its gait says and no higher, and onto a loose body only if its gait says so" {
+    for high in [0.05f32, 0.2, 0.35, 0.6] {
+        let gait = Gait { step_up: high }
+        assert off(climbs(high - 0.005, gait, false)?, high - 0.005) < 0.001
+        assert climbs(high + 0.01, gait, false)? < 0.011
+    }
+    // A mover that steps up nothing is stopped by a kerb of 3 cm.
+    assert climbs(0.03, Gait { step_up: 0.0 }, false)? < 0.011
+    assert climbs(0.3, Gait {}, true)? < 0.02
+    assert climbs(0.3, Gait { steps_on_loose: true }, true)? > 0.29
+}
+
+test "a mover does not step up where there is no room over its head" {
+    let w = floored()?
+    let _ = fixed(mut w, Vec3.new(2.0, 0.15, 0.0), Vec3.new(1.0, 0.15, 1.5))?
+    // A roof 2 m over the floor, over the step: 1.7 m is left on it, and the mover is 1.8 m tall.
+    let _ = fixed(mut w, Vec3.new(2.0, 2.2, 0.0), Vec3.new(1.0, 0.2, 1.5))?
+    let gait = Gait {}
+    let m = standing(mut w, 0.0, 0.0, gait)?
+    for _ in 0..90 {
+        let _ = go(mut m, mut w, Vec3.new(3.0, 0.0, 0.0), gait)?
+        assert m.pos.y < FEET + 0.28 && m.pos.x < 1.0
+    }
+    // A board over its head as it stands before the step, and nothing over the step: it cannot go up from under it.
+    let b = floored()?
+    let _ = fixed(mut b, Vec3.new(2.0, 0.15, 0.0), Vec3.new(1.0, 0.15, 1.5))?
+    let _ = fixed(mut b, Vec3.new(0.3, 1.83, 0.0), Vec3.new(0.6, 0.01, 1.5))?
+    let under = standing(mut b, 0.0, 0.0, gait)?
+    for _ in 0..90 {
+        let _ = go(mut under, mut b, Vec3.new(3.0, 0.0, 0.0), gait)?
+        assert under.pos.y < FEET + 0.05 && under.pos.x < 0.7
+    }
+}
+
+test "a mover stands on an edge near its middle, and slips off one that is far out" {
+    let w = floored()?
+    let _ = fixed(mut w, Vec3.new(0.0, 1.0, 0.0), Vec3.new(1.0, 1.0, 1.0))?
+    let gait = Gait {}
+    let near = Mover { pos: Vec3.new(1.0 + 0.5 * 0.4, 2.0 + FEET + 0.005, 0.0) }
+    let far = Mover { pos: Vec3.new(1.0 + 0.7 * 0.4, 2.0 + FEET + 0.005, 0.0) }
+    for _ in 0..120 {
+        let _ = go(mut near, mut w, still(), gait)?
+        let _ = go(mut far, mut w, still(), gait)?
+    }
+    assert near.on_ground && near.pos.y > 1.9 + FEET && near.pos.x == 1.0 + 0.5 * 0.4
+    assert far.on_ground && off(far.pos.y, FEET) < 0.001 && far.pos.x > 1.38
+}
+
+// ---- slopes
+
+/// A slab that rises along +x at `angle`, whose face goes through the floor's top at x = 0.
+priv fn sloped(angle: f32) -> World fails { Refusal } {
+    let w = floored()?
+    let (s, c) = core.maths.sin_cos(angle)
+    // The middle of a slab 0.5 m thick each way, 6 m along its face from the floor.
+    let b = w.add_body(BodyDef { position: Vec3.new(6.0 * c + 0.5 * s, 6.0 * s - 0.5 * c, 0.0), rotation: Quat.about(Vec3.new(0.0, 0.0, 1.0), angle) })?
+    let _ = w.add_box(b, Vec3.new(6.0, 0.5, 3.0), Material {})?
+    w.step(DT, 4)?
+    w
+}
+
+/// Puts a mover on the slab, 5 m along its face.
+priv fn on_slope(angle: f32) -> Mover {
+    let (s, c) = core.maths.sin_cos(angle)
+    // The low ball of the capsule is its radius from the face.
+    Mover { pos: Vec3.new(5.0 * c - 0.405 * s, 5.0 * s + 0.405 * c + 0.5, 0.0) }
+}
+
+test "a mover stands still on ground up to its gait's slope, and slides down what is steeper" {
+    let gait = Gait { slope: 0.7 }
+    for angle in [0.2f32, 0.5, 0.69] {
+        let w = sloped(angle)?
+        let m = on_slope(angle)
+        for _ in 0..10 { let _ = go(mut m, mut w, still(), gait)? }
+        assert m.on_ground
+        let stood = m.pos
+        for _ in 0..600 { let _ = go(mut m, mut w, still(), gait)? }
+        // Ten seconds, and not one bit.
+        assert m.on_ground && m.pos == stood
+    }
+    for angle in [0.71f32, 1.0] {
+        let w = sloped(angle)?
+        let m = on_slope(angle)
+        let high = m.pos.y
+        for _ in 0..30 {
+            let _ = go(mut m, mut w, still(), gait)?
+            assert !m.on_ground
+        }
+        // Half a second of sliding: half of (g sin - 0.2 g cos) t squared along the face, and its sine of it down.
+        let (s, c) = core.maths.sin_cos(angle)
+        let down = 0.125 * (FALL * s - 0.2 * FALL * c) * s
+        assert off(high - m.pos.y, down) < 0.15 * down
+        // On the floor at last, it stands.
+        for _ in 0..240 { let _ = go(mut m, mut w, still(), gait)? }
+        assert m.on_ground && off(m.pos.y, FEET) < 0.001
+    }
+    // The part that holds it back is the gait's: with more of it than the slope's tangent it only
+    // creeps, by what one tick of its weight moves it: a tenth of a metre in a second.
+    let w = sloped(0.8)?
+    let rough = on_slope(0.8)
+    let high = rough.pos.y
+    for _ in 0..60 { let _ = go(mut rough, mut w, still(), Gait { slope: 0.7, slide_friction: 1.5 })? }
+    assert high - rough.pos.y < 0.12
+}
+
+test "a mover walks up a slope and down it at one speed with its feet on it, and up nothing that is too steep" {
+    let gait = Gait {}
+    let w = sloped(0.5)?
+    let m = standing(mut w, -1.0, 0.0, gait)?
+    let (grounded, rose) = walk_stairs(mut m, mut w, Vec3.new(3.0, 0.0, 0.0), 120, gait, true)?
+    assert grounded && rose
+    let before = m.pos
+    let _ = walk_stairs(mut m, mut w, Vec3.new(3.0, 0.0, 0.0), 30, gait, true)?
+    let gone = m.pos.sub(before)
+    assert off(core.maths.sqrt(gone.length_squared()), 1.5) < 0.01 && gone.y > 0.7
+    assert off(m.vel.x, 3.0) < 0.001
+    let (stayed, fell) = walk_stairs(mut m, mut w, Vec3.new(-3.0, 0.0, 0.0), 140, gait, false)?
+    assert stayed && fell && off(m.pos.y, FEET) < 0.001
+    // 0.9 radians is more than the gait's 0.785: running at it for two seconds gains nothing.
+    let steep = sloped(0.9)?
+    let runner = standing(mut steep, -1.0, 0.0, gait)?
+    for _ in 0..120 {
+        let _ = go(mut runner, mut steep, Vec3.new(8.0, 0.0, 0.0), gait)?
+        assert runner.pos.y < FEET + 0.01
+    }
+}
+
+test "a mover walks through what is in no layer that stops it" {
+    let w = floored()?
+    let ghost = w.add_body(BodyDef { position: Vec3.new(2.0, 1.0, 0.0) })?
+    let _ = w.add_box(ghost, Vec3.new(0.2, 1.0, 1.0), Material { layers: 4 })?
+    let gait = Gait { stops_at: ALL_LAYERS & ~4u32 }
+    let through = standing(mut w, 0.0, 0.0, gait)?
+    let stopped = through
+    for _ in 0..120 {
+        let _ = go(mut through, mut w, Vec3.new(2.0, 0.0, 0.0), gait)?
+        let _ = go(mut stopped, mut w, Vec3.new(2.0, 0.0, 0.0), Gait {})?
+    }
+    assert through.pos.x > 3.9 && stopped.pos.x < 1.42
+}

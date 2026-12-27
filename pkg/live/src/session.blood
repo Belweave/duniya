@@ -1,0 +1,233 @@
+/// One edit on its way to being live, moved along without ever making the tick loop wait:
+/// build, rehearse, then the swap at a tick boundary. The caller says when the sources
+/// changed, asks now and then how far it is, and passes its own clock every time.
+namespace live
+
+/// How edits are taken.
+pub struct Plan {
+    sources: Sources,
+    /// The program a rehearsal runs, with its own words: usually this very program
+    /// (`std.sys.Process.self_path()`). It must hand `live.asked(args)` to `live.rehearse`.
+    rehearser: Vec<str>,
+    /// How many ticks a rehearsal runs. 0 switches the rehearsal off: new code that traps
+    /// then ends the host, and the first load of the image stalls the tick loop.
+    rehearse_ticks: u64,
+}
+
+linear enum Step {
+    Idle,
+    Building { build: Build },
+    /// The sources' image is there already: they were built before, and kept.
+    Built { image: str },
+    Rehearsing { rehearsal: Rehearsal, image: str },
+    Ready { image: str },
+}
+
+pub linear struct Reload {
+    plan: Plan,
+    priv step: Step,
+    /// Counts the builds started; names their files.
+    priv builds: u64,
+    priv edit_at: u64,
+    priv times: Times,
+}
+
+pub fn Reload.new(move plan: Plan) -> Reload {
+    Reload { plan, step: .Idle, builds: 0, edit_at: 0, times: Times {} }
+}
+
+/// Gives a step up: a compiler or a rehearsal still running is stopped.
+priv fn given_up_step(move step: Step) needs { std.sys.Fs, std.sys.Process } {
+    match move step {
+        .Idle => {},
+        .Ready { .. } => {},
+        .Built { .. } => {},
+        .Building { build } => build.stop(),
+        .Rehearsing { rehearsal, .. } => rehearsal.stop(),
+    }
+}
+
+priv fn Reload.set(mut r: Reload, move next: Step) needs { std.sys.Fs, std.sys.Process } {
+    given_up_step(std.mem.replace(mut r.step, move next))
+}
+
+priv fn turned_away(stage: Stage, why: str, image: str, l: Live, times: Times) -> Receipt needs { api.Ask } {
+    let r = Receipt.refused(stage, why, image, l.generation)
+    r.game_before = l.hash()
+    r.game_after = r.game_before
+    r.times = times
+    r
+}
+
+/// The image of the sources as they are now, if a kept one is there: nothing is built then.
+priv fn there(s: Sources, k: u64) -> Option<str> needs { std.sys.Fs } fails { Failed } {
+    let _ = assemble(s)?
+    if s.kept.is_empty() { return .None }
+    let image = s.target(k)?
+    if std.sys.Fs.exists(image) ?? false { .Some(image) } else { .None }
+}
+
+/// The first image of a session, built and waited for: there is no tick loop yet to keep
+/// going. `clock` is the caller's. The caller opens `Built.image` and starts the game on it.
+pub fn Reload.first(mut r: Reload, clock: () -> u64) -> Built needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    r.set(.Idle)
+    r.builds += 1
+    if there(r.plan.sources, r.builds)? is .Some(image) { return Built { ok: true, image, message: "", ns: 0 } }
+    let build = Build.to(r.plan.sources, r.plan.sources.target(r.builds)?, r.builds, clock())?
+    build.end(clock())
+}
+
+/// The sources changed at `edited_at`, and it is `now`: assembles the copy and starts the
+/// compiler. An edit still on its way is given up, since only the newest sources matter.
+/// Answers a receipt only when the edit ended here, refused.
+pub fn Reload.edited(mut r: Reload, l: Live, edited_at: u64, now: u64) -> Option<Receipt> needs { api.Ask, std.sys.Fs, std.sys.Process } {
+    r.set(.Idle)
+    r.builds += 1
+    r.edit_at = edited_at
+    r.times = Times {}
+    let started = try begun(r.plan.sources, r.builds, now)
+    match move started {
+        .Ok(step) => { r.set(move step); .None },
+        .Err(Failed { why }) => { r.set(.Idle); .Some(turned_away(.Assemble, why, "", l, r.times)) },
+    }
+}
+
+priv fn begun(s: Sources, k: u64, now: u64) -> Step needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    if there(s, k)? is .Some(image) { return .Built { image } }
+    .Building { build: Build.to(s, s.target(k)?, k, now)? }
+}
+
+/// True while an edit is on its way and no image waits yet.
+pub fn Reload.busy(r: Reload) -> bool { r.step is .Building { .. } || r.step is .Built { .. } || r.step is .Rehearsing { .. } }
+
+/// True when an image waits for the next tick boundary.
+pub fn Reload.ready(r: Reload) -> bool { r.step is .Ready { .. } }
+
+/// An image is built: the rehearsal starts, or with none asked for the image is ready.
+priv fn Reload.built(mut r: Reload, l: Live, now: u64, image: str, host_half: () -> Vec<u8>) -> Option<Receipt> needs { api.Ask, std.sys.Fs, std.sys.Process } {
+    if r.plan.rehearse_ticks == 0 || r.plan.rehearser.is_empty() {
+        r.set(.Ready { image: image.clone() })
+        return .None
+    }
+    let started = try Rehearsal.start(r.plan.rehearser, r.plan.sources.scratch, r.builds, image, l, host_half(), r.plan.rehearse_ticks, now)
+    match move started {
+        .Ok(rehearsal) => { r.set(.Rehearsing { rehearsal, image: image.clone() }); .None },
+        .Err(Failed { why }) => { r.set(.Idle); .Some(turned_away(.Rehearsal, why, image, l, r.times)) },
+    }
+}
+
+/// A build has ended: its time, and what it came to.
+priv fn Reload.compiled(mut r: Reload, l: Live, now: u64, built: Built, host_half: () -> Vec<u8>) -> Option<Receipt> needs { api.Ask, std.sys.Fs, std.sys.Process } {
+    r.times.build = built.ns
+    if !built.ok {
+        r.set(.Idle)
+        return .Some(turned_away(.Build, r.plan.sources.named(built.message), built.image, l, r.times))
+    }
+    r.built(l, now, built.image, host_half)
+}
+
+/// A rehearsal has ended: its time, and whether the image may be taken.
+priv fn Reload.rehearsed(mut r: Reload, l: Live, verdict: Verdict, image: str) -> Option<Receipt> needs { api.Ask, std.sys.Fs, std.sys.Process } {
+    r.times.rehearsal = verdict.ns
+    if verdict.ok {
+        r.set(.Ready { image: image.clone() })
+        .None
+    } else {
+        r.set(.Idle)
+        .Some(turned_away(.Rehearsal, r.plan.sources.named(verdict.why), image, l, r.times))
+    }
+}
+
+/// Moves the edit along without waiting: a finished build starts the rehearsal, a finished
+/// rehearsal makes the image ready. `host_half` packs the host's half and is called only when
+/// a rehearsal starts; the game's half is written at that same moment, between two ticks.
+/// Answers a receipt only when the edit ended here, refused: the compiler's words, or the
+/// rehearsal's.
+pub fn Reload.poll(mut r: Reload, l: Live, now: u64, host_half: () -> Vec<u8>) -> Option<Receipt> needs { api.Ask, std.sys.Fs, std.sys.Process } {
+    let step = std.mem.replace(mut r.step, Step.Idle)
+    match move step {
+        .Idle => { r.set(.Idle); .None },
+        .Ready { image } => { r.set(.Ready { image }); .None },
+        .Built { image } => r.built(l, now, image, host_half),
+        .Building { build } => {
+            if !build.done() {
+                r.set(.Building { build })
+                return .None
+            }
+            let built = build.end(now)
+            r.compiled(l, now, built, host_half)
+        },
+        .Rehearsing { rehearsal, image } => {
+            if !rehearsal.done() {
+                r.set(.Rehearsing { rehearsal, image })
+                return .None
+            }
+            let verdict = rehearsal.end(now)
+            r.rehearsed(l, verdict, image)
+        },
+    }
+}
+
+/// The same steps for a caller that has nothing else to do: waits for the compiler and for
+/// the rehearsal, each for as long as it runs, until an image is ready or the edit ended
+/// refused (then its receipt is the answer). `host_half` is the host's half as it is now: a
+/// caller that waits here makes no tick meanwhile. Nothing here sleeps or asks the time on its
+/// own: `clock` is the caller's.
+pub fn Reload.wait(mut r: Reload, l: Live, host_half: Vec<u8>, clock: () -> u64) -> Option<Receipt> needs { api.Ask, std.sys.Fs, std.sys.Process } {
+    while true {
+        let step = std.mem.replace(mut r.step, Step.Idle)
+        let ended = match move step {
+            .Idle => { r.set(.Idle); return .None },
+            .Ready { image } => { r.set(.Ready { image }); return .None },
+            .Built { image } => r.built(l, clock(), image) { => host_half.clone() },
+            .Building { build } => {
+                let built = build.wait(clock)
+                r.compiled(l, clock(), built) { => host_half.clone() }
+            },
+            .Rehearsing { rehearsal, image } => {
+                let verdict = rehearsal.wait(clock)
+                r.rehearsed(l, verdict, image)
+            },
+        }
+        if ended is .Some(receipt) { return .Some(receipt) }
+    }
+    .None
+}
+
+/// At a tick boundary, with an image ready: loads it and takes it in (`Live.take`). `now` is
+/// the time of the boundary; `clock` is the caller's clock. After the first tick on the new
+/// code the caller gives the receipt that tick's end (`Receipt.live`).
+pub fn Reload.swap(mut r: Reload, mut l: Live, now: u64, clock: () -> u64) -> Receipt needs { Loader, api.Ask, std.sys.Fs, std.sys.Process } {
+    let step = std.mem.replace(mut r.step, Step.Idle)
+    let image = match move step {
+        .Ready { image } => image,
+        .Idle => { r.set(.Idle); return turned_away(.Load, "no image is ready", "", l, r.times) },
+        .Building { build } => { r.set(.Building { build }); return turned_away(.Load, "no image is ready", "", l, r.times) },
+        .Built { image } => { r.set(.Built { image }); return turned_away(.Load, "no image is ready", "", l, r.times) },
+        .Rehearsing { rehearsal, image } => { r.set(.Rehearsing { rehearsal, image }); return turned_away(.Load, "no image is ready", "", l, r.times) },
+    }
+    r.set(.Idle)
+    let opened = try open(image)
+    let receipt = match move opened {
+        .Ok(next) => l.take(move next) { => clock() },
+        .Err(api.Refused { why }) => turned_away(.Load, why, image, l, r.times),
+    }
+    receipt.times.build = r.times.build
+    receipt.times.rehearsal = r.times.rehearsal
+    receipt.edit_at = r.edit_at
+    receipt.boundary_at = now
+    r.times = Times {}
+    receipt
+}
+
+/// The first tick on the new code ended at `now`: the two spans only the caller can know.
+pub fn Receipt.live(mut receipt: Receipt, now: u64) {
+    receipt.times.stall = now - receipt.boundary_at
+    receipt.times.edit_to_live = now - receipt.edit_at
+}
+
+/// Ends the session: a compiler or a rehearsal still running is stopped.
+pub fn Reload.close(move r: Reload) needs { std.sys.Fs, std.sys.Process } {
+    let Reload { step, .. } = move r
+    given_up_step(move step)
+}

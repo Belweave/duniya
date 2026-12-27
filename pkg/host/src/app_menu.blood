@@ -1,0 +1,139 @@
+/// Quitting as a program of macOS does, and its menu: Hide, full screen and Quit. Every way to quit it (Command-Q, the menu,
+/// the Dock, a log-out) leaves a note, and `Window.next` says it as `.CloseAsked`: the loop ends as when the window is closed, and
+/// the program does what it does at its end. The system is never let to end the program by itself, for that would lose what was not kept.
+/// Elsewhere there is no menu and no note.
+namespace host
+
+/// What the menu needs of the system.
+pub extern service MenuSystem {
+    @target(os: "macos") fn open_library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @c_symbol("duniya_host_quit") fn note() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @indirect fn look_up(f: u64, name: std.ffi.CStr) -> u64
+    @indirect fn plain(f: u64) -> u64
+    @indirect fn drop_pool(f: u64, pool: u64)
+    @indirect fn new_class(f: u64, parent: u64, name: std.ffi.CStr, extra: u64) -> u64
+    @indirect fn add_method(f: u64, class: u64, selector: u64, procedure: u64, types: std.ffi.CStr) -> i32
+    @indirect fn associate(f: u64, object: u64, key: u64, value: u64, policy: u64)
+    @indirect fn associated(f: u64, object: u64, key: u64) -> u64
+    // Messages, by what they take and give.
+    @indirect fn get(f: u64, to: u64, selector: u64) -> u64
+    @indirect fn get_with(f: u64, to: u64, selector: u64, x: u64) -> u64
+    @indirect fn text(f: u64, to: u64, selector: u64, name: std.ffi.CStr) -> u64
+    @indirect fn new_item(f: u64, to: u64, selector: u64, title: u64, action: u64, key: u64) -> u64
+    @indirect fn handle(f: u64, to: u64, selector: u64, by: u64, with: u64, class: u32, id: u32)
+}
+
+/// The menu, and the object that the system asks to quit.
+pub struct AppMenu {
+    priv library: u64 = 0
+    priv send: u64 = 0
+    priv register: u64 = 0
+    priv class_of: u64 = 0
+    priv delegate: u64 = 0
+}
+
+const QUITTER: std.ffi.CStr = c"DuniyaHostQuitter"
+/// `NSEventModifierFlagCommand` and `NSEventModifierFlagControl`.
+const COMMAND: u64 = 0x10_0000
+const CONTROL: u64 = 0x4_0000
+/// `NSWindowCollectionBehaviorFullScreenPrimary`.
+const FULL_SCREEN: u64 = 128
+/// `kCoreEventClass` and `kAEQuitApplication`: 'aevt' and 'quit'.
+const CORE_EVENT: u32 = 0x6165_7674
+const QUIT_EVENT: u32 = 0x7175_6974
+
+/// The system asks here whether the program may end. The answer is "not now" (`NSTerminateCancel`, 0), and the note stays on the object.
+/// The quit event of the Dock and of a log-out comes here too, and is answered with no error: a log-out waits for the program to end,
+/// where a cancelled one would be given up.
+@c_fn("duniya_host_quit")
+pub fn note_quit(delegate: u64, _selector: u64, _from: u64) -> u64 {
+    if std.os.target() is std.os.Os.MacOs {
+        provide { std.Unsafe } { provide { MenuSystem } { AppMenu.found().set_note(delegate, delegate) } }
+    }
+    0
+}
+
+/// What sends messages, and nothing made yet.
+fn AppMenu.found() -> AppMenu needs { MenuSystem } {
+    let library: u64 = 0
+    if std.os.target() is std.os.Os.MacOs { library = MenuSystem.open_library(OBJC, 2) }
+    if library == 0 { return AppMenu {} }
+    AppMenu { library, send: menu_symbol(library, c"objc_msgSend"), register: menu_symbol(library, c"sel_registerName"), class_of: menu_symbol(library, c"objc_getClass") }
+}
+
+fn menu_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { MenuSystem } {
+    if std.os.target() is std.os.Os.MacOs { return MenuSystem.find(library, name) }
+    0
+}
+
+fn AppMenu.selector(m: AppMenu, name: std.ffi.CStr) -> u64 needs { MenuSystem } { MenuSystem.look_up(m.register, name) }
+fn AppMenu.class(m: AppMenu, name: std.ffi.CStr) -> u64 needs { MenuSystem } { MenuSystem.look_up(m.class_of, name) }
+fn AppMenu.get(m: AppMenu, to: u64, name: std.ffi.CStr) -> u64 needs { MenuSystem } { MenuSystem.get(m.send, to, m.selector(name)) }
+fn AppMenu.get_with(m: AppMenu, to: u64, name: std.ffi.CStr, x: u64) -> u64 needs { MenuSystem } { MenuSystem.get_with(m.send, to, m.selector(name), x) }
+fn AppMenu.words(m: AppMenu, t: std.ffi.CStr) -> u64 needs { MenuSystem } { MenuSystem.text(m.send, m.class(c"NSString"), m.selector(c"stringWithUTF8String:"), t) }
+fn AppMenu.app(m: AppMenu) -> u64 needs { MenuSystem } { m.get(m.class(c"NSApplication"), c"sharedApplication") }
+fn AppMenu.set_note(m: AppMenu, on: u64, value: u64) needs { MenuSystem } {
+    // `OBJC_ASSOCIATION_ASSIGN`: the note is the object itself, which lives as long as the program.
+    MenuSystem.associate(menu_symbol(m.library, c"objc_setAssociatedObject"), on, m.selector(c"duniyaQuit"), value, 0)
+}
+
+/// Gives the program its menu and hears from now on when it is asked to quit. AppKit must be there: open the window first.
+fn AppMenu.open() -> AppMenu needs { MenuSystem } {
+    let m = AppMenu.found()
+    if m.send == 0 || m.class(c"NSApplication") == 0 { return AppMenu {} }
+    let pool = MenuSystem.plain(menu_symbol(m.library, c"objc_autoreleasePoolPush"))
+    if m.class(QUITTER) == 0 {
+        let class = MenuSystem.new_class(menu_symbol(m.library, c"objc_allocateClassPair"), m.class(c"NSObject"), QUITTER, 0)
+        let add = menu_symbol(m.library, c"class_addMethod")
+        let _ = MenuSystem.add_method(add, class, m.selector(c"applicationShouldTerminate:"), MenuSystem.note().raw(), c"Q@:@")
+        let _ = MenuSystem.add_method(add, class, m.selector(c"quit:withReply:"), MenuSystem.note().raw(), c"v@:@@")
+        MenuSystem.drop_pool(menu_symbol(m.library, c"objc_registerClassPair"), class)
+    }
+    m.delegate = m.get(m.class(QUITTER), c"new")
+    let app = m.app()
+    let _ = m.get_with(app, c"setDelegate:", m.delegate)
+    // After AppKit's own, which would end the program there and then, or give up a log-out.
+    MenuSystem.handle(m.send, m.get(m.class(c"NSAppleEventManager"), c"sharedAppleEventManager"), m.selector(c"setEventHandler:andSelector:forEventClass:andEventID:"), m.delegate, m.selector(c"quit:withReply:"), CORE_EVENT, QUIT_EVENT)
+    let _ = m.get_with(app, c"setMainMenu:", m.bar())
+    MenuSystem.drop_pool(menu_symbol(m.library, c"objc_autoreleasePoolPop"), pool)
+    m
+}
+
+/// A bar of one menu, that of the program. The system writes the program's name over it.
+fn AppMenu.bar(m: AppMenu) -> u64 needs { MenuSystem } {
+    let menu = m.get(m.get(m.class(c"NSMenu"), c"new"), c"autorelease")
+    let name = m.get(m.get(m.class(c"NSRunningApplication"), c"currentApplication"), c"localizedName")
+    let _ = m.item(menu, m.named(c"Hide ", name), c"hide:", c"h", COMMAND)
+    let _ = m.item(menu, m.words(c"Enter Full Screen"), c"toggleFullScreen:", c"f", COMMAND | CONTROL)
+    let _ = m.get_with(menu, c"addItem:", m.get(m.class(c"NSMenuItem"), c"separatorItem"))
+    let _ = m.item(menu, m.named(c"Quit ", name), c"terminate:", c"q", COMMAND)
+    let bar = m.get(m.get(m.class(c"NSMenu"), c"new"), c"autorelease")
+    let _ = m.get_with(m.item(bar, m.words(c""), c"", c"", 0), c"setSubmenu:", menu)
+    bar
+}
+
+fn AppMenu.named(m: AppMenu, what: std.ffi.CStr, name: u64) -> u64 needs { MenuSystem } {
+    if name == 0 { m.words(what) } else { m.get_with(m.words(what), c"stringByAppendingString:", name) }
+}
+
+/// Adds one, whose action goes to whoever of the program takes it: the window, or the program itself.
+fn AppMenu.item(m: AppMenu, menu: u64, title: u64, action: std.ffi.CStr, key: std.ffi.CStr, held: u64) -> u64 needs { MenuSystem } {
+    let does = if held == 0 { 0u64 } else { m.selector(action) }
+    let one = m.get(MenuSystem.new_item(m.send, m.get(m.class(c"NSMenuItem"), c"alloc"), m.selector(c"initWithTitle:action:keyEquivalent:"), title, does, m.words(key)), c"autorelease")
+    let _ = m.get_with(one, c"setKeyEquivalentModifierMask:", held)
+    let _ = m.get_with(menu, c"addItem:", one)
+    one
+}
+
+/// Lets a window fill the screen.
+fn AppMenu.may_fill(m: AppMenu, view_: u64) needs { MenuSystem } {
+    if m.send != 0 && view_ != 0 { let _ = m.get_with(m.get(view_, c"window"), c"setCollectionBehavior:", FULL_SCREEN) }
+}
+
+/// `.CloseAsked` once for each time the program was asked to quit since this was called last, or `.None`.
+fn AppMenu.next(m: AppMenu) -> Option<Event> needs { MenuSystem } {
+    if m.delegate == 0 || MenuSystem.associated(menu_symbol(m.library, c"objc_getAssociatedObject"), m.delegate, m.selector(c"duniyaQuit")) == 0 { return .None }
+    m.set_note(m.delegate, 0)
+    .Some(.CloseAsked)
+}

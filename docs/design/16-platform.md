@@ -1,0 +1,153 @@
+# 16 — Platform: graphics back end, window, input, sound device, machines
+
+## 1. The purity line, restated
+
+Engine code is Blood. Below it, in order of preference:
+
+1. Blood's standard library and first-party packages.
+2. The pure-Blood libraries **bgpu** and **bbox3d**.
+3. The operating system's own APIs, called through Blood FFI from one small package per concern.
+
+Nothing else is linked into what ships. At build time, Baku, Bloodshot, Blood itself and the OS
+vendor's shader tools may run as separate programs (D-123).
+
+Each package that uses FFI is small, named for what it reaches, and holds no engine logic. Only
+those packages may `provide { std.Unsafe }`.
+
+## 2. bgpu
+
+Duniya's `Gpu` service is implemented on bgpu, a pure-Blood graphics library in the shape of wgpu. Metal is
+used every day; Vulkan has only drawn in software, on Linux; Direct3D 12 has not been run.
+
+| System | Back end |
+|---|---|
+| macOS | Metal |
+| Linux | Vulkan |
+| Windows | Direct3D 12 |
+
+What we rely on, and how sure we are (bgpu v0.1.3, December 2026; "measured" is on a MacBook Air M3):
+
+| Need | State |
+|---|---|
+| Windows, surfaces, key and mouse events | Used by the grey test room (`pkg/walk`) on macOS |
+| Render and compute passes, bindless-style binding arrays | Measured: 72 textures in one binding array, timestamp queries at pass boundaries. `gfx` draws through it on Metal and on Vulkan (llvmpipe, x86-64 Linux) |
+| WGSL to Metal, HLSL and SPIR-V | bnaga, byte-identical to naga on naga's tests |
+| Ray queries on Metal | Measured: 660 to 800 million rays a second, cool |
+| Pipelines made ahead of time | Not through v0.1.3: its Metal back end has no pipeline cache and takes neither an archive nor a pipeline state made elsewhere ([bgpu#10](https://github.com/Joseluk/bgpu/issues/10)) |
+| Mesh shaders on Metal | Untested on real hardware |
+| A vertex stage that reads a buffer by vertex number (morph targets, animated-vertex meshes) | Measured: 100,000 triangles from frames in a buffer |
+| A compute pass that writes a 3D texture (fog) | Used by `gfx` |
+| Call traces that replay | `bgpu-player`; not tried |
+
+What is missing goes through the side door or upstream, by section 3's rules.
+
+Risks: bgpu is young, has one author, and its Metal back end is the least
+tested. We vendor it at a tag, read its source, report faults upstream, and keep our use of it
+behind our own `Gpu` service so a second implementation remains possible.
+
+## 3. The Metal side door
+
+A small part of `pkg/gfx`, in pure Blood, for what a wgpu-shaped API does not offer. Of the table below only
+MetalFX's temporal upscaling is built; game controllers are read in `pkg/host`. It reuses
+bgpu's generated Metal bindings and bgpu's interop functions to wrap raw Metal objects as bgpu ones.
+
+| Feature | Why we want it |
+|---|---|
+| MetalFX temporal upscaling | The 1280×832 → 2560×1664 plan depends on it: 2.9 ms on the M3 |
+| MetalFX denoising upscaler | The ray-traced tier |
+| Binary archives of compiled pipelines | No hitches (D-110). An archive is not enough without the shader libraries compiled ahead beside it, and bgpu v0.1.3 builds its pipeline states inside itself, so this door cannot hand it one. The way in is bgpu taking both; until then the list is compiled at load |
+| Memoryless attachments and tile-memory lighting | The single-pass deferred win. bgpu does not express it: WGSL cannot read an attachment in the pass that wrote it |
+| Fast resource loading and residency sets | Streaming without copies |
+| Game controllers, haptics | Input |
+| Frame pacing and display timing | Latency measurement for `feel` |
+
+Rules for the door:
+
+- It implements parts of the same services as everything else. Game code never knows it exists.
+- Every feature behind it has a plain fallback through bgpu, so Linux and Windows are not second-class by accident.
+- Anything of general use is offered upstream to bgpu first.
+
+## 4. Window and input
+
+- Window, keyboard and mouse: `bgpu-window`. As built, `pkg/host` holds a copy of that package
+  with one line changed, because Blood 0.0.24 refuses the vendored one ([bgpu#8](https://github.com/Joseluk/bgpu/issues/8));
+  `pkg/host/src/bgpu_window/COPIED.md` says how to drop the copy.
+- Controllers: Apple's GameController framework on macOS. Nothing on Linux and Windows.
+- Input is sampled into the tape once per tick. Raw look deltas are also given to presentation for late latching.
+
+## 5. Sound device
+
+Not built. Blood's `audio` package is DSP only. Output is ours:
+
+| System | API |
+|---|---|
+| macOS | CoreAudio |
+| Linux | PipeWire (ALSA as the fallback) |
+| Windows | WASAPI |
+
+Streams are FLAC, decoded by Blood's `flac` package, which 0.0.24 lists as early; Blood has no
+Ogg decoder (D-143).
+
+One package exposes a callback. The callback is a C function declared to Blood
+(`@c_fn`) and must be real-time safe: no locks, no allocation, tested under `@budget(max_heap_allocs: 0)`.
+
+## 6. The director's console
+
+Not built. The console may use Blood's `ui` package, even though it carries C and Objective-C for its hosts. It is a tool, not part of a shipped game. If it proves
+awkward to host inside the game's window, the alternative is a small immediate-mode UI drawn by
+our own renderer.
+
+## 7. The machines
+
+| Machine | What it is for |
+|---|---|
+| MacBook Air M3, 24 GB, macOS 27 | The **weakest target**. Every "it runs at 60" is measured here, warmed up. It has no fan |
+| An Apple M4 | Some measurements in these chapters, and the check that two Apple chips draw the same bytes |
+| x86-64 Linux: a Haswell i7-4700MQ, 16 GB, Intel HD 4600 | The other half of "the same bits": builds, tests, the world's hashes, pictures drawn in software. Never a target for speed or look |
+
+What these cannot show:
+
+- **Windows.** Nothing has been built or run there.
+- **Linux graphics on a modern GPU.** HD 4600 offers Vulkan 1.2 through an old Mesa driver.
+  Graphics correctness on Linux is tested with software rendering: `gfx` and `sense` draw through
+  Vulkan on llvmpipe, and what `sense` reports as seen is held equal with Metal's by one hash. The
+  pictures' own bytes differ between llvmpipe and Metal, and are the same on the M3 and the M4.
+- **A pipeline archive for a chip that does not cook it.** An archive holds code for the GPU family it was
+  cooked on and a minimum OS. Making one for another Apple chip (`metal-tt`) is untried.
+- **Intel Macs and Apple chips before M1.** Not targets.
+
+## 8. Cross-platform determinism
+
+The simulation must give the same bits on Apple silicon and on x86-64. Three steps of the gate hold it
+(`bits`, `world`, `play`): the tapes of `sim`, of the daemon and of the game image, each against the
+recorded hashes of both kinds of machine, `hashes-macos-arm64.txt` and `hashes-linux-x86_64.txt`. So one
+machine is enough to see that a change broke the bits, and both are needed to record new ones. The rules
+that keep the bits equal are in [chapter 12, section 1](12-simulation-and-scripts.md).
+
+## 9. What runs where
+
+- **macOS on Apple silicon**: everything there is.
+- **x86-64 Linux**: the simulation, the daemon, the MCP server, and pictures drawn off screen. No window.
+- **Windows**: nothing yet.
+
+## 10. A game that stands alone (`ship`)
+
+Built for macOS as `pkg/ship` (D-148), with the grey room as its first user; how to use it, its rules and its
+weak places are in [its README](../../pkg/ship/README.md).
+
+- **One program and its packs.** The game half is linked in through the door it has as a hot image (`duniya_image`, D-126) and goes
+  through the same checks; only the loading is gone. The half keeps the id of its sources, so a player's session can be played by the
+  development build, and it does: same hashes, both ways.
+- **What is left out is not there to be linked.** The program is built in a workspace put together of the packages it depends on. The
+  daemon, the MCP server and the command line are refused by name.
+- **A pack that is missing stops the program.** Nothing stands in for what was shipped.
+- **A player's files** are in `~/Library/Application Support/IDENTIFIER` and nowhere else.
+- **Proof without a window.** A shipped program can be asked to play a tape and to draw ticks of it. In a sandbox that refuses the
+  checkout, `~/.blood`, other programs and the network, five tapes of the grey room (2,922 ticks) gave the development build's
+  hashes, and two pictures its bytes (MacBook Air M3).
+- **It is quit as every program of the Mac is.** Command-Q, the Dock and a log-out leave a note that the loop reads as a closed window
+  (`pkg/host`), so the session is kept. The system never ends the program itself, and a key with Command never reaches the game.
+- **Small, and not slower for it (D-155).** Data is packed, and the receipt gives the size by part. The grey room is 9.6 MB, 5.1 as a zip: 8.2 of program and 1.2 of clips. What is left to win is in the program: the graphics back
+  ends of other systems, about a quarter of its code, which bgpu links because it picks one while the program runs; and the shader compiler, which prepared shaders would let stay out.
+- **Not here:** prepared shaders (D-110), a signature that names its maker and Apple's notarisation,
+  Windows and Linux.

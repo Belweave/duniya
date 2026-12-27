@@ -1,0 +1,64 @@
+/// How the actor of 100STYLE stands: what each CMU actor's standing is matched to.
+namespace motion
+
+/// Frames a second of 100STYLE.
+pub const STYLE_HZ: u64 = 60
+/// The way the hips face is averaged over this many frames each side, with weights that fall in a straight line. Without
+/// it the facing would sway with every breath.
+priv const FACING_WINDOW: u64 = 30
+
+/// The mean pitch, in radians, of each joint from the pelvis to the head over frames `first` up to `last` of a file.
+pub fn standing_pitch(skel: Skeleton, b: Bvh, first: u64, last: u64) -> Vec<f32> fails { Misfit } {
+    let map = skel.fit(b)?
+    let m = b.motion(STYLE_HZ)
+    if first + 2 > last || last > m.frames { fail Misfit { why: "frames $first to $last are not in a file of ${m.frames}" } }
+    let n = m.joints
+    let lo = if first > FACING_WINDOW { first - FACING_WINDOW } else { 0 }
+    let hi = std.num.min(last + FACING_WINDOW, m.frames)
+
+    // How every joint of the source is turned in the capture space, and which way the hips face: across the two hip
+    // joints, turned a quarter.
+    let turn: Vec<Quat> = Vec.with_capacity((hi - lo) * n)
+    let (face_x, face_z): (Vec<f32>, Vec<f32>) = ([], [])
+    for f in lo..hi {
+        let base = (f - lo) * n
+        let place: Vec<V3> = Vec.with_capacity(n)
+        for j in 0..n {
+            let local = m.rotations[f * n + j]
+            let parent = b.joints[j].parent
+            if parent < 0 {
+                turn.push(local)
+                place.push(m.root[f].scale(SOURCE_UNIT))
+            } else {
+                let above = turn[base + parent.to_u64()]
+                turn.push(above.mul(local))
+                place.push(place[parent.to_u64()].add(above.rotate(b.joints[j].offset.scale(SOURCE_UNIT))))
+            }
+        }
+        let across = place[map[THIGH_L]].sub(place[map[THIGH_R]])
+        let len = core.maths.sqrt(across.x * across.x + across.z * across.z)
+        if len < 0.001 { fail Misfit { why: "the hips stand on end in frame $f" } }
+        face_x.push(-across.z / len)
+        face_z.push(across.x / len)
+    }
+
+    let out: Vec<f32> = Vec.filled(JOINTS, 0.0)
+    let turns: Vec<Quat> = Vec.filled(JOINTS, Quat {})
+    for f in first..last {
+        let (dir_x, dir_z): (f32, f32) = (0.0, 0.0)
+        for k in (if f > lo + FACING_WINDOW { f - FACING_WINDOW } else { lo })..std.num.min(f + FACING_WINDOW + 1, hi) {
+            let w = (FACING_WINDOW + 1 - (if k > f { k - f } else { f - k })).to_f32()
+            dir_x += face_x[k - lo] * w
+            dir_z += face_z[k - lo] * w
+        }
+        let yaw = Quat.about(1, core.maths.atan2(dir_x, dir_z))
+        let base = (f - lo) * n
+        for j in 1..8u64 {
+            let p = skel.parents[j].to_u64()
+            let above = if j == PELVIS { yaw } else { turn[base + map[p]] }
+            turns[j] = turns[p].mul(above.conj().mul(turn[base + map[j]]).normalised())
+            out[j] = out[j] + pitch(turns[j]) / (last - first).to_f32()
+        }
+    }
+    out
+}

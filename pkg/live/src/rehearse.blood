@@ -1,0 +1,161 @@
+/// The rehearsal: before the host takes a new image, a second process loads it and runs it
+/// for a number of ticks on a copy of the state. Two things come of it. New code that traps
+/// ends that process (exit 101), not the host, and the swap is refused. And the first load of
+/// a new library, which stalls whoever does it for 60 to 150 ms, is paid there.
+namespace live
+
+/// What the second process is told, as words after the program's own.
+pub struct Asked {
+    /// The image to load.
+    image: str,
+    /// A file holding the game's half as text (`Live.text`).
+    game: str,
+    /// A file holding the host's half, packed by the host; the program restores it itself.
+    host: str,
+    /// How many rows the game's half had.
+    rows: u64,
+    /// How many ticks to run.
+    ticks: u64,
+}
+
+pub fn Asked.words(a: Asked) -> Vec<str> {
+    ["rehearse-image=${a.image}", "rehearse-game=${a.game}", "rehearse-host=${a.host}", "rehearse-rows=${a.rows}", "rehearse-ticks=${a.ticks}"]
+}
+
+/// Reads those words out of a program's arguments. `.None` when this run is no rehearsal.
+pub fn asked(args: Vec<str>) -> Option<Asked> {
+    let a = Asked { image: "", game: "", host: "", rows: 0, ticks: 0 }
+    for word in args {
+        if word.starts_with("rehearse-image=") { a.image = word[15..word.len()].clone() }
+        else if word.starts_with("rehearse-game=") { a.game = word[14..word.len()].clone() }
+        else if word.starts_with("rehearse-host=") { a.host = word[14..word.len()].clone() }
+        else if word.starts_with("rehearse-rows=") { a.rows = std.num.parse_u64(word[14..word.len()]) ?? 0 }
+        else if word.starts_with("rehearse-ticks=") { a.ticks = std.num.parse_u64(word[15..word.len()]) ?? 0 }
+    }
+    if a.image.is_empty() { .None } else { .Some(a) }
+}
+
+/// The exit code of a rehearsal that ran and found the image unfit; the reason is its last line.
+pub const UNFIT: u8 = 3
+
+/// The host's parts of a tick, around the game's two calls.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    /// Before the first call: the tick begins, and its input is read.
+    Begin,
+    /// Between the two: physics.
+    Physics,
+    /// After the second: the tick ends.
+    End,
+}
+
+/// THE rehearsal, in the second process. Loads the image, checks it as a swap would, reads
+/// the state from its text, and runs `a.ticks` ticks: the game's two calls, and the host's
+/// own part before, between and after them, which `host` does when it is named. Answers the exit code. A trap in the image ends the process
+/// before this returns, which is the point.
+pub fn rehearse(a: Asked, move offer: api.Offer, hands: api.Hands, host: (Part) -> bool) -> u8 needs { Loader, api.Ask, std.sys.Fs, std.sys.Stdio } {
+    let got = try rehearsed(a, move offer, hands, host)
+    match got {
+        .Ok(hash) => { say("rehearsed ticks=${a.ticks} rows=${a.rows} game=$hash"); 0 },
+        .Err(api.Refused { why }) => { say("unfit: $why"); UNFIT },
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+}
+
+priv fn rehearsed(a: Asked, move offer: api.Offer, hands: api.Hands, host: (Part) -> bool) -> u64 needs { Loader, api.Ask, std.sys.Fs } fails { api.Refused } {
+    let image = open(a.image)?
+    let text = try { std.sys.Fs.read_text(a.game)? } catch { _ => fail api.Refused { why: "the copy of the state could not be read from ${a.game}" } }
+    let copy = start_from(move image, text, a.rows, move offer, hands)?
+    for tick in 0..a.ticks {
+        if !host(.Begin) { fail host_failed(tick) }
+        went(copy.run(), tick)?
+        if !host(.Physics) { fail host_failed(tick) }
+        went(copy.run_after(), tick)?
+        if !host(.End) { fail host_failed(tick) }
+    }
+    copy.hash()
+}
+
+fn host_failed(tick: u64) -> api.Refused { api.Refused { why: "the host's own step failed in tick $tick of the rehearsal" } }
+
+/// What a call of the game's answered, as a reason if it is one.
+fn went(code: u32, tick: u64) fails { api.Refused } {
+    if code == api.STOP_NOT_RUN { fail api.Refused { why: "a system could not do its work in tick $tick of the rehearsal" } }
+    if code != api.GO { fail api.Refused { why: "the game stopped tick $tick of the rehearsal with its code $code" } }
+}
+
+/// A rehearsal on its way, as the host holds it.
+pub linear struct Rehearsal {
+    priv job: Job,
+    priv game: str,
+    priv host: str,
+    priv started: u64,
+}
+
+/// What a rehearsal came to.
+pub struct Verdict { ok: bool, why: str, ns: u64 }
+
+/// Writes the copy of the state and starts `program` on it with `Asked`'s words after its own.
+/// `host_half` is the host's half, packed by the host at this same tick boundary.
+pub fn Rehearsal.start(program: Vec<str>, scratch: str, generation: u64, image: str, l: Live, host_half: Vec<u8>, ticks: u64, now: u64) -> Rehearsal needs { api.Ask, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let game = std.path.join(scratch, "rehearse-$generation.game.json")
+    let host = std.path.join(scratch, "rehearse-$generation.host.bin")
+    let text = try { l.text()? } catch { api.Refused { why } => fail Failed { why } }
+    let rows = try { l.rows()? } catch { api.Refused { why } => fail Failed { why } }
+    try {
+        std.sys.write_text(game, text)?
+        std.sys.Fs.write(host, host_half.clone())?
+    } catch { std.sys.IoError { kind, path } => fail Failed { why: "the copy of the state could not be written: $kind $path" } }
+    let argv = program.clone()
+    for w in (Asked { image: image.clone(), game: game.clone(), host: host.clone(), rows, ticks }).words() { argv.push(w.clone()) }
+    let job = Job.start(argv, "", std.path.join(scratch, "rehearse-$generation.log"))?
+    Rehearsal { job, game, host, started: now }
+}
+
+/// True once the second process has ended. Never waits.
+pub fn Rehearsal.done(mut r: Rehearsal) -> bool { r.job.done() }
+
+/// Waits for it if it still runs, reads its verdict, and removes the copy of the state.
+pub fn Rehearsal.end(move r: Rehearsal, now: u64) -> Verdict needs { std.sys.Fs, std.sys.Process } {
+    let Rehearsal { job, game, host, started } = move r
+    let ended = job.end()
+    let _ = try std.sys.Fs.remove(game)
+    let _ = try std.sys.Fs.remove(host)
+    Verdict { ok: ended.code == 0, why: verdict_why(ended), ns: now - started }
+}
+
+/// Waits for it, however long it runs, and asks the time only when it has ended.
+pub fn Rehearsal.wait(move r: Rehearsal, clock: () -> u64) -> Verdict needs { std.sys.Fs, std.sys.Process } {
+    let started = r.started
+    let verdict = r.end(started)
+    verdict.ns = clock() - started
+    verdict
+}
+
+pub fn Rehearsal.stop(move r: Rehearsal) needs { std.sys.Fs, std.sys.Process } {
+    let Rehearsal { job, game, host, .. } = move r
+    job.stop()
+    let _ = try std.sys.Fs.remove(game)
+    let _ = try std.sys.Fs.remove(host)
+}
+
+/// The reason a rehearsal gives, from how its process ended and what it said: the line of
+/// the trap when there is one, else its last line.
+pub fn verdict_why(ended: Ended) -> str {
+    let last = ""
+    let trap = ""
+    for line in ended.said.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        if trap.is_empty() && l.starts_with("blood trap:") { trap = l.clone() }
+        last = l.clone()
+    }
+    if ended.code == 0 { return "" }
+    if ended.code == UNFIT.to_u32() && last.starts_with("unfit: ") { return last[7..last.len()].clone() }
+    if ended.code == 101 { return "the new code trapped in the rehearsal (exit 101): ${if trap.is_empty() { last } else { trap }}" }
+    if ended.code >= SIGNALLED { return "the rehearsal was ended by signal ${ended.code - SIGNALLED}: $last" }
+    "the rehearsal ended with exit ${ended.code}: $last"
+}

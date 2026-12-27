@@ -1,0 +1,178 @@
+/// What a session owns, and how the daemon's layer reaches the world of the session a call
+/// is for. A session's world is dropped with its seat.
+namespace daemon
+
+/// What one session owns: at most one world, or the bytes of one that an earlier daemon
+/// kept, and the test box's counter.
+pub struct Seat {
+    priv counter: daemon.CounterBox,
+    /// The loaded world: none or one. A list, because Blood copies what an `Option` holds
+    /// when it is matched, and a world is not to be copied.
+    priv scenes: Vec<daemon.Scene>,
+    /// A tape file's bytes from `.duniya/sessions/`, until the first use replays them.
+    priv kept: Vec<u8>,
+    /// How many times a world was put here: the revision `load` and `tape-run` report.
+    priv loads: u64,
+}
+
+pub fn Seat.fresh() -> daemon.Seat {
+    daemon.Seat { counter: daemon.CounterBox.new(), scenes: [], kept: [], loads: 0 }
+}
+
+pub fn Seat.asleep(s: daemon.Seat) -> bool { s.scenes.is_empty() && !s.kept.is_empty() }
+
+pub fn Seat.row(s: daemon.Seat) -> daemon.WorldRow {
+    if s.scenes.is_empty() { return daemon.WorldRow { level: "", tick: 0, tape_ticks: 0, waiting_edits: 0 } }
+    s.scenes[0].row()
+}
+
+priv fn current_at(st: daemon.State) -> u64 fails { cmd.Refusal } {
+    for i in 0..st.sessions.len() {
+        if st.sessions[i].name == st.current { return i }
+    }
+    fail daemon.refusal(.NoSession, "no session is called `${st.current}`", "session-list")
+}
+
+/// The place of the call's session, with its world made again if an earlier daemon kept it.
+/// Whether that worked or not, a note says so: it is the first thing the caller must know.
+priv fn woken_at(mut st: daemon.State) -> u64 needs { daemon.Stage } fails { cmd.Refusal } {
+    let i = current_at(st)?
+    if !st.sessions[i].seat.asleep() { return i }
+    let data = std.mem.take(mut st.sessions[i].seat.kept)
+    let name = st.sessions[i].name.clone()
+    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try daemon.Scene.play(data.view_of(), .None, 0, st.game)
+    match move made {
+        .Ok(pair) => {
+            let (scene, played) = move pair
+            let without = if scene.left_out() { ", with the game left out as before" } else { "" }
+            st.sessions[i].seat.scenes.push(move scene)
+            st.sessions[i].seat.loads = st.sessions[i].seat.loads + 1
+            st.notes.push("session `$name` was kept by an earlier daemon and has been made again by replay: level `${played.level}`, ${played.to_tick} ticks replayed, state hash ${played.hash}$without")
+        },
+        .Err(refusal) => {
+            st.notes.push("session `$name` was kept by an earlier daemon and could NOT be made again; it now holds no world. ${refusal.code}: ${refusal.what}")
+        },
+    }
+    i
+}
+
+priv fn scene_at(mut st: daemon.State) -> u64 needs { daemon.Stage } fails { cmd.Refusal } {
+    let i = woken_at(mut st)?
+    if st.sessions[i].seat.scenes.is_empty() {
+        fail not(.NoWorld, "session `${st.current}` holds no world yet", "load ${world.levels()[0]}")
+    }
+    i
+}
+
+priv fn kept_refusal(st: daemon.State, i: u64, what: str) -> cmd.Refusal {
+    let row = st.sessions[i].seat.row()
+    not(.WorldKept, "session `${st.current}` holds a world of `${row.level}` at tick ${row.tick} with ${row.tape_ticks} ticks on its tape, and $what would drop it", "`tape-save tapes/kept.tape` keeps it; then say `--replace`. Or session-new, for a world beside it")
+}
+
+priv fn count_kinds(listing: daemon.Listing) -> (u64, str) {
+    let walkers: u64 = 0
+    let player = ""
+    for row in listing.things {
+        if row.kind.starts_with("walker") { walkers = walkers + 1 }
+        if row.kind == "walker, the player" { player = row.name.clone() }
+    }
+    (walkers, player)
+}
+
+/// Drops the world a seat holds, giving its game half back first.
+priv fn let_go(mut seat: daemon.Seat) needs { daemon.Stage } {
+    loop {
+        let got: Option<daemon.Scene> = try seat.scenes.pop()
+        let .Some(old) = move got else { break }
+        let scene = old
+        scene.close()
+    }
+}
+
+priv fn world_load(mut st: daemon.State, level: str, replace: bool, without_game: bool) -> daemon.Loaded needs { daemon.Stage } fails { cmd.Refusal } {
+    let i = woken_at(mut st)?
+    let dropped: u64 = 0
+    if !st.sessions[i].seat.scenes.is_empty() {
+        if st.sessions[i].seat.scenes[0].touched() && !replace { fail kept_refusal(st, i, "loading") }
+        dropped = st.sessions[i].seat.scenes[0].tape_ticks()
+    }
+    // The level is built first: a level that is refused leaves the session as it was.
+    let scene = daemon.Scene.open(level, st.game, without_game)?
+    let listing = scene.things()?
+    let (walkers, player) = count_kinds(listing)
+    let loaded = daemon.Loaded {
+        level: scene.level(), things: listing.things.len(), bodies: listing.things.len() - walkers, walkers, player,
+        tick: 0, hash: daemon.hash_text(scene.start_hash()), dropped_ticks: dropped,
+        worlds: st.sessions[i].seat.loads + 1, image: scene.image(), game: scene.game_here(),
+    }
+    let_go(mut st.sessions[i].seat)
+    st.sessions[i].seat.scenes.push(move scene)
+    st.sessions[i].seat.loads = st.sessions[i].seat.loads + 1
+    loaded
+}
+
+priv fn world_play(mut st: daemon.State, data: Vec<u8>, until: Option<u64>, every: u64, replace: bool) -> (u64, daemon.Played) needs { daemon.Stage } fails { cmd.Refusal } {
+    let i = woken_at(mut st)?
+    let was: u64 = 0
+    if !st.sessions[i].seat.scenes.is_empty() {
+        if st.sessions[i].seat.scenes[0].touched() && !replace { fail kept_refusal(st, i, "running a tape") }
+        was = st.sessions[i].seat.scenes[0].tick()
+    }
+    // The tape is replayed in a world of its own first: a tape that is refused leaves the session as it was.
+    let (scene, played) = daemon.Scene.play(data.view_of(), until, every, st.game)?
+    let_go(mut st.sessions[i].seat)
+    st.sessions[i].seat.scenes.push(move scene)
+    st.sessions[i].seat.loads = st.sessions[i].seat.loads + 1
+    (was, played)
+}
+
+// ---- kept across daemons
+
+/// One session as it is written under `.duniya/sessions/` when a daemon ends.
+pub struct KeptSession {
+    pub name: str,
+    /// A tape file: the level's name, the hash of its tick 0, and the tape.
+    pub bytes: Vec<u8>,
+}
+
+/// Every session that holds a world, as the bytes to keep. Edits not yet stepped are not on
+/// a tape and are not kept; a world that stood behind the end of its tape comes back at the end.
+pub fn State.keep(s: daemon.State) -> Vec<daemon.KeptSession> {
+    let out: Vec<daemon.KeptSession> = []
+    for k in s.sessions {
+        if !k.seat.scenes.is_empty() {
+            out.push(daemon.KeptSession { name: k.name.clone(), bytes: k.seat.scenes[0].tape_bytes() })
+        } else if !k.seat.kept.is_empty() {
+            out.push(daemon.KeptSession { name: k.name.clone(), bytes: k.seat.kept.clone() })
+        }
+    }
+    out
+}
+
+/// Takes in a session an earlier daemon kept. It is listed at once and made again on first
+/// use. A name that is not a session's name is not taken; the bytes are held against the
+/// tape file's layout when they are replayed, not before.
+pub fn State.take_in(mut s: daemon.State, move k: daemon.KeptSession) -> bool {
+    if !daemon.good_name(k.name) || k.bytes.is_empty() { return false }
+    let daemon.KeptSession { name, bytes } = move k
+    for held in mut s.sessions {
+        if held.name == name {
+            if !held.seat.scenes.is_empty() { return false }
+            held.seat.kept = move bytes
+            return true
+        }
+    }
+    let seat = daemon.Seat.fresh()
+    seat.kept = move bytes
+    s.sessions.push(Kept { name, calls: 0, last_ms: s.now_ms, seat })
+    true
+}
+
+/// The frame of a session's world, for whoever draws it: `.None` when the session holds no
+/// world. `f` reads it in place.
+pub fn State.with_frame<R>(s: daemon.State, session: str, f: (sim.Frame) -> R) -> Option<R> {
+    for k in s.sessions {
+        if k.name == session && !k.seat.scenes.is_empty() { return .Some(f(k.seat.scenes[0].frame())) }
+    }
+    .None
+}

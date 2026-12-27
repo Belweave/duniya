@@ -1,0 +1,154 @@
+/// The line between a host and an image, for every service: one C function a service, one
+/// block of words a call. What goes into the words, and in which order, is generated from the
+/// service's definition for both sides (`@derive(api.Port)`, derive.blood). Nothing here is
+/// written once per operation.
+namespace api
+
+/// How many words one call carries, arguments or result.
+pub const WORDS: u64 = 16
+/// How many services one host hands an image.
+pub const SERVICES: u64 = 8
+
+/// The arguments of one call on the way in, its result on the way out.
+@repr(C) @derive(Copy)
+pub struct Words { at: u64, w: [u64; 16] }
+
+pub fn Words.new() -> Words { Words { at: 0, w: [0; 16] } }
+/// A word past the last is dropped, and reads as zero: whatever the other side sent, neither
+/// side is ended by it. (The derivers refuse a call that would not fit.)
+pub fn Words.push(mut w: Words, x: u64) {
+    if w.at < WORDS { w.w[w.at] = x }
+    w.at += 1
+}
+pub fn Words.pull(mut w: Words) -> u64 {
+    let x = if w.at < WORDS { w.w[w.at] } else { 0 }
+    w.at += 1
+    x
+}
+/// Back to the first word: before the other side reads what this side wrote.
+pub fn Words.rewind(mut w: Words) { w.at = 0 }
+
+/// A value that crosses the line as whole words: numbers, and structs of them.
+/// `@derive(api.Flat)` on a struct writes its fields in order.
+@deriver(api.internal.derive_flat, uses: [api.Words])
+pub trait Flat {
+    fn put(x: Self, mut w: api.Words)
+    fn take(mut w: api.Words) -> Self
+}
+
+impl Flat for bool {
+    fn put(x: bool, mut w: Words) { w.push(if x { 1 } else { 0 }) }
+    fn take(mut w: Words) -> bool { w.pull() != 0 }
+}
+impl Flat for u8 {
+    fn put(x: u8, mut w: Words) { w.push(x.to_u64()) }
+    fn take(mut w: Words) -> u8 { w.pull().to_u8() }
+}
+impl Flat for u16 {
+    fn put(x: u16, mut w: Words) { w.push(x.to_u64()) }
+    fn take(mut w: Words) -> u16 { w.pull().to_u16() }
+}
+impl Flat for u32 {
+    fn put(x: u32, mut w: Words) { w.push(x.to_u64()) }
+    fn take(mut w: Words) -> u32 { w.pull().to_u32() }
+}
+impl Flat for u64 {
+    fn put(x: u64, mut w: Words) { w.push(x) }
+    fn take(mut w: Words) -> u64 { w.pull() }
+}
+impl Flat for i32 {
+    fn put(x: i32, mut w: Words) { w.push(x.to_u64()) }
+    fn take(mut w: Words) -> i32 { w.pull().to_i32() }
+}
+impl Flat for i64 {
+    fn put(x: i64, mut w: Words) { w.push(x.to_u64()) }
+    fn take(mut w: Words) -> i64 { w.pull().to_i64() }
+}
+impl Flat for f32 {
+    fn put(x: f32, mut w: Words) { w.push(x.to_bits().to_u64()) }
+    fn take(mut w: Words) -> f32 { f32.from_bits(w.pull().to_u32()) }
+}
+impl Flat for f64 {
+    fn put(x: f64, mut w: Words) { w.push(x.to_bits()) }
+    fn take(mut w: Words) -> f64 { f64.from_bits(w.pull()) }
+}
+
+/// One service as a host hands it over: which service (`name`, the hash of its full name),
+/// which definition of it (`shape`, see `Shape`), the address of the host's C function for it
+/// and the word the host wants back with every call. True for one process; never stored in state.
+@repr(C) @derive(Copy)
+pub struct Table { name: u64, shape: u64, fp: u64, ctx: u64 }
+
+/// No service: a layer over it calls nothing and reads zeros.
+pub fn Table.none() -> Table { Table { name: 0, shape: 0, fp: 0, ctx: 0 } }
+
+/// Every service of a host, in any order. An image picks by name and shape, never by place.
+@repr(C) @derive(Copy)
+pub struct Hands { n: u64, t: [Table; 8] }
+
+pub fn Hands.none() -> Hands { Hands { n: 0, t: [Table.none(); 8] } }
+
+/// Adds a table. False when the host already hands over `SERVICES` of them.
+pub fn Hands.add(mut h: Hands, t: Table) -> bool {
+    if h.n >= SERVICES { return false }
+    h.t[h.n] = t
+    h.n += 1
+    true
+}
+
+/// The table of the service `name` with the definition `shape`; `Table.none()` when the host
+/// has no such service or another definition of it.
+pub fn Hands.find(h: Hands, name: u64, shape: u64) -> Table {
+    for i in 0..h.n {
+        if h.t[i].name == name && h.t[i].shape == shape { return h.t[i] }
+    }
+    Table.none()
+}
+
+/// What a derive read in a service's definition: its full name and every operation with the
+/// layout of its arguments and result, as text, and the hash of that text. Host and image each
+/// carry the one their own build generated; a host takes an image only when they are equal.
+pub struct Shape { name: str, text: str, hash: u64 }
+
+/// FNV-1a, 64 bits. The same function names a service at compile time and at run time.
+@overflow(wrap)
+pub fn name_hash(text: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    let b: [u8] = text
+    for c in b { h = (h ^ c.to_u64()) * 0x100000001B3 }
+    h
+}
+
+/// The host's function of one service, called by address. This and the `@c_fn` a host writes
+/// for a service are the only two spellings of the one shape every service shares:
+///   @c_fn("...") pub fn serve(ctx: u64, op: u32, mut w: api.Words) -> u32
+pub extern service Up {
+    @indirect fn call(fp: u64, ctx: u64, op: u32, mut w: Words) -> u32
+}
+
+/// What a host's C function answers.
+pub const SERVED: u32 = 0
+pub const NO_SUCH_OPERATION: u32 = 1
+
+/// One call across the line. Called by generated layers only. With no table nothing is called
+/// and the result reads as zeros.
+pub fn cross(t: Table, op: u32, mut w: Words) needs { Up } {
+    w.rewind()
+    if t.fp == 0 || Up.call(t.fp, t.ctx, op, mut w) != SERVED { w = Words.new() }
+    w.rewind()
+}
+
+/// A service a game may ask for, handed over by a host. `@derive(api.Port)` on the service
+/// writes, for a service `S`:
+///   layer S.ViaHost(t: api.Table)                  what an image provides: calls the host
+///   fn S_serve(op: u32, mut w: api.Words) -> u32   what the host's C function calls
+///   fn S_shape() -> api.Shape                      the definition both were generated from
+///   fn S_table(mut turn: api.Turn) -> api.Table    in an image's door: ask the host for S
+///   fn S_offer(fp: u64, ctx: u64) -> api.Table     in a host: offer S
+@deriver(
+    api.internal.derive_port,
+    outputs: ["layer {T}.ViaHost", "fn {T}_serve", "fn {T}_shape", "fn {T}_table", "fn {T}_offer"],
+    uses: [api.Words, api.Words.new, api.Words.rewind, api.Flat, api.Table, api.Shape, api.Turn,
+        api.Up, api.cross, api.internal.shape, api.internal.offer, api.Turn.table],
+)
+pub trait Port {}

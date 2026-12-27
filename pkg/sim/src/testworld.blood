@@ -1,0 +1,272 @@
+/// TEST CONTENT, not engine. The world, the stand-in game and the tape that the tests of `sim` and
+/// its headless program run: the room of `phys.testworld`, one walker driven by the tape, and
+/// a game half that is a few counters, a gust every 30 ticks before physics and a look at how the
+/// walker landed after it, so that chance is used, the world
+/// does not fall asleep, and "both halves" is tested without any image. A real game builds its
+/// world through the same public calls and gives the host a `sim.Game` made from its image.
+namespace sim.testworld
+
+/// Where the chance generator starts.
+pub const CHANCE_SEED: u64 = 0x5333_D0A1_2026_1226u64
+/// The committed tape `tape/world.tape` is `tape(moving, player, TAPE_SEED, TAPE_TICKS)`.
+pub const TAPE_SEED: u64 = 20261226
+pub const TAPE_TICKS: u64 = 10000
+/// A gust hits one body every this many ticks.
+priv const GUST_EVERY: u64 = 30
+/// The stand-in's own codes for why a tick cannot go on.
+pub const STOP_NO_STATE: u32 = 1
+pub const STOP_PHYSICS: u32 = 2
+
+/// The stand-in game's half. It sits in a `std.hot` box, as a real game's state will, and the host
+/// knows it only as the number of that box. The counters are its state; `moving` is content that
+/// never changes, so it is not packed.
+priv struct Standin {
+    /// How many game phases have run.
+    ticks: u64 = 0
+    gusts: u64 = 0
+    /// Which body the last gust hit, as its place in `moving`.
+    last_hit: u64 = 0
+    /// How often the walker came down on something, and how fast at most.
+    landings: u64 = 0
+    hardest: f32 = 0.0
+    moving: Vec<phys.Body> = []
+}
+
+/// A byte of a random number as a number from -1 to 1.
+fn signed_unit(r: u64, shift: u64) -> f32 { (((r >> shift) & 0xFF).to_f32() - 127.5) / 127.5 }
+
+/// Now and then something hits one body, chosen by the world's generator.
+priv fn gust(mut g: Standin, mut w: sim.World) fails { phys.Refusal } {
+    g.ticks += 1
+    if w.tick % GUST_EVERY != 0 { return }
+    let r = w.draw()
+    let hit = r % g.moving.len()
+    let body = g.moving[hit]
+    let mass = w.physics.mass(body)?
+    let up = 2.0 + ((r >> 32) & 0xFF).to_f32() / 64.0
+    w.physics.push(body, phys.Vec3.new(3.0 * mass * signed_unit(r, 8), mass * up, 3.0 * mass * signed_unit(r, 16)))?
+    w.physics.twist(body, phys.Vec3.new(0.05 * mass * signed_unit(r, 40), 0.0, 0.05 * mass * signed_unit(r, 48)))?
+    g.gusts += 1
+    g.last_hit = hit
+}
+
+priv fn standin_phase(state: u64, mut w: sim.World) -> u32 {
+    let done = std.hot.try_with_box_mut<Standin, u32>(state) { mut g =>
+        let blown = try gust(mut g, mut w)
+        if blown is .Ok(_) { 0u32 } else { STOP_PHYSICS }
+    }
+    done ?? STOP_NO_STATE
+}
+
+/// The second call: what came of the tick.
+priv fn standin_after(state: u64, mut w: sim.World) -> u32 {
+    let done = std.hot.try_with_box_mut<Standin, ()>(state) { mut g =>
+        for i in 0..w.events() {
+            if w.event(i) is .Some(e) && e.what == sim.What.Landed {
+                g.landings += 1
+                if e.speed > g.hardest { g.hardest = e.speed }
+            }
+        }
+    }
+    if done is .Some(_) { 0 } else { STOP_NO_STATE }
+}
+
+priv const STANDIN_BYTES: u64 = 36
+
+priv fn standin_pack(state: u64, mut out: std.bytes.Bytes) {
+    let _ = std.hot.try_with_box<Standin, ()>(state) { g =>
+        out.push_u64_le(g.ticks)
+        out.push_u64_le(g.gusts)
+        out.push_u64_le(g.last_hit)
+        out.push_u64_le(g.landings)
+        out.push_u32_le(g.hardest.to_bits())
+    }
+}
+
+priv fn standin_unpack(state: u64, data: [u8]) -> bool {
+    if data.len != STANDIN_BYTES { return false }
+    let done = std.hot.try_with_box_mut<Standin, ()>(state) { mut g =>
+        g.ticks = std.bytes.load_u64_le(data, 0)
+        g.gusts = std.bytes.load_u64_le(data, 8)
+        g.last_hit = std.bytes.load_u64_le(data, 16)
+        g.landings = std.bytes.load_u64_le(data, 24)
+        g.hardest = std.f32.from_bits(std.bytes.load_u32_le(data, 32))
+    }
+    done.is_some()
+}
+
+/// The stand-in game for a room: what a daemon would make from an image's names.
+pub fn standin(moving: [phys.Body]) -> sim.Game {
+    sim.Game { state: std.hot.box_new(Standin { moving: moving.to_vec() }), phase: standin_phase, after: standin_after, pack: standin_pack, unpack: standin_unpack }
+}
+
+/// How many gusts the stand-in has given.
+pub fn gusts(game: sim.Game) -> u64 { std.hot.try_with_box<Standin, u64>(game.state) { g => g.gusts } ?? 0 }
+
+/// How many game phases the stand-in has run.
+pub fn game_ticks(game: sim.Game) -> u64 { std.hot.try_with_box<Standin, u64>(game.state) { g => g.ticks } ?? 0 }
+
+/// How often the stand-in saw the walker land.
+pub fn landings(game: sim.Game) -> u64 { std.hot.try_with_box<Standin, u64>(game.state) { g => g.landings } ?? 0 }
+
+/// Gives the stand-in's state back. Its `Game` is of no use after.
+pub fn close(game: sim.Game) { let _ = std.hot.try_box_drop<Standin>(game.state) }
+
+pub struct Built {
+    pub world: sim.World
+    /// The stand-in game. Use `sim.Game.none()` instead to run the world with no game half.
+    pub game: sim.Game
+    pub player: sim.WalkerId
+    /// The forty loose bodies and then the ragdoll's eleven parts.
+    pub moving: Vec<phys.Body>
+}
+
+/// The test world at tick 0, and its stand-in game. With `sleep` false no body ever falls asleep.
+/// Call `close(built.game)` when done.
+pub fn build(sleep: bool) -> Built fails { phys.Refusal, core.PoolFull, core.Stale } {
+    let physics = phys.World.new(phys.WorldDef { sleep: sleep })?
+    let room = phys.testworld.build(mut physics)?
+    let w = sim.World.new(move physics, CHANCE_SEED, 4)
+    let player = w.add_walker(sim.Walker { mover: phys.Mover { pos: phys.Vec3.new(0.0, 0.95, 0.0) }, watch: room.head })?
+    w.set_player(player)?
+    let game = standin(room.moving)
+    Built { world: move w, game: game, player: player, moving: move room.moving }
+}
+
+/// SplitMix64. Integers only, so the tape is the same wherever it is made.
+@overflow(wrap)
+fn split_mix(mut s: u64) -> u64 {
+    s = s + 0x9E3779B97F4A7C15u64
+    let z = s
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+fn below(mut s: u64, n: u64) -> i32 { (split_mix(mut s) % n).to_i32() }
+
+/// Makes a tape: stretches of 15 to 90 ticks in which the stick and the turn are held, mostly
+/// forwards so that the walker roams, with a jump now and then. And edits, as an agent would
+/// give them: a body pushed every 700 ticks, a loose body put in the air every 1,900, and the
+/// walker put back in the middle once, at tick 5,000. Every float of an edit is a small whole
+/// number, so the tape is the same wherever it is made.
+pub fn tape(moving: [phys.Body], player: sim.WalkerId, seed: u64, ticks: u64) -> sim.Tape fails { sim.BadTape } {
+    let out = sim.Tape.with_capacity(ticks)
+    let s = seed
+    // The edits draw from a generator of their own, so that they do not change the hands' part.
+    let e = seed ^ 0xED175u64
+    let left: i32 = 0
+    let mx: i32 = 0
+    let my: i32 = 0
+    let turn: i32 = 0
+    let edits: Vec<sim.Edit> = Vec.with_capacity<sim.Edit>(4)
+    for t in 0..ticks {
+        if left == 0 {
+            left = 15 + below(mut s, 76)
+            let kind = below(mut s, 10)
+            if kind == 0 {
+                mx = 0
+                my = 0
+            } else if kind < 7 {
+                mx = below(mut s, 3) - 1
+                my = 1 + below(mut s, 3)
+            } else {
+                mx = below(mut s, 7) - 3
+                my = below(mut s, 7) - 3
+            }
+            turn = if below(mut s, 3) == 0 { 0 } else { below(mut s, 13) - 6 }
+        }
+        left -= 1
+        let jump = below(mut s, 150) == 0
+        edits.clear()
+        if t % 700 == 350 {
+            let body = moving[below(mut e, moving.len).to_u64()]
+            edits.push(sim.Edit.PushBody { body: body, impulse: phys.Vec3.new((below(mut e, 9) - 4).to_f32() * 50.0, 150.0, (below(mut e, 9) - 4).to_f32() * 50.0) })
+        }
+        if t % 1900 == 1000 {
+            let body = moving[below(mut e, phys.testworld.LOOSE_BODIES).to_u64()]
+            edits.push(sim.Edit.SetBodyPosition { body: body, position: phys.Vec3.new((below(mut e, 13) - 6).to_f32(), (4 + below(mut e, 3)).to_f32(), (below(mut e, 13) - 6).to_f32()) })
+        }
+        if t == 5000 { edits.push(sim.Edit.PlaceWalker { walker: player, position: phys.Vec3.new(0.0, 0.95, 0.0), facing: 1.5 }) }
+        // The stick is whole thirds of full: 42 is a third of 127, rounded down.
+        out.push(sim.Input { move_x: (mx * 42).to_i8(), move_y: (my * 42).to_i8(), buttons: if jump { sim.BUTTON_JUMP } else { 0 }, turn: turn.to_i8() }, edits)?
+    }
+    out
+}
+
+// ---- whether a steady tick asks for memory
+
+/// Ticks before this one are warming up: lists are still growing to their sizes.
+pub const WARM_TICKS: u64 = 600
+/// With sleeping off, bbox3d's lists stop growing later: the last one grows in tick 4,703 of
+/// the tape, in its step. Our own phases ask for none before that either (`steady_our_phases`).
+pub const WARM_TICKS_NO_SLEEP: u64 = 4800
+// `@budget` takes only a literal, so each ceiling below is written once, in its attribute.
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_input(mut w: sim.World, record: sim.Record) fails { phys.Refusal, core.Stale } { sim.phase_input(mut w, record)? }
+
+// The stand-in's own code asks for nothing. The one a tick is bbox3d's, when its push wakes a sleeping island.
+@budget(max_heap_allocs: 1)
+priv fn budgeted_game(mut w: sim.World, game: sim.Game) fails { sim.GameStopped } { sim.phase_game(mut w, game)? }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_after(mut w: sim.World, game: sim.Game) fails { sim.GameStopped } { sim.phase_after(mut w, game)? }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_walkers(mut w: sim.World) fails { phys.Refusal } { sim.move_walkers(mut w)? }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_water(mut w: sim.World) fails { phys.Refusal } { sim.phase_water(mut w)? }
+
+/// The most that bbox3d's step asks for memory in one tick of the tape, sleeping on.
+@budget(max_heap_allocs: 10)
+priv fn budgeted_bbox3d(mut w: sim.World) fails { phys.Refusal } { w.physics.step(sim.DT, sim.SUB_STEPS)? }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_frame(mut w: sim.World) fails { phys.Refusal } { sim.phase_snapshot(mut w)? }
+
+/// Runs ticks up to `to` with every phase under its budget: input, the walkers, the game's second
+/// call and the frame value none, the game's first call one a tick, bbox3d's step ten a tick, and all of it 222.
+/// It returns only if nothing went over; a part that does stops the program at the allocation.
+///
+/// 222 is what ticks 601 to 10,000 of the tape ask for, sleeping on, all of it inside bbox3d: in its
+/// step when an island sleeps, wakes, joins another or splits, and when a gust's push wakes a sleeping
+/// island. It was found as the smallest budget that holds (M3, Blood 0.0.25), so it is a ceiling
+/// and a floor: 221 traps here.
+@budget(max_heap_allocs: 222)
+pub fn steady_with_sleep(mut w: sim.World, game: sim.Game, tape: sim.Tape, to: u64) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    while w.tick < to {
+        let record = tape.at(w.tick)
+        w.tick += 1
+        budgeted_input(mut w, record)?
+        budgeted_game(mut w, game)?
+        budgeted_water(mut w)?
+        budgeted_bbox3d(mut w)?
+        budgeted_walkers(mut w)?
+        budgeted_after(mut w, game)?
+        budgeted_frame(mut w)?
+    }
+}
+
+/// Runs ticks up to `to` through `sim.step` itself with no memory asked for at all, by any phase
+/// or by bbox3d. For a world with sleeping off, after `WARM_TICKS_NO_SLEEP`.
+@budget(max_heap_allocs: 0)
+pub fn steady_whole_ticks(mut w: sim.World, game: sim.Game, tape: sim.Tape, to: u64) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    while w.tick < to { sim.step(mut w, game, tape.at(w.tick))? }
+}
+
+/// Runs ticks up to `to` with our own phases under a budget of none, and bbox3d's step free.
+pub fn steady_our_phases(mut w: sim.World, game: sim.Game, tape: sim.Tape, to: u64) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    while w.tick < to {
+        let record = tape.at(w.tick)
+        w.tick += 1
+        budgeted_input(mut w, record)?
+        budgeted_game(mut w, game)?
+        budgeted_water(mut w)?
+        w.physics.step(sim.DT, sim.SUB_STEPS)?
+        budgeted_walkers(mut w)?
+        budgeted_after(mut w, game)?
+        budgeted_frame(mut w)?
+    }
+}

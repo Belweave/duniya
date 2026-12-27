@@ -1,0 +1,167 @@
+/// The files a command may keep or read: a tape, a line of metrics. A path is a caller's
+/// text. It stays inside the project unless the command was told `--outside`, and the receipt
+/// always shows the whole path that was used. Also here: the sessions a daemon writes when
+/// it ends and reads when it starts.
+namespace daemon
+
+/// A file as it was read.
+pub struct FileRead {
+    /// The whole path.
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Files of the project. Only these three things can be done, each to one whole file.
+pub service Files {
+    /// Writes the file whole, making its folder if need be, and answers its whole path.
+    fn write(path: str, bytes: Vec<u8>, outside: bool) -> str fails { cmd.Refusal };
+    fn read(path: str, outside: bool) -> daemon.FileRead fails { cmd.Refusal };
+    /// Adds one line to the end of a file inside the project, and answers its whole path.
+    fn append_line(path: str, line: str) -> str fails { cmd.Refusal };
+}
+
+/// The longest file `read` takes in: a tape of an hour is under a megabyte.
+pub const FILE_MOST: u64 = 67108864
+
+priv fn io(what: str, e: std.sys.IoError) -> cmd.Refusal {
+    not(.FileFailed, "$what: ${e.kind}", "check the path and its permissions")
+}
+
+/// Whether `path` is `dir` or lies under it, by its spelling.
+priv fn under(path: str, dir: str) -> bool {
+    path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" })
+}
+
+/// The whole path a caller's text names. A path with a control character in it is refused
+/// unseen. Without `outside` the path must lie in the project: by its spelling once `..` is
+/// worked out, and again by where its folder really is, so that a link does not lead out.
+pub fn place(project: str, path: str, outside: bool) -> str needs { std.sys.Fs } fails { cmd.Refusal } {
+    if path.is_empty() || path.len() > 1024 {
+        fail not(.FileFailed, "a path is 1 to 1024 bytes", "name a file inside the project, such as tapes/try-1.tape")
+    }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c < 32 || c == 127 {
+            fail not(.FileFailed, "the path holds a control character, and is not repeated here", "name a file inside the project, such as tapes/try-1.tape")
+        }
+    }
+    let full = std.path.normalize(if std.path.is_abs(path) { path.clone() } else { std.path.join(project, path) })
+    if outside { return full }
+    let leaves = not(.OutsideProject, "`$full` is not inside the project ${project}", "name a file inside the project, or say `--outside`")
+    if !under(full, project) || full == project { fail leaves }
+    // The nearest folder that exists, as the file system resolves it.
+    let dir = try { std.path.parent(full)? } catch { std.NotFound { .. } => fail leaves }
+    let more = true
+    while more {
+        let there = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+        if there || !under(dir, project) || dir == project {
+            more = false
+        } else {
+            dir = try { std.path.parent(dir)? } catch { std.NotFound { .. } => fail leaves }
+        }
+    }
+    let real = try { std.sys.Fs.resolve(dir)? } catch { e => fail io("the folder $dir cannot be resolved", e) }
+    let home = try { std.sys.Fs.resolve(project)? } catch { e => fail io("the project's folder cannot be resolved", e) }
+    if !under(real, home) {
+        fail not(.OutsideProject, "`$full` is inside the project by its spelling, and its folder really is $real, outside it", "name a file inside the project, or say `--outside`")
+    }
+    // The file itself must not be a link: writing through one would leave the project.
+    let linked = try {
+        let _ = std.sys.Fs.read_link(full)?
+        true
+    } catch { _ => false }
+    if linked {
+        fail not(.OutsideProject, "`$full` is a link, and what it points to may be outside the project", "name the file itself, or say `--outside`")
+    }
+    full
+}
+
+/// The files of one project, on the real file system.
+pub layer Files.In(move project: str): Files needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>, outside: bool) -> str fails { cmd.Refusal } {
+        let full = daemon.place(project, path, outside)?
+        try {
+            let dir = try { std.path.parent(full)? } catch { std.NotFound { .. } => "" }
+            if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.Fs.write_atomic(full, bytes.view_of())?
+        } catch { e => fail io("$full could not be written", e) }
+        full
+    }
+    fn read(path: str, outside: bool) -> daemon.FileRead fails { cmd.Refusal } {
+        let full = daemon.place(project, path, outside)?
+        let size = try { std.sys.Fs.stat(full)?.len } catch { e => fail io("$full could not be read", e) }
+        if size > FILE_MOST {
+            fail not(.FileFailed, "$full is $size bytes, more than the $FILE_MOST a command reads", "name a smaller file")
+        }
+        let bytes = try { std.sys.Fs.read(full)? } catch { e => fail io("$full could not be read", e) }
+        daemon.FileRead { path: full, bytes }
+    }
+    fn append_line(path: str, line: str) -> str fails { cmd.Refusal } {
+        let full = daemon.place(project, path, false)?
+        try {
+            let dir = try { std.path.parent(full)? } catch { std.NotFound { .. } => "" }
+            if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+            let there = std.sys.Fs.exists(full)?
+            let all = std.bytes.Bytes.new()
+            if there { std.sys.Fs.read_into(full, mut all)? }
+            if all.len() > 0 && all.view_of()[all.len() - 1] != '\n' { all.push_byte('\n') }
+            all.push_str(line)
+            all.push_byte('\n')
+            std.sys.Fs.write_atomic(full, all.view_of())?
+        } catch { e => fail io("$full could not be added to", e) }
+        full
+    }
+}
+
+// ---- sessions, kept from one daemon to the next
+
+priv const TAPE_END: str = ".tape"
+
+/// Writes each kept session as `<name>.tape` under the project's sessions folder, and takes
+/// away the files of sessions that are no longer there. Answers what was written, as words
+/// for the daemon's log.
+pub fn write_sessions(p: daemon.Paths, kept: Vec<daemon.KeptSession>) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = [k.name.clone() for k in kept]
+    let wrote = try {
+        let there = std.sys.Fs.exists(p.sessions)?
+        if !kept.is_empty() { std.sys.Fs.make_dir_all(p.sessions)? }
+        if there {
+            for entry in std.sys.Fs.list(p.sessions)? {
+                if !entry.name.ends_with(TAPE_END) { continue }
+                let stem: str = entry.name[0..entry.name.len() - TAPE_END.len()].clone()
+                if !names.contains(stem) { std.sys.Fs.remove(std.path.join(p.sessions, entry.name))? }
+            }
+        }
+        for k in kept {
+            std.sys.Fs.write_atomic(std.path.join(p.sessions, "${k.name}$TAPE_END"), k.bytes.view_of())?
+        }
+        true
+    } catch { _ => false }
+    if !wrote { return "the sessions could NOT be written under ${p.sessions}" }
+    if names.is_empty() { return "no session held a world; nothing was kept" }
+    "kept ${names.len()} session(s) under ${p.sessions}: ${std.text.join(names, ", ")}"
+}
+
+/// Reads the sessions an earlier daemon kept, by name. A file whose name is not a session's
+/// name, or that is too large, is left alone. Nothing is replayed here.
+pub fn read_sessions(p: daemon.Paths) -> Vec<daemon.KeptSession> needs { std.sys.Fs } {
+    let out: Vec<daemon.KeptSession> = []
+    let entries = try { std.sys.Fs.list(p.sessions)? } catch { _ => return out }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(TAPE_END) { continue }
+        let stem: str = entry.name[0..entry.name.len() - TAPE_END.len()].clone()
+        if daemon.good_name(stem) { names.push(stem) }
+    }
+    // The file system lists in an order of its own; the sessions are taken in by name.
+    names.sort()
+    for name in names {
+        let path = std.path.join(p.sessions, "$name$TAPE_END")
+        let bytes: Vec<u8> = try {
+            if std.sys.Fs.stat(path)?.len > FILE_MOST { continue }
+            std.sys.Fs.read(path)?
+        } catch { _ => continue }
+        out.push(daemon.KeptSession { name: name.clone(), bytes })
+    }
+    out
+}

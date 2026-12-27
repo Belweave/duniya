@@ -1,0 +1,64 @@
+#!/bin/sh
+# The grey room as an app that needs nothing of ours: makes out/Grey Room.app and proves it with no window and no sound.
+#
+#   ship.sh            makes it; plays five tours' tapes in it, in a sandbox, to the development build's hashes and one picture;
+#                      goes through the window's frames without one and lets the development build play the session that was kept
+#   ship.sh --plants   the same, then faults that must be caught: a pack that lies outside the bundle, a game half with one other
+#                      number, and those of pkg/ship/tools/plant.py on the finished bundle
+#   ship.sh --start    times cold and warm starts of the bundle that is there (hold the machine quiet: tools/quiet.sh run)
+#   ship.sh --clean    removes the app, the proof and the scratch folders
+#
+# Wants out/clips.anim of pkg/walk (tools/clips.sh). The last line is GREEN or RED. About a minute, and the first build.
+set -u
+here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../../.." && pwd); cd "$root" || exit 2
+PATH=$HOME/.blood/bin:$PATH; export PATH
+out=$root/pkg/walk/out; app="$root/out/Grey Room.app"; proof=$root/out/proof; json=pkg/walk/app/app.json
+scratch=$(cd "${TMPDIR:-/tmp}" && pwd -P)/duniya-walk-ship-$(printf '%s' "$root" | cksum | cut -d' ' -f1)
+case "${1:-}" in
+    ''|--plants) ;;
+    --start) exec python3 pkg/ship/tools/start.py "$app" ;;
+    --clean) for o in "$HOME"/.cache/blood/v1/ws/*/origin; do [ -f "$o" ] && grep -q "\"physical_path\":\"$scratch/" "$o" && rm -rf "$(dirname "$o")"; done
+        python3 pkg/ship/tools/ship.py --clean; rm -rf "$app" "$proof" "$scratch"; exit 0 ;;
+    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+[ -f "$out/clips.anim" ] || { echo "RED: no clips: pkg/walk/tools/clips.sh makes them"; exit 2; }
+[ ! -x tools/quiet.sh ] || tools/quiet.sh wait
+red=""
+mkdir -p "$out/kept" "$scratch"
+blood build --release --export-rt walk.main.main -o "$out/walk" > "$out/build.log" 2>&1 || { cat "$out/build.log"; echo "RED: the development build was not built"; exit 2; }
+version=$(sed -n 's/^ *toolchain: *"\([^"]*\)".*/\1/p' workspace.blood)
+# A scratch of its own for each: two that assemble the half in one folder break each other.
+walk() { s=$1; shift; mkdir -p "$scratch/$s"; "$out/walk" "root=$root" "out=$out" "scratch=$scratch/$s" "toolchain=$version" "$@" > "$out/ship-$s.txt" 2>&1; }
+tours="tour pool stairs low corner"
+walk tour script=pkg/walk/tapes/tour.pad name=ship-tour || red="$red development-tour"
+for t in pool stairs low corner; do walk $t "script=pkg/walk/tapes/$t.pad" "name=ship-$t" & done; wait
+# The pictures are of the tape: a script's look is rounded only on its way to the tape.
+walk drawn "play=$out/ship-tour.tape" name=ship-tour shots=60,268 || red="$red development-pictures"
+tapes=""; for t in $tours; do [ -f "$out/ship-$t.tape" ] || red="$red development-$t"; tapes="$tapes $out/ship-$t.tape"; done
+[ -z "$red" ] || { echo "RED:$red"; exit 1; }
+
+python3 pkg/ship/tools/ship.py $json || { echo "RED: not shipped"; exit 1; }
+# shellcheck disable=SC2086  # the checkout's path has no space, or walk.sh would not work either
+python3 pkg/ship/tools/alone.py "$app" $tapes --pictures "60,268=$out" --pad pkg/walk/tapes/round.pad || red="$red alone"
+walk back "play=$proof/session.tape" name=ship-back || red="$red session-played-by-the-development-build"
+grep -E '^(NOTE|DIFFERS|figure ticks|replay)' "$out/ship-back.txt" | sed 's/^/the kept session, played by the development build: /'
+grep -q '^replay ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" && grep -q '^figure ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" || red="$red session-differs"
+
+if [ "${1:-}" = --plants ]; then
+    one=$out/ship-tour.tape; planted=$proof/planted
+    must() { want=$1; name=$2; shift 2; "$@" > "$proof/$name.txt" 2>&1; got=$?
+        if [ $got = "$want" ]; then echo "as it must: $name: $(grep -E 'NOT HELD|GREEN' "$proof/$name.txt" | head -1 | cut -c1-230)"; else echo "NOT AS IT MUST: $name ended $got, not $want"; tail -5 "$proof/$name.txt"; red="$red $name"; fi; }
+    rm -rf "$planted"; mkdir -p "$planted"; cp -Rc "$app" "$planted/"
+    rm "$planted/Grey Room.app/Contents/Resources/clips.anim"; ln -s "$out/clips.anim" "$planted/Grey Room.app/Contents/Resources/clips.anim"
+    must 1 needs-a-file-outside python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$one"
+    must 0 the-same-with-the-sandbox-off python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$one" --open
+    rm -rf "$planted"; mkdir -p "$planted/half"; cp pkg/walk/game/src/*.blood "$planted/half/"
+    sed 's/^pub const WALK: f32 = 2.6/pub const WALK: f32 = 2.7/' pkg/walk/game/src/game.blood > "$planted/half/game.blood"
+    cmp -s pkg/walk/game/src/game.blood "$planted/half/game.blood" && red="$red the-number-was-not-planted"
+    must 0 another-half-is-shipped python3 pkg/ship/tools/ship.py $json --half "$planted/half" --out "$planted"
+    must 1 another-half-plays-otherwise python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$one"
+    rm -rf "$planted"
+    python3 pkg/ship/tools/plant.py --bundle "$app" || red="$red bundle-rules"
+fi
+if [ -n "$red" ]; then echo "RED:$red"; exit 1; fi
+echo "GREEN: $app stands alone"

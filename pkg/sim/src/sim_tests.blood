@@ -1,0 +1,787 @@
+/// The checks of the tick, the snapshot and rewind. Each one that guards a rule has a planted fault
+/// in `tools/plant.py` that it must catch.
+namespace sim
+
+priv fn tape_for(b: sim.testworld.Built, ticks: u64) -> Tape fails { BadTape } { sim.testworld.tape(b.moving, b.player, sim.testworld.TAPE_SEED, ticks)? }
+
+priv fn run_to(mut w: World, game: Game, tape: Tape, tick: u64) fails { phys.Refusal, core.Stale, GameStopped } {
+    while w.tick < tick { step(mut w, game, tape.at(w.tick))? }
+}
+
+/// The hash of both halves as they are now.
+priv fn hash_now(mut w: World, game: Game) -> u64 fails { Nan, phys.Refusal } {
+    let s = Snapshot.new()
+    w.snapshot(game, mut s)?
+    s.hash()
+}
+
+/// The hashes after ticks 100, 200 and 300 of the committed tape, with the stand-in game, as a MacBook
+/// Air M3 made them (Blood 0.0.25). `tools/same.sh` compares all hundred across machines; these
+/// three are here so that the gate on any machine goes red if it computes other bits.
+priv const RECORDED: [u64; 3] = [0x133296193898d09eu64, 0xe96019bbc4b1c57eu64, 0x8fee7aa096c66d30u64]
+
+test "the first 300 ticks end in the recorded hashes" {
+    let b = sim.testworld.build(true)?
+    let tape = tape_for(b, 300)?
+    let w = b.world
+    for i in 0..3u64 {
+        run_to(mut w, b.game, tape, 100 * (i + 1))?
+        assert hash_now(mut w, b.game)? == RECORDED[i]
+    }
+    assert sim.testworld.gusts(b.game) == 10 && sim.testworld.game_ticks(b.game) == 300
+    sim.testworld.close(b.game)
+}
+
+// ---- the order of the phases
+
+/// What a probe game saw at its phase. It sits in a `std.hot` box, as a game's state does.
+@derive(Copy)
+priv struct Probe {
+    calls: u64 = 0
+    /// The input phase had run: the walker's wish was this tick's.
+    input_was_before: bool = false
+    /// Physics had not: the walker stood where it stood before the tick.
+    physics_was_after: bool = false
+    /// The frame value was still the last tick's.
+    frame_was_after: bool = false
+    stood_at: phys.Vec3 = phys.Vec3 {}
+    after_calls: u64 = 0
+    /// At its second call the walker had moved, what it did was told, and the frame value was still the last tick's.
+    physics_was_before: bool = false
+    told: bool = false
+    frame_was_last: bool = false
+}
+
+priv fn probe_after(state: u64, mut w: World) -> u32 {
+    let seen = std.hot.try_with_box_mut<Probe, ()>(state) { mut p =>
+        p.after_calls += 1
+        p.physics_was_before = p.calls == 1 && w.walkers[0].mover.pos != p.stood_at
+        p.told = w.events() == 1 && w.event(0) == Option.Some(Event { what: .Left, walker: w.player })
+        p.frame_was_last = w.frame.tick + 1 == w.tick
+    }
+    if seen is .Some(_) { 0 } else { 1 }
+}
+
+priv fn probe_phase(state: u64, mut w: World) -> u32 {
+    let seen = std.hot.try_with_box_mut<Probe, ()>(state) { mut p =>
+        p.calls += 1
+        let k = w.walkers[0]
+        p.input_was_before = k.wish_speed == 5.0 && k.wants_jump && k.facing == 0.0 + 5.0 * TURN_STEP
+        p.physics_was_after = k.mover.pos == p.stood_at
+        p.frame_was_after = w.frame.tick + 1 == w.tick
+    }
+    if seen is .Some(_) { 0 } else { 1 }
+}
+
+priv fn probe_pack(_state: u64, mut _out: std.bytes.Bytes) {}
+priv fn probe_unpack(_state: u64, _data: [u8]) -> bool { true }
+
+test "the phases run in the order of chapter 12: input, game, physics, game again, snapshot" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let w = b.world
+    let tape = Tape.new()
+    for _ in 0..10 { tape.push(Input {}, [])? }
+    tape.push(Input { move_y: 127, buttons: BUTTON_JUMP, turn: 5 }, [])?
+    run_to(mut w, Game.none(), tape, 10)?
+    // The walker has landed and stands still, and the frame value is of tick 10.
+    let stood = w.walkers[0].mover.pos
+    assert w.walkers[0].mover.on_ground && w.frame.tick == 10
+    let box = std.hot.box_new(Probe { stood_at: stood })
+    let probe = Game { state: box, phase: probe_phase, after: probe_after, pack: probe_pack, unpack: probe_unpack }
+    step(mut w, probe, tape.at(10))?
+    let saw = std.hot.try_box_into_inner<Probe>(box) ?? Probe {}
+    assert saw.calls == 1
+    assert saw.input_was_before
+    assert saw.physics_was_after
+    assert saw.frame_was_after
+    assert saw.after_calls == 1 && saw.physics_was_before
+    assert saw.told
+    assert saw.frame_was_last
+    // After the tick: physics moved the walker, and the frame value holds where it ended.
+    let now = w.walkers[0].mover.pos
+    assert now != stood && now.y > stood.y
+    assert w.frame.tick == 11 && w.frame.jumps == 1
+    assert w.frame.walkers.len() == 1 && w.frame.walkers[0].position == now
+    assert w.frame.bodies.len() == 60
+    let head = w.walkers[0].watch
+    assert w.frame.bodies[9 + 42].body == head && w.frame.bodies[9 + 42].position == w.physics.position(head)?
+}
+
+priv fn stop_phase(_state: u64, mut _w: World) -> u32 { 9 }
+
+priv fn stopped(mut w: World, game: Game, record: Record) -> Option<GameStopped> fails { phys.Refusal, core.Stale } {
+    try {
+        step(mut w, game, record)?
+        Option.None
+    } catch {
+        GameStopped { tick, code } => Option.Some(GameStopped { tick: tick, code: code })
+        _ => ?
+    }
+}
+
+test "a game that says it cannot go on stops the tick with its own code" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let tape = tape_for(b, 5)?
+    let w = b.world
+    let game = Game { state: 0, phase: stop_phase, after: no_phase, pack: probe_pack, unpack: probe_unpack }
+    assert stopped(mut w, game, tape.at(0))? == Option.Some(GameStopped { tick: 1, code: 9 })
+}
+
+// ---- edits
+
+test "an edit is applied before its tick's input" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let w = b.world
+    let tape = Tape.new()
+    let there = phys.Vec3.new(2.0, 0.9, -7.0)
+    tape.push(Input { turn: 5 }, [Edit.PlaceWalker { walker: b.player, position: there, facing: 1.0 }])?
+    step(mut w, Game.none(), tape.at(0))?
+    // The turn of this tick's input is on top of the facing the edit gave. The other way round the edit would wipe it out.
+    assert w.walkers[0].facing.to_bits() == (1.0f32 + 5.0f32 * TURN_STEP).to_bits()
+    assert w.walkers[0].facing != 1.0
+    assert w.walkers[0].mover.pos.x == 2.0 && w.walkers[0].mover.pos.z == -7.0
+}
+
+/// Runs the room until its first ball sleeps, moves it into the air with one edit, and runs two seconds more.
+/// Gives whether the ball slept before the edit, whether it is awake after the edit's tick, and how high it is at the end.
+priv fn ball_moved_up(wake: bool) -> (bool, bool, f32) fails { BadTape, phys.Refusal, core.PoolFull, core.Stale, GameStopped } {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let w = b.world
+    // The first of the ten spheres. After ten seconds it lies still and sleeps.
+    let ball = b.moving[18]
+    let tape = Tape.new()
+    let slept = false
+    let woke = false
+    for t in 0..720u64 {
+        if t == 600 {
+            slept = !w.physics.is_awake(ball)?
+            tape.push(Input {}, [Edit.SetBodyPosition { body: ball, position: phys.Vec3.new(0.0, 6.0, 0.0), wake: wake }])?
+        } else {
+            tape.push(Input {}, [])?
+        }
+        step(mut w, Game.none(), tape.at(w.tick))?
+        if t == 600 { woke = w.physics.is_awake(ball)? }
+    }
+    (slept, woke, w.physics.position(ball)?.y)
+}
+
+test "a sleeping body moved by an edit hangs where it is put, asleep; moved by an edit that wakes it, it falls" {
+    // The edit as tapes before `wake` have it: bbox3d leaves a sleeper asleep, and the tape replays through that.
+    let (slept, woke, y) = ball_moved_up(false)?
+    assert slept && !woke && y == 6.0
+    // A hand that moves a thing: it is awake at once, and two seconds later it has come down on what is below it.
+    let (_, woken, fell) = ball_moved_up(true)?
+    assert woken && fell < 3.0
+    // Left out, `wake` is false: every edit written before it is the edit it was.
+    assert Edit.SetBodyPosition { body: phys.Body.none(), position: phys.Vec3 {} } == Edit.SetBodyPosition { body: phys.Body.none(), position: phys.Vec3 {}, wake: false }
+}
+
+/// A session as an agent drives it: every tick's input and edits go on the tape, and the world reads the tape.
+priv fn session(with_edits: bool, mut tape: Tape, mut hashes: Vec<u64>) fails { BadTape, Nan, phys.Refusal, core.PoolFull, core.Stale, GameStopped } {
+    let b = sim.testworld.build(true)?
+    let hands = tape_for(b, 240)?
+    let w = b.world
+    let none: Vec<Edit> = []
+    for t in 0..240u64 {
+        let edits: Vec<Edit> = []
+        if with_edits {
+            if t == 40 { edits.push(Edit.PushBody { body: b.moving[3], impulse: phys.Vec3.new(900.0, 400.0, -300.0) }) }
+            if t == 90 {
+                edits.push(Edit.SetBodyPosition { body: b.moving[20], position: phys.Vec3.new(-2.0, 5.0, 1.0) })
+                edits.push(Edit.PushBody { body: b.moving[20], impulse: phys.Vec3.new(0.0, 0.0, 40.0) })
+            }
+            if t == 150 { edits.push(Edit.PlaceWalker { walker: b.player, position: phys.Vec3.new(-5.0, 0.95, 5.0), facing: -2.0 }) }
+        }
+        tape.push(hands.at(t).input, if with_edits { edits } else { none })?
+        step(mut w, b.game, tape.at(w.tick))?
+        if w.tick % 20 == 0 { hashes.push(hash_now(mut w, b.game)?) }
+    }
+    sim.testworld.close(b.game)
+}
+
+test "a session an agent drove with edits replays from its tape to the same hashes" {
+    let tape = Tape.new()
+    let live: Vec<u64> = []
+    session(true, mut tape, mut live)?
+    assert tape.edit_count() == 4 && live.len() == 12
+    // The tape goes to a file and comes back, and a fresh world reads it.
+    let bytes = std.bytes.Bytes.new()
+    tape.encode(mut bytes)
+    let read = Tape.parse(bytes.view_of())?
+    let b = sim.testworld.build(true)?
+    let w = b.world
+    for i in 0..12u64 {
+        run_to(mut w, b.game, read, 20 * (i + 1))?
+        assert hash_now(mut w, b.game)? == live[i]
+    }
+    sim.testworld.close(b.game)
+    // The edits are in the state: the same hands without them give other hashes, from the first edit on.
+    let bare = Tape.new()
+    let without: Vec<u64> = []
+    session(false, mut bare, mut without)?
+    assert without[0] == live[0] && without[1] == live[1]
+    for i in 2..12u64 { assert without[i] != live[i] }
+}
+
+priv fn refused_edit(mut w: World, e: Edit) -> bool {
+    let done: Option<()> = try w.apply_edit(e)
+    done.is_none()
+}
+
+test "an edit that names nothing is refused, and so is a walker over the budget" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let w = b.world
+    assert refused_edit(mut w, Edit.PushBody { body: phys.Body.none(), impulse: phys.Vec3 {} })
+    assert refused_edit(mut w, Edit.PlaceWalker { walker: WalkerId { handle: core.Handle { index: 1, generation: 1 } }, position: phys.Vec3 {}, facing: 0.0 })
+    assert !refused_edit(mut w, Edit.PushBody { body: b.moving[0], impulse: phys.Vec3.new(1.0, 0.0, 0.0) })
+    for _ in 0..3 { let _ = w.add_walker(Walker {})? }
+    let full = try {
+        let _ = w.add_walker(Walker {})?
+        0u32
+    } catch { core.PoolFull { budget } => budget }
+    assert full == 4
+}
+
+// ---- the snapshot
+
+test "going back to a snapshot and running on gives the hashes of never having stopped" {
+    let b = sim.testworld.build(true)?
+    let tape = tape_for(b, 240)?
+    let w = b.world
+    run_to(mut w, b.game, tape, 120)?
+    let kept = Snapshot.new()
+    w.snapshot(b.game, mut kept)?
+    assert kept.tick() == 120 && !kept.is_empty()
+    let first: Vec<u64> = []
+    for i in 0..4u64 {
+        run_to(mut w, b.game, tape, 150 + 30 * i)?
+        first.push(hash_now(mut w, b.game)?)
+    }
+    assert sim.testworld.gusts(b.game) == 8
+    w.restore(b.game, kept)?
+    // Both halves are back: the host's tick and the game's counters, and the hash says so.
+    assert w.tick == 120 && w.frame.tick == 120
+    assert sim.testworld.gusts(b.game) == 4 && sim.testworld.game_ticks(b.game) == 120
+    assert hash_now(mut w, b.game)? == kept.hash()
+    for i in 0..4u64 {
+        run_to(mut w, b.game, tape, 150 + 30 * i)?
+        assert hash_now(mut w, b.game)? == first[i]
+    }
+    // The bytes of a snapshot are a snapshot again, here or on another machine.
+    let copy = Snapshot.from_bytes(kept.bytes())?
+    assert copy.hash() == kept.hash() && copy.tick() == 120
+    w.restore(b.game, copy)?
+    run_to(mut w, b.game, tape, 150)?
+    assert hash_now(mut w, b.game)? == first[0]
+    sim.testworld.close(b.game)
+}
+
+test "the chance generator is in the snapshot" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let w = b.world
+    let game = Game.none()
+    let _ = w.draw()
+    let kept = Snapshot.new()
+    w.snapshot(game, mut kept)?
+    let next = w.draw()
+    let after = w.draw()
+    assert next != 0 && after != next
+    w.restore(game, kept)?
+    assert w.draw() == next
+    assert w.draw() == after
+    // And it is in the hash: the same world one draw on is another state.
+    w.restore(game, kept)?
+    let _ = w.draw()
+    assert hash_now(mut w, game)? != kept.hash()
+}
+
+priv fn nan_of(mut w: World, game: Game, mut into: Snapshot) -> Option<Nan> fails { phys.Refusal } {
+    try {
+        w.snapshot(game, mut into)?
+        Option.None
+    } catch {
+        Nan { field, index } => Option.Some(Nan { field: field, index: index })
+        _ => ?
+    }
+}
+
+priv fn bad_restore(mut w: World, game: Game, s: Snapshot) -> Option<BadSnapshot> {
+    try {
+        w.restore(game, s)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+test "a NaN in a float of ours is refused by the name of its field, and nothing is hashed" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let w = b.world
+    let game = Game.none()
+    let _ = w.add_walker(Walker { mover: phys.Mover { pos: phys.Vec3.new(3.0, 0.95, -3.0) } })?
+    let into = Snapshot.new()
+    w.snapshot(game, mut into)?
+    assert !into.is_empty()
+    let zero: f32 = 0.0
+    w.walkers[1].mover.vel.y = zero / zero
+    assert nan_of(mut w, game, mut into)? == Option.Some(Nan { field: "walker.mover.vel.y", index: 1 })
+    // The snapshot that was there is gone: there is no hash of a state with a NaN in it.
+    assert into.is_empty()
+    assert bad_restore(mut w, game, into) == Option.Some(BadSnapshot.Empty)
+    w.walkers[1].mover.vel.y = 0.0
+    // Either chip's NaN, in any float.
+    w.walkers[0].facing = std.f32.from_bits(0xffc00000u32)
+    assert nan_of(mut w, game, mut into)? == Option.Some(Nan { field: "walker.facing", index: 0 })
+    w.walkers[0].facing = std.f32.from_bits(0x7fc00000u32)
+    assert nan_of(mut w, game, mut into)? == Option.Some(Nan { field: "walker.facing", index: 0 })
+    w.walkers[0].facing = 0.0
+    w.walkers[0].look = zero / zero
+    assert nan_of(mut w, game, mut into)? == Option.Some(Nan { field: "walker.look", index: 0 })
+    w.walkers[0].look = 0.0
+    w.walkers[0].mover.pos.x = zero / zero
+    assert nan_of(mut w, game, mut into)? == Option.Some(Nan { field: "walker.mover.pos.x", index: 0 })
+    w.walkers[0].mover.pos.x = 0.0
+    assert nan_of(mut w, game, mut into)? is .None
+    assert !into.is_empty()
+}
+
+test "a snapshot that is cut, renamed, torn or of another game is refused, and both halves are as they were" {
+    let b = sim.testworld.build(true)?
+    let tape = tape_for(b, 90)?
+    let w = b.world
+    run_to(mut w, b.game, tape, 60)?
+    let kept = Snapshot.new()
+    w.snapshot(b.game, mut kept)?
+    run_to(mut w, b.game, tape, 90)?
+    let now = hash_now(mut w, b.game)?
+    let ticks = sim.testworld.game_ticks(b.game)
+    let good = kept.bytes().to_vec()
+    assert (try Snapshot.from_bytes([1u8, 2, 3])).is_err()
+    let renamed = good.clone()
+    renamed[0] = 'X'
+    assert (try Snapshot.from_bytes(renamed)).is_err()
+    let cut = good.clone()
+    cut.truncate(cut.len() - 5)
+    assert (try Snapshot.from_bytes(cut)).is_err()
+    // One bit of the physics world's bytes: the shape is right, so it is a snapshot, and going back to it is refused.
+    let torn = good.clone()
+    torn[5000] = torn[5000] ^ 1
+    assert bad_restore(mut w, b.game, Snapshot.from_bytes(torn)?) == Option.Some(BadSnapshot.Broken)
+    // A NaN where a walker's float is.
+    let nan = good.clone()
+    nan.put_u32_le(41 + 8, 0x7fc00000u32)
+    assert bad_restore(mut w, b.game, Snapshot.from_bytes(nan)?) == Option.Some(BadSnapshot.Broken)
+    // A snapshot taken with no game has an empty game section, which the stand-in does not take for its own.
+    let alone = Snapshot.new()
+    w.snapshot(Game.none(), mut alone)?
+    assert bad_restore(mut w, b.game, alone) == Option.Some(BadSnapshot.GameRefused)
+    // After every refusal, also the one that came after the game's half had been given back, both halves are as they were.
+    assert sim.testworld.game_ticks(b.game) == ticks
+    assert hash_now(mut w, b.game)? == now
+    sim.testworld.close(b.game)
+}
+
+test "sim works with no game half at all" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let tape = tape_for(b, 200)?
+    let w = b.world
+    let game = Game.none()
+    let rewind = Rewind.new(60, 4)
+    rewind.note(mut w, game)?
+    let first: Vec<u64> = []
+    while w.tick < 200 {
+        step(mut w, game, tape.at(w.tick))?
+        rewind.note(mut w, game)?
+        first.push(hash_now(mut w, game)?)
+    }
+    rewind.seek(mut w, game, tape, 77)?
+    assert w.tick == 77 && hash_now(mut w, game)? == first[76]
+    // The game section is there and empty: the state is 16 bytes of lengths longer than its two parts.
+    let s = Snapshot.new()
+    w.snapshot(game, mut s)?
+    let state = std.bytes.Bytes.new()
+    w.physics.save_state(mut state)
+    assert s.bytes().len == 45 + 400 + 8 + state.len() + 8
+}
+
+// ---- a loose body on a walker
+
+/// A floor, a walker standing on it, and a crate of 300 kg a cubic metre let go above its head.
+priv fn crate_over_walker() -> (World, WalkerId, phys.Body) fails { phys.Refusal, core.PoolFull } {
+    let p = phys.World.new(phys.WorldDef {})?
+    let floor = p.add_body(phys.BodyDef { position: phys.Vec3.new(0.0, -0.5, 0.0), name: "floor" })?
+    let _ = p.add_box(floor, phys.Vec3.new(8.0, 0.5, 8.0), phys.Material {})?
+    let crate = p.add_body(phys.BodyDef { kind: .Dynamic, position: phys.Vec3.new(0.0, 3.0, 0.0), name: "crate" })?
+    let _ = p.add_box(crate, phys.Vec3.new(0.3, 0.3, 0.3), phys.Material { density: 300.0 })?
+    let w = World.new(move p, 1, 1)
+    let walker = w.add_walker(Walker { mover: phys.Mover { pos: phys.Vec3.new(0.0, 0.95, 0.0) } })?
+    (w, walker, crate)
+}
+
+test "a loose body that lands on a walker does not press it through the floor: the walker stands, and the body rests on it or beside it" {
+    let (w, walker, crate) = crate_over_walker()?
+    let quiet = Tape.new()
+    quiet.push(Input {}, [])?
+    let lowest: f32 = 10.0
+    // Where the crate's middle was, at its lowest and highest, in the last two seconds.
+    let crate_low: f32 = 10.0
+    let crate_high: f32 = -10.0
+    for i in 0..600u64 {
+        step(mut w, Game.none(), quiet.at(0))?
+        let y = w.walker(walker)?.mover.pos.y
+        if y < lowest { lowest = y }
+        if i >= 480 {
+            let cy = w.physics.position(crate)?.y
+            if cy < crate_low { crate_low = cy }
+            if cy > crate_high { crate_high = cy }
+        }
+    }
+    let at = w.walker(walker)?.mover.pos
+    let c = w.physics.position(crate)?
+    // Its feet are 0.9 m under its middle, and the floor's top is at 0: it stood, at every tick.
+    // (Before the rule that fixed things win it was 2.5 m under the floor by now.)
+    assert lowest > 0.88
+    assert at.y > 0.88 && at.y < 0.96
+    // The crate is at rest: on the walker's head, whose top is 1.8 m up, or on the floor beside it.
+    // It does not lie still to the millimetre: the walker is no body of bbox3d, so the crate
+    // falls a tick's worth and is put back. Its speed reads one tick of gravity, 0.17 m/s.
+    let v = w.physics.linear_velocity(crate)?
+    assert v.x * v.x + v.y * v.y + v.z * v.z < 0.04
+    assert crate_high - crate_low < 0.02
+    let aside = c.x * c.x + c.z * c.z
+    assert (c.y > 2.0 && c.y < 2.2 && aside < 0.16) || (c.y > 0.25 && c.y < 0.35 && aside > 0.36)
+}
+
+// ---- what carries a walker, and the numbers a game gives it
+
+/// A floor, and a kinematic platform 3 m square over it with a walker on it, 5 mm above its top.
+priv fn rider() -> (World, phys.Body) fails { phys.Refusal, core.PoolFull, core.Stale } {
+    let p = phys.World.new(phys.WorldDef {})?
+    let floor = p.add_body(phys.BodyDef { position: phys.Vec3.new(0.0, -0.5, 0.0) })?
+    let _ = p.add_box(floor, phys.Vec3.new(20.0, 0.5, 20.0), phys.Material {})?
+    let platform = p.add_body(phys.BodyDef { kind: .Kinematic, position: phys.Vec3.new(0.0, 1.0, 0.0) })?
+    let _ = p.add_box(platform, phys.Vec3.new(1.5, 0.1, 1.5), phys.Material {})?
+    let w = World.new(move p, 1, 2)
+    let id = w.add_walker(Walker { mover: phys.Mover { pos: phys.Vec3.new(0.4, 2.005, 0.0) } })?
+    w.set_player(id)?
+    (w, platform)
+}
+
+/// A tick in which the game takes the platform on by a hundredth of a radian about y, 2 cm up and 3 cm along x.
+priv fn ride(mut w: World, platform: phys.Body, record: Record) fails { phys.Refusal, core.Stale, GameStopped } {
+    step_with(mut w, record) { mut world =>
+        let n = world.tick.to_f32()
+        let there = phys.Vec3.new(0.03 * n, 1.0 + 0.02 * n, 0.0)
+        let sent = try world.physics.set_target(platform, there, phys.Quat.about(phys.Vec3.new(0.0, 1.0, 0.0), 0.01 * n), DT)
+        if sent is .Ok(_) { 0 } else { 1 }
+    }?
+}
+
+test "a walker's feet are on the platform that carries it at the end of every tick, it is turned with it, and it jumps off with its speed" {
+    let (w, platform) = rider()?
+    let quiet = Tape.new()
+    quiet.push(Input {}, [])?
+    quiet.push(Input { buttons: BUTTON_JUMP }, [])?
+    for i in 0..200 {
+        ride(mut w, platform, quiet.at(0))?
+        if i < 3 { continue }
+        let gap = w.walkers[0].mover.pos.y - 0.9 - (w.physics.position(platform)?.y + 0.1)
+        assert w.walkers[0].mover.on_ground && gap < 0.001 && gap > -0.001
+        // And so in the frame value, which is what is shown.
+        assert w.frame.walkers[0].position == w.walkers[0].mover.pos
+    }
+    // 200 ticks at a hundredth, less the one or two before it had landed.
+    let turned = w.walkers[0].facing
+    assert turned > 1.96 && turned < 2.0
+    ride(mut w, platform, quiet.at(1))?
+    let v = w.walkers[0].mover.vel
+    // The jump, and the platform's 1.2 m/s, less one tick of its fall.
+    assert w.frame.jumps == 1 && v.y > 6.5 && v.y < 6.56
+    // Along x the platform goes at 1.8 m/s, and turning takes the walker with it by up to 0.3 more.
+    assert v.x > 1.4 && v.x < 2.2
+}
+
+test "a walker's numbers are its own and are part of the state: with others it walks another way, the hash differs, and going back brings them back" {
+    let (w, _) = rider()?
+    let go = Tape.new()
+    for _ in 0..60 { go.push(Input { move_y: 127 }, [])? }
+    let none = Game.none()
+    let start = Snapshot.new()
+    w.snapshot(none, mut start)?
+    run_to(mut w, none, go, 60)?
+    let usual = w.walkers[0].mover.pos.z
+    let usual_hash = hash_now(mut w, none)?
+    w.restore(none, start)?
+    w.walkers[0].def.speed = 2.5
+    // At once, before a tick is run: a replay with other numbers is another state from the tick they changed.
+    assert hash_now(mut w, none)? != start.hash()
+    let slower = Snapshot.new()
+    w.snapshot(none, mut slower)?
+    run_to(mut w, none, go, 60)?
+    let half = w.walkers[0].mover.pos.z
+    assert usual > 1.45 && half < 0.6 * usual && half > 0.4 * usual
+    w.restore(none, slower)?
+    assert w.walkers[0].def == WalkerDef { speed: 2.5 }
+    w.restore(none, start)?
+    assert w.walkers[0].def == WalkerDef {}
+    run_to(mut w, none, go, 60)?
+    assert hash_now(mut w, none)? == usual_hash
+    // Every number of it is in the bytes: change one, and they are others.
+    let changed: [WalkerDef; 16] = [
+        WalkerDef { gait: phys.Gait { step_up: 0.1 } }, WalkerDef { gait: phys.Gait { step_down: 0.1 } }, WalkerDef { gait: phys.Gait { slope: 0.1 } },
+        WalkerDef { gait: phys.Gait { perch: 0.1 } }, WalkerDef { gait: phys.Gait { slide_friction: 0.1 } }, WalkerDef { gait: phys.Gait { gravity: 0.1 } },
+        WalkerDef { gait: phys.Gait { mass: 0.1 } }, WalkerDef { gait: phys.Gait { steps_on_loose: true } }, WalkerDef { gait: phys.Gait { keeps_ground_velocity: false } },
+        WalkerDef { gait: phys.Gait { stops_at: 1 } }, WalkerDef { speed: 0.1 }, WalkerDef { ground_accel: 0.1 }, WalkerDef { air_accel: 0.1 },
+        WalkerDef { friction: 0.1 }, WalkerDef { stop_speed: 0.1 }, WalkerDef { jump_speed: 0.1 },
+    ]
+    for def in changed {
+        w.walkers[0].def = def
+        let s = Snapshot.new()
+        w.snapshot(none, mut s)?
+        assert s.hash() != usual_hash
+        w.walkers[0].def = WalkerDef {}
+        w.restore(none, s)?
+        assert w.walkers[0].def == def
+    }
+}
+
+test "a stick that is hardly pushed still moves a walker, and a walker that is let go comes to a full stop" {
+    let (w, _) = rider()?
+    let hands = Tape.new()
+    hands.push(Input { move_x: 5 }, [])?
+    hands.push(Input {}, [])?
+    // A twenty-fifth of 5 m/s.
+    for _ in 0..120 { step(mut w, Game.none(), hands.at(0))? }
+    let v = w.walkers[0].mover.vel
+    assert v.x > 0.19 && v.x < 0.2
+    for _ in 0..10 { step(mut w, Game.none(), hands.at(1))? }
+    assert w.walkers[0].mover.vel.x == 0.0
+}
+
+// ---- a game half that no `Game` holds: closures
+
+/// One tick of a game half that is one number in the caller's hands: it counts what it draws
+/// of the world's chance, and cannot go on once it has counted to `stop_at`.
+priv fn count_step(mut w: World, mut count: u64, record: Record, stop_at: u64) fails { phys.Refusal, core.Stale, GameStopped } {
+    step_with(mut w, record) { mut world =>
+        count += 1 + world.draw() % 3
+        if count >= stop_at { 7 } else { 0 }
+    }?
+}
+
+/// The tick and the code that a phase which cannot go on stopped a tick with.
+priv fn count_stopped(mut w: World, mut count: u64, record: Record) -> (u64, u32) fails { phys.Refusal, core.Stale } {
+    try {
+        count_step(mut w, mut count, record, 0)?
+        (0u64, 0u32)
+    } catch {
+        GameStopped { tick, code } => (tick, code)
+        _ => ?
+    }
+}
+
+priv fn count_hash(mut w: World, count: u64) -> u64 fails { Nan, phys.Refusal } {
+    let s = Snapshot.new()
+    w.snapshot_with(mut s) { mut out => out.push_u64_le(count) }?
+    s.hash()
+}
+
+priv fn count_note(mut r: Rewind, mut w: World, count: u64) fails { Nan, phys.Refusal } {
+    r.note_with(mut w) { mut out => out.push_u64_le(count) }?
+}
+
+/// Why a restore was refused, or none. The game takes 8 bytes and no others.
+priv fn count_back(mut w: World, mut count: u64, s: Snapshot) -> Option<BadSnapshot> {
+    let held = count
+    try {
+        w.restore_with(s, { mut out => out.push_u64_le(held) }) { data =>
+            if data.len == 8 { count = std.bytes.load_u64_le(data, 0) }
+            data.len == 8
+        }?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+priv fn count_seek(mut r: Rewind, mut w: World, mut count: u64, tape: Tape, tick: u64) fails { OutOfRange, BadSnapshot, Nan, phys.Refusal, core.Stale, GameStopped } {
+    // Three closures cannot all hold `count`: the replay's ticks are run here, as a host does.
+    if tick < w.tick {
+        let from = tick - tick % 60
+        let held = count
+        let got = held
+        r.seek_with(mut w, tape, from, { _when, mut _world => 0 }, { mut out => out.push_u64_le(held) }) { data =>
+            if data.len == 8 { got = std.bytes.load_u64_le(data, 0) }
+            data.len == 8
+        }?
+        count = got
+    }
+    while w.tick < tick {
+        count_step(mut w, mut count, tape.at(w.tick), 1u64 << 60)?
+        count_note(mut r, mut w, count)?
+    }
+}
+
+test "a game half given as closures is stepped, stopped, snapshotted, refused, given back and rewound as a Game's is" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let tape = tape_for(b, 200)?
+    let w = b.world
+    let never = 1u64 << 60
+    let count: u64 = 0
+    let rewind = Rewind.new(60, 4)
+    count_note(mut rewind, mut w, count)?
+    let first: Vec<u64> = []
+    let counts: Vec<u64> = []
+    while w.tick < 200 {
+        let record = tape.at(w.tick)
+        count_step(mut w, mut count, record, never)?
+        count_note(mut rewind, mut w, count)?
+        first.push(count_hash(mut w, count)?)
+        counts.push(count)
+    }
+    // The phase ran once a tick, and drew of the world's chance: the game's half is in the hash.
+    assert count >= 200 && count != 200 && count_hash(mut w, count)? != count_hash(mut w, count + 1)?
+    // A snapshot, a restore that the game refuses, and one it takes.
+    let kept = Snapshot.new()
+    w.snapshot_with(mut kept) { mut out => out.push_u64_le(count) }?
+    let other = Snapshot.new()
+    w.snapshot_with(mut other) { mut out => out.push_u32_le(1) }?
+    let at_200 = count
+    count_step(mut w, mut count, tape.at(0), never)?
+    assert count_back(mut w, mut count, other) == Option.Some(BadSnapshot.GameRefused)
+    assert w.tick == 201 && count != at_200
+    assert count_back(mut w, mut count, kept) == Option.None
+    assert w.tick == 200 && count == at_200 && count_hash(mut w, count)? == first[199]
+    // Back by the ring, and forward again.
+    count_seek(mut rewind, mut w, mut count, tape, 77)?
+    assert w.tick == 77 && count == counts[76] && count_hash(mut w, count)? == first[76]
+    count_seek(mut rewind, mut w, mut count, tape, 200)?
+    assert count == at_200 && count_hash(mut w, count)? == first[199]
+    // A phase that cannot go on stops the tick with its code, after input and before physics.
+    assert count_stopped(mut w, mut count, tape.at(0))? == (201u64, 7u32) && w.frame.tick == 200
+}
+
+// ---- rewind
+
+/// The tick that a seek said was out of range. A seek that went, or failed another way, gives none.
+priv fn out_of_range(mut r: Rewind, mut w: World, game: Game, tape: Tape, tick: u64) -> Option<u64> fails { BadSnapshot, Nan, phys.Refusal, core.Stale, GameStopped } {
+    try {
+        r.seek(mut w, game, tape, tick)?
+        Option.None
+    } catch {
+        OutOfRange { tick: refused } => Option.Some(refused)
+        _ => ?
+    }
+}
+
+test "going back to tick T and replaying gives the hash first seen at T, in both halves" {
+    let b = sim.testworld.build(true)?
+    let tape = tape_for(b, 400)?
+    let w = b.world
+    let rewind = Rewind.new(60, 8)
+    rewind.note(mut w, b.game)?
+    // The hash first seen after every tick. first[t - 1] is of tick t.
+    let first: Vec<u64> = []
+    while w.tick < 400 {
+        step(mut w, b.game, tape.at(w.tick))?
+        rewind.note(mut w, b.game)?
+        first.push(hash_now(mut w, b.game)?)
+    }
+    assert rewind.oldest() == Option.Some(0) && rewind.has(360) && !rewind.has(361)
+    // A tick between two snapshots, one that is a snapshot, the one after it, the one before the next, and the first.
+    for t in [245u64, 360, 361, 299, 1] {
+        rewind.seek(mut w, b.game, tape, t)?
+        assert w.tick == t
+        // The hash covers both halves, so it is what tells of a half that was not given back.
+        assert hash_now(mut w, b.game)? == first[t - 1]
+        assert sim.testworld.game_ticks(b.game) == t
+    }
+    // Ahead of the world: replayed on, to the same hashes, and the snapshots on the way are taken again.
+    rewind.seek(mut w, b.game, tape, 400)?
+    assert hash_now(mut w, b.game)? == first[399]
+    assert rewind.has(60) && rewind.has(360)
+    // Going back forgets the snapshots of later ticks: the world may go another way.
+    rewind.seek(mut w, b.game, tape, 130)?
+    assert rewind.has(120) && !rewind.has(180)
+    assert out_of_range(mut rewind, mut w, b.game, tape, 401)? == Option.Some(401)
+    sim.testworld.close(b.game)
+}
+
+test "a rewind says which ticks it holds, oldest first, wherever they are in its ring" {
+    let b = sim.testworld.build(true)?
+    sim.testworld.close(b.game)
+    let w = b.world
+    let game = Game.none()
+    let rewind = Rewind.new(10, 3)
+    assert rewind.ticks().is_empty() && rewind.from(5) == Option.None && rewind.hash_of(0) == Option.None
+    // A snapshot is of the world as it is: the tick is a number in it.
+    let seen: Vec<u64> = []
+    for t in [0u64, 10, 20, 30, 40] {
+        w.tick = t
+        rewind.note(mut w, game)?
+        seen.push(hash_now(mut w, game)?)
+    }
+    // Three are kept. In the ring they lie as 30, 40, 20.
+    assert rewind.ticks() == [20u64, 30, 40]
+    assert rewind.hash_of(20) == Option.Some(seen[2]) && rewind.hash_of(30) == Option.Some(seen[3]) && rewind.hash_of(40) == Option.Some(seen[4])
+    assert rewind.hash_of(10) == Option.None && rewind.from(19) == Option.None && rewind.from(39) == Option.Some(30)
+}
+
+test "a tick older than the oldest snapshot is out of range, and the world stays" {
+    let b = sim.testworld.build(true)?
+    let tape = tape_for(b, 200)?
+    let w = b.world
+    let rewind = Rewind.new(60, 2)
+    rewind.note(mut w, b.game)?
+    while w.tick < 200 {
+        step(mut w, b.game, tape.at(w.tick))?
+        rewind.note(mut w, b.game)?
+    }
+    // Two are kept: those of ticks 120 and 180.
+    assert rewind.oldest() == Option.Some(120) && !rewind.has(60)
+    // It says so itself, and what a seek would start from, before any seek is tried.
+    assert rewind.ticks() == [120u64, 180] && rewind.every() == 60
+    assert rewind.from(119) == Option.None && rewind.from(120) == Option.Some(120) && rewind.from(179) == Option.Some(120) && rewind.from(200) == Option.Some(180)
+    assert rewind.hash_of(60) == Option.None && rewind.hash_of(150) == Option.None
+    let now = hash_now(mut w, b.game)?
+    assert rewind.hash_of(180) != rewind.hash_of(120)
+    assert out_of_range(mut rewind, mut w, b.game, tape, 119)? == Option.Some(119)
+    assert w.tick == 200 && hash_now(mut w, b.game)? == now
+    rewind.seek(mut w, b.game, tape, 120)?
+    assert w.tick == 120
+    // The hash it gave for a tick is the hash of both halves at that tick.
+    assert rewind.hash_of(120) == Option.Some(hash_now(mut w, b.game)?)
+    assert rewind.ticks() == [120u64]
+    sim.testworld.close(b.game)
+}
+
+// ---- whether a steady tick asks for memory
+
+@tag("slow")
+@timeout(ms: 600000)
+test "over the steady part of the tape our phases ask for no memory, and bbox3d for no more than its stated number" {
+    let b = sim.testworld.build(true)?
+    let tape = tape_for(b, sim.testworld.TAPE_TICKS)?
+    let w = b.world
+    run_to(mut w, b.game, tape, sim.testworld.WARM_TICKS)?
+    // Returns only if every budget held: see `sim.testworld.steady_with_sleep` for each of them.
+    sim.testworld.steady_with_sleep(mut w, b.game, tape, sim.testworld.TAPE_TICKS)?
+    assert w.tick == 10000 && sim.testworld.gusts(b.game) == 333
+    sim.testworld.close(b.game)
+}
+
+test "with a game half and with none, our phases ask for no memory in ticks 601 to 900" {
+    let b = sim.testworld.build(true)?
+    let tape = tape_for(b, 900)?
+    let w = b.world
+    run_to(mut w, b.game, tape, sim.testworld.WARM_TICKS)?
+    sim.testworld.steady_our_phases(mut w, b.game, tape, 750)?
+    sim.testworld.steady_our_phases(mut w, Game.none(), tape, 900)?
+    assert w.tick == 900
+    sim.testworld.close(b.game)
+}

@@ -1,0 +1,259 @@
+/// A world as bytes, and back.
+///
+/// `save_state` is what rewind keeps: bbox3d's own snapshot behind a header of ours. The header has
+/// two hashes. One is of bbox3d's bytes, because bbox3d checks the shape of what it reads and not
+/// its numbers: it took a snapshot with a hundred bytes overwritten in four places of five that we
+/// tried, and one of those worlds had a NaN in a body one step later (README.md). With the hash,
+/// bytes that were changed are refused before bbox3d reads them.
+///
+/// The other is of **what the shapes are made of**. The state names a hull or a mesh by its number
+/// in the world's geometry table and does not hold it, so it can only be loaded by a world whose
+/// table begins with the same entries: the same world, one built by the same calls, one that was
+/// told (`know_shapes_of`), or one made by `World.from_whole`. Any other refuses it with
+/// `OtherShapes`. Balls and capsules are in the state itself. `save_whole` holds the table too,
+/// for another process or another day.
+///
+/// A world that goes back to a state is the one that was saved, to the last bit of all that
+/// follows, and its handles are those of then: bbox3d keeps its ids, and a handle is an id. That
+/// holds for shapes made after it too: what the table got since is dropped, and shapes get their
+/// numbers at fixed moments (`list_shapes`), not when somebody saves. So a world that went back and
+/// one that was never there have the same bytes.
+/// `phys` keeps no state of its own beside bbox3d's.
+namespace phys
+
+/// Why some bytes are not a world's state.
+@derive(Copy, Eq, Show)
+pub enum BadState {
+    /// They do not begin as a state of this package does.
+    NotAState,
+    /// They are of another version of this layout, or of bbox3d's.
+    OtherVersion,
+    /// They end too soon, or say something that cannot be.
+    Broken,
+    /// They are of a world whose shapes are made of other things than this one's.
+    OtherShapes,
+}
+
+/// `DUNPHYS` and the version of this layout. Change the digit when the layout changes.
+priv const STATE_MAGIC: [u8; 8] = b"DUNPHYS2"
+priv const WHOLE_MAGIC: [u8; 8] = b"DUNPHYW1"
+/// The magic, the length of bbox3d's image, its hash, how many entries of the geometry table are the world's, and their hash.
+priv const STATE_HEADER: u64 = 36
+/// The magic, the world's number, the length of the geometry table, and its hash.
+priv const WHOLE_HEADER: u64 = 28
+
+priv fn bad(e: bbox3d.RecordingError) -> BadState {
+    match e {
+        .NotARecording => .NotAState,
+        .OtherVersion => .OtherVersion,
+        .Broken => .Broken,
+        .OtherId => .Broken,
+    }
+}
+
+/// What a world's shapes are made of, so far: how many hulls and meshes its table has, and a hash of all of them in their order.
+@derive(Copy, Eq, Show)
+pub struct Shapes { pub count: u32 = 0, pub hash: u64 = 0 }
+
+/// Writes what new shapes are made of into the world's table, if there are any. `step` does it
+/// before it steps and `remove_body` before it removes; call it at the end of a tick in which shapes
+/// may have been made after the step. If nothing is new it does nothing and asks for no memory;
+/// otherwise it costs as much as a `save_state`: that is the only way bbox3d has to fill a table.
+///
+/// A shape gets its number here. So between two ticks' ends make shapes in the tick, not beside it:
+/// one made beside it gets its number at the next save or step, whichever is first.
+pub fn World.list_shapes(mut w: World) {
+    if !w.unlisted { return }
+    let dropped = std.bytes.Bytes.new()
+    write_image(mut w, mut dropped)
+}
+
+/// Appends bbox3d's snapshot. That puts every shape's stuff into the table.
+priv fn write_image(mut w: World, mut out: std.bytes.Bytes) {
+    w.inner.save_state(mut w.geometry, mut out)
+    know_table(mut w)
+    for i in 0..w.boxes.len() { w.boxes[i].listed = true }
+    w.unlisted = false
+}
+
+/// Hashes the entries of the table that are not hashed yet.
+priv fn know_table(mut w: World) {
+    if w.known.len() == w.geometry.len() { return }
+    let table = std.bytes.Bytes.new()
+    w.geometry.write_bytes(mut table)
+    let at: u64 = 4
+    for i in 0..w.geometry.len() {
+        let end = entry_end(table.view_of(), at)
+        if i >= w.known.len() {
+            let before = if i == 0 { 0u64 } else { w.known[i - 1] }
+            w.known.push(std.hash.xxh64(table.view_of()[at..end], before))
+        }
+        at = end
+    }
+}
+
+/// Where the entry of a written table that begins at `at` ends: its kind is a byte, then comes its length, then it.
+priv fn entry_end(table: [u8], at: u64) -> u64 { at + 5 + std.bytes.load_u32_le(table, at + 1).to_u64() }
+
+/// What the world's shapes are made of.
+pub fn World.shapes(mut w: World) -> Shapes {
+    w.list_shapes()
+    Shapes { count: w.known.len().to_u32(), hash: if w.known.len() == 0 { 0 } else { w.known[w.known.len() - 1] } }
+}
+
+/// Whether the world's shapes are made of these to begin with, in this order. It may have got others since.
+pub fn World.has_shapes(mut w: World, s: Shapes) -> bool {
+    w.list_shapes()
+    if s.count == 0 { return s.hash == 0 }
+    s.count.to_u64() <= w.known.len() && w.known[s.count.to_u64() - 1] == s.hash
+}
+
+/// Lets a world load the states of `other`, whatever `other` has made since the two were built: a
+/// copy to try something in is told this before it is given a state. Load a state right after.
+pub fn World.know_shapes_of(mut w: World, mut other: World) {
+    let table = std.bytes.Bytes.new()
+    other.save_shapes(mut table)
+    // It was written by the line above, so it is a table.
+    let _ = try w.load_shapes(table.view_of())
+}
+
+/// Appends what the world's shapes are made of, for a copy in another process: `load_shapes` there,
+/// and then a state.
+pub fn World.save_shapes(mut w: World, mut out: std.bytes.Bytes) {
+    w.list_shapes()
+    w.geometry.write_bytes(mut out)
+}
+
+/// `know_shapes_of` a world in another process, from what `save_shapes` wrote there. If it fails nothing has changed.
+pub fn World.load_shapes(mut w: World, data: [u8]) fails { BadState } {
+    w.geometry = try { bbox3d.GeometryTable.from_bytes(data)? } catch { e => fail bad(e) }
+    w.known.clear()
+    know_table(mut w)
+    w.boxes.clear()
+    w.unlisted = true
+}
+
+/// The first `count` entries of the world's table, as a table.
+priv fn table_up_to(w: World, count: u32) -> bbox3d.GeometryTable fails { BadState } {
+    let table = std.bytes.Bytes.new()
+    w.geometry.write_bytes(mut table)
+    let end: u64 = 4
+    for _ in 0..count { end = entry_end(table.view_of(), end) }
+    table.put_u32_le(0, count)
+    try { bbox3d.GeometryTable.from_bytes(table.view_of()[..end])? } catch { e => fail bad(e) }
+}
+
+/// Appends the world as it is between two steps. bbox3d asks for memory about 30 times while it
+/// writes one; this is for between ticks, not for inside one.
+pub fn World.save_state(mut w: World, mut out: std.bytes.Bytes) {
+    out.push_bytes(STATE_MAGIC)
+    let length_at = out.len()
+    for _ in 0..STATE_HEADER - 8 { out.push_byte(0) }
+    let image_at = out.len()
+    write_image(mut w, mut out)
+    let shapes = w.shapes()
+    out.put_u32_le(length_at + 16, shapes.count)
+    out.put_u64_le(length_at + 20, shapes.hash)
+    out.put_u64_le(length_at, out.len() - image_at)
+    out.put_u64_le(length_at + 8, std.hash.xxh64(out.view_range(image_at, out.len()), 0))
+}
+
+/// Makes the world the one that `save_state` wrote, whatever is in it now. If it fails nothing has changed.
+///
+/// A world built by the same calls as the one that saved, in another process too, can load that
+/// state. One whose shapes are made of other things refuses it: `OtherShapes`. What the table got
+/// after the state was saved is dropped, so a state of later than that is refused from then on
+/// if it has such shapes: replay to it, or `know_shapes_of` a world that has them.
+pub fn World.load_state(mut w: World, data: [u8]) fails { BadState } {
+    if data.len < STATE_HEADER { fail .NotAState }
+    for i in 0..7u64 { if data[i] != STATE_MAGIC[i] { fail .NotAState } }
+    if data[7] != STATE_MAGIC[7] { fail .OtherVersion }
+    if data.len - STATE_HEADER != std.bytes.load_u64_le(data, 8) { fail .Broken }
+    if std.hash.xxh64(data[STATE_HEADER..], 0) != std.bytes.load_u64_le(data, 16) { fail .Broken }
+    let shapes = Shapes { count: std.bytes.load_u32_le(data, 24), hash: std.bytes.load_u64_le(data, 28) }
+    if !w.has_shapes(shapes) { fail .OtherShapes }
+    if shapes.count.to_u64() == w.known.len() {
+        try { w.inner.load_state(mut w.geometry, data[STATE_HEADER..])? } catch { e => fail bad(e) }
+    } else {
+        let then = table_up_to(w, shapes.count)?
+        try { w.inner.load_state(mut then, data[STATE_HEADER..])? } catch { e => fail bad(e) }
+        w.geometry = move then
+        w.known.truncate(shapes.count.to_u64())
+        w.boxes.clear()
+    }
+    w.unlisted = false
+    list_bodies(mut w)
+    w.clear_events()
+}
+
+/// Appends everything another process needs to have this world: what its shapes are made of, and its state.
+pub fn World.save_whole(mut w: World, mut out: std.bytes.Bytes) {
+    // The state goes first into a list of its own: writing it is what fills the table.
+    let state = std.bytes.Bytes.new()
+    w.save_state(mut state)
+    out.push_bytes(WHOLE_MAGIC)
+    out.push_u32_le(w.number.to_u32())
+    let length_at = out.len()
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    let table_at = out.len()
+    w.geometry.write_bytes(mut out)
+    out.put_u64_le(length_at, out.len() - table_at)
+    out.put_u64_le(length_at + 8, std.hash.xxh64(out.view_range(table_at, out.len()), 0))
+    out.push_bytes(state.view_of())
+}
+
+/// The world that `save_whole` wrote.
+pub fn World.from_whole(data: [u8]) -> World fails { BadState } {
+    if data.len < WHOLE_HEADER { fail .NotAState }
+    for i in 0..7u64 { if data[i] != WHOLE_MAGIC[i] { fail .NotAState } }
+    if data[7] != WHOLE_MAGIC[7] { fail .OtherVersion }
+    let number = std.bytes.load_u32_le(data, 8)
+    if number > MAX_WORLD_NUMBER.to_u32() { fail .Broken }
+    let table_len = std.bytes.load_u64_le(data, 12)
+    if table_len > data.len - WHOLE_HEADER { fail .Broken }
+    let table = data[WHOLE_HEADER..WHOLE_HEADER + table_len]
+    if std.hash.xxh64(table, 0) != std.bytes.load_u64_le(data, 20) { fail .Broken }
+    let geometry = try { bbox3d.GeometryTable.from_bytes(table)? } catch { e => fail bad(e) }
+    let w = try { World.new(WorldDef { number: number.to_u16() })? } catch { _ => fail BadState.Broken }
+    w.geometry = move geometry
+    know_table(mut w)
+    w.load_state(data[WHOLE_HEADER + table_len..])?
+    w
+}
+
+/// Which float of a body is not a number.
+@derive(Eq, Show)
+pub struct NanAt {
+    pub body: Body
+    /// The body's place in `World.bodies`.
+    pub index: u64
+    /// Such as `linear_velocity.y`.
+    pub field: str
+}
+
+priv fn first_nan(v: [f32], names: [str]) -> Option<str> {
+    for i in 0..v.len { if core.maths.is_nan(v[i]) { return .Some(names[i].clone()) } }
+    .None
+}
+
+/// The first float that is not a number among every body's position, rotation and two velocities.
+///
+/// This is what can be checked of bbox3d's state from outside: thirteen floats a body, read through
+/// its own calls. What its snapshot also holds and this does not read: contact points and their
+/// impulses, joint impulses and axes, the boxes of the broad phase, sleep timers. bbox3d refuses a
+/// number that is not finite at every call that takes one, so a NaN can only be made by its solver.
+pub fn World.find_nan(w: World) -> Option<NanAt> fails { Refusal } {
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        let p = w.position(b)?
+        if first_nan([p.x, p.y, p.z], ["position.x", "position.y", "position.z"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
+        let q = w.rotation(b)?
+        if first_nan([q.x, q.y, q.z, q.w], ["rotation.x", "rotation.y", "rotation.z", "rotation.w"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
+        let v = w.linear_velocity(b)?
+        if first_nan([v.x, v.y, v.z], ["linear_velocity.x", "linear_velocity.y", "linear_velocity.z"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
+        let a = w.angular_velocity(b)?
+        if first_nan([a.x, a.y, a.z], ["angular_velocity.x", "angular_velocity.y", "angular_velocity.z"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
+    }
+    .None
+}

@@ -1,0 +1,232 @@
+/// Tests of the MCP server. The commands here are test boxes that carry the names of the
+/// curated tools; the real ones live in the program and are tested there.
+namespace mcpd_tests
+
+/// TEST BOX. Stands in for a service that changes what is kept.
+pub service Box { fn poke() -> u64; }
+pub layer Box.TestBox: Box { fn poke() -> u64 { 7 } }
+
+/// TEST BOX. Stands in for the guide.
+@derive(cmd.Command)
+@cmd.Command(name: "guide", area: .Know, when: "a test needs a tool called guide", when_not: "you want the real guide", example: "guide")
+pub struct GuideBox {
+    /// The page.
+    topic: str = "start",
+}
+
+@derive(cmd.Run)
+pub fn guide_box(a: GuideBox) -> cmd.Done { cmd.Done.new(cmd.Unchecked.of("TEST BOX")).with_result("the page ${a.topic}") }
+
+/// TEST BOX. Stands in for describe.
+@derive(cmd.Command)
+@cmd.Command(name: "describe", area: .Know, when: "a test needs a tool called describe", when_not: "you want the real one", example: "describe")
+pub struct DescribeBox {
+    /// The command.
+    command: Option<str>,
+}
+
+@derive(cmd.Run)
+pub fn describe_box(a: DescribeBox) -> cmd.Done { cmd.Done.new(cmd.Unchecked.of("TEST BOX")) }
+
+/// TEST BOX. Stands in for status.
+@derive(cmd.Command)
+@cmd.Command(name: "status", area: .Know, when: "a test needs a tool called status", when_not: "you want the real one", example: "status")
+pub struct StatusBox {}
+
+@derive(cmd.Run)
+pub fn status_box(a: StatusBox) -> cmd.Done { cmd.Done.new(cmd.Unchecked.of("TEST BOX")) }
+
+/// TEST BOX. Stands in for call.
+@derive(cmd.Command)
+@cmd.Command(name: "call", area: .Know, when: "a test needs a tool called call", when_not: "you want the real one", example: "call poke")
+pub struct CallBox {
+    /// The command to run.
+    @cmd.Command(positional: true)
+    name: str,
+    /// Its arguments.
+    args: str = "{}",
+}
+
+@derive(cmd.Run)
+pub fn call_box(a: CallBox) -> cmd.Done { cmd.Done.new(cmd.Unchecked.of("TEST BOX")) }
+
+/// TEST BOX. A command that writes and cannot be taken back; it is not curated.
+@derive(cmd.Command)
+@cmd.Command(area: .Change, undo: .Irreversible, when: "a test needs a command that is no tool of its own", when_not: "ever, otherwise", example: "poke --times 2")
+pub struct Poke {
+    /// How often.
+    times: u8 = 1,
+}
+
+@derive(cmd.Run)
+pub fn poke(a: Poke) -> cmd.Done needs { Box } { cmd.Done.new(cmd.Unchecked.of("TEST BOX")).with_change("box", 0, Box.poke()) }
+
+pub fn commands(mut t: cmd.Turn) needs { Box } {
+    Run_for_guide_box(mut t)
+    Run_for_describe_box(mut t)
+    Run_for_status_box(mut t)
+    Run_for_call_box(mut t)
+    Run_for_poke(mut t)
+    mcpd.Run_for_mcp_mode(mut t)
+}
+
+/// The same without `status`: a curated name with no command behind it.
+pub fn commands_short(mut t: cmd.Turn) needs { Box } {
+    Run_for_guide_box(mut t)
+    Run_for_describe_box(mut t)
+    Run_for_call_box(mut t)
+}
+
+pub fn registry() -> cmd.Registry needs { Box } {
+    let t = cmd.Turn.listing()
+    commands(mut t)
+    cmd.Turn.registry(move t, "duniya")
+}
+
+pub fn reaches() -> Vec<cmd.Reach> { [cmd.Reach { service: "mcpd_tests.Box", effect: .Writes }] }
+
+test "every tool offered is a curated command, exactly as the registry generates it" {
+    provide { Box.TestBox } {
+        let r = registry()
+        assert r.faults() == []
+        let offered = mcpd.offered(r, reaches(), mcpd.curated())?
+        assert [t.name.clone() for t in offered] == mcpd.curated()
+        // A program names what it offers beyond those, and gets them in the order it names them.
+        let more = mcpd.offered(r, reaches(), ["call", "poke", "guide"])?
+        assert [t.name.clone() for t in more] == ["call", "poke", "guide"]
+        let generated = mcpd.generated(r, reaches())?
+        assert generated.len() == r.names().len()
+        for t in offered {
+            let found = false
+            for g in generated {
+                if g.name == t.name {
+                    assert g == t
+                    found = true
+                }
+            }
+            assert found
+            // The schema is the registry's own text for that command, to the byte, and the
+            // description is made of the definition's own sentences.
+            assert t.schema == r.schema(t.name)?
+            let spec = r.spec(t.name)?
+            assert t.description == "${spec.does} Use when ${spec.when}. Not when ${spec.when_not}."
+        }
+    }
+}
+
+test "the catalog a client is sent holds what the registry generated, and the hints follow the needs row" {
+    provide { Box.TestBox } {
+        let r = registry()
+        let offered = mcpd.offered(r, reaches(), mcpd.curated())?
+        let catalog = mcpd.catalog(offered)?
+        assert mcpd.shown(catalog) == offered
+        for t in offered { assert t.read_only && !t.destructive }
+        // A command that writes and cannot be taken back is hinted so, if it is ever offered.
+        for g in mcpd.generated(r, reaches())? {
+            if g.name == "poke" { assert !g.read_only && g.destructive && !g.idempotent }
+        }
+    }
+}
+
+test "a curated name with no command behind it is refused, not skipped" {
+    provide { Box.TestBox } {
+        let t = cmd.Turn.listing()
+        commands_short(mut t)
+        let r = cmd.Turn.registry(move t, "duniya")
+        let got = try mcpd.offered(r, reaches(), mcpd.curated())
+        assert got is .Err(_)
+        if got is .Err(refusal) { assert refusal.what.contains("`status`") }
+        // A service the table does not classify is refused too: nothing passes as harmless.
+        assert (try mcpd.offered(registry(), [], mcpd.curated())) is .Err(_)
+    }
+}
+
+test "a whole conversation over stdio: initialize, tools/list, tools/call, done and refused" {
+    provide { Box.TestBox, std.sys.Stdio.Capture } {
+        let r = registry()
+        let catalog = mcpd.catalog(mcpd.offered(r, reaches(), mcpd.curated())?)?
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"call\",\"arguments\":{\"name\":\"poke\",\"args\":\"{\\\"times\\\":300}\"}}}\n")
+        std.sys.Stdio.Capture.feed_text("this is not JSON\n")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"poke\",\"arguments\":{}}}\n")
+        let stamp = cmd.Stamp { took_us: 1, machine: "test box", version: "0.0.0+test" }
+        let code = mcpd.serve(move catalog, "0.0.0+test", "the short guide") { name, json =>
+            // The front's part: `call` is the command it names, with its arguments.
+            let inner = if name == "call" { "poke" } else { name.clone() }
+            let input = if name == "call" { "{\"times\":300}" } else { json.clone() }
+            let t = cmd.Turn.call(inner, .Json { text: input })
+            commands(mut t)
+            let receipt = cmd.Turn.receipt(move t, stamp.clone())
+            mcpd.Reply { ok: receipt.ok(), json: receipt.to_json(), text: receipt.to_text() }
+        }
+        assert code == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        let by_id: Map<u64, std.json.Value> = Map.new()
+        for l in lines {
+            if l.trim().is_empty() { continue }
+            let v = std.json.Value.parse(l)?
+            if v.get_view("id") is .Some(id) {
+                if id.as_u64() is .Some(n) { by_id.insert(n, v.clone()) }
+            }
+        }
+        let init = by_id.get(1)?.get("result")?
+        assert init.get("instructions")?.as_str() == .Some("the short guide")
+        assert init.get("serverInfo")?.get("name")?.as_str() == .Some("duniya")
+        let tools = by_id.get(2)?.get("result")?.get("tools")?
+        assert tools.len() == mcpd.curated().len()
+        for i in 0..tools.len() {
+            let tool = tools.at(i)?
+            assert tool.get("name")?.as_str() == .Some(mcpd.curated()[i].clone())
+            assert tool.get("inputSchema")?.encode() == r.schema(mcpd.curated()[i])?
+            assert (tool.get("description")?.as_str() ?? "").starts_with(r.spec(mcpd.curated()[i])?.does)
+            assert tool.get("annotations")?.get("readOnlyHint")?.as_bool() == .Some(true)
+        }
+        // A call that was done: the receipt is the structured content, its text form the text.
+        let done = by_id.get(3)?.get("result")?
+        assert done.get("structuredContent")?.get("ok")?.as_bool() == .Some(true)
+        assert done.get("structuredContent")?.get("command")?.as_str() == .Some("status")
+        assert done.get("structuredContent")?.get("machine")?.as_str() == .Some("test box")
+        assert (done.get("content")?.at(0)?.get("text")?.as_str() ?? "").starts_with("ok status\n")
+        assert (done.get("isError") ?? std.json.Value.Bool { value: false }).as_bool() == .Some(false)
+        // A call that was refused: still a receipt, with its code, and marked as an error.
+        let refused = by_id.get(4)?.get("result")?
+        assert refused.get("isError")?.as_bool() == .Some(true)
+        assert refused.get("structuredContent")?.get("error")?.get("code")?.as_str() == .Some("out_of_range")
+        // A tool that is not offered is not run, although a command of that name exists.
+        assert by_id.get(5)?.get_view("error") is .Some(_)
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("\"command\":\"poke\",\"given\"")
+    }
+}
+
+test "a picture a receipt names as proof is sent as image content beside the text" {
+    let receipt = "{\"ok\":true,\"command\":\"look\",\"proof\":[{\"kind\":\"picture\",\"path\":\"/p/.duniya/looks/a-marked.png\",\"hash\":\"h\"},{\"kind\":\"picture-plain\",\"path\":\"/p/.duniya/looks/a.png\",\"hash\":\"h\"},{\"kind\":\"state-hash\",\"path\":\"a@tick/3\",\"hash\":\"h\"}]}"
+    // Only the marked picture is named: one picture to an answer.
+    assert mcpd.pictures_named(receipt) == ["/p/.duniya/looks/a-marked.png"]
+    assert mcpd.pictures_named("{\"ok\":true}") == [] && mcpd.pictures_named("not json") == []
+    let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]
+    let .Some(picture) = mcpd.Picture.png(png.view_of()) else { return std.test.fail_msg("a PNG was not taken") }
+    assert picture.mime == "image/png" && picture.base64 == "iVBORw0KGgoAAAAN"
+    // What does not start as a PNG does is not sent as one.
+    let text: Vec<u8> = [60, 115, 118, 103, 62, 60, 47, 115, 118, 103, 62]
+    assert mcpd.Picture.png(text.view_of()) is .None
+    let with = mcpd.result_of(mcpd.Reply { ok: true, json: receipt.clone(), text: "ok look", pictures: [picture] })
+    assert with.content.len() == 2
+    assert with.content[0] is .Text { text } && text == "ok look"
+    assert with.content[1] is .Image { data_base64, mime_type } && data_base64 == "iVBORw0KGgoAAAAN" && mime_type == "image/png"
+    assert with.structured is .Some(_)
+    let without = mcpd.result_of(mcpd.Reply { ok: false, json: "{\"ok\":false}", text: "refused look" })
+    assert without.content.len() == 1 && without.status is .Error
+}
+
+test "mcp is a way of starting the program: calling it is refused with its own code" {
+    provide { Box.TestBox } {
+        let t = cmd.Turn.call("mcp", .Words { words: [] })
+        commands(mut t)
+        let receipt = cmd.Turn.receipt(move t, cmd.Stamp { took_us: 0, machine: "test box", version: "0.0.0+test" })
+        assert receipt.code() == "mode_only"
+        assert registry().lists_code("mcp", "mode_only")
+    }
+}

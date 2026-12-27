@@ -1,0 +1,280 @@
+/// What the deferred frame is drawn from, as plain data (docs/design/13-rendering.md). Nothing here knows a game, a chip
+/// or the simulation: whoever draws fills a `Frame` from what they have and hands it over. The other path of this
+/// package, `Scene` with `render`, is not touched by any of it.
+namespace gfx
+
+/// A mesh on the chip, given back by `Frames.add_solid`.
+@derive(Copy, Eq, Show)
+pub struct SolidId { pub index: u32 }
+
+/// A picture on the chip, given back by `Frames.add_image`.
+@derive(Copy, Eq, Show)
+pub struct ImageId { pub index: u32 }
+
+/// Triangles as data. The three lists of points are as long as each other. Three corners a triangle, counter-clockwise
+/// seen from outside.
+pub struct Solid {
+    pub points: Vec<V3>
+    pub normals: Vec<V3>
+    /// The way the picture's `u` runs over the surface at each point. Needed only under a material with a `detail`
+    /// picture; when the list is empty one is made from the normal alone, which is good enough for a plain surface.
+    pub tangents: Vec<V3> = []
+    /// Where each point lies on a picture. Empty, and every point is at 0, 0.
+    pub uvs: Vec<[f32; 2]> = []
+    pub corners: Vec<u32>
+}
+
+/// Dots of four bytes, `Sizes.image_dots` wide and high, by rows from the top. A colour picture is sRGB bytes. A detail
+/// picture is numbers: the normal's lean along u and along v (128 is none), how much rougher than the material (128 is
+/// none), and how high the surface stands (0 is a hollow, where water gathers first).
+pub struct Image { pub rgba: Vec<u8> }
+
+/// Where a thing is: a point `p` of its mesh is seen at `position + rotation.turn(p * scale)`.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub position: V3
+    pub rotation: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub scale: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+/// One thing that is drawn.
+@derive(Copy, Eq, Show)
+pub struct Thing {
+    pub solid: SolidId
+    /// Its place in `Frame.materials`.
+    pub material: u32
+    pub now: Place
+    /// Where it was in the frame before. A thing that stands still has the same place twice; a new one too.
+    pub before: Place
+    /// Whether it throws a shadow. A lamp's own glass should not.
+    pub casts: bool = true
+}
+
+/// A thing that stands still.
+pub fn Thing.still(solid: SolidId, material: u32, at: Place) -> Thing { Thing { solid, material, now: at, before: at } }
+
+/// What a surface is made of. One shader reads all of it: variety is in the numbers and the pictures, never in a shader
+/// of its own (chapter 13, section 4).
+@derive(Copy, Eq, Show)
+pub struct Material {
+    /// Colour in linear light, multiplied by `picture` if there is one.
+    pub base: Colour
+    pub rough: f32 = 0.6
+    /// 0 for everything but metal, 1 for metal.
+    pub metal: f32 = 0.0
+    /// Light the surface gives by itself.
+    pub glow: Colour = Colour { r: 0.0, g: 0.0, b: 0.0 }
+    /// How wet it is, 0 to 1. Water gathers in the hollows of what faces up, and runs down the rest.
+    pub wet: f32 = 0.0
+    /// How much water darkens it: 0 for glass and metal, near 1 for brick and cloth.
+    pub porosity: f32 = 0.5
+    /// 0 for what light does not pass. Above 0 the thing is drawn after everything opaque, over a bent look at what is
+    /// behind it, and hides particles behind it: glass, a sheet of water. 1 is as clear as it gets; `base` tints it.
+    pub clear: f32 = 0.0
+    pub picture: Option<ImageId> = .None
+    pub detail: Option<ImageId> = .None
+    /// How strongly the detail picture's normal leans, 1 as it is.
+    pub bump: f32 = 1.0
+    /// How often the pictures repeat over one unit of the mesh's uv.
+    pub repeats: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LampKind {
+    /// Light to all sides. It never has a shadow.
+    Round,
+    /// A cone about `towards`. `inner` and `outer` are angles from its middle in radians: full light up to the first,
+    /// none from the second on. `outer` is at most 1.3.
+    Cone { towards: V3, inner: f32, outer: f32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shadow {
+    Never,
+    /// A shadow map if one of the `Sizes.shadows` is free: a higher priority comes first, then the cone that is larger on
+    /// the picture. A shadow comes and goes over `SHADOW_FADE` frames.
+    Wanted(u32),
+}
+
+/// A light the bake does not hold.
+@derive(Copy, Eq, Show)
+pub struct Lamp {
+    /// The same number for the same lamp from frame to frame: its shadow is kept under it. No two in one frame are equal.
+    pub id: u32
+    pub position: V3
+    /// The light it throws on a surface one metre away.
+    pub colour: Colour
+    /// Metres it reaches; its light has faded to none there.
+    pub radius: f32
+    pub kind: LampKind = .Round
+    pub shadow: Shadow = .Never
+    /// Metres along a cone's axis to the first wall, from one ray the simulation cast. While the cone has no shadow map
+    /// its light stops there, on surfaces and in the fog.
+    pub reach: f32 = 1000000.0
+    /// How much of its light the fog takes up. 1 is what a cubic metre of the fog would.
+    pub in_fog: f32 = 1.0
+    /// It turns or flickers fast: the fog it lights leans less on the frame before, so that it does not smear.
+    pub fast: bool = false
+}
+
+/// Light that is there without a lamp. It is the one place where baked light and probes will be plugged in: `ambient_at`
+/// in frame_shaders.blood is the only function of the shaders that reads it.
+@derive(Copy, Eq, Show)
+pub struct Ambient { pub from_above: Colour, pub from_below: Colour }
+
+/// More or less fog in a box that stands along the axes.
+@derive(Copy, Eq, Show)
+pub struct FogBox {
+    pub centre: V3
+    pub half: V3
+    /// Added to the fog's own density inside it. May be below 0, down to clear air.
+    pub density: f32
+    /// Metres over which it begins at each side.
+    pub edge: f32 = 1.0
+}
+
+/// The air. `density` is the part of light lost in each metre, for thin fog.
+pub struct Fog {
+    pub density: f32 = 0.0
+    /// More of it near the ground: `low_density` at the height `low_from`, falling to a third every `low_height` metres up.
+    pub low_density: f32 = 0.0
+    pub low_from: f32 = 0.0
+    pub low_height: f32 = 2.0
+    /// How much of the light it meets it throws on, by colour.
+    pub colour: Colour = Colour { r: 0.9, g: 0.9, b: 0.9 }
+    pub boxes: Vec<FogBox> = []
+    /// The first and the last distance that has cells of its own, in metres. Beyond the last nothing more is added.
+    pub near: f32 = 0.3
+    pub far: f32 = 60.0
+    /// How much of each frame's fog is new; the rest is the frame before's.
+    pub fresh: f32 = 0.1
+}
+
+@derive(Copy, Eq, Show)
+pub enum PoolLook {
+    /// Thin drops stretched along the way they move.
+    Drops,
+    /// Rings that open flat on the ground and die.
+    Rings,
+    /// Soft round puffs that face the camera.
+    Puffs,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PoolWhere {
+    /// A box that goes with the camera. The particles do not: one that leaves at a side is met again at the other, so the
+    /// camera moves through them.
+    AroundCamera { half: V3 },
+    In { centre: V3, half: V3 },
+}
+
+/// A fixed number of particles. They are drawn from numbers alone: where each is follows from its number, `travelled` and
+/// `Frame.seconds`. Nothing is kept of them, nothing in a simulation reads them (D-131).
+@derive(Copy, Eq, Show)
+pub struct Pool {
+    pub look: PoolLook
+    pub within: PoolWhere
+    pub count: u32
+    /// How much of the pool is there, 0 to 1. Bringing it down takes the particles away one after another, each fading,
+    /// and their cost with them. Never switch a pool off at once: bring this down.
+    pub weight: f32 = 1.0
+    /// Metres a second. Drops are stretched along it.
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// How far the pool has moved since it began: the caller adds `velocity` times the frame's time to it each frame.
+    /// So a wind that turns turns the drops and does not make them jump.
+    pub travelled: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Metres across: a drop's width, a ring's and a puff's largest radius.
+    pub size: f32
+    /// Seconds a ring or a puff lives. Drops do not end.
+    pub life: f32 = 1.0
+    /// Seconds of movement that a drop's streak shows, as a film camera's shutter would. The camera's own movement is in
+    /// it: rain leans towards one who runs. (Its turning is not.)
+    pub shutter: f32 = 0.02
+    /// The height that rings lie at.
+    pub ground: f32 = 0.0
+    /// How much of the light it meets it throws on, and how much of what is behind it hides.
+    pub colour: Colour = Colour { r: 1.0, g: 1.0, b: 1.0 }
+    pub opacity: f32 = 0.5
+    /// Two pools with the same seed lie the same.
+    pub seed: u32 = 1
+}
+
+/// The passes a frame can do without. For a quality setting, and for timing one by leaving it out.
+@derive(Copy, Eq, Show)
+pub struct Parts {
+    pub shadows: bool = true
+    pub fog: bool = true
+    pub reflections: bool = true
+    /// Glass and what else is `clear`, and the particle pools.
+    pub transparents: bool = true
+}
+
+/// Everything one frame is drawn from.
+pub struct Frame {
+    pub camera: Camera
+    /// The camera as it was in the frame before.
+    pub camera_before: Camera
+    pub things: Vec<Thing>
+    pub materials: Vec<Material>
+    pub lamps: Vec<Lamp>
+    pub ambient: Ambient
+    /// The light seen where nothing is.
+    pub sky: Colour
+    pub fog: Fog = Fog {}
+    pub pools: Vec<Pool> = []
+    /// Seconds since something the caller chose. Water and particles move by it.
+    pub seconds: f32 = 0.0
+    /// The picture has nothing to do with the one before: a new shot. Every history is forgotten, and shadows are there at once.
+    pub cut: bool = false
+    pub parts: Parts = Parts {}
+}
+
+/// How many frames a shadow takes to come or to go.
+pub const SHADOW_FADE: u32 = 10
+
+/// Every size of the deferred path, in one place. Fixed when `Frames.Bgpu` is made.
+@derive(Copy, Eq, Show)
+pub struct Sizes {
+    /// What is reckoned.
+    pub inner: Size = Size { width: 1280, height: 832 }
+    /// What is shown: `inner` enlarged by the upscale, or the same size and then nothing is enlarged.
+    pub output: Size = Size { width: 2560, height: 1664 }
+    /// Lamps are sorted into tiles of this many dots of `inner`, each cut into this many slices of depth.
+    pub tile: u32 = 64
+    pub slices: u32 = 24
+    /// The fog's cells across, down and deep.
+    pub fog: [u32; 3] = [160, 104, 64]
+    /// How many cones can have a shadow at once (at most `MAPS_AT_MOST`), and how wide each one's map is.
+    pub shadows: u32 = 3
+    pub shadow_dots: u32 = 1024
+    /// Room on the chip for meshes and pictures.
+    pub solids: u32 = 512
+    pub points: u32 = 600000
+    pub corners: u32 = 2400000
+    pub images: u32 = 32
+    pub image_dots: u32 = 512
+    /// The most of each that one frame may hold. A frame with more is refused with the number.
+    pub things: u32 = 4096
+    pub materials: u32 = 256
+    pub lamps: u32 = 512
+    pub fog_boxes: u32 = 32
+    pub pools: u32 = 16
+}
+
+/// The most shadow maps there can be: the shader's list of them is this long.
+pub const MAPS_AT_MOST: u32 = 8
+/// Of the lamps of a frame at most this many are lit in one picture: those whose light can be seen, the largest first.
+pub const LAMPS_AT_ONCE: u32 = 128
+
+/// The tiles across and down and the slices.
+pub fn Sizes.grid(s: Sizes) -> [u32; 3] { [(s.inner.width + s.tile - 1) / s.tile, (s.inner.height + s.tile - 1) / s.tile, s.slices] }
+
+/// Why these sizes cannot be, or `.None`.
+pub fn Sizes.fault(s: Sizes) -> Option<str> {
+    if s.inner.dots() == 0 || s.output.dots() == 0 { return .Some("a picture of ${s.inner.width}x${s.inner.height} shown as ${s.output.width}x${s.output.height} has no dots") }
+    if s.output.width < s.inner.width || s.output.height < s.inner.height { return .Some("the output ${s.output.width}x${s.output.height} is smaller than what is reckoned, ${s.inner.width}x${s.inner.height}") }
+    if s.shadows > MAPS_AT_MOST { return .Some("${s.shadows} shadow maps is over the $MAPS_AT_MOST the shader can hold") }
+    if s.tile == 0 || s.slices == 0 || s.fog[0] == 0 || s.fog[1] == 0 || s.fog[2] == 0 || s.shadow_dots == 0 || s.image_dots == 0 { return .Some("a size of 0") }
+    if s.image_dots & (s.image_dots - 1) != 0 { return .Some("pictures of ${s.image_dots} dots: the width must be a power of two") }
+    .None
+}

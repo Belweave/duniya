@@ -1,0 +1,452 @@
+/// From a `Frame` to the bytes the chip is given: what is seen is sorted out, lamps are chosen, shadow maps are dealt. All
+/// of it runs on the processor, needs no chip, and asks for no memory once its lists have grown to a scene's size.
+namespace gfx
+
+/// Where a mesh lies on the chip, and the ball that holds it.
+@derive(Copy, Eq, Show)
+pub struct SolidSpan { pub first_corner: u32, pub corners: u32, pub first_point: u32, pub points: u32, pub centre: V3, pub radius: f32 }
+
+/// Things of one mesh that are drawn together: `count` of them from `first` on in `FramePack.lists`.
+@derive(Copy, Eq, Show)
+pub struct DrawRun { pub solid: u32, pub first: u32, pub count: u32 }
+
+/// A part of `FramePack.runs`.
+@derive(Copy, Eq, Show)
+pub struct Runs { pub from: u64 = 0, pub to: u64 = 0 }
+
+/// What was packed, in numbers.
+@derive(Copy, Eq, Show)
+pub struct Packs {
+    pub things: u32 = 0
+    /// Things whose ball is in the picture, and their triangles.
+    pub seen: u32 = 0
+    pub triangles: u64 = 0
+    /// Lamps whose light can be seen, and those left out because there were more than `LAMPS_AT_ONCE`.
+    pub lamps: u32 = 0
+    pub lamps_left_out: u32 = 0
+    /// Cones that asked for a map, maps that are held, maps drawn again in this frame, and the triangles in those.
+    pub asked: u32 = 0
+    pub held: u32 = 0
+    pub redrawn: u32 = 0
+    pub cast_triangles: u64 = 0
+}
+
+/// The bytes of a frame, and what is kept from one frame to the next. One is made at the start and used for every frame.
+pub struct FramePack {
+    pub sizes: Sizes
+    pub globals: Vec<u8> = []
+    pub things: Vec<u8> = []
+    pub lists: Vec<u8> = []
+    pub lamps: Vec<u8> = []
+    pub materials: Vec<u8> = []
+    pub boxes: Vec<u8> = []
+    pub pools: Vec<u8> = []
+    /// Each shadow map's own matrix, `CAST_BYTES` apart.
+    pub casts: Vec<u8> = []
+    pub runs: Vec<DrawRun> = []
+    pub opaque: Runs = Runs {}
+    pub clear: Runs = Runs {}
+    /// What is drawn into each map, for those that are drawn again.
+    pub cast_runs: [Runs; 8] = [Runs {}; 8]
+    pub redraw: [bool; 8] = [false; 8]
+    pub held: [Held; 8] = [Held {}; 8]
+    pub packs: Packs = Packs {}
+    /// Particles to draw of each pool.
+    pub pool_counts: Vec<u32> = []
+    pub pool_looks: Vec<PoolLook> = []
+    /// Frames packed since the last cut. The jitter, the shaders' noise and which of two fogs is written follow from it, so
+    /// what comes after a cut is the same whatever came before it.
+    pub number: u32 = 0
+    /// Whether the frame before left its lit picture, and its fog, for this one to look at.
+    priv lit_before: bool = false
+    priv fog_before: bool = false
+    priv seconds_before: f32 = 0.0
+    priv order: Vec<u32> = []
+    priv starts: Vec<u32> = []
+    priv asks: Vec<Asks> = []
+    priv chosen: Vec<(f32, u32)> = []
+}
+
+fn put(mut out: Vec<u8>, x: f32) { out.push_u32_le(x.to_bits()) }
+fn put3(mut out: Vec<u8>, v: V3, w: f32) {
+    put(mut out, v.x)
+    put(mut out, v.y)
+    put(mut out, v.z)
+    put(mut out, w)
+}
+fn put_colour(mut out: Vec<u8>, c: Colour, w: f32) { put3(mut out, v3(c.r, c.g, c.b), w) }
+fn put_m4(mut out: Vec<u8>, m: [f32; 16]) { for x in m { put(mut out, x) } }
+
+/// The camera's view, and the way back from it.
+fn Lens.view(l: Lens) -> [f32; 16] {
+    let (a, s, u, e) = (l.ahead, l.side, l.up, l.eye)
+    [s.x, u.x, 0.0 - a.x, 0.0, s.y, u.y, 0.0 - a.y, 0.0, s.z, u.z, 0.0 - a.z, 0.0, 0.0 - s.dot(e), 0.0 - u.dot(e), a.dot(e), 1.0]
+}
+fn Lens.inv_view(l: Lens) -> [f32; 16] {
+    let (a, s, u, e) = (l.ahead, l.side, l.up, l.eye)
+    [s.x, s.y, s.z, 0.0, u.x, u.y, u.z, 0.0, 0.0 - a.x, 0.0 - a.y, 0.0 - a.z, 0.0, e.x, e.y, e.z, 1.0]
+}
+
+/// The deferred path's projection: depth is `near` over the metres ahead, so 1 at the near end and 0 without end, which
+/// spends a float's exactness evenly. `move_x` and `move_y` shift the whole picture in clip space (the jitter).
+pub fn far_to_none(scale_x: f32, scale_y: f32, near: f32, move_x: f32 = 0.0, move_y: f32 = 0.0) -> [f32; 16] {
+    [scale_x, 0.0, 0.0, 0.0, 0.0, scale_y, 0.0, 0.0, 0.0 - move_x, 0.0 - move_y, 0.0, -1.0, 0.0, 0.0, near, 0.0]
+}
+
+/// The `i`th number, from 1 on, of the row that fills 0 to 1 evenly in base `base`.
+pub fn halton(i: u32, base: u32) -> f32 {
+    let (f, r, n): (f32, f32, u32) = (1.0, 0.0, i)
+    while n > 0 {
+        f = f / base.to_f32()
+        r += f * (n % base).to_f32()
+        n = n / base
+    }
+    r
+}
+
+/// How many places the jitter goes through before it comes round: enough that every dot of the output is met.
+pub const JITTERS: u32 = 32
+
+/// Where in its dot frame `number` looks, from -0.5 to 0.5 each way, x to the right and y down.
+pub fn jitter_of(number: u32) -> [f32; 2] { [halton(number % JITTERS + 1, 2) - 0.5, halton(number % JITTERS + 1, 3) - 0.5] }
+
+/// Whether a ball is in the picture, at least in part.
+pub fn Lens.sees(l: Lens, centre: V3, radius: f32) -> bool {
+    let d = centre.sub(l.eye)
+    let ahead = d.dot(l.ahead)
+    if ahead < l.near - radius { return false }
+    let across = std.f32.abs(d.dot(l.side)) * l.scale_x - ahead
+    if across > radius * std.f32.sqrt(l.scale_x * l.scale_x + 1.0) { return false }
+    let along = std.f32.abs(d.dot(l.up)) * l.scale_y - ahead
+    along <= radius * std.f32.sqrt(l.scale_y * l.scale_y + 1.0)
+}
+
+/// The ball that holds all of a lamp's light. A cone with no map ends at its reach.
+fn Lamp.ball(l: Lamp, mapped: bool) -> (V3, f32) {
+    let .Cone { towards, outer, .. } = l.kind else { return (l.position, l.radius) }
+    let far = if mapped { l.radius } else { std.f32.min(l.radius, l.reach + 1.0) }
+    let (s, c) = core.maths.sin_cos(outer)
+    let axis = towards.unit()
+    if s <= c { (l.position.add(axis.scale(far / (2.0 * c))), far / (2.0 * c)) } else { (l.position.add(axis.scale(far * c)), far * s) }
+}
+
+/// A thing's ball where it is now.
+fn ball_of(p: Place, s: SolidSpan) -> (V3, f32) {
+    let c = v3(s.centre.x * p.scale.x, s.centre.y * p.scale.y, s.centre.z * p.scale.z)
+    let widest = std.f32.max(std.f32.abs(p.scale.x), std.f32.max(std.f32.abs(p.scale.y), std.f32.abs(p.scale.z)))
+    (p.position.add(p.rotation.turn(c)), s.radius * widest)
+}
+
+/// Whether a ball reaches into a cone.
+fn in_cone(apex: V3, axis: V3, sin: f32, cos: f32, far: f32, centre: V3, radius: f32) -> bool {
+    let d = centre.sub(apex)
+    let along = d.dot(axis)
+    if along < 0.0 - radius || along > far + radius { return false }
+    let across = std.f32.sqrt(std.f32.max(d.dot(d) - along * along, 0.0))
+    across * cos - along * sin <= radius
+}
+
+/// A shadow map's view from its lamp: a square a little wider than the cone. Depth is as in `far_to_none`.
+pub fn cast_view(l: Lamp) -> [f32; 16] {
+    let .Cone { towards, outer, .. } = l.kind else { return [0.0; 16] }
+    let ahead = towards.unit()
+    let lean = if std.f32.abs(ahead.y) > 0.95 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    let side = ahead.cross(lean).unit()
+    let up = side.cross(ahead)
+    let (s, c) = core.maths.sin_cos(std.f32.min(outer * 1.03, 1.35))
+    let lens = Lens { eye: l.position, ahead, side, up, scale_x: c / s, scale_y: c / s, near: CAST_NEAR, far: l.radius }
+    m4_mul(far_to_none(c / s, c / s, CAST_NEAR), lens.view())
+}
+/// Nothing nearer to a lamp than this throws a shadow.
+const CAST_NEAR: f32 = 0.05
+
+fn put_place(mut out: Vec<u8>, p: Place) {
+    let x = p.rotation.turn(v3(p.scale.x, 0.0, 0.0))
+    let y = p.rotation.turn(v3(0.0, p.scale.y, 0.0))
+    let z = p.rotation.turn(v3(0.0, 0.0, p.scale.z))
+    put3(mut out, v3(x.x, y.x, z.x), p.position.x)
+    put3(mut out, v3(x.y, y.y, z.y), p.position.y)
+    put3(mut out, v3(x.z, y.z, z.z), p.position.z)
+}
+
+fn wrapped(x: f32, side: f32) -> f32 { if side > 0.0 { std.f32.rem_euclid(x, side) } else { 0.0 } }
+
+fn shape_of(p: Place, solid: u32, shows: u64) -> u64 {
+    let h = mixed(shows, solid)
+    for x in [p.position.x, p.position.y, p.position.z, p.rotation.x, p.rotation.y, p.rotation.z, p.rotation.w, p.scale.x, p.scale.y, p.scale.z] { h = mixed(h, x.to_bits()) }
+    h
+}
+
+/// Adds the runs of everything that `takes` says yes to, given a thing's number. Things of one mesh lie together.
+fn FramePack.gather(mut k: FramePack, f: Frame, takes: (u64) -> bool) -> Runs {
+    let from = k.runs.len()
+    let solid = std.u32.MAX
+    for i in k.order {
+        if !takes(i.to_u64()) { continue }
+        let its = f.things[i.to_u64()].solid.index
+        let at = (k.lists.len() / 4).to_u32()
+        if its != solid {
+            solid = its
+            k.runs.push(DrawRun { solid, first: at, count: 0 })
+        }
+        k.lists.push_u32_le(i)
+        let last = k.runs.len() - 1
+        k.runs[last].count += 1
+    }
+    Runs { from, to: k.runs.len() }
+}
+
+fn FramePack.triangles(k: FramePack, spans: [SolidSpan], r: Runs) -> u64 {
+    let n: u64 = 0
+    for i in r.from..r.to { n += k.runs[i].count.to_u64() * (spans[k.runs[i].solid.to_u64()].corners / 3).to_u64() }
+    n
+}
+
+/// Refuses what the sizes have no room for, and what names a mesh, a material or a picture that is not there.
+fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: u32) fails { GpuError } {
+    let s = k.sizes
+    for (what, has, most) in [("things", f.things.len(), s.things), ("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools)] {
+        if has > most.to_u64() { fail GpuError { why: "$has $what is over the budget of $most" } }
+    }
+    for i in 0..f.things.len() {
+        let t = f.things[i]
+        if t.solid.index.to_u64() >= spans.len() { fail GpuError { why: "thing $i names mesh ${t.solid.index} and there are ${spans.len()}" } }
+        if t.material.to_u64() >= f.materials.len() { fail GpuError { why: "thing $i names material ${t.material} and there are ${f.materials.len()}" } }
+    }
+    for i in 0..f.materials.len() {
+        for named in [f.materials[i].picture, f.materials[i].detail] {
+            if named is .Some(p) && p.index >= images { fail GpuError { why: "material $i names picture ${p.index} and there are $images" } }
+        }
+    }
+    for i in 0..f.pools.len() {
+        if f.pools[i].count >= 1 << POOL_SHIFT { fail GpuError { why: "pool $i has ${f.pools[i].count} particles; one pool holds fewer than ${1u32 << POOL_SHIFT}" } }
+    }
+    for i in 0..f.lamps.len() {
+        if f.lamps[i].kind is .Cone { outer, .. } && !(outer > 0.0 && outer <= 1.3) { fail GpuError { why: "lamp ${f.lamps[i].id} has a cone of $outer radians; it must be over 0 and at most 1.3" } }
+    }
+}
+
+/// Packs a frame. `spans` says where each mesh lies, `images` how many pictures there are, `jitter` where in its dot the
+/// frame looks. Fails, and changes nothing that is kept, if the frame holds more than there is room for.
+pub fn FramePack.pack(mut k: FramePack, f: Frame, spans: [SolidSpan], images: u32, jitter: [f32; 2]) fails { GpuError } {
+    k.refuse(f, spans, images)?
+    let s = k.sizes
+    if f.cut { k.number = 0 }
+    let cut = k.number == 0
+    let lens = f.camera.lens(s.inner)
+    let was = if cut { lens } else { f.camera_before.lens(s.inner) }
+    k.packs = Packs { things: f.things.len().to_u32() }
+    k.runs.clear()
+    k.lists.clear()
+
+    // Things in the order of their meshes: count, then place.
+    k.starts.clear()
+    for _ in 0..spans.len() + 1 { k.starts.push(0) }
+    for t in f.things { k.starts[t.solid.index.to_u64() + 1] += 1 }
+    for m in 0..spans.len() { k.starts[m + 1] += k.starts[m] }
+    while k.order.len() < f.things.len() { k.order.push(0) }
+    k.order.truncate(f.things.len())
+    for i in 0..f.things.len() {
+        let m = f.things[i].solid.index.to_u64()
+        k.order[k.starts[m].to_u64()] = i.to_u32()
+        k.starts[m] += 1
+    }
+
+    k.things.clear()
+    for i in 0..f.things.len() {
+        let t = f.things[i]
+        put_place(mut k.things, t.now)
+        put_place(mut k.things, if cut { t.now } else { t.before })
+        let c = t.now.scale
+        put3(mut k.things, v3(1.0 / std.f32.max(c.x * c.x, 0.000001), 1.0 / std.f32.max(c.y * c.y, 0.000001), 1.0 / std.f32.max(c.z * c.z, 0.000001)), 0.0)
+        for x in [t.material, i.to_u32(), 0u32, 0] { k.things.push_u32_le(x) }
+    }
+    k.opaque = k.gather(f, { (i: u64) -> bool => f.materials[f.things[i].material.to_u64()].clear <= 0.0 && ball_seen(f, spans, lens, i) })
+    k.clear = if f.parts.transparents { k.gather(f, { (i: u64) -> bool => f.materials[f.things[i].material.to_u64()].clear > 0.0 && ball_seen(f, spans, lens, i) }) } else { Runs {} }
+    for r in [k.opaque, k.clear] {
+        for i in r.from..r.to { k.packs.seen += k.runs[i].count }
+        k.packs.triangles += k.triangles(spans, r)
+    }
+
+    k.pack_lamps(f, spans, lens, cut)
+    // How fast the camera goes. A step in time that is none, or that is longer than a tenth of a second, says nothing of it.
+    let step = f.seconds - k.seconds_before
+    k.pack_rest(f, lens, if cut || step <= 0.0 || step > 0.1 { v3(0.0, 0.0, 0.0) } else { lens.eye.sub(was.eye).scale(1.0 / step) })
+    k.seconds_before = f.seconds
+
+    k.globals.clear()
+    let (jx, jy) = (2.0 * jitter[0] / s.inner.width.to_f32(), 0.0 - 2.0 * jitter[1] / s.inner.height.to_f32())
+    let (view, before) = (lens.view(), was.view())
+    // What is seen in a dot is what lies `jitter` from its middle, so the picture is moved the other way.
+    put_m4(mut k.globals, m4_mul(far_to_none(lens.scale_x, lens.scale_y, lens.near, 0.0 - jx, 0.0 - jy), view))
+    put_m4(mut k.globals, m4_mul(far_to_none(lens.scale_x, lens.scale_y, lens.near), view))
+    put_m4(mut k.globals, m4_mul(far_to_none(was.scale_x, was.scale_y, was.near), before))
+    put_m4(mut k.globals, view)
+    put_m4(mut k.globals, lens.inv_view())
+    let (w, h) = (s.inner.width.to_f32(), s.inner.height.to_f32())
+    for x in [lens.scale_x, lens.scale_y, lens.near, lens.far, lens.eye.x, lens.eye.y, lens.eye.z, f.seconds, w, h, 1.0 / w, 1.0 / h, 0.0 - jx, 0.0 - jy, f.camera.exposure, 0.0] { put(mut k.globals, x) }
+    let grid = s.grid()
+    let bits = (if f.parts.shadows { PART_SHADOWS } else { 0 }) | (if f.parts.fog { PART_FOG } else { 0 }) | (if f.parts.reflections { PART_REFLECTIONS } else { 0 }) | (if k.lit_before && !cut { PART_BEFORE } else { 0 })
+    for x in [grid[0], grid[1], grid[2], s.tile, k.packs.lamps, f.fog.boxes.len().to_u32(), k.number, bits, s.fog[0], s.fog[1], s.fog[2], s.shadow_dots] { k.globals.push_u32_le(x) }
+    for x in [f.fog.near, f.fog.far, if cut || !k.fog_before { 1.0 } else { f.fog.fresh }, f.fog.density, f.fog.low_density, f.fog.low_from, 1.0 / std.f32.max(f.fog.low_height, 0.01), 0.0] { put(mut k.globals, x) }
+    for c in [f.fog.colour, f.ambient.from_above, f.ambient.from_below, f.sky] { put_colour(mut k.globals, c, 0.0) }
+    k.casts.clear()
+    for m in 0u64..8 {
+        let at: [f32; 16] = [0.0; 16]
+        if k.held[m].lamp is .Some(id) { for l in f.lamps { if l.id == id { at = cast_view(l) } } }
+        put_m4(mut k.globals, at)
+        put_m4(mut k.casts, at)
+        for _ in 0..CAST_BYTES / 4 - 16 { k.casts.push_u32_le(0) }
+    }
+    k.lit_before = f.parts.reflections
+    k.fog_before = f.parts.fog
+    k.number = k.number.wrapping_add(1)
+}
+
+fn ball_seen(f: Frame, spans: [SolidSpan], lens: Lens, i: u64) -> bool {
+    let (centre, radius) = ball_of(f.things[i].now, spans[f.things[i].solid.index.to_u64()])
+    lens.sees(centre, radius)
+}
+
+fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Lens, cut: bool) {
+    let maps = if f.parts.shadows { k.sizes.shadows } else { 0 }
+    // Who asks for a map, and how large it is on the picture.
+    k.asks.clear()
+    for l in f.lamps {
+        let .Wanted(priority) = l.shadow else { continue }
+        let .Cone { .. } = l.kind else { continue }
+        let (centre, radius) = l.ball(true)
+        if !lens.sees(centre, radius) { continue }
+        k.asks.push(Asks { lamp: l.id, priority, size: radius / std.f32.max(centre.sub(lens.eye).length(), radius) })
+    }
+    k.packs.asked = k.asks.len().to_u32()
+    deal_maps(mut k.held, maps, mut k.asks, cut, { (id: u32) -> bool => has_lamp(f.lamps, id) })
+    if maps == 0 { k.held = [Held {}; 8] }
+
+    // What stands in each map's cone, and whether that is what the map shows already.
+    for m in 0u64..8 {
+        k.redraw[m] = false
+        k.cast_runs[m] = Runs {}
+        let .Some(id) = k.held[m].lamp else { continue }
+        k.packs.held += 1
+        for l in f.lamps {
+            if l.id != id { continue }
+            let .Cone { towards, outer, .. } = l.kind else { continue }
+            let axis = towards.unit()
+            let (sin, cos) = core.maths.sin_cos(std.f32.min(outer * 1.03 * 1.4143, 1.5))
+            let shows = shape_of(Place { position: l.position, scale: axis }, 1, outer.to_bits().to_u64())
+            let (runs, listed) = (k.runs.len(), k.lists.len())
+            let its = k.gather(f, { (i: u64) -> bool =>
+                let t = f.things[i]
+                if !t.casts || f.materials[t.material.to_u64()].clear > 0.0 { false } else {
+                    let (centre, radius) = ball_of(t.now, spans[t.solid.index.to_u64()])
+                    in_cone(l.position, axis, sin, cos, l.radius, centre, radius)
+                }
+            })
+            for r in its.from..its.to {
+                for j in 0..k.runs[r].count { shows = shape_of(f.things[word(k.lists, (k.runs[r].first + j).to_u64() * 4).to_u64()].now, k.runs[r].solid, shows) }
+            }
+            // 0 is a map that shows nothing yet.
+            if shows == 0 { shows = 1 }
+            if shows == k.held[m].shows {
+                // Nothing moved: the map stays, and its list is taken back.
+                k.runs.truncate(runs)
+                k.lists.truncate(listed)
+                continue
+            }
+            k.held[m].shows = shows
+            k.redraw[m] = true
+            k.cast_runs[m] = its
+            k.packs.redrawn += 1
+            k.packs.cast_triangles += k.triangles(spans, its)
+        }
+    }
+
+    // The lamps whose light can be seen; if there are too many, those that are largest on the picture.
+    k.chosen.clear()
+    for i in 0..f.lamps.len() {
+        let l = f.lamps[i]
+        let (centre, radius) = l.ball(l.shadow is .Wanted(_))
+        if radius <= 0.0 || !lens.sees(centre, radius) { continue }
+        k.chosen.push((radius / std.f32.max(centre.sub(lens.eye).length(), 0.1), i.to_u32()))
+    }
+    while k.chosen.len() > LAMPS_AT_ONCE.to_u64() {
+        let least: u64 = 0
+        for i in 1..k.chosen.len() { if k.chosen[i].0 < k.chosen[least].0 { least = i } }
+        let last = k.chosen.len() - 1
+        k.chosen[least] = k.chosen[last]
+        k.chosen.truncate(last)
+        k.packs.lamps_left_out += 1
+    }
+    k.packs.lamps = k.chosen.len().to_u32()
+    k.lamps.clear()
+    for (_, i) in k.chosen {
+        let l = f.lamps[i.to_u64()]
+        let (map, weight): (f32, f32) = (-1.0, 0.0)
+        for m in 0u64..8 { if k.held[m].lamp == .Some(l.id) {
+            map = m.to_f32()
+            weight = std.f32.smoothstep(0.0, 1.0, k.held[m].weight)
+        } }
+        put3(mut k.lamps, l.position, l.radius)
+        put_colour(mut k.lamps, l.colour, map)
+        match l.kind {
+            .Round => {
+                put3(mut k.lamps, v3(0.0, -1.0, 0.0), -2.0)
+                for x in [1.0f32, 0.0, 1000000.0, l.in_fog] { put(mut k.lamps, x) }
+            }
+            .Cone { towards, inner, outer } => {
+                let (_, c) = core.maths.sin_cos(outer)
+                let (_, full) = core.maths.sin_cos(std.f32.min(inner, outer))
+                put3(mut k.lamps, towards.unit(), c)
+                for x in [1.0 / std.f32.max(full - c, 0.0001), weight, l.reach, l.in_fog] { put(mut k.lamps, x) }
+            }
+        }
+        let (centre, radius) = l.ball(l.shadow is .Wanted(_))
+        put3(mut k.lamps, centre, radius)
+        for x in [if l.fast { 0.6f32 } else { 0.0 }, 0.0, 0.0, 0.0] { put(mut k.lamps, x) }
+    }
+}
+
+fn has_lamp(lamps: [Lamp], id: u32) -> bool {
+    for l in lamps { if l.id == id { return true } }
+    false
+}
+
+/// Materials, fog boxes and particle pools.
+fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
+    k.materials.clear()
+    for m in f.materials {
+        put_colour(mut k.materials, m.base, m.rough)
+        put_colour(mut k.materials, m.glow, m.metal)
+        for x in [m.wet, m.porosity, m.clear, m.bump, m.repeats, 0.0, 0.0, 0.0] { put(mut k.materials, x) }
+        for named in [m.picture, m.detail] { k.materials.push_u32_le(match named { .Some(p) => p.index + 1, .None => 0 }) }
+        for _ in 0..2 { k.materials.push_u32_le(0) }
+    }
+    k.boxes.clear()
+    for b in f.fog.boxes {
+        put3(mut k.boxes, b.centre, b.density)
+        put3(mut k.boxes, b.half, std.f32.max(b.edge, 0.001))
+    }
+    k.pools.clear()
+    k.pool_counts.clear()
+    k.pool_looks.clear()
+    for p in f.pools {
+        let weight = std.f32.clamp(p.weight, 0.0, 1.0)
+        let there = p.count.to_f32() * weight
+        let drawn = if f.parts.transparents { std.f32.ceil(there).to_u32() } else { 0 }
+        k.pool_counts.push(std.num.min(drawn, p.count))
+        k.pool_looks.push(p.look)
+        let (corner, half, shift) = match p.within {
+            .AroundCamera { half } => (lens.eye.sub(half), half, p.travelled.sub(lens.eye).add(half)),
+            .In { centre, half } => (centre.sub(half), half, p.travelled),
+        }
+        let side = half.scale(2.0)
+        put3(mut k.pools, corner, match p.look { .Drops => 0.0, .Rings => 1.0, .Puffs => 2.0 })
+        put3(mut k.pools, side, std.f32.max(p.life, 0.01))
+        put3(mut k.pools, v3(wrapped(shift.x, side.x), wrapped(shift.y, side.y), wrapped(shift.z, side.z)), p.ground)
+        // A drop's streak is what it moves across the picture while the shutter is open, and the camera moves too.
+        put3(mut k.pools, p.velocity.sub(goes), p.shutter)
+        put_colour(mut k.pools, p.colour, p.opacity)
+        for x in [p.size, there, std.f32.max(p.count.to_f32() * 0.1, 1.0), p.seed.to_f32()] { put(mut k.pools, x) }
+    }
+}

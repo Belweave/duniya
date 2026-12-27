@@ -1,0 +1,249 @@
+/// Bodies made while the world runs, by the game: boxes, balls and capsules, up to a ceiling, each with
+/// a number of its own.
+///
+/// **A number is never used for two bodies.** bbox3d hands the place of a body that was removed to the
+/// next one, and tells the two apart by a count of 16 bits: after 65,536 bodies at one place the same
+/// handle comes back. So a made body's number is made from `serial`, which counts up by one for every body made and
+/// never goes down but when the world itself goes back to an earlier tick. That count is in the
+/// state. The bodies of the level keep the number their handle spells, and nothing here removes one.
+///
+/// **It is state**: the table lies in the snapshot and the hash as soon as a body was ever made, also
+/// when all are gone again. A world in which none ever was has the bytes it had before there was such a table.
+namespace sim
+
+/// What a made body looks like: one shape around the body's origin.
+@derive(Copy, Eq, Show)
+pub enum Form {
+    /// Half its widths.
+    Box { half: phys.Vec3 },
+    Ball { radius: f32 },
+    /// Along the body's own y. `half_height` is half of the straight part, so its ends are a radius further.
+    Capsule { half_height: f32, radius: f32 },
+}
+
+/// A body that was made and is there.
+@derive(Copy, Eq, Show)
+pub struct Made {
+    /// 1 for the first body made in this world, and one more for each after it.
+    pub serial: u64
+    pub body: phys.Body
+    pub form: Form
+    /// The tick it was made in.
+    pub tick: u64
+    /// Whose doing it was: the first 32 bytes of a name.
+    pub by: [Name; 2]
+}
+
+/// Why a body was not made. Nothing has changed then.
+@derive(Copy, Eq, Show)
+pub enum NotMade {
+    /// There are as many as the host allows (`MadeBodies.most`).
+    NoRoom,
+    /// Its sizes, place, turn or stuff are none a body can have. See `World.make`.
+    NoBody,
+}
+
+/// How many made bodies a world has room for unless its host says otherwise. Few enough that they and a
+/// level's own stay below the 256 awake bodies up to which bbox3d was measured.
+pub const MADE_MOST: u32 = 128
+
+/// The smallest and the greatest half width, radius or half height, in metres. bbox3d lets shapes sink
+/// 5 mm into one another, so a smaller one is no shape to it.
+pub const FORM_LEAST: f32 = 0.005
+pub const FORM_MOST: f32 = 1000.0
+/// The heaviest stuff, in kilograms a cubic metre: some fifty times lead.
+pub const DENSITY_MOST: f32 = 500000.0
+
+/// The table of them.
+pub struct MadeBodies {
+    /// The most there may be at once. A host sets it when it builds its level, the same for every run of it.
+    pub most: u32
+    /// The serial of the last one made; 0 when none ever was.
+    pub last: u64
+    /// By serial, lowest first.
+    pub rows: Vec<Made>
+    /// The ones removed since the tick began, with their handles: what happened in the tick may still name them.
+    /// Not state: a tick begins with none.
+    gone: Vec<Made>
+}
+
+fn MadeBodies.new() -> MadeBodies { MadeBodies { most: MADE_MOST, last: 0, rows: [], gone: [] } }
+
+/// The bit that tells a made body's number from a level's: a handle's index never has it.
+const MADE_BIT: u64 = 0x8000_0000
+
+/// The number of the body with this serial. No other serial has it.
+pub fn made_number(serial: u64) -> u64 { (serial & 0x7FFF_FFFF) | MADE_BIT | ((serial >> 31) << 32) }
+
+/// The serial a number stands for; 0 when it is no made body's.
+pub fn serial_of(number: u64) -> u64 { if number & MADE_BIT == 0 { 0 } else { (number & 0x7FFF_FFFF) | ((number >> 32) << 31) } }
+
+/// The place in `rows` of the body with this number, if it is there.
+pub fn MadeBodies.find(m: MadeBodies, number: u64) -> Option<u64> {
+    let serial = serial_of(number)
+    if serial == 0 { return .None }
+    let low: u64 = 0
+    let high = m.rows.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if m.rows[middle].serial < serial { low = middle + 1 } else { high = middle }
+    }
+    if low < m.rows.len() && m.rows[low].serial == serial { .Some(low) } else { .None }
+}
+
+/// The body a number names now, of the level or made; one that is gone, or never was, is stale. A number
+/// of the level's is the body's handle spelled in one word, its index low.
+pub fn World.body_named(w: World, number: u64) -> phys.Body {
+    if number & MADE_BIT == 0 {
+        return phys.Body { handle: core.Handle { index: (number & 0xFFFF_FFFF).to_u32(), generation: (number >> 32).to_u32() } }
+    }
+    match w.made.find(number) {
+        .Some(i) => w.made.rows[i].body,
+        .None => phys.Body.none(),
+    }
+}
+
+/// The number of a body: 0 of none. One that was made and removed in this tick keeps its own; an
+/// older one, which a walker may still think it stands on, has none.
+pub fn World.number_of_body(w: World, b: phys.Body) -> u64 {
+    if w.made.last > 0 {
+        for r in w.made.rows { if r.body == b { return made_number(r.serial) } }
+        // The latest first: of two at one place the first may have had the handle of the second.
+        for i in 0..w.made.gone.len() {
+            let r = w.made.gone[w.made.gone.len() - 1 - i]
+            if r.body == b { return made_number(r.serial) }
+        }
+        if !w.physics.holds(b) { return 0 }
+    }
+    b.handle.index.to_u64() | (b.handle.generation.to_u64() << 32)
+}
+
+fn fits(x: f32) -> bool { x >= FORM_LEAST && x <= FORM_MOST }
+fn sane(v: phys.Vec3) -> bool { std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) }
+
+/// Whether a body can be this. A loose body has to weigh something.
+fn Form.can_be(f: Form, m: phys.Material, kind: phys.BodyKind) -> bool {
+    let size = match f {
+        .Box { half } => fits(half.x) && fits(half.y) && fits(half.z),
+        .Ball { radius } => fits(radius),
+        .Capsule { half_height, radius } => fits(half_height) && fits(radius),
+    }
+    size && m.density >= 0.0 && m.density <= DENSITY_MOST && (kind != .Dynamic || m.density > 0.0) &&
+        m.friction >= 0.0 && m.friction <= 1000.0 && m.restitution >= 0.0 && m.restitution <= 1.0
+}
+
+/// Makes a body in this tick, at rest. Answers its number. `turn` has to be a unit quaternion. When it is refused nothing has changed.
+/// Its shape gets its number at the next fixed moment (`phys.World.list_shapes`), as every shape made in a tick does.
+pub fn World.make(mut w: World, form: Form, kind: phys.BodyKind, at: phys.Vec3, turn: phys.Quat, stuff: phys.Material, by: str) -> u64 fails { NotMade } {
+    if !form.can_be(stuff, kind) || !sane(at) { fail .NoBody }
+    if w.made.rows.len() >= w.made.most.to_u64() { fail .NoRoom }
+    let body = try { w.physics.add_body(phys.BodyDef { kind, position: at, rotation: turn })? } catch { _ => fail NotMade.NoBody }
+    let shaped = try {
+        match form {
+            .Box { half } => w.physics.add_box(body, half, stuff)?,
+            .Ball { radius } => w.physics.add_sphere(body, radius, stuff)?,
+            .Capsule { half_height, radius } => w.physics.add_capsule(body, phys.Vec3.new(0.0, -half_height, 0.0), phys.Vec3.new(0.0, half_height, 0.0), radius, stuff)?,
+        }
+    }
+    if shaped is .Err(_) {
+        let _ = try w.physics.remove_body(body)
+        fail .NoRoom
+    }
+    w.made.last += 1
+    w.made.rows.push(Made { serial: w.made.last, body, form, tick: w.tick, by: long_name(by) })
+    made_number(w.made.last)
+}
+
+/// Removes a body that was made. False, and nothing done, for any other: a level's own is not the game's to take away.
+pub fn World.unmake(mut w: World, number: u64) -> bool {
+    let .Some(i) = w.made.find(number) else { return false }
+    let row = w.made.rows[i]
+    if (try w.physics.remove_body(row.body)) is .Err(_) { return false }
+    w.made.gone.push(row)
+    for k in i + 1..w.made.rows.len() { w.made.rows[k - 1] = w.made.rows[k] }
+    w.made.rows.truncate(w.made.rows.len() - 1)
+    true
+}
+
+/// The first 32 bytes of a text.
+fn long_name(text: str) -> [Name; 2] {
+    let b: [u8] = text
+    let words: [u64; 4] = [0; 4]
+    for i in 0..std.num.min(b.len, 32) { words[i / 8] = words[i / 8] | (b[i].to_u64() << (8 * (i % 8))) }
+    [Name { first: words[0], last: words[1] }, Name { first: words[2], last: words[3] }]
+}
+
+/// Who made it. A copy: for tools, not for a tick.
+pub fn Made.maker(m: Made) -> str { "${m.by[0].text()}${m.by[1].text()}" }
+
+// ---- in the snapshot
+
+/// The most, the last serial and how many there are; then a row each: the serial, the handle, the form (which, and three numbers), the tick, the name.
+const MADE_HEADER: u64 = 16
+const MADE_BYTES: u64 = 69
+
+/// Whether a snapshot of this world has the table in it.
+fn World.has_made(w: World) -> bool { w.made.last > 0 }
+
+fn put_made(mut out: std.bytes.Bytes, m: MadeBodies) {
+    out.push_u32_le(m.most)
+    out.push_u64_le(m.last)
+    out.push_u32_le(m.rows.len().to_u32())
+    for r in m.rows {
+        out.push_u64_le(r.serial)
+        out.push_u32_le(r.body.handle.index)
+        out.push_u32_le(r.body.handle.generation)
+        // Its numbers were held to be finite when it was made.
+        let (which, a, b, c): (u8, f32, f32, f32) = match r.form {
+            .Box { half } => (0, half.x, half.y, half.z),
+            .Ball { radius } => (1, radius, 0.0, 0.0),
+            .Capsule { half_height, radius } => (2, half_height, radius, 0.0),
+        }
+        out.push_byte(which)
+        out.push_u32_le(a.to_bits())
+        out.push_u32_le(b.to_bits())
+        out.push_u32_le(c.to_bits())
+        out.push_u64_le(r.tick)
+        for n in r.by {
+            out.push_u64_le(n.first)
+            out.push_u64_le(n.last)
+        }
+    }
+}
+
+/// How long the table that begins at `at` is, if it can be one.
+fn made_length(data: [u8], at: u64) -> u64 fails { BadSnapshot } {
+    if data.len < at + MADE_HEADER { fail .Broken }
+    let count = std.bytes.load_u32_le(data, at + 12).to_u64()
+    if count > std.bytes.load_u32_le(data, at).to_u64() { fail .Broken }
+    MADE_HEADER + MADE_BYTES * count
+}
+
+/// The table that `put_made` wrote at `at`. Its length was checked.
+fn get_made(data: [u8], at: u64) -> MadeBodies fails { BadSnapshot } {
+    let m = MadeBodies.new()
+    m.most = std.bytes.load_u32_le(data, at)
+    m.last = std.bytes.load_u64_le(data, at + 4)
+    let before: u64 = 0
+    for i in 0..std.bytes.load_u32_le(data, at + 12).to_u64() {
+        let r = Reader { at: at + MADE_HEADER + MADE_BYTES * i }
+        let serial = get_u64(mut r, data)
+        // In order, and none later than the last.
+        if serial <= before || serial > m.last { fail .Broken }
+        before = serial
+        let body = get_body(mut r, data)
+        let which = data[r.at]
+        r.at += 1
+        let (a, b, c) = (get(mut r, data)?, get(mut r, data)?, get(mut r, data)?)
+        let form = match which {
+            0 => Form.Box { half: phys.Vec3.new(a, b, c) },
+            1 => Form.Ball { radius: a },
+            2 => Form.Capsule { half_height: a, radius: b },
+            _ => fail .Broken,
+        }
+        let tick = get_u64(mut r, data)
+        let by = [Name { first: get_u64(mut r, data), last: get_u64(mut r, data) }, Name { first: get_u64(mut r, data), last: get_u64(mut r, data) }]
+        m.rows.push(Made { serial, body, form, tick, by })
+    }
+    m
+}

@@ -1,0 +1,177 @@
+/// A real gamepad, through Apple's GameController framework, and its rumble, through CoreHaptics. Both are found at run
+/// time, as the window finds AppKit, so nothing here needs a Mac to be built. On other systems there is no gamepad and
+/// `Gamepads.why` says so.
+///
+/// The system tells a program of pads while the program takes its events, so a loop that calls `Window.next` hears of
+/// one that is plugged in or pulled out; `read` then finds it, or no longer.
+namespace host
+
+/// What a gamepad needs of the system.
+pub extern service PadSystem {
+    @target(os: "macos") fn open_library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn look_up(f: u64, name: std.ffi.CStr) -> u64
+    @indirect fn plain(f: u64) -> u64
+    @indirect fn drop_pool(f: u64, pool: u64)
+    // Messages, by what they take and give.
+    @indirect fn get(f: u64, to: u64, selector: u64) -> u64
+    @indirect fn get_f32(f: u64, to: u64, selector: u64) -> f32
+    @indirect fn get_f64(f: u64, to: u64, selector: u64) -> f64
+    @indirect fn get_with(f: u64, to: u64, selector: u64, x: u64) -> u64
+    @indirect fn get_with_two(f: u64, to: u64, selector: u64, x: u64, y: u64) -> u64
+    @indirect fn get_with_three(f: u64, to: u64, selector: u64, x: u64, y: u64, z: u64) -> u64
+    @indirect fn set_f32(f: u64, to: u64, selector: u64, x: f32)
+    @indirect fn set_two_f32(f: u64, to: u64, selector: u64, x: f32, y: f32)
+    @indirect fn new_parameter(f: u64, to: u64, selector: u64, id: u64, value: f32) -> u64
+    @indirect fn new_event(f: u64, to: u64, selector: u64, kind: u64, parameters: u64, at: f64, seconds: f64) -> u64
+    @indirect fn start(f: u64, to: u64, selector: u64, at: f64, error: u64) -> u64
+    @indirect fn text(f: u64, to: u64, selector: u64, name: std.ffi.CStr) -> u64
+}
+
+/// The system's gamepads. Open it once, on the first thread.
+pub struct Gamepads {
+    /// Why there can be no gamepad here, or nothing.
+    priv missing: str = ""
+    priv send: u64 = 0
+    priv register: u64 = 0
+    priv class_of: u64 = 0
+    priv push_pool: u64 = 0
+    priv pop_pool: u64 = 0
+    /// The haptic engine, and the pad it is of: made when a rumble is first asked of a pad.
+    priv engine: u64 = 0
+    priv engine_of: u64 = 0
+}
+
+const OBJC: std.ffi.CStr = c"/usr/lib/libobjc.A.dylib"
+
+/// Finds the framework. It never fails: where there is none, `read` answers no pad and `why` says why.
+pub fn Gamepads.open() -> Gamepads needs { PadSystem } {
+    if !(std.os.target() is std.os.Os.MacOs) { return Gamepads { missing: "no gamepad here: this system's gamepads are not read yet, only those of macOS" } }
+    let (library, pads, haptics): (u64, u64, u64) = (0, 0, 0)
+    if std.os.target() is std.os.Os.MacOs {
+        library = PadSystem.open_library(OBJC, 2)
+        pads = PadSystem.open_library(c"/System/Library/Frameworks/GameController.framework/GameController", 2)
+        haptics = PadSystem.open_library(c"/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics", 2)
+    }
+    if library == 0 || pads == 0 || haptics == 0 { return Gamepads { missing: "no gamepad here: GameController or CoreHaptics is not on this system" } }
+    Gamepads {
+        send: pad_symbol(library, c"objc_msgSend"), register: pad_symbol(library, c"sel_registerName"), class_of: pad_symbol(library, c"objc_getClass"),
+        push_pool: pad_symbol(library, c"objc_autoreleasePoolPush"), pop_pool: pad_symbol(library, c"objc_autoreleasePoolPop"),
+    }
+}
+
+fn pad_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { PadSystem } {
+    if std.os.target() is std.os.Os.MacOs { return PadSystem.find(library, name) }
+    0
+}
+
+/// Why there can be no gamepad on this system; empty where there can be one, plugged in or not.
+pub fn Gamepads.why(g: Gamepads) -> str { g.missing.clone() }
+
+fn Gamepads.get(g: Gamepads, to: u64, name: std.ffi.CStr) -> u64 needs { PadSystem } {
+    if to == 0 { 0 } else { PadSystem.get(g.send, to, PadSystem.look_up(g.register, name)) }
+}
+fn Gamepads.value(g: Gamepads, of: u64) -> f32 needs { PadSystem } {
+    if of == 0 { 0.0 } else { PadSystem.get_f32(g.send, of, PadSystem.look_up(g.register, c"value")) }
+}
+fn Gamepads.class(g: Gamepads, name: std.ffi.CStr) -> u64 needs { PadSystem } { PadSystem.look_up(g.class_of, name) }
+fn Gamepads.stick(g: Gamepads, pad: u64, name: std.ffi.CStr) -> Stick needs { PadSystem } {
+    let s = g.get(pad, name)
+    Stick { x: g.value(g.get(s, c"xAxis")), y: g.value(g.get(s, c"yAxis")) }
+}
+
+/// The controller to read: the one that was used last, or else the first with sticks. Zero for none.
+fn Gamepads.controller(g: Gamepads) -> u64 needs { PadSystem } {
+    let kind = g.class(c"GCController")
+    let current = g.get(kind, c"current")
+    if g.get(current, c"extendedGamepad") != 0 { return current }
+    let all = g.get(kind, c"controllers")
+    for i in 0..g.get(all, c"count") {
+        let c = PadSystem.get_with(g.send, all, PadSystem.look_up(g.register, c"objectAtIndex:"), i)
+        if g.get(c, c"extendedGamepad") != 0 { return c }
+    }
+    0
+}
+
+/// The pad as it is now, or no pad.
+pub fn Gamepads.read(g: Gamepads) -> PadState needs { PadSystem } {
+    if g.send == 0 { return PadState {} }
+    let pool = PadSystem.plain(g.push_pool)
+    let state = g.state_of(g.controller())
+    PadSystem.drop_pool(g.pop_pool, pool)
+    state
+}
+
+fn Gamepads.state_of(g: Gamepads, controller: u64) -> PadState needs { PadSystem } {
+    let pad = g.get(controller, c"extendedGamepad")
+    if pad == 0 { return PadState {} }
+    let p = PadState {
+        there: true, left: g.stick(pad, c"leftThumbstick"), right: g.stick(pad, c"rightThumbstick"),
+        left_trigger: g.value(g.get(pad, c"leftTrigger")), right_trigger: g.value(g.get(pad, c"rightTrigger")),
+    }
+    let cross = g.get(pad, c"dpad")
+    // In the order of `PAD_BUTTONS`. A pad that lacks one gives nothing for it, and nothing is not pressed.
+    let buttons: [u64; 14] = [
+        g.get(pad, c"buttonA"), g.get(pad, c"buttonB"), g.get(pad, c"buttonX"), g.get(pad, c"buttonY"), g.get(pad, c"leftShoulder"), g.get(pad, c"rightShoulder"),
+        g.get(pad, c"leftThumbstickButton"), g.get(pad, c"rightThumbstickButton"), g.get(cross, c"up"), g.get(cross, c"down"), g.get(cross, c"left"), g.get(cross, c"right"),
+        g.get(pad, c"buttonMenu"), g.get(pad, c"buttonOptions"),
+    ]
+    for i in 0..buttons.len {
+        // Of a message that gives a `BOOL`, only the lowest byte counts.
+        if g.get(buttons[i], c"isPressed") & 0xFF != 0 { p.buttons = p.buttons | (1u16 << i.to_u16()) }
+    }
+    p
+}
+
+/// Shakes the pad once. Whether the system took it: false with no pad, or for one that cannot shake. A second one is added
+/// to the first; one with no strength or no length does nothing.
+pub fn Gamepads.shake(mut g: Gamepads, r: Rumble) -> bool needs { PadSystem } {
+    if g.send == 0 || !(r.seconds > 0.0) || !(r.strong > 0.0 || r.weak > 0.0) { return false }
+    let pool = PadSystem.plain(g.push_pool)
+    let c = g.controller()
+    if c != g.engine_of { g.new_engine(c) }
+    let took = g.engine != 0 && g.play(r)
+    // One that stopped by itself (the pad slept) is made again the next time.
+    if !took { g.new_engine(0) }
+    PadSystem.drop_pool(g.pop_pool, pool)
+    took
+}
+
+/// Gives the engine there was back and makes one for the controller, if it is one that can shake.
+fn Gamepads.new_engine(mut g: Gamepads, controller: u64) needs { PadSystem } {
+    if g.engine != 0 { let _ = g.get(g.engine, c"release") }
+    g.engine = 0
+    g.engine_of = controller
+    let haptics = g.get(controller, c"haptics")
+    if haptics == 0 { return }
+    // Not ours until it is kept: `create` is not one of the names that give an object away.
+    g.engine = g.get(PadSystem.get_with(g.send, haptics, PadSystem.look_up(g.register, c"createEngineWithLocality:"), g.words(c"Default")), c"retain")
+}
+
+fn Gamepads.words(g: Gamepads, t: std.ffi.CStr) -> u64 needs { PadSystem } {
+    PadSystem.text(g.send, g.class(c"NSString"), PadSystem.look_up(g.register, c"stringWithUTF8String:"), t)
+}
+
+/// A pattern of one event: the strength of both parts together, and how much of it is the fine one as its sharpness.
+fn Gamepads.pattern(g: Gamepads, r: Rumble) -> u64 needs { PadSystem } {
+    let (strong, weak) = (between(r.strong, 0.0, 1.0), between(r.weak, 0.0, 1.0))
+    let strength = if strong > weak { strong } else { weak }
+    let list = g.get(g.get(g.class(c"NSMutableArray"), c"new"), c"autorelease")
+    let add = PadSystem.look_up(g.register, c"addObject:")
+    for (id, value) in [(g.words(c"HapticIntensity"), strength), (g.words(c"HapticSharpness"), weak / (strong + weak))] {
+        let one = PadSystem.new_parameter(g.send, g.get(g.class(c"CHHapticEventParameter"), c"alloc"), PadSystem.look_up(g.register, c"initWithParameterID:value:"), id, value)
+        let _ = PadSystem.get_with(g.send, list, add, g.get(one, c"autorelease"))
+    }
+    let event = PadSystem.new_event(g.send, g.get(g.class(c"CHHapticEvent"), c"alloc"), PadSystem.look_up(g.register, c"initWithEventType:parameters:relativeTime:duration:"), g.words(c"HapticContinuous"), list, 0.0, between(r.seconds, 0.0, 30.0).to_f64())
+    let events = g.get(g.get(g.class(c"NSMutableArray"), c"new"), c"autorelease")
+    let _ = PadSystem.get_with(g.send, events, add, g.get(event, c"autorelease"))
+    let none = g.get(g.get(g.class(c"NSArray"), c"new"), c"autorelease")
+    g.get(PadSystem.get_with_three(g.send, g.get(g.class(c"CHHapticPattern"), c"alloc"), PadSystem.look_up(g.register, c"initWithEvents:parameters:error:"), events, none, 0), c"autorelease")
+}
+
+fn Gamepads.play(g: Gamepads, r: Rumble) -> bool needs { PadSystem } {
+    // Starting one that runs does nothing.
+    if PadSystem.get_with(g.send, g.engine, PadSystem.look_up(g.register, c"startAndReturnError:"), 0) & 0xFF == 0 { return false }
+    let player = PadSystem.get_with_two(g.send, g.engine, PadSystem.look_up(g.register, c"createPlayerWithPattern:error:"), g.pattern(r), 0)
+    player != 0 && PadSystem.start(g.send, player, PadSystem.look_up(g.register, c"startAtTime:error:"), 0.0, 0) & 0xFF != 0
+}

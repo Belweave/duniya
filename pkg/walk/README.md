@@ -1,0 +1,104 @@
+# walk
+
+TEST BOX: a grey room to walk about in, and the host loop that plays it. The engine's packages are joined here for the first
+time where a person can play them: `host` (window, gamepad), `sim` and `phys` (the world), `play` (the game half as a hot
+image), `camera`, `anim` (the figure) and `gfx`. The room, the figure, its clips and every number are test content; none of it is engine.
+
+```sh
+pkg/walk/tools/clips.sh                         # once: makes the figure's clips from open motion data (about 30 MB fetched if it is not here)
+pkg/walk/tools/walk.sh                          # builds, OPENS A WINDOW and plays; Escape ends it. No sound
+pkg/walk/tools/walk.sh --replay --shots 300     # plays your last session again with no window, holds every tick, draws tick 300
+pkg/walk/tools/try.sh                           # all that can be shown with no window: tours, tapes, an edit while it runs
+pkg/walk/tools/scene.sh                         # the grey scene with no window: both hand-overs, skips, hashes; --plants for its faults
+pkg/walk/tools/film.sh                          # twenty seconds from the player's camera: out/film.mp4
+blood test pkg/walk                             # and python3 pkg/walk/tools/plant.py for the planted faults
+```
+
+| | Gamepad | Keyboard and mouse |
+|---|---|---|
+| Walk | left stick | W A S D |
+| Look | right stick | mouse, or the arrows |
+| Run | right trigger, or a click of the left stick until it is let go | Shift |
+| Keep facing where the camera looks: step back and aside, slowly | left trigger | Q |
+| Jump | the lower button (A, cross) | Space |
+| End a scene that runs | the right button (B, circle) | Enter |
+| The figure or the bare capsule | the upper button (Y, triangle) | C |
+| Let the mouse go, take it again | | Tab |
+| End | | Escape, or close the window |
+
+**Change how it walks while it runs.** Edit a number at the top of `game/src/game.blood` and save. The terminal says when the new
+code runs, or why it was not taken; the old code goes on until then, and you stay where you are. `src/` is the host: a change there
+needs a new start.
+
+**Change how the figure moves while it runs**, in the same way, in `game/src/figure.blood`: any number of `anim.Tuning` by its name.
+
+## The scene
+
+TEST BOX. Step on the yellow mark: the picture and the figure are taken from you, the figure walks to a plate on the wall, a gate goes up
+and stays up, the figure steps back to look at it, and you have everything again, with no cut and no load. It is one table in
+`game/src/gate.blood` (package `script`), and who has the picture and the figure is package `scene`. Edit it and save, also while it runs.
+
+You may end it at any moment. Then the ticks that are left of it are made at once and shown to nobody, until the figure is yours again, and
+the next picture is your own camera's: the one cut there is, and it was asked for. So whoever skips has the world of whoever watches,
+because it is the same ticks that made it. `tools/scene.sh` holds that hash by hash: it plays the tape of one who skipped with the button
+taken out (`skip=no`), and from the tick on at which the scene has given everything back no tick differs. In between three things do: the
+wish to skip, how much of the picture the scene has, and the buttons of the tick before.
+
+How smooth the hand-overs are is measured from what is shown (`src/handover.blood`): by how much a step from one tick to the next differs from
+the step before it. The bound was written down first; `scene.sh` holds it from five starts, standing, walking and running, with the
+sticks held over both. A session recorded before the room had its gate answers "another room" and is not played.
+
+## The figure
+
+The world has a capsule: it has the place, the speed, the facing and the ground, and it is all that the game reads and all that is
+hashed. The figure follows it (`src/moving.blood`, package `anim`) and nothing reads it back, so the same tape gives the same
+world with the figure, without it (`--body capsule`), and without clips. It has a hash of its own a tick, the third word of a line
+of the log, and a replay holds that too.
+
+Its clips are in `clips.txt` and `runs.txt`, with where each is from, and in [`tools/motion/SOURCES.md`](../../tools/motion/SOURCES.md). None is in Git, nor anything made of them: `clips.sh` makes
+`out/clips.anim`. Without it the capsule is drawn, and the terminal says so. One who is sent back where
+they came from turns by a clip of their own, one for a walk and one for a run (tags 4 and 8). **Credit, wherever a picture is shown:** the 100STYLE
+dataset by Ian Mason (CC BY 4.0); and mocap.cs.cmu.edu, whose database was created with funding from NSF EIA-0196217.
+
+To look at a motion, and to measure it:
+
+```sh
+pkg/walk/tools/walk.sh --script pkg/walk/tapes/look/turn90.pad --name t --from -9,2.2,1.5708 --view front --sheet 112:6:12
+python3 pkg/walk/tools/measure.py pkg/walk/out/t.fig      # foot slide, stick to movement, stops, turns
+```
+
+A sheet is taken from a fixed side of the world: `side` for one who faces along z, `front` for one who faces along x, `play` from
+the player's camera. What each motion is made of and how it looks is in [chapter 15 of the design](../../docs/design/15-characters.md).
+
+## How a picture is made
+
+`src/hand.blood`, `Hand.frame`, once a refresh of the display. There is one such loop: `src/main.blood` takes edits of the game before a
+tick of it, and the app of `app/` does not.
+
+1. The pad, the keys and the mouse are read. The look turns by them at once, and this very picture shows it.
+2. The ticks that are due are made, 60 a second. One record a tick goes on the tape (`src/hands.blood`): the stick after its dead
+   zone and curve, the triggers, the buttons and where the camera looks, all rounded once. The world is given what is read back
+   from the tape, so there is nothing it got that the tape does not hold.
+3. Everything is drawn between the last two ticks. The camera asks the real physics how far a ball gets.
+
+The walker is therefore seen up to a tick late, and the look is not. Neither the camera nor the picture's rate reaches the world.
+
+## What is written
+
+`out/session.tape` and `out/session.log`, every 30 seconds and at the end. The log has the mark of the room it was made in (a hash
+of the world as it is built, before anybody has moved in it), the image the game half began on, a line
+`swap TICK ID` for each edit that was taken, and the hash of both halves after every tick. The images are kept in `out/kept` by the
+id of their sources, so a session with edits in it plays again too. On a machine without those images the sources as they are now
+play the tape, and the program says so.
+
+A session of another room cannot play here. `--replay` says "this session was made in another room" before the first tick, plays
+nothing, and ends with 3. A change of the room changes its mark, and so does a change of how the engine keeps its state. A log
+without a mark, from an older version, is played, and the program says that it may have been made in another room.
+
+A tour (`tapes/*.pad`) is what a pad does, as text: see `host.PadScript`.
+
+## Grants
+
+`Scheduler`: `phys`. `Fs`: the tape, the log, the pictures, the game's sources. `Process`: the compiler, and the rehearsal, which is
+this program again. `Clock`: the pace of a run by hand; a script and a tape read it only to say how long a build took. `Stdio`: what
+it says. `Env`: `gfx` finding its chip. `src/run.blood`, `level.blood`, `hands.blood` and `draw.blood` need none of them.

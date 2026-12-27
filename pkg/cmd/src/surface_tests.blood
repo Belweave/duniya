@@ -1,0 +1,225 @@
+/// One definition, every surface.
+namespace cmd_tests
+
+test "one line of source puts the range into the help, the schema, the guide and the refusal" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let r = registry()
+        // `type Scale = f32 where self > 0.0 && self <= 1.0` is the only place the limits are written.
+        assert r.help("look")?.contains("range: 0.0 < scale <= 1.0")
+        assert r.page("look")?.contains("range: 0.0 < scale <= 1.0")
+        assert r.schema("look")?.contains("\"scale\":{\"type\":\"number\",\"exclusiveMinimum\":0.0,\"maximum\":1.0,")
+        assert (by_words("look --scale 2").refusal() ?? cmd.refusal(.BadJson, "", "")).what == "scale is 2.0; Scale needs scale > 0.0 && scale <= 1.0"
+        // The limits the surfaces show are the limits the type's own predicate keeps.
+        assert by_json("look", "{\"scale\":1.0}").ok()
+        assert by_json("look", "{\"scale\":1.0001}").code() == "out_of_range"
+        assert by_json("look", "{\"scale\":0.0}").code() == "out_of_range"
+        assert by_json("look", "{\"scale\":0.0001}").ok()
+        // A plain type shows the limits of the type.
+        assert r.help("step")?.contains("range: 0 to 4294967295")
+        assert r.schema("step")?.contains("\"n\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295,")
+        assert r.schema("show")?.contains("\"rows\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255,")
+    }
+}
+
+test "every field of every command is on every surface, with its default" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let r = registry()
+        assert r.names() == ["look", "step", "show"]
+        for spec in r.specs() {
+            let help = spec.help("duniya")
+            let page = spec.page("duniya")
+            let schema = std.json.Value.parse(spec.schema())?
+            let properties = schema.get("properties")?
+            let required: Vec<str> = []
+            assert properties.len() == spec.fields.len()
+            for f in spec.fields {
+                assert help.contains("${f.flag()} ")
+                assert page.contains("  ${f.flag()}")
+                if !f.doc.is_empty() { assert help.contains(f.doc) && page.contains(f.doc) }
+                if !f.unit.is_empty() { assert help.contains("unit: ${f.unit}") && page.contains("unit: ${f.unit}") }
+                let property = properties.get(f.name)?
+                if f.required {
+                    required.push(f.name.clone())
+                    assert !spec.defaults.has(f.name)
+                    assert property.get_view("default") is .None
+                    assert help.contains("(required)") || help.contains("; required)")
+                } else {
+                    // The default on every surface is the one the struct itself holds.
+                    let default = spec.defaults.get(f.name) ?? cmd.Value.Text { value: "NO DEFAULT" }
+                    assert property.get("default")?.encode() == default.to_json()
+                    assert help.contains("default: ${default.to_text()}")
+                    assert page.contains("default: ${default.to_text()}")
+                }
+            }
+            assert schema.get("required")?.encode() == std.json.encode(required)
+            assert schema.get("additionalProperties")? == std.json.Value.Bool { value: false }
+        }
+        assert r.spec("show")?.fields[0].required
+        assert r.help("show")?.contains("usage: duniya show <thing> [--revision WHOLE] [--full|--no-full] [--rows WHOLE]\n")
+        assert r.help("look")?.contains("usage: duniya look [--camera TEXT] [--aov colour|depth|normals] [--sheet TEXT] [--scale NUMBER]\n")
+    }
+}
+
+test "the guide page says what, when, when not, what next, and each argument" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let page = registry().page("look")?
+        assert page.starts_with("look: Take a picture of the world as a camera sees it.\n")
+        assert page.contains("\narea: look\n")
+        assert page.contains("\nuse when: you changed something that can be seen\n")
+        assert page.contains("\nnot when: you want to know what a thing is: use show\n")
+        assert page.contains("\nnext: show, step\n")
+        assert page.contains("\nundo: not needed\n")
+        assert page.contains("\ntakes: guess\n")
+        assert page.contains("\nreach: cmd_tests.Gpu\n")
+        assert page.contains("  --scale\n      How much smaller than the full picture.\n      type: number (Scale); unit: fraction of full size; range: 0.0 < scale <= 1.0; default: 0.5\n")
+        assert page.contains("  --aov\n      What to draw for each pixel.\n      type: one of colour, depth, normals; default: colour\n")
+        assert page.contains("  --sheet\n      Several moments on one picture.\n      type: text, may be left out; default: none\n")
+        assert page.contains("\nexample\n  duniya look --aov depth --scale 0.25\n")
+        assert page.contains("  no_camera: no camera has that name\n")
+        assert page.contains("  busy: the renderer is in the middle of a frame (sending again can help)\n")
+        let menu = registry().menu()
+        assert menu == "know\n  show: Say every value of a thing.\nrun\n  step: Advance the world by whole ticks.\nlook\n  look: Take a picture of the world as a camera sees it.\none command in full: duniya describe NAME\n"
+    }
+}
+
+test "the guide's example is run word for word" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let r = registry()
+        let ran: u64 = 0
+        for spec in r.specs() {
+            // The line as the page prints it, less the program's name.
+            let page = spec.page("duniya")
+            let at = page.find("\nexample\n  duniya ")?
+            let line: str = page[at + 18..page.len()].lines()[0]
+            assert line == spec.example
+            let receipt = by_words(line)
+            std.test.assert_eq(line, receipt.code(), "")
+            assert receipt.ok() && receipt.command() == spec.name
+            ran = ran + 1
+        }
+        assert ran == 3
+        // What the example for `look` asked for is what the command used.
+        assert by_words(r.spec("look")?.example).given().to_json() == "{\"camera\":\"active\",\"aov\":\"depth\",\"sheet\":null,\"scale\":0.25}"
+    }
+}
+
+test "the reach on every surface is the function's needs row, and the hints follow from it" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let r = registry()
+        assert r.spec("look")?.needs == ["cmd_tests.Gpu"]
+        assert r.spec("step")?.needs == ["cmd_tests.World"]
+        assert r.spec("show")?.needs.is_empty()
+        assert r.spec("look")?.hints(reaches())? == cmd.Hints { read_only: true, destructive: false, idempotent: true }
+        assert r.spec("step")?.hints(reaches())? == cmd.Hints { read_only: false, destructive: false, idempotent: false }
+        assert r.spec("show")?.hints(reaches())? == cmd.Hints { read_only: true, destructive: false, idempotent: true }
+        let tools = std.json.Value.parse(r.tools_json(reaches())?)?
+        assert tools.len() == 3
+        let step = tools.at(1)?
+        assert (step.get("name")?.as_str() ?? "") == "step"
+        assert step.get("annotations")?.get("readOnlyHint")? == std.json.Value.Bool { value: false }
+        assert step.get("inputSchema")?.encode() == r.schema("step")?
+        // A service nobody classified is not passed off as harmless.
+        let unknown = try { let _ = r.spec("step")?.hints([])?; "" } catch { cmd.Refusal { code, .. } => code }
+        assert unknown == "broken_command"
+        // An irreversible command over a writing service is destructive.
+        let wipe = cmd.Spec { undo: .Irreversible, ..r.spec("step")? }
+        assert wipe.hints(reaches())?.destructive
+    }
+}
+
+test "describe --errors lists every code a caller can be sent" {
+    provide { Gpu.TestBox, World.TestBox } {
+        let r = registry()
+        let text = r.errors_text()
+        for own in std.Variants.values<cmd.Own>() {
+            assert text.contains("  ${own.code()}: ${own.means()}\n")
+        }
+        assert text.contains("look\n  no_camera: no camera has that name\n  busy: the renderer is in the middle of a frame (sending again can help)\n")
+        let v = std.json.Value.parse(r.errors_json())?
+        assert v.get("every_command")?.len() == std.Variants.count<cmd.Own>()
+        assert v.get("by_command")?.get("look")?.len() == 2
+        // Every refusal these tests can provoke carries a listed code.
+        let lines = ["look --colour red", "look --scale 9", "show", "step three", "look --aov purple", "step --n 1 --n 2",
+            "fly", "look --scale", "look --camera lost", "look --camera busy", "look --camera cracked"]
+        for line in lines {
+            let receipt = by_words(line)
+            assert !receipt.ok()
+            assert r.lists_code(cmd.words_of(line)[0], receipt.code())
+        }
+        assert !r.lists_code("look", "lens_cracked")
+        assert !r.lists_code("step", "no_camera")
+    }
+}
+
+test "a thin front answers describe, call and plain words from the one registry" {
+    provide { Gpu.TestBox, World.TestBox } {
+        assert front("describe look") == registry().page("look")?
+        assert front("describe look --json") == registry().describe_json("look")?
+        assert front("describe --errors") == registry().errors_text()
+        assert front("describe") == registry().menu()
+        assert front("describe fly").starts_with("refused describe: unknown_command\nwhat: no command is called `fly`; there are look, step, show\n")
+        assert front("call step '{\"n\":2}' --json") == by_json("step", "{\"n\":2}").to_json()
+        assert front("step 2 --json") == front("call step '{\"n\":2}' --json")
+        assert front("step 2") == by_words("step 2").to_text()
+        // And each answer is the named command's own, not merely the same answer twice.
+        assert front("describe step").starts_with("step: Advance the world by whole ticks.\n")
+        assert front("describe step --json").starts_with("{\"name\":\"step\",")
+        assert front("call step '{\"n\":2}' --json").starts_with("{\"ok\":true,\"command\":\"step\",\"given\":{\"n\":2},")
+        assert front("call look '{\"n\":2}' --json").contains("\"code\":\"unknown_argument\"")
+        assert front("show hall").starts_with("ok show\ngiven: thing=hall revision=none full=false rows=20\n")
+    }
+}
+
+test "a definition that does not hold together is a fault, and does not run" {
+    provide { Gpu.TestBox, World.TestBox } {
+        assert registry().faults().is_empty()
+    }
+    let t = cmd.Turn.listing()
+    broken_commands(mut t)
+    let faults = cmd.Turn.registry(move t, "duniya").faults()
+    assert faults.contains("stale-example: the example does not fit the definition: out_of_range: n is 99; Small needs n <= 10")
+    assert faults.contains("stale-example: two commands have this name")
+    assert faults.contains("stale-example: next names `nowhere`, which is no command")
+    let call = cmd.Turn.call("stale-example", .Json { text: "{}" })
+    broken_commands(mut call)
+    assert cmd.Turn.receipt(move call, stamp()).code() == "broken_command"
+}
+
+test "a rule is read as a range only when all of it is understood" {
+    assert cmd.Range.from_rule("self > 0.0 && self <= 1.0") == .Some(cmd.Range { low: "0.0", low_open: true, high: "1.0", high_open: false })
+    assert cmd.Range.from_rule("100 <= self && self <= 599") == .Some(cmd.Range { low: "100", low_open: false, high: "599", high_open: false })
+    assert cmd.Range.from_rule("self < 60") == .Some(cmd.Range { low: "", low_open: false, high: "60", high_open: true })
+    assert cmd.Range.from_rule("1 < self") == .Some(cmd.Range { low: "1", low_open: true, high: "", high_open: false })
+    assert cmd.Range.from_rule("self >= -0.5f32") == .Some(cmd.Range { low: "-0.5", low_open: false, high: "", high_open: false })
+    assert cmd.Range.from_rule("self % 2 == 0") is .None
+    assert cmd.Range.from_rule("self > 0 && self % 2 == 0") is .None
+    assert cmd.Range.from_rule("self > 0 && self > 1") is .None
+    assert cmd.Range.from_rule("self < other") is .None
+    assert cmd.Range.from_rule("") is .None
+    // A rule that is not a range is shown as it is written, with the argument's name.
+    let even = cmd.Field { name: "n", doc: "", unit: "", kind: .Int { lowest: 0, highest: 255 }, positional: false, required: false, refined: "Even", rule: "self % 2 == 0" }
+    assert even.range_text() == "n % 2 == 0"
+}
+
+@derive(cmd.Arg, Copy, Eq)
+pub enum Pass { ColourGraded, LightmapDensity, Ids }
+
+test "values keep the spelling and the limits of their types" {
+    assert cmd.Arg.kind<Pass>() == cmd.Kind.Choice { names: ["colour-graded", "lightmap-density", "ids"] }
+    let v = cmd.Arg.to_value<Pass>(.LightmapDensity)
+    assert v == cmd.Value.Text { value: "lightmap-density" }
+    assert cmd.Arg.from_value<Pass>(v) is .Some(.LightmapDensity)
+    assert cmd.Arg.from_value<Pass>(cmd.Value.Text { value: "Ids" }) is .None
+    assert cmd.Arg.from_value<Pass>(cmd.Value.Bool { value: true }) is .None
+    assert cmd.Arg.from_value<u8>(cmd.Value.Int { negative: false, size: 255 }) is .Some(255)
+    assert cmd.Arg.from_value<u8>(cmd.Value.Int { negative: false, size: 256 }) is .None
+    assert cmd.Arg.from_value<u32>(cmd.Value.Int { negative: true, size: 1 }) is .None
+    assert cmd.Arg.from_value<i64>(cmd.Value.Int { negative: true, size: 9223372036854775808 }) is .Some(std.i64.MIN)
+    assert cmd.Arg.from_value<i64>(cmd.Value.Int { negative: false, size: 9223372036854775808 }) is .None
+    assert cmd.Arg.to_value<i64>(-4) == cmd.Value.Int { negative: true, size: 4 }
+    assert cmd.Arg.to_value<i64>(std.i64.MIN).to_json() == "-9223372036854775808"
+    assert cmd.Arg.from_value<Option<u32>>(cmd.Value.Null) is .Some(.None)
+    assert cmd.Arg.to_value<f32>(0.1) == cmd.Value.Num { value: 0.1 }
+    assert cmd.words_of("  look  --camera \"top left\" --sheet \"\" ") == ["look", "--camera", "top left", "--sheet", ""]
+    assert cmd.words_of("call step '{\"n\": 2}' it's") == ["call", "step", "{\"n\": 2}", "its"]
+}

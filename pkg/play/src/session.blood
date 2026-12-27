@@ -1,0 +1,287 @@
+/// A session's game half: the hot image of `game/` as the game phase of `sim`'s tick, acting
+/// on the real world through `api.World`; both halves snapshotted and restored together; and
+/// THE swap, one blocking call between two ticks.
+///
+/// Why the tick is `Session.step` and not `sim.step` with a `sim.Game`. A `sim.Game` is four
+/// stored functions, and Blood 0.0.24 lets no stored function reach an image: a call across
+/// the line needs `std.Unsafe`, which only a root may open, and neither an exported function
+/// nor a function with a `needs` row can be a `fn(...)` value. So the phase, the pack and the
+/// unpack of an image cannot be a `sim.Game`'s. They are closures, given to `sim`'s forms that
+/// take closures: `sim.step_in_two`, `World.snapshot_with`, `World.restore_with`,
+/// `Rewind.note_with`, `Rewind.seek_with`.
+namespace play
+
+/// The stop code of the host's own, beside `api.STOP_NOT_RUN` and `api.STOP_BAD_CODE`. A game's
+/// codes are 1 to `api.STOP_HOST - 1` and come through `sim.GameStopped.code` as they were.
+///
+/// The world could not be lent to the game phase or taken back from it.
+pub const STOP_NO_STAGE: u32 = 0xFFFF_FF03
+
+/// What a session's game half is made from.
+pub struct Setup {
+    /// The sources of the image. `kept` must name the folder that keeps every image by its id.
+    sources: live.Sources,
+    /// The program a rehearsal runs, with its own words: this very program. It builds its
+    /// world as it always does and, when `live.asked(args)` is `.Some`, hands that to
+    /// `play.rehearse` and leaves.
+    rehearser: Vec<str>,
+    /// How many ticks a rehearsal runs on the copy of both halves. 0 switches it off: new code
+    /// that traps then ends the host.
+    rehearse_ticks: u64 = 30,
+    /// The seed of the game's half.
+    seed: u64 = 1,
+    /// The bodies the game may name, in the order of `api.World.body(place)`.
+    bodies: Vec<phys.Body> = [],
+}
+
+/// A running game half.
+pub struct Session {
+    /// The image, the box of the game's state and the generation, as `live` holds them.
+    live: live.Live,
+    /// How an edit is taken. `plan.sources.game` and `.api` may be pointed elsewhere before a swap.
+    plan: live.Plan,
+    priv stage: u64,
+}
+
+priv fn failed(stage: live.Stage, why: str) -> live.Failed { live.Failed { why: "$stage: $why" } }
+
+/// Starts a fresh game on an image that is already open: one a host opened by its path, or a
+/// test's door that is no file.
+pub fn start_on(setup: Setup, move image: live.Image) -> Session needs { api.Ask, Line } fails { live.Failed } {
+    let stage = try { stage_new(setup.bodies)? } catch { _ => fail failed(.Door, "the spare world could not be made") }
+    let started = try live.start(move image, setup.seed, offer(), hands_for(stage))
+    match move started {
+        .Ok(l) => {
+            let s = Session {
+                live: l,
+                plan: live.Plan { sources: setup.sources.clone(), rehearser: setup.rehearser.clone(), rehearse_ticks: setup.rehearse_ticks },
+                stage,
+            }
+            s.learn()
+            s
+        },
+        .Err(api.Refused { why }) => {
+            let _ = std.hot.try_box_drop<Stage>(stage)
+            fail failed(.Door, why)
+        },
+    }
+}
+
+/// Builds the image of the sources (or finds it kept) and starts a fresh game on it. Waits for
+/// the compiler: there is no tick yet to keep going. `clock` is the caller's, in nanoseconds.
+pub fn start(setup: Setup, clock: () -> u64) -> Session needs { live.Loader, api.Ask, Line, std.sys.Fs, std.sys.Process } fails { live.Failed } {
+    if setup.sources.kept.is_empty() { fail failed(.Assemble, "Setup.sources.kept names no folder: every image of a session is kept by its id") }
+    let reload = live.Reload.new(live.Plan { sources: setup.sources.clone(), rehearser: [], rehearse_ticks: 0 })
+    let first = try reload.first(clock)
+    reload.close()
+    let built = match first {
+        .Ok(b) => b,
+        .Err(live.Failed { why }) => fail failed(.Assemble, why),
+    }
+    if !built.ok { fail failed(.Build, setup.sources.named(built.message)) }
+    let image = try { live.open(built.image)? } catch { api.Refused { why } => fail failed(.Load, why) }
+    start_on(setup, move image)?
+}
+
+/// Starts a fresh game on the kept image `id`: nothing is built, and the sources need not be there.
+pub fn start_kept(setup: Setup, id: str) -> Session needs { live.Loader, api.Ask, Line } fails { live.Failed } {
+    let image = try { live.open(live.kept_file(setup.sources.kept, id))? } catch { api.Refused { why } => fail failed(.Load, why) }
+    start_on(setup, move image)?
+}
+
+/// The id of the image that runs now: the name of its kept file, the same on every machine
+/// for the same sources. What a tape records at a swap tick.
+pub fn Session.id(s: Session) -> str { live.id_of(s.live.image.path) ?? "" }
+
+/// Gives the session's boxes back: the game's state and the stage.
+pub fn Session.close(move s: Session) needs { api.Ask } {
+    let _ = s.live.image.call(api.GAME_DROP, s.live.state, 0, s.live.hands) ?? api.NONE
+    let _ = std.hot.try_box_drop<Stage>(s.stage)
+}
+
+// ---- the tick -----------------------------------------------------------------------------
+
+/// THE tick with the game's two calls given as a closure, for a game that needs a service.
+/// It is `sim.step_in_two`, and was written here before `sim` had that.
+pub fn tick(mut w: sim.World, record: sim.Record, game: (sim.When, mut sim.World) -> u32) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    sim.step_in_two(mut w, record, game)?
+}
+
+/// One of the game's two calls of a tick (`sim.When`): the world is lent to the stage, the image's
+/// systems for that call run in order and act on it through `api.World`, and the world is taken
+/// back. Answers `api.GO` or the code that stopped the tick. It asks for no memory (`steady`,
+/// below, holds it to that).
+pub fn Session.phase(s: Session, when: sim.When, mut w: sim.World) -> u32 needs { api.Ask } {
+    if !change_places(s.stage, mut w, true) { return STOP_NO_STAGE }
+    // Whose doing each act is, for the tally.
+    let code = s.live.run_telling(when == .After) { place => runs(s.stage, when, .Some(place)) }
+    runs(s.stage, when, .None)
+    if !change_places(s.stage, mut w, false) { return STOP_NO_STAGE }
+    code
+}
+
+/// Calls an entry of the image by its name, with the world on the stage as in a game phase:
+/// a question a host puts to the game between two ticks. `.None` when the image has no such
+/// entry, or the world could not be lent.
+pub fn Session.ask(s: Session, mut w: sim.World, name: str, arg: u64) -> Option<u64> needs { api.Ask } {
+    if !change_places(s.stage, mut w, true) { return .None }
+    let got = try s.live.image.call(name, s.live.state, arg, s.live.hands)
+    if !change_places(s.stage, mut w, false) { return .None }
+    match got {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// For a host that measures (`room bench=N`): `n` reads of the first body's position served
+/// on the host's side alone, with no line crossed. Answers a number made from every answer,
+/// so that the work cannot be left out.
+pub fn Session.served_alone(s: Session, mut w: sim.World, n: u64) -> u64 {
+    if !change_places(s.stage, mut w, true) { return 0 }
+    let sum: u64 = 0
+    provide { api.World.OnStage(s.stage) } {
+        let b = api.World.body(0)
+        for _ in 0..n { sum += api.World.position(b).v.y.to_bits().to_u64() }
+    }
+    let _ = change_places(s.stage, mut w, false)
+    sum
+}
+
+/// The same for `n` openings of the stage's box and nothing else.
+pub fn Session.box_alone(s: Session, n: u64) -> u64 {
+    let sum: u64 = 0
+    for _ in 0..n { sum += on_stage<u64>(s.stage, 1) { mut st => st.bodies.len() } }
+    sum
+}
+
+/// Moves both halves on by one tick. `record` is the tape's record for it: `tape.at(w.tick)`.
+/// A game that answers a stop code ends the tick with `sim.GameStopped` and that code.
+pub fn Session.step(s: Session, mut w: sim.World, record: sim.Record) needs { api.Ask } fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    sim.step_in_two(mut w, record) { when, mut world => s.phase(when, mut world) }?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_phase(s: Session, when: sim.When, mut w: sim.World) -> u32 needs { api.Ask } { s.phase(when, mut w) }
+
+/// Runs ticks up to `to` with both of the game's calls under a budget of no memory at all: the table
+/// walked on every call, the words of every call, the stage's box and every operation of
+/// `api.World`. It returns only if nothing went over; an allocation stops the program there
+/// (exit 101). `Session.step` itself carries no budget, on purpose: bbox3d asks for memory
+/// when a push wakes a sleeping island (pkg/phys/README.md), and that must not end a host.
+pub fn steady(s: Session, mut w: sim.World, tape: sim.Tape, to: u64) needs { api.Ask } fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    while w.tick < to { sim.step_in_two(mut w, tape.at(w.tick)) { when, mut world => budgeted_phase(s, when, mut world) }? }
+}
+
+// ---- both halves, together ----------------------------------------------------------------
+
+/// Takes both halves as they are between two ticks: the host's as `sim` packs it, the game's
+/// as the image packs it. `into.hash()` is the hash of the tick.
+pub fn Session.snapshot(s: Session, mut w: sim.World, mut into: sim.Snapshot) needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused } {
+    let packed = s.live.pack()?
+    w.snapshot_with(mut into) { mut out => out.push_bytes(packed) }?
+}
+
+/// How a host's half begins that has with it what its shapes are made of.
+const HALF_MAGIC: [u8; 8] = b"DUNHALF1"
+
+/// The host's half alone, as bytes, for a rehearsal: a `sim.Snapshot` with an empty game section. A snapshot names a
+/// box by its number in the world's table, and a level built again has no box that the game made; so where a body
+/// was ever made the table goes in front, behind `HALF_MAGIC` and its length. `take_half` reads both.
+pub fn host_half(mut w: sim.World) -> Vec<u8> fails { sim.Nan, phys.Refusal } {
+    let snap = sim.Snapshot.new()
+    w.snapshot(sim.Game.none(), mut snap)?
+    if w.made.last == 0 { return snap.bytes().to_vec() }
+    let out = std.bytes.Bytes.with_capacity(snap.bytes().len * 2)
+    out.push_bytes(HALF_MAGIC)
+    out.push_u64_le(0)
+    w.physics.save_shapes(mut out)
+    out.put_u64_le(8, out.len() - 16)
+    out.push_bytes(snap.bytes())
+    out.into_vec()
+}
+
+/// Makes a world of the same level the one `host_half` was asked of.
+pub fn take_half(mut w: sim.World, data: [u8]) fails { sim.BadSnapshot } {
+    let from: u64 = 0
+    if data.len >= 16 && data[..8] == HALF_MAGIC[..] {
+        let long = std.bytes.load_u64_le(data, 8)
+        if long > data.len - 16 { fail .Broken }
+        try { w.physics.load_shapes(data[16..16 + long])? } catch { _ => fail sim.BadSnapshot.Broken }
+        from = 16 + long
+    }
+    w.restore(sim.Game.none(), sim.Snapshot.from_bytes(data[from..])?)?
+}
+
+/// Makes both halves the ones the snapshot was taken of, or fails with neither changed. The
+/// game's bytes may be an older image's: the image reads them as it reads a carry-over, by
+/// field name, mended, every row counted, and refuses them otherwise (`.GameRefused`).
+pub fn Session.restore(s: Session, mut w: sim.World, snap: sim.Snapshot) needs { api.Ask } fails { sim.BadSnapshot } {
+    if snap.is_empty() { fail sim.BadSnapshot.Empty }
+    // `sim` gives the game its bytes, and gives it back what it held if the host's half then
+    // refuses. A game that cannot say what it holds is given nothing.
+    let was = s.live.pack() catch { api.Refused { .. } => fail sim.BadSnapshot.GameRefused }
+    w.restore_with(snap, { mut out => out.push_bytes(was) }) { data =>
+        let given = try s.live.restore(data.to_vec())
+        given is .Ok(_)
+    }?
+}
+
+/// The hash of the host's half alone: equal before and after a swap that left it untouched.
+pub fn host_hash(mut w: sim.World) -> u64 fails { sim.Nan, phys.Refusal } {
+    let snap = sim.Snapshot.new()
+    w.snapshot(sim.Game.none(), mut snap)?
+    snap.hash()
+}
+
+// ---- rewind -------------------------------------------------------------------------------
+
+/// `sim.Rewind` for a session: the same ring of snapshots, with the game's half in each, and
+/// a replay that runs the image.
+pub struct Rewind {
+    priv ring: sim.Rewind,
+    priv every: u64,
+}
+
+/// Keeps a snapshot every `every` ticks, and the last `keep` of them.
+pub fn Rewind.new(every: u64, keep: u64) -> Rewind requires every > 0 && keep > 0 {
+    Rewind { ring: sim.Rewind.new(every, keep), every }
+}
+
+pub fn Rewind.has(r: Rewind, tick: u64) -> bool { r.ring.has(tick) }
+pub fn Rewind.oldest(r: Rewind) -> Option<u64> { r.ring.oldest() }
+
+/// The tick of the snapshot a `seek` to `tick` starts from: the last one kept at or before it.
+/// The ticks after it up to `tick` are run again, by the image that runs at the time of the seek.
+pub fn Rewind.from(r: Rewind, tick: u64) -> Option<u64> { r.ring.from(tick) }
+
+/// Call once before the first tick and after every tick. Takes a snapshot of both halves when
+/// the world's tick is a multiple of `every`.
+pub fn Rewind.note(mut r: Rewind, s: Session, mut w: sim.World) needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused } {
+    if w.tick % r.every != 0 { return }
+    let packed = s.live.pack()?
+    r.ring.note_with(mut w) { mut out => out.push_bytes(packed) }?
+}
+
+/// Makes both halves the ones they were after tick `tick`: back to the last snapshot at or
+/// before it, then the tape replayed from there BY THE IMAGE THAT RUNS NOW. To repeat a
+/// stretch that an older image ran, take that image first (`Session.take_kept`). A snapshot an
+/// older image packed is read as `Session.restore` reads it. Snapshots of later ticks are
+/// forgotten.
+pub fn Rewind.seek(mut r: Rewind, s: Session, mut w: sim.World, tape: sim.Tape, tick: u64) needs { api.Ask } fails { sim.OutOfRange, sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped, api.Refused } {
+    if tick > tape.len() { fail sim.OutOfRange { tick: tick } }
+    if tick < w.tick {
+        let from = r.from(tick) ?? fail sim.OutOfRange { tick: tick }
+        // The ring gives no snapshot out, so it is asked to go to exactly the tick of the one
+        // it keeps: that restores both halves as `Session.restore` does and replays nothing.
+        // The replay is below, where a game that cannot be packed is a failure with a name.
+        let was = s.live.pack()?
+        r.ring.seek_with(mut w, tape, from, { when, mut world => s.phase(when, mut world) }, { mut out => out.push_bytes(was) }) { data =>
+            let given = try s.live.restore(data.to_vec())
+            given is .Ok(_)
+        }?
+    }
+    while w.tick < tick {
+        s.step(mut w, tape.at(w.tick))?
+        r.note(s, mut w)?
+    }
+}

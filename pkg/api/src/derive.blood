@@ -1,0 +1,271 @@
+/// The two derivers of `api`, and the few functions derived code calls. Derived code is kept
+/// to calls of plain functions, so what crosses the line at run time is written here once.
+namespace api.internal
+
+// ---- called by derived code
+
+pub fn shape(name: str, text: str, hash: u64) -> api.Shape {
+    api.Shape { name: name.clone(), text: text.clone(), hash }
+}
+
+pub fn offer(name: u64, shape: u64, fp: u64, ctx: u64) -> api.Table {
+    api.Table { name, shape, fp, ctx }
+}
+
+// ---- compile time
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn scalar_name(kind: std.meta.Scalar) -> str fails { std.meta.Refused } {
+    match kind {
+        .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64",
+        .I32 => "i32", .I64 => "i64", .F32 => "f32", .F64 => "f64",
+        _ => fail refused("", "only bool, u8, u16, u32, u64, i32, i64, f32 and f64 cross the line as words"),
+    }
+}
+
+/// How a type lies in the words, as text: `u32`, or `api.V3{x:f32,y:f32,z:f32}`. `words` counts
+/// the words it takes. A type that is not numbers all the way down is refused, by name.
+priv fn layout(s: std.meta.Schema, t: std.meta.Ty, at: str, mut words: u64) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(s, t) {
+        .Unit => "()",
+        .Bool => { words += 1; "bool" },
+        .Scalar { kind } => { words += 1; scalar_name(kind)? },
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            let std.meta.DefShape.Struct { fields, .. } = info.shape else {
+                fail refused(at, "${info.path} cannot cross the line: only numbers and structs of numbers do")
+            }
+            let out = "${info.path}{"
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                out.push("${fields[i].name}:${layout(s, fields[i].ty, at, mut words)?}")
+            }
+            out.push("}")
+            out
+        },
+        _ => fail refused(at, "this type cannot cross the line: only numbers and structs of numbers do"),
+    }
+}
+
+/// Deriver for `@derive(api.Flat)` on a struct: its fields, in order, as words.
+pub fn derive_flat(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let std.meta.DefShape.Struct { fields, .. } = info.shape else {
+            fail refused("", "api.Flat is derived on a struct of numbers")
+        }
+        let count: u64 = 0
+        for f in fields { let _ = layout(s, f.ty, "${info.name}.${f.name}", mut count)? }
+        if count > api.WORDS { fail refused(info.name, "takes $count words; one call carries ${api.WORDS}") }
+        let b = std.meta.builder(s)
+        let flat = s.trait_def
+        let steps: Vec<std.meta.Step> = []
+        let inits: Vec<std.meta.FieldInit> = []
+        for f in fields {
+            let x = std.meta.param(mut b, 0)
+            let held = std.meta.field_expr(mut b, x, f.name)
+            let w = std.meta.param(mut b, 1)
+            steps.push(std.meta.Step.Do { expr: std.meta.trait_call_typed(mut b, flat, "put", [f.ty], [std.meta.read_arg(held), std.meta.inout_arg(w)]) })
+            let w0 = std.meta.param(mut b, 0)
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.trait_call_typed(mut b, flat, "take", [f.ty], [std.meta.inout_arg(w0)]) })
+        }
+        let nothing = std.meta.unit(mut b)
+        let put_body = std.meta.seq(mut b, steps, nothing)
+        let take_body = std.meta.quote_record(mut b, s.target, inits)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "put", overflow: .Default, body: put_body },
+            std.meta.ImplFn { name: "take", overflow: .Default, body: take_body },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn read_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+priv fn u64_lit(mut b: std.meta.Builder, value: u64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .U64 { value } })
+}
+
+priv fn u32_lit(mut b: std.meta.Builder, value: u32) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .U32 { value } })
+}
+
+/// Deriver for `@derive(api.Port)` on a service. From the one definition it writes
+///   layer S.ViaHost(t: api.Table)                 the image's side of every operation
+///   fn S_serve(op, mut w) -> u32 needs { S }      the host's side of every operation
+///   fn S_shape() -> api.Shape                     what both sides were generated from
+///   fn S_table(mut turn) -> api.Table             an image asks its host for S
+///   fn S_offer(fp, ctx) -> api.Table              a host offers S
+/// An operation's number is its place in the definition; its arguments lie in the words in
+/// the order written, then its result from word 0.
+pub fn derive_port(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let std.meta.DefShape.Service { ops, .. } = info.shape else {
+            fail refused("", "api.Port is derived on a service")
+        }
+        if ops.is_empty() { fail refused(info.name, "a service with no operation has nothing to hand over") }
+        let b = std.meta.builder(s)
+        let words_def = std.meta.declared_use(s, "api.Words")?
+        let words_new = std.meta.declared_use(s, "api.Words.new")?
+        let rewind = std.meta.declared_use(s, "api.Words.rewind")?
+        let flat = std.meta.declared_use(s, "api.Flat")?
+        let table_def = std.meta.declared_use(s, "api.Table")?
+        let shape_def = std.meta.declared_use(s, "api.Shape")?
+        let turn_def = std.meta.declared_use(s, "api.Turn")?
+        let up_def = std.meta.declared_use(s, "api.Up")?
+        let cross = std.meta.declared_use(s, "api.cross")?
+        let shape_fn = std.meta.declared_use(s, "api.internal.shape")?
+        let offer_fn = std.meta.declared_use(s, "api.internal.offer")?
+        let ask_fn = std.meta.declared_use(s, "api.Turn.table")?
+        let words_ty = std.meta.named_ty(mut b, words_def)
+        let table_ty = std.meta.named_ty(mut b, table_def)
+        let shape_ty = std.meta.named_ty(mut b, shape_def)
+        let turn_ty = std.meta.named_ty(mut b, turn_def)
+        let up_ty = std.meta.named_ty(mut b, up_def)
+        let self_ty = std.meta.named_ty(mut b, s.target)
+        let u32_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: .U32 })
+        let u64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: .U64 })
+
+        let text = "${info.path}{"
+        let layer_ops: Vec<std.meta.ImplFn> = []
+        let arms: Vec<std.meta.MatchArm> = []
+        for i in 0..ops.len() {
+            let op = ops[i]
+            let at = "${info.name}.${op.sig.name}"
+            if !op.sig.fails.is_empty() { fail refused(at, "an operation that can fail does not cross the line yet: answer with a value") }
+            // ---- the definition, as text
+            if i > 0 { text.push(";") }
+            text.push("${op.sig.name}(")
+            let sent: u64 = 0
+            for k in 0..op.sig.params.len() {
+                let p = op.sig.params[k]
+                if !(p.convention is .Read) { fail refused(at, "`${p.name}` is `mut` or `move`: an argument crosses the line as a copy") }
+                if k > 0 { text.push(",") }
+                text.push(layout(s, p.ty, at, mut sent)?)
+            }
+            let back: u64 = 0
+            text.push(")->${layout(s, op.sig.return_type, at, mut back)?}")
+            if sent > api.WORDS || back > api.WORDS {
+                fail refused(at, "takes $sent words and answers $back; one call carries ${api.WORDS}")
+            }
+            let returns = !(std.meta.ty_node(s, op.sig.return_type) is .Unit)
+            let number = u32_lit(mut b, i.to_u32())
+
+            // ---- the image's side: put the arguments, cross, take the result
+            let steps: Vec<std.meta.Step> = []
+            for k in 0..op.sig.params.len() {
+                let p = op.sig.params[k]
+                let arg = std.meta.param(mut b, k.to_u32())
+                let w = std.meta.local(mut b, "w")
+                steps.push(std.meta.Step.Do { expr: std.meta.trait_call_typed(mut b, flat, "put", [p.ty], [std.meta.read_arg(arg), std.meta.inout_arg(w)]) })
+            }
+            let t = std.meta.local(mut b, "t")
+            let w1 = std.meta.local(mut b, "w")
+            steps.push(std.meta.Step.Do { expr: std.meta.fn_call(mut b, cross, [std.meta.read_arg(t), std.meta.read_arg(number), std.meta.inout_arg(w1)]) })
+            let tail = if returns {
+                let w2 = std.meta.local(mut b, "w")
+                std.meta.trait_call_typed(mut b, flat, "take", [op.sig.return_type], [std.meta.inout_arg(w2)])
+            } else {
+                std.meta.unit(mut b)
+            }
+            let after = std.meta.seq(mut b, steps, tail)
+            let fresh = std.meta.fn_call(mut b, words_new, [])
+            layer_ops.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body: std.meta.let_expr(mut b, "w", words_ty, fresh, after) })
+
+            // ---- the host's side: take the arguments, call the service, put the result
+            let served: Vec<std.meta.Step> = []
+            let args: Vec<std.meta.CallArg> = []
+            for k in 0..op.sig.params.len() {
+                let p = op.sig.params[k]
+                let w = std.meta.param(mut b, 1)
+                served.push(std.meta.Step.Let { name: "a$k", ty: p.ty, value: std.meta.trait_call_typed(mut b, flat, "take", [p.ty], [std.meta.inout_arg(w)]) })
+                args.push(std.meta.read_arg(std.meta.local(mut b, "a$k")))
+            }
+            let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: op.sig.name.clone(), args })
+            let wr = std.meta.param(mut b, 1)
+            let again = std.meta.fn_call(mut b, rewind, [std.meta.inout_arg(wr)])
+            if returns {
+                served.push(std.meta.Step.Let { name: "r", ty: op.sig.return_type, value: call })
+                served.push(std.meta.Step.Do { expr: again })
+                let w = std.meta.param(mut b, 1)
+                let r = std.meta.local(mut b, "r")
+                served.push(std.meta.Step.Do { expr: std.meta.trait_call_typed(mut b, flat, "put", [op.sig.return_type], [std.meta.read_arg(r), std.meta.inout_arg(w)]) })
+            } else {
+                served.push(std.meta.Step.Do { expr: call })
+                served.push(std.meta.Step.Do { expr: again })
+            }
+            let ok = u32_lit(mut b, api.SERVED)
+            let pat = std.meta.push_pat(mut b, std.meta.PatNode.Lit { lit: .U32 { value: i.to_u32() } })
+            arms.push(std.meta.arm(mut b, pat, std.meta.seq(mut b, served, ok)))
+        }
+        text.push("}")
+        let wild = std.meta.wild_pat(mut b)
+        arms.push(std.meta.arm(mut b, wild, u32_lit(mut b, api.NO_SUCH_OPERATION)))
+        let which = std.meta.param(mut b, 0)
+        let serve_body = std.meta.match_expr(mut b, which, arms)
+
+        let name_hash = api.name_hash(info.path)
+        let shape_hash = api.name_hash(text)
+        let shape_body = std.meta.fn_call(mut b, shape_fn, [
+            std.meta.read_arg(std.meta.str_lit(mut b, info.path)),
+            std.meta.read_arg(std.meta.str_lit(mut b, text)),
+            std.meta.read_arg(u64_lit(mut b, shape_hash)),
+        ])
+        let turn = std.meta.param(mut b, 0)
+        let table_body = std.meta.fn_call(mut b, ask_fn, [
+            std.meta.inout_arg(turn),
+            std.meta.read_arg(std.meta.str_lit(mut b, info.path)),
+            std.meta.read_arg(u64_lit(mut b, name_hash)),
+            std.meta.read_arg(u64_lit(mut b, shape_hash)),
+        ])
+        let fp = std.meta.param(mut b, 0)
+        let ctx = std.meta.param(mut b, 1)
+        let offer_body = std.meta.fn_call(mut b, offer_fn, [
+            std.meta.read_arg(u64_lit(mut b, name_hash)),
+            std.meta.read_arg(u64_lit(mut b, shape_hash)),
+            std.meta.read_arg(fp),
+            std.meta.read_arg(ctx),
+        ])
+        std.meta.items(b, [
+            std.meta.Item.Layer {
+                name: "${info.name}.ViaHost",
+                params: [read_param("t", table_ty)],
+                needs: [up_ty],
+                ops: layer_ops,
+            },
+            std.meta.Item.Fn {
+                name: "${info.name}_serve",
+                params: [
+                    read_param("op", u32_ty),
+                    std.meta.ParamSig { name: "w", ty: words_ty, convention: .Inout, attrs: [], refined: .None },
+                ],
+                return_type: u32_ty,
+                needs: [self_ty],
+                overflow: .Default,
+                body: serve_body,
+            },
+            std.meta.Item.Fn {
+                name: "${info.name}_shape", params: [], return_type: shape_ty, needs: [], overflow: .Default, body: shape_body,
+            },
+            std.meta.Item.Fn {
+                name: "${info.name}_table",
+                params: [std.meta.ParamSig { name: "turn", ty: turn_ty, convention: .Inout, attrs: [], refined: .None }],
+                return_type: table_ty, needs: [], overflow: .Default, body: table_body,
+            },
+            std.meta.Item.Fn {
+                name: "${info.name}_offer",
+                params: [read_param("fp", u64_ty), read_param("ctx", u64_ty)],
+                return_type: table_ty, needs: [], overflow: .Default, body: offer_body,
+            },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

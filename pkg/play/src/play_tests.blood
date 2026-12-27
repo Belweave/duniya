@@ -1,0 +1,514 @@
+/// `play` tested without a compiler or a loader: the "image" is a door in this test program,
+/// known to the host only by its address, and the world is the room of `sim.testworld`.
+namespace play
+
+@derive(std.SoA, std.Json, Copy)
+pub struct TestRow { id: u32, body: u64 }
+
+/// A game half as small as one can be and still act on bodies.
+@derive(std.Json)
+pub struct Tiny {
+    tick: u64 = 0,
+    /// The game answers the stop code 9 in the phase that makes its tick this. 0: never.
+    stop_at: u64 = 0,
+    lost: u64 = 0,
+    drawn: u64 = 0,
+    /// What the first call found of what happened, and what the second found.
+    early: u64 = 0,
+    late: u64 = 0,
+    landed: u64 = 0,
+    /// The bits of the height of its first body, as the second call read it.
+    height: u64 = 0,
+    rows: TestRow.SoA = TestRow.SoA.new(),
+    systems: Vec<str> = [],
+}
+
+impl api.Half for Tiny {
+    fn fresh(seed: u64) -> Tiny {
+        let g = Tiny { stop_at: seed, systems: ["lift"] }
+        for i in 0..3 { g.rows.push(TestRow { id: i.to_u32(), body: api.NO_BODY }) }
+        g
+    }
+    fn hash(g: Tiny) -> u64 {
+        let h = api.mix(api.mix(api.mix(api.mix(api.HASH_START, g.tick), g.lost), g.drawn), g.late)
+        for i in 0..g.rows.len() { h = api.mix(h, g.rows.body[i]) }
+        h
+    }
+    fn rows(g: Tiny) -> u64 { g.rows.len() }
+    fn systems(g: Tiny) -> Vec<str> { g.systems.clone() }
+    fn after(_g: Tiny) -> Vec<str> { ["look"] }
+    fn mend(mut g: Tiny) {}
+}
+
+/// Every row lifts its body by half a metre a second and counts a body that is gone.
+fn lift(mut g: Tiny) -> u32 needs { api.World } {
+    g.early += api.World.events().to_u64()
+    for i in 0..g.rows.len() {
+        if g.rows.body[i] == api.NO_BODY { g.rows.body[i] = api.World.body(i.to_u32()) }
+        let kg = api.World.mass(g.rows.body[i]).kg
+        if !api.World.push(g.rows.body[i], api.V3 { x: 0.0, y: 0.5 * kg, z: 0.0 }) { g.lost += 1 }
+    }
+    if api.World.tick() % 7 == 0 { g.drawn = api.World.draw() }
+    g.tick += 1
+    if g.tick == g.stop_at { 9 } else { api.GO }
+}
+
+/// After physics: what happened, and where its first body is now.
+fn look(mut g: Tiny) needs { api.World } {
+    g.late += api.World.events().to_u64()
+    for i in 0..api.World.events() { if api.World.event(i).kind == api.LANDED { g.landed += 1 } }
+    g.height = api.World.position(g.rows.body[0]).v.y.to_bits().to_u64()
+}
+
+@export("play_test_game")
+pub fn test_door(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    provide { std.Unsafe } { provide { api.Up, api.World.ViaHost(api.World_table(mut t)) } {
+        api.half<Tiny>(mut t)
+        api.system_or_stop<Tiny>(mut t, "lift") { mut g => lift(mut g) }
+        api.system<Tiny>(mut t, "look") { mut g => look(mut g) }
+        api.entry(mut t, "height") { _state, arg => api.World.position(api.World.body(arg.to_u32())).v.y.to_bits().to_u64() }
+        api.entry(mut t, "shove") { _state, arg => if api.World.push(api.World.body(arg.to_u32()), api.V3 { x: 1.0, y: 0.0, z: 0.0 }) { 1 } else { 0 } }
+    } }
+    t.close()
+}
+
+extern service TestDoors {
+    @c_symbol("play_test_game") fn game() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64>
+}
+
+struct Room { w: sim.World, bodies: Vec<phys.Body>, tape: sim.Tape }
+
+fn room(ticks: u64) -> Room fails { phys.Refusal, core.PoolFull, core.Stale, sim.BadTape } {
+    let built = sim.testworld.build(true)?
+    sim.testworld.close(built.game)
+    let tape = sim.testworld.tape(built.moving, built.player, sim.testworld.TAPE_SEED, ticks)?
+    Room { w: move built.world, bodies: move built.moving, tape: move tape }
+}
+
+/// A session on the test door. `stop_at` is the game's seed.
+fn session(bodies: Vec<phys.Body>, stop_at: u64) -> Session needs { TestDoors, api.Ask, Line } fails { live.Failed, api.Refused } {
+    let image = live.Image.at(TestDoors.game().raw(), "test")?
+    start_on(Setup { sources: live.Sources { api: "", game: "", scratch: "", toolchain: "", kept: "nowhere" }, rehearser: [], seed: stop_at, bodies: bodies.clone() }, move image)?
+}
+
+/// The tick and the code a step stopped with, or two zeros.
+fn stop_of(s: Session, mut w: sim.World, record: sim.Record) -> (u64, u32) needs { api.Ask } fails { phys.Refusal, core.Stale } {
+    try { s.step(mut w, record)?; (0u64, 0u32) } catch { sim.GameStopped { tick, code } => (tick, code), _ => ? }
+}
+
+fn both(s: Session, mut w: sim.World) -> u64 needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused } {
+    let snap = sim.Snapshot.new()
+    s.snapshot(mut w, mut snap)?
+    snap.hash()
+}
+
+test "a body's number and its handle are one another" {
+    let b = phys.Body { handle: core.Handle { index: 7, generation: 3 } }
+    assert number_of(b) == 7 + (3u64 << 32)
+    assert body_of(number_of(b)) == b
+    assert number_of(phys.Body { handle: core.Handle.none() }) == api.NO_BODY
+}
+
+test "the tick with a closure for the game phase is sim.step, hash for hash" {
+    let a = sim.testworld.build(true)?
+    let b = sim.testworld.build(true)?
+    let tape = sim.testworld.tape(a.moving, a.player, sim.testworld.TAPE_SEED, 240)?
+    let wa = a.world
+    let wb = b.world
+    let (ga, gb) = (a.game, b.game)
+    let (sa, sb) = (sim.Snapshot.new(), sim.Snapshot.new())
+    let phase = gb.phase
+    let after = gb.after
+    for i in 0..240u64 {
+        sim.step(mut wa, ga, tape.at(i))?
+        tick(mut wb, tape.at(i)) { when, mut w => if when == .Before { phase(gb.state, mut w) } else { after(gb.state, mut w) } }?
+        if (i + 1) % 40 == 0 {
+            wa.snapshot(ga, mut sa)?
+            wb.snapshot(gb, mut sb)?
+            assert sa.hash() == sb.hash()
+        }
+    }
+    assert sim.testworld.gusts(ga) > 0 && sim.testworld.gusts(ga) == sim.testworld.gusts(gb)
+    sim.testworld.close(ga)
+    sim.testworld.close(gb)
+}
+
+test "the tick ends with GameStopped and the phase's code, and nothing of the tick after the phase has run" {
+    let r = room(4)?
+    let w = r.w
+    let twin = room(4)?
+    let other = twin.w
+    let got = try { tick(mut w, r.tape.at(0)) { when, mut _w => if when == .Before { 41 } else { 0 } }?; (0u64, 0u32) } catch { sim.GameStopped { tick, code } => (tick, code), _ => ? }
+    assert got == (1, 41)
+    // Physics did not run: no body has moved.
+    assert w.physics.position(r.bodies[0])? == other.physics.position(twin.bodies[0])?
+}
+
+test "the service on the real world: what is read is the world's, a push arrives, chance is the world's" {
+    let r = room(1)?
+    let twin = room(1)?
+    let w = r.w
+    let other = twin.w
+    let stage = stage_new(r.bodies)?
+    assert change_places(stage, mut w, true)
+    assert !change_places(stage, mut w, true)
+    let first = r.bodies[0]
+    provide { api.World.OnStage(stage) } {
+        assert api.World.bodies() == 51
+        assert api.World.body(0) == number_of(first)
+        assert api.World.body(50) == number_of(r.bodies[50])
+        assert api.World.body(51) == api.NO_BODY
+        let n = api.World.body(0)
+        let at = api.World.position(n)
+        let was = other.physics.position(first)?
+        assert at.known && at.v.x == was.x && at.v.y == was.y && at.v.z == was.z
+        let m = api.World.mass(n)
+        assert m.known && m.kg == other.physics.mass(first)? && m.kg > 0.0
+        let before = api.World.velocity(n)
+        assert before.known
+        assert api.World.push(n, api.V3 { x: 0.0, y: 2.0 * m.kg, z: 0.0 })
+        let after = api.World.velocity(n)
+        assert after.v.y > before.v.y + 1.99 && after.v.y < before.v.y + 2.01
+        assert api.World.twist(n, api.V3 { x: 0.0, y: 0.1, z: 0.0 })
+        assert api.World.tick() == 0
+        assert api.World.draw() == other.draw()
+        assert api.World.draw() == other.draw()
+    }
+    assert change_places(stage, mut w, false)
+    // The push and the two draws were made on the world itself.
+    assert w.physics.linear_velocity(first)?.y > other.physics.linear_velocity(first)?.y + 1.99
+    assert w.chance == other.chance && w.draw() == other.draw()
+}
+
+test "a number that names no body the game was given, or one that is gone, is answered by a value that says so" {
+    let r = room(1)?
+    let w = r.w
+    // Only the first three bodies are given out.
+    let stage = stage_new(r.bodies[0..3])?
+    let hidden = number_of(r.bodies[3])
+    let gone = number_of(r.bodies[1])
+    assert w.physics.position(r.bodies[3])?.y > -100.0
+    w.physics.remove_body(r.bodies[1])?
+    assert change_places(stage, mut w, true)
+    provide { api.World.OnStage(stage) } {
+        for n in [api.NO_BODY, hidden, gone, 0xFFFF_FFFF_FFFF_FFFFu64, number_of(r.bodies[0]) + (1u64 << 32)] {
+            assert !api.World.position(n).known && !api.World.velocity(n).known && !api.World.mass(n).known
+            assert !api.World.push(n, api.V3 { x: 0.0, y: 1.0, z: 0.0 }) && !api.World.twist(n, api.V3 { x: 0.0, y: 1.0, z: 0.0 })
+        }
+        // A push that is not a number is refused, and the body is as it was.
+        let n = api.World.body(0)
+        let v = api.World.velocity(n)
+        assert !api.World.push(n, api.V3 { x: 0.0, y: std.f32.from_bits(0x7FC0_0000), z: 0.0 })
+        assert api.World.velocity(n).v.y == v.v.y
+        assert api.World.position(n).known && api.World.bodies() == 3
+    }
+    assert change_places(stage, mut w, false)
+    // Between two game phases the stage holds no world of the game's: nothing is known there.
+    provide { api.World.OnStage(stage) } {
+        assert !api.World.position(number_of(r.bodies[0])).known
+        assert !api.World.push(number_of(r.bodies[0]), api.V3 { x: 0.0, y: 1.0, z: 0.0 })
+    }
+    // A box that is no stage: every answer says so, and nothing traps.
+    provide { api.World.OnStage(0xDEAD) } {
+        assert api.World.bodies() == 0 && api.World.body(0) == api.NO_BODY && !api.World.position(gone).known
+        assert api.World.tick() == 0 && api.World.draw() == 0
+    }
+}
+
+test "the image's systems act on the real bodies, and the game phase comes after input and before physics" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(60)?
+        let twin = room(60)?
+        let w = r.w
+        let other = twin.w
+        let s = session(r.bodies, 0)?
+        assert s.id() == "" && s.live.systems().len() == 1
+        for i in 0..60u64 {
+            s.step(mut w, r.tape.at(i))?
+            sim.step(mut other, sim.Game.none(), r.tape.at(i))?
+        }
+        assert w.tick == 60 && other.tick == 60
+        // Three bodies were lifted sixty times; the fourth was left alone by the game.
+        assert w.physics.position(r.bodies[0])?.y > other.physics.position(r.bodies[0])?.y + 0.01
+        // The game drew from the world's generator, so the world's chance moved on.
+        assert w.chance != other.chance
+        assert s.live.text()?.contains("\"tick\":60")
+        // A question between two ticks is answered from the world as it is.
+        let y = s.ask(mut w, "height", 0) ?? 0
+        assert std.f32.from_bits(y.to_u32()) == w.physics.position(r.bodies[0])?.y
+        assert s.ask(mut w, "no such entry", 0) is .None
+        s.close()
+    } }
+}
+
+test "the image's second call comes after physics and is told what happened there; the first is told nothing" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(60)?
+        let w = r.w
+        let s = session(r.bodies, 0)?
+        for i in 0..60u64 { s.step(mut w, r.tape.at(i))? }
+        let text = s.live.text()?
+        // The walker begins in the air and comes down once in the first second.
+        assert text.contains("\"early\":0,")
+        assert text.contains("\"landed\":1,")
+        assert text.contains("\"height\":${w.physics.position(r.bodies[0])?.y.to_bits()},")
+        s.close()
+    } }
+}
+
+test "a game's numbers arrive in the world and are in its state: how a walker goes, its depths, what water does" {
+    let r = room(1)?
+    let w = r.w
+    let _ = w.add_water(sim.WaterVolume { low: phys.Vec3.new(-1.0, 0.0, -1.0), high: phys.Vec3.new(1.0, 2.0, 1.0), level: 0.5 })?
+    let stage = stage_new(r.bodies)?
+    let bad = std.f32.from_bits(0x7FC0_0000)
+    let seen: Vec<u64> = [host_hash(mut w)?]
+    for change in 0..6u32 {
+        assert change_places(stage, mut w, true)
+        provide { api.World.OnStage(stage) } {
+            assert api.World.walkers() == 1 && api.World.waters() == 1
+            let done = match change {
+                0 => api.World.set_gait(0, api.Gait { step_up: 0.1, step_down: 0.2, slope: 0.3, perch: 0.4, slide_friction: 0.5, gravity: 6.0, mass: 7.0, steps_on_loose: true, keeps_ground_velocity: false, stops_at: 9 }),
+                1 => api.World.set_pace(0, api.Pace { speed: 1.0, ground_accel: 2.0, air_accel: 3.0, friction: 4.0, stop_speed: 5.0, jump_speed: 6.0 }),
+                2 => api.World.set_depth(0, 0, api.Depth { name: api.name_of("damp"), from: 0.25, back: 0.0625, speed: 0.5, accel: 0.75, jump: 0.0 }),
+                3 => api.World.set_depth(0, 1, api.Depth { name: api.name_of("deep"), from: 1.5 }),
+                4 => api.World.set_fluid(0, api.Fluid { density: 800.0, flow: api.V3 { x: 1.0, y: 2.0, z: 3.0 }, linear_drag: 4.0, angular_drag: 5.0 }),
+                _ => api.World.move_level(0, 1.5, 100, true),
+            }
+            assert done
+            // What is no walker, no water, not a number or no next depth is refused.
+            assert !api.World.set_gait(1, api.Gait {}) && !api.World.set_pace(1, api.Pace {}) && !api.World.set_depth(1, 0, api.Depth {}) && !api.World.forget_depths(1)
+            assert !api.World.set_gait(0, api.Gait { slope: bad }) && !api.World.set_pace(0, api.Pace { friction: bad }) && !api.World.set_depth(0, 0, api.Depth { back: bad })
+            assert !api.World.set_depth(0, 5, api.Depth { from: 9.0 })
+            assert !api.World.set_fluid(1, api.Fluid {}) && !api.World.set_fluid(0, api.Fluid { density: bad }) && !api.World.move_level(1, 1.0, 1, false) && !api.World.move_level(0, bad, 1, false)
+            assert !api.World.walker(1).known && !api.World.water(1).known
+        }
+        assert change_places(stage, mut w, false)
+        let h = host_hash(mut w)?
+        assert !seen.contains(h)
+        seen.push(h)
+    }
+    let def = w.walkers[0].def
+    assert def.gait == phys.Gait { step_up: 0.1, step_down: 0.2, slope: 0.3, perch: 0.4, slide_friction: 0.5, gravity: 6.0, mass: 7.0, steps_on_loose: true, keeps_ground_velocity: false, stops_at: 9 }
+    assert def.speed == 1.0 && def.ground_accel == 2.0 && def.air_accel == 3.0 && def.friction == 4.0 && def.stop_speed == 5.0 && def.jump_speed == 6.0
+    assert def.depths.count == 2 && def.depths.each[0] == sim.Depth { name: sim.Name.of("damp"), from: 0.25, back: 0.0625, speed: 0.5, accel: 0.75, jump: 0.0 }
+    assert def.depths.each[1].name.text() == "deep" && def.depths.each[1].from == 1.5
+    assert w.waters[0].fluid == phys.Fluid { density: 800.0, flow: phys.Vec3.new(1.0, 2.0, 3.0), linear_drag: 4.0, angular_drag: 5.0 }
+    assert w.waters[0].from == 0.5 && w.waters[0].to == 1.5 && w.waters[0].ticks == 100 && w.waters[0].curve == sim.Curve.Smooth
+    // Setting the first depth again forgets the second; what is no deeper than the one before is none.
+    assert change_places(stage, mut w, true)
+    provide { api.World.OnStage(stage) } {
+        let surface = api.World.water(0)
+        assert surface.known && surface.level == 0.5 && surface.to == 1.5 && surface.moving
+        assert api.World.set_depth(0, 0, api.Depth { from: 0.5 }) && !api.World.set_depth(0, 1, api.Depth { from: 0.5 })
+    }
+    assert change_places(stage, mut w, false)
+    assert w.walkers[0].def.depths == sim.Depths { count: 1, each: [sim.Depth { from: 0.5 }, sim.Depth {}, sim.Depth {}, sim.Depth {}, sim.Depth {}, sim.Depth {}] }
+}
+
+test "a game can take hold of a body, carry it and let it go, and is told what it meets" {
+    let r = room(1)?
+    let w = r.w
+    let stage = stage_new(r.bodies)?
+    let body = r.bodies[0]
+    let quiet = sim.Record { input: sim.Input {}, edits: [] }
+    let told: Vec<api.Event> = []
+    for i in 0..90u64 {
+        sim.step_in_two(mut w, quiet) { when, mut world =>
+            let _ = change_places(stage, mut world, true)
+            provide { api.World.OnStage(stage) } {
+                let n = api.World.body(0)
+                if when == .Before {
+                    if i == 0 {
+                        assert !api.World.set_target(n, api.V3 { x: 4.0, y: 5.0, z: 4.0 }, api.Q4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 })
+                        assert api.World.set_kind(n, api.KINEMATIC) && api.World.tell(n, true)
+                        assert !api.World.set_kind(n, 3) && !api.World.set_kind(api.NO_BODY, api.LOOSE) && !api.World.tell(api.NO_BODY, true)
+                    }
+                    if i < 20 { assert api.World.set_target(n, api.V3 { x: 4.0, y: 5.0, z: 4.0 }, api.Q4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }) }
+                    if i == 20 { assert api.World.set_kind(n, api.LOOSE) }
+                } else {
+                    if i == 19 { assert api.World.position(n).v.y > 4.999 && api.World.position(n).v.y < 5.001 }
+                    if i > 20 { for k in 0..api.World.events() { let e = api.World.event(k); if e.kind == api.MET { told.push(e) } } }
+                    assert api.World.event(api.World.events()).kind == api.NOTHING && api.World.events_missed() == 0
+                }
+            }
+            let _ = change_places(stage, mut world, false)
+            0
+        }?
+    }
+    // It fell five metres, beside the walker, onto something.
+    assert told.len() > 0 && (told[0].a == number_of(body) || told[0].b == number_of(body)) && told[0].speed > 5.0 && told[0].impulse > 0.0
+    assert w.physics.position(body)?.y < 4.0
+}
+
+test "a game that answers a stop code ends the step with GameStopped and that code; a body gone is counted, not trapped on" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(20)?
+        let w = r.w
+        let s = session(r.bodies, 5)?
+        for i in 0..4u64 { s.step(mut w, r.tape.at(i))? }
+        w.physics.remove_body(r.bodies[2])?
+        assert stop_of(s, mut w, r.tape.at(4))? == (5, 9)
+        assert s.live.text()?.contains("\"lost\":1")
+        // The session lives: the next step runs.
+        s.step(mut w, r.tape.at(5))?
+        assert s.live.text()?.contains("\"lost\":2") && s.live.text()?.contains("\"tick\":6")
+        s.close()
+    } }
+}
+
+test "both halves are snapshotted and restored together, and the run from there is the same run" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(80)?
+        let w = r.w
+        let s = session(r.bodies, 0)?
+        for i in 0..30u64 { s.step(mut w, r.tape.at(i))? }
+        let snap = sim.Snapshot.new()
+        s.snapshot(mut w, mut snap)?
+        let at30 = snap.hash()
+        let host30 = host_hash(mut w)?
+        for i in 30..80u64 { s.step(mut w, r.tape.at(i))? }
+        let at80 = both(s, mut w)?
+        assert at80 != at30 && host_hash(mut w)? != host30
+        s.restore(mut w, snap)?
+        assert w.tick == 30 && both(s, mut w)? == at30 && host_hash(mut w)? == host30
+        assert s.live.text()?.contains("\"tick\":30")
+        for i in 30..80u64 { s.step(mut w, r.tape.at(i))? }
+        assert both(s, mut w)? == at80
+        s.close()
+    } }
+}
+
+test "a snapshot the game cannot read, or the host cannot, is refused with neither half changed" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(40)?
+        let w = r.w
+        let s = session(r.bodies, 0)?
+        for i in 0..20u64 { s.step(mut w, r.tape.at(i))? }
+        let good = sim.Snapshot.new()
+        s.snapshot(mut w, mut good)?
+        // The host's half alone: its game section is empty, which is no state of this game.
+        let bare = sim.Snapshot.from_bytes(host_half(mut w)?)?
+        for i in 20..40u64 { s.step(mut w, r.tape.at(i))? }
+        let before = both(s, mut w)?
+        let refused = try s.restore(mut w, bare)
+        assert refused is .Err(sim.BadSnapshot.GameRefused)
+        assert w.tick == 40 && both(s, mut w)? == before
+        // A good game section and a physics section with one byte changed: the game's half
+        // is read first, and put back when the host's half refuses.
+        let bytes = good.bytes().to_vec()
+        bytes[bytes.len() / 2] = bytes[bytes.len() / 2] ^ 0x10
+        let bent = sim.Snapshot.from_bytes(bytes)?
+        let broken = try s.restore(mut w, bent)
+        assert broken is .Err(sim.BadSnapshot.Broken)
+        assert w.tick == 40 && both(s, mut w)? == before && s.live.text()?.contains("\"tick\":40")
+        // And the good one is still good.
+        s.restore(mut w, good)?
+        assert w.tick == 20 && both(s, mut w)? == good.hash()
+        s.close()
+    } }
+}
+
+test "rewind: back to a tick and forward again by the same image gives the same hashes" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(100)?
+        let w = r.w
+        let s = session(r.bodies, 0)?
+        let rewind = Rewind.new(10, 4)
+        rewind.note(s, mut w)?
+        let seen: Vec<u64> = [both(s, mut w)?]
+        for i in 0..95u64 {
+            s.step(mut w, r.tape.at(i))?
+            rewind.note(s, mut w)?
+            seen.push(both(s, mut w)?)
+        }
+        // Four snapshots are kept: 60, 70, 80 and 90.
+        assert rewind.oldest() == .Some(60) && rewind.has(90) && !rewind.has(50)
+        assert rewind.from(77) == .Some(70) && rewind.from(60) == .Some(60) && rewind.from(59) is .None
+        rewind.seek(s, mut w, r.tape, 77)?
+        assert w.tick == 77 && both(s, mut w)? == seen[77]
+        assert s.live.text()?.contains("\"tick\":77")
+        // The snapshots after it are forgotten; the run forward is the run it was.
+        assert !rewind.has(80) && rewind.has(70)
+        for i in 77..95u64 {
+            s.step(mut w, r.tape.at(i))?
+            rewind.note(s, mut w)?
+            assert both(s, mut w)? == seen[i + 1]
+        }
+        // Forwards with seek, and a tick too old.
+        rewind.seek(s, mut w, r.tape, 100)?
+        assert w.tick == 100
+        let old = try { rewind.seek(s, mut w, r.tape, 12)?; 0u64 } catch { sim.OutOfRange { tick } => tick, _ => 1 }
+        assert old == 12 && w.tick == 100
+        s.close()
+    } }
+}
+
+test "the steady game phase asks for no memory: 300 ticks under a budget of none" {
+    provide { std.Unsafe } { provide { TestDoors, api.Ask, Line } {
+        let r = room(320)?
+        let w = r.w
+        let s = session(r.bodies, 0)?
+        for i in 0..20u64 { s.step(mut w, r.tape.at(i))? }
+        steady(s, mut w, r.tape, 320)?
+        assert w.tick == 320 && s.live.text()?.contains("\"tick\":320")
+        s.close()
+    } }
+}
+
+test "a kept image that is not there is refused at Load, and the session runs on as it was" {
+    provide { std.Unsafe } { provide { TestDoors, live.Loader, api.Ask, Line } {
+        let r = room(10)?
+        let w = r.w
+        let s = session(r.bodies, 0)?
+        for i in 0..5u64 { s.step(mut w, r.tape.at(i))? }
+        let before = both(s, mut w)?
+        let receipt = s.take_kept("0123456789abcdef") { => 0 }
+        assert !receipt.taken() && receipt.generation == 1 && s.live.generation == 1
+        assert receipt.outcome is .Refused { stage: live.Stage.Load, .. }
+        assert both(s, mut w)? == before
+        s.step(mut w, r.tape.at(5))?
+        s.close()
+    } }
+}
+
+test "start refuses sources with no folder to keep images in" {
+    provide { std.Unsafe } { provide { std.sys.Host, live.Loader, api.Ask, Line } {
+        let got = try start(Setup { sources: live.Sources { api: "a", game: "g", scratch: "s", toolchain: "0" }, rehearser: [] }) { => 0 }
+        assert got is .Err(live.Failed { .. })
+    } }
+}
+
+test "a game reads the player's controls off the record, and asks the world with a ray and a ball" {
+    let r = room(1)?
+    let w = r.w
+    let stage = stage_new(r.bodies)?
+    let bad = std.f32.from_bits(0x7FC0_0000)
+    let hands = sim.Hands { look_x: -127, look_y: 127, left: 255, right: 0, buttons: 0x8001, yaw: sim.yaw_units(1.0), pitch: sim.pitch_units(-0.5) }
+    sim.phase_input(mut w, sim.Record { input: sim.Input { move_x: 127, move_y: -127, buttons: sim.BUTTON_JUMP, hands: .Some(hands) }, edits: [] })?
+    // High up, where nothing else is.
+    w.physics.set_pose(r.bodies[0], phys.Vec3.new(0.0, 30.0, 0.0), phys.Quat {})?
+    let at = w.physics.position(r.bodies[0])?
+    let above = api.V3 { x: at.x, y: at.y + 9.0, z: at.z }
+    let down = api.V3 { x: 0.0, y: -20.0, z: 0.0 }
+    let speed = w.walkers[0].def.speed
+    assert change_places(stage, mut w, true)
+    provide { api.World.OnStage(stage) } {
+        let c = api.World.controls()
+        assert c.known && c.move_x == 1.0 && c.move_y == -1.0 && c.look_x == -1.0 && c.look_y == 1.0 && c.left == 1.0 && c.right == 0.0 && c.buttons == 0x8001 && c.jump
+        assert c.yaw > 0.9999 && c.yaw < 1.0001 && c.pitch > -0.5001 && c.pitch < -0.4999
+        let hit = api.World.ray(above, down, api.Asking {})
+        assert hit.known && hit.body == api.World.body(0) && hit.normal.y > 0.5 && hit.part > 0.3 && hit.part < 0.45
+        let ball = api.World.ball(above, 0.1, down, api.Asking {})
+        assert ball.known && ball.part < hit.part
+        // Not the body that is left out, nor a loose one when those are left out.
+        assert api.World.ray(above, down, api.Asking { but: hit.body }).body != hit.body && api.World.ray(above, down, api.Asking { loose: false }).body != hit.body
+        assert !api.World.ray(above, api.V3 { x: 0.0, y: bad, z: 0.0 }, api.Asking {}).known && !api.World.ball(above, bad, down, api.Asking {}).known
+        assert api.World.steer(0, api.V3 { x: 0.0, y: 5.0, z: -2.0 }, 0.5, false) && api.World.face(0, 2.0)
+        assert !api.World.steer(1, down, 1.0, true) && !api.World.steer(0, api.V3 { x: bad, y: 0.0, z: 0.0 }, 1.0, true) && !api.World.face(1, 0.0) && !api.World.face(0, bad)
+    }
+    assert change_places(stage, mut w, false)
+    let k = w.walkers[0]
+    assert k.wish == phys.Vec3.new(0.0, 0.0, -1.0) && k.wish_speed == speed * 0.5 && !k.wants_jump && k.facing == 2.0
+}

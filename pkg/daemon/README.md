@@ -1,0 +1,337 @@
+# daemon: the engine with its command port open
+
+One daemon per project per machine. It holds named sessions, each with a world no other
+session can see, and answers every request with `cmd`'s receipt ([D-119](../../docs/decisions.md),
+[chapter 11](../../docs/design/11-agent-interface.md), section 6). The program that runs it is `duniya daemon`, built from `pkg/cli`.
+
+The package provides no host service itself. Its functions reach the socket, the project's
+folder, the clock, the process table, the game's image and the graphics device only through
+their `needs` rows, and `duniya.main` in `pkg/cli` is what satisfies them. Its manifest's
+grants are under "Grants" below. `test_caps: [.Fs]` is for the tests, which run over an
+in-memory file system, and for the one that reads the workspace's pin.
+
+The project is the nearest folder, from the current one upward, that holds a file named
+`duniya.project`; with none, it is the current folder. `status` says which of the two it was
+(`project_rule`).
+
+## The port
+
+A Unix socket, mode 0600, at `${XDG_RUNTIME_DIR:-/tmp}/duniya-<16 hex digits>.sock`. The digits
+are a hash of the project's full path, so the socket's path stays short however deep the
+project lies. A front finds it through the small file `<project>/.duniya/daemon`:
+
+```json
+{"pid":41233,"socket":"/run/user/1000/duniya-9c1f0e5a77b2d310.sock","machine":"linux-x86_64",
+ "version":"0.1.0+blood0.0.25","started":"2026-12-26T21:14:03Z","why":"started for `count` in session `main`, asked by cli (pid 41230)"}
+```
+
+One daemon per project is kept by a lock the kernel holds (on `.duniya/.lock.lock`), not by
+the file: a daemon that is killed leaves the file behind and the lock free. A second daemon
+for the same project is refused with `already_running`. A front that finds the file and
+nobody listening says so and treats the daemon as absent; the next daemon removes the stale
+socket and writes the file again. `.duniya/daemon.log` holds what a daemon started by a front
+printed.
+
+## A request and its answer
+
+One line of JSON each way, at most 1 MiB.
+
+```json
+{"session":"a","command":"count","from":"cli","words":["--by","3"]}
+{"session":"a","command":"count","from":"mcp","json":"{\"by\":3}"}
+```
+
+`words` is a command line's words; `json` is one JSON object as text. Exactly one of them.
+The answer is the receipt as `cmd` wrote it, as JSON, and nothing beside it: the front makes
+the text form with `cmd.Receipt.from_json`. The daemon stamps `took_us`, `machine` and
+`version` on the receipt, and `notes` when it has something of its own to say about the call
+(a session made again from its tape; the first call a new daemon answers). It may read the
+clock; a command may not unless its `needs` row says `std.sys.Clock`, and only `probe` and
+`measure` do.
+
+`took_us` is the time the command took inside the daemon, in microseconds, from the request
+read to the receipt written; the text form says it as `1.234 ms to run`. `machine` is never
+the machine's network name, which often holds a person's name: it is `DUNIYA_HOST` when that is
+set to a short name (`tools/host.sh` prints one, the kind of machine: `macos-arm64`, `linux-x86_64`; the
+scripts export it), and otherwise the chip and the system, `x86-64 linux`. Every receipt says its session
+first under `given`, also when the call named none and it went to `main`.
+
+What a line contains is data. A line is parsed as JSON, its command is looked up by name in
+the one registry, and its arguments are decoded into that command's typed struct. Nothing in
+a request is run as a program, joined into a shell line, or used as a path.
+
+## Sessions
+
+`main` always exists. `session-new NAME` makes another, `session-list` lists them,
+`session-drop NAME` drops one with everything it holds. A request that names a session nobody
+made is refused with `no_session`; a session is never made by accident.
+
+A session's name is a type, `daemon.Name`, with a text form of its own: 1 to 32 of
+`a-z 0-9 - _`, starting with a letter or a digit. Only `Name.from_text` makes one, so the
+service that opens a session cannot be handed a bad name. On the command line and in JSON a
+text that does not fit is refused by `cmd` with `bad_text`, and the refusal, the help, the
+guide and the schema all carry the one grammar line.
+
+Every command but `session-drop` and `daemon` answers with a typed result (`cmd.Did<R>`), so
+`describe NAME --full` gives the schema of what comes back. `status` is one shape,
+`daemon.Report`, whether a daemon runs or not; `running` says which.
+
+The session a call is for is an option every command takes: `daemon.Everywhere` holds
+`session` and `host`, and the program puts its fields on every command's help, page and
+schema with `Registry.with_everywhere`. So `--session a` on a command line, `"session":"a"`
+in a call's JSON and `"session":"a"` in an MCP tool call all mean the same.
+
+## A session's world
+
+A session holds at most one world: a `sim.World` built by a level of `pkg/world`, the tape of
+everything that happened to it since `load`, snapshots to go back by (one every 60 ticks, the
+last 32 kept), and the level's names. When the project has a game (a folder `game/src`), the
+world has a game half too: a `play.Session` that runs the game's image as the game phase of
+every tick and is snapshotted, restored and rewound with the world. Everything that reaches
+an image goes through the service `Stage` (`src/stage.blood`); in a process that is no daemon,
+and in a project with no game, its layer is `Stage.None` and a world has no game half, as it
+always had.
+
+| command | what it does |
+|---|---|
+| `load LEVEL [--replace] [--without-game]` | builds the level at tick 0 in the call's session, with the project's game or with it left out |
+| `list` | every thing by name, the level's and then those the game made, with kind, position, awake |
+| `show THING` | one thing: position, rotation, velocity, revision, edits waiting, what the game did to it in the last step |
+| `move THING --to X,Y,Z` | puts a body or a walker somewhere |
+| `push THING --by X,Y,Z` | an impulse on a moving body |
+| `step [N] [--walk W] [--turn T] [--jump] [--fresh]` | N ticks, with the player's input held |
+| `rewind N` or `rewind --to TICK` | back by N ticks, or to a tick; the tape is kept |
+| `look [--view VIEW] [--width N] [--height N]` | a picture of what can move as it stands, or from the view asked for, and a report counted from its dots |
+| `swap` | the game's sources as they are now, from the next tick on |
+| `tape-save FILE [--outside]` | the tape as a file |
+| `tape-run FILE [--until TICK] [--every N] [--replace] [--outside]` | a tape replayed in this session |
+| `probe [--ticks N]` | how fast this world steps here, once; the ticks are taken back |
+| `measure [--rounds N] [--ticks N]` | the same, repeated, and one line added to `metrics/step.jsonl` |
+
+Each is one struct and one function in `src/world_commands.blood`, over the services of
+`src/engine.blood`: `WorldRead` (reads), `Worlds` (writes) and `Eyes` (draws). What happens
+to the world is in `src/scene.blood`, and that file is the only one that spells `phys.Vec3`
+and `phys.Quat`. `run`, which runs several of them as one step, is in `pkg/cli`, because it
+needs the whole registry.
+
+**What a receipt's numbers are called.** `step` answers `moved` (the things that ended more
+than a centimetre from where they began, each with `distance_m`), `awake` (the bodies the
+physics still moves, never a walker) and, behind the end of the tape, `same_as_first`: whether
+the replayed tick's hash is the one first reported there (null when none was). `rewind`
+answers `how` (`snapshot` or `from-start`) and `first_seen` (the hash first reported at that
+tick, or null). Under `changed`, the last word of a row's name says what its two numbers
+count: `a/world/tick`, `a/gym/crate-1/edits`, `a/game/swaps`.
+
+**Who moved it.** An answer tells what the game did apart from what physics did (`src/told.blood`; `play`
+counts it as it serves the game's calls, `pkg/play/src/tally.blood`). `load` answers `game`: whether one
+runs, where its sources are, and its systems before and after physics. `step` answers `game`: each
+system's total (`did`), the systems that did nothing (`idle`), the three things most was done to (`most`)
+and how many rows were left out; and each row of `moved` names the systems that did something to that
+thing, none when it was physics, an edit or the player's input alone. `show` answers `last_step`, the same
+for one thing over the ticks of the last `step`; null when the world was loaded, taken back or made again
+since. Every name is the game's own: a system is called what `api.system` was given.
+What it cannot say, `not_checked` says: a thing the game touched might have moved anyway, and one it left
+alone can have been hit by one it touched. It is a report and no state: in no hash, in no snapshot.
+
+**Bodies the game made** (`src/made.blood`) are called `made/ball-17`: the shape, and a number that counts every body made in this
+world. The name is written as all are, so every command takes it; it needs no table that a rewind would have to put back; no level
+has one; and it is never of a second body. `list` and `look` have them after the level's things, oldest first; `show` says which
+system made one and in which tick (`made_by`); a name whose body is gone is refused, and the refusal says that. There can be 128,
+so `list` gives 40 of them a row, and `moved` 12, and `made` counts the rest. `step`'s `made` says how many came and went.
+`pkg/cli/tools/made.sh` shows all of it with a real image.
+
+**The game left out.** `load gym --without-game` makes a world whose tape names no image. That is all there
+is to it, so a rewind, the tape, `tape-run` and the next daemon keep it so, and nothing had to be added to a
+tape. `load`, `step` and `tape-run` say it each time. `swap` refuses with `no_game` and names the `load` that brings the
+game back: a game begins at tick 0 with its world, and one that came in half way would be a third kind of run.
+
+**An edit and its tick.** `move` and `push` change the world at once, so `show` sees the edit
+before any tick. The edit waits, and the next new tick writes it into the tape as that tick's
+edit. A replay applies it at the start of that tick, which is the same world: a test and
+`drive.sh` hold the two hashes equal. `rewind` takes back edits that still wait, and says how many.
+
+**A body that sleeps.** A sleeping body put somewhere by `set_pose` stays asleep, so a crate
+moved into the air would hang there. `move` therefore writes the edit that wakes,
+`sim.Edit.SetBodyPosition { .., wake: true }` (tape kind 4), for every body but a fixed one;
+the receipt says `"was_asleep":true` when the body slept, and it is one edit. A replay wakes
+the body the same way. Tapes recorded before that edit existed hold a move and, behind it, a
+push of nothing that woke the body; they replay as they did (the committed
+`pkg/cli/tapes/gym-10000.tape` is one, with four), and that push is counted as part of its move. A push
+by `0,0,0` asked for by hand is refused: it would be a change that changes nothing.
+
+**A body on a walker's head.** `show` reads the velocity the physics holds. A crate resting
+on the walker reads `y` about -0.1667 (one tick of gravity) while its position stays where
+it is, because the walker takes that fall back every tick. The doc line of `velocity` says
+so; to know whether a thing moves, compare its position across a `step`, which is what
+`step`'s `moved` does.
+
+**The hash at a tick** is the hash of the snapshot of both halves after that tick, the tick
+included: it changes with every tick even when nothing moves, and two worlds with the same
+hash at the same tick are the same world. Every hash a command reports is remembered with its
+tick, and `rewind` refuses with `hash_differs` if it comes back to a tick in another state
+than was first reported there.
+
+**Behind the end of the tape.** After `rewind`, or `tape-run --until`, the world stands behind
+the end of its tape. `step` then replays the tape. With an input, with an edit waiting, or
+with `--fresh`, it cuts the tape there and goes another way, and the receipt says how many
+ticks were dropped.
+
+**What never reaches the world.** A triple is text of the form `1.5,0.3,-2`: three finite
+numbers within a million either way. `nan`, `inf`, `1e99` and a JSON list are refused with
+`bad_text` or `wrong_type` before `sim` sees anything. A thing's name and a level's name are
+held against their grammar before they are looked up, and a text that does not fit is not
+repeated in the refusal.
+
+**Files.** A path a command is given stays inside the project: by its spelling once `..` is
+worked out, by where its folder really is (so a link does not lead out), and the file itself
+must not be a link. `--outside` lifts that, and the receipt always shows the whole path. A
+tape file is parsed and refused if it is not one, or if it was recorded on a level this build
+does not have or that begins in another state. A tape file also holds the tick it was saved
+at with the hash reported there: `tape-run` says `same_as_saved` (true, or null when the
+replay stopped before that tick) and refuses with `hash_differs` when the replay comes to
+that tick in another state.
+
+## look
+
+`look` hands the session's world to `pkg/sense` as plain data, one `sense.Thing` for every
+thing of the level: its name, its shape and colour as the level gave them (`world.Names`),
+its pose as the simulation has it now, edits that still wait
+included, and whether it can move (`daemon.can_move`: a dynamic body or a walker). A walker is a
+capsule turned the way it faces. `sense.look` draws it and counts the report from the dots.
+
+`--view` is written as `sense.View.from_text` reads it: `moving`, `fit`, `above`, `front`, `side`,
+`behind:NAME`, `from:X,Y,Z:at:X,Y,Z`, or `camera:` and the twelve numbers a report gives as
+`camera.again`. Left out, it is `moving`: what can move is framed, from
+a place where no wall stands between; a level with nothing that moves is framed whole. A text that is no view is refused with `bad_text`
+before anything is drawn; a view that names a thing the world does not hold is `no_thing`.
+
+Two files are written under `.duniya/looks/`, named by session, tick, view and the first
+eight digits of the picture's hash (`main-t600-behind-gym-walker-f58c7eb3-marked.png` and
+the same without `-marked`); the same look of the same world writes the same two files again. The receipt carries the report as its typed result, both whole
+paths, each with the hash of that file's own bytes and which of the two is sent with an answer
+over MCP (the marked one), the chip's name, and under "not checked" every line the report
+itself says it was not told. The marked picture is the receipt's proof named `picture`: that
+is what the MCP server sends as image content.
+
+**The device.** A daemon makes its graphics device when its first `look` arrives and keeps it
+for its life; one that never looks makes none (its log says `made its graphics device for
+the first look` and the chip when it does, and `drive.sh` counts those lines). The device belongs to the thread that serves the
+port, so the loop pauses before a request that is a `look` and `main` makes the device there
+(`Serving.run`'s `pause`). When the machine gives no adapter, or the device cannot be made,
+`look` answers with `sense.look_by_rays` on the processor: `drawn_by` is `rays`, `chip` is
+`rays (no chip)`, and a line under "not checked" says the picture was not drawn by a graphics
+chip and why. In tests `Eyes.Rays` is the layer, so no test needs a chip.
+
+**What is not in the picture.** When a thing that can move is hidden or outside in the view
+that was used, the result's `missed` names it, says how (`hidden`, `outside`), how many more
+there are, and gives one `look` ready to send whose view shows it: `moving` when that does,
+else a view `sense.view_showing` found by trying. It is left out when nothing is missed.
+
+## swap
+
+`swap` is one blocking call between two ticks: `play.Session.swap` builds the game's sources
+as they are now, rehearses the new image in a second process on a copy of both halves, and
+takes it. The receipt's `line` is `how=kept`, `how=carried rows=N` or
+`how=refused stage=... why=...`, with the times of the build, the rehearsal and the whole
+call in milliseconds, the image's id (a hash of the sources it was built from) and
+`runs_from_tick`. A refusal changes nothing and is a receipt, not an error: `ok` is true,
+`how` is `refused`, and the exit status is 0. Sources that were built before are not built
+again (`build_ms` 0). In a project with no game, or in a world replayed from a tape that
+names no image or was loaded with `--without-game`, `swap` is refused with `no_game`, which says why.
+
+**Where the game is found.** The game's sources are the project's `game/src`. The engine's
+`api` sources, which every image is built with, are the project's own `pkg/api/src` when it
+has them (the engine's repository does), and otherwise the ones beside the program
+(`<the program's folder>/../pkg/api/src`). What is built is kept under `.duniya/game/`. The
+rehearsal's second process is this same program, started with `live`'s words; `main` sees
+them before anything else (`daemon.rehearse`). The program must be built with `--export-rt`.
+
+**The tape records which image ran from which tick.** A tape file (version 2) holds a list
+of `world.ImageAt { from_tick, id }` beside `sim`'s tape. A replay settles the image before
+every tick (`settle_image`), so each stretch of a tape runs on the image it ran on the first
+time: after a daemon is stopped and started, after a rewind to before a swap and a step
+forward across it, and from a saved file. Each image is kept by its id under `.duniya/game/`;
+a tape that names one this machine does not keep is refused with `image_missing`. A swap
+taken while the world stands behind the end of its tape cuts the tape there, like an edit,
+and says how many ticks went.
+
+## Grants
+
+`caps: [.Scheduler, .Env, .Stdio, .Fs, .Process, .Clock]`. The package's own code uses none
+of them directly; they are the ceiling its dependencies' grants must fit under, and Blood
+refuses the manifest without them ("exceeds own caps ceiling").
+
+| dependency | granted | because |
+|---|---|---|
+| `phys`, `sim`, `world` | `.Scheduler` | `phys` declares it |
+| `api` | `allow_ffi` | the door an image is called through |
+| `live` | `allow_ffi`, `.Fs, .Process, .Clock, .Stdio, .Env` | builds an image with the compiler, loads it, times it |
+| `play` | `allow_ffi`, `.Scheduler, .Fs, .Process, .Clock, .Stdio, .Env` | `live`'s and `sim`'s, passed on |
+| `gfx`, `sense` | `allow_ffi`, `.Env, .Stdio, .Fs` | the graphics device (`bgpu`), and its shaders read from files |
+
+`pkg/cli` grants `daemon` `allow_ffi` and the six capabilities, grants `gfx`, `api`, `live`
+and `play` what is in this table, and has `ffi: Ffi {}` itself, because `main` provides the
+loader and the device. `pkg/mcp` and `pkg/world` were granted nothing new.
+
+## A session that outlives its daemon
+
+When a daemon ends, by `daemon-stop` or by its quiet period, it writes the tape of each
+session that holds a world to `.duniya/sessions/<name>.tape`, before it lets go of the port.
+The next daemon lists those sessions at once, asleep. The first command that needs a
+session's world makes it again by replaying the tape from tick 0, and that one receipt carries
+a note: the level, how many ticks were replayed and the state hash. A world with a game half
+is replayed on the images its tape names, each from its tick. `status` does not wake a
+session. Three things do not come back: edits that had not been stepped, a world's place
+behind the end of its tape (it comes back at the end), and the test box's counter.
+
+## What ends a daemon
+
+`daemon-stop`, or a quiet period: no front connected and no call for `quiet_limit_s` seconds
+(900 unless `duniya daemon --quiet-limit-s N` or `DUNIYA_QUIET_S` says otherwise). `status`
+says why the daemon runs, since when, on which machine and version, how many fronts are
+connected, and after how long a quiet period it ends by itself (`quiet_limit_s`), and for
+each session its level, its tick and whether it is asleep.
+
+## Limits
+
+| | |
+|---|---|
+| one line | 1 MiB; a longer one is refused with `line_too_long` and the connection closed |
+| half a line | let go after 10 s (`--stall-ms`) with no answer |
+| fronts at once | 64 |
+| quiet period | 900 s |
+| one `step` | 36,000 ticks (ten minutes of the world) |
+| `tape-run --every` | 400 hashes in one receipt; the rest are counted as left out |
+| a picture | 64 to 2,048 dots each way; 960 by 600 unless said |
+| a look's text form | 40 things listed; the JSON form has every one |
+| a file read by a command | 64 MiB |
+
+## Checks
+
+```
+BLOOD_NO_VERDICT_CACHE=1 blood test pkg/daemon     # the wire, the sessions, the worlds
+pkg/cli/tools/drive.sh                              # the built program: a world loaded, changed, looked at, replayed, kept; a game swapped
+pkg/cli/tools/same.sh                               # 10,000 ticks of a committed tape, hashes held against other machines
+pkg/cli/tools/rough.sh                              # the real socket, treated roughly
+python3 pkg/daemon/tools/plant.py                   # one planted fault for each of the above
+```
+
+The socket loop itself (`daemon.serve`) has no test inside `blood test`; `rough.sh` and
+`drive.sh` are what exercise it, through the built program. The tests step a few hundred
+ticks each, in a debug build; the long runs are the scripts', in the optimised program.
+
+## What is still weak
+
+- `phys` declares `.Scheduler`, so `sim`, `world`, `daemon` and `cli` pass it on though none
+  of them uses it. The rule "nothing in the tick path reads a clock, a file or a random
+  source" is held by the compiler, through `needs` rows: a planted clock read in `Scene`'s
+  tick or in the gym does not compile. `Stage`'s `step`, `pack`, `unpack`, `note` and `seek`
+  go through a layer that needs a clock for `open` and `swap`; that no tick reads it is
+  `play`'s promise and is not held by this package's compiler row.
+- Cutting a tape copies the ticks kept (`sim.Tape.truncate` exists now and is not used yet).
+- 32 snapshots 60 ticks apart are kept: a rewind further back than 1,920 ticks builds the
+  level again and replays from tick 0. That is right and slow.
+- A swap's time is mostly the compiler's: about 700 ms of a 716 ms swap on a Haswell (Linux).
+- Pictures under `.duniya/looks/` are never removed by the daemon.
+- `VERSION` is written by hand. A test reads `workspace.blood` and fails when the Blood it
+  names is not the pinned one.

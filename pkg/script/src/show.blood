@@ -1,0 +1,114 @@
+/// Steps, waits and instances as text, with names. The text of a step is also what it is known by across an edit: two steps are
+/// the same step when they read the same.
+namespace script
+
+fn name_at(names: Vec<str>, i: u32) -> str { if i.to_u64() < names.len() { names[i.to_u64()].clone() } else { "?$i" } }
+fn state_name(d: Def, i: u32) -> str { if i.to_u64() < d.states.len() { d.states[i.to_u64()].name.clone() } else { "?$i" } }
+fn who_text(w: Who) -> str { match w { .Anyone => "anyone", .Owner => "owner", .Id(id) => "#$id" } }
+
+fn list_text(of: Vec<Wait>, d: Def) -> str {
+    let s = ""
+    for i in 0..of.len() {
+        if i > 0 { s.push(", ") }
+        s.push(wait_text(of[i], d))
+    }
+    s
+}
+
+fn wait_text(w: Wait, d: Def) -> str {
+    match w {
+        .Ticks(n) => "ticks $n",
+        .Signal(g) => "signal ${name_at(d.signals, g)}",
+        .Event(kind, who) => "event ${name_at(d.events, kind)} ${who_text(who)}",
+        .All(of) => "all(${list_text(of, d)})",
+        .Any(of) => "any(${list_text(of, d)})",
+    }
+}
+
+/// How every wait's text begins: a reload knows a wait by it.
+const WAITS: str = "wait "
+
+fn step_text(s: Step, d: Def) -> str {
+    match s {
+        .Wait(w) => "$WAITS${wait_text(w, d)}",
+        .Go(to) => "go ${state_name(d, to)}",
+        .Raise(g) => "raise ${name_at(d.signals, g)}",
+        .Do(a) => "do ${name_at(d.actions, a)}",
+        .If { var, cmp, k, to } => {
+            let name = if var.to_u64() < d.vars.len() { d.vars[var.to_u64()].name.clone() } else { "?$var" }
+            let sign = match cmp { .Eq => "==", .Ne => "!=", .Lt => "<", .Ge => ">=" }
+            "if $name $sign $k go ${state_name(d, to)}"
+        },
+    }
+}
+
+fn trigger_text(t: Trigger, d: Def) -> str {
+    match t { .Enter => "enter", .Update => "update", .Event(kind, who) => "event ${name_at(d.events, kind)} ${who_text(who)}", .Exit => "exit" }
+}
+
+fn Def.shape(d: Def) -> Shape {
+    let states: Vec<ShapeState> = []
+    for st in d.states {
+        let blocks: Vec<ShapeBlock> = []
+        for b in st.blocks { blocks.push(ShapeBlock { on: trigger_text(b.on, d), tracks: b.tracks.map { t => t.map { s => step_text(s, d) } } }) }
+        states.push(ShapeState { name: st.name.clone(), blocks })
+    }
+    Shape { name: d.name.clone(), signals: d.signals.clone(), events: d.events.clone(), vars: d.vars.map { v => v.name.clone() }, states }
+}
+
+fn Shape.mix(s: Shape, from: u64) -> u64 {
+    let h = mix_text(from, s.name)
+    for list in [s.signals.view_of(), s.events.view_of(), s.vars.view_of()] {
+        h = mix(h, list.len)
+        for x in list { h = mix_text(h, x) }
+    }
+    for st in s.states {
+        h = mix_text(mix(h, st.blocks.len()), st.name)
+        for b in st.blocks {
+            h = mix_text(mix(h, b.tracks.len()), b.on)
+            for t in b.tracks { h = mix(h, t.len()); for x in t { h = mix_text(h, x) } }
+        }
+    }
+    h
+}
+
+fn mode_text(m: Mode) -> str { match m { .Spawn => "spawned", .Restart => "restarts", .Run => "runs", .Ended => "ended", .Faulted => "STOPPED" } }
+
+fn trouble_text(t: Trouble, d: Def) -> str {
+    match t {
+        .None => "", .StepBudget => ": over $STEP_BUDGET steps in one tick, so it goes round with no wait",
+        .Overdue => ": it ran longer than its limit of ${d.limit} ticks", .Gone => ": no script of this name is left",
+        .Refused(why) => ": an action refused, with the game's number $why", .BadIndex => ": its state is of another book",
+    }
+}
+
+/// One instance: its state, and for each track the step it is at and what it waits for.
+///
+///     #1 door owner=5 state=locked runs tries=2
+///       enter/0 1/3 waits 40 ticks for signal unlock
+pub fn Instance.text(i: Instance, d: Def) -> str {
+    let s = "#${i.id} ${i.script} owner=${i.owner} state=${state_name(d, i.state)} ${mode_text(i.mode)}${trouble_text(i.trouble, d)}"
+    for v in 0..d.vars.len() { if v < i.vars.len() { s.push(" ${d.vars[v].name}=${i.vars[v]}") } }
+    s.push("\n")
+    if i.state.to_u64() >= d.states.len() { return s }
+    let blocks = d.states[i.state.to_u64()].blocks.view_of()
+    for t in i.tracks {
+        if t.block.to_u64() >= blocks.len || t.track.to_u64() >= blocks[t.block.to_u64()].tracks.len() { continue }
+        let steps = blocks[t.block.to_u64()].tracks[t.track.to_u64()].view_of()
+        s.push("  ${trigger_text(blocks[t.block.to_u64()].on, d)}/${t.track} ${t.pc}/${steps.len} ")
+        s.push(match t.mode { .Idle => "idle", .Ready => "ready", .Done => "done", .Waiting => "waits ${t.since} ticks for " })
+        if t.mode is .Waiting { let _ = wait_at(d, i.state, t) { w => s.push(wait_text(w, d)) } }
+        s.push("\n")
+    }
+    s
+}
+
+/// All that run, and what the last edit did to them.
+pub fn Scripts.text(s: Scripts, book: Book) -> str {
+    let out = ""
+    for i in s.running {
+        if book.find(i.script) is .Some(d) { out.push(i.text(book.defs[d])) } else { out.push("#${i.id} ${i.script}: no script of this name is left\n") }
+    }
+    for n in s.notes { out.push("edit: #${n.inst} ${n.script}: ${n.did}: ${n.why}\n") }
+    out
+}

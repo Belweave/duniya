@@ -1,0 +1,132 @@
+/// Holds the shader's structs and the bytes `FramePack` writes to each other. The places of the members are not written
+/// down here a second time: bgpu's own WGSL reader gives them, and the bytes found there must be what the frame says.
+namespace gfx
+
+/// A struct of the shader, by where each member lies.
+struct Laid { places: std.Map<str, u32>, span: u32 }
+
+fn laid(m: bnaga.Module, name: str) -> Laid {
+    let out = Laid { places: std.Map<str, u32>.new(), span: 0 }
+    for t in m.types.items {
+        let .Some(called) = t.name else { continue }
+        if called != name { continue }
+        let .Struct { members, span } = t.inner else { continue }
+        out.span = span
+        for i in 0..members.len {
+            let one = m.types.member(members, i)
+            if one.name is .Some(n) { out.places.insert(n.clone(), one.offset) }
+        }
+    }
+    out
+}
+
+fn number(bytes: [u8], at: u64) -> f32 { f32.from_bits(word(bytes, at)) }
+
+/// Four numbers of the member `name` of the `i`th struct in `bytes`, `more` bytes into it.
+fn Laid.at(l: Laid, bytes: [u8], i: u64, name: str, more: u64 = 0) -> [f32; 4] {
+    let place = try { l.places.get(name)? } catch { std.NotFound { .. } => return [-99999.0; 4] }
+    let at = i * l.span.to_u64() + place.to_u64() + more
+    [number(bytes, at), number(bytes, at + 4), number(bytes, at + 8), number(bytes, at + 12)]
+}
+fn Laid.bits(l: Laid, bytes: [u8], i: u64, name: str) -> [u32; 4] {
+    let v = l.at(bytes, i, name)
+    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()]
+}
+
+/// A frame in which every number is another, so that one read from the wrong place shows.
+fn told_apart() -> Frame {
+    Frame {
+        camera: Camera { eye: v3(1.5, 2.5, 13.5), target: v3(1.5, 2.5, 0.0), near: 0.25, far: 90.0, exposure: 1.75 }
+        camera_before: Camera { eye: v3(1.5, 2.5, 14.5), target: v3(1.5, 2.5, 0.0), near: 0.25, far: 90.0, exposure: 1.75 }
+        things: [
+            Thing { solid: SolidId { index: 0 }, material: 1, now: Place { position: v3(3.0, 4.0, 5.0), scale: v3(2.0, 4.0, 5.0) }, before: Place { position: v3(6.0, 7.0, 8.0) } }
+            Thing.still(SolidId { index: 0 }, 0, Place { position: v3(1.0, 2.0, 0.0) })
+        ]
+        materials: [
+            Material { base: rgb(0.1, 0.2, 0.3) }
+            Material { base: rgb(0.11, 0.12, 0.13), rough: 0.14, metal: 0.15, glow: rgb(0.16, 0.17, 0.18), wet: 0.19, porosity: 0.21, bump: 0.22, repeats: 0.23, picture: .Some(ImageId { index: 3 }), detail: .Some(ImageId { index: 4 }) }
+        ]
+        lamps: [Lamp { id: 77, position: v3(1.0, 6.0, 2.0), colour: rgb(0.31, 0.32, 0.33), radius: 9.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.3, outer: 0.6 }, shadow: .Wanted(1), reach: 7.5, in_fog: 0.34, fast: true }]
+        ambient: Ambient { from_above: rgb(0.41, 0.42, 0.43), from_below: rgb(0.44, 0.45, 0.46) }
+        sky: rgb(0.47, 0.48, 0.49)
+        fog: Fog { density: 0.51, low_density: 0.52, low_from: 0.53, low_height: 0.5, colour: rgb(0.54, 0.55, 0.56), boxes: [FogBox { centre: v3(0.61, 0.62, 0.63), half: v3(0.64, 0.65, 0.66), density: 0.67, edge: 0.68 }], near: 0.57, far: 58.0, fresh: 0.59 }
+        pools: [Pool { look: .Rings, within: .In { centre: v3(5.0, 6.0, 7.0), half: v3(1.0, 2.0, 3.0) }, count: 40, weight: 0.5, velocity: v3(0.71, 0.72, 0.73), travelled: v3(0.5, 0.25, -1.0), size: 0.74, life: 0.75, shutter: 0.76, ground: 0.77, colour: rgb(0.78, 0.79, 0.81), opacity: 0.82, seed: 9 }]
+        seconds: 12.5
+    }
+}
+
+fn same3(v: [f32; 4], a: f32, b: f32, c: f32) -> bool { near(v[0], a, 0.0001) && near(v[1], b, 0.0001) && near(v[2], c, 0.0001) }
+
+test "every number of a frame lies where the shader's own structs say it does, and each struct is as long as it is packed" {
+    let m = bnaga.parse_str(FRAME_LAYOUT_WGSL)?
+    for sizes in [Sizes {}, Sizes { inner: Size { width: 320, height: 200 }, output: Size { width: 640, height: 400 }, fog: [32, 20, 16], shadows: 2, shadow_dots: 256 }] {
+        let k = FramePack { sizes }
+        let ball = SolidSpan { first_corner: 0, corners: 36, first_point: 0, points: 90, centre: v3(0.0, 0.0, 0.0), radius: 1.0 }
+        k.pack(told_apart(), [ball], 8, [0.25, -0.5])?
+        // The first frame is a cut; the second is the one that is read.
+        k.pack(told_apart(), [ball], 8, [0.25, -0.5])?
+        let g = laid(m, "Globals")
+        assert g.span.to_u64() == FRAME_GLOBALS_BYTES && k.globals.len() == FRAME_GLOBALS_BYTES
+        let (w, h) = (sizes.inner.width.to_f32(), sizes.inner.height.to_f32())
+        let lens = told_apart().camera.lens(sizes.inner)
+        assert g.at(k.globals, 0, "lens") == [lens.scale_x, lens.scale_y, 0.25, 90.0]
+        assert g.at(k.globals, 0, "eye") == [1.5, 2.5, 13.5, 12.5]
+        assert g.at(k.globals, 0, "inner") == [w, h, 1.0 / w, 1.0 / h]
+        assert g.at(k.globals, 0, "jitter") == [0.0 - 0.5 / w, 0.0 - 1.0 / h, 1.75, 0.0]
+        let grid = sizes.grid()
+        assert g.bits(k.globals, 0, "grid") == [grid[0], grid[1], grid[2], sizes.tile]
+        assert g.bits(k.globals, 0, "counts") == [1, 1, 1, PART_SHADOWS | PART_FOG | PART_REFLECTIONS | PART_BEFORE]
+        assert g.bits(k.globals, 0, "cells") == [sizes.fog[0], sizes.fog[1], sizes.fog[2], sizes.shadow_dots]
+        assert g.at(k.globals, 0, "fog") == [0.57, 58.0, 0.59, 0.51]
+        assert g.at(k.globals, 0, "fog_low") == [0.52, 0.53, 2.0, 0.0]
+        assert same3(g.at(k.globals, 0, "fog_colour"), 0.54, 0.55, 0.56)
+        assert same3(g.at(k.globals, 0, "from_above"), 0.41, 0.42, 0.43)
+        assert same3(g.at(k.globals, 0, "from_below"), 0.44, 0.45, 0.46)
+        assert same3(g.at(k.globals, 0, "sky"), 0.47, 0.48, 0.49)
+        // The last column of each matrix: the camera's own place, one metre nearer than before.
+        assert same3(g.at(k.globals, 0, "inv_view", 48), 1.5, 2.5, 13.5)
+        assert same3(g.at(k.globals, 0, "view", 48), -1.5, -2.5, -13.5)
+        assert near(g.at(k.globals, 0, "view_proj_still", 48)[3], 13.5, 0.0001) && near(g.at(k.globals, 0, "view_proj_before", 48)[3], 14.5, 0.0001)
+        assert g.at(k.globals, 0, "view_proj", 32)[0] != g.at(k.globals, 0, "view_proj_still", 32)[0]
+        assert g.at(k.globals, 0, "maps", 48) == [k.held_at(0, 12), k.held_at(0, 13), k.held_at(0, 14), k.held_at(0, 15)]
+        assert k.casts.len() == 8 * CAST_BYTES && g.at(k.globals, 0, "maps", 48)[3] != 0.0
+
+        let l = laid(m, "Lamp")
+        assert l.span.to_u64() == LAMP_BYTES && k.lamps.len() == LAMP_BYTES
+        assert l.at(k.lamps, 0, "place") == [1.0, 6.0, 2.0, 9.0]
+        assert l.at(k.lamps, 0, "colour") == [0.31, 0.32, 0.33, 0.0]
+        assert same3(l.at(k.lamps, 0, "axis"), 0.0, -1.0, 0.0) && near(l.at(k.lamps, 0, "axis")[3], std.f32.cos(0.6), 0.0001)
+        let shape = l.at(k.lamps, 0, "shape")
+        assert near(shape[0], 1.0 / (std.f32.cos(0.3) - std.f32.cos(0.6)), 0.001) && shape[1] == 1.0 && shape[2] == 7.5 && shape[3] == 0.34
+        assert near(l.at(k.lamps, 0, "bound")[3], 9.0 / (2.0 * std.f32.cos(0.6)), 0.001) && l.at(k.lamps, 0, "more")[0] > 0.0
+
+        let t = laid(m, "Thing")
+        assert t.span.to_u64() == THING_BYTES && k.things.len() == 2 * THING_BYTES
+        assert t.at(k.things, 0, "now") == [2.0, 0.0, 0.0, 3.0] && t.at(k.things, 0, "now", 16) == [0.0, 4.0, 0.0, 4.0] && t.at(k.things, 0, "now", 32) == [0.0, 0.0, 5.0, 5.0]
+        assert t.at(k.things, 0, "before") == [1.0, 0.0, 0.0, 6.0] && t.at(k.things, 0, "before", 32) == [0.0, 0.0, 1.0, 8.0]
+        assert same3(t.at(k.things, 0, "unscale"), 0.25, 0.0625, 0.04)
+        assert t.bits(k.things, 0, "info") == [1, 0, 0, 0] && t.bits(k.things, 1, "info") == [0, 1, 0, 0]
+
+        let s = laid(m, "Material")
+        assert s.span.to_u64() == MATERIAL_BYTES && k.materials.len() == 2 * MATERIAL_BYTES
+        assert s.at(k.materials, 1, "base") == [0.11, 0.12, 0.13, 0.14] && s.at(k.materials, 1, "glow") == [0.16, 0.17, 0.18, 0.15]
+        assert s.at(k.materials, 1, "wet") == [0.19, 0.21, 0.0, 0.22] && s.at(k.materials, 1, "repeats")[0] == 0.23
+        assert s.bits(k.materials, 1, "pictures") == [4, 5, 0, 0] && s.bits(k.materials, 0, "pictures") == [0, 0, 0, 0]
+
+        let b = laid(m, "FogBox")
+        assert b.span.to_u64() == FOG_BOX_BYTES && k.boxes.len() == FOG_BOX_BYTES
+        assert b.at(k.boxes, 0, "centre") == [0.61, 0.62, 0.63, 0.67] && b.at(k.boxes, 0, "half_edge") == [0.64, 0.65, 0.66, 0.68]
+
+        let p = laid(m, "Pool")
+        assert p.span.to_u64() == POOL_BYTES && k.pools.len() == POOL_BYTES
+        assert p.at(k.pools, 0, "corner") == [4.0, 4.0, 4.0, 1.0] && p.at(k.pools, 0, "side") == [2.0, 4.0, 6.0, 0.75]
+        assert p.at(k.pools, 0, "shift") == [0.5, 0.25, 5.0, 0.77] && p.at(k.pools, 0, "velocity") == [0.71, 0.72, 0.73, 0.76]
+        assert p.at(k.pools, 0, "colour") == [0.78, 0.79, 0.81, 0.82] && p.at(k.pools, 0, "more") == [0.74, 20.0, 4.0, 9.0]
+
+        let o = laid(m, "Point")
+        assert o.span.to_u64() == SOLID_POINT_BYTES && o.places.get("turns_v")? == 16
+    }
+}
+
+/// A number of a shadow map's own matrix, from the bytes the shadow pass is given.
+fn FramePack.held_at(k: FramePack, map: u64, i: u64) -> f32 { f32.from_bits(word(k.casts, map * CAST_BYTES + i * 4)) }

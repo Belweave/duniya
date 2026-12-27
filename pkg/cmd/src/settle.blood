@@ -1,0 +1,385 @@
+/// From what a caller sent to the values a command's argument struct is built from. Command
+/// line words and a JSON object both end in `fit`, so one mistake has one code on both.
+namespace cmd
+
+/// What a caller sent: the words after the command's name, or one JSON object as text.
+pub enum Input {
+    Words { words: Vec<str> },
+    Json { text: str },
+}
+
+priv fn describe(command: str) -> str { "describe $command" }
+
+priv fn is_whole(text: str) -> bool {
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 {
+            digits = digits + 1
+        } else if !(i == 0 && c == 45) {
+            return false
+        }
+    }
+    digits > 0
+}
+
+priv fn is_number(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46 || c == 69 || c == 101) { return false }
+    }
+    true
+}
+
+/// A number's text as a value: `Int` for a whole literal, `Num` for any other number.
+priv fn number(command: str, f: cmd.Field, text: str) -> cmd.Value fails { cmd.Refusal } {
+    if is_whole(text) {
+        let negative = text.byte(0) == 45
+        let digits = if negative { text[1..text.len()] } else { text[0..text.len()] }
+        let size = try { std.num.parse_u64(digits)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail cmd.refusal(.OutOfRange, "${f.name} is $text, which no whole number type holds", describe(command)),
+        }
+        return .Int { negative: negative && size != 0, size }
+    }
+    let x = try { std.num.parse_f64(text)? } catch {
+        std.Malformed { .. } => return .Text { value: text.clone() },
+    }
+    if !std.f64.is_finite(x) {
+        fail cmd.refusal(.OutOfRange, "${f.name} is $text, which is not a finite number", describe(command))
+    }
+    .Num { value: x }
+}
+
+/// One command line word as a value, read by the kind of the field it is for (for a list,
+/// the kind of its items). A word that does not read as that kind stays text, and `fit`
+/// refuses it like any other wrong type.
+priv fn word_value(command: str, f: cmd.Field, word: str) -> cmd.Value fails { cmd.Refusal } {
+    match f.element() {
+        .Bool => {
+            if word == "true" { return .Bool { value: true } }
+            if word == "false" { return .Bool { value: false } }
+            .Text { value: word.clone() }
+        },
+        .Int { .. } | .Num { .. } => {
+            if is_number(word) { number(command, f, word)? } else { .Text { value: word.clone() } }
+        },
+        _ => .Text { value: word.clone() },
+    }
+}
+
+priv fn wrong(command: str, f: cmd.Field, shown: str) -> cmd.Refusal {
+    cmd.refusal(.WrongType, "${f.name} must be ${f.type_name()}, got $shown", describe(command))
+}
+
+/// One JSON value that is not a list, as a value.
+priv fn json_one(command: str, f: cmd.Field, v: std.json.Value) -> cmd.Value fails { cmd.Refusal } {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => number(command, f, value.text)?,
+        .Str { value } => .Text { value: value.clone() },
+        // An object for an argument that is one: it is carried as its text.
+        .Object { .. } => if f.element() is .Object { .Text { value: v.encode() } } else { fail wrong(command, f, v.encode()) },
+        _ => fail wrong(command, f, v.encode()),
+    }
+}
+
+/// One JSON value as a value. An array is the list of a list argument and nothing else; an
+/// object is no argument of any kind.
+priv fn json_value(command: str, f: cmd.Field, v: std.json.Value) -> cmd.Value fails { cmd.Refusal } {
+    if f.many() {
+        if v is .List { items } {
+            let out: Vec<cmd.Value> = []
+            for i in 0..items.len() { out.push(json_one(command, f, items[i])?) }
+            return .List { items: out }
+        }
+    }
+    json_one(command, f, v)?
+}
+
+/// Holds one value (for a list, one item) against a kind and the limits of its type.
+priv fn fit_one(command: str, f: cmd.Field, kind: cmd.Kind, v: cmd.Value) fails { cmd.Refusal } {
+    match kind {
+        .Bool => if !(v is .Bool { .. }) { fail wrong(command, f, v.to_json()) },
+        .Text | .Written { .. } | .Object => if !(v is .Text { .. }) { fail wrong(command, f, v.to_json()) },
+        .Num { .. } => if !(v is .Num { .. } | .Int { .. }) { fail wrong(command, f, v.to_json()) },
+        .Int { lowest, highest } => {
+            let .Int { negative, size } = v else { fail wrong(command, f, v.to_json()) }
+            let outside = if negative {
+                lowest >= 0 || size > (0 - (lowest + 1)).to_u64() + 1
+            } else {
+                size > highest
+            }
+            if outside {
+                fail cmd.refusal(.OutOfRange, "${f.name} is ${v.to_json()}, outside $lowest to $highest", describe(command))
+            }
+        },
+        .Choice { names } => {
+            let .Text { value } = v else { fail wrong(command, f, v.to_json()) }
+            if !names.contains(value) {
+                fail cmd.refusal(.UnknownChoice, "${f.name} is `$value`, not one of ${std.text.join(names, ", ")}", describe(command))
+            }
+        },
+        .Maybe { .. } | .Many { .. } => fail wrong(command, f, v.to_json()),
+    }
+}
+
+/// Holds a value against the field's kind and the limits of its type. The rule of a refined
+/// type and the grammar of a written type are held later, by the type itself, when the
+/// struct is built.
+pub fn fit(command: str, f: cmd.Field, move v: cmd.Value) -> cmd.Value fails { cmd.Refusal } {
+    if v is .Null {
+        if f.optional() { return v }
+        fail wrong(command, f, v.to_json())
+    }
+    if f.many() {
+        let .List { items } = v else { fail wrong(command, f, v.to_json()) }
+        for item in items { fit_one(command, f, f.element(), item)? }
+        return v
+    }
+    fit_one(command, f, f.base(), v)?
+    v
+}
+
+priv fn hold(mut bag: cmd.Bag, command: str, f: cmd.Field, move v: cmd.Value) fails { cmd.Refusal } {
+    if bag.has(f.name) {
+        fail cmd.refusal(.DuplicateArgument, "${f.name} was given twice", describe(command))
+    }
+    bag.set(f.name, cmd.fit(command, f, move v)?)
+}
+
+/// One word for an argument: the value of a plain argument, or one more item of a list.
+/// Saying a list's flag again is how the command line spells a list; there is no comma form.
+priv fn hold_word(mut bag: cmd.Bag, command: str, f: cmd.Field, word: str) fails { cmd.Refusal } {
+    let v = word_value(command, f, word)?
+    if f.many() {
+        fit_one(command, f, f.element(), v)?
+        bag.push_item(f.name, move v)
+    } else {
+        hold(mut bag, command, f, move v)?
+    }
+}
+
+priv fn unknown(s: cmd.Spec, shown: str) -> cmd.Refusal {
+    let names = [f.name.clone() for f in s.fields]
+    let has = if names.is_empty() { "it takes no arguments" } else { "it has ${std.text.join(names, ", ")}" }
+    cmd.refusal(.UnknownArgument, "${s.name} has no argument $shown; $has", describe(s.name))
+}
+
+priv fn from_words(s: cmd.Spec, words: Vec<str>) -> cmd.Bag fails { cmd.Refusal } {
+    let bag = cmd.Bag.new()
+    let bare_only = false
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]
+        i = i + 1
+        if !bare_only && w == "--" {
+            bare_only = true
+            continue
+        }
+        if !bare_only && w.starts_with("--") {
+            let body: str = w[2..w.len()].clone()
+            let cut = body.find("=") ?? body.len()
+            let head: str = body[0..cut].clone()
+            let tail: str = if cut < body.len() { body[cut + 1..body.len()].clone() } else { "" }
+            let key = head.replace("-", "_")
+            let inline = cut < body.len()
+            if s.field(key) is .Some(f) {
+                if inline {
+                    hold_word(mut bag, s.name, f, tail)?
+                } else if f.base() is .Bool {
+                    hold(mut bag, s.name, f, .Bool { value: true })?
+                } else {
+                    if i >= words.len() {
+                        fail cmd.refusal(.MissingValue, "${f.flag()} is the last word and has no value after it", describe(s.name))
+                    }
+                    hold_word(mut bag, s.name, f, words[i])?
+                    i = i + 1
+                }
+                continue
+            }
+            // `--no-fast` is `--fast=false` for a true-or-false argument.
+            if !inline && key.starts_with("no_") {
+                let rest: str = key[3..key.len()].clone()
+                if s.field(rest) is .Some(f) {
+                    if f.base() is .Bool {
+                        hold(mut bag, s.name, f, .Bool { value: false })?
+                        continue
+                    }
+                }
+            }
+            fail unknown(s, "`--$head`")
+        }
+        let placed = false
+        for f in s.fields {
+            if f.positional && (f.many() || !bag.has(f.name)) {
+                hold_word(mut bag, s.name, f, w)?
+                placed = true
+                break
+            }
+        }
+        if !placed { fail unknown(s, "for the word `$w`") }
+    }
+    bag
+}
+
+priv fn from_json(s: cmd.Spec, text: str) -> cmd.Bag fails { cmd.Refusal } {
+    let source = if text.trim().is_empty() { "{}" } else { text.clone() }
+    let parsed = try { std.json.Value.parse(source)? } catch {
+        bad => fail cmd.refusal(.BadJson, "the arguments are not JSON: ${bad.format()}", "send one JSON object, such as {}"),
+    }
+    let .Object { keys, values } = parsed else {
+        fail cmd.refusal(.BadJson, "the arguments are JSON but not an object", "send one JSON object, such as {}")
+    }
+    let bag = cmd.Bag.new()
+    for i in 0..keys.len() {
+        let .Some(f) = s.field(keys[i]) else { fail unknown(s, "`${keys[i]}`") }
+        hold(mut bag, s.name, f, json_value(s.name, f, values[i])?)?
+    }
+    bag
+}
+
+/// The arguments of one call, each held against its field. Refuses what the command does
+/// not have, what was given twice, what is of the wrong kind or outside its type, and what
+/// is required and missing.
+pub fn settle(s: cmd.Spec, input: cmd.Input) -> cmd.Bag fails { cmd.Refusal } {
+    let bag = match input {
+        .Words { words } => from_words(s, words)?,
+        .Json { text } => from_json(s, text)?,
+    }
+    for f in s.fields {
+        if f.required && !bag.has(f.name) {
+            fail cmd.refusal(.MissingArgument, "${s.name} needs ${f.name}, which has no default", describe(s.name))
+        }
+    }
+    bag
+}
+
+/// What `lift` found: the options every command takes, and the call's input without them.
+pub struct Lifted<A> {
+    pub options: A,
+    pub rest: cmd.Input,
+}
+
+/// Takes the options every command takes off one call's input, before the command sees it.
+/// `A` is the struct `Registry.with_everywhere<A>` was given. In JSON they are keys of the
+/// one object; on the command line they are flags that may stand anywhere before a bare
+/// `--`. Each is held against its type like any argument, and a refusal names `command`,
+/// the command the call is for. JSON that is not one object is left as it is, for the
+/// command's own reading to refuse.
+pub fn lift<A: cmd.Command>(command: str, input: cmd.Input) -> cmd.Lifted<A> fails { cmd.Refusal } {
+    let spec = cmd.spec_of<A>([])
+    let bag = cmd.Bag.new()
+    let rest: cmd.Input = match input {
+        .Json { text } => {
+            let parsed: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(if text.trim().is_empty() { "{}" } else { text.clone() })?)
+            } catch { _ => .None }
+            let left: Option<str> = .None
+            if parsed is .Some(v) {
+                if v is .Object { keys, values } {
+                    let out = "{"
+                    let first = true
+                    for i in 0..keys.len() {
+                        if spec.field(keys[i]) is .Some(f) {
+                            hold(mut bag, command, f, json_value(command, f, values[i])?)?
+                            continue
+                        }
+                        if !first { out.push(",") }
+                        first = false
+                        out.push("${std.json.encode(keys[i])}:${values[i].encode()}")
+                    }
+                    out.push("}")
+                    left = .Some(out)
+                }
+            }
+            match left {
+                .Some(out) => .Json { text: out },
+                .None => .Json { text: text.clone() },
+            }
+        },
+        .Words { words } => {
+            let out: Vec<str> = []
+            let ours = true
+            let i: u64 = 0
+            while i < words.len() {
+                let w = words[i]
+                i = i + 1
+                if ours && w == "--" { ours = false }
+                if ours && w.starts_with("--") {
+                    let body: str = w[2..w.len()].clone()
+                    let cut = body.find("=") ?? body.len()
+                    let head: str = body[0..cut].clone()
+                    if spec.field(head.replace("-", "_")) is .Some(f) {
+                        if cut < body.len() {
+                            let tail: str = body[cut + 1..body.len()].clone()
+                            hold_word(mut bag, command, f, tail)?
+                        } else if f.base() is .Bool {
+                            hold(mut bag, command, f, .Bool { value: true })?
+                        } else {
+                            if i >= words.len() {
+                                fail cmd.refusal(.MissingValue, "${f.flag()} is the last word and has no value after it", describe(command))
+                            }
+                            hold_word(mut bag, command, f, words[i])?
+                            i = i + 1
+                        }
+                        continue
+                    }
+                }
+                out.push(w.clone())
+            }
+            .Words { words: out }
+        },
+    }
+    let options: A = try { cmd.Command.decode<A>(bag)? } catch {
+        refusal => fail cmd.Refusal { next: describe(command), ..refusal },
+    }
+    cmd.Lifted { options, rest }
+}
+
+/// Holds every list against its `least` and `most`. It reads what the struct holds, so a
+/// list the caller left out is counted as the default the command will use.
+pub fn hold_counts(command: str, fields: Vec<cmd.Field>, given: cmd.Bag) fails { cmd.Refusal } {
+    for f in fields {
+        if f.least == 0 && f.most == 0 { continue }
+        let count = match given.get(f.name) {
+            .Some(v) => match v {
+                .List { items } => items.len(),
+                _ => 0,
+            },
+            .None => 0,
+        }
+        if count < f.least || (f.most > 0 && count > f.most) {
+            fail cmd.refusal(.WrongCount, "${f.name} takes ${f.count_text()} items, got $count", describe(command))
+        }
+    }
+}
+
+/// The words of a command line as a shell would cut it: at spaces, with single or double
+/// quotes keeping a phrase together. Inside one kind of quote the other is an ordinary
+/// character, so `call step '{"n":2}'` carries its JSON whole.
+pub fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let open = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+        } else if c == 34 || c == 39 {
+            quote = c
+            open = true
+        } else if c == 32 || c == 9 || c == 10 {
+            if open { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word.clear()
+            open = false
+        } else {
+            word.push_byte(c)
+            open = true
+        }
+    }
+    if open { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}

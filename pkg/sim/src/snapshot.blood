@@ -1,0 +1,428 @@
+/// The packed state of a world, its hash, and going back to it.
+///
+/// A snapshot is taken between ticks. It holds all that the future depends on, of both halves: the
+/// host's (the tick, the chance generator, the walkers, the physics world's own bytes) and the
+/// game's, which the host gets by asking the `Game` to pack itself and gives back on restore
+/// without reading it. Its hash is `xxh64` of all those bytes, so it covers both halves, and two
+/// machines that computed the same world have the same hash.
+///
+/// **A NaN is refused, never hashed.** Arithmetic makes `ffc00000` on x86-64 and `7fc00000` on
+/// arm64, so a NaN in the state would make two machines that agree on every number disagree on
+/// the hash. Every float of ours goes into the bytes through `put`, which refuses one by the name
+/// of its field; of bbox3d's state we check what its calls let us read (`phys.World.find_nan`).
+/// The game's bytes cannot be checked here: `Game.pack` promises there is none.
+///
+/// Layout, version 3, little-endian: `DUNSNAP3`, u64 tick, u64 chance, u8 has_player, the
+/// player's handle (u32 index, u32 generation), u32 walker budget, u32 walkers, u32 waters, 400
+/// bytes a walker (see `put_walker`), 81 a water (see `put_water`), in version 4 the table of made bodies (made.blood), u64 length of the physics state, the physics state, u64 length of the
+/// game's half, the game's half. Version 4 is `DUNSNAP4`, and is written only by a world in which a body was ever made: every
+/// other has the bytes and the hash it always had.
+namespace sim
+
+/// A float of the state is not a number. `field` is which, and `index` which walker or body.
+@derive(Eq, Show)
+pub struct Nan { pub field: str, pub index: u64 }
+
+/// Why some bytes are not a snapshot this world can go back to.
+@derive(Copy, Eq, Show)
+pub enum BadSnapshot {
+    /// Nothing was taken into it, or taking it failed.
+    Empty,
+    NotASnapshot,
+    OtherVersion,
+    /// It ends too soon, says something that cannot be, holds a NaN, or has more walkers or waters than there is room for.
+    Broken,
+    /// The game said the bytes of its half are not its own.
+    GameRefused,
+    /// It, or the tape, is of a world whose shapes are made of other things than this one's (`phys.Shapes`).
+    OtherShapes,
+}
+
+priv const SNAP_MAGIC: [u8; 8] = b"DUNSNAP3"
+/// The version with a table of made bodies in it.
+priv const SNAP_MADE: u8 = 52
+priv const SNAP_HEADER: u64 = 45
+/// 122 of the walker and 278 of its definition, 220 of them its depths.
+priv const WALKER_BYTES: u64 = 400
+priv const WATER_BYTES: u64 = 81
+
+pub struct Snapshot {
+    priv bytes: std.bytes.Bytes
+    priv tick: u64
+    priv hash: u64
+    priv full: bool
+}
+
+/// An empty snapshot with room for a small world, to take one into.
+pub fn Snapshot.new() -> Snapshot { Snapshot { bytes: std.bytes.Bytes.with_capacity(1 << 17), tick: 0, hash: 0, full: false } }
+
+pub fn Snapshot.is_empty(s: Snapshot) -> bool { !s.full }
+/// The tick it was taken after.
+pub fn Snapshot.tick(s: Snapshot) -> u64 { s.tick }
+/// `xxh64` of its bytes.
+pub fn Snapshot.hash(s: Snapshot) -> u64 { s.hash }
+pub fn Snapshot.bytes(s: Snapshot) -> [u8] from { s } { s.bytes.view_of() }
+/// Forgets what it holds and keeps its room.
+pub fn Snapshot.clear(mut s: Snapshot) {
+    s.bytes.clear()
+    s.full = false
+}
+
+priv fn refuse_nan(x: f32, field: str, axis: str, index: u64) fails { Nan } {
+    if core.maths.is_nan(x) { fail Nan { field: "$field$axis", index: index } }
+}
+
+/// Appends one float of the state, unless it is not a number.
+priv fn put(mut out: std.bytes.Bytes, x: f32, field: str, index: u64) fails { Nan } {
+    refuse_nan(x, field, "", index)?
+    out.push_u32_le(x.to_bits())
+}
+
+priv fn put3(mut out: std.bytes.Bytes, v: phys.Vec3, field: str, index: u64) fails { Nan } {
+    refuse_nan(v.x, field, ".x", index)?
+    refuse_nan(v.y, field, ".y", index)?
+    refuse_nan(v.z, field, ".z", index)?
+    out.push_u32_le(v.x.to_bits())
+    out.push_u32_le(v.y.to_bits())
+    out.push_u32_le(v.z.to_bits())
+}
+
+priv fn put_flag(mut out: std.bytes.Bytes, on: bool) { out.push_byte(if on { 1 } else { 0 }) }
+
+priv fn put_body(mut out: std.bytes.Bytes, b: phys.Body) {
+    out.push_u32_le(b.handle.index)
+    out.push_u32_le(b.handle.generation)
+}
+
+/// The numbers a game gave the walker.
+priv fn put_def(mut out: std.bytes.Bytes, d: WalkerDef, i: u64) fails { Nan } {
+    put(mut out, d.gait.step_up, "walker.def.gait.step_up", i)?
+    put(mut out, d.gait.step_down, "walker.def.gait.step_down", i)?
+    put(mut out, d.gait.slope, "walker.def.gait.slope", i)?
+    put(mut out, d.gait.perch, "walker.def.gait.perch", i)?
+    put(mut out, d.gait.slide_friction, "walker.def.gait.slide_friction", i)?
+    put(mut out, d.gait.gravity, "walker.def.gait.gravity", i)?
+    put(mut out, d.gait.mass, "walker.def.gait.mass", i)?
+    put_flag(mut out, d.gait.steps_on_loose)
+    put_flag(mut out, d.gait.keeps_ground_velocity)
+    out.push_u32_le(d.gait.stops_at)
+    put(mut out, d.speed, "walker.def.speed", i)?
+    put(mut out, d.ground_accel, "walker.def.ground_accel", i)?
+    put(mut out, d.air_accel, "walker.def.air_accel", i)?
+    put(mut out, d.friction, "walker.def.friction", i)?
+    put(mut out, d.stop_speed, "walker.def.stop_speed", i)?
+    put(mut out, d.jump_speed, "walker.def.jump_speed", i)?
+    out.push_u32_le(d.depths.count)
+    for n in 0..MAX_DEPTHS {
+        let depth = d.depths.each[n]
+        out.push_u64_le(depth.name.first)
+        out.push_u64_le(depth.name.last)
+        put(mut out, depth.from, "walker.def.depths.from", i)?
+        put(mut out, depth.back, "walker.def.depths.back", i)?
+        put(mut out, depth.speed, "walker.def.depths.speed", i)?
+        put(mut out, depth.accel, "walker.def.depths.accel", i)?
+        put(mut out, depth.jump, "walker.def.depths.jump", i)?
+    }
+}
+
+priv fn put_water(mut out: std.bytes.Bytes, v: WaterVolume, i: u64) fails { Nan } {
+    put3(mut out, v.low, "water.low", i)?
+    put3(mut out, v.high, "water.high", i)?
+    put(mut out, v.fluid.density, "water.fluid.density", i)?
+    put3(mut out, v.fluid.flow, "water.fluid.flow", i)?
+    put(mut out, v.fluid.linear_drag, "water.fluid.linear_drag", i)?
+    put(mut out, v.fluid.angular_drag, "water.fluid.angular_drag", i)?
+    out.push_u32_le(v.layers)
+    put(mut out, v.level, "water.level", i)?
+    put(mut out, v.from, "water.from", i)?
+    put(mut out, v.to, "water.to", i)?
+    out.push_u64_le(v.gone)
+    out.push_u64_le(v.ticks)
+    out.push_byte(match v.curve { .Even => 0u8, .Smooth => 1u8 })
+}
+
+priv fn put_walker(mut out: std.bytes.Bytes, k: Walker, i: u64) fails { Nan } {
+    let m = k.mover
+    put(mut out, m.half_height, "walker.mover.half_height", i)?
+    put(mut out, m.radius, "walker.mover.radius", i)?
+    put3(mut out, m.pos, "walker.mover.pos", i)?
+    put3(mut out, m.vel, "walker.mover.vel", i)?
+    put_flag(mut out, m.on_ground)
+    put_body(mut out, m.ground)
+    put3(mut out, m.ground_at, "walker.mover.ground_at", i)?
+    put(mut out, m.ground_turn.x, "walker.mover.ground_turn.x", i)?
+    put(mut out, m.ground_turn.y, "walker.mover.ground_turn.y", i)?
+    put(mut out, m.ground_turn.z, "walker.mover.ground_turn.z", i)?
+    put(mut out, m.ground_turn.w, "walker.mover.ground_turn.w", i)?
+    put3(mut out, m.ground_normal, "walker.mover.ground_normal", i)?
+    put(mut out, k.facing, "walker.facing", i)?
+    put3(mut out, k.wish, "walker.wish", i)?
+    put(mut out, k.wish_speed, "walker.wish_speed", i)?
+    put_flag(mut out, k.wants_jump)
+    put_body(mut out, k.watch)
+    put(mut out, k.look, "walker.look", i)?
+    put(mut out, k.water, "walker.water", i)?
+    out.push_u32_le(k.depth_state)
+    put_def(mut out, k.def, i)?
+}
+
+priv fn write(mut w: World, mut out: std.bytes.Bytes, pack: (mut std.bytes.Bytes) -> ()) fails { Nan, phys.Refusal } {
+    if w.physics.find_nan()? is .Some(found) { fail Nan { field: "body.${found.field}", index: found.index } }
+    out.push_bytes(SNAP_MAGIC[..7])
+    out.push_byte(if w.has_made() { SNAP_MADE } else { SNAP_MAGIC[7] })
+    out.push_u64_le(w.tick)
+    out.push_u64_le(w.chance)
+    out.push_byte(if w.has_player { 1 } else { 0 })
+    out.push_u32_le(w.player.handle.index)
+    out.push_u32_le(w.player.handle.generation)
+    out.push_u32_le(w.walker_budget)
+    out.push_u32_le(w.walkers.len().to_u32())
+    out.push_u32_le(w.waters.len().to_u32())
+    for i in 0..w.walkers.len() { put_walker(mut out, w.walkers[i], i)? }
+    for i in 0..w.waters.len() { put_water(mut out, w.waters[i], i)? }
+    if w.has_made() { put_made(mut out, w.made) }
+    let length_at = out.len()
+    out.push_u64_le(0)
+    let from = out.len()
+    w.physics.save_state(mut out)
+    out.put_u64_le(length_at, out.len() - from)
+    let game_length_at = out.len()
+    out.push_u64_le(0)
+    let game_from = out.len()
+    pack(mut out)
+    out.put_u64_le(game_length_at, out.len() - game_from)
+}
+
+/// Takes both halves as they are between two ticks into `into`, in place of what that held.
+/// If a float of the state is not a number it fails, by the name of the field, and `into` is left empty.
+pub fn World.snapshot(mut w: World, game: Game, mut into: Snapshot) fails { Nan, phys.Refusal } {
+    w.snapshot_with(mut into) { mut out =>
+        let pack = game.pack
+        pack(game.state, mut out)
+    }?
+}
+
+/// `snapshot` with the game's half packed by a closure, which stands where `Game.pack` stands
+/// under the same rules: it appends all of the game's half, the same bytes on every machine.
+pub fn World.snapshot_with(mut w: World, mut into: Snapshot, pack: (mut std.bytes.Bytes) -> ()) fails { Nan, phys.Refusal } {
+    into.clear()
+    write(mut w, mut into.bytes, pack)?
+    into.tick = w.tick
+    into.hash = std.hash.xxh64(into.bytes.view_of(), 0)
+    into.full = true
+}
+
+/// A snapshot from bytes that `Snapshot.bytes` gave, on this machine or another.
+pub fn Snapshot.from_bytes(data: [u8]) -> Snapshot fails { BadSnapshot } {
+    let _ = sections(data)?
+    let bytes = std.bytes.Bytes.with_capacity(data.len)
+    bytes.push_bytes(data)
+    Snapshot { bytes: move bytes, tick: std.bytes.load_u64_le(data, 8), hash: std.hash.xxh64(data, 0), full: true }
+}
+
+/// Where the physics state and the game's half are in a snapshot.
+@derive(Copy)
+priv struct Sections { made_from: u64, physics_from: u64, physics_to: u64, game_from: u64, game_to: u64 }
+
+/// The two sections, if the bytes have the shape of a snapshot.
+priv fn sections(data: [u8]) -> Sections fails { BadSnapshot } {
+    if data.len < SNAP_HEADER + 16 { fail .NotASnapshot }
+    for i in 0..7u64 { if data[i] != SNAP_MAGIC[i] { fail .NotASnapshot } }
+    if data[7] != SNAP_MAGIC[7] && data[7] != SNAP_MADE { fail .OtherVersion }
+    let walkers = std.bytes.load_u32_le(data, 37).to_u64()
+    let waters = std.bytes.load_u32_le(data, 41).to_u64()
+    let made_from = SNAP_HEADER + WALKER_BYTES * walkers + WATER_BYTES * waters
+    let length_at = made_from + if data[7] == SNAP_MADE { made_length(data, made_from)? } else { 0 }
+    if data.len < length_at + 16 { fail .Broken }
+    let physics_from = length_at + 8
+    let physics_length = std.bytes.load_u64_le(data, length_at)
+    if physics_length > data.len - physics_from - 8 { fail .Broken }
+    let physics_to = physics_from + physics_length
+    let game_from = physics_to + 8
+    if data.len - game_from != std.bytes.load_u64_le(data, physics_to) { fail .Broken }
+    Sections { made_from: made_from, physics_from: physics_from, physics_to: physics_to, game_from: game_from, game_to: data.len }
+}
+
+/// Bytes read in the order they were written. Going past the end cannot be: `sections` has checked the length.
+priv struct Reader { at: u64 }
+
+priv fn get(mut r: Reader, data: [u8]) -> f32 fails { BadSnapshot } {
+    let x = std.f32.from_bits(get_u32(mut r, data))
+    if core.maths.is_nan(x) { fail .Broken }
+    x
+}
+
+priv fn get_u64(mut r: Reader, data: [u8]) -> u64 {
+    r.at += 8
+    std.bytes.load_u64_le(data, r.at - 8)
+}
+
+priv fn get_u32(mut r: Reader, data: [u8]) -> u32 {
+    r.at += 4
+    std.bytes.load_u32_le(data, r.at - 4)
+}
+
+priv fn get_flag(mut r: Reader, data: [u8]) -> bool {
+    r.at += 1
+    data[r.at - 1] != 0
+}
+
+priv fn get3(mut r: Reader, data: [u8]) -> phys.Vec3 fails { BadSnapshot } {
+    let x = get(mut r, data)?
+    let y = get(mut r, data)?
+    let z = get(mut r, data)?
+    phys.Vec3 { x: x, y: y, z: z }
+}
+
+priv fn get_body(mut r: Reader, data: [u8]) -> phys.Body {
+    let index = get_u32(mut r, data)
+    let generation = get_u32(mut r, data)
+    phys.Body { handle: core.Handle { index: index, generation: generation } }
+}
+
+priv fn get_def(mut r: Reader, data: [u8]) -> WalkerDef fails { BadSnapshot } {
+    let d = WalkerDef {}
+    d.gait.step_up = get(mut r, data)?
+    d.gait.step_down = get(mut r, data)?
+    d.gait.slope = get(mut r, data)?
+    d.gait.perch = get(mut r, data)?
+    d.gait.slide_friction = get(mut r, data)?
+    d.gait.gravity = get(mut r, data)?
+    d.gait.mass = get(mut r, data)?
+    d.gait.steps_on_loose = get_flag(mut r, data)
+    d.gait.keeps_ground_velocity = get_flag(mut r, data)
+    d.gait.stops_at = get_u32(mut r, data)
+    d.speed = get(mut r, data)?
+    d.ground_accel = get(mut r, data)?
+    d.air_accel = get(mut r, data)?
+    d.friction = get(mut r, data)?
+    d.stop_speed = get(mut r, data)?
+    d.jump_speed = get(mut r, data)?
+    d.depths.count = get_u32(mut r, data)
+    if d.depths.count.to_u64() > MAX_DEPTHS { fail .Broken }
+    for n in 0..MAX_DEPTHS {
+        let depth = Depth {}
+        depth.name.first = get_u64(mut r, data)
+        depth.name.last = get_u64(mut r, data)
+        depth.from = get(mut r, data)?
+        depth.back = get(mut r, data)?
+        depth.speed = get(mut r, data)?
+        depth.accel = get(mut r, data)?
+        depth.jump = get(mut r, data)?
+        d.depths.each[n] = depth
+    }
+    d
+}
+
+/// The water that `put_water` wrote at `at`.
+priv fn get_water(data: [u8], at: u64) -> WaterVolume fails { BadSnapshot } {
+    let r = Reader { at: at }
+    let v = WaterVolume {}
+    v.low = get3(mut r, data)?
+    v.high = get3(mut r, data)?
+    v.fluid.density = get(mut r, data)?
+    v.fluid.flow = get3(mut r, data)?
+    v.fluid.linear_drag = get(mut r, data)?
+    v.fluid.angular_drag = get(mut r, data)?
+    v.layers = get_u32(mut r, data)
+    v.level = get(mut r, data)?
+    v.from = get(mut r, data)?
+    v.to = get(mut r, data)?
+    v.gone = get_u64(mut r, data)
+    v.ticks = get_u64(mut r, data)
+    v.curve = match data[r.at] {
+        0 => Curve.Even,
+        1 => Curve.Smooth,
+        _ => fail .Broken,
+    }
+    v
+}
+
+/// The walker that `put_walker` wrote at `at`.
+priv fn get_walker(data: [u8], at: u64) -> Walker fails { BadSnapshot } {
+    let r = Reader { at: at }
+    let k = Walker {}
+    k.mover.half_height = get(mut r, data)?
+    k.mover.radius = get(mut r, data)?
+    k.mover.pos = get3(mut r, data)?
+    k.mover.vel = get3(mut r, data)?
+    k.mover.on_ground = get_flag(mut r, data)
+    k.mover.ground = get_body(mut r, data)
+    k.mover.ground_at = get3(mut r, data)?
+    k.mover.ground_turn.x = get(mut r, data)?
+    k.mover.ground_turn.y = get(mut r, data)?
+    k.mover.ground_turn.z = get(mut r, data)?
+    k.mover.ground_turn.w = get(mut r, data)?
+    k.mover.ground_normal = get3(mut r, data)?
+    k.facing = get(mut r, data)?
+    k.wish = get3(mut r, data)?
+    k.wish_speed = get(mut r, data)?
+    k.wants_jump = get_flag(mut r, data)
+    k.watch = get_body(mut r, data)
+    k.look = get(mut r, data)?
+    k.water = get(mut r, data)?
+    k.depth_state = get_u32(mut r, data)
+    k.def = get_def(mut r, data)?
+    k
+}
+
+/// Makes both halves the ones the snapshot was taken of, together. If it fails nothing has
+/// changed in either: the game's half is given back what it held if the host's half then refuses.
+pub fn World.restore(mut w: World, game: Game, s: Snapshot) fails { BadSnapshot } {
+    w.restore_with(s, { mut out =>
+        let pack = game.pack
+        pack(game.state, mut out)
+    }) { data =>
+        let unpack = game.unpack
+        unpack(game.state, data)
+    }?
+}
+
+/// `restore` with the game's half packed and unpacked by closures, which stand where
+/// `Game.pack` and `Game.unpack` stand under the same rules. `unpack` answers false if the
+/// bytes are not its own, and must then have changed nothing. `pack` is asked once, before,
+/// for what the game holds: `unpack` is given that back if the host's half then refuses.
+pub fn World.restore_with(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes) -> (), unpack: ([u8]) -> bool) fails { BadSnapshot } {
+    if !s.full { fail .Empty }
+    let data = s.bytes.view_of()
+    let at = sections(data)?
+    let count = std.bytes.load_u32_le(data, 37).to_u64()
+    if count > w.walker_budget.to_u64() { fail .Broken }
+    let waters_at = SNAP_HEADER + WALKER_BYTES * count
+    let waters = std.bytes.load_u32_le(data, 41).to_u64()
+    if waters > MAX_WATERS.to_u64() { fail .Broken }
+    // Every walker and water is read once before anything is changed, so that a bad one changes nothing.
+    for i in 0..count { let _ = get_walker(data, SNAP_HEADER + WALKER_BYTES * i)? }
+    for i in 0..waters { let _ = get_water(data, waters_at + WATER_BYTES * i)? }
+    let made = if data[7] == SNAP_MADE { get_made(data, at.made_from)? } else {
+        // None was ever made by then; what the host allows is no part of such a snapshot.
+        let none = MadeBodies.new()
+        none.most = w.made.most
+        none
+    }
+    // The game's half first, keeping what it held: the physics world is the one step left that can refuse.
+    let held = std.bytes.Bytes.new()
+    pack(mut held)
+    if !unpack(data[at.game_from..at.game_to]) { fail .GameRefused }
+    let loaded = try w.physics.load_state(data[at.physics_from..at.physics_to])
+    if loaded is .Err(why) {
+        let _ = unpack(held.view_of())
+        if why == phys.BadState.OtherVersion { fail .OtherVersion }
+        if why == phys.BadState.OtherShapes { fail .OtherShapes }
+        fail .Broken
+    }
+    w.tick = std.bytes.load_u64_le(data, 8)
+    w.chance = std.bytes.load_u64_le(data, 16)
+    w.has_player = data[24] != 0
+    w.player = WalkerId { handle: core.Handle { index: std.bytes.load_u32_le(data, 25), generation: std.bytes.load_u32_le(data, 29) } }
+    w.walkers.clear()
+    for i in 0..count { w.walkers.push(get_walker(data, SNAP_HEADER + WALKER_BYTES * i)?) }
+    w.waters.clear()
+    for i in 0..waters { w.waters.push(get_water(data, waters_at + WATER_BYTES * i)?) }
+    w.made = move made
+    // The frame value is made from the state, so it is made again.
+    w.frame.pushes = 0
+    w.frame.jumps = 0
+    w.clear_events()
+    try { phase_snapshot(mut w)? } catch { _ => fail BadSnapshot.Broken }
+}

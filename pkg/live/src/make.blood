@@ -1,0 +1,239 @@
+/// From sources to an image file: a package of the image's own is assembled from copies, and
+/// the compiler is run on it in a second process. The image is `game/`, `api` and the engine packages the game names, and nothing
+/// else; it is never built as a member of the engine workspace, and never with `--state-type`
+/// (D-126: twice and three times as slow).
+namespace live
+
+/// The sources of one engine package that a game uses beside `api`: they are copied into the image as `src/NAME`. It must be granted
+/// nothing and may depend only on others that are listed too: an image has one manifest, and that one grants nothing.
+@derive(Eq, Show)
+pub struct Beside { name: str, from: str }
+
+/// Where an image comes from and where it is made. Every path is the caller's.
+pub struct Sources {
+    /// The folder of `api`'s sources (`pkg/api/src`).
+    api: str,
+    /// The folder of the game's sources (`game/src`).
+    game: str,
+    /// A folder for the copy, the images and the logs. It must not lie inside a member of
+    /// the engine workspace: it holds a package of its own.
+    scratch: str,
+    /// The compiler version the copy is pinned to: the workspace's own pin.
+    toolchain: str,
+    /// The image's root function.
+    entry: str = "game.door",
+    /// The compiler.
+    blood: str = "blood",
+    /// A folder that keeps every image as a file named by the id of its sources
+    /// (`Sources.id`, `kept_file`). Sources that were built before are not built again.
+    /// Empty: images are numbered files in `scratch`, one for every build.
+    kept: str = "",
+    /// The engine packages the game uses, `api` not among them. A game that uses none has the id it had before there were any.
+    beside: Vec<Beside> = [],
+}
+
+pub fn Sources.package(s: Sources) -> str { std.path.join(s.scratch, "package") }
+
+/// What this system calls a library: `.dylib` on macOS, `.so` on Linux.
+pub fn image_suffix() -> str { std.os.os_names(std.os.target()).dll_suffix.clone() }
+
+/// The numbered file of build `k`, when no folder keeps images. A new file every time: an
+/// image is never unloaded, so its file is never written again.
+pub fn Sources.image(s: Sources, k: u64) -> str { std.path.join(s.scratch, "gen-$k${image_suffix()}") }
+
+/// The file that keeps the image `id` in `folder`.
+pub fn kept_file(folder: str, id: str) -> str { std.path.join(folder, "$id${image_suffix()}") }
+
+/// The id in an image's file name, if it is a kept one's: 16 hex digits before the suffix.
+pub fn id_of(image: str) -> Option<str> {
+    let name = std.path.file_name(image) ?? return .None
+    let suffix = image_suffix()
+    if !name.ends_with(suffix) || name.len() != 16 + suffix.len() { return .None }
+    let id = name[0..16].clone()
+    if !std.enc.is_lower_hex(id) { return .None }
+    .Some(id)
+}
+
+/// THE id of an image: one number for everything the assembled copy holds, so that the same
+/// sources have the same id on every machine and any other sources have another. It covers
+/// the manifest (which pins the compiler), the entry, and every source file by name and bytes,
+/// in the order of their names. Call it after `assemble`. 16 hex digits.
+pub fn Sources.id(s: Sources) -> str needs { std.sys.Fs } fails { Failed } {
+    let package = s.package()
+    let h = std.hash.Xxh64.new(0)
+    let word = std.bytes.Bytes.with_capacity(64)
+    let parts: Vec<str> = ["package.blood", "src/api", "src/game"]
+    for b in s.beside { parts.push("src/${b.name}") }
+    try {
+        for part in parts {
+            let at = std.path.join(package, part)
+            // A file of the package itself has no name of its own under `part`.
+            let names: Vec<str> = []
+            if part == "package.blood" { names.push("") } else {
+                for e in std.sys.Fs.list(at)? { if e.kind is .File { names.push(e.name.clone()) } }
+                names.sort()
+            }
+            for n in names {
+                let bytes = std.sys.Fs.read(if n.is_empty() { at.clone() } else { std.path.join(at, n) })?
+                word.clear()
+                word.push_str(part)
+                word.push_byte(0)
+                word.push_str(n)
+                word.push_byte(0)
+                word.push_u64_le(bytes.len())
+                h.update(word.view_of())
+                h.update(bytes)
+            }
+        }
+    } catch { std.sys.IoError { kind, path } => fail Failed { why: "the assembled sources could not be read: $kind $path" } }
+    word.clear()
+    word.push_str(s.entry)
+    h.update(word.view_of())
+    word.clear()
+    word.push_hex(h.finish(), 16, .Lower)
+    word.to_str() ?? fail Failed { why: "the id could not be written" }
+}
+
+/// Where the image of the sources as they are now assembled goes: its kept file, or the
+/// numbered file of build `k`.
+pub fn Sources.target(s: Sources, k: u64) -> str needs { std.sys.Fs } fails { Failed } {
+    if s.kept.is_empty() { return s.image(k) }
+    try { std.sys.Fs.make_dir_all(s.kept)? } catch { std.sys.IoError { kind, path } => fail Failed { why: "the folder that keeps images could not be made: $kind $path" } }
+    kept_file(s.kept, s.id()?)
+}
+
+/// A message about the copy (the compiler's, a trap's) with the copy's paths turned back into
+/// the folders the sources came from: `src/game/x.blood` is `s.game`'s `x.blood`.
+pub fn Sources.named(s: Sources, message: str) -> str {
+    let out = message.clone()
+    let places: Vec<(str, str)> = [("src/game/", s.game.clone()), ("src/api/", s.api.clone())]
+    for b in s.beside { places.push(("src/${b.name}/", b.from.clone())) }
+    for (copy, real) in places {
+        let to = "$real/"
+        if out.starts_with(copy) { out = "$to${out[copy.len()..out.len()]}" }
+        for before in [" ", "(", "\n"] { out = out.replace("$before$copy", "$before$to") }
+    }
+    out
+}
+
+priv fn failed(what: str, e: std.sys.IoError) -> Failed { Failed { why: "$what: ${e.kind} ${e.path}" } }
+
+priv fn is_source(name: str) -> bool { name.ends_with(".blood") && !name.ends_with("_tests.blood") }
+
+/// Makes `to` hold exactly the non-test `.blood` files of `from`. A file whose bytes are
+/// already there is not written again. Answers how many were written or removed.
+fn mirror(from: str, to: str) -> u64 needs { std.sys.Fs } fails { Failed } {
+    let changed: u64 = 0
+    try {
+        std.sys.Fs.make_dir_all(to)?
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(from)? {
+            if !(e.kind is .File) || !is_source(e.name) { continue }
+            names.push(e.name.clone())
+            let bytes = std.sys.Fs.read(std.path.join(from, e.name))?
+            let target = std.path.join(to, e.name)
+            let same = if std.sys.Fs.exists(target)? { std.sys.Fs.read(target)? == bytes } else { false }
+            if !same {
+                std.sys.Fs.write(target, bytes)?
+                changed += 1
+            }
+        }
+        if names.is_empty() { fail Failed { why: "$from holds no Blood source" } }
+        for e in std.sys.Fs.list(to)? {
+            if e.kind is .File && !names.contains(e.name) {
+                std.sys.Fs.remove(std.path.join(to, e.name))?
+                changed += 1
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail Failed { why: "the sources could not be copied: $kind $path" },
+        Failed { why } => fail Failed { why },
+    }
+    changed
+}
+
+/// The manifest of the image's own package: one package, no dependency, no access to
+/// anything outside, and the two symbols an image may bind.
+pub fn manifest(toolchain: str) -> str {
+    "/// Assembled by pkg/live from game/ and pkg/api. Do not edit: it is written again.\nPackage {\n    name: \"image\"\n    toolchain: \"$toolchain\"\n    caps: []\n    ffi: Ffi { symbols: [\"${api.SYMBOL}\", \"@indirect\"] }\n}\n"
+}
+
+/// Assembles the image's package under `s.scratch`. Answers how many files changed.
+pub fn assemble(s: Sources) -> u64 needs { std.sys.Fs } fails { Failed } {
+    let package = s.package()
+    let changed = mirror(s.api, std.path.join(package, "src/api"))? + mirror(s.game, std.path.join(package, "src/game"))?
+    // What is listed is there, and what was listed once is not.
+    for b in s.beside { changed += mirror(b.from, std.path.join(package, "src/${b.name}"))? }
+    try {
+        for e in std.sys.Fs.list(std.path.join(package, "src"))? {
+            let listed = e.name == "api" || e.name == "game"
+            for b in s.beside { if b.name == e.name { listed = true } }
+            if e.kind is .Dir && !listed { std.sys.Fs.remove_tree(std.path.join(package, "src/${e.name}"))?; changed += 1 }
+        }
+    } catch { std.sys.IoError { kind, path } => fail Failed { why: "a package that is no longer used could not be taken out: $kind $path" } }
+    let want = manifest(s.toolchain)
+    let file = std.path.join(package, "package.blood")
+    let have = try { std.sys.Fs.read_text(file)? } catch { _ => "" }
+    if have != want {
+        try { std.sys.write_text(file, want)? } catch { std.sys.IoError { kind, path } => fail Failed { why: "the manifest could not be written: $kind $path" } }
+        changed += 1
+    }
+    changed
+}
+
+/// A build on its way.
+pub linear struct Build {
+    priv job: Job,
+    /// The file it makes.
+    image: str,
+    /// The file the compiler writes, renamed to `image` once it is whole: a build that is
+    /// stopped half way leaves no file under an image's name.
+    priv partial: str,
+    priv started: u64,
+}
+
+/// What a build came to. `message` is the compiler's words when it failed.
+pub struct Built { ok: bool, image: str, message: str, ns: u64 }
+
+/// Assembles the copy and starts the compiler on it. `now` is the caller's clock.
+pub fn Build.start(s: Sources, generation: u64, now: u64) -> Build needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let _ = assemble(s)?
+    Build.to(s, s.target(generation)?, generation, now)?
+}
+
+/// Starts the compiler on the copy as it is assembled, to make the file `image`.
+pub fn Build.to(s: Sources, image: str, generation: u64, now: u64) -> Build needs { std.sys.Process } fails { Failed } {
+    let partial = "$image.part"
+    let job = Job.start([s.blood.clone(), "build", s.entry.clone(), "--dev", "--emit", "dylib", "-o", partial.clone()], s.package(), std.path.join(s.scratch, "build-$generation.log"))?
+    Build { job, image: image.clone(), partial, started: now }
+}
+
+/// True once the compiler has ended. Never waits.
+pub fn Build.done(mut b: Build) -> bool { b.job.done() }
+
+/// Waits for the compiler if it still runs, and reads what it said.
+pub fn Build.end(move b: Build, now: u64) -> Built needs { std.sys.Fs, std.sys.Process } {
+    let Build { job, image, partial, started } = move b
+    let ended = job.end()
+    let whole = ended.code == 0 && (std.sys.Fs.exists(partial) ?? false)
+    let ok = whole && (try std.sys.Fs.rename(partial, image)) is .Ok(_)
+    let message = if ok { "" } else if whole { "the image could not be moved to $image" } else if ended.said.trim().is_empty() { "the compiler ended with exit ${ended.code} and said nothing" } else { ended.said.clone() }
+    if !ok { let _ = try std.sys.Fs.remove(partial) }
+    Built { ok, image, message, ns: now - started }
+}
+
+/// Waits for the compiler, however long it runs, and asks the time only when it has ended:
+/// for a caller that has nothing else to do.
+pub fn Build.wait(move b: Build, clock: () -> u64) -> Built needs { std.sys.Fs, std.sys.Process } {
+    let started = b.started
+    let built = b.end(started)
+    built.ns = clock() - started
+    built
+}
+
+/// Stops the compiler.
+pub fn Build.stop(move b: Build) needs { std.sys.Fs, std.sys.Process } {
+    let Build { job, partial, .. } = move b
+    job.stop()
+    let _ = try std.sys.Fs.remove(partial)
+}

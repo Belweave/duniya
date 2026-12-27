@@ -1,0 +1,446 @@
+/// The book: the registry and the surfaces made from it, as commands can read them. `guide`,
+/// `describe` and `lint` are the commands that read it.
+namespace duniya
+
+/// One line of a guide page. A line is either made from the registry (or from another
+/// table the program itself reads) or it is glue: prose that names no command.
+@derive(Eq)
+pub struct Line {
+    pub text: str,
+    pub glue: bool,
+}
+
+@derive(Eq)
+pub struct Page {
+    pub topic: str,
+    pub lines: Vec<duniya.Line>,
+}
+
+pub fn Page.text(p: duniya.Page) -> str {
+    let out = ""
+    for l in p.lines {
+        out.push(l.text)
+        out.push("\n")
+    }
+    out
+}
+
+/// Everything the fronts show that could be written by hand instead of generated.
+pub struct Surfaces {
+    /// Every word the command line treats in a way of its own.
+    pub verbs: Vec<str>,
+    /// Every tool the MCP server offers, read back from the catalog it hands the client.
+    pub tools: Vec<mcpd.Shown>,
+    /// Every page of the guide.
+    pub pages: Vec<duniya.Page>,
+    /// What the program can run: the registry made from every `Run_for_*` of `duniya.commands`.
+    pub runs: cmd.Registry,
+}
+
+/// Nothing shown and nothing run: what a listing is made under.
+pub fn Surfaces.none() -> duniya.Surfaces {
+    duniya.Surfaces { verbs: [], tools: [], pages: [], runs: cmd.Turn.registry(cmd.Turn.listing(), PROGRAM) }
+}
+
+pub service Book {
+    fn registry() -> cmd.Registry;
+    fn surfaces() -> duniya.Surfaces;
+    /// Whether an MCP client is asking: what it reads is said as it sends it.
+    fn over_mcp() -> bool;
+    /// The fronts' own source files, when the project holds them, as the engine's own
+    /// repository does. They are read when asked for, not before.
+    fn sources() -> Vec<duniya.Source>;
+}
+
+pub layer Book.Of(move r: cmd.Registry, move s: duniya.Surfaces, move project: str, mcp: bool): Book needs { std.sys.Fs } {
+    fn registry() -> cmd.Registry { r.clone() }
+    fn surfaces() -> duniya.Surfaces { s.clone() }
+    fn over_mcp() -> bool { mcp }
+    fn sources() -> Vec<duniya.Source> { duniya.read_sources(project) }
+}
+
+/// A command's name, read from its definition. No front spells a command's name out to
+/// compare with it: `lint` reads the fronts' sources and refuses that.
+pub fn name_of<A: cmd.Command>() -> str { cmd.Command.header<A>().name }
+
+// ---- options every command line takes
+
+/// One option of the program itself, taken off the command line before the command sees it.
+pub struct Opt {
+    pub flag: str,
+    pub value: str,
+    pub does: str,
+}
+
+/// The one table of them. The command line reader and the guide both read it. All but the
+/// last are the options every command takes, from their one definition, `daemon.Everywhere`;
+/// `--json` is the command line's own, and no other front has it.
+pub fn options() -> Vec<duniya.Opt> {
+    let out: Vec<duniya.Opt> = []
+    for f in cmd.Command.fields<daemon.Everywhere>() {
+        out.push(duniya.Opt { flag: f.flag(), value: if f.base() is .Bool { "" } else { "NAME" }, does: f.doc.clone() })
+    }
+    out.push(duniya.Opt { flag: "--json", value: "", does: "answer with the receipt as JSON instead of one screen of text" })
+    out
+}
+
+pub fn options_text() -> str {
+    let out = ""
+    for o in duniya.options() {
+        out.push("  ${o.flag}${if o.value.is_empty() { "" } else { " ${o.value}" }}: ${o.does}\n")
+    }
+    out
+}
+
+// ---- the guide
+
+/// A command's spec, or nothing when no command has that name.
+pub fn spec_of(registry: cmd.Registry, name: str) -> Option<cmd.Spec> {
+    try { .Some(registry.spec(name)?) } catch { _ => .None }
+}
+
+priv fn glue(mut lines: Vec<duniya.Line>, text: str) { lines.push(duniya.Line { text: text.clone(), glue: true }) }
+
+priv fn made(mut lines: Vec<duniya.Line>, text: str) {
+    for l in text.lines() { lines.push(duniya.Line { text: l.clone(), glue: false }) }
+}
+
+/// The line of `text` that starts with `head`, or nothing.
+priv fn line_with(text: str, head: str) -> Option<str> {
+    for l in text.lines() {
+        if l.starts_with(head) { return .Some(l.clone()) }
+    }
+    .None
+}
+
+/// Two receipts as `cmd` writes them, one done and one refused, so that the guide shows the
+/// envelope from the code that makes it.
+pub fn receipt_samples(registry: cmd.Registry) -> str {
+    let stamp = cmd.Stamp { took_us: 0, machine: "MACHINE", version: daemon.VERSION }
+    let out = ""
+    if duniya.spec_of(registry, "guide") is .Some(spec) {
+        let done = cmd.Done.new(cmd.Unchecked.of("what the command did not check, in words"))
+        // What the command itself was given: the options every command takes are not echoed.
+        let given = cmd.Bag.new()
+        for f in spec.fields {
+            if f.everywhere { continue }
+            if spec.defaults.get(f.name) is .Some(v) { given.set(f.name, move v) }
+        }
+        let receipt = cmd.Receipt.new(spec.name, .Done { given, done, next: spec.next.clone() }, stamp.clone())
+        out.push("  ${receipt.said_by(registry).to_json()}\n")
+    }
+    let t = cmd.Turn.call("no-such-command", .Words { words: [] })
+    out.push("  ${cmd.Turn.receipt(move t, move stamp).said_by(registry).to_json()}\n")
+    out
+}
+
+/// The fronts' own codes, as `describe --errors` and the guide list them.
+pub fn front_codes_text(registry: cmd.Registry) -> str {
+    let out = "the fronts (command line, daemon, MCP)\n"
+    for c in daemon.own_codes() { out.push("  ${c.code}: ${registry.say(c.means)}${if c.retry { " (sending again can help)" } else { "" }}\n") }
+    out
+}
+
+/// The page an MCP client is greeted with: the start page with every example as a tool call.
+pub const MCP_START: str = "start-mcp"
+
+/// The short page a person or an agent gets who asks the command line for help and names no
+/// command: what the program is, the first commands in order, and where the rest is.
+pub const HELP_PAGE: str = "help"
+
+/// One command on the short page: its name and the first sentence of what it does.
+pub fn brief(spec: cmd.Spec) -> str {
+    let does = try { spec.does[0..std.text.find(spec.does, ". ")? + 1].clone() } catch { _ => spec.does.clone() }
+    "  ${spec.name}: $does"
+}
+
+/// How to go on from the short page, made from the commands it names and the table of help words.
+pub fn help_rule(registry: cmd.Registry) -> str {
+    let (one, all) = (duniya.name_of<duniya.Describe>(), duniya.name_of<duniya.Guide>())
+    if registry.speaks_json() {
+        return "Every command: ${registry.call_text(one) ?? one}\nHelp on one: ${registry.call_text("$one NAME") ?? one}\nHow to work here, with an example of each: ${registry.call_text(all) ?? all}"
+    }
+    let asks: Vec<str> = []
+    for w in duniya.help_words() { asks.push(if w.starts_with("-") { "$PROGRAM NAME $w" } else { "$PROGRAM $w NAME" }) }
+    "Every command: $PROGRAM $one\nHelp on one: ${std.text.join(asks, ", or ")}\nHow to work here, with an example of each: $PROGRAM $all"
+}
+
+priv fn help_lines(registry: cmd.Registry) -> Vec<duniya.Line> {
+    let out: Vec<duniya.Line> = []
+    glue(mut out, "duniya is a game engine you drive with commands. Each command does one thing to a small world")
+    glue(mut out, "and answers with a receipt: what it did, what proves it, and what nobody checked.")
+    glue(mut out, "")
+    glue(mut out, "The first commands, in the order they are used:")
+    for name in duniya.first_loop(registry) {
+        if duniya.spec_of(registry, name) is .Some(spec) { made(mut out, duniya.brief(spec)) }
+    }
+    glue(mut out, "")
+    made(mut out, duniya.help_rule(registry))
+    out
+}
+
+/// One command's example as an MCP client sends it: the tool's name and its arguments as
+/// one JSON object. `cmd` makes it from the example of the command's definition, read as the
+/// command line reads it, so the two cannot say different things. Nothing for a way of
+/// starting the program, which no client can call.
+pub fn tool_call(registry: cmd.Registry, name: str) -> Option<str> { duniya.over_mcp(registry).example_call(name) }
+
+/// The line of a command's page that shows its example as an MCP tool call.
+pub fn tool_call_line(registry: cmd.Registry, name: str) -> str {
+    match duniya.tool_call(registry, name) {
+        .Some(call) => "as an MCP tool call: $call",
+        .None => "",
+    }
+}
+
+/// The options every command takes as an MCP client sends them: keys of the arguments.
+pub fn keys_text(registry: cmd.Registry) -> str {
+    let out = ""
+    for f in cmd.Command.fields<daemon.Everywhere>() { out.push("  ${f.name}: ${registry.say(f.doc)}\n") }
+    out
+}
+
+/// What a caller should know about the daemon, in one line made from the commands it names.
+pub fn daemon_rule(registry: cmd.Registry) -> str {
+    let names = registry.names()
+    for needed in ["status", "daemon-stop", "session-new"] {
+        if !names.contains(needed) { return "" }
+    }
+    "The first command that needs a session starts a daemon for this project's folder, in the background, and its receipt has a note that says so; status shows it, ${registry.say("`$PROGRAM daemon-stop`")} ends it, and it ends by itself after its quiet limit. Sessions and their tapes are kept under .duniya/ and are there again when the next daemon starts."
+}
+
+/// What a session is for, in one line made from the command that makes one.
+pub fn session_rule(registry: cmd.Registry) -> str {
+    let make = "session-new"
+    if !registry.names().contains(make) { return "" }
+    "All of this works in the session `${daemon.MAIN}`, which is always there. A session is a world of its own: $make makes one more, for work that must not touch this one."
+}
+
+/// The menu without the commands named, and without an area of which nothing is left.
+priv fn menu_without(registry: cmd.Registry, names: Vec<str>) -> str {
+    let out = ""
+    let area = ""
+    for l in registry.menu().lines() {
+        let skip = false
+        for n in names { if l.starts_with("  $n: ") { skip = true } }
+        if skip { continue }
+        // An area's own line stands at the left; it is kept back until a command follows it.
+        if !l.starts_with("  ") && !l.contains(": ") {
+            area = "$l\n"
+            continue
+        }
+        out.push(area)
+        area = ""
+        out.push("$l\n")
+    }
+    out
+}
+
+/// One command on the start page: its line of the menu, and under it its example.
+priv fn row(mut lines: Vec<duniya.Line>, registry: cmd.Registry, menu: str, name: str) {
+    if line_with(menu, "  $name: ") is .Some(it) { made(mut lines, it) }
+    if registry.speaks_json() {
+        if registry.example_call(name) is .Some(call) { made(mut lines, "    $call") }
+    } else {
+        let help = try { registry.help(name)? } catch { _ => "" }
+        if line_with(help, "example: ") is .Some(example) { made(mut lines, "    $example") }
+    }
+}
+
+/// What the rows of the commands that are no tools stand under.
+pub fn through_rule(registry: cmd.Registry) -> str {
+    if !registry.names().contains(duniya.name_of<duniya.Call>()) { return "" }
+    "Every other command is run through the tool ${duniya.name_of<duniya.Call>()}, by its name:"
+}
+
+/// The start page: for the command line, or, of a registry that speaks JSON, as an MCP client is greeted, where
+/// every example is a tool call with its JSON arguments. Each command stands on it once.
+priv fn start_lines(registry: cmd.Registry) -> Vec<duniya.Line> {
+    let over_mcp = registry.speaks_json()
+    let start: Vec<duniya.Line> = []
+    glue(mut start, "How to work here. You drive the engine with commands, and every answer is a receipt:")
+    glue(mut start, "what was used (defaults included), what changed, what proves it, what nobody checked, what to do next.")
+    glue(mut start, "A refusal has a code, what was wrong, and what to do next. Read the part about what nobody checked.")
+    glue(mut start, "")
+    glue(mut start, if over_mcp { "Use these tools first, in this order. Under each is one request: the tool, then its arguments as JSON." } else { "Run these first:" })
+    let menu = registry.menu()
+    let first = duniya.first_loop(registry)
+    for name in first { row(mut start, registry, menu, name) }
+    made(mut start, duniya.session_rule(registry))
+    glue(mut start, "")
+    if over_mcp {
+        glue(mut start, "Tools for later:")
+        let tools = duniya.tools(registry)
+        for name in tools { if !first.contains(name) { row(mut start, registry, menu, name) } }
+        glue(mut start, "")
+        made(mut start, duniya.through_rule(registry))
+        for name in registry.names() {
+            if !tools.contains(name) && duniya.special_of(name) is .Plain { row(mut start, registry, menu, name) }
+        }
+    } else {
+        glue(mut start, "Every other command, by its place in the loop:")
+        made(mut start, menu_without(registry, first))
+        made(mut start, duniya.tools_rule(registry))
+    }
+    glue(mut start, "")
+    made(mut start, duniya.daemon_rule(registry))
+    glue(mut start, "A state hash is the hash of the whole snapshot of the world, the tick included: it changes with every tick,")
+    glue(mut start, "even when nothing moves, and two worlds with the same hash at the same tick are the same world.")
+    glue(mut start, "Under changed, each row is a number before and after, and the last word of its name says what the number is.")
+    glue(mut start, "")
+    if over_mcp {
+        glue(mut start, "Keys every tool takes beside its own:")
+        made(mut start, duniya.keys_text(registry))
+    } else {
+        glue(mut start, "Options on every command line:")
+        made(mut start, duniya.options_text())
+    }
+    glue(mut start, "")
+    glue(mut start, "A receipt as JSON, done and then refused:")
+    made(mut start, duniya.receipt_samples(registry))
+    glue(mut start, "")
+    glue(mut start, "More pages: one for each name above, and one called errors.")
+    start
+}
+
+/// Every page of the guide. Each is put together from the registry; what is not is glue. Of a
+/// registry that speaks JSON they are the pages an MCP client reads, the same ones by the same names.
+pub fn pages(registry: cmd.Registry) -> Vec<duniya.Page> {
+    let out: Vec<duniya.Page> = []
+    let voice = duniya.over_mcp(registry)
+    out.push(duniya.Page { topic: "start", lines: start_lines(registry) })
+    out.push(duniya.Page { topic: MCP_START, lines: start_lines(voice) })
+    out.push(duniya.Page { topic: HELP_PAGE, lines: help_lines(registry) })
+    let errors: Vec<duniya.Line> = []
+    made(mut errors, registry.errors_text())
+    made(mut errors, duniya.front_codes_text(registry))
+    out.push(duniya.Page { topic: "errors", lines: errors })
+    for name in registry.names() {
+        let lines: Vec<duniya.Line> = []
+        made(mut lines, try { registry.page(name)? } catch { _ => "" })
+        // A page that speaks JSON has said it already, as its example.
+        let call = if registry.speaks_json() { "" } else { duniya.tool_call_line(voice, name) }
+        if !call.is_empty() {
+            glue(mut lines, "")
+            made(mut lines, call)
+        }
+        out.push(duniya.Page { topic: name.clone(), lines })
+    }
+    out
+}
+
+/// The page an MCP client is greeted with; the start page if there is no such page.
+pub fn greeting(pages: Vec<duniya.Page>) -> str {
+    for p in pages {
+        if p.topic == MCP_START { return p.text() }
+    }
+    match pages.get_view(0) {
+        .Some(page) => page.text(),
+        .None => "",
+    }
+}
+
+/// How to work here: the first thing to read. Every page is made from the commands' own definitions.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "you are new here, or want one command's page",
+    when_not: "you want a command's definition as data: use describe with full",
+    next: "status load list show move push step look rewind describe",
+    example: "guide step",
+    errors: "no_topic: the guide has no page of that name")
+pub struct Guide {
+    /// The page: `start`, `start-mcp` (the start page as an MCP client is greeted with it), `help` (the short page), `errors`, or a command's name.
+    @cmd.Command(positional: true)
+    topic: str = "start",
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn guide(a: Guide) -> cmd.Done needs { duniya.Book } fails { cmd.Refusal } {
+    let pages = if Book.over_mcp() { duniya.pages(duniya.over_mcp(Book.registry())) } else { Book.surfaces().pages }
+    for p in pages {
+        if p.topic == a.topic {
+            return cmd.Done.new(cmd.Unchecked.of("the page was made from the commands' definitions; nobody ran its examples for this answer"))
+                .with_result(p.text())
+        }
+    }
+    fail cmd.Refusal { code: "no_topic", what: "the guide has no page called `${a.topic}`; there are ${std.text.join([p.topic.clone() for p in pages], ", ")}", next: "guide" }
+}
+
+/// Say everything about one command: what it does, when to use it, its arguments, an example, its errors.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "you are about to use a command, or were refused and want its codes",
+    when_not: "you want the overview: use guide",
+    next: "guide",
+    example: "describe step --full")
+pub struct Describe {
+    /// The command. Left out: the menu of every command.
+    @cmd.Command(positional: true)
+    command: Option<str>,
+    /// Answer with the definition as data, the JSON Schema of the arguments included.
+    full: bool = false,
+    /// List every error code a caller can be sent, instead of one command.
+    errors: bool = false,
+    /// Answer with the command line's short help for the command: its usage in one line, and one line for each argument.
+    usage: bool = false,
+}
+
+priv fn as_data(text: str) -> std.json.Value fails { cmd.Refusal } {
+    try { std.json.Value.parse(text)? } catch {
+        bad => fail cmd.refusal(.BrokenCommand, "a definition did not come out as JSON: ${bad.format()}", "report it"),
+    }
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn describe(a: Describe) -> cmd.Done needs { duniya.Book } fails { cmd.Refusal } {
+    let registry = if Book.over_mcp() { duniya.over_mcp(Book.registry()) } else { Book.registry() }
+    let done = cmd.Done.new(cmd.Unchecked.of("the definition was read, not run"))
+    if a.errors {
+        if a.full {
+            let codes = as_data(registry.errors_json())?
+            return done.with_result(codes)
+        }
+        let text = registry.errors_text()
+        text.push(duniya.front_codes_text(registry))
+        return done.with_result(text)
+    }
+    let .Some(name) = a.command else {
+        return done.with_result(registry.menu())
+    }
+    if a.usage {
+        return done.with_next([name.clone()]).with_result(registry.help(name)?)
+    }
+    if a.full {
+        let data = as_data(registry.describe_json(name)?)?
+        return done.with_next([name.clone()]).with_result(data)
+    }
+    let page = registry.page(name)?
+    let call = if registry.speaks_json() { "" } else { duniya.tool_call_line(registry, name) }
+    if !call.is_empty() { page.push("\n$call\n") }
+    // What comes after reading about a command is the command.
+    done.with_next([name.clone()]).with_result(page)
+}
+
+/// Run any command by name, with its arguments as one JSON object.
+@derive(cmd.Command)
+@cmd.Command(area: .Know,
+    when: "the command you need is not offered as a tool of its own, or you have its arguments as JSON",
+    when_not: "you do not know the command's arguments yet: use describe first",
+    next: "describe",
+    example: "call step '{\"n\":2}'",
+    errors: "call_in_call: call was asked to run call; not_unwrapped: a front passed call on instead of running the command it names, a fault in the front")
+pub struct Call {
+    /// The command to run.
+    @cmd.Command(positional: true)
+    name: str,
+    /// Its arguments: one JSON object. Over MCP send the object itself, or its text; on the command line it is one quoted word.
+    @cmd.Command(positional: true)
+    args: cmd.ObjectText = cmd.ObjectText.of("{}"),
+}
+
+/// Every front runs the named command itself, in `duniya.unwrap`, so that the receipt is
+/// that command's own. Reaching this function means a front did not.
+@derive(cmd.Run, cmd.List)
+pub fn call(a: Call) -> cmd.Done fails { cmd.Refusal } {
+    fail cmd.Refusal { code: "not_unwrapped", what: "call ${a.name} reached the registry instead of being run by the front", next: "report it" }
+}

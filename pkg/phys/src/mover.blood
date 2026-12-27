@@ -1,0 +1,513 @@
+/// The capsule mover: a character that is not a body of bbox3d. It asks the world what it meets,
+/// slides along it, steps up and down, is carried by what it stands on, and pushes what it leans on.
+///
+/// A `Mover` is plain data and so is its `Gait`, the numbers a game gives it: nothing here says
+/// how high a step is or how steep is too steep. The two lists a move needs are the world's, so a
+/// tick asks for no memory for them.
+///
+/// **One tick of a mover** comes after bbox3d's step (D-133): `carry` moves it with its ground,
+/// which has just moved; the caller changes `vel`; `travel` moves it and puts it onto its ground.
+/// So its feet are on the ground as the ground is now, and not as it was a tick ago.
+namespace phys
+
+/// An upright capsule and how it moves.
+@derive(Copy, Eq, Show)
+pub struct Mover {
+    /// Half the distance between the capsule's two centres. With the default the capsule is 1.8 m tall.
+    pub half_height: f32 = 0.5
+    pub radius: f32 = 0.4
+    /// The middle of the capsule.
+    pub pos: Vec3 = Vec3 {}
+    /// On the ground it is counted from the ground, and level. In the air it is the world's.
+    pub vel: Vec3 = Vec3 {}
+    pub on_ground: bool = false
+    /// What it stands on, if `on_ground`.
+    pub ground: Body = Body { handle: core.Handle { index: 0, generation: 0 } }
+    /// Where `ground` was, and how it was turned, when the mover was last put onto it.
+    pub ground_at: Vec3 = Vec3 {}
+    pub ground_turn: Quat = Quat {}
+    /// Which way the ground under it faces.
+    pub ground_normal: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+}
+
+/// How a mover goes over the world: a game's numbers. The defaults are for a test room.
+@derive(Copy, Eq, Show)
+pub struct Gait {
+    /// The highest edge it walks up onto, in metres above its feet. Less than its height.
+    pub step_up: f32 = 0.35
+    /// How far below its feet the ground may be for it to walk down to it and not fall, in metres.
+    pub step_down: f32 = 0.35
+    /// The steepest ground it stands on, in radians from level. On steeper ground it slides.
+    pub slope: f32 = 0.785
+    /// How far from its middle an edge still holds it with nothing under it, as a part of its radius.
+    pub perch: f32 = 0.6
+    /// How it slides on ground that is too steep: the part of its weight on it that holds it back. 0 slides freely.
+    pub slide_friction: f32 = 0.2
+    /// Its own fall, in metres per second squared.
+    pub gravity: f32 = 10.0
+    /// The most it weighs against what it pushes, in kilograms.
+    pub mass: f32 = 80.0
+    /// Whether it steps up onto loose bodies. If not, it pushes them.
+    pub steps_on_loose: bool = false
+    /// Whether it takes its ground's velocity with it when it leaves.
+    pub keeps_ground_velocity: bool = true
+    /// The layers of shapes that stop it and hold it (`Material.layers`).
+    pub stops_at: u32 = ALL_LAYERS
+}
+
+/// What happened in one `travel`.
+@derive(Copy, Eq, Show)
+pub struct Travelled {
+    /// How many times it pushed a loose body.
+    pub pushes: u32 = 0
+    /// It was in the air and is on the ground.
+    pub landed: bool = false
+    /// How fast it and the ground were closing as it landed, in metres per second.
+    pub landing_speed: f32 = 0.0
+    /// It was on the ground and there is none under it any more.
+    pub left: bool = false
+}
+
+/// A mover rising faster than this from what is under it does not land on it, in metres per second.
+priv const LAND_MAX_RISE: f32 = 0.01
+/// How far a mover in the air may be from the ground, either way, and be on it: a little more than
+/// the slack `solve_planes` leaves.
+priv const LAND_REACH: f32 = 2.0 * bbox3d.LINEAR_SLOP
+/// How much thinner than the mover the ball is that looks for its ground: what `solve_planes`
+/// leaves it inside a wall, and a little, so that a wall it touches is not found.
+priv const PROBE_THINNER: f32 = bbox3d.LINEAR_SLOP + 0.001
+/// How far above the feet the edge of a loose body may be and still hold a mover that does not step up onto those.
+priv const LOOSE_EDGE: f32 = 0.02
+/// Two directions with a dot product of more than this are one: 2.6 degrees.
+priv const SAME_WAY: f32 = 0.999
+/// How far a point may be from a plane and be on it, in metres.
+priv const ON_PLANE: f32 = 0.002
+/// A plane that faces up less than this is a wall, and what is on top of it is not asked.
+priv const WALL_NORMAL_Y: f32 = 0.05
+/// Of a step that is blocked: how much farther it has to get by stepping up, in metres.
+priv const STEP_GAIN: f32 = 0.001
+/// How many times a move asks what it touches and tries again.
+priv const MOVE_ROUNDS: u64 = 5
+/// bbox3d's `solve_planes` gives up after this many turns: it does when planes face one another.
+priv const SOLVER_TURNS: u32 = 20
+/// How far into a fixed plane a move may end before that plane counts as not held: twice the
+/// slack `solve_planes` leaves by itself, and a little.
+priv const HELD_SLACK: f32 = 2.0 * bbox3d.LINEAR_SLOP + 0.0001
+/// Of how far a loose body that gave way is inside the mover, the part it is backed out by in one move.
+priv const BACK_OUT: f32 = 0.2
+
+priv const UP: bbox3d.Vec3 = bbox3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+priv fn capsule(m: Mover) -> bbox3d.Capsule {
+    bbox3d.Capsule { center1: bbox3d.Vec3.new(0.0, -m.half_height, 0.0), center2: bbox3d.Vec3.new(0.0, m.half_height, 0.0), radius: m.radius }
+}
+
+priv fn level_length(v: bbox3d.Vec3) -> f32 { core.maths.sqrt(v.x * v.x + v.z * v.z) }
+
+// ---- the ground
+
+/// The velocity, in the world, of the point of its ground that is under the mover. Zero in the air.
+pub fn Mover.ground_velocity(m: Mover, w: World) -> Vec3 fails { Refusal } {
+    from_v3(try { velocity_under(w, m)? } catch { e => fail refused(e) })
+}
+
+priv fn velocity_under(w: World, m: Mover) -> bbox3d.Vec3 fails { bbox3d.WorldError } {
+    if !m.on_ground || !w.holds(m.ground) { return bbox3d.Vec3 {} }
+    let .Ok(id) = try body_id(w, m.ground) else { return bbox3d.Vec3 {} }
+    w.inner.world_point_velocity(id, at(m.pos).offset(bbox3d.Vec3.new(0.0, -(m.half_height + m.radius), 0.0)))?
+}
+
+/// The mover's velocity in the world, whatever it stands on.
+pub fn Mover.world_velocity(m: Mover, w: World) -> Vec3 fails { Refusal } { m.vel.add(m.ground_velocity(w)?) }
+
+/// The mover is in the air from now on. Its velocity becomes the world's: with the ground's in it if `keep`.
+pub fn Mover.leave_ground(mut m: Mover, w: World, keep: bool) fails { Refusal } {
+    if keep { m.vel = m.world_velocity(w)? }
+    m.on_ground = false
+    m.ground = Body.none()
+}
+
+/// Moves the mover as its ground has moved since it was put onto it: call it after the step that
+/// moved the ground. A wall in the way holds it, a loose body does not. If the ground is gone the
+/// mover is in the air. Returns how far the ground turned it about the y axis, in radians.
+pub fn Mover.carry(mut m: Mover, w: World, stops_at: u32) -> f32 fails { Refusal } {
+    if !m.on_ground { return 0.0 }
+    if !w.holds(m.ground) {
+        m.on_ground = false
+        m.ground = Body.none()
+        return 0.0
+    }
+    let there = w.position(m.ground)?
+    let turned = w.rotation(m.ground)?
+    // The same bits: a mover on ground that lies still is not moved by rounding.
+    if there == m.ground_at && turned == m.ground_turn { return 0.0 }
+    let along = v3(there.sub(m.ground_at))
+    let yaw: f32 = 0.0
+    if turned != m.ground_turn {
+        let by = turn(turned).mul(turn(m.ground_turn).conjugate())
+        let arm = v3(m.pos.sub(m.ground_at))
+        along = along.add(by.rotate(arm).sub(arm))
+        yaw = core.maths.wrap_angle(2.0 * core.maths.atan2(by.v.y, by.s))
+    }
+    let ground = body_id(w, m.ground)?
+    let failed: Option<bbox3d.WorldError> = .None
+    let part = try {
+        w.inner.cast_mover(at(m.pos), capsule(m), along, only(stops_at), { shape =>
+            match try w.inner.shape_body(shape) {
+                .Ok(body) => {
+                    let loose = (try w.inner.body_type(body)) is .Ok(kind) && kind == bbox3d.BodyType.Dynamic
+                    body != ground && !loose
+                }
+                .Err(_) => true
+            }
+        })?
+    } catch { e => fail refused(e) }
+    m.pos = from_at(at(m.pos).offset(along.scale(part)))
+    m.ground_at = there
+    m.ground_turn = turned
+    yaw
+}
+
+/// What a mover would stand on.
+@derive(Copy)
+priv struct Footing {
+    body: bbox3d.BodyId
+    normal: bbox3d.Vec3
+    /// Where the middle of the mover is when it stands there.
+    y: f32
+}
+
+/// Which way the surface of what is at `point` faces up, looked at from above and a little away
+/// from where the mover touches it: on an edge that is the face on top, not the way to the mover.
+priv fn surface_at(w: World, point: bbox3d.Pos, normal: bbox3d.Vec3, filter: bbox3d.QueryFilter) -> Option<bbox3d.Vec3> fails { bbox3d.WorldError } {
+    let flat = level_length(normal)
+    let aside = if flat > 0.0001 { bbox3d.Vec3.new(-0.005 * normal.x / flat, 0.05, -0.005 * normal.z / flat) } else { bbox3d.Vec3.new(0.0, 0.05, 0.0) }
+    let hit = w.inner.cast_ray_closest(point.offset(aside), bbox3d.Vec3.new(0.0, -0.1, 0.0), filter)?
+    if hit is .Some(h) { .Some(h.normal) } else { .None }
+}
+
+/// Whether a ball that looks for ground met the edge of a loose body that the mover is to push and not to step onto.
+priv fn stands_too_high(w: World, m: Mover, hit: bbox3d.RayHit, feet: f32, filter: bbox3d.QueryFilter, gait: Gait) -> bool {
+    if gait.steps_on_loose || hit.point.y <= feet + LOOSE_EDGE { return false }
+    let .Ok(body) = try w.inner.shape_body(hit.shape) else { return false }
+    let .Ok(kind) = try w.inner.body_type(body) else { return false }
+    if kind != bbox3d.BodyType.Dynamic || body_of(body) == m.ground { return false }
+    let .Ok(found) = try surface_at(w, hit.point, hit.normal, filter) else { return false }
+    (found ?? hit.normal).dot(hit.normal) <= SAME_WAY
+}
+
+/// What holds a mover whose middle is at `from`, looked for from `raise` above its feet to `reach`
+/// below them. An edge higher than `highest`, a height in the world, holds nothing.
+priv fn footing(w: World, m: Mover, from: bbox3d.Pos, raise: f32, reach: f32, highest: f32, gait: Gait) -> Option<Footing> fails { bbox3d.WorldError } {
+    let steep = core.maths.cos(gait.slope)
+    let filter = only(gait.stops_at)
+    let thin = bbox3d.max_f32(m.radius - PROBE_THINNER, 0.5 * m.radius)
+    let low = from.offset(bbox3d.Vec3.new(0.0, raise - m.half_height, 0.0))
+    let down = bbox3d.Vec3.new(0.0, -(raise + reach + (m.radius - thin)), 0.0)
+    let centre: [bbox3d.Vec3; 1] = [bbox3d.Vec3 {}]
+    let best: Option<bbox3d.RayHit> = .None
+    let _ = w.inner.cast_shape(low, bbox3d.ShapeProxy.new(centre, thin), down, filter, { hit =>
+        // What the ball is in from the start is beside the mover or above it.
+        if hit.fraction == 0.0 || hit.point.y > highest || stands_too_high(w, m, hit, highest - gait.step_up, filter, gait) { -1.0 } else {
+            best = Option.Some(hit)
+            hit.fraction
+        }
+    })?
+    let .Some(ball) = best else { return .None }
+    let body = w.inner.shape_body(ball.shape)?
+    // Straight under the middle: most often the same face, and then its height is exact.
+    // As far down as a step up from one step below: on steep stairs the ball meets the second step before the middle is over the first.
+    let deep = low.y - ball.point.y + gait.step_up + gait.step_down
+    let under = w.inner.cast_ray_closest(low, bbox3d.Vec3.new(0.0, -deep, 0.0), filter)?
+    let flat_y: Option<f32> = .None
+    if under is .Some(u) && u.normal.y >= steep {
+        let y = u.point.y + m.radius / u.normal.y + m.half_height
+        if bbox3d.abs_f32(u.normal.dot(ball.point.sub(u.point))) < ON_PLANE {
+            return .Some(Footing { body: body, normal: u.normal, y: y })
+        }
+        flat_y = .Some(y)
+    }
+    let surface = surface_at(w, ball.point, ball.normal, filter)? ?? ball.normal
+    let away = low.sub(ball.point)
+    let face = surface.dot(ball.normal) > SAME_WAY
+    let y = m.half_height + ball.point.y + if face {
+        (m.radius - surface.x * away.x - surface.z * away.z) / surface.y
+    } else {
+        core.maths.sqrt(bbox3d.max_f32(0.0, m.radius * m.radius - away.x * away.x - away.z * away.z))
+    }
+    if surface.y < steep {
+        // The foot of something too steep: the ground under the middle holds it if it is as high.
+        if under is .Some(u) && flat_y is .Some(ground_y) && y - ground_y < LAND_REACH {
+            return .Some(Footing { body: w.inner.shape_body(u.shape)?, normal: u.normal, y: ground_y })
+        }
+        return .None
+    }
+    // Far out on an edge it holds only on its way up or down: when there is ground to walk on under the middle.
+    if !face && level_length(away) > gait.perch * m.radius && flat_y is .None { return .None }
+    .Some(Footing { body: body, normal: surface, y: y })
+}
+
+// ---- the move
+
+/// Where a slide ended and what is left of the velocity.
+@derive(Copy)
+priv struct Slid { to: bbox3d.Pos, vel: bbox3d.Vec3, last: bbox3d.Vec3 }
+
+/// Turns the planes that a mover on the ground may not walk up into upright walls, so that the
+/// roundness of its capsule climbs nothing: only the rule for steps does.
+priv fn stand_up(w: World, m: Mover, mut planes: Vec<bbox3d.CollisionPlane>, touches: Vec<Touch>, steep: f32, filter: bbox3d.QueryFilter) fails { bbox3d.WorldError } {
+    let ground = v3(m.ground_normal)
+    for i in 0..touches.len() {
+        let n = planes[i].plane.normal
+        let flat = level_length(n)
+        // The ground itself, what is straight overhead, and what is upright already.
+        if n.dot(ground) > SAME_WAY || flat < WALL_NORMAL_Y || n.y == 0.0 { continue }
+        if n.y > WALL_NORMAL_Y {
+            let surface = surface_at(w, touches[i].point, n, filter)? ?? n
+            if surface.y >= steep && surface.dot(n) > SAME_WAY { continue }
+        }
+        planes[i].plane = bbox3d.Plane { normal: bbox3d.Vec3.new(n.x / flat, 0.0, n.z / flat), offset: planes[i].plane.offset / flat }
+    }
+}
+
+/// From `from` along `along` as far as the world lets it (`collide_mover`, `solve_planes`,
+/// `cast_mover`), and `vel` less what of it went into what it met (`clip_vector`). What it
+/// touched is left in `planes` and `touches`.
+priv fn slide(w: World, m: Mover, mut planes: Vec<bbox3d.CollisionPlane>, mut touches: Vec<Touch>, from: bbox3d.Pos, along: bbox3d.Vec3, vel: bbox3d.Vec3, gait: Gait) -> Slid fails { bbox3d.WorldError } {
+    let shape = capsule(m)
+    let filter = only(gait.stops_at)
+    let steep = core.maths.cos(gait.slope)
+    let target = from.offset(along)
+    let now = from
+    // How far the last round went from where it asked what it touches.
+    let last = bbox3d.Vec3 {}
+    for _ in 0..MOVE_ROUNDS {
+        planes.clear()
+        touches.clear()
+        let here = now
+        w.inner.collide_mover(here, shape, filter, { shape_id, found =>
+            for p in found {
+                planes.push(bbox3d.CollisionPlane { plane: p.plane })
+                touches.push(Touch { shape: shape_id, normal: p.plane.normal, point: here.offset(p.point) })
+            }
+            true
+        })?
+        if m.on_ground { stand_up(w, m, mut planes, touches, steep, filter)? }
+        let solved = bbox3d.solve_planes(mut planes, target.sub(now))
+        // Fixed things win. Planes that face one another have no way out between them, and the
+        // solver ends by obeying the last: a crate on a walker's head pressed it into the floor
+        // by as much as the crate fell, tick after tick. So when the solver gave up with a fixed
+        // plane gone into, the planes of loose bodies give way and it solves again.
+        if solved.iteration_count >= SOLVER_TURNS && give_way(w.inner, mut planes, mut touches, solved.delta)? {
+            solved = bbox3d.solve_planes(mut planes, target.sub(now))
+        }
+        let fraction = w.inner.cast_mover(now, shape, solved.delta, filter, { _shape => true })?
+        let delta = solved.delta.scale(fraction)
+        last = delta
+        now = now.offset(delta)
+        if delta.length_squared() < 0.0001 { break }
+    }
+    Slid { to: now, vel: bbox3d.clip_vector(planes, vel), last: last }
+}
+
+/// The step up: from `from`, up as high as a step may be, a slide along `along`, and down. Gives
+/// where it would stand, if that is farther along than `got` and on ground it may step onto.
+priv fn step_up(w: World, m: Mover, mut planes: Vec<bbox3d.CollisionPlane>, mut touches: Vec<Touch>, from: bbox3d.Pos, along: bbox3d.Vec3, got: f32, gait: Gait) -> Option<bbox3d.Pos> fails { bbox3d.WorldError } {
+    let shape = capsule(m)
+    let filter = only(gait.stops_at)
+    let lift = gait.step_up * w.inner.cast_mover(from, shape, bbox3d.Vec3.new(0.0, gait.step_up, 0.0), filter, { _shape => true })?
+    if lift < STEP_GAIN { return .None }
+    let high = from.offset(bbox3d.Vec3.new(0.0, lift, 0.0))
+    // A slide and not a cast: a cast is not held by the wall that the mover touches from the start.
+    let over = slide(w, m, mut planes, mut touches, high, along, along, gait)?.to
+    let gone = over.sub(high)
+    if (gone.x * along.x + gone.z * along.z) / along.length() < got + STEP_GAIN { return .None }
+    let highest = from.y - m.half_height - m.radius + gait.step_up + STEP_GAIN
+    let found = footing(w, m, over, 0.0, lift + bbox3d.max_f32(gait.step_up, gait.step_down), highest, gait)?
+    let .Some(foot) = found else { return .None }
+    let drop = over.y - foot.y
+    if drop < -STEP_GAIN { return .None }
+    // What was passed over as too high is in the way down.
+    if drop > 0.0 && drop * (1.0 - w.inner.cast_mover(over, shape, bbox3d.Vec3.new(0.0, -drop, 0.0), filter, { _shape => true })?) > LAND_REACH { return .None }
+    .Some(bbox3d.Pos.new(over.x, foot.y, over.z))
+}
+
+/// The way along the ground for a level velocity: as fast, and up or down with the slope.
+priv fn with_slope(v: bbox3d.Vec3, normal: bbox3d.Vec3) -> bbox3d.Vec3 {
+    if normal.y == 1.0 || normal.y <= 0.0 { return bbox3d.Vec3.new(v.x, 0.0, v.z) }
+    let t = bbox3d.Vec3.new(v.x, -(normal.x * v.x + normal.z * v.z) / normal.y, v.z)
+    let long = t.length()
+    if long > 0.0 { t.scale(level_length(v) / long) } else { t }
+}
+
+/// Moves the mover by `vel * dt` and puts it onto the ground if there is some for it.
+///
+/// On the ground it goes along the ground's slope, walks up edges no higher than `gait.step_up`
+/// and down ones no deeper than `gait.step_down`, and goes up nothing steeper than `gait.slope`.
+/// In the air it slides along what it meets, loses speed on what is too steep to stand on by
+/// `gait.slide_friction`, and gains no height from it. Every loose body it leant on is pushed, as
+/// hard as the mover was closing on it and as if it weighed at most `gait.mass`.
+pub fn Mover.travel(mut m: Mover, mut w: World, dt: f32, gait: Gait) -> Travelled fails { Refusal } {
+    // The two lists are taken out while the world is asked, and put back: a closure may not reach
+    // into the struct that holds the world it is given to.
+    let planes = std.mem.take(mut w.planes)
+    let touches = std.mem.take(mut w.touches)
+    let went = try travelled(mut m, mut w, mut planes, mut touches, dt, gait)
+    w.planes = move planes
+    w.touches = move touches
+    match went {
+        .Ok(t) => t,
+        .Err(e) => fail refused(e),
+    }
+}
+
+priv fn travelled(mut m: Mover, mut w: World, mut planes: Vec<bbox3d.CollisionPlane>, mut touches: Vec<Touch>, dt: f32, gait: Gait) -> Travelled fails { bbox3d.WorldError } {
+    let out = Travelled {}
+    let was_on_ground = m.on_ground
+    let ground_vel = velocity_under(w, m)?
+    let from = at(m.pos)
+    let vel = if was_on_ground { with_slope(v3(m.vel), v3(m.ground_normal)) } else { v3(m.vel) }
+    let along = vel.scale(dt)
+    let slid = slide(w, m, mut planes, mut touches, from, along, vel, gait)?
+    out.pushes = push_all(mut w, planes, touches, slid.last, vel.add(ground_vel), m.ground, dt, gait.mass)?
+    let to = slid.to
+    if was_on_ground {
+        let wish = level_length(along)
+        let stepped = false
+        if wish > STEP_GAIN {
+            let gone = slid.to.sub(from)
+            let got = (gone.x * along.x + gone.z * along.z) / wish
+            if got < wish - STEP_GAIN && step_up(w, m, mut planes, mut touches, from, bbox3d.Vec3.new(along.x, 0.0, along.z), got, gait)? is .Some(up) {
+                to = up
+                stepped = true
+            }
+        }
+        if !stepped && slid.vel != vel {
+            // What is left of the speed, level again.
+            let flat = level_length(slid.vel)
+            let keep = if flat > 0.0 { slid.vel.length() / flat } else { 0.0 }
+            m.vel = Vec3.new(slid.vel.x * keep, 0.0, slid.vel.z * keep)
+        }
+    } else {
+        m.vel = from_v3(slowed_on_steep(planes, slid.vel, vel, dt, gait))
+    }
+    m.pos = from_at(to)
+    settle(mut m, w, from, vel, ground_vel, mut out, gait)?
+    out
+}
+
+/// In the air: what a steep face leaves of the speed. It lifts nothing, and holds back by its friction.
+priv fn slowed_on_steep(planes: [bbox3d.CollisionPlane], left: bbox3d.Vec3, wanted: bbox3d.Vec3, dt: f32, gait: Gait) -> bbox3d.Vec3 {
+    let steepest: f32 = 0.0
+    for p in planes { if p.push > 0.0 && p.clip_velocity && p.plane.normal.y > WALL_NORMAL_Y { steepest = bbox3d.max_f32(steepest, p.plane.normal.y) } }
+    if steepest == 0.0 { return left }
+    let v = left
+    if v.y > 0.0 { v.y = bbox3d.min_f32(v.y, bbox3d.max_f32(wanted.y, 0.0)) }
+    let speed = v.length()
+    if speed > 0.0 { v = v.scale(bbox3d.max_f32(0.0, speed - gait.slide_friction * gait.gravity * steepest * dt) / speed) }
+    v
+}
+
+/// Puts the mover onto the ground there is for it, or into the air.
+priv fn settle(mut m: Mover, w: World, from: bbox3d.Pos, vel: bbox3d.Vec3, ground_vel: bbox3d.Vec3, mut out: Travelled, gait: Gait) fails { bbox3d.WorldError } {
+    let was_on_ground = m.on_ground
+    let raise = if was_on_ground { bbox3d.min_f32(gait.step_up, 2.0 * m.half_height) } else { 0.5 * m.radius }
+    let feet = m.pos.y - m.half_height - m.radius
+    let found = footing(w, m, at(m.pos), raise, if was_on_ground { gait.step_down } else { LAND_REACH }, feet + gait.step_up + STEP_GAIN, gait)?
+    let held = false
+    if found is .Some(foot) {
+        let id = body_of(foot.body)
+        let velocity = w.inner.world_point_velocity(foot.body, bbox3d.Pos.new(m.pos.x, feet, m.pos.z))?
+        held = was_on_ground || (foot.y - m.pos.y <= LAND_REACH && vel.y - velocity.y <= LAND_MAX_RISE)
+        if held {
+            let rise = foot.y - m.pos.y
+            if rise > 0.0 {
+                // Up only as far as there is room over its head.
+                rise = rise * w.inner.cast_mover(at(m.pos), capsule(m), bbox3d.Vec3.new(0.0, rise, 0.0), only(gait.stops_at), { shape =>
+                    (try w.inner.shape_body(shape)) is .Ok(body) && (try w.inner.body_type(body)) is .Ok(kind) && kind != bbox3d.BodyType.Dynamic && body != foot.body
+                })?
+                m.pos.y = m.pos.y + rise
+            } else { m.pos.y = foot.y }
+            if !was_on_ground {
+                out.landed = true
+                out.landing_speed = bbox3d.max_f32(0.0, velocity.y - vel.y)
+            }
+            // From one ground to another, or from the air: the speed is counted from the new one.
+            if !was_on_ground || id != m.ground {
+                m.vel = Vec3.new(m.vel.x + ground_vel.x - velocity.x, 0.0, m.vel.z + ground_vel.z - velocity.z)
+            }
+            m.vel.y = 0.0
+            m.on_ground = true
+            m.ground = id
+            m.ground_normal = from_v3(foot.normal)
+            let place = w.inner.body_transform(foot.body)?
+            m.ground_at = from_at(place.p)
+            m.ground_turn = from_turn(place.q)
+        }
+    }
+    if held || !was_on_ground { return }
+    if gait.keeps_ground_velocity { m.vel = m.vel.add(from_v3(ground_vel)) }
+    m.on_ground = false
+    m.ground = Body.none()
+    out.left = true
+}
+
+/// Everything loose that it leant on is pushed, as hard as it was closing on it. What it stands on is not.
+priv fn push_all(mut w: World, planes: [bbox3d.CollisionPlane], touches: [Touch], last: bbox3d.Vec3, wanted: bbox3d.Vec3, ground: Body, dt: f32, mass: f32) -> u32 fails { bbox3d.WorldError } {
+    let pushes: u32 = 0
+    for i in 0..touches.len {
+        let touch = touches[i]
+        if body_of(w.inner.shape_body(touch.shape)?) == ground { continue }
+        // A body that gave way is held where it is: backed out of the mover a part of how
+        // far it is in, and not let fall further in by the step that follows.
+        let hold = if touch.yields { held_back(w.inner, planes[i].plane, touch, last, dt) } else { 0.0 }
+        if push_touched(mut w.inner, touch, wanted, mass, hold)? { pushes += 1 }
+    }
+    pushes
+}
+
+/// Makes the planes of loose bodies give way, if a plane of something fixed is gone into by
+/// `delta` and a loose body is among what is touched. Says whether any did.
+priv fn give_way(inner: bbox3d.World, mut planes: Vec<bbox3d.CollisionPlane>, mut touches: Vec<Touch>, delta: bbox3d.Vec3) -> bool fails { bbox3d.WorldError } {
+    let fixed_gone_into = false
+    let loose = false
+    for i in 0..touches.len() {
+        let body = inner.shape_body(touches[i].shape)?
+        if inner.body_type(body)? == bbox3d.BodyType.Dynamic {
+            touches[i].yields = true
+            loose = true
+        } else if planes[i].plane.separation(delta) < -HELD_SLACK {
+            fixed_gone_into = true
+        }
+    }
+    if !(fixed_gone_into && loose) {
+        for i in 0..touches.len() { touches[i].yields = false }
+        return false
+    }
+    for i in 0..touches.len() {
+        if touches[i].yields {
+            planes[i].push_limit = 0.0
+            planes[i].clip_velocity = false
+        }
+    }
+    true
+}
+
+/// The speed, away from the mover, that a body which gave way is to have besides not closing:
+/// a part of how far it is inside the mover a move, and what gravity will add towards the
+/// mover in the step that follows.
+priv fn held_back(inner: bbox3d.World, plane: bbox3d.Plane, touch: Touch, moved: bbox3d.Vec3, dt: f32) -> f32 {
+    let inside = bbox3d.max_f32(0.0, -plane.separation(moved))
+    let pull = bbox3d.max_f32(0.0, inner.gravity().dot(touch.normal))
+    BACK_OUT * inside / dt + pull * dt
+}
+
+priv fn push_touched(mut inner: bbox3d.World, touch: Touch, wanted: bbox3d.Vec3, mass: f32, hold: f32) -> bool fails { bbox3d.WorldError } {
+    let body = inner.shape_body(touch.shape)?
+    if inner.body_type(body)? != bbox3d.BodyType.Dynamic { return false }
+    let closing = hold - wanted.sub(inner.body_linear_velocity(body)?).dot(touch.normal)
+    if !(closing > 0.0) { return false }
+    let weight = bbox3d.min_f32(inner.body_mass(body)?, mass)
+    inner.apply_linear_impulse(body, touch.normal.scale(-(weight * closing)), touch.point, true)?
+    true
+}

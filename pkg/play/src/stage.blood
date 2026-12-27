@@ -1,0 +1,430 @@
+/// The stage: where the real world stands while the game phase runs, and `api.World` served
+/// from it.
+///
+/// Why a box. The image reaches the host through one C function a service, and what that
+/// function is handed is a number. Blood 0.0.24 lets no pointer to a record that is not flat
+/// cross to C ("a record crosses only when flat"), so the number cannot be the address of the
+/// `mut sim.World` the tick holds. The world is therefore lent for the length of the phase:
+/// swapped into a `std.hot` box that the C function opens by its number, and swapped back
+/// before the phase returns. Between phases the box holds a spare, empty world.
+namespace play
+
+/// What the box holds. The worlds sit behind a heap value (a `Vec` of one): a box moves its
+/// whole value on every use, and a `sim.World` is large.
+struct Stage {
+    /// One world: the real one during a game phase, a spare one otherwise.
+    world: Vec<sim.World>,
+    /// The bodies the host lets a game name, in the order of `api.World.body(place)`.
+    bodies: Vec<phys.Body>,
+    /// `offered[index]` is the generation of the body with that index that a game may name,
+    /// or 0. A number that names a body of the world which was not given out is unknown too.
+    offered: Vec<u32>,
+    /// True while the real world is here.
+    lent: bool,
+    /// One: what the game did, for a host to tell (tally.blood). Behind a heap value as the world is.
+    tally: Vec<Tally>,
+}
+
+/// The number a game holds for a body of the level: the handle's two halves in one word. 0 names none. One that was made has
+/// another (`sim.made_number`): `sim.World.number_of_body` answers for both.
+pub fn number_of(b: phys.Body) -> u64 { b.handle.index.to_u64() | (b.handle.generation.to_u64() << 32) }
+
+/// The body a number names, if a body's handle has those bits. It may still be stale.
+pub fn body_of(number: u64) -> phys.Body {
+    phys.Body { handle: core.Handle { index: (number & 0xFFFF_FFFF).to_u32(), generation: (number >> 32).to_u32() } }
+}
+
+/// The world number of the spare: never a real world's, so no handle of the game's is good in it.
+const SPARE_WORLD: u16 = phys.MAX_WORLD_NUMBER
+
+fn spare() -> sim.World fails { phys.Refusal } {
+    sim.World.new(phys.World.new(phys.WorldDef { number: SPARE_WORLD, fixed_bodies: 1, moving_bodies: 1, contacts: 1 })?, 1, 0)
+}
+
+/// A stage for the bodies a game may name. Answers its box.
+fn stage_new(bodies: [phys.Body]) -> u64 fails { phys.Refusal } {
+    let offered: Vec<u32> = []
+    for b in bodies {
+        let at = b.handle.index.to_u64()
+        while offered.len() <= at { offered.push(0) }
+        offered[at] = b.handle.generation
+    }
+    let world: Vec<sim.World> = Vec.with_capacity<sim.World>(1)
+    world.push(spare()?)
+    std.hot.box_new(Stage { world: move world, bodies: bodies.to_vec(), offered: move offered, lent: false, tally: [Tally.new()] })
+}
+
+/// The key of the stage's box, made once. `std.hot.try_with_box<Stage, _>` makes one on every
+/// call, and that is nearly all it costs: measured on the M3, 141 ns a call against 11 ns for
+/// a lease with this key (`std.hot.box_key<Stage>()` alone, made in a loop: 66 ns). The box is
+/// opened once for every call a game makes, some 290 times a tick.
+const STAGE_KEY: std.hot.BoxKey<Stage> = std.hot.box_key<Stage>()
+
+/// Opens the stage's box for the length of `f`: the value is leased out, `f` works on it, and
+/// it is put back. `absent` is the answer when the box is no stage.
+fn on_stage<R: Copy>(stage: u64, absent: R, f: (mut Stage) -> R) -> R {
+    match std.hot.try_box_lease<Stage>(stage, STAGE_KEY) {
+        .Claimed { value } => {
+            let (lease, st) = move value
+            let got = f(mut st)
+            std.hot.box_restore(move lease, move st)
+            got
+        },
+        .Invalid => absent,
+        .Busy => absent,
+    }
+}
+
+/// Lends the world to the stage, or takes it back: the two change places. False when the box
+/// is not a stage, or the world is already where it was asked to go.
+fn change_places(stage: u64, mut w: sim.World, lend: bool) -> bool {
+    on_stage<bool>(stage, false) { mut s =>
+        if s.lent == lend { false } else {
+            std.mem.swap(mut w, mut s.world[0])
+            s.lent = lend
+            true
+        }
+    }
+}
+
+/// The body of a number: a level's by its bits, a made one by its serial.
+fn Stage.of(s: Stage, number: u64) -> phys.Body { s.world[0].body_named(number) }
+
+/// Whether the game may name it: a loose body of the level, or one that it made and that is there. No game takes a level's
+/// body away, so a level's number cannot come to mean another.
+fn Stage.knows(s: Stage, body: u64) -> bool {
+    if sim.serial_of(body) != 0 { return s.world[0].made.find(body) is .Some(_) }
+    let index = body & 0xFFFF_FFFF
+    body != api.NO_BODY && index < s.offered.len() && s.offered[index].to_u64() == body >> 32
+}
+
+const UNKNOWN: api.Reading = api.Reading { known: false, v: api.V3 { x: 0.0, y: 0.0, z: 0.0 } }
+const NO_MASS: api.Mass = api.Mass { known: false, kg: 0.0 }
+
+fn reading(v: phys.Vec3) -> api.Reading { api.Reading { known: true, v: api.V3 { x: v.x, y: v.y, z: v.z } } }
+
+fn vec3(v: api.V3) -> phys.Vec3 { phys.Vec3.new(v.x, v.y, v.z) }
+fn v3(v: phys.Vec3) -> api.V3 { api.V3 { x: v.x, y: v.y, z: v.z } }
+
+/// Nothing that is not a number gets into the world's state: there it would stop the next snapshot.
+fn finite(numbers: [f32]) -> bool {
+    for x in numbers { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+const NO_EVENT: api.Event = api.Event { kind: api.NOTHING, a: 0, b: 0, walker: 0, point: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, normal: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, speed: 0.0, impulse: 0.0, was: 0, now: 0 }
+const NO_WALKER: api.Walker = api.Walker { known: false, at: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, velocity: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, facing: 0.0, ground: 0, water: 0.0, depth: 0 }
+const NO_WATER: api.Water = api.Water { known: false, level: 0.0, to: 0.0, moving: false }
+
+fn Stage.event_of(s: Stage, e: sim.Event) -> api.Event {
+    let kind = match e.what {
+        .Met => api.MET,
+        .MetAgain => api.MET_AGAIN,
+        .CameIn => api.CAME_IN,
+        .WentOut => api.WENT_OUT,
+        .Landed => api.LANDED,
+        .Left => api.LEFT,
+        .ChangedDepth => api.CHANGED_DEPTH,
+        .IsIn => api.IS_IN,
+    }
+    api.Event { kind, a: s.world[0].number_of_body(e.body), b: s.world[0].number_of_body(e.other), walker: e.walker.handle.index, point: v3(e.point), normal: v3(e.normal), speed: e.speed, impulse: e.impulse, was: e.was, now: e.now }
+}
+
+fn Stage.walker_of(s: Stage, k: sim.Walker) -> api.Walker {
+    api.Walker { known: true, at: v3(k.mover.pos), velocity: v3(k.mover.vel), facing: k.facing, ground: s.world[0].number_of_body(k.mover.ground), water: k.water, depth: k.depth_state }
+}
+
+fn part(x: i8) -> f32 { x.to_f32() / 127.0 }
+
+fn controls_of(i: sim.Input) -> api.Controls {
+    let h = i.hands ?? sim.Hands {}
+    api.Controls {
+        known: i.hands is .Some(_), move_x: part(i.move_x), move_y: part(i.move_y), look_x: part(h.look_x), look_y: part(h.look_y),
+        left: h.left.to_f32() / 255.0, right: h.right.to_f32() / 255.0, yaw: h.yaw_radians(), pitch: h.pitch_radians(), buttons: h.buttons.to_u32(), jump: i.buttons & sim.BUTTON_JUMP != 0,
+    }
+}
+
+const NO_HIT: api.Hit = api.Hit { known: false, body: api.NO_BODY, point: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, normal: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, part: 1.0 }
+
+fn Stage.asking(s: Stage, a: api.Asking) -> phys.Asking { phys.Asking { layers: a.layers, but: s.of(a.but), loose: a.loose } }
+
+fn Stage.hit_of(s: Stage, found: Option<phys.RayHit>) -> api.Hit {
+    let .Some(h) = found else { return NO_HIT }
+    let body = if (try s.world[0].physics.body_of_shape(h.shape)) is .Ok(b) { s.world[0].number_of_body(b) } else { api.NO_BODY }
+    api.Hit { known: true, body, point: v3(h.point), normal: v3(h.normal), part: h.fraction }
+}
+
+fn steered(mut k: sim.Walker, wish: api.V3, part: f32, jump: bool) {
+    let long = core.maths.sqrt(wish.x * wish.x + wish.z * wish.z)
+    k.wish = if long > 0.0 { phys.Vec3.new(wish.x / long, 0.0, wish.z / long) } else { phys.Vec3 {} }
+    k.wish_speed = if long > 0.0 { k.def.speed * (if !(part > 0.0) { 0.0f32 } else if part > 1.0 { 1.0 } else { part }) } else { 0.0 }
+    k.wants_jump = jump
+}
+
+/// Changes the numbers of the walker at `place`. False when there is none, or when `f` says no.
+fn Stage.define(mut s: Stage, place: u32, f: (mut sim.WalkerDef) -> bool) -> bool {
+    let i = place.to_u64()
+    if i >= s.world[0].walkers.len() { return false }
+    let def = s.world[0].walkers[i].def
+    let done = f(mut def)
+    if done {
+        s.world[0].walkers[i].def = def
+        s.note(.Numbers, .Walker, i)
+    }
+    done
+}
+
+fn set_depth_at(mut d: sim.Depths, place: u32, depth: api.Depth) -> bool {
+    if place > d.count { return false }
+    for i in place.to_u64()..sim.MAX_DEPTHS { d.each[i] = sim.Depth {} }
+    d.count = place
+    d.add(sim.Depth { name: sim.Name { first: depth.name.first, last: depth.name.last }, from: depth.from, back: depth.back, speed: depth.speed, accel: depth.accel, jump: depth.jump })
+}
+
+fn water_id(place: u32) -> sim.WaterId { sim.WaterId { handle: core.Handle { index: place, generation: 1 } } }
+
+/// `api.World` over the world on a stage. Every answer for a number that names no body the
+/// game was given, or one that is gone, says so; nothing here can end the host.
+layer api.World.OnStage(stage: u64): api.World {
+    fn bodies() -> u32 { on_stage<u32>(stage, 0) { mut s => s.bodies.len().to_u32() } }
+    fn body(place: u32) -> u64 {
+        on_stage<u64>(stage, api.NO_BODY) { mut s => if place.to_u64() < s.bodies.len() { number_of(s.bodies[place.to_u64()]) } else { api.NO_BODY } }
+    }
+    fn position(body: u64) -> api.Reading {
+        on_stage<api.Reading>(stage, UNKNOWN) { mut s =>
+            if !s.knows(body) { UNKNOWN } else {
+                let at = try s.world[0].physics.position(s.of(body))
+                if at is .Ok(v) { reading(v) } else { UNKNOWN }
+            }
+        }
+    }
+    fn velocity(body: u64) -> api.Reading {
+        on_stage<api.Reading>(stage, UNKNOWN) { mut s =>
+            if !s.knows(body) { UNKNOWN } else {
+                let speed = try s.world[0].physics.linear_velocity(s.of(body))
+                if speed is .Ok(v) { reading(v) } else { UNKNOWN }
+            }
+        }
+    }
+    fn mass(body: u64) -> api.Mass {
+        on_stage<api.Mass>(stage, NO_MASS) { mut s =>
+            if !s.knows(body) { NO_MASS } else {
+                let kg = try s.world[0].physics.mass(s.of(body))
+                if kg is .Ok(m) { api.Mass { known: true, kg: m } } else { NO_MASS }
+            }
+        }
+    }
+    fn push(body: u64, impulse: api.V3) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !s.knows(body) { false } else {
+                let done = (try s.world[0].physics.push(s.of(body), vec3(impulse))) is .Ok(_)
+                if done { s.pushed(.Push, body, impulse) }
+                done
+            }
+        }
+    }
+    fn twist(body: u64, impulse: api.V3) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !s.knows(body) { false } else {
+                let done = (try s.world[0].physics.twist(s.of(body), vec3(impulse))) is .Ok(_)
+                if done { s.pushed(.Twist, body, impulse) }
+                done
+            }
+        }
+    }
+    fn tick() -> u64 { on_stage<u64>(stage, 0) { mut s => s.world[0].tick } }
+    fn draw() -> u64 { on_stage<u64>(stage, 0) { mut s => s.world[0].draw() } }
+
+    fn events() -> u32 { on_stage<u32>(stage, 0) { mut s => s.world[0].events().to_u32() } }
+    fn event(place: u32) -> api.Event {
+        on_stage<api.Event>(stage, NO_EVENT) { mut s => if s.world[0].event(place.to_u64()) is .Some(e) { s.event_of(e) } else { NO_EVENT } }
+    }
+    fn events_missed() -> u32 { on_stage<u32>(stage, 0) { mut s => s.world[0].events_missed() } }
+    fn tell(body: u64, on: bool) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !s.knows(body) { false } else {
+                let done = (try s.world[0].physics.set_tells(s.of(body), on)) is .Ok(_)
+                if done { s.note(.Tell, s.sort(body), body) }
+                done
+            }
+        }
+    }
+    fn set_target(body: u64, at: api.V3, turn: api.Q4) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !s.knows(body) || !finite([at.x, at.y, at.z, turn.x, turn.y, turn.z, turn.w]) { false } else {
+                let done = (try s.world[0].physics.set_target(s.of(body), vec3(at), phys.Quat { x: turn.x, y: turn.y, z: turn.z, w: turn.w }, sim.DT)) is .Ok(_)
+                if done { s.note(.Send, s.sort(body), body) }
+                done
+            }
+        }
+    }
+    fn set_kind(body: u64, kind: u32) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !s.knows(body) || kind > api.LOOSE { false } else {
+                let to = if kind == api.FIXED { phys.BodyKind.Fixed } else if kind == api.KINEMATIC { phys.BodyKind.Kinematic } else { phys.BodyKind.Dynamic }
+                let done = (try s.world[0].physics.set_kind(s.of(body), to)) is .Ok(_)
+                if done { s.note(.Kind, s.sort(body), body) }
+                done
+            }
+        }
+    }
+
+    fn walkers() -> u32 { on_stage<u32>(stage, 0) { mut s => s.world[0].walkers.len().to_u32() } }
+    fn walker(place: u32) -> api.Walker {
+        on_stage<api.Walker>(stage, NO_WALKER) { mut s => if place.to_u64() < s.world[0].walkers.len() { s.walker_of(s.world[0].walkers[place.to_u64()]) } else { NO_WALKER } }
+    }
+    fn set_gait(walker: u32, gait: api.Gait) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !finite([gait.step_up, gait.step_down, gait.slope, gait.perch, gait.slide_friction, gait.gravity, gait.mass]) { false } else {
+                s.define(walker) { mut def =>
+                    def.gait = phys.Gait {
+                        step_up: gait.step_up, step_down: gait.step_down, slope: gait.slope, perch: gait.perch, slide_friction: gait.slide_friction,
+                        gravity: gait.gravity, mass: gait.mass, steps_on_loose: gait.steps_on_loose, keeps_ground_velocity: gait.keeps_ground_velocity, stops_at: gait.stops_at,
+                    }
+                    true
+                }
+            }
+        }
+    }
+    fn set_pace(walker: u32, pace: api.Pace) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !finite([pace.speed, pace.ground_accel, pace.air_accel, pace.friction, pace.stop_speed, pace.jump_speed]) { false } else {
+                s.define(walker) { mut def =>
+                    def.speed = pace.speed
+                    def.ground_accel = pace.ground_accel
+                    def.air_accel = pace.air_accel
+                    def.friction = pace.friction
+                    def.stop_speed = pace.stop_speed
+                    def.jump_speed = pace.jump_speed
+                    true
+                }
+            }
+        }
+    }
+    fn set_depth(walker: u32, place: u32, depth: api.Depth) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !finite([depth.from, depth.back, depth.speed, depth.accel, depth.jump]) { false } else {
+                s.define(walker) { mut def => set_depth_at(mut def.depths, place, depth) }
+            }
+        }
+    }
+    fn forget_depths(walker: u32) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            s.define(walker) { mut def =>
+                def.depths = sim.Depths {}
+                true
+            }
+        }
+    }
+
+    fn waters() -> u32 { on_stage<u32>(stage, 0) { mut s => s.world[0].waters.len().to_u32() } }
+    fn water(place: u32) -> api.Water {
+        on_stage<api.Water>(stage, NO_WATER) { mut s =>
+            if place.to_u64() >= s.world[0].waters.len() { NO_WATER } else {
+                let v = s.world[0].waters[place.to_u64()]
+                api.Water { known: true, level: v.level, to: if v.gone < v.ticks { v.to } else { v.level }, moving: v.gone < v.ticks }
+            }
+        }
+    }
+    fn set_fluid(place: u32, fluid: api.Fluid) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if place.to_u64() >= s.world[0].waters.len() || !finite([fluid.density, fluid.flow.x, fluid.flow.y, fluid.flow.z, fluid.linear_drag, fluid.angular_drag]) { false } else {
+                s.world[0].waters[place.to_u64()].fluid = phys.Fluid { density: fluid.density, flow: vec3(fluid.flow), linear_drag: fluid.linear_drag, angular_drag: fluid.angular_drag }
+                s.note(.Fluid, .Water, place.to_u64())
+                true
+            }
+        }
+    }
+    fn move_level(place: u32, to: f32, ticks: u64, smooth: bool) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !finite([to]) { false } else {
+                let done = (try s.world[0].move_level(water_id(place), to, ticks, if smooth { sim.Curve.Smooth } else { sim.Curve.Even })) is .Ok(_)
+                if done { s.note(.Level, .Water, place.to_u64()) }
+                done
+            }
+        }
+    }
+
+    fn controls() -> api.Controls { on_stage<api.Controls>(stage, controls_of(sim.Input {})) { mut s => controls_of(s.world[0].input) } }
+    fn steer(walker: u32, wish: api.V3, part: f32, jump: bool) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            let i = walker.to_u64()
+            // A wish so long that its square is not finite is no direction either.
+            if i >= s.world[0].walkers.len() || !finite([wish.x, wish.z, wish.x * wish.x + wish.z * wish.z, part]) { false } else {
+                let k = s.world[0].walkers[i]
+                steered(mut k, wish, part, jump)
+                s.world[0].walkers[i] = k
+                s.note(.Steer, .Walker, i)
+                true
+            }
+        }
+    }
+    fn face(walker: u32, facing: f32) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if walker.to_u64() >= s.world[0].walkers.len() || !finite([facing]) { false } else {
+                s.world[0].walkers[walker.to_u64()].facing = core.maths.wrap_angle(facing)
+                s.note(.Face, .Walker, walker.to_u64())
+                true
+            }
+        }
+    }
+    fn ray(from: api.V3, along: api.V3, who: api.Asking) -> api.Hit {
+        on_stage<api.Hit>(stage, NO_HIT) { mut s =>
+            if !finite([from.x, from.y, from.z, along.x, along.y, along.z]) { NO_HIT } else {
+                let met = try s.world[0].physics.ray_to(vec3(from), vec3(along), s.asking(who))
+                if met is .Ok(h) { s.hit_of(h) } else { NO_HIT }
+            }
+        }
+    }
+    fn ball(from: api.V3, radius: f32, along: api.V3, who: api.Asking) -> api.Hit {
+        on_stage<api.Hit>(stage, NO_HIT) { mut s =>
+            if !finite([from.x, from.y, from.z, along.x, along.y, along.z, radius]) { NO_HIT } else {
+                let met = try s.world[0].physics.cast_sphere(vec3(from), radius, vec3(along), s.asking(who))
+                if met is .Ok(h) { s.hit_of(h) } else { NO_HIT }
+            }
+        }
+    }
+
+    fn make_box(half: api.V3, at: api.V3, turn: api.Q4, stuff: api.Stuff) -> api.Made {
+        on_stage<api.Made>(stage, NOT_MADE) { mut s => s.make(.Box { half: vec3(half) }, at, turn, stuff) }
+    }
+    fn make_ball(radius: f32, at: api.V3, stuff: api.Stuff) -> api.Made {
+        on_stage<api.Made>(stage, NOT_MADE) { mut s => s.make(.Ball { radius }, at, api.UPRIGHT, stuff) }
+    }
+    fn make_capsule(half_height: f32, radius: f32, at: api.V3, turn: api.Q4, stuff: api.Stuff) -> api.Made {
+        on_stage<api.Made>(stage, NOT_MADE) { mut s => s.make(.Capsule { half_height, radius }, at, turn, stuff) }
+    }
+    fn room() -> u32 {
+        on_stage<u32>(stage, 0) { mut s =>
+            let (most, have) = (s.world[0].made.most, s.world[0].made.rows.len().to_u32())
+            if have < most { most - have } else { 0 }
+        }
+    }
+    fn remove(body: u64) -> bool { on_stage<bool>(stage, false) { mut s => s.unmake(body) } }
+    fn set_velocity(body: u64, velocity: api.V3, spin: api.V3) -> bool { on_stage<bool>(stage, false) { mut s => s.set_velocity(body, velocity, spin) } }
+}
+
+/// THE host's side of the service: one C function of the one shape (`api.Up.call`), and the
+/// generated `api.World_serve` behind it. `ctx` is the stage's box.
+@c_fn("play_world")
+pub fn world_served(ctx: u64, op: u32, mut w: api.Words) -> u32 {
+    provide { api.World.OnStage(ctx) } { api.World_serve(op, mut w) }
+}
+
+/// The address of that function, for the table a host hands an image.
+pub extern service Line {
+    @c_symbol("play_world") fn world() -> std.ffi.CFn<fn(u64, u32, mut api.Words) -> u32>
+}
+
+// Taken in a function of its own: see docs/lessons.md, "a `@c_symbol` and a provided layer's call".
+fn world_at() -> u64 needs { Line } { Line.world().raw() }
+
+/// What a host of `play` hands every image: `api.World`, served from the stage.
+fn hands_for(stage: u64) -> api.Hands needs { Line } {
+    let hands = api.Hands.none()
+    let _ = hands.add(api.World_offer(world_at(), stage))
+    hands
+}
+
+/// What a host of `play` offers and asks of every image.
+pub fn offer() -> api.Offer { live.offer([api.World_shape()]) }

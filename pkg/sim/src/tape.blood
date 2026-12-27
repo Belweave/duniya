@@ -1,0 +1,345 @@
+/// The tape: what the outside did to the world on each tick. The simulation reads nothing else.
+///
+/// A record is one tick: the input of the player's hands, and any number of **edits**, which are
+/// what an agent's command did ("put this body there", "push it"). A command never changes the
+/// world directly. It is written to the record of the next tick and applied at the start of that
+/// tick's input phase, so a session an agent drove replays to the same bits.
+///
+/// A tape can say which world it is of: what the shapes of that world were made of when it began
+/// (`made_for`). A world with others then refuses to be taken along it (`fits`, `Rewind.seek`).
+///
+/// The file, little-endian. Version 2 is of a tape that says its world, version 1 of one that does
+/// not. Versions 3 and 4 are the same two for a tape with a gamepad's worth of input (`Hands`) in at
+/// least one record. All four are read, and a tape has one encoding: one without `Hands` is the bytes it always was.
+///
+///     0   "DUNTAPE1" to "DUNTAPE4"        the last byte is the version
+///     8   u32 ticks
+///     12  u32 edits
+///     16  u32 shapes, u64 their hash      versions 2 and 4 only (`phys.Shapes`)
+///     ..  ticks x 4 bytes                 move_x i8, move_y i8, buttons u8, turn i8
+///         or, versions 3 and 4,
+///     ..  ticks x 15 bytes                the same 4, u8 whether there are hands, look_x i8, look_y i8, left u8,
+///                                         right u8, buttons u16, yaw u16, pitch i16; zeros if there are none
+///     ..  edits x 29 bytes                tick u32, kind u8, index u32, generation u32, x y z w as f32 bits
+///
+/// Edits are in the order they are applied: by tick, and within a tick as they were given. `tick`
+/// counts records from 0. Floats are stored as their bits; one that is not finite is refused, on
+/// the way in and on the way out. A field a kind does not use is zero, so a tape has one encoding.
+///
+/// Kinds: 1 puts a body somewhere, 2 pushes a body, 3 places a walker, 4 puts a body somewhere and
+/// wakes it. Kind 4 came later and the version did not change: every tape written before it reads
+/// and encodes to the same bytes, and a reader from before it refuses a tape that has one
+/// (`UnknownEdit`), which is the right answer from a reader that cannot do what the tape says.
+namespace sim
+
+/// The buttons of an `Input`. Any other bit is refused.
+pub const BUTTON_JUMP: u8 = 1
+priv const KNOWN_BUTTONS: u8 = 1
+
+/// What a gamepad (or a mouse and keys standing in for one) says beyond a walker's move: the second stick, the
+/// triggers, every button, and where the player's camera looks. Small integers, rounded once by the host before
+/// they come here, so the tape has exactly what the simulation got. What a button means is the game's.
+@derive(Copy, Eq, Show)
+pub struct Hands {
+    /// The second stick, from -127 to 127 each way; up is positive.
+    pub look_x: i8 = 0
+    pub look_y: i8 = 0
+    /// The triggers, from 0 to 255.
+    pub left: u8 = 0
+    pub right: u8 = 0
+    /// The buttons that are down, one bit each.
+    pub buttons: u16 = 0
+    /// Which way the camera looks about the y axis, in parts of a whole turn of 65536: 0 is +z, as `Walker.facing`.
+    pub yaw: u16 = 0
+    /// How far up it looks, in the same parts: 16384 is straight up.
+    pub pitch: i16 = 0
+}
+
+/// Radians in one unit of `Hands.yaw` and `Hands.pitch`.
+pub const LOOK_STEP: f32 = core.maths.TAU / 65536.0
+
+/// An angle in radians as `Hands.yaw`, to the nearest.
+pub fn yaw_units(radians: f32) -> u16 {
+    let v = core.maths.wrap_angle(radians) / LOOK_STEP
+    let n = if v >= 0.0 { (v + 0.5).to_i64() } else { 0 - (0.5 - v).to_i64() }
+    ((n + 131072) % 65536).to_u16()
+}
+
+/// An angle in radians as `Hands.pitch`, to the nearest, and no farther than straight up or down.
+pub fn pitch_units(radians: f32) -> i16 {
+    let v = radians / LOOK_STEP
+    if !(v > -16384.0) { -16384 } else if v > 16384.0 { 16384 } else if v >= 0.0 { (v + 0.5).to_i32().to_i16() } else { (0 - (0.5 - v).to_i32()).to_i16() }
+}
+
+/// `yaw` in radians, from minus pi to pi.
+pub fn Hands.yaw_radians(h: Hands) -> f32 { core.maths.wrap_angle(h.yaw.to_f32() * LOOK_STEP) }
+pub fn Hands.pitch_radians(h: Hands) -> f32 { h.pitch.to_f32() * LOOK_STEP }
+
+/// One tick of the player's hands. Small integers: no float comes from a device.
+@derive(Copy, Eq, Show)
+pub struct Input {
+    /// The stick, from -127 to 127 each way. `move_y` is forwards.
+    pub move_x: i8 = 0
+    pub move_y: i8 = 0
+    pub buttons: u8 = 0
+    /// How far to turn in this tick, in steps of `TURN_STEP` radians.
+    pub turn: i8 = 0
+    /// A gamepad's worth, if the host has one to give. The move is then counted from where the camera looks and not
+    /// from the walker's facing, and input turns no walker: which way it faces is the game's to say.
+    pub hands: Option<Hands> = .None
+}
+
+/// What a command from outside does to the world.
+@derive(Copy, Eq, Show)
+pub enum Edit {
+    /// Puts a body somewhere. Its rotation and its velocity stay. A sleeping body stays asleep
+    /// where it is put, in the air too, unless `wake` is set: then it wakes, and falls. A hand
+    /// that moves a thing wants `wake: true`; the default is what tapes recorded before it have.
+    SetBodyPosition { body: phys.Body, position: phys.Vec3, wake: bool = false },
+    /// An impulse through a body's centre of mass, in kilogram metres per second.
+    PushBody { body: phys.Body, impulse: phys.Vec3 },
+    /// Puts a walker somewhere, facing some way, standing still.
+    PlaceWalker { walker: WalkerId, position: phys.Vec3, facing: f32 },
+}
+
+/// One tick of the tape.
+@derive(Copy)
+pub struct Record {
+    pub input: Input
+    pub edits: [Edit]
+}
+
+/// Why some bytes are not a tape, or why a record cannot go on one.
+@derive(Copy, Eq, Show)
+pub enum BadTape {
+    TooShort,
+    WrongMagic,
+    /// It is a tape of another version of this layout.
+    OtherVersion,
+    WrongLength,
+    UnknownButton,
+    UnknownEdit,
+    /// An edit names a tick the tape does not have, or comes before the one ahead of it.
+    EditOutOfOrder,
+    /// A float of an edit is not finite.
+    NotFinite,
+    /// A field that its kind of edit does not use is not zero.
+    NotCanonical,
+}
+
+/// The byte after it is the version: 1 to 4.
+priv const TAPE_MAGIC: [u8; 7] = b"DUNTAPE"
+priv const TAPE_HEADER: u64 = 16
+/// Of version 2, which has twelve bytes of shapes more.
+priv const TAPE_HEADER_2: u64 = 28
+priv const INPUT_BYTES: u64 = 4
+/// Of versions 3 and 4.
+priv const INPUT_BYTES_HANDS: u64 = 15
+priv const EDIT_BYTES: u64 = 29
+priv const EDIT_SET_BODY_POSITION: u8 = 1
+priv const EDIT_PUSH_BODY: u8 = 2
+priv const EDIT_PLACE_WALKER: u8 = 3
+priv const EDIT_MOVE_BODY: u8 = 4
+
+pub struct Tape {
+    priv inputs: Vec<Input>
+    priv edits: Vec<Edit>
+    /// Where the edits of each tick begin in `edits`, and one more entry for where they end.
+    priv starts: Vec<u32>
+    /// What the shapes of its world were made of when it began, if it says so.
+    priv shapes: Option<phys.Shapes>
+}
+
+pub fn Tape.new() -> Tape { Tape.with_capacity(0) }
+
+/// An empty tape with room for `ticks` records, so that recording does not grow it.
+pub fn Tape.with_capacity(ticks: u64) -> Tape {
+    let starts: Vec<u32> = Vec.with_capacity<u32>(ticks + 1)
+    starts.push(0)
+    Tape { inputs: Vec.with_capacity<Input>(ticks), edits: [], starts: move starts, shapes: .None }
+}
+
+/// Says which world the tape is of. Call it with the world as it is before the first tick:
+/// `tape.made_for(w.physics.shapes())`.
+pub fn Tape.made_for(mut t: Tape, shapes: phys.Shapes) { t.shapes = .Some(shapes) }
+
+/// What the tape says of its world's shapes, if anything.
+pub fn Tape.shapes(t: Tape) -> Option<phys.Shapes> { t.shapes }
+
+/// Whether the world can be the one the tape is of. A tape that does not say fits any.
+pub fn Tape.fits(t: Tape, mut w: World) -> bool {
+    let .Some(shapes) = t.shapes else { return true }
+    w.physics.has_shapes(shapes)
+}
+
+/// How many ticks are on the tape.
+pub fn Tape.len(t: Tape) -> u64 { t.inputs.len() }
+
+/// How many edits are on the tape.
+pub fn Tape.edit_count(t: Tape) -> u64 { t.edits.len() }
+
+priv fn finite3(v: phys.Vec3) -> bool { std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) }
+
+/// Whether an edit can go on a tape: every float of it is finite.
+pub fn Edit.is_finite(e: Edit) -> bool {
+    match e {
+        .SetBodyPosition { position, .. } => finite3(position),
+        .PushBody { impulse, .. } => finite3(impulse),
+        .PlaceWalker { position, facing, .. } => finite3(position) && std.f32.is_finite(facing),
+    }
+}
+
+/// Appends the record of the next tick.
+pub fn Tape.push(mut t: Tape, input: Input, edits: [Edit]) fails { BadTape } {
+    if input.buttons & ~KNOWN_BUTTONS != 0 { fail .UnknownButton }
+    for e in edits { if !e.is_finite() { fail .NotFinite } }
+    t.inputs.push(input)
+    for e in edits { t.edits.push(e) }
+    t.starts.push(t.edits.len().to_u32())
+}
+
+/// Keeps the first `ticks` records and forgets the rest, with their edits. A tape that is not
+/// longer than that is left as it is.
+pub fn Tape.truncate(mut t: Tape, ticks: u64) {
+    if ticks >= t.inputs.len() { return }
+    t.edits.truncate(t.starts[ticks].to_u64())
+    t.inputs.truncate(ticks)
+    t.starts.truncate(ticks + 1)
+}
+
+/// The record of a tick, counted from 0: the record that `step` reads when `World.tick` is `tick`.
+pub fn Tape.at(t: Tape, tick: u64) -> Record from { t } requires tick < t.inputs.len() {
+    Record { input: t.inputs[tick], edits: t.edits.view_of()[t.starts[tick].to_u64()..t.starts[tick + 1].to_u64()] }
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(x.to_bits()) }
+
+priv fn push_edit(mut out: std.bytes.Bytes, tick: u64, kind: u8, h: core.Handle, v: phys.Vec3, w: f32) {
+    out.push_u32_le(tick.to_u32())
+    out.push_byte(kind)
+    out.push_u32_le(h.index)
+    out.push_u32_le(h.generation)
+    push_f32(mut out, v.x)
+    push_f32(mut out, v.y)
+    push_f32(mut out, v.z)
+    push_f32(mut out, w)
+}
+
+/// Whether a record of it has `Hands`.
+pub fn Tape.has_hands(t: Tape) -> bool {
+    for i in t.inputs { if i.hands is .Some(_) { return true } }
+    false
+}
+
+priv fn push_hands(mut out: std.bytes.Bytes, hands: Option<Hands>) {
+    let h = hands ?? Hands {}
+    out.push_byte(if hands is .Some(_) { 1 } else { 0 })
+    out.push_byte(h.look_x.to_u8())
+    out.push_byte(h.look_y.to_u8())
+    out.push_byte(h.left)
+    out.push_byte(h.right)
+    for v in [h.buttons, h.yaw, h.pitch.to_u16()] {
+        out.push_byte((v & 0xFF).to_u8())
+        out.push_byte((v >> 8).to_u8())
+    }
+}
+
+priv fn load_u16(data: [u8], at: u64) -> u16 { data[at].to_u16() | (data[at + 1].to_u16() << 8) }
+
+priv fn load_hands(data: [u8], at: u64) -> Option<Hands> fails { BadTape } {
+    let h = Hands { look_x: data[at + 1].to_i8(), look_y: data[at + 2].to_i8(), left: data[at + 3], right: data[at + 4], buttons: load_u16(data, at + 5), yaw: load_u16(data, at + 7), pitch: load_u16(data, at + 9).to_i16() }
+    if data[at] == 1 { return .Some(h) }
+    let none = Hands {}
+    if data[at] != 0 || h != none { fail .NotCanonical }
+    .None
+}
+
+/// Appends the tape as the bytes of its file.
+pub fn Tape.encode(t: Tape, mut out: std.bytes.Bytes) {
+    let hands = t.has_hands()
+    out.push_bytes(TAPE_MAGIC)
+    out.push_byte(if t.shapes is .None { if hands { '3' } else { '1' } } else if hands { '4' } else { '2' })
+    out.push_u32_le(t.inputs.len().to_u32())
+    out.push_u32_le(t.edits.len().to_u32())
+    if t.shapes is .Some(shapes) {
+        out.push_u32_le(shapes.count)
+        out.push_u64_le(shapes.hash)
+    }
+    for i in t.inputs {
+        out.push_byte(i.move_x.to_u8())
+        out.push_byte(i.move_y.to_u8())
+        out.push_byte(i.buttons)
+        out.push_byte(i.turn.to_u8())
+        if hands { push_hands(mut out, i.hands) }
+    }
+    for tick in 0..t.inputs.len() {
+        for k in t.starts[tick].to_u64()..t.starts[tick + 1].to_u64() {
+            match t.edits[k] {
+                .SetBodyPosition { body, position, wake } => push_edit(mut out, tick, if wake { EDIT_MOVE_BODY } else { EDIT_SET_BODY_POSITION }, body.handle, position, 0.0),
+                .PushBody { body, impulse } => push_edit(mut out, tick, EDIT_PUSH_BODY, body.handle, impulse, 0.0),
+                .PlaceWalker { walker, position, facing } => push_edit(mut out, tick, EDIT_PLACE_WALKER, walker.handle, position, facing),
+            }
+        }
+    }
+}
+
+/// The tape that `encode` wrote. Anything else is refused: a tape has exactly one encoding.
+pub fn Tape.parse(data: [u8]) -> Tape fails { BadTape } {
+    if data.len < TAPE_HEADER { fail .TooShort }
+    for i in 0..7u64 { if data[i] != TAPE_MAGIC[i] { fail .WrongMagic } }
+    if data[7] < '1' || data[7] > '4' { fail .OtherVersion }
+    let says_world = data[7] == '2' || data[7] == '4'
+    let header = if says_world { TAPE_HEADER_2 } else { TAPE_HEADER }
+    let hands = data[7] >= '3'
+    let each = if hands { INPUT_BYTES_HANDS } else { INPUT_BYTES }
+    if data.len < header { fail .TooShort }
+    let ticks = std.bytes.load_u32_le(data, 8).to_u64()
+    let edits = std.bytes.load_u32_le(data, 12).to_u64()
+    if data.len != header + each * ticks + EDIT_BYTES * edits { fail .WrongLength }
+    let t = Tape { inputs: Vec.with_capacity<Input>(ticks), edits: Vec.with_capacity<Edit>(edits), starts: Vec.with_capacity<u32>(ticks + 1), shapes: .None }
+    if says_world { t.shapes = .Some(phys.Shapes { count: std.bytes.load_u32_le(data, 16), hash: std.bytes.load_u64_le(data, 20) }) }
+    for i in 0..ticks {
+        let at = header + each * i
+        let buttons = data[at + 2]
+        if buttons & ~KNOWN_BUTTONS != 0 { fail .UnknownButton }
+        t.inputs.push(Input { move_x: data[at].to_i8(), move_y: data[at + 1].to_i8(), buttons: buttons, turn: data[at + 3].to_i8(), hands: if hands { load_hands(data, at + 4)? } else { .None } })
+    }
+    // One with none in any record has a shorter encoding, and one encoding is all it has.
+    if hands && !t.has_hands() { fail .NotCanonical }
+    let base = header + each * ticks
+    let next: u64 = 0
+    for tick in 0..ticks {
+        t.starts.push(next.to_u32())
+        while next < edits && std.bytes.load_u32_le(data, base + EDIT_BYTES * next).to_u64() == tick {
+            let at = base + EDIT_BYTES * next
+            let h = core.Handle { index: std.bytes.load_u32_le(data, at + 5), generation: std.bytes.load_u32_le(data, at + 9) }
+            let v = phys.Vec3 {
+                x: std.f32.from_bits(std.bytes.load_u32_le(data, at + 13)), y: std.f32.from_bits(std.bytes.load_u32_le(data, at + 17)),
+                z: std.f32.from_bits(std.bytes.load_u32_le(data, at + 21)),
+            }
+            let w_bits = std.bytes.load_u32_le(data, at + 25)
+            let e = match data[at + 4] {
+                EDIT_SET_BODY_POSITION => Edit.SetBodyPosition { body: phys.Body { handle: h }, position: v },
+                EDIT_PUSH_BODY => Edit.PushBody { body: phys.Body { handle: h }, impulse: v },
+                EDIT_MOVE_BODY => Edit.SetBodyPosition { body: phys.Body { handle: h }, position: v, wake: true },
+                EDIT_PLACE_WALKER => Edit.PlaceWalker { walker: WalkerId { handle: h }, position: v, facing: std.f32.from_bits(w_bits) },
+                _ => fail .UnknownEdit,
+            }
+            if !e.is_finite() { fail .NotFinite }
+            if data[at + 4] != EDIT_PLACE_WALKER && w_bits != 0 { fail .NotCanonical }
+            t.edits.push(e)
+            next += 1
+        }
+    }
+    t.starts.push(next.to_u32())
+    // An edit that was not taken names a tick that is out of range or behind the one before it.
+    if next != edits { fail .EditOutOfOrder }
+    t
+}
+
+/// The hash of the tape's file, so that two machines can say they read the same tape.
+pub fn Tape.hash(t: Tape) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(TAPE_HEADER_2 + INPUT_BYTES_HANDS * t.inputs.len() + EDIT_BYTES * t.edits.len())
+    t.encode(mut out)
+    std.hash.xxh64(out.view_of(), 0)
+}

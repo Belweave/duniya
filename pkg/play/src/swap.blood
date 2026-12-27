@@ -1,0 +1,116 @@
+/// THE swap, for a host that steps on command: one blocking call between two ticks. And the
+/// second process that rehearses it.
+namespace play
+
+priv fn turned_away(s: Session, stage: live.Stage, why: str) -> live.Receipt needs { api.Ask } {
+    let r = live.Receipt.refused(stage, why, "", s.live.generation)
+    r.game_before = s.live.hash()
+    r.game_after = r.game_before
+    r
+}
+
+/// The sources changed: call this between two ticks. It assembles the image's package, builds
+/// it (unless these very sources were built before and their image is kept), rehearses the new
+/// image in a second process on a copy of BOTH halves as they are at this tick boundary (the
+/// `sim.World` snapshot and the game's half), and takes it. It returns when all of that is
+/// done, with the receipt:
+///   `.Kept`               the new code runs from the next `Session.step`; the state stayed in its box
+///   `.Carried { rows }`   the state's type changed; it was carried as text, every row counted
+///   `.Refused { stage, why }`   nothing changed: the old image and both halves are as they were
+/// `receipt.times`: `build`, `rehearsal` and `carry` as `live` measures them; `stall` is the
+/// load and the take alone; `edit_to_live` is this whole call, from its first line to the
+/// receipt. `clock` is the caller's clock in nanoseconds; nothing here reads another.
+/// `Session.id()` names the image that runs afterwards.
+pub fn Session.swap(mut s: Session, mut w: sim.World, clock: () -> u64) -> live.Receipt needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Process } {
+    let called = clock()
+    let packed = try { host_half(mut w)? } catch {
+        sim.Nan { field, index } => return turned_away(s, .Rehearsal, "the host's half cannot be copied for the rehearsal: $field of number $index is not a number"),
+        _ => return turned_away(s, .Rehearsal, "the host's half cannot be copied for the rehearsal: the physics world refused"),
+    }
+    let reload = live.Reload.new(s.plan.clone())
+    let ended = reload.edited(s.live, called, called)
+    if ended is .None { ended = reload.wait(s.live, packed, clock) }
+    let receipt = match ended {
+        .Some(refused) => refused,
+        .None => reload.swap(mut s.live, clock(), clock),
+    }
+    reload.close()
+    if receipt.taken() { s.learn() }
+    if receipt.edit_at == 0 { receipt.edit_at = called }
+    if receipt.boundary_at == 0 { receipt.boundary_at = clock() }
+    receipt.live(clock())
+    receipt
+}
+
+/// Takes the kept image `id` at this tick boundary, as a swap takes a new one, with no build
+/// and no rehearsal: for repeating a session whose tape says which image ran from which tick.
+pub fn Session.take_kept(mut s: Session, id: str, clock: () -> u64) -> live.Receipt needs { live.Loader, api.Ask } {
+    let called = clock()
+    let path = live.kept_file(s.plan.sources.kept, id)
+    let opened = try live.open(path)
+    let receipt = match move opened {
+        .Ok(next) => s.live.take(move next, clock),
+        .Err(api.Refused { why }) => {
+            let r = turned_away(s, .Load, why)
+            r.image = path.clone()
+            r
+        },
+    }
+    if receipt.taken() { s.learn() }
+    receipt.edit_at = called
+    receipt.boundary_at = called
+    receipt.live(clock())
+    receipt
+}
+
+// ---- the second process -------------------------------------------------------------------
+
+/// The record of a tick in which the outside did nothing.
+priv fn quiet(tape: sim.Tape) -> sim.Record from { tape } { tape.at(0) }
+
+priv fn said(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+}
+
+/// THE rehearsal of a swap, in the second process. The program has built its world `w` as it
+/// always does; this makes it the copy of the host's half it was sent (`a.host`), starts the
+/// new image on the copy of the game's half, and runs `a.ticks` whole ticks with no input.
+/// Answers the exit code: 0, or `live.UNFIT` with the reason as the last line said. New code
+/// that traps ends this process (exit 101), which is the point.
+pub fn rehearse(a: live.Asked, move w: sim.World, bodies: [phys.Body]) -> u8 needs { live.Loader, api.Ask, Line, std.sys.Fs, std.sys.Stdio } {
+    let world = w
+    let bytes = try std.sys.Fs.read(a.host)
+    let Result.Ok(data) = bytes else {
+        said("unfit: the copy of the host's half could not be read from ${a.host}")
+        return live.UNFIT
+    }
+    let fitted = try take_half(mut world, data)
+    if fitted is .Err(why) {
+        said("unfit: the copy of the host's half is not a snapshot of this program's world ($why)")
+        return live.UNFIT
+    }
+    let made = try stage_new(bodies)
+    let Result.Ok(stage) = made else {
+        said("unfit: the spare world could not be made")
+        return live.UNFIT
+    }
+    let tape = sim.Tape.new()
+    let _ = try tape.push(sim.Input {}, [])
+    // The world stays on the stage for all of it, and the host's own parts of a tick are done to it there.
+    let _ = change_places(stage, mut world, true)
+    live.rehearse(a, offer(), hands_for(stage)) { part =>
+        on_stage<bool>(stage, false) { mut st =>
+            let done: Option<()> = try {
+                match part {
+                    .Begin => {
+                        st.world[0].tick += 1
+                        sim.phase_input(mut st.world[0], quiet(tape))?
+                    },
+                    .Physics => sim.phase_physics(mut st.world[0])?,
+                    .End => sim.phase_end(mut st.world[0])?,
+                }
+            }
+            done is .Some(_)
+        }
+    }
+}

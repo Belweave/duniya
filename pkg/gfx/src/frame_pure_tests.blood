@@ -1,0 +1,316 @@
+/// Tests of the deferred path that need no chip.
+namespace gfx
+
+fn outward(s: Solid, out: (V3) -> V3) -> bool {
+    for i in 0..s.corners.len() / 3 {
+        let (a, b, c) = (s.points[s.corners[i * 3].to_u64()], s.points[s.corners[i * 3 + 1].to_u64()], s.points[s.corners[i * 3 + 2].to_u64()])
+        let turn = b.sub(a).cross(c.sub(a))
+        // Two corners in one place, at a ball's pole: no triangle to see.
+        if turn.length() < 0.0000001 { continue }
+        if turn.dot(out(a.add(b).add(c).scale(1.0 / 3.0))) <= 0.0 { return false }
+    }
+    for i in 0..s.points.len() {
+        if !near(s.normals[i].length(), 1.0, 0.001) || !near(s.normals[i].dot(s.tangents[i]), 0.0, 0.02) { return false }
+        if s.normals[i].dot(out(s.points[i])) <= 0.0 { return false }
+    }
+    s.fault() is .None
+}
+
+test "meshes made by rule are seen from outside, with normals that point out" {
+    assert outward(Solid.ball(2.0), { (p: V3) -> V3 => p })
+    assert outward(Solid.box(v3(1.0, 2.0, 3.0), 3), { (p: V3) -> V3 =>
+        // Out of the side the place lies nearest to; a corner of a box has a point for each of its three sides.
+        let (x, y, z) = (std.f32.abs(p.x), std.f32.abs(p.y) / 2.0, std.f32.abs(p.z) / 3.0)
+        v3(if x > 0.999 { p.x } else { 0.0 }, if y > 0.999 { p.y } else { 0.0 }, if z > 0.999 { p.z } else { 0.0 })
+    })
+    assert outward(Solid.turned(3.0, 24, 6, { (v: f32) -> f32 => 1.0 - v * 0.3 }), { (p: V3) -> V3 => v3(p.x, 0.0, p.z) })
+    assert Solid.box(v3(1.0, 1.0, 1.0)).triangles() == 12
+    let broken = Solid.ball(1.0, 8, 4)
+    broken.corners.push(9000)
+    broken.corners.push(0)
+    broken.corners.push(0)
+    let .Some(why) = broken.fault() else { assert false; return }
+    assert why.contains("9000")
+}
+
+fn asked(list: [(u32, u32, f32)]) -> Vec<Asks> {
+    let out: Vec<Asks> = []
+    for (lamp, priority, size) in list { out.push(Asks { lamp, priority, size }) }
+    out
+}
+fn holds(held: [Held; 8], lamp: u32) -> f32 {
+    for h in held { if h.lamp == .Some(lamp) { return h.weight } }
+    -1.0
+}
+
+test "of the cones that ask for a map the first by priority and then by size have one, and never more than there are" {
+    let held: [Held; 8] = [Held {}; 8]
+    let asks = asked([(1, 0, 0.9), (2, 5, 0.1), (3, 0, 0.5), (4, 0, 0.7), (5, 1, 0.2)])
+    deal_maps(mut held, 3, mut asks, true, { (_: u32) -> bool => true })
+    assert holds(held, 2) == 1.0 && holds(held, 5) == 1.0 && holds(held, 1) == 1.0
+    assert holds(held, 3) == -1.0 && holds(held, 4) == -1.0
+    let taken: u32 = 0
+    for h in held { if h.lamp is .Some(_) { taken += 1 } }
+    assert taken == 3
+}
+
+test "a shadow goes over ten frames and the next one comes over ten, and two of one size do not take turns" {
+    let held: [Held; 8] = [Held {}; 8]
+    let first = asked([(1, 0, 0.5)])
+    deal_maps(mut held, 1, mut first, true, { (_: u32) -> bool => true })
+    // A little larger is not enough to take the map.
+    let little = asked([(1, 0, 0.5), (2, 0, 0.55)])
+    deal_maps(mut held, 1, mut little, false, { (_: u32) -> bool => true })
+    assert holds(held, 1) == 1.0
+    let last: f32 = 1.0
+    let gone: u32 = 0
+    for frame in 1u32..40 {
+        let much = asked([(1, 0, 0.5), (2, 0, 0.9)])
+        deal_maps(mut held, 1, mut much, false, { (_: u32) -> bool => true })
+        if holds(held, 1) >= 0.0 {
+            assert near(holds(held, 1), last - 0.1, 0.001)
+            last = holds(held, 1)
+        } else if gone == 0 {
+            gone = frame
+            last = 0.0
+            assert near(holds(held, 2), 0.1, 0.001)
+        } else {
+            assert holds(held, 2) >= last && holds(held, 2) <= last + 0.1001 || last == 0.0
+            last = holds(held, 2)
+        }
+    }
+    assert gone == SHADOW_FADE && holds(held, 2) == 1.0
+    // A lamp that is no longer in the frame leaves its map at once.
+    let none = asked([])
+    deal_maps(mut held, 1, mut none, false, { (id: u32) -> bool => id != 2 })
+    assert holds(held, 2) == -1.0
+}
+
+/// Balls about the middle, a cone over some of them, and a lamp far behind the camera.
+fn some_things(moved: f32) -> Frame {
+    let things: Vec<Thing> = []
+    for i in 0u32..40 {
+        let at = Place { position: v3(i.to_f32() * 2.0 - 40.0, 0.5, 0.0) }
+        things.push(Thing.still(SolidId { index: i % 2 }, 0, at))
+    }
+    // The 20th is under the cone; the first is far from it.
+    things[20].now.position.y += moved
+    Frame {
+        camera: Camera { eye: v3(0.0, 3.0, 12.0), target: v3(0.0, 0.0, 0.0) }
+        camera_before: Camera { eye: v3(0.0, 3.0, 12.1), target: v3(0.0, 0.0, 0.0) }
+        things
+        materials: [Material { base: rgb(0.5, 0.5, 0.5) }]
+        lamps: [
+            Lamp { id: 5, position: v3(0.0, 6.0, 0.0), colour: rgb(9.0, 9.0, 9.0), radius: 9.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.3, outer: 0.5 }, shadow: .Wanted(0) }
+            Lamp { id: 6, position: v3(0.0, 3.0, 40.0), colour: rgb(9.0, 9.0, 9.0), radius: 5.0 }
+        ]
+        ambient: Ambient { from_above: rgb(0.1, 0.1, 0.1), from_below: rgb(0.1, 0.1, 0.1) }
+        sky: rgb(0.0, 0.0, 0.0)
+    }
+}
+fn two_solids() -> [SolidSpan; 2] {
+    [SolidSpan { first_corner: 0, corners: 300, first_point: 0, points: 90, centre: v3(0.0, 0.0, 0.0), radius: 0.5 }, SolidSpan { first_corner: 300, corners: 600, first_point: 90, points: 90, centre: v3(0.0, 0.0, 0.0), radius: 0.5 }]
+}
+
+test "a shadow map is drawn again when something in its cone moved, and not when something outside it did" {
+    let k = FramePack { sizes: Sizes {} }
+    let spans = two_solids()
+    k.pack(some_things(0.0), spans, 0, [0.0, 0.0])?
+    assert k.packs.redrawn == 1 && k.packs.held == 1 && k.packs.cast_triangles > 0 && k.redraw[0]
+    // Only what stands in the cone is drawn into it: it is 6.6 metres wide on the ground, and the balls are 2 apart.
+    let casts: u32 = 0
+    for i in k.cast_runs[0].from..k.cast_runs[0].to { casts += k.runs[i].count }
+    assert casts >= 3 && casts <= 5
+    k.pack(some_things(0.0), spans, 0, [0.0, 0.0])?
+    assert k.packs.redrawn == 0 && k.packs.held == 1 && k.packs.cast_triangles == 0 && k.cast_runs[0] == Runs {}
+    k.pack(some_things(0.2), spans, 0, [0.0, 0.0])?
+    assert k.packs.redrawn == 1
+    let far = some_things(0.2)
+    far.things[0].now.position.y += 1.0
+    k.pack(far, spans, 0, [0.0, 0.0])?
+    assert k.packs.redrawn == 0
+    let turned = some_things(0.2)
+    turned.lamps[0].kind = .Cone { towards: v3(0.1, -1.0, 0.0), inner: 0.3, outer: 0.5 }
+    k.pack(turned, spans, 0, [0.0, 0.0])?
+    assert k.packs.redrawn == 1
+    // The caller can leave shadows out, and then nothing holds a map.
+    let none = some_things(0.2)
+    none.parts.shadows = false
+    k.pack(none, spans, 0, [0.0, 0.0])?
+    assert k.packs.held == 0 && k.packs.redrawn == 0
+}
+
+test "what is outside the picture is left out, things of one mesh lie together, and each is there once" {
+    let k = FramePack { sizes: Sizes {} }
+    let f = some_things(0.0)
+    k.pack(f, two_solids(), 0, [0.0, 0.0])?
+    let lens = f.camera.lens(k.sizes.inner)
+    let seen: Vec<bool> = [false; 40].to_vec()
+    for r in k.opaque.from..k.opaque.to {
+        let run = k.runs[r]
+        for j in 0..run.count {
+            let i = word(k.lists, (run.first + j).to_u64() * 4)
+            assert f.things[i.to_u64()].solid.index == run.solid && !seen[i.to_u64()]
+            seen[i.to_u64()] = true
+        }
+    }
+    assert k.opaque.to - k.opaque.from == 2
+    let there: u32 = 0
+    for i in 0u64..40 {
+        // Whoever's middle is on the picture must be there; whoever is a metre outside it must not.
+        let on = f.camera.project(k.sizes.inner, f.things[i].now.position)
+        if on is .Some(s) && s.is_on(k.sizes.inner) { assert seen[i] }
+        if on is .Some(s) && (s.x < -140.0 || s.x > 1420.0) { assert !seen[i] }
+        if seen[i] { there += 1 }
+    }
+    assert there == k.packs.seen && there > 5 && there < 30
+    // Behind the camera, beside it, and round it.
+    assert !lens.sees(v3(0.0, 3.0, 14.0), 0.5) && !lens.sees(v3(30.0, 3.0, 5.0), 1.0) && lens.sees(v3(0.0, 3.0, 14.0), 5.0)
+    // Of the two lamps one is behind the camera, too far to light anything in the picture.
+    assert k.packs.lamps == 1 && k.packs.lamps_left_out == 0
+    let many = some_things(0.0)
+    for i in 0u32..200 { many.lamps.push(Lamp { id: 100 + i, position: v3(0.0, 1.0, 0.0), colour: rgb(1.0, 1.0, 1.0), radius: 0.5 + i.to_f32() * 0.01 }) }
+    k.pack(many, two_solids(), 0, [0.0, 0.0])?
+    assert k.packs.lamps == LAMPS_AT_ONCE && k.packs.lamps_left_out == 201 - LAMPS_AT_ONCE
+    // The largest stay: the smallest of those kept is no smaller than what 128 of 201 leaves.
+    let least: f32 = 1000.0
+    for i in 0..k.packs.lamps.to_u64() { least = std.f32.min(least, f32.from_bits(word(k.lamps, i * LAMP_BYTES + 12))) }
+    assert least >= 1.22
+}
+
+test "a cut forgets the frame before: nothing has moved, and the camera has not either" {
+    let k = FramePack { sizes: Sizes {} }
+    let f = some_things(0.5)
+    k.pack(f, two_solids(), 0, [0.0, 0.0])?
+    k.pack(f, two_solids(), 0, [0.0, 0.0])?
+    assert !(k.things[20 * THING_BYTES..20 * THING_BYTES + 48] == k.things[20 * THING_BYTES + 48..20 * THING_BYTES + 96])
+    assert !(k.globals[64..128] == k.globals[128..192])
+    let again = some_things(0.5)
+    again.cut = true
+    k.pack(again, two_solids(), 0, [0.0, 0.0])?
+    assert k.things[20 * THING_BYTES..20 * THING_BYTES + 48] == k.things[20 * THING_BYTES + 48..20 * THING_BYTES + 96]
+    assert k.globals[64..128] == k.globals[128..192]
+    assert k.packs.redrawn == 1 && k.held[0].weight == 1.0
+}
+
+/// The ceiling is the attribute's: one more fails the test.
+@budget(max_heap_allocs: 0)
+priv fn packed_warm(mut k: FramePack, frames: [Frame], spans: [SolidSpan]) fails { GpuError } {
+    for _ in 0..3 { for f in frames { k.pack(f, spans, 0, jitter_of(k.number))? } }
+}
+
+test "packing a frame asks for no memory once the lists have grown" {
+    let k = FramePack { sizes: Sizes {} }
+    let spans = two_solids()
+    let frames: Vec<Frame> = []
+    for i in 0u32..4 { frames.push(some_things(i.to_f32() * 0.1)) }
+    for f in frames { k.pack(f, spans, 0, jitter_of(k.number))? }
+    packed_warm(mut k, frames, spans)?
+    assert k.packs.things == 40
+}
+
+test "a frame over the budget, and one that names what is not there, are refused with the number" {
+    let k = FramePack { sizes: Sizes { things: 39 } }
+    let r = try { k.pack(some_things(0.0), two_solids(), 0, [0.0, 0.0])? }
+    assert r is .Err(e) && e.why.contains("40 things") && e.why.contains("39")
+    let wide = FramePack { sizes: Sizes {} }
+    let lost = some_things(0.0)
+    lost.things[7].solid = SolidId { index: 2 }
+    let named = try { wide.pack(lost, two_solids(), 0, [0.0, 0.0])? }
+    assert named is .Err(e) && e.why.contains("thing 7 names mesh 2")
+    let bare = some_things(0.0)
+    bare.materials[0].picture = .Some(ImageId { index: 1 })
+    let picture = try { wide.pack(bare, two_solids(), 1, [0.0, 0.0])? }
+    assert picture is .Err(e) && e.why.contains("picture 1")
+    assert wide.number == 0
+    assert Sizes {}.fault() is .None && Sizes { shadows: 9 }.fault() is .Some(_) && Sizes { output: Size { width: 640, height: 400 } }.fault() is .Some(_)
+}
+
+test "the jitter meets every part of a dot, and what is seen in a dot is what lies there" {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    let quarters: [u32; 4] = [0; 4]
+    for i in 0..JITTERS {
+        let j = jitter_of(i)
+        assert j[0] > -0.5 && j[0] < 0.5 && j[1] > -0.5 && j[1] < 0.5
+        x += j[0]
+        y += j[1]
+        quarters[(if j[0] < 0.0 { 0u64 } else { 1 }) + (if j[1] < 0.0 { 0 } else { 2 })] += 1
+    }
+    assert std.f32.abs(x) < 1.0 && std.f32.abs(y) < 1.0
+    for q in quarters { assert q >= 7 && q <= 9 }
+    for sizes in [Sizes {}, Sizes { inner: Size { width: 320, height: 200 } }] {
+        let k = FramePack { sizes }
+        let f = some_things(0.0)
+        k.pack(f, two_solids(), 0, [0.3, -0.2])?
+        let (moved, still): ([f32; 16], [f32; 16]) = ([0.0; 16], [0.0; 16])
+        for i in 0u64..16 {
+            moved[i] = f32.from_bits(word(k.globals, i * 4))
+            still[i] = f32.from_bits(word(k.globals, 64 + i * 4))
+        }
+        let p = v3(1.0, 0.5, 2.0)
+        let (a, b) = (m4_point(moved, p), m4_point(still, p))
+        let (w, h) = (sizes.inner.width.to_f32(), sizes.inner.height.to_f32())
+        // A place 0.3 to the right of a dot's middle and 0.2 above it is moved to the middle.
+        assert near((a[0] / a[3] - b[0] / b[3]) * 0.5 * w, -0.3, 0.001) && near((b[1] / b[3] - a[1] / a[3]) * 0.5 * h, 0.2, 0.001)
+        // The deferred path's camera is the other path's camera: a place lands on the same dot in both.
+        let .Some(s) = f.camera.project(sizes.inner, p) else { assert false; return }
+        assert near((b[0] / b[3] * 0.5 + 0.5) * w, s.x, 0.01) && near((0.5 - b[1] / b[3] * 0.5) * h, s.y, 0.01)
+        assert near(f.camera.near / (b[2] / b[3]), s.depth, 0.001)
+    }
+}
+
+/// A pool's velocity as it was packed: the fourth of its fours.
+fn along(pools: [u8]) -> V3 { v3(number(pools, 48), number(pools, 52), number(pools, 56)) }
+
+test "rain leans towards a camera that runs, and falls straight for one that stands or has just cut" {
+    let k = FramePack { sizes: Sizes {} }
+    let f = some_things(0.0)
+    f.pools = [Pool { look: .Drops, within: .AroundCamera { half: v3(7.0, 5.0, 7.0) }, count: 10, size: 0.01, velocity: v3(0.0, -8.0, 0.0) }]
+    f.seconds = 1.0
+    k.pack(f, two_solids(), 0, [0.0, 0.0])?
+    assert along(k.pools) == v3(0.0, -8.0, 0.0)
+    // A tenth of a metre in a fiftieth of a second is five metres a second, away from z.
+    f.seconds = 1.02
+    k.pack(f, two_solids(), 0, [0.0, 0.0])?
+    let v = along(k.pools)
+    assert near(v.x, 0.0, 0.001) && near(v.y, -8.0, 0.001) && near(v.z, 5.0, 0.01)
+    f.seconds = 1.04
+    f.cut = true
+    k.pack(f, two_solids(), 0, [0.0, 0.0])?
+    assert along(k.pools) == v3(0.0, -8.0, 0.0)
+}
+
+/// The shader's own sum: the box's corner, and the particle's own number moved along and wrapped into the box.
+fn drop_at(pools: [u8], h: V3) -> V3 {
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0u64..3 {
+        let side = number(pools, (4 + i) * 4)
+        out[i] = number(pools, i * 4) + std.f32.rem_euclid([h.x, h.y, h.z][i] + number(pools, (8 + i) * 4) / side, 1.0) * side
+    }
+    v3(out[0], out[1], out[2])
+}
+/// How far apart two places are when a whole box counts as nothing.
+fn apart(a: f32, b: f32, side: f32) -> f32 { std.f32.abs(std.f32.rem_euclid(a - b + side * 0.5, side) - side * 0.5) }
+
+test "a drop stays where it is in the world when the camera moves, and moves by as much as its pool did" {
+    let k = FramePack { sizes: Sizes {} }
+    let f = some_things(0.0)
+    let half = v3(7.0, 5.0, 7.0)
+    f.pools = [Pool { look: .Drops, within: .AroundCamera { half }, count: 10, size: 0.01 }]
+    for h in [v3(0.1, 0.5, 0.9), v3(0.73, 0.02, 0.4)] {
+        f.camera.eye = v3(0.0, 3.0, 12.0)
+        f.pools[0].travelled = v3(0.0, 0.0, 0.0)
+        k.pack(f, two_solids(), 0, [0.0, 0.0])?
+        let first = drop_at(k.pools, h)
+        f.camera.eye = v3(2.3, 3.4, -31.0)
+        k.pack(f, two_solids(), 0, [0.0, 0.0])?
+        let second = drop_at(k.pools, h)
+        // The same place, or a whole box away: what leaves at one side comes in at the other.
+        assert apart(first.x, second.x, 14.0) < 0.001 && apart(first.y, second.y, 10.0) < 0.001 && apart(first.z, second.z, 14.0) < 0.001
+        assert std.f32.abs(second.x - 2.3) <= 7.0 && std.f32.abs(second.y - 3.4) <= 5.0 && std.f32.abs(second.z + 31.0) <= 7.0
+        f.pools[0].travelled = v3(0.5, -1.5, 0.25)
+        k.pack(f, two_solids(), 0, [0.0, 0.0])?
+        let third = drop_at(k.pools, h)
+        assert apart(third.x, second.x + 0.5, 14.0) < 0.001 && apart(third.y, second.y - 1.5, 10.0) < 0.001 && apart(third.z, second.z + 0.25, 14.0) < 0.001
+    }
+}

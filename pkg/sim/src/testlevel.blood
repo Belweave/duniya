@@ -1,0 +1,365 @@
+/// TEST CONTENT, not engine: a second test room, for what the first (`sim.testworld`) has none of.
+/// One world holds a mesh for ground with a slope to walk, one too steep and a basin; steps; a lift
+/// with a walker on it; a beam that comes loose on a tick and is put back; things that are thrown in
+/// and taken away; water that rises and falls in the basin; sensors; and a stand-in game that says
+/// all of this in its first call and counts what came of it in its second. Nothing here is of any
+/// game. The committed tape `tape/level.tape` is `tape(TAPE_SEED, TAPE_TICKS)` for it.
+///
+/// Every number is written out, so every machine builds the same world.
+namespace sim.testlevel
+
+pub const CHANCE_SEED: u64 = 0x1E7E_1000_2026_1227u64
+pub const TAPE_SEED: u64 = 20261227
+pub const TAPE_TICKS: u64 = 6000
+/// The stand-in's own codes for why a tick cannot go on.
+pub const STOP_NO_STATE: u32 = 1
+pub const STOP_PHYSICS: u32 = 2
+
+// ---- the place
+
+/// Half the side of the ground, in metres. It is a square of squares of one metre.
+priv const SIDE: i32 = 16
+
+/// How high the ground is, by straight pieces only.
+priv fn height(x: f32, z: f32) -> f32 {
+    // Towards +x a slope of 22 degrees up to a plateau.
+    if x > 6.0 && z > -10.0 { return 0.4 * (if x < 12.0 { x - 6.0 } else { 6.0 }) }
+    // Towards -z, on one side, one of 56 degrees: more than the walker stands on.
+    if z < -10.0 && x > -2.0 { return 1.5 * (if z > -14.0 { -10.0 - z } else { 4.0 }) }
+    // A basin two metres deep, with sides of 34 degrees.
+    if x > -13.0 && x < -3.0 && z > 3.0 && z < 13.0 {
+        let d = x + 13.0
+        for e in [-3.0 - x, z - 3.0, 13.0 - z] { if e < d { d = e } }
+        return if d < 3.0 { -0.6666667 * d } else { -2.0 }
+    }
+    0.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> phys.Vec3 { phys.Vec3.new(x, y, z) }
+
+priv fn build_ground(mut w: phys.World) fails { phys.Refusal } {
+    let row = (2 * SIDE + 1).to_u32()
+    let points: Vec<phys.Vec3> = []
+    let triangles: Vec<u32> = []
+    for i in -SIDE..SIDE + 1 {
+        for j in -SIDE..SIDE + 1 { points.push(phys.Vec3.new(i.to_f32(), height(i.to_f32(), j.to_f32()), j.to_f32())) }
+    }
+    for i in 0..row - 1 {
+        for j in 0..row - 1 {
+            let a = i * row + j
+            for k in [a, a + 1, a + row + 1, a, a + row + 1, a + row] { triangles.push(k) }
+        }
+    }
+    let b = w.add_body(phys.BodyDef { name: "ground" })?
+    let _ = w.add_mesh(b, points, triangles, phys.Material {})?
+}
+
+priv fn fixed_box(mut w: phys.World, name: str, middle: phys.Vec3, half: phys.Vec3, m: phys.Material) -> phys.Body fails { phys.Refusal } {
+    let b = w.add_body(phys.BodyDef { position: middle, name: name.clone() })?
+    let _ = w.add_box(b, half, m)?
+    b
+}
+
+/// The lift is a column, so that nothing is ever under it. Its top goes from `LIFT_LOW` to `LIFT_HIGH` and back in `LIFT_TICKS`,
+/// and is lowest in tick 1545, when the player comes to it.
+priv const LIFT_HALF: phys.Vec3 = phys.Vec3 { x: 1.5, y: 2.5, z: 1.5 }
+priv const LIFT_LOW: f32 = 0.2
+priv const LIFT_HIGH: f32 = 3.2
+priv const LIFT_TICKS: u64 = 480
+
+priv fn lift_at(tick: u64) -> phys.Vec3 {
+    let p = ((tick + 375) % LIFT_TICKS).to_f32() / (LIFT_TICKS / 2).to_f32()
+    let s = if p < 1.0 { p } else { 2.0 - p }
+    phys.Vec3.new(2.0, LIFT_LOW + (LIFT_HIGH - LIFT_LOW) * (s * s * (3.0 - 2.0 * s)) - LIFT_HALF.y, 8.0)
+}
+
+priv const BEAM_AT: phys.Vec3 = phys.Vec3 { x: 2.0, y: 3.0, z: -5.0 }
+
+/// How many depths the test's walker knows. They are a test's, as their names are.
+priv fn depths() -> sim.Depths {
+    let d = sim.Depths {}
+    let _ = d.add(sim.Depth { name: sim.Name.of("one"), from: 0.15, back: 0.05, speed: 0.8 })
+    let _ = d.add(sim.Depth { name: sim.Name.of("two"), from: 0.6, back: 0.1, speed: 0.6, accel: 0.7, jump: 0.7 })
+    let _ = d.add(sim.Depth { name: sim.Name.of("three"), from: 1.3, back: 0.1, speed: 0.4, accel: 0.4, jump: 0.0 })
+    d
+}
+
+/// The room at tick 0 and its stand-in game. With `sleep` false no body ever falls asleep. The
+/// player is the walker that begins on the flat; the other one is on the lift.
+pub fn build(sleep: bool) -> sim.testworld.Built fails { phys.Refusal, core.PoolFull, core.Stale } {
+    let p = phys.World.new(phys.WorldDef { sleep: sleep })?
+    build_ground(mut p)?
+    let stone = phys.Material {}
+    for (x, z, hx, hz) in [(0.0f32, 16.5f32, 17.0f32, 0.5f32), (0.0, -16.5, 17.0, 0.5), (16.5, 0.0, 0.5, 17.0), (-16.5, 0.0, 0.5, 17.0)] {
+        let _ = fixed_box(mut p, "wall", v(x, 6.0, z), v(hx, 8.0, hz), stone)?
+    }
+    // Six steps of a quarter of a metre, and a landing.
+    for i in 0..6i32 { let _ = fixed_box(mut p, "step", v(-8.0, 0.125 * (i + 1).to_f32(), -8.0 + 0.4 * i.to_f32()), v(1.5, 0.125 * (i + 1).to_f32(), 0.2), stone)? }
+    let _ = fixed_box(mut p, "landing", v(-8.0, 0.75, -5.0), v(1.5, 0.75, 0.8), stone)?
+    let _ = fixed_box(mut p, "sensor-shore", v(-8.0, 0.0, 3.0), v(4.0, 2.0, 1.0), phys.Material { sensor: true })?
+    let _ = fixed_box(mut p, "sensor-middle", v(0.0, 1.0, 0.0), v(2.0, 1.0, 2.0), phys.Material { sensor: true })?
+    let lift = p.add_body(phys.BodyDef { kind: .Kinematic, position: lift_at(0), name: "lift" })?
+    let _ = p.add_box(lift, LIFT_HALF, stone)?
+    let beam = fixed_box(mut p, "beam", BEAM_AT, v(1.0, 0.15, 0.3), phys.Material { density: 500.0, tells: true })?
+    let moving: Vec<phys.Body> = []
+    // Five boxes and five balls, half of them lighter than water, over the flat and the basin.
+    for i in 0..10i32 {
+        let b = p.add_body(phys.BodyDef { kind: .Dynamic, position: v(-12.0 + 1.7 * i.to_f32(), 0.8, 8.0 - 1.1 * i.to_f32()), name: "loose" })?
+        let m = phys.Material { density: if i % 4 < 2 { 350.0 } else { 1600.0 }, tells: i % 3 == 0 }
+        let _ = if i % 2 == 0 { p.add_box(b, v(0.3, 0.3, 0.3), m)? } else { p.add_sphere(b, 0.3, m)? }
+        moving.push(b)
+    }
+    let w = sim.World.new(move p, CHANCE_SEED, 4)
+    let player = w.add_walker(sim.Walker { def: sim.WalkerDef { depths: depths() }, mover: phys.Mover { pos: v(0.0, 0.95, 0.0) }, watch: moving[4] })?
+    w.set_player(player)?
+    // Another walker, with other numbers.
+    let gait = phys.Gait { step_up: 0.2, slope: 0.6, mass: 120.0, steps_on_loose: true, keeps_ground_velocity: false }
+    let _ = w.add_walker(sim.Walker { def: sim.WalkerDef { gait: gait, speed: 2.0, jump_speed: 4.0 }, mover: phys.Mover { pos: v(2.0, lift_at(0).y + LIFT_HALF.y + 0.9, 8.0) } })?
+    // The basin's own box. When the surface is over 0 the water stands over the edge.
+    let _ = w.add_water(sim.WaterVolume { low: v(-13.0, -2.1, 3.0), high: v(-3.0, 1.0, 13.0), level: -1.9, fluid: phys.Fluid { flow: v(0.3, 0.0, 0.0) } })?
+    let state = std.hot.box_new(Standin { lift: lift, beam: beam, moving: moving.clone() })
+    let game = sim.Game { state: state, phase: standin_phase, after: standin_after, pack: standin_pack, unpack: standin_unpack }
+    sim.testworld.Built { world: move w, game: game, player: player, moving: move moving }
+}
+
+// ---- the stand-in game
+
+/// How many thrown things there are at once.
+priv const THROWN: u64 = 8
+priv const THROW_EVERY: u64 = 75
+/// The kinds of `sim.What`.
+priv const KINDS: u64 = 8
+
+/// The stand-in game's half, in a `std.hot` box. `lift`, `beam` and `moving` never change and are not packed.
+priv struct Standin {
+    /// A number made from everything the second call was told, in the order it was told it.
+    told: u64 = 1
+    /// How often each kind of thing happened, in the order of `sim.What`.
+    counts: [u64; 8] = [0u64; 8]
+    /// A number made from what the questions of the first call answered.
+    answers: u64 = 1
+    /// What is thrown in and still there, the oldest first; `none` where there is nothing.
+    thrown: [phys.Body; 8] = [phys.Body { handle: core.Handle { index: 0, generation: 0 } }; 8]
+    lift: phys.Body
+    beam: phys.Body
+    moving: Vec<phys.Body>
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x) * 0x9E37_79B9_7F4A_7C15u64 ^ (h >> 29) }
+priv fn mix_f(h: u64, x: f32) -> u64 { mix(h, x.to_bits().to_u64()) }
+priv fn mix_v(h: u64, v: phys.Vec3) -> u64 { mix_f(mix_f(mix_f(h, v.x), v.y), v.z) }
+priv fn mix_h(h: u64, b: core.Handle) -> u64 { mix(h, b.index.to_u64() | (b.generation.to_u64() << 32)) }
+
+/// From this tick on the thrown boxes are of a size that was never there before.
+priv const NEW_BOX_FROM: u64 = 3000
+
+/// Throws one thing in from high up on one side: a box, a ball or a capsule, by chance. The oldest goes when there are eight.
+priv fn throw(mut g: Standin, mut p: phys.World, r: u64, tick: u64) fails { phys.Refusal } {
+    if p.holds(g.thrown[0]) { p.remove_body(g.thrown[0])? }
+    for i in 1..THROWN { g.thrown[i - 1] = g.thrown[i] }
+    let to = phys.Vec3.new(7.0 * sim.testworld.signed_unit(r, 8), 3.0, 7.0 * sim.testworld.signed_unit(r, 16))
+    let b = p.add_body(phys.BodyDef {
+        kind: .Dynamic, position: phys.Vec3.new(-6.0 * sim.testworld.signed_unit(r, 24), 4.0, -8.0), name: "thrown",
+        linear_velocity: phys.Vec3.new(to.x, to.y, 8.0), angular_velocity: phys.Vec3.new(to.z, 2.0, to.x),
+    })?
+    let m = phys.Material { density: 700.0, restitution: 0.3, tells: true }
+    let kind = r % 3
+    let _ = if kind == 0 { p.add_box(b, phys.Vec3.new(if tick < NEW_BOX_FROM { 0.2 } else { 0.25 }, 0.1, 0.15), m)? } else if kind == 1 { p.add_sphere(b, 0.15, m)? } else { p.add_capsule(b, phys.Vec3.new(-0.2, 0.0, 0.0), phys.Vec3.new(0.2, 0.0, 0.0), 0.1, m)? }
+    g.thrown[THROWN - 1] = b
+}
+
+/// The beam is part of the place, comes loose, and is put back.
+priv fn beam(g: Standin, mut p: phys.World, tick: u64) fails { phys.Refusal } {
+    let t = tick % 900
+    if t == 450 { p.set_kind(g.beam, .Dynamic)? }
+    if t == 880 {
+        p.set_kind(g.beam, .Fixed)?
+        p.set_pose(g.beam, BEAM_AT, phys.Quat {})?
+    }
+}
+
+/// What a camera, a pair of eyes and an ear would ask, of the player's head.
+priv fn ask(mut g: Standin, w: sim.World) fails { phys.Refusal } {
+    let k = w.walkers[0]
+    let (s, c) = core.maths.sin_cos(k.facing)
+    let head = k.mover.pos.add(phys.Vec3.new(0.0, 0.7, 0.0))
+    let behind = w.physics.cast_sphere(head, 0.2, phys.Vec3.new(-3.0 * s, 1.0, -3.0 * c), phys.Asking { loose: false })?
+    if behind is .Some(h) { g.answers = mix_v(mix_v(g.answers, h.point), h.normal) }
+    let there = w.physics.position(g.moving[4])?
+    let seen = w.physics.ray_to(head, there.sub(head), phys.Asking { but: g.lift })?
+    if seen is .Some(h) { g.answers = mix_v(g.answers, h.point) }
+}
+
+priv fn first_call(mut g: Standin, mut w: sim.World) fails { phys.Refusal, core.Stale } {
+    let tick = w.tick
+    w.physics.set_target(g.lift, lift_at(tick), phys.Quat {}, sim.DT)?
+    if tick % THROW_EVERY == 0 {
+        let r = w.draw()
+        throw(mut g, mut w.physics, r, tick)?
+    }
+    if tick % 45 == 0 {
+        let r = w.draw()
+        let b = g.moving[r % g.moving.len()]
+        w.physics.push(b, phys.Vec3.new(2.0, 2.0, 0.0).scale(w.physics.mass(b)? * sim.testworld.signed_unit(r, 8)))?
+    }
+    beam(g, mut w.physics, tick)?
+    // The water rises slowly over the basin's edge, and goes down evenly.
+    let basin = sim.WaterId { handle: core.Handle { index: 0, generation: 1 } }
+    if tick % 1200 == 100 { w.move_level(basin, 0.2, 500, .Smooth)? }
+    if tick % 1200 == 800 { w.move_level(basin, -1.9, 300, .Even)? }
+    // The one on the lift jumps on the way up and on the way down.
+    w.walkers[1].wants_jump = tick % 240 == 150
+    // The game changes one of its numbers: the player's speed.
+    if tick % 1500 == 0 { w.walkers[0].def.speed = if tick % 3000 == 0 { 5.0 } else { 3.5 } }
+    ask(mut g, w)?
+}
+
+priv fn standin_phase(state: u64, mut w: sim.World) -> u32 {
+    let done = std.hot.try_with_box_mut<Standin, u32>(state) { mut g =>
+        let did: Option<()> = try first_call(mut g, mut w)
+        if did is .Some(_) { 0u32 } else { STOP_PHYSICS }
+    }
+    done ?? STOP_NO_STATE
+}
+
+priv fn place_of(what: sim.What) -> u64 {
+    match what {
+        .Met => 0,
+        .MetAgain => 1,
+        .CameIn => 2,
+        .WentOut => 3,
+        .Landed => 4,
+        .Left => 5,
+        .ChangedDepth => 6,
+        .IsIn => 7,
+    }
+}
+
+priv fn standin_after(state: u64, mut w: sim.World) -> u32 {
+    let done = std.hot.try_with_box_mut<Standin, ()>(state) { mut g =>
+        for i in 0..w.events() {
+            if w.event(i) is .Some(e) {
+                let kind = place_of(e.what)
+                g.counts[kind] += 1
+                let h = mix_h(mix_h(mix_h(mix(g.told, kind), e.body.handle), e.other.handle), e.walker.handle)
+                h = mix_f(mix_f(mix_v(mix_v(h, e.point), e.normal), e.speed), e.impulse)
+                g.told = mix(h, e.was.to_u64() | (e.now.to_u64() << 32))
+            }
+        }
+    }
+    if done is .Some(_) { 0 } else { STOP_NO_STATE }
+}
+
+/// `told`, `answers`, the counts and the thrown.
+priv const STANDIN_BYTES: u64 = 16 + 8 * 8 + 8 * 8
+
+priv fn standin_pack(state: u64, mut out: std.bytes.Bytes) {
+    let _ = std.hot.try_with_box<Standin, ()>(state) { g =>
+        out.push_u64_le(g.told)
+        out.push_u64_le(g.answers)
+        for n in g.counts { out.push_u64_le(n) }
+        for b in g.thrown {
+            out.push_u32_le(b.handle.index)
+            out.push_u32_le(b.handle.generation)
+        }
+    }
+}
+
+priv fn standin_unpack(state: u64, data: [u8]) -> bool {
+    if data.len != STANDIN_BYTES { return false }
+    let done = std.hot.try_with_box_mut<Standin, ()>(state) { mut g =>
+        g.told = std.bytes.load_u64_le(data, 0)
+        g.answers = std.bytes.load_u64_le(data, 8)
+        for i in 0..KINDS { g.counts[i] = std.bytes.load_u64_le(data, 16 + 8 * i) }
+        for i in 0..THROWN { g.thrown[i] = phys.Body { handle: core.Handle { index: std.bytes.load_u32_le(data, 80 + 8 * i), generation: std.bytes.load_u32_le(data, 84 + 8 * i) } } }
+    }
+    done.is_some()
+}
+
+/// How often each kind of thing happened, in the order of `sim.What`.
+pub fn counts(game: sim.Game) -> [u64; 8] { std.hot.try_with_box<Standin, [u64; 8]>(game.state) { g => g.counts } ?? [0u64; 8] }
+
+pub fn close(game: sim.Game) { let _ = std.hot.try_box_drop<Standin>(game.state) }
+
+// ---- the tape
+
+/// Where the player is put every 500 ticks, and which way it faces: in front of the steps, the
+/// basin, the slope, the lift, the steep slope, and in the middle. It walks straight on from there
+/// for 150 ticks; then the hands do as those of `sim.testworld.tape` do.
+priv const SPOTS: [(f32, f32, f32); 6] = [(-8.0, -11.0, 0.0), (-8.0, 1.0, 0.0), (3.0, 0.0, 1.5707964), (2.0, 4.0, 0.0), (6.0, -7.0, 3.1415927), (0.0, 0.0, 0.0)]
+
+pub fn tape(player: sim.WalkerId, shapes: phys.Shapes, seed: u64, ticks: u64) -> sim.Tape fails { sim.BadTape } {
+    let out = sim.Tape.with_capacity(ticks)
+    out.made_for(shapes)
+    let s = seed
+    let left: i32 = 0
+    let hands = sim.Input {}
+    let edits: Vec<sim.Edit> = Vec.with_capacity<sim.Edit>(1)
+    for t in 0..ticks {
+        edits.clear()
+        if t % 500 == 20 {
+            let (x, z, facing) = SPOTS[t / 500 % 6]
+            edits.push(sim.Edit.PlaceWalker { walker: player, position: phys.Vec3.new(x, 0.95, z), facing: facing })
+            hands = sim.Input { move_y: 127 }
+            left = 150
+        }
+        if left == 0 {
+            left = 15 + sim.testworld.below(mut s, 76)
+            hands = sim.Input { move_x: (42 * (sim.testworld.below(mut s, 5) - 2)).to_i8(), move_y: (42 * (sim.testworld.below(mut s, 5) - 1)).to_i8(), turn: (sim.testworld.below(mut s, 13) - 6).to_i8() }
+        }
+        left -= 1
+        hands.buttons = if sim.testworld.below(mut s, 120) == 0 { sim.BUTTON_JUMP } else { 0 }
+        out.push(hands, edits)?
+    }
+    out
+}
+
+// ---- whether a tick asks for memory
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_input(mut w: sim.World, record: sim.Record) fails { phys.Refusal, core.Stale } { sim.phase_input(mut w, record)? }
+
+/// The stand-in's own code asks for nothing. What a tick does ask for is bbox3d's: bodies made and
+/// taken away, a kind changed, a push that wakes.
+@budget(max_heap_allocs: 38)
+priv fn budgeted_game(mut w: sim.World, game: sim.Game) fails { sim.GameStopped } { sim.phase_game(mut w, game)? }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_after(mut w: sim.World, game: sim.Game) fails { sim.GameStopped } { sim.phase_after(mut w, game)? }
+
+/// Two walkers over a mesh: bbox3d asks for memory in every question a mover puts to one (bbox3d#7).
+@budget(max_heap_allocs: 4)
+priv fn budgeted_walkers(mut w: sim.World) fails { phys.Refusal } { sim.move_walkers(mut w)? }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_water(mut w: sim.World) fails { phys.Refusal } { sim.phase_water(mut w)? }
+
+/// None in any tick but the one in which a thing of a new shape first appears: then the whole image
+/// is written once, to put what the shape is made of into the state's table. The step would do it.
+@budget(max_heap_allocs: 51)
+priv fn budgeted_shapes(mut w: sim.World) { w.physics.list_shapes() }
+
+@budget(max_heap_allocs: 8)
+priv fn budgeted_bbox3d(mut w: sim.World) fails { phys.Refusal } { w.physics.step(sim.DT, sim.SUB_STEPS)? }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_end(mut w: sim.World) fails { phys.Refusal } { sim.phase_end(mut w)? }
+
+/// Runs ticks up to `to` with every phase under its budget. It returns only if nothing went over; a
+/// part that does stops the program at the allocation. Each number that is not none is the least that
+/// holds in ticks 601 to 6,000 (M3, Blood 0.0.25): one less stops it.
+pub fn steady_with_sleep(mut w: sim.World, game: sim.Game, tape: sim.Tape, to: u64) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    while w.tick < to {
+        let record = tape.at(w.tick)
+        w.tick += 1
+        budgeted_input(mut w, record)?
+        budgeted_game(mut w, game)?
+        budgeted_water(mut w)?
+        budgeted_shapes(mut w)
+        budgeted_bbox3d(mut w)?
+        budgeted_walkers(mut w)?
+        budgeted_after(mut w, game)?
+        budgeted_end(mut w)?
+    }
+}

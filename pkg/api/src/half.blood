@@ -1,0 +1,165 @@
+/// The game's half of the state, as a host sees it: a box number and these entries. The host
+/// never names the type. Every entry is `(state, arg) -> u64` behind the door; text and bytes
+/// travel in `std.hot` boxes that the receiver takes.
+namespace api
+
+/// arg: a seed. Answers a new box holding a fresh state.
+pub const GAME_NEW: str = "game.new"
+/// Answers 1 when the box holds this image's state type, 0 when it holds another.
+pub const GAME_FITS: str = "game.fits"
+/// Answers one number for the whole state.
+pub const GAME_HASH: str = "game.hash"
+/// Answers how many rows the state's tables hold: what a carry-over must not lose.
+pub const GAME_ROWS: str = "game.rows"
+/// Answers a box of `Vec<str>`: the systems of a tick's first call, before physics, in order. Each is an entry by name.
+pub const GAME_SYSTEMS: str = "game.systems"
+/// The same of a tick's second call, after physics (D-145). It may be none.
+pub const GAME_AFTER: str = "game.after"
+/// Answers a box of `str`: the state as text, fields by name, for another state type to read.
+pub const GAME_WRITE: str = "game.write"
+/// arg: a box of `str`. Answers a NEW box holding a state of this image's type, mended.
+pub const GAME_READ: str = "game.read"
+/// Answers a box of `Vec<u8>`: the state packed, for a snapshot: its row count in eight
+/// bytes, then the text of `game.write` (Blood 0.0.24 has no `bind.Pack` for a
+/// struct-of-arrays table).
+pub const GAME_PACK: str = "game.pack"
+/// arg: a box of `Vec<u8>` from `game.pack`, of this image or of an older one. Makes the state
+/// in the box that one, read as a carry-over reads it: by field name, mended, every row
+/// counted. Answers 0, or `NONE` and the state as it was.
+pub const GAME_RESTORE: str = "game.restore"
+/// Drops the state and its box.
+pub const GAME_DROP: str = "game.drop"
+
+/// The entries a host calls by name whatever the game is.
+pub fn game_entries() -> Vec<str> {
+    [GAME_NEW, GAME_FITS, GAME_HASH, GAME_ROWS, GAME_SYSTEMS, GAME_AFTER, GAME_WRITE, GAME_READ, GAME_PACK, GAME_RESTORE, GAME_DROP]
+}
+
+/// What a game writes for its state so that a host can run it. Text and bytes come from
+/// `@derive(std.Json)` on the state.
+pub trait Half {
+    /// A new state, the same for the same seed.
+    fn fresh(seed: u64) -> Self
+    /// One number for everything in it.
+    fn hash(g: Self) -> u64
+    /// The rows of all its tables.
+    fn rows(g: Self) -> u64
+    /// The systems of a tick's first call, before physics, in order, by the names given to
+    /// `api.system`: they say what is to be done.
+    fn systems(g: Self) -> Vec<str>
+    /// The systems of the second call, after physics: they see what came of it (`api.World.event`).
+    fn after(g: Self) -> Vec<str> { [] }
+    /// After a state was read from text written by another state type: fill what the text
+    /// could not bring. A table column the old type did not have arrives empty, and a table is
+    /// only as long as its shortest column (`api.fill`).
+    fn mend(mut g: Self)
+}
+
+/// Makes `column` as long as `rows` with `with`: the mending step for a column a table gained.
+pub fn fill<T: std.Clone>(mut column: Vec<T>, rows: u64, with: T) {
+    while column.len() < rows { column.push(with.clone()) }
+}
+
+priv fn boxed_text(text: str) -> u64 { std.hot.box_new(text.clone()) }
+
+/// The eleven `game.*` entries for the state type `G`. A game's table calls this once.
+pub fn half<G: Half + std.Json + std.Storable>(mut t: Turn) {
+    if t.entry(GAME_NEW) { t.answer(std.hot.box_new(Half.fresh<G>(t.arg()))) }
+    if t.entry(GAME_FITS) {
+        let seen = std.hot.try_with_box<G, ()>(t.state()) { _g => () }
+        t.answer(if seen is .Some(_) { 1 } else { 0 })
+    }
+    if t.entry(GAME_HASH) { t.answer(std.hot.try_with_box<G, u64>(t.state()) { g => Half.hash<G>(g) } ?? NONE) }
+    if t.entry(GAME_ROWS) { t.answer(std.hot.try_with_box<G, u64>(t.state()) { g => Half.rows<G>(g) } ?? NONE) }
+    if t.entry(GAME_SYSTEMS) {
+        let names = std.hot.try_with_box<G, Vec<str>>(t.state()) { g => Half.systems<G>(g) }
+        t.answer(match names { .Some(n) => std.hot.box_new(n), .None => NONE })
+    }
+    if t.entry(GAME_AFTER) {
+        let names = std.hot.try_with_box<G, Vec<str>>(t.state()) { g => Half.after<G>(g) }
+        t.answer(match names { .Some(n) => std.hot.box_new(n), .None => NONE })
+    }
+    if t.entry(GAME_WRITE) {
+        let text = std.hot.try_with_box<G, str>(t.state()) { g => std.json.encode(g) }
+        t.answer(match text { .Some(s) => std.hot.box_new(s), .None => NONE })
+    }
+    if t.entry(GAME_READ) { t.answer(read<G>(t.arg())) }
+    if t.entry(GAME_PACK) {
+        let bytes = std.hot.try_with_box<G, Vec<u8>>(t.state()) { g => packed<G>(g) }
+        t.answer(match bytes { .Some(b) => std.hot.box_new(b), .None => NONE })
+    }
+    if t.entry(GAME_RESTORE) { t.answer(restore<G>(t.state(), t.arg())) }
+    if t.entry(GAME_DROP) { t.answer(if std.hot.try_box_drop<G>(t.state()) { 0 } else { NONE }) }
+}
+
+priv fn read<G: Half + std.Json + std.Storable>(text: u64) -> u64 {
+    let said = std.hot.try_box_into_inner<str>(text) ?? return NONE
+    let g: G = try { std.json.decode<G>(said)? } catch { std.json.Bad { .. } => return NONE }
+    Half.mend<G>(mut g)
+    std.hot.box_new(g)
+}
+
+/// How many bytes of a packed state say its row count.
+priv const PACK_HEAD: u64 = 8
+
+priv fn packed<G: Half + std.Json>(g: G) -> Vec<u8> {
+    let text = std.json.encode(g)
+    let out = std.bytes.Bytes.with_capacity(PACK_HEAD + text.len())
+    out.push_u64_le(Half.rows<G>(g))
+    out.push_str(text)
+    out.view_of().to_vec()
+}
+
+priv fn restore<G: Half + std.Json + std.Storable>(state: u64, packed: u64) -> u64 {
+    let bytes = std.hot.try_box_into_inner<Vec<u8>>(packed) ?? return NONE
+    if bytes.len() < PACK_HEAD { return NONE }
+    let rows = std.bytes.load_u64_le(bytes, 0)
+    let g: G = try { std.json.decode<G>(std.text.from_utf8(bytes[PACK_HEAD..bytes.len()].to_vec())?)? } catch { _ => return NONE }
+    // The bytes may be an older state type's: the same mending and the same count as a carry-over.
+    Half.mend<G>(mut g)
+    if Half.rows<G>(g) != rows { return NONE }
+    // Only now is the old state given up.
+    let old = std.hot.try_box_take<G>(state) ?? return NONE
+    let _ = old
+    if std.hot.try_box_put<G>(state, move g) is .Some(_) { NONE } else { 0 }
+}
+
+/// A system's answer when the tick can go on.
+pub const GO: u32 = 0
+/// A game's own codes for "the tick cannot go on" are below this; from here up they are a host's.
+pub const STOP_HOST: u32 = 0xFFFF_FF00
+/// A host's code: a system could not run at all. Its state or a service it asks for was not there.
+pub const STOP_NOT_RUN: u32 = 0xFFFF_FF01
+/// A host's code: a system answered a number that is no game's code.
+pub const STOP_BAD_CODE: u32 = 0xFFFF_FF02
+
+/// One system: the entry `name` runs `f` on the state. `f` may ask for any service the
+/// door provides. A system written this way never stops the tick.
+pub fn system<G: std.Storable>(mut t: Turn, name: str, f: (mut G) -> ()) {
+    system_or_stop<G>(mut t, name) { mut g =>
+        f(mut g)
+        GO
+    }
+}
+
+/// One system that may stop the tick: `f` answers `GO`, or the game's own code (1 to
+/// `STOP_HOST - 1`) for why the tick cannot go on. The host then ends the tick with that code
+/// and runs no later system.
+pub fn system_or_stop<G: std.Storable>(mut t: Turn, name: str, f: (mut G) -> u32) {
+    if t.entry(name) {
+        let done = std.hot.try_with_box_mut<G, u32>(t.state()) { mut g => f(mut g) }
+        t.answer(match done { .Some(code) => code.to_u64(), .None => NONE })
+    }
+}
+
+/// What a host makes of a system's answer: `GO`, the game's code, or a host's code.
+pub fn stop_code(answer: u64) -> u32 {
+    if answer == NONE { return STOP_NOT_RUN }
+    if answer >= STOP_HOST.to_u64() { return STOP_BAD_CODE }
+    answer.to_u32()
+}
+
+/// An entry that is neither a system nor one of the eleven: `f` answers for it.
+pub fn entry(mut t: Turn, name: str, f: (u64, u64) -> u64) {
+    if t.entry(name) { t.answer(f(t.state(), t.arg())) }
+}

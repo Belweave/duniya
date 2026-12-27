@@ -1,0 +1,137 @@
+/// From a scene to the bytes the chip is given. All of it runs on the processor and is the same every time, so it is
+/// tested without a chip; the `Gpu` service only carries these bytes out.
+namespace gfx
+
+/// More instances than this in one scene is refused, with the number.
+pub const INSTANCE_BUDGET: u64 = 4096
+/// The bytes of `Globals` and of one `Instance` in the shader.
+pub const GLOBALS_BYTES: u64 = 208
+pub const INSTANCE_BYTES: u64 = 96
+/// The sun's picture of the scene, from which shadows are read, is this many dots wide and high.
+pub const SUN_DOTS: u32 = 2048
+
+/// Why a scene cannot be drawn. `why` says it in words.
+@derive(Eq, Show)
+pub struct GpuError { pub why: str }
+
+/// The instances of one mesh, which lie together in `Packed.instances`.
+@derive(Copy, Eq, Show)
+pub struct Run { pub first: u32, pub count: u32 }
+
+/// A scene as the chip takes it.
+pub struct Packed {
+    pub size: Size
+    /// `Globals` of the shader: `GLOBALS_BYTES` bytes.
+    pub globals: Vec<u8>
+    /// `Instance` of the shader, `INSTANCE_BYTES` each, sorted by mesh and otherwise in the scene's order.
+    pub instances: Vec<u8>
+    /// By `Mesh.index()`.
+    pub runs: [Run; 4]
+    /// What the picture is cleared to: the sky's light, after exposure.
+    pub clear: Colour
+    /// Whether the sun's picture has to be drawn.
+    pub shadows: bool
+}
+
+fn push_v3(mut out: Vec<u8>, v: V3, w: f32) { for x in [v.x, v.y, v.z, w] { out.push_u32_le(x.to_bits()) } }
+fn push_colour(mut out: Vec<u8>, c: Colour, w: f32) { for x in [c.r, c.g, c.b, w] { out.push_u32_le(x.to_bits()) } }
+
+/// Which mesh draws a shape, how it is scaled, and how far its two halves are pulled apart.
+pub fn Shape.mesh(s: Shape) -> (Mesh, V3, f32) {
+    match s {
+        .Box(half) => (.Box, half, 0.0),
+        .Sphere(radius) => (.Sphere, v3(radius, radius, radius), 0.0),
+        .Capsule { radius, half_height } => (.Capsule, v3(radius, radius, radius), half_height),
+        .Ground => (.Ground, v3(1.0, 1.0, 1.0), 0.0),
+    }
+}
+
+/// The radius of the smallest ball about the instance's position that holds the shape.
+pub fn Shape.reach(s: Shape) -> f32 {
+    match s {
+        .Box(half) => half.length(),
+        .Sphere(radius) => radius,
+        .Capsule { radius, half_height } => radius + half_height,
+        .Ground => 0.0,
+    }
+}
+
+/// The sun's view of everything that throws a shadow: a square that holds the ball around all of it, seen from the sun.
+/// With it, how wide one dot of the sun's picture is in the world. `.None` if nothing throws a shadow.
+pub fn sun_view(scene: Scene) -> Option<([f32; 16], f32)> {
+    if !scene.sun.shadows || scene.sun.towards.length() == 0.0 { return .None }
+    let (low, high, any) = (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), false)
+    for it in scene.instances {
+        if it.shape is .Ground { continue }
+        let r = it.shape.reach()
+        let (a, b) = (it.position.sub(v3(r, r, r)), it.position.add(v3(r, r, r)))
+        if !any {
+            low = a
+            high = b
+            any = true
+        } else {
+            low = v3(std.f32.min(low.x, a.x), std.f32.min(low.y, a.y), std.f32.min(low.z, a.z))
+            high = v3(std.f32.max(high.x, b.x), std.f32.max(high.y, b.y), std.f32.max(high.z, b.z))
+        }
+    }
+    if !any { return .None }
+    let centre = low.add(high).scale(0.5)
+    let radius = std.f32.max(high.sub(low).length() * 0.5, 0.01)
+    let sun = scene.sun.towards.unit()
+    let eye = centre.add(sun.scale(radius * 2.0))
+    let ahead = sun.scale(-1.0)
+    // The sun may stand straight overhead, where "up" is no help in telling its picture's sides.
+    let lean = if std.f32.abs(sun.y) > 0.99 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+    let side = ahead.cross(lean).unit()
+    let up = side.cross(ahead)
+    let view: [f32; 16] = [side.x, up.x, 0.0 - ahead.x, 0.0, side.y, up.y, 0.0 - ahead.y, 0.0, side.z, up.z, 0.0 - ahead.z, 0.0, 0.0 - side.dot(eye), 0.0 - up.dot(eye), ahead.dot(eye), 1.0]
+    // From the sun's eye the ball lies between one and three radii away; what lies behind it is clamped by the shader.
+    let (near, far) = (radius * 0.5, radius * 3.5)
+    let deep = 1.0 / (far - near)
+    let flat: [f32; 16] = [1.0 / radius, 0.0, 0.0, 0.0, 0.0, 1.0 / radius, 0.0, 0.0, 0.0, 0.0, 0.0 - deep, 0.0, 0.0, 0.0, 0.0 - near * deep, 1.0]
+    .Some((m4_mul(flat, view), 2.0 * radius / SUN_DOTS.to_f32()))
+}
+
+/// The bytes of a scene for a picture of `size`. Fails if the size is nothing or the scene holds more than the budget.
+pub fn pack(scene: Scene, size: Size) -> Packed fails { GpuError } {
+    if size.width == 0 || size.height == 0 { fail GpuError { why: "a picture of ${size.width}x${size.height} has no dots" } }
+    if scene.instances.len() > INSTANCE_BUDGET { fail GpuError { why: "${scene.instances.len()} instances is over the budget of $INSTANCE_BUDGET" } }
+    let lens = scene.camera.lens(size)
+    let sun = sun_view(scene)
+    let globals: Vec<u8> = Vec.with_capacity(GLOBALS_BYTES)
+    for x in lens.view_proj() { globals.push_u32_le(x.to_bits()) }
+    let (sun_vp, sun_dot): ([f32; 16], f32) = match sun { .Some(found) => found, .None => ([0.0; 16], 0.0) }
+    for x in sun_vp { globals.push_u32_le(x.to_bits()) }
+    push_v3(mut globals, lens.eye, scene.camera.exposure)
+    push_v3(mut globals, scene.sun.towards.unit(), if sun is .Some(_) { 1.0 } else { 0.0 })
+    push_colour(mut globals, scene.sun.colour, sun_dot)
+    push_colour(mut globals, scene.ambient, 0.0)
+    push_colour(mut globals, scene.sky, 0.0)
+
+    let instances: Vec<u8> = Vec.with_capacity(scene.instances.len() * INSTANCE_BYTES)
+    let runs: [Run; 4] = [Run { first: 0, count: 0 }; 4]
+    for mesh in [Mesh.Box, Mesh.Sphere, Mesh.Capsule, Mesh.Ground] {
+        let first = (instances.len() / INSTANCE_BYTES).to_u32()
+        for it in scene.instances {
+            let (drawn_with, dims, apart) = it.shape.mesh()
+            if drawn_with != mesh { continue }
+            if mesh is .Ground {
+                // The square that is drawn lies under the camera and reaches as far as the camera sees; its squares
+                // are counted from the instance's own position, so it stays put when the camera moves.
+                let facing = it.rotation.turn(v3(0.0, 1.0, 0.0))
+                let below = lens.eye.sub(facing.scale(lens.eye.sub(it.position).dot(facing)))
+                push_v3(mut instances, below, 0.0)
+                for x in [it.rotation.x, it.rotation.y, it.rotation.z, it.rotation.w, lens.far, 1.0, lens.far, 0.0] { instances.push_u32_le(x.to_bits()) }
+                push_colour(mut instances, it.colour, 1.0)
+            } else {
+                push_v3(mut instances, it.position, 0.0)
+                for x in [it.rotation.x, it.rotation.y, it.rotation.z, it.rotation.w, dims.x, dims.y, dims.z, apart] { instances.push_u32_le(x.to_bits()) }
+                push_colour(mut instances, it.colour, 0.0)
+            }
+            push_v3(mut instances, it.position, 0.0)
+            for x in [it.id, 0u32, 0, 0] { instances.push_u32_le(x) }
+        }
+        runs[mesh.index()] = Run { first, count: (instances.len() / INSTANCE_BYTES).to_u32() - first }
+    }
+    Packed { size, globals, instances, runs, clear: scene.sky.scale(scene.camera.exposure), shadows: sun is .Some(_) }
+}

@@ -1,0 +1,62 @@
+#!/bin/sh
+# TEST BOX: the grey room. With no word it builds the room and OPENS A WINDOW to walk about in (gamepad, or keyboard and
+# mouse); Escape ends it. No sound. The other forms open no window.
+#
+#   walk.sh                                    play. What you did is written to pkg/walk/out/session.tape and .log
+#   walk.sh --replay [FILE.tape] [--shots T,T]  play a tape again and hold every tick against its .log (the last session's
+#                                              unless named); --shots draws those ticks into pkg/walk/out/replay-T.png
+#   walk.sh --script FILE [--name N] [--shots T,T] [--swap K:DIR]
+#                                              the pad does what FILE says; writes out/N.tape, .log and out/N-T.png
+#        with either: --body capsule  the capsule of the world is drawn and not the figure that follows it
+#                     --view side|other|front --sheet FROM:EVERY:N   pictures beside one another, out/N-VIEW.png
+#                     --from X,Z,YAW  the walker begins there: give the same to --replay
+#   walk.sh --clean                            remove out/ and the build stores of the game half
+#
+# While the window is open, change a number in pkg/walk/game/src/game.blood and save: the new code runs some seconds later
+# and you stay where you are. This terminal says so, or says why not.
+#
+# Exit: 0 done, every tick as written, the camera out of every wall; 1 not so; 2 not built, or a wrong word; 3 a session that was
+# made in another room, which is not played.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+tmp=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+# Outside the checkout: Blood takes every .blood file under a member's folder for that member's.
+scratch=$tmp/duniya-walk-$(printf '%s' "$root" | cksum | cut -d' ' -f1)
+out=$root/pkg/walk/out
+PATH=$HOME/.blood/bin:$PATH
+export PATH
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+what=play; file=""; name=""; shots=""; swap=""; more=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --replay) what=replay; name=${name:-replay}; case "${2:-}" in ''|--*) ;; *) file=$2; shift ;; esac; shift ;;
+        --script) what=script; file=${2:-}; [ -n "$file" ] || usage; name=${name:-script}; shift 2 ;;
+        --name) name=${2:-}; [ -n "$name" ] || usage; shift 2 ;;
+        --shots) shots=${2:-}; [ -n "$shots" ] || usage; shift 2 ;;
+        --swap) swap=${2:-}; [ -n "$swap" ] || usage; shift 2 ;;
+        --body|--view|--sheet|--from) [ -n "${2:-}" ] || usage; more="$more ${1#--}=$2"; shift 2 ;;
+        --clean)
+            for o in "$HOME"/.cache/blood/v1/ws/*/origin; do
+                [ -f "$o" ] && grep -q "\"physical_path\":\"$scratch/" "$o" && rm -rf "$(dirname "$o")"
+            done
+            rm -rf "$scratch" "$out"; echo "cleaned: $scratch, pkg/walk/out and the game half's build stores"; exit 0 ;;
+        *) usage ;;
+    esac
+done
+[ "$what" = replay ] && file=${file:-$out/session.tape}
+mkdir -p "$out/kept" "$scratch"
+cd "$root" || exit 2
+if ! blood build --release --export-rt walk.main.main -o "$out/walk" > "$out/build.log" 2>&1; then
+    cat "$out/build.log" >&2; echo "walk REFUSED: it was not built: see pkg/walk/out/build.log"; exit 2
+fi
+toolchain=$(sed -n 's/^ *toolchain: *"\([^"]*\)".*/\1/p' workspace.blood)
+set -- "root=$root" "out=$out" "scratch=$scratch" "toolchain=$toolchain"
+[ "$what" = replay ] && set -- "$@" "play=$file"
+[ "$what" = script ] && set -- "$@" "script=$file"
+[ -n "$name" ] && set -- "$@" "name=$name"
+[ -n "$shots" ] && set -- "$@" "shots=$shots"
+[ -n "$swap" ] && set -- "$@" "swap=$swap"
+# shellcheck disable=SC2086  # none of these words holds a space
+exec "$out/walk" "$@" $more

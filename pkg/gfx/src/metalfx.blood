@@ -1,0 +1,154 @@
+/// Apple's temporal upscale, MetalFX. bgpu has no word for it, so the Metal objects behind
+/// bgpu's textures and queue are handed to the framework by Objective-C messages sent from here. The framework is the
+/// system's, loaded by its path while the program runs: nothing is linked. On any other system `Scaler.new` fails with
+/// the reason, and the frame is enlarged by a plain filter.
+namespace gfx
+
+/// `dlopen`, `dlsym`, and the shapes of `objc_msgSend` that MetalFX needs, each called through its address.
+pub shareable extern service Fx {
+    @target(os: "macos") fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn dlsym(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn look_up(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect fn call(fp: u64) -> u64
+    @indirect fn drop_one(fp: u64, x: u64)
+    @indirect fn to_u(fp: u64, to: u64, selector: u64) -> u64
+    @indirect fn to_d(fp: u64, to: u64, selector: u64) -> f64
+    @indirect fn u_to_u(fp: u64, to: u64, selector: u64, a: u64) -> u64
+    @indirect fn u_to_b(fp: u64, to: u64, selector: u64, a: u64) -> bool
+    @indirect fn put_u(fp: u64, to: u64, selector: u64, a: u64)
+    @indirect fn put_b(fp: u64, to: u64, selector: u64, a: bool)
+    @indirect fn put_f(fp: u64, to: u64, selector: u64, a: f32)
+}
+
+const RTLD_NOW: i32 = 2
+/// Looks in everything that is loaded.
+const RTLD_DEFAULT: i64 = -2
+
+/// What the upscale reads and writes. All but `output` are as large as the picture that is reckoned.
+@derive(Copy)
+struct Upscaled { colour: bgpu.Texture, depth: bgpu.Texture, motion: bgpu.Texture, loose: bgpu.Texture, output: bgpu.Texture }
+
+@derive(Copy)
+struct Scaler {
+    send: u64
+    register: u64
+    release: u64
+    pool_push: u64
+    pool_pop: u64
+    queue: u64
+    scaler: u64
+    /// The five messages a frame sends, looked up once.
+    says: [u64; 5]
+}
+
+fn Scaler.sel(s: Scaler, name: std.ffi.CStr) -> u64 needs { Fx } { Fx.look_up(s.register, name) }
+
+fn raw_of(d: bgpu.Device, t: bgpu.Texture, what: str) -> u64 needs { std.Unsafe } fails { GpuError } {
+    match d.texture_as_hal(t) {
+        .Some(h) => bgpu_hal.metal.raw_texture(h).raw,
+        .None => fail GpuError { why: "bgpu has no Metal texture behind the $what picture" },
+    }
+}
+
+/// Makes the scaler from `inner` to `output` and gives it its textures. Each step that can stop says which.
+fn Scaler.new(d: bgpu.Device, metal: bool, inner: Size, output: Size, t: Upscaled) -> Scaler needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    if !metal || !(std.os.target() is std.os.Os.MacOs) { fail GpuError { why: "MetalFX is only on Metal" } }
+    if Fx.dlopen(c"/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_NOW) == 0 { fail GpuError { why: "this system has no MetalFX.framework" } }
+    let s = Scaler {
+        send: Fx.dlsym(RTLD_DEFAULT, c"objc_msgSend"), register: Fx.dlsym(RTLD_DEFAULT, c"sel_registerName"), release: Fx.dlsym(RTLD_DEFAULT, c"objc_release")
+        pool_push: Fx.dlsym(RTLD_DEFAULT, c"objc_autoreleasePoolPush"), pool_pop: Fx.dlsym(RTLD_DEFAULT, c"objc_autoreleasePoolPop"), queue: 0, scaler: 0, says: [0; 5],
+    }
+    let get_class = Fx.dlsym(RTLD_DEFAULT, c"objc_getClass")
+    if s.send == 0 || s.register == 0 || s.release == 0 || s.pool_push == 0 || s.pool_pop == 0 || get_class == 0 { fail GpuError { why: "the Objective-C runtime's functions were not found" } }
+    let class = Fx.look_up(get_class, c"MTLFXTemporalScalerDescriptor")
+    if class == 0 { fail GpuError { why: "MetalFX has no MTLFXTemporalScalerDescriptor here" } }
+    let (device, queue) = d.with_hal(|mut x: bgpu_core.Locked| -> (u64, u64) { (bgpu_hal.metal.raw_device(x.gear[0].hal).raw, bgpu_hal.metal.raw_queue(x.gear[0].queue).raw) })
+    if device == 0 || queue == 0 { fail GpuError { why: "bgpu gave no MTLDevice or MTLCommandQueue" } }
+    s.queue = queue
+    if !Fx.u_to_b(s.send, class, s.sel(c"supportsDevice:"), device) { fail GpuError { why: "MetalFX does not support this chip" } }
+
+    let colour = raw_of(d, t.colour, "light")?
+    let depth = raw_of(d, t.depth, "depth")?
+    let motion = raw_of(d, t.motion, "motion")?
+    let loose = raw_of(d, t.loose, "loose")?
+    let output_raw = raw_of(d, t.output, "enlarged")?
+    let format = s.sel(c"pixelFormat")
+
+    let pool = Fx.call(s.pool_push)
+    let desc = Fx.to_u(s.send, class, s.sel(c"new"))
+    Fx.put_u(s.send, desc, s.sel(c"setColorTextureFormat:"), Fx.to_u(s.send, colour, format))
+    Fx.put_u(s.send, desc, s.sel(c"setDepthTextureFormat:"), Fx.to_u(s.send, depth, format))
+    Fx.put_u(s.send, desc, s.sel(c"setMotionTextureFormat:"), Fx.to_u(s.send, motion, format))
+    Fx.put_u(s.send, desc, s.sel(c"setOutputTextureFormat:"), Fx.to_u(s.send, output_raw, format))
+    Fx.put_u(s.send, desc, s.sel(c"setInputWidth:"), inner.width.to_u64())
+    Fx.put_u(s.send, desc, s.sel(c"setInputHeight:"), inner.height.to_u64())
+    Fx.put_u(s.send, desc, s.sel(c"setOutputWidth:"), output.width.to_u64())
+    Fx.put_u(s.send, desc, s.sel(c"setOutputHeight:"), output.height.to_u64())
+    // No exposure is given, so MetalFX reckons its own.
+    Fx.put_b(s.send, desc, s.sel(c"setAutoExposureEnabled:"), true)
+    // Where particles and clear things are, the history is trusted less. macOS has had the word for it since 14.4.
+    let masked = Fx.u_to_b(s.send, desc, s.sel(c"respondsToSelector:"), s.sel(c"setReactiveMaskTextureEnabled:"))
+    if masked {
+        Fx.put_b(s.send, desc, s.sel(c"setReactiveMaskTextureEnabled:"), true)
+        Fx.put_u(s.send, desc, s.sel(c"setReactiveMaskTextureFormat:"), Fx.to_u(s.send, loose, format))
+    }
+    s.scaler = Fx.u_to_u(s.send, desc, s.sel(c"newTemporalScalerWithDevice:"), device)
+    Fx.drop_one(s.release, desc)
+    Fx.drop_one(s.pool_pop, pool)
+    if s.scaler == 0 { fail GpuError { why: "MetalFX made no scaler for ${inner.width}x${inner.height} to ${output.width}x${output.height}" } }
+
+    // What it asks of each texture, against what bgpu made.
+    let usage = s.sel(c"usage")
+    let names: [str; 4] = ["light", "depth", "motion", "enlarged"]
+    let asks: [std.ffi.CStr; 4] = [c"colorTextureUsage", c"depthTextureUsage", c"motionTextureUsage", c"outputTextureUsage"]
+    let raws: [u64; 4] = [colour, depth, motion, output_raw]
+    for i in 0..4 {
+        let asked = Fx.to_u(s.send, s.scaler, s.sel(asks[i]))
+        let has = Fx.to_u(s.send, raws[i], usage)
+        if has & asked != asked {
+            Fx.drop_one(s.release, s.scaler)
+            fail GpuError { why: "MetalFX asks usage $asked of the ${names[i]} picture and it has $has" }
+        }
+    }
+    Fx.put_u(s.send, s.scaler, s.sel(c"setColorTexture:"), colour)
+    Fx.put_u(s.send, s.scaler, s.sel(c"setDepthTexture:"), depth)
+    Fx.put_u(s.send, s.scaler, s.sel(c"setMotionTexture:"), motion)
+    Fx.put_u(s.send, s.scaler, s.sel(c"setOutputTexture:"), output_raw)
+    if masked { Fx.put_u(s.send, s.scaler, s.sel(c"setReactiveMaskTexture:"), loose) }
+    Fx.put_u(s.send, s.scaler, s.sel(c"setInputContentWidth:"), inner.width.to_u64())
+    Fx.put_u(s.send, s.scaler, s.sel(c"setInputContentHeight:"), inner.height.to_u64())
+    // Motion is held as parts of the picture; MetalFX wants dots.
+    Fx.put_f(s.send, s.scaler, s.sel(c"setMotionVectorScaleX:"), inner.width.to_f32())
+    Fx.put_f(s.send, s.scaler, s.sel(c"setMotionVectorScaleY:"), inner.height.to_f32())
+    Fx.put_b(s.send, s.scaler, s.sel(c"setDepthReversed:"), true)
+    s.says = [s.sel(c"setReset:"), s.sel(c"setJitterOffsetX:"), s.sel(c"setJitterOffsetY:"), s.sel(c"commandBuffer"), s.sel(c"encodeToCommandBuffer:")]
+    // bgpu did not write this texture and must not fill it with zeros before the tone map reads it.
+    d.mark_externally_initialized(t.output)
+    s
+}
+
+/// Puts the upscale in a command buffer of its own on bgpu's queue: what bgpu submitted before runs before it, and what
+/// it submits after runs after. `jitter` is where in its dot the frame looked. With `wait` it is waited for, and the
+/// milliseconds the chip spent on it come back.
+fn Scaler.encode(s: Scaler, jitter: [f32; 2], forget: bool, wait: bool) -> f32 needs { Fx } fails { GpuError } {
+    let pool = Fx.call(s.pool_push)
+    let buffer = Fx.to_u(s.send, s.queue, s.says[3])
+    Fx.put_b(s.send, s.scaler, s.says[0], forget)
+    Fx.put_f(s.send, s.scaler, s.says[1], 0.0 - jitter[0])
+    Fx.put_f(s.send, s.scaler, s.says[2], 0.0 - jitter[1])
+    Fx.put_u(s.send, s.scaler, s.says[4], buffer)
+    let _ = Fx.to_u(s.send, buffer, s.sel(c"commit"))
+    let took: f32 = -1.0
+    let status: u64 = 4
+    if wait {
+        let _ = Fx.to_u(s.send, buffer, s.sel(c"waitUntilCompleted"))
+        status = Fx.to_u(s.send, buffer, s.sel(c"status"))
+        took = ((Fx.to_d(s.send, buffer, s.sel(c"GPUEndTime")) - Fx.to_d(s.send, buffer, s.sel(c"GPUStartTime"))) * 1000.0).to_f32()
+    }
+    // The queue holds the buffer until the chip is done with it.
+    Fx.drop_one(s.pool_pop, pool)
+    if status != 4 { fail GpuError { why: "the chip gave up the frame with the upscale (MTLCommandBufferStatus $status)" } }
+    took
+}
+
+fn Scaler.close(s: Scaler) needs { Fx } { Fx.drop_one(s.release, s.scaler) }

@@ -1,0 +1,523 @@
+/// The derivers, and the few functions derived code calls. Derived code is kept to calls of
+/// these, so that what a command does at run time is written here, in plain Blood, once.
+namespace cmd.internal
+
+// ---- called by derived code
+
+pub fn choice_of(names: Vec<str>) -> cmd.Kind { cmd.Kind.Choice { names: names.clone() } }
+
+/// The text of a value, or the empty text for a value that is not text. No choice is spelled
+/// with the empty text, so a non-text value matches none.
+pub fn text_of(v: cmd.Value) -> str {
+    match v { .Text { value } => value.clone(), _ => "" }
+}
+
+pub fn text_value(text: str) -> cmd.Value { cmd.Value.Text { value: text.clone() } }
+
+pub fn field<T: cmd.Arg>(
+    name: str, doc: str, unit: str, positional: bool, has_default: bool, refined: str, rule: str, least: u64, most: u64,
+) -> cmd.Field {
+    let kind = cmd.Arg.kind<T>()
+    // An `Option` is `.None` and a list is empty when the caller says nothing; a list that
+    // must hold at least one item cannot be left out.
+    let required = !has_default && !(kind is .Maybe { .. }) && !(kind is .Many { .. } && least == 0)
+    cmd.Field {
+        name: name.clone(), doc: doc.clone(), unit: unit.clone(), kind,
+        positional, required, refined: refined.clone(), rule: rule.clone(), least, most,
+    }
+}
+
+/// The name and grammar of a written type, found under `Option` and `Vec`.
+priv fn written_in(kind: cmd.Kind) -> Option<(str, str)> {
+    match kind {
+        .Written { name, grammar } => .Some((name.clone(), grammar.clone())),
+        .Maybe { inner } | .Many { inner } => written_in(inner),
+        _ => .None,
+    }
+}
+
+/// The value held under `name`, as a `T`. An absent value reads as `.None` for an `Option`.
+pub fn take<T: cmd.Arg>(bag: cmd.Bag, name: str) -> T fails { cmd.Refusal } {
+    let v = bag.get(name) ?? cmd.Value.Null
+    let .Some(x) = cmd.Arg.from_value<T>(v) else {
+        if v is .Null {
+            fail cmd.refusal(.MissingArgument, "$name was not given and has no default", "")
+        }
+        // A text that its own type did not take: the type's one grammar says why.
+        if written_in(cmd.Arg.kind<T>()) is .Some(w) {
+            fail cmd.refusal(.BadText, "$name is ${v.to_text()}, which does not read as ${w.0}: write ${w.1}", "")
+        }
+        fail cmd.refusal(.WrongType, "$name does not hold ${v.to_json()}", "")
+    }
+    x
+}
+
+pub fn put<T: cmd.Arg>(move bag: cmd.Bag, name: str, x: T) -> cmd.Bag {
+    bag.set(name, cmd.Arg.to_value<T>(x))
+    bag
+}
+
+/// The refusal for a value that breaks its refined type's rule, in the rule's own words.
+pub fn broke_rule<T: cmd.Arg>(name: str, refined: str, rule: str, x: T) -> cmd.Refusal {
+    let limits = rule.replace("self", name)
+    cmd.refusal(.OutOfRange, "$name is ${cmd.Arg.to_value<T>(x).to_text()}; $refined needs $limits", "")
+}
+
+pub fn header(
+    name: str, does: str, area: cmd.Area, undo: cmd.Undo, when: str, when_not: str,
+    next: str, takes: str, example: str, errors: str,
+) -> cmd.Header {
+    cmd.Header {
+        name: name.clone(), does: does.clone(), area, undo, when: when.clone(), when_not: when_not.clone(),
+        next: next.clone(), takes: takes.clone(), example: example.clone(), errors: errors.clone(),
+    }
+}
+
+// ---- compile time
+
+/// `ColourGraded` and `tape_record` are spelled `colour-graded` and `tape-record`.
+pub fn spell(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 65 && c <= 90 {
+            if i > 0 { out.push_byte(45) }
+            out.push_byte(c + 32)
+        } else if c == 95 {
+            out.push_byte(45)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Deriver for `@derive(cmd.Arg)` on an enum without fields.
+pub fn derive_arg(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let std.meta.DefShape.Enum { variants, .. } = info.shape else {
+            fail std.meta.Refused { field: "", reason: "only an enum without fields derives cmd.Arg; a struct of arguments derives cmd.Command" }
+        }
+        if variants.len() == 0 {
+            fail std.meta.Refused { field: "", reason: "an enum with no variants has no value to choose" }
+        }
+        let b = std.meta.builder(s)
+        let choice_of = std.meta.declared_use(s, "cmd.internal.choice_of")?
+        let text_of = std.meta.declared_use(s, "cmd.internal.text_of")?
+        let text_value = std.meta.declared_use(s, "cmd.internal.text_value")?
+        let names: Vec<std.meta.ListItem> = []
+        let from_arms: Vec<std.meta.MatchArm> = []
+        let to_arms: Vec<std.meta.MatchArm> = []
+        for v in variants {
+            if v.fields.len() != 0 {
+                fail std.meta.Refused { field: v.name.clone(), reason: "a cmd.Arg variant takes no fields" }
+            }
+            let spelled = spell(v.name)
+            names.push(std.meta.ListItem.Value { expr: std.meta.str_lit(mut b, spelled) })
+            let unit = std.meta.enum_unit(mut b, s.target, v.name)
+            let pat = std.meta.str_pat(mut b, spelled)
+            from_arms.push(std.meta.arm(mut b, pat, quote { std.Option.Some { value: $unit } }))
+            let vpat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: s.target, variant: v.name.clone(), fields: [] })
+            let lit = std.meta.str_lit(mut b, spelled)
+            to_arms.push(std.meta.arm(mut b, vpat, quote { $text_value($lit) }))
+        }
+        let list = std.meta.push_expr(mut b, std.meta.ExprNode.List { items: names, clause: .None })
+        let kind_body = quote { $choice_of($list) }
+        let v0 = std.meta.param(mut b, 0)
+        let from_body = quote { match $text_of($v0) { ..$from_arms, _ => std.Option.None } }
+        let x0 = std.meta.param(mut b, 0)
+        let to_body = quote { match $x0 { ..$to_arms } }
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "kind", overflow: .Default, body: kind_body },
+            std.meta.ImplFn { name: "from_value", overflow: .Default, body: from_body },
+            std.meta.ImplFn { name: "to_value", overflow: .Default, body: to_body },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// What `@cmd.Command(...)` accepts: the first group on the struct, the second on a field.
+pub struct CommandAttrs {
+    name: str = "",
+    area: cmd.Area = .Know,
+    undo: cmd.Undo = .NotNeeded,
+    when: str = "",
+    when_not: str = "",
+    next: str = "",
+    takes: str = "guess",
+    example: str = "",
+    errors: str = "",
+
+    unit: str = "",
+    positional: bool = false,
+    least: i64 = 0,
+    most: i64 = 0,
+}
+
+priv fn is_field_key(key: str) -> bool { key == "unit" || key == "positional" || key == "least" || key == "most" }
+
+priv fn call(mut b: std.meta.Builder, f: std.meta.Def, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.Expr>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: f, type_args: type_args.clone(), has_member: false, member: "",
+        args: [std.meta.read_arg(a) for a in args],
+    })
+}
+
+priv fn must(attrs: Vec<std.meta.AttrArg>, key: str, target: str) -> str fails { std.meta.Refused } {
+    let text = std.meta.attr_str(attrs, key, "")?
+    if text.trim().is_empty() {
+        fail std.meta.Refused { field: target.clone(), reason: "a command says `$key` in its @cmd.Command(...): a command nobody described is not a command" }
+    }
+    text
+}
+
+/// What is wrong with the form of an `errors:` text, if anything: every part between `;` is
+/// `code: meaning` or `code (retry): meaning`, the code in a-z, 0-9 and `_`. A meaning that
+/// itself holds a `;` would be cut there, so its second half is caught here, at compile time.
+priv fn errors_fault(text: str) -> Option<str> {
+    for part in text.split(";") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let colon = p.find(":") ?? p.len()
+        let head: str = p[0..colon].trim()
+        let code: str = if head.ends_with("(retry)") { head[0..head.len() - 7].trim() } else { head.clone() }
+        let plain = !code.is_empty()
+        for i in 0..code.len() {
+            let c = code.byte(i)
+            if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { plain = false }
+        }
+        let meant = colon < p.len() && !p[colon + 1..p.len()].trim().is_empty()
+        if !plain || !meant {
+            return .Some("in `errors`, `$p` is not `code: meaning`; codes are separated by `;`, so a meaning cannot hold one")
+        }
+    }
+    .None
+}
+
+/// Deriver for `@derive(cmd.Command)` on a struct.
+pub fn derive_command(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let info = std.meta.def_info(s, s.target)
+        let std.meta.DefShape.Struct { fields, .. } = info.shape else {
+            fail std.meta.Refused { field: "", reason: "cmd.Command is derived on the struct of a command's arguments; an enum of choices derives cmd.Arg, the function derives cmd.Run" }
+        }
+        let b = std.meta.builder(s)
+
+        // header(): the struct's name, its doc comment and its @cmd.Command(...)
+        let attrs = std.meta.def_attrs(s, s.target)
+        for a in attrs {
+            if is_field_key(a.key) {
+                fail std.meta.Refused { field: info.name.clone(), reason: "`${a.key}` belongs on a field, not on the command" }
+            }
+        }
+        if info.doc.trim().is_empty() {
+            fail std.meta.Refused { field: info.name.clone(), reason: "a command has a doc comment saying what it does" }
+        }
+        let .Some(area) = std.meta.attr_variant(attrs, "area")? else {
+            fail std.meta.Refused { field: info.name.clone(), reason: "a command says its `area` in its @cmd.Command(...)" }
+        }
+        let undo = std.meta.attr_variant(attrs, "undo")? ?? "NotNeeded"
+        let named = std.meta.attr_str(attrs, "name", "")?
+        let name = if named.is_empty() { spell(info.name) } else { named }
+        let when = must(attrs, "when", info.name)?
+        let when_not = must(attrs, "when_not", info.name)?
+        let example = must(attrs, "example", info.name)?
+        if !(example == name || example.starts_with("$name ")) {
+            fail std.meta.Refused { field: info.name.clone(), reason: "the example is a command line that starts with the command's name, `$name`" }
+        }
+        if errors_fault(std.meta.attr_str(attrs, "errors", "")?) is .Some(reason) {
+            fail std.meta.Refused { field: info.name.clone(), reason }
+        }
+        let area_def = std.meta.declared_use(s, "cmd.Area")?
+        let undo_def = std.meta.declared_use(s, "cmd.Undo")?
+        let header_fn = std.meta.declared_use(s, "cmd.internal.header")?
+        let header_args: Vec<std.meta.Expr> = [
+            std.meta.str_lit(mut b, name),
+            std.meta.str_lit(mut b, info.doc.trim()),
+            std.meta.enum_unit(mut b, area_def, area),
+            std.meta.enum_unit(mut b, undo_def, undo),
+            std.meta.str_lit(mut b, when),
+            std.meta.str_lit(mut b, when_not),
+            std.meta.str_lit(mut b, std.meta.attr_str(attrs, "next", "")?),
+            std.meta.str_lit(mut b, std.meta.attr_str(attrs, "takes", "guess")?),
+            std.meta.str_lit(mut b, example),
+            std.meta.str_lit(mut b, std.meta.attr_str(attrs, "errors", "")?),
+        ]
+        let header_body = call(mut b, header_fn, [], header_args)
+
+        let field_fn = std.meta.declared_use(s, "cmd.internal.field")?
+        let put_fn = std.meta.declared_use(s, "cmd.internal.put")?
+        let take_fn = std.meta.declared_use(s, "cmd.internal.take")?
+        let broke_fn = std.meta.declared_use(s, "cmd.internal.broke_rule")?
+        let has_fn = std.meta.declared_use(s, "cmd.Bag.has")?
+        let new_fn = std.meta.declared_use(s, "cmd.Bag.new")?
+
+        let specs: Vec<std.meta.ListItem> = []
+        let inits: Vec<std.meta.FieldInit> = []
+        let steps: Vec<std.meta.Step> = []
+        let given = call(mut b, new_fn, [], [])
+        for f in fields {
+            for a in f.attrs {
+                if !is_field_key(a.key) {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "`${a.key}` belongs on the command, not on a field" }
+                }
+            }
+            let unit = std.meta.attr_str(f.attrs, "unit", "")?
+            let positional = std.meta.attr_bool(f.attrs, "positional")?
+            let least = std.meta.attr_int(f.attrs, "least", 0)?
+            let most = std.meta.attr_int(f.attrs, "most", 0)?
+            if least < 0 || most < 0 {
+                fail std.meta.Refused { field: f.name.clone(), reason: "`least` and `most` count items and cannot be negative" }
+            }
+            // A refined field is read and shown as its base type; its rule is held by the
+            // predicate Blood derives from the rule itself.
+            let base = match f.refined {
+                .Some(r) => r.base,
+                .None => f.ty,
+            }
+            let refined_name = match f.refined {
+                .Some(r) => r.name.clone(),
+                .None => "",
+            }
+            let rule = match f.refined {
+                .Some(r) => r.rule.clone(),
+                .None => "",
+            }
+            if f.refined is .Some(_) && rule.is_empty() {
+                fail std.meta.Refused { field: f.name.clone(), reason: "the refined type's rule has no source text to show" }
+            }
+            let name_lit = std.meta.str_lit(mut b, f.name)
+
+            // fields()
+            let doc_lit = std.meta.str_lit(mut b, f.doc)
+            let unit_lit = std.meta.str_lit(mut b, unit)
+            let positional_lit = std.meta.bool_lit(mut b, positional)
+            let has_default = std.meta.bool_lit(mut b, !(f.default is .Required))
+            let refined_lit = std.meta.str_lit(mut b, refined_name)
+            let rule_lit = std.meta.str_lit(mut b, rule)
+            let least_lit = std.meta.u64_lit(mut b, least.to_u64())
+            let most_lit = std.meta.u64_lit(mut b, most.to_u64())
+            let spec = call(mut b, field_fn, [base], [name_lit, doc_lit, unit_lit, positional_lit, has_default, refined_lit, rule_lit, least_lit, most_lit])
+            specs.push(std.meta.ListItem.Value { expr: spec })
+
+            // decode(): the value this field takes from the bag
+            let bag = std.meta.param(mut b, 0)
+            let taken = call(mut b, take_fn, [base], [bag, name_lit])
+            let read = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: taken })
+            let value = match f.refined {
+                .Some(r) => {
+                    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, f.ty) else {
+                        fail std.meta.Refused { field: f.name.clone(), reason: "a refined field's type must be a named type" }
+                    }
+                    let raw = "raw_${f.name}"
+                    let raw_here = std.meta.local(mut b, raw)
+                    let refusal = call(mut b, broke_fn, [base], [name_lit, refined_lit, rule_lit, raw_here])
+                    let broke = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: refusal })
+                    std.meta.refine_guard(mut b, raw, def, r, read, broke)
+                },
+                .None => read,
+            }
+            if f.default is .Required {
+                inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+            } else {
+                // A field with a default keeps it unless the caller gave a value.
+                let bag_again = std.meta.param(mut b, 0)
+                let given_it = call(mut b, has_fn, [], [bag_again, name_lit])
+                let out = std.meta.local(mut b, "out")
+                let place = std.meta.field_expr(mut b, out, f.name)
+                let assign = std.meta.push_expr(mut b, std.meta.ExprNode.Assign { place, value })
+                let nothing = std.meta.unit(mut b)
+                steps.push(std.meta.Step.Do { expr: std.meta.if_expr(mut b, given_it, assign, nothing) })
+            }
+
+            // given()
+            let a = std.meta.param(mut b, 0)
+            let held = std.meta.field_expr(mut b, a, f.name)
+            given = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: put_fn, type_args: [base], has_member: false, member: "",
+                args: [std.meta.CallArg { convention: .Move, value: given }, std.meta.read_arg(name_lit), std.meta.read_arg(held)],
+            })
+        }
+        let fields_body = std.meta.push_expr(mut b, std.meta.ExprNode.List { items: specs, clause: .None })
+        let record = std.meta.quote_record(mut b, s.target, inits)
+        let self_ty = std.meta.named_ty(mut b, s.target)
+        let out_tail = std.meta.local(mut b, "out")
+        let after = std.meta.seq(mut b, steps, out_tail)
+        let decode_body = std.meta.let_expr(mut b, "out", self_ty, record, after)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "header", overflow: .Default, body: header_body },
+            std.meta.ImplFn { name: "fields", overflow: .Default, body: fields_body },
+            std.meta.ImplFn { name: "decode", overflow: .Default, body: decode_body },
+            std.meta.ImplFn { name: "given", overflow: .Default, body: given },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// What both function-level derivers read from a command's function.
+priv struct Function {
+    /// The command's struct.
+    args: std.meta.Ty,
+    /// How the function takes it.
+    convention: std.meta.Convention,
+    /// `R`, when the function returns `cmd.Did<R>`.
+    answer: Option<std.meta.Ty>,
+    fails: bool,
+    /// The `needs` row as a list of full names.
+    needs: std.meta.Expr,
+}
+
+priv fn read_function(s: std.meta.Schema, mut b: std.meta.Builder, derive: str) -> Function fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Fn { sig, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "$derive is derived on the function that runs a command; the struct of its arguments derives cmd.Command" }
+    }
+    let refusal_def = std.meta.declared_use(s, "cmd.Refusal")?
+    let done_def = std.meta.declared_use(s, "cmd.Done")?
+    if sig.params.len() != 1 {
+        fail std.meta.Refused { field: sig.name.clone(), reason: "a command's function takes one parameter: the command's struct" }
+    }
+    let p = sig.params[0]
+    if p.convention is .Inout {
+        fail std.meta.Refused { field: p.name.clone(), reason: "a command reads or takes its arguments; it does not change them" }
+    }
+    // `cmd.Done`, or `cmd.Did<R>` for a command whose answer has a type.
+    let answer: Option<std.meta.Ty> = match std.meta.ty_node(s, sig.return_type) {
+        .Named { def, args } => {
+            if def.id == done_def.id {
+                .None
+            } else if std.meta.is_instance(s, sig.return_type, "cmd.Did", 1) && args.len() == 1 {
+                .Some(args[0])
+            } else {
+                fail std.meta.Refused { field: sig.name.clone(), reason: "a command's function returns cmd.Done, or cmd.Did<R> for an answer of type R" }
+            }
+        },
+        _ => fail std.meta.Refused { field: sig.name.clone(), reason: "a command's function returns cmd.Done, or cmd.Did<R> for an answer of type R" },
+    }
+    for d in sig.fails {
+        if d.id != refusal_def.id {
+            fail std.meta.Refused { field: sig.name.clone(), reason: "a command fails only with cmd.Refusal, so that every no has a code; this one also fails with ${std.meta.def_info(s, d).path}" }
+        }
+    }
+    // The `needs` row, by full name: the command's reach, as every surface shows it.
+    // Sorted: the order the compiler hands the row over in depends on what the checkout built
+    // before (blood#8538, https://github.com/anomalyco/blood/issues/8538), so two machines showed
+    // two orders from one commit. A surface must not. Remove the sort when the fix lands.
+    let paths: Vec<str> = []
+    for d in sig.needs { paths.push(std.meta.def_info(s, d).path.clone()) }
+    paths.sort()
+    let needs: Vec<std.meta.ListItem> = []
+    for p in paths {
+        needs.push(std.meta.ListItem.Value { expr: std.meta.str_lit(mut b, p) })
+    }
+    let needs_list = std.meta.push_expr(mut b, std.meta.ExprNode.List { items: needs, clause: .None })
+    Function { args: p.ty, convention: p.convention, answer, fails: !sig.fails.is_empty(), needs: needs_list }
+}
+
+priv fn turn_param(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.ParamSig fails { std.meta.Refused } {
+    let turn_def = std.meta.declared_use(s, "cmd.Turn")?
+    std.meta.ParamSig { name: "t", ty: std.meta.named_ty(mut b, turn_def), convention: .Inout, attrs: [], refined: .None }
+}
+
+/// Deriver for `@derive(cmd.Run)` on a command's function.
+pub fn derive_run(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let f = read_function(s, mut b, "cmd.Run")?
+        let opens_fn = std.meta.declared_use(s, "cmd.Turn.opens")?
+        let opens_answering_fn = std.meta.declared_use(s, "cmd.Turn.opens_answering")?
+        let read_fn = std.meta.declared_use(s, "cmd.Turn.read")?
+        let close_fn = std.meta.declared_use(s, "cmd.Turn.close")?
+        let close_answer_fn = std.meta.declared_use(s, "cmd.Turn.close_answer")?
+        let refuse_fn = std.meta.declared_use(s, "cmd.Turn.refuse")?
+
+        // if cmd.Turn.opens<A>(mut t, needs) {
+        //     try { cmd.Turn.close(mut t, f(cmd.Turn.read<A>(mut t)?)?) } catch { refusal => cmd.Turn.refuse(mut t, move refusal) }
+        // }
+        let t0 = std.meta.param(mut b, 0)
+        let opens = match f.answer {
+            .Some(r) => std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: opens_answering_fn, type_args: [f.args, r], has_member: false, member: "",
+                args: [std.meta.inout_arg(t0), std.meta.read_arg(f.needs)],
+            }),
+            .None => std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: opens_fn, type_args: [f.args], has_member: false, member: "",
+                args: [std.meta.inout_arg(t0), std.meta.read_arg(f.needs)],
+            }),
+        }
+        let t1 = std.meta.param(mut b, 0)
+        let read_call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: read_fn, type_args: [f.args], has_member: false, member: "",
+            args: [std.meta.inout_arg(t1)],
+        })
+        let args_value = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read_call })
+        let run_call = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: s.target, type_args: [], has_member: false, member: "",
+            args: [std.meta.CallArg { convention: f.convention, value: args_value }],
+        })
+        let done = if f.fails {
+            std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: run_call })
+        } else {
+            run_call
+        }
+        let t2 = std.meta.param(mut b, 0)
+        let close = match f.answer {
+            .Some(r) => std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: close_answer_fn, type_args: [r], has_member: false, member: "",
+                args: [std.meta.inout_arg(t2), std.meta.CallArg { convention: .Move, value: done }],
+            }),
+            .None => std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: close_fn, type_args: [], has_member: false, member: "",
+                args: [std.meta.inout_arg(t2), std.meta.CallArg { convention: .Move, value: done }],
+            }),
+        }
+        let t3 = std.meta.param(mut b, 0)
+        let caught = std.meta.local(mut b, "refusal")
+        let refuse = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: refuse_fn, type_args: [], has_member: false, member: "",
+            args: [std.meta.inout_arg(t3), std.meta.CallArg { convention: .Move, value: caught }],
+        })
+        let catch_pat = std.meta.bind_pat(mut b, "refusal")
+        let guarded = std.meta.push_expr(mut b, std.meta.ExprNode.Try {
+            body: close, arms: [std.meta.arm(mut b, catch_pat, refuse)], pass_on: false,
+        })
+        let nothing = std.meta.unit(mut b)
+        let body = std.meta.if_expr(mut b, opens, guarded, nothing)
+        let turn = turn_param(s, mut b)?
+        let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+        std.meta.define(b, [turn], unit_ty, body)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Deriver for `@derive(cmd.List)` on a command's function: `List_for_f`, which records the
+/// command's spec in a listing turn and calls nothing, so its `needs` row is empty.
+pub fn derive_list(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let f = read_function(s, mut b, "cmd.List")?
+        let lists_fn = std.meta.declared_use(s, "cmd.Turn.lists")?
+        let lists_answering_fn = std.meta.declared_use(s, "cmd.Turn.lists_answering")?
+        let t0 = std.meta.param(mut b, 0)
+        let body = match f.answer {
+            .Some(r) => std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: lists_answering_fn, type_args: [f.args, r], has_member: false, member: "",
+                args: [std.meta.inout_arg(t0), std.meta.read_arg(f.needs)],
+            }),
+            .None => std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: lists_fn, type_args: [f.args], has_member: false, member: "",
+                args: [std.meta.inout_arg(t0), std.meta.read_arg(f.needs)],
+            }),
+        }
+        let turn = turn_param(s, mut b)?
+        let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+        std.meta.define(b, [turn], unit_ty, body)
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

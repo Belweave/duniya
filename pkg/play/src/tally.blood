@@ -1,0 +1,232 @@
+/// The tally: what the game did to the world through `api.World`, counted by the host as it serves
+/// each call. It is how an answer can say which system moved a thing, when no game writes a word to be
+/// told of: the names are the ones `api.system` was given.
+///
+/// **It is a report and no state.** It is in no snapshot and no hash, and nothing in a tick reads it.
+/// It counts from one `Session.forget` to the next, and the same ticks give the same tally.
+///
+/// Counting asks for no memory: the rows are there from the start. A game that touches more than
+/// `ROWS` things (a thing counts once for each system) has the rest in its systems' totals, and
+/// `Told.rowless` says how many acts have no row.
+namespace play
+
+/// What a game can do to the world. A question (where is it, what does a ray meet) is none, and
+/// neither is a call that was refused.
+@derive(Copy, Eq, std.Variants)
+pub enum Act {
+    /// An impulse through a loose body's middle, and one that turns it.
+    Push, Twist,
+    /// A kinematic body sent to a place.
+    Send,
+    /// A body made fixed, kinematic or loose.
+    Kind,
+    /// A body's contacts told to the game, or no more. It moves nothing.
+    Tell,
+    /// A walker given a way to go, turned, or given other numbers to walk by.
+    Steer, Face, Numbers,
+    /// The surface of a water sent somewhere, or its numbers set.
+    Level, Fluid,
+    /// A body made, and one that was made taken away.
+    Make, Remove,
+    /// A body given a speed.
+    Speed,
+}
+
+/// How many acts there are.
+pub const ACTS: u64 = 13
+
+/// The place of an act in `Tallied.acts`.
+pub fn Act.place(a: Act) -> u64 {
+    match a {
+        .Push => 0, .Twist => 1, .Send => 2, .Kind => 3, .Tell => 4,
+        .Steer => 5, .Face => 6, .Numbers => 7, .Level => 8, .Fluid => 9,
+        .Make => 10, .Remove => 11, .Speed => 12,
+    }
+}
+
+/// What an act was done to: a body of the level, a walker, a water, or a body the game made, by its shape.
+@derive(Copy, Eq)
+pub enum Sort { Body, Walker, Water, Box, Ball, Capsule }
+
+/// What one system did to one thing, or to all of them together.
+@derive(Copy, Eq)
+pub struct Tallied {
+    /// Whose place in `Told.systems`.
+    pub system: u32,
+    pub sort: Sort,
+    /// A body's number (`sim.World.number_of_body`), or the place of a walker or a water. 0 in a total.
+    pub thing: u64,
+    /// How many different things: 1, or how many rows a total stands for.
+    pub things: u64 = 0,
+    /// How often each act was done: `acts[Act.Push.place()]`.
+    pub acts: [u64; 13] = [0; 13],
+    /// The lengths of its pushes added up, and the pushes themselves, in kilogram metres a second.
+    pub impulse: f64 = 0.0,
+    pub net: [f64; 3] = [0.0; 3],
+    /// In a total: how many bodies it asked for and was refused.
+    pub refused: u64 = 0,
+}
+
+pub fn Tallied.did(t: Tallied, a: Act) -> u64 { t.acts[a.place()] }
+
+/// Everything it did, counted.
+pub fn Tallied.count(t: Tallied) -> u64 {
+    let n: u64 = 0
+    for x in t.acts { n += x }
+    n
+}
+
+/// A tally as it is handed to a host.
+pub struct Told {
+    /// Every system that could run, by name: those before physics, then those after it.
+    pub systems: Vec<str>,
+    /// One for each system, in that order; one that did nothing has nothing but zeros.
+    pub totals: Vec<Tallied>,
+    /// One for each system and thing it did something to, in the order they were first touched.
+    pub rows: Vec<Tallied>,
+    /// Acts that are in the totals and have no row, because every row was taken.
+    pub rowless: u64,
+}
+
+/// The most rows, and the places of the table that finds one: twice as many, a power of two.
+pub const ROWS: u64 = 1024
+const PLACES: u64 = 2048
+
+/// No system runs: what a host asks between two ticks is not the game's doing.
+const NOBODY: u32 = 0xFFFF_FFFF
+
+struct Tally {
+    systems: Vec<str>,
+    /// For the image that runs now: where each system of its first call, and of its second, is in `systems`.
+    first: Vec<u32>,
+    second: Vec<u32>,
+    totals: Vec<Tallied>,
+    rows: Vec<Tallied>,
+    /// The place of a row plus one, found by its system and thing; 0 is free.
+    places: Vec<u32>,
+    rowless: u64,
+    /// Which system runs, or `NOBODY`.
+    now: u32,
+}
+
+fn Tally.new() -> Tally {
+    let places: Vec<u32> = Vec.with_capacity<u32>(PLACES)
+    for _ in 0..PLACES { places.push(0) }
+    Tally { systems: [], first: [], second: [], totals: [], rows: Vec.with_capacity<Tallied>(ROWS), places, rowless: 0, now: NOBODY }
+}
+
+/// The place of a system of that name, new if there was none. Two images whose systems have one name count as one.
+fn Tally.system(mut t: Tally, name: str) -> u32 {
+    for i in 0..t.systems.len() { if t.systems[i] == name { return i.to_u32() } }
+    t.systems.push(name.clone())
+    let at = (t.systems.len() - 1).to_u32()
+    t.totals.push(Tallied { system: at, sort: .Body, thing: 0 })
+    at
+}
+
+/// An image runs from now on whose systems are these.
+fn Tally.learn(mut t: Tally, first: Vec<str>, second: Vec<str>) {
+    t.first.clear()
+    t.second.clear()
+    for n in first { t.first.push(t.system(n)) }
+    for n in second { t.second.push(t.system(n)) }
+}
+
+/// Counts from nothing again.
+fn Tally.clear(mut t: Tally) {
+    t.systems.clear()
+    t.totals.clear()
+    t.rows.clear()
+    for i in 0..PLACES { t.places[i] = 0 }
+    t.rowless = 0
+}
+
+@overflow(wrap)
+fn place_of(system: u32, sort: Sort, thing: u64) -> u64 {
+    let kind: u64 = match sort { .Body => 0, .Walker => 1, .Water => 2, .Box => 3, .Ball => 4, .Capsule => 5 }
+    let h = (thing ^ (thing >> 32) ^ (system.to_u64() << 20) ^ (kind << 40)) * 0x9E37_79B9_7F4A_7C15u64
+    (h >> 40) & (PLACES - 1)
+}
+
+/// The row of a thing for the system that runs, new if there was none; `.None` when all are taken.
+fn Tally.row(mut t: Tally, sort: Sort, thing: u64) -> Option<u64> {
+    let i = place_of(t.now, sort, thing)
+    while t.places[i] != 0 {
+        let k = (t.places[i] - 1).to_u64()
+        if t.rows[k].thing == thing && t.rows[k].system == t.now && t.rows[k].sort == sort { return .Some(k) }
+        i = (i + 1) & (PLACES - 1)
+    }
+    if t.rows.len() >= ROWS { return .None }
+    t.rows.push(Tallied { system: t.now, sort, thing, things: 1 })
+    t.places[i] = t.rows.len().to_u32()
+    t.totals[t.now.to_u64()].things += 1
+    .Some(t.rows.len() - 1)
+}
+
+/// The system that runs did `act` to a thing. `by` is a push's impulse, and zero for every other act.
+fn Tally.note(mut t: Tally, act: Act, sort: Sort, thing: u64, by: api.V3) {
+    if t.now == NOBODY { return }
+    let (x, y, z) = (by.x.to_f64(), by.y.to_f64(), by.z.to_f64())
+    let long = if act == .Push { std.f64.sqrt(x * x + y * y + z * z) } else { 0.0 }
+    let at = act.place()
+    let whole = t.now.to_u64()
+    t.totals[whole].acts[at] += 1
+    t.totals[whole].impulse += long
+    t.totals[whole].net[0] += x
+    t.totals[whole].net[1] += y
+    t.totals[whole].net[2] += z
+    match t.row(sort, thing) {
+        .Some(k) => {
+            t.rows[k].acts[at] += 1
+            t.rows[k].impulse += long
+            t.rows[k].net[0] += x
+            t.rows[k].net[1] += y
+            t.rows[k].net[2] += z
+        },
+        .None => t.rowless += 1,
+    }
+}
+
+/// The system that runs asked for a body and was refused.
+fn Tally.refuse(mut t: Tally) { if t.now != NOBODY { t.totals[t.now.to_u64()].refused += 1 } }
+
+const STILL: api.V3 = api.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+fn Stage.note(mut s: Stage, act: Act, sort: Sort, thing: u64) { s.tally[0].note(act, sort, thing, STILL) }
+
+/// A push that was made. On a body that is not loose it does nothing, and is not counted.
+fn Stage.pushed(mut s: Stage, act: Act, body: u64, by: api.V3) {
+    if (s.world[0].physics.mass(s.of(body)) ?? 0.0) > 0.0 { s.tally[0].note(act, s.sort(body), body, if act == .Push { by } else { STILL }) }
+}
+
+/// Says whose doing it is from now on: the system at `place` of a call, or nobody's.
+fn runs(stage: u64, when: sim.When, place: Option<u64>) {
+    let _ = on_stage<bool>(stage, false) { mut s =>
+        s.tally[0].now = match place {
+            .Some(i) => if when == .Before { s.tally[0].first[i] } else { s.tally[0].second[i] },
+            .None => NOBODY,
+        }
+        true
+    }
+}
+
+/// Tells the tally the systems of the image that runs now. Call it whenever another was taken.
+fn Session.learn(s: Session) {
+    let (first, second) = (s.live.systems(), s.live.systems_after())
+    let _ = std.hot.try_with_box_mut<Stage, ()>(s.stage) { mut st => st.tally[0].learn(first, second) }
+}
+
+/// Counts what the game does from nothing again. Between two ticks.
+pub fn Session.forget(s: Session) {
+    let _ = std.hot.try_with_box_mut<Stage, ()>(s.stage) { mut st => st.tally[0].clear() }
+    s.learn()
+}
+
+/// What the game did since `forget`, or since it began.
+pub fn Session.told(s: Session) -> Told {
+    let got = std.hot.try_with_box<Stage, Told>(s.stage) { st =>
+        let t = st.tally[0]
+        Told { systems: t.systems.clone(), totals: t.totals.clone(), rows: t.rows.clone(), rowless: t.rowless }
+    }
+    got ?? Told { systems: [], totals: [], rows: [], rowless: 0 }
+}

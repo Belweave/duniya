@@ -1,0 +1,109 @@
+/// Holding the pointer, so that a mouse can turn a camera for ever and not stop at the edge of the screen. While it is held
+/// it is hidden and put back to the middle of the window at every look, and how far it had gone is the look's answer.
+/// Written for macOS, where it goes through AppKit and CoreGraphics; elsewhere it is never held, and `Input.look_dx` has the
+/// way the pointer went over the window.
+namespace host
+
+/// What holding the pointer needs of the system.
+pub extern service PointerSystem {
+    @target(os: "macos") fn open_library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn look_up(f: u64, name: std.ffi.CStr) -> u64
+    @indirect fn plain(f: u64) -> u64
+    @indirect fn drop_pool(f: u64, pool: u64)
+    @indirect fn get(f: u64, to: u64, selector: u64) -> u64
+    @indirect fn get_at(f: u64, to: u64, selector: u64, x: u64) -> u64
+    @indirect fn get_point(f: u64, to: u64, selector: u64) -> Place
+    @indirect fn get_rect(f: u64, to: u64, selector: u64) -> Area
+    @indirect fn warp(f: u64, x: f64, y: f64) -> i32
+    @indirect fn wait_after_warp(f: u64, seconds: f64) -> i32
+}
+
+@derive(Copy) @repr(C) struct Place { x: f64 = 0.0, y: f64 = 0.0 }
+@derive(Copy) @repr(C) struct Area { x: f64 = 0.0, y: f64 = 0.0, width: f64 = 0.0, height: f64 = 0.0 }
+
+/// Whether the pointer is held, and what is needed to hold it.
+pub struct Pointer {
+    priv send: u64 = 0
+    priv register: u64 = 0
+    priv class_of: u64 = 0
+    priv push_pool: u64 = 0
+    priv pop_pool: u64 = 0
+    priv warp: u64 = 0
+    priv after_warp: u64 = 0
+    priv held: bool = false
+}
+
+pub fn Pointer.open() -> Pointer needs { PointerSystem } {
+    let (library, graphics): (u64, u64) = (0, 0)
+    if std.os.target() is std.os.Os.MacOs {
+        library = PointerSystem.open_library(OBJC, 2)
+        graphics = PointerSystem.open_library(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 2)
+    }
+    if library == 0 || graphics == 0 { return Pointer {} }
+    Pointer {
+        send: pointer_symbol(library, c"objc_msgSend"), register: pointer_symbol(library, c"sel_registerName"), class_of: pointer_symbol(library, c"objc_getClass"),
+        push_pool: pointer_symbol(library, c"objc_autoreleasePoolPush"), pop_pool: pointer_symbol(library, c"objc_autoreleasePoolPop"),
+        warp: pointer_symbol(graphics, c"CGWarpMouseCursorPosition"), after_warp: pointer_symbol(graphics, c"CGSetLocalEventsSuppressionInterval"),
+    }
+}
+
+fn pointer_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { PointerSystem } {
+    if std.os.target() is std.os.Os.MacOs { return PointerSystem.find(library, name) }
+    0
+}
+
+pub fn Pointer.is_held(p: Pointer) -> bool { p.held }
+
+fn Pointer.get(p: Pointer, to: u64, name: std.ffi.CStr) -> u64 needs { PointerSystem } {
+    if to == 0 { 0 } else { PointerSystem.get(p.send, to, PointerSystem.look_up(p.register, name)) }
+}
+
+/// The middle of the window, from the bottom left of the first screen as AppKit counts, and that screen's height.
+fn Pointer.middle(p: Pointer, window: u64) -> (Place, f64) needs { PointerSystem } {
+    let frame = PointerSystem.look_up(p.register, c"frame")
+    let w = PointerSystem.get_rect(p.send, window, frame)
+    let screens = p.get(PointerSystem.look_up(p.class_of, c"NSScreen"), c"screens")
+    if p.get(screens, c"count") == 0 { return (Place {}, 0.0) }
+    let first = PointerSystem.get_at(p.send, screens, PointerSystem.look_up(p.register, c"objectAtIndex:"), 0)
+    // To whole points: a warp goes to those.
+    (Place { x: (w.x + w.width * 0.5).floor(), y: (w.y + w.height * 0.5).floor() }, PointerSystem.get_rect(p.send, first, frame).height)
+}
+
+/// Holds the pointer if `want` and the window has the keyboard, and lets it go otherwise. Answers how far it went since the
+/// last look while it was held, in points: right and down are positive. The look that takes hold answers nothing.
+fn Pointer.look(mut p: Pointer, view_: u64, want: bool) -> (f32, f32) needs { PointerSystem } {
+    if p.send == 0 || view_ == 0 { return (0.0, 0.0) }
+    let pool = PointerSystem.plain(p.push_pool)
+    let went = p.look_in(p.get(view_, c"window"), want)
+    PointerSystem.drop_pool(p.pop_pool, pool)
+    went
+}
+
+fn Pointer.look_in(mut p: Pointer, window: u64, want: bool) -> (f32, f32) needs { PointerSystem } {
+    let hold = want && p.get(window, c"isKeyWindow") & 0xFF != 0
+    let cursor = PointerSystem.look_up(p.class_of, c"NSCursor")
+    if !hold {
+        if p.held { let _ = p.get(cursor, c"unhide") }
+        p.held = false
+        return (0.0, 0.0)
+    }
+    let (middle, screen) = p.middle(window)
+    if screen == 0.0 { return (0.0, 0.0) }
+    let went: (f32, f32) = (0.0, 0.0)
+    if p.held {
+        let at = PointerSystem.get_point(p.send, PointerSystem.look_up(p.class_of, c"NSEvent"), PointerSystem.look_up(p.register, c"mouseLocation"))
+        // AppKit counts from the bottom. Less than a point is left where it is, and adds up.
+        let (dx, dy) = (at.x - middle.x, middle.y - at.y)
+        if dx * dx + dy * dy < 1.0 { return went }
+        went = (dx.to_f32(), dy.to_f32())
+    } else {
+        let _ = p.get(cursor, c"hide")
+        // Without this the system hears nothing of the mouse for a quarter of a second after each warp.
+        let _ = PointerSystem.wait_after_warp(p.after_warp, 0.0)
+        p.held = true
+    }
+    // CoreGraphics counts from the top.
+    let _ = PointerSystem.warp(p.warp, middle.x, screen - middle.y)
+    went
+}

@@ -1,0 +1,155 @@
+/// The `Frames` service: the deferred path of chapter 13 (docs/design/13-rendering.md). Meshes and pictures are put on the
+/// chip once and named by handle; a frame is plain data and names them. The real layer is `Frames.Bgpu`
+/// (frames_bgpu.blood); `Frames.TestBox` here needs no chip. `Gpu` beside it is the small forward path, which knows none of this.
+namespace gfx
+
+/// The timed parts of a frame, in the order they run.
+pub const PASSES: [str; 10] = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map"]
+
+/// Every pipeline there is. All are made when the layer is, none while frames are drawn (D-110).
+pub const PIPELINES: [str; 11] = ["clusters", "cast", "gbuffer", "nothing", "fog fill", "fog sum", "mirror", "lighting", "clear", "particles", "tonemap"]
+
+/// What was done for one frame.
+@derive(Copy, Eq, Show)
+pub struct Drew {
+    pub packs: Packs
+    /// Particles handed to the chip.
+    pub particles: u32 = 0
+    /// Whether the picture was enlarged by MetalFX. If not, `Frames.enlarged_by` says why.
+    pub metalfx: bool = false
+    /// Pipelines that exist after this frame: the same number after every one.
+    pub pipelines: u32 = 0
+}
+
+/// Milliseconds by the chip's own clock, if the layer was made with `timed`. This package reads no other clock. -1 is a part that did not run.
+@derive(Copy, Show)
+pub struct Times {
+    /// By `PASSES`. On a chip that lays passes over each other in time (Metal does) these overlap: what a pass costs is
+    /// known only from the whole with it and without it.
+    pub passes: [f32; 10] = [-1.0; 10]
+    /// The chip from the first pass's beginning to the last one's end.
+    pub chip: f32 = -1.0
+}
+
+/// A picture that can be read back. For looking and for tests: the frame waits for it.
+@derive(Copy, Eq, Show)
+pub enum Which {
+    /// Red, green, blue, 255 for each dot of `Sizes.output`: sRGB bytes.
+    Shown,
+    /// Two half floats a dot of `Sizes.inner`: from where a dot's place is now to where it was in the frame before, as
+    /// parts of the picture's width and height, y down.
+    Motion,
+    /// One `f32` a dot of `Sizes.inner`: the camera's `near` over the metres ahead, and 0 where nothing is.
+    Depth,
+    /// Four half floats a dot of `Sizes.inner`: light before the upscale and the tone map.
+    Light,
+}
+
+pub service Frames {
+    /// The chip's name and the API it is reached through: `Apple M3 (Metal)`.
+    fn chip() -> str;
+    fn sizes() -> Sizes;
+    /// Puts a mesh on the chip. It stays there.
+    fn add_solid(s: Solid) -> SolidId fails { GpuError };
+    /// Puts a picture on the chip, with its smaller copies. It stays there.
+    fn add_image(i: Image) -> ImageId fails { GpuError };
+    fn draw(f: Frame) -> Drew fails { GpuError };
+    /// `metalfx`, or `plain: ` and why.
+    fn enlarged_by() -> str;
+    /// What the last frame took.
+    fn times() -> Times;
+    /// One of the last frame's pictures, by rows from the top.
+    fn read(which: Which) -> Vec<u8> fails { GpuError };
+}
+
+/// Where a mesh would lie after those that are there, and the ball that holds it.
+fn span_of(s: Solid, spans: [SolidSpan], sizes: Sizes) -> SolidSpan fails { GpuError } {
+    if s.fault() is .Some(why) { fail GpuError { why } }
+    let (points, corners): (u64, u64) = (0, 0)
+    for one in spans { corners = std.num.max(corners, (one.first_corner + one.corners).to_u64()) }
+    if !spans.is_empty() { points = (spans[spans.len() - 1].first_point + spans[spans.len() - 1].points).to_u64() }
+    if spans.len() >= sizes.solids.to_u64() { fail GpuError { why: "there is room for ${sizes.solids} meshes and all of it is taken" } }
+    if points + s.points.len() > sizes.points.to_u64() { fail GpuError { why: "${points + s.points.len()} points is over the budget of ${sizes.points}" } }
+    if corners + s.corners.len() > sizes.corners.to_u64() { fail GpuError { why: "${corners + s.corners.len()} corners is over the budget of ${sizes.corners}" } }
+    let (lo, hi) = (s.points[0], s.points[0])
+    for p in s.points {
+        lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
+        hi = v3(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y), std.f32.max(hi.z, p.z))
+    }
+    let centre = lo.add(hi).scale(0.5)
+    let radius: f32 = 0.0
+    for p in s.points { radius = std.f32.max(radius, p.sub(centre).length()) }
+    SolidSpan { first_corner: corners.to_u32(), corners: s.corners.len().to_u32(), first_point: points.to_u32(), points: s.points.len().to_u32(), centre, radius }
+}
+
+/// A direction folded onto a square, in two numbers of sixteen bits. The shader's `unfold` is the way back.
+fn folded(n: V3) -> u32 {
+    let sum = std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z)
+    if sum <= 0.0 { return 0 }
+    let (x, y) = (n.x / sum, n.y / sum)
+    if n.z < 0.0 {
+        let (a, b) = ((1.0 - std.f32.abs(y)) * if x >= 0.0 { 1.0f32 } else { -1.0 }, (1.0 - std.f32.abs(x)) * if y >= 0.0 { 1.0f32 } else { -1.0 })
+        x = a
+        y = b
+    }
+    let bits = [std.f32.round(x * 32767.0).to_i32(), std.f32.round(y * 32767.0).to_i32()]
+    (bits[0] & 0xFFFF).to_u32() | (bits[1] & 0xFFFF).to_u32() << 16
+}
+
+/// A mesh's points as the shader reads them.
+fn Solid.point_bytes(s: Solid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.points.len() * SOLID_POINT_BYTES)
+    for i in 0..s.points.len() {
+        let n = s.normals[i]
+        let uv = if s.uvs.is_empty() { [0.0f32, 0.0] } else { s.uvs[i] }
+        // With no tangent given, any way along the surface.
+        let t = if !s.tangents.is_empty() { s.tangents[i] } else if std.f32.abs(n.y) < 0.9 { v3(0.0, 1.0, 0.0).cross(n) } else { n.cross(v3(0.0, 0.0, 1.0)) }
+        put3(mut out, s.points[i], uv[0])
+        for w in [folded(n), folded(t), uv[1].to_bits(), 0u32] { out.push_u32_le(w) }
+    }
+    out
+}
+
+/// A `Frames` that has no chip and draws nothing, for tests of what stands around a renderer. It packs and refuses as the
+/// real one does, and every picture it gives is one flat colour: it fails the picture check, as a test box should.
+pub layer Frames.TestBox(room: Sizes): Frames {
+    let kept: std.sync.Shared<std.sync.Mutex<Boxed>> = Boxed.shared(room)
+
+    fn chip() -> str { "test box (no chip)" }
+    fn sizes() -> Sizes { room }
+    fn add_solid(s: Solid) -> SolidId fails { GpuError } {
+        std.sync.Shared.with_mutex<Boxed, SolidId>(kept, { (mut k: Boxed) -> SolidId =>
+            let span = span_of(s, k.spans, room)?
+            k.spans.push(span)
+            SolidId { index: (k.spans.len() - 1).to_u32() }
+        })
+    }
+    fn add_image(i: Image) -> ImageId fails { GpuError } {
+        std.sync.Shared.with_mutex<Boxed, ImageId>(kept, { (mut k: Boxed) -> ImageId =>
+            check_image(i, k.images, room)?
+            k.images += 1
+            ImageId { index: k.images - 1 }
+        })
+    }
+    fn draw(f: Frame) -> Drew fails { GpuError } {
+        std.sync.Shared.with_mutex<Boxed, Drew>(kept, { (mut k: Boxed) -> Drew =>
+            k.pack.pack(f, k.spans, k.images, [0.0, 0.0])?
+            Drew { packs: k.pack.packs }
+        })
+    }
+    fn enlarged_by() -> str { "plain: a test box draws nothing" }
+    fn times() -> Times { Times {} }
+    fn read(which: Which) -> Vec<u8> fails { GpuError } {
+        let (dots, bytes): (u64, u64) = match which { .Shown => (room.output.dots(), 4), .Motion | .Depth => (room.inner.dots(), 4), .Light => (room.inner.dots(), 8) }
+        Vec.filled(dots * bytes, 96u8)
+    }
+}
+
+struct Boxed { pack: FramePack, spans: Vec<SolidSpan> = [], images: u32 = 0 }
+fn Boxed.shared(sizes: Sizes) -> std.sync.Shared<std.sync.Mutex<Boxed>> { std.sync.Shared.new_mutex<Boxed>(Boxed { pack: FramePack { sizes } }) }
+
+fn check_image(i: Image, there: u32, sizes: Sizes) fails { GpuError } {
+    if there >= sizes.images { fail GpuError { why: "there is room for ${sizes.images} pictures and all of it is taken" } }
+    let bytes = sizes.image_dots.to_u64() * sizes.image_dots.to_u64() * 4
+    if i.rgba.len() != bytes { fail GpuError { why: "a picture of ${i.rgba.len()} bytes; every picture is ${sizes.image_dots} dots square, which is $bytes" } }
+}

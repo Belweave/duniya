@@ -1,0 +1,353 @@
+/// The small program `tools/try.sh` builds: looks at the test room from six views on the machine's own chip, off
+/// screen, prints each report, writes the pictures, and checks what it was told. It stands in for the daemon until
+/// the daemon looks. With `--plant NAME` it spoils one thing first, to show the check named for it going red.
+namespace sense.try
+
+struct Asked {
+    out: str = "out"
+    width: u32 = 960
+    height: u32 = 600
+    plant: str = ""
+    /// Not below zero: take no pictures to keep, only do this many of `what`, to be timed from outside.
+    looks: i64 = -1
+    what: str = "look"
+    no_device: bool = false
+}
+
+struct Usage { why: str }
+
+const VIEWS: [str; 6] = ["fit", "above", "front", "side", "behind:walker", "from:2.2,0.9,1.6:at:1.7,0.4,0.6"]
+const NAMES: [str; 6] = ["fit", "above", "front", "side", "behind", "close"]
+const PLANTS: str = "no-light one-colour no-things wall-gone crate-gone roof grain-grown walker-turned camera-nudged ball-nudged no-marks"
+
+/// The check that must go red for a plant, or nothing if there is no such plant.
+fn catcher(plant: str) -> str {
+    match plant {
+        "no-light" => "lit",
+        "one-colour" => "not-flat",
+        "no-things" => "not-empty",
+        "wall-gone" => "coin-hidden-by-wall",
+        "crate-gone" => "half-partly-hidden-by-crate",
+        "roof" => "coin-seen-from-above",
+        "grain-grown" => "grain-too-small",
+        "walker-turned" => "behind-walker",
+        "camera-nudged" => "same-again",
+        "ball-nudged" => "chip-agrees-with-rays",
+        "no-marks" => "marks-read-back",
+        _ => "",
+    }
+}
+
+fn asked(args: Vec<str>) -> Asked fails { Usage } {
+    let a = Asked {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        if word == "--no-device" {
+            a.no_device = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { fail Usage { why: "$word needs a value" } }
+        let value = args[i + 1].clone()
+        match word {
+            "--out" => a.out = value,
+            "--width" => a.width = dots(value)?,
+            "--height" => a.height = dots(value)?,
+            "--plant" => if catcher(value) == "" { fail Usage { why: "there is no plant called $value: the plants are $PLANTS" } } else { a.plant = value },
+            "--looks" => a.looks = (try { std.num.parse_u64(value)? } catch { _ => fail Usage { why: "$value is not a number of looks" } }).to_i64(),
+            "--what" => if value == "look" || value == "read" || value == "rays" { a.what = value } else { fail Usage { why: "--what is look, read or rays, not $value" } },
+            _ => fail Usage { why: "unknown option $word" },
+        }
+        i += 2
+    }
+    a
+}
+
+fn dots(text: str) -> u32 fails { Usage } {
+    let n = try { std.num.parse_u64(text)? } catch { _ => fail Usage { why: "$text is not a number of dots" } }
+    if n == 0 || n > 8192 { fail Usage { why: "$text dots is out of range (1 to 8192)" } }
+    n.to_u32()
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let a = match try { asked(std.os.args())? } {
+        .Ok(a) => move a
+        .Err(e) => {
+            std.sys.Stdio.eprintln("try: ${e.why}")
+            std.sys.Stdio.eprintln("usage: try [--out DIR] [--width N] [--height N] [--plant NAME] | --looks N [--what look|read|rays] | --no-device")
+            return 2
+        }
+    }
+    if a.no_device {
+        say("try no-device: started and stopped")
+        return 0
+    }
+    provide { std.Unsafe } {
+        try {
+            provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } {
+                if a.looks >= 0 { timed(a)? } else { tried(a)? }
+            }
+        } catch {
+            gfx.GpuError { why } => stopped(why)
+            sense.Error { code, why } => stopped("$code: $why")
+            std.sys.IoError { path, .. } => stopped("cannot write $path")
+        }
+    }
+}
+
+fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    say("try STOPPED: ${why.replace("\n", " ")}")
+    1
+}
+
+/// The room, spoiled as the plant says.
+fn things_for(plant: str) -> Vec<sense.Thing> {
+    let out: Vec<sense.Thing> = []
+    if plant == "no-things" { return out }
+    for t in sense.test_room() {
+        if plant == "wall-gone" && t.number == sense.ROOM_WALL { continue }
+        if plant == "crate-gone" && t.number == sense.ROOM_CRATE { continue }
+        if plant == "one-colour" && t.number == sense.ROOM_GROUND { continue }
+        let thing = t.clone()
+        if plant == "grain-grown" && t.number == sense.ROOM_GRAIN { thing.shape = .Sphere { radius: 0.05 } }
+        if plant == "walker-turned" && t.number == sense.ROOM_WALKER { thing.rotation = gfx.Quat.about(gfx.v3(0.0, 1.0, 0.0), sense.ROOM_FACING + core.maths.PI) }
+        if plant == "one-colour" { thing.colour = gfx.rgb(0.5, 0.5, 0.5) }
+        out.push(thing)
+    }
+    if plant == "roof" { out.push(sense.Thing { number: 20, name: "roof", shape: .Box { half: gfx.v3(4.0, 0.05, 4.0) }, colour: gfx.rgb(0.5, 0.3, 0.2), position: gfx.v3(0.0, 2.6, -1.0) }) }
+    out
+}
+
+fn light_for(plant: str) -> sense.Light {
+    let grey = gfx.rgb(0.5, 0.5, 0.5)
+    match plant {
+        "no-light" => sense.Light.out(),
+        // Light from all around only, and a sky of the colour of every thing under it.
+        "one-colour" => sense.Light { sun: gfx.Sun { towards: gfx.v3(0.0, 1.0, 0.0), colour: gfx.rgb(0.0, 0.0, 0.0), shadows: false }, ambient: gfx.rgb(1.0, 1.0, 1.0), sky: grey },
+        _ => sense.Light.day(),
+    }
+}
+
+fn ask_for(a: Asked, view: str) -> sense.Ask fails { sense.Error } {
+    let ask = sense.Ask.of(things_for(a.plant))
+    ask.size = gfx.Size { width: a.width, height: a.height }
+    ask.light = light_for(a.plant)
+    let .Some(v) = sense.View.from_text(view) else { fail sense.Error { code: "bad_view", why: "`$view` is not a view: ${sense.VIEW_FORM}" } }
+    ask.view = move v
+    ask
+}
+
+/// `--looks N`: the same look N times with one device, and one line. The script times the whole run.
+fn timed(a: Asked) -> u8 needs { gfx.Gpu, std.sys.Stdio } fails { sense.Error } {
+    let hash = "none"
+    if a.what == "read" {
+        let first = sense.look(ask_for(a, "fit")?)?
+        let ask = ask_for(a, "fit")?
+        let camera = first.report.camera.camera()
+        for _ in 0..a.looks { hash = sense.read(ask.things, .Fit, camera, first.picture, first.report.chip).hash }
+    } else {
+        for _ in 0..a.looks {
+            let seen = if a.what == "rays" { sense.look_by_rays(ask_for(a, "fit")?)? } else { sense.look(ask_for(a, "fit")?)? }
+            hash = seen.report.hash.clone()
+        }
+    }
+    say("try looks=${a.looks} what=${a.what} size=${a.width}x${a.height} hash=$hash chip=\"${gfx.Gpu.chip()}\"")
+    0
+}
+
+struct Shot {
+    name: str
+    seen: sense.Seen
+    by_rays: sense.Report
+}
+
+struct Check {
+    name: str
+    bad: str
+}
+
+fn check(mut all: Vec<Check>, name: str, bad: str) needs { std.sys.Stdio } {
+    say(if bad == "" { "check $name: ok" } else { "check $name: FAILED: ${bad.replace("\n", "; ")}" })
+    all.push(Check { name: name.clone(), bad: bad.clone() })
+}
+
+fn shot_of(shots: Vec<Shot>, name: str) -> Option<u64> {
+    for i in 0..shots.len() { if shots[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A thing's row in a view's report, as `(state, first hider or 0, why)`, or a state that says it is missing.
+fn told(shots: Vec<Shot>, view: str, number: u32) -> (str, u32, str) {
+    let .Some(i) = shot_of(shots, view) else { return ("no look from $view", 0, "") }
+    for t in shots[i].seen.report.things {
+        if t.number == number { return (t.state.clone(), if t.hidden_by.is_empty() { 0 } else { t.hidden_by[0].number }, t.why.clone()) }
+    }
+    ("not among the things", 0, "")
+}
+
+fn tried(a: Asked) -> u8 needs { gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { sense.Error, std.sys.IoError } {
+    let out = if a.plant == "" { a.out.clone() } else { "${a.out}/plant-${a.plant}" }
+    std.sys.Fs.make_dir_all(out)?
+    let size = gfx.Size { width: a.width, height: a.height }
+    let checks: Vec<Check> = []
+    let shots: Vec<Shot> = []
+    let (refused, unwritten, held): (str, str, str) = ("", "", "")
+
+    for i in 0..VIEWS.len() {
+        let name = NAMES[i]
+        let seen = match try { sense.look(ask_for(a, VIEWS[i])?)? } {
+            .Ok(s) => move s
+            .Err(e) => {
+                if e.code == "gpu" { fail e }
+                say("== $name: no look: ${e.code}: ${e.why}")
+                refused.push("$name: ${e.code}; ")
+                continue
+            }
+        }
+        // The rays are given the same things, but for one plant: a ball a tenth of a metre from where the chip has it.
+        let for_rays = ask_for(a, VIEWS[i])?
+        if a.plant == "ball-nudged" { for k in 0..for_rays.things.len() { if for_rays.things[k].number == sense.ROOM_BALL { for_rays.things[k].position = for_rays.things[k].position.add(gfx.v3(0.1, 0.0, 0.0)) } } }
+        let by_rays = sense.look_by_rays(for_rays)?.report
+        say("== $name")
+        say(seen.report.text(20))
+        let line = seen.report.held()
+        say("held: $line\n")
+        held.push("$line\n")
+        std.sys.Fs.write("$out/$name.png", seen.colour_png())?
+        std.sys.Fs.write("$out/$name-marked.png", seen.marked_png())?
+        for file in ["$out/$name.png", "$out/$name-marked.png"] { if !(std.sys.Fs.exists(file) ?? false) { unwritten.push("$file ") } }
+        if name == "fit" {
+            std.sys.Fs.write("$out/fit-ids.png", seen.ids_png())?
+            std.sys.Fs.write("$out/fit-depth.png", seen.depth_png())?
+            std.sys.Fs.write("$out/fit.json", std.bytes.of_str(seen.report.json()))?
+            std.sys.Fs.write("$out/fit.txt", std.bytes.of_str(seen.report.text(20)))?
+        }
+        shots.push(Shot { name: name.clone(), seen, by_rays })
+    }
+
+    check(mut checks, "looks-taken", if refused == "" && shots.len() == VIEWS.len() { "" } else { "not looked at from: $refused" })
+    check(mut checks, "files-written", if unwritten == "" { "" } else { "not there after writing: $unwritten" })
+
+    let (black, flat, empty, lost, apart): (str, str, str, str, str) = ("", "", "", "", "")
+    let (most_dots, most_share, most_side, most_near): (u64, f32, u32, f32) = (0, 0.0, 0, 0.0)
+    for s in shots {
+        let r = s.seen.report
+        if r.verdict == "black" { black.push("${s.name}: luma max ${r.luma_max}; ") }
+        if r.verdict == "flat" { flat.push("${s.name}: spread ${r.luma_spread}, ${r.colours} colours; ") }
+        if r.verdict == "empty" { empty.push("${s.name}: no thing seen; ") }
+        if r.seen + r.hidden + r.outside + r.too_small != r.given || r.things.len().to_u32() != r.given || r.not_drawn != 0 { lost.push("${s.name}: ${r.given} given, ${r.seen} + ${r.hidden} + ${r.outside} + ${r.too_small} told, ${r.not_drawn} not drawn; ") }
+        apart.push(sense.differences(r, s.by_rays))
+        for k in 0..std.num.min(r.things.len(), s.by_rays.things.len()) {
+            let c = r.things[k].clone()
+            let b = s.by_rays.things[k].clone()
+            if c.dots == 0 || b.dots == 0 || c.state == "too-small" { continue }
+            let gap = if c.dots > b.dots { c.dots - b.dots } else { b.dots - c.dots }
+            most_dots = std.num.max(most_dots, gap)
+            most_share = std.f32.max(most_share, gap.to_f32() / std.num.max(c.dots, b.dots).to_f32())
+            for (x, y) in [(c.left, b.left), (c.top, b.top), (c.right, b.right), (c.bottom, b.bottom)] { most_side = std.num.max(most_side, if x > y { x - y } else { y - x }) }
+            most_near = std.f32.max(most_near, std.f32.abs(c.nearest - b.nearest))
+        }
+    }
+    check(mut checks, "lit", black)
+    check(mut checks, "not-flat", flat)
+    check(mut checks, "not-empty", if shots.is_empty() { "no view was looked at" } else { empty })
+    check(mut checks, "accounted", lost)
+
+    let (coin, coin_by, coin_why) = told(shots, "fit", sense.ROOM_COIN)
+    check(mut checks, "coin-hidden-by-wall", if coin == "hidden" && coin_by == sense.ROOM_WALL { "" } else { "from fit the coin is $coin: $coin_why" })
+    let (half, half_by, half_why) = told(shots, "front", sense.ROOM_HALF)
+    check(mut checks, "half-partly-hidden-by-crate", if half == "partly-hidden" && half_by == sense.ROOM_CRATE { "" } else { "from the front the half ball is $half: $half_why" })
+    let (above, _, above_why) = told(shots, "above", sense.ROOM_COIN)
+    check(mut checks, "coin-seen-from-above", if above == "seen" { "" } else { "from above the coin is $above: $above_why" })
+    let (grain, _, grain_why) = told(shots, "fit", sense.ROOM_GRAIN)
+    check(mut checks, "grain-too-small", if grain == "too-small" { "" } else { "from fit the grain is $grain: $grain_why" })
+    let (far, _, far_why) = told(shots, "close", sense.ROOM_WALKER)
+    check(mut checks, "walker-outside-close-up", if far == "outside" && far_why.contains("left of the picture") { "" } else { "close up on the ball the walker is $far: $far_why" })
+
+    // From behind the walker: the walker in the middle of the picture from left to right, and the crate it faces
+    // ahead of it, farther off.
+    let behind = ""
+    if shot_of(shots, "behind") is .Some(i) {
+        let (walker_at, walker_near, crate_near, crate_dots): (f32, f32, f32, u64) = (-1.0, 0.0, 0.0, 0)
+        for t in shots[i].seen.report.things {
+            if t.number == sense.ROOM_WALKER && t.dots > 0 {
+                walker_at = t.middle_x
+                walker_near = t.nearest
+            }
+            if t.number == sense.ROOM_CRATE {
+                crate_near = t.nearest
+                crate_dots = t.dots
+            }
+        }
+        if walker_at < a.width.to_f32() * 0.4 || walker_at > a.width.to_f32() * 0.6 { behind.push("the walker's middle is at column $walker_at of ${a.width}; ") }
+        if crate_dots == 0 || crate_near <= walker_near { behind.push("the crate the walker faces is on $crate_dots dots, $crate_near m ahead, and the walker $walker_near m; ") }
+    } else {
+        behind = "no look from behind the walker"
+    }
+    check(mut checks, "behind-walker", behind)
+
+    check(mut checks, "chip-agrees-with-rays", apart)
+
+    // The fit view again, by the camera its report names.
+    let (again, marks, asked_dot, json): (str, str, str, str) = ("", "", "", "")
+    if shot_of(shots, "fit") is .Some(i) {
+        let first = shots[i].seen.report
+        let camera = first.camera.camera()
+        if a.plant == "camera-nudged" { camera.eye = camera.eye.add(gfx.v3(0.01, 0.0, 0.0)) }
+        let second = sense.look(ask_for(a, sense.camera_text(camera))?)?.report
+        if second.hash != first.hash { again.push("the hash is ${second.hash}, and was ${first.hash}; ") }
+        if second.things != first.things { again.push("the things are told otherwise; ") }
+
+        let crate = told(shots, "fit", sense.ROOM_CRATE)
+        for t in first.things {
+            if t.number != sense.ROOM_CRATE { continue }
+            let dot = shots[i].seen.at((t.left + t.right) / 2, (t.top + t.bottom) / 2)
+            if dot.what != "thing" || dot.number != sense.ROOM_CRATE || dot.name != "crate" { asked_dot = "the dot in the middle of the crate's box (${dot.x},${dot.y}) is ${dot.what} #${dot.number} ${dot.name}" }
+        }
+        if crate.0 != "seen" { asked_dot = "from fit the crate is ${crate.0}" }
+
+        match try { std.json.decode<sense.Report>(first.json())? } {
+            .Ok(back) => if back != first { json = "the report read back from its JSON is another report" }
+            .Err(_) => json = "the report's JSON does not read back"
+        }
+    } else {
+        again = "no look from fit"
+        asked_dot = "no look from fit"
+        json = "no look from fit"
+    }
+    check(mut checks, "same-again", again)
+
+    for s in shots {
+        let rgba = if a.plant == "no-marks" { s.seen.picture.colour.clone() } else { s.seen.marked() }
+        let plates = sense.plates_of(s.seen.report)
+        for k in 0..plates.len() {
+            let t = s.seen.report.things[k].clone()
+            if t.dots > 0 && sense.read_plate(rgba, size, plates[k]) != .Some(t.number) { marks.push("${s.name}: the number of #${t.number} ${t.name} does not read back; ") }
+        }
+    }
+    check(mut checks, "marks-read-back", marks)
+    check(mut checks, "dot-ask", asked_dot)
+    check(mut checks, "json-round-trip", json)
+
+    let failed: Vec<str> = []
+    for c in checks { if c.bad != "" { failed.push(c.name.clone()) } }
+    let all = std.hash.blake3(std.bytes.of_str(held))
+    let tail = "views=${shots.len()} size=${a.width}x${a.height} chip=\"${gfx.Gpu.chip()}\" held=b3:${std.enc.hex_str_in(all[0..8], .Lower)} | chip against rays: dots apart at most $most_dots (${sense.fixed(most_share * 100.0, 2)}% of a thing), a box side $most_side dots, the nearest dot ${sense.fixed(most_near * 100.0, 2)} cm | pictures in $out"
+    // One place decides red or green. Under a plant the end must be red, and by the check named for the plant.
+    let red = !failed.is_empty()
+    let by = catcher(a.plant)
+    if a.plant != "" && !(red && failed.contains(by)) {
+        say("try NOT-CAUGHT plant=${a.plant}: the check $by stayed green; failed=${std.text.join(failed, ",")} checks=${checks.len()} $tail")
+        return 4
+    }
+    if !red {
+        say("try GREEN checks=${checks.len()} failed=0 $tail")
+        return 0
+    }
+    let planted = if a.plant == "" { "" } else { "plant=${a.plant} by=$by " }
+    say("try RED ${planted}failed=${std.text.join(failed, ",")} checks=${checks.len()} $tail")
+    3
+}

@@ -1,0 +1,151 @@
+# host
+
+A window that shows a `gfx` scene each frame, and input sampled into plain data. No game meaning, no clock, no
+sound. Every public name is below with one example.
+
+## Try it
+
+```sh
+pkg/host/tools/window.sh --seconds 3     # opens a window, shows gfx's test scene with the box turning, closes it
+BLOOD_NO_VERDICT_CACHE=1 blood test pkg/host   # opens no window and needs no chip
+python3 pkg/host/tools/plant.py          # plants each fault in turn and shows the named test catching it
+```
+
+`window.sh` prints one line and exits 0:
+`window frames=188 skipped=0 size=960x600 events=0 stopped=asked shot=pkg/host/out/window.png shot_size=960x600 check=ok chip="Apple M3 (Metal)"`.
+`frames` reached the window; `events` are key, button, pointer and scroll events seen; `shot` is frame 20 as the
+window was given it, read back and put through `gfx.check`. Without `--focus` the window does not take the
+keyboard, so it does not steal keys from whoever is typing. Nothing in `blood test` opens a window; only this script does.
+
+## A window and a loop
+
+```blood
+// Inside a program's main, on its first thread. The whole of it, working, is src/demo.blood.
+provide { std.Unsafe } { provide { host.System } {
+    let window = match try { host.Window.open(title: "game", width: 960, height: 600)? } {
+        .Ok(w) => move w
+        .Err(e) => return failed(e.why)                    // host.Error
+    }
+    // The Gpu presents to the window, so its `provide` is left before the window is closed.
+    let ran = try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } {
+        host.run(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.Next =>
+            let tick = frame.input.summary(host.Bindings.usual())   // eight bytes a tape can keep
+            host.Next.Show(my_scene(tick))
+        }?
+    } }
+    window.close()
+    if ran is .Ok(_) { 0 } else { 1 }                      // .Err is gfx.GpuError
+} }
+```
+
+| Name | What it is | Example |
+|---|---|---|
+| `System` | What a window needs of the system. Only `main` provides it. | `provide { host.System } { .. }` |
+| `Window.open(options)` | Opens a window and shows it. On macOS, from the program's first thread. | `host.Window.open(title: "t", takes_focus: false)?` |
+| `WindowOptions` | `title`, `width` 960, `height` 600 (dots of the part to draw in), `takes_focus` true. | above |
+| `Window.target()` | What `gfx.Gpu.Bgpu` takes to present to this window. | `gfx.Gpu.Bgpu(window.target())` |
+| `Window.size()` | The size now, in dots: `gfx.Size`. Nothing while the window is put away. | `window.size().dots()` |
+| `Window.next()` | The next `Event`, or `.None`. It does not wait. Quitting the program is `.CloseAsked`. `run` calls it for you. | `while window.next() is .Some(e) { .. }` |
+| `Window.close()` | Closes it. Leave the `Gpu`'s `provide` first. | above |
+| `Error` | `why: str`: there is no window. | `catch { host.Error { why } => .. }` |
+| `run(window, quit_key, each)` | The loop: takes events, asks `each` for a scene, shows it. Ends when the window is closed or the program is quit, `quit_key` goes down, or `each` says `.Quit`. Gives `Ran`. | above |
+| `Frame` | What `each` is given: `number` (from 0), `size`, `input`, `seen`. | `frame.number` |
+| `Next` | What `each` says: `.Show(scene)`, `.ShowAndKeep(scene)`, `.Quit`. | `host.Next.Quit` |
+| `Seen` | After `.ShowAndKeep`, the next frame's `seen` holds what the window was given: `size`, `rgba`. | `gfx.png(seen.rgba, seen.size)` |
+| `Ran` | `frames`, `skipped`, `size`, `events`, `stopped`. | `ran.frames` |
+| `Stopped` | `.Closed`, `.QuitKey`, `.Asked`; `word()` gives `closed`, `quit-key`, `asked`. | `ran.stopped.word()` |
+| `Loop` | The loop's own state with no window in it: `Loop.new(size, quit_key)`, `take(event)`, `stopped()`, `turn(each)`, `ran(why)`. Tests drive it with made-up events and `gfx.Gpu.TestBox`. | `l.take(.CloseAsked)` |
+
+**Pacing.** The loop reads no clock. `gfx.show` waits for the display's next refresh, so there is one frame a
+refresh while the window is seen. The 60 Hz tick is not this package's: `each` decides how many ticks a frame takes.
+
+**Quitting, and the menu** (macOS). `Window.open` gives the program a menu under its name: Hide (Command-H), full screen
+(Control-Command-F) and Quit (Command-Q). Quit there, the Dock's Quit and a log-out all end the loop as closing the window does:
+`run` returns `.Closed`, and what the program does after it is done. The system is never let to end the program by itself. So end
+soon after `run`: a log-out waits for that. A key that goes down with Command held is the menu's and never in `Input`; one that comes up
+is always told, so none stays held. The code is `src/app_menu.blood`.
+
+## Gamepad
+
+```blood
+// In the loop: `frame.pad` is the pad as it was when the frame began.
+let move = frame.pad.left.shaped(host.Feel { dead: 0.15, full: 0.95, bend: 0.3 })
+let record = (host.rounded(move.x), host.rounded(move.y))        // whole numbers: THE rounding, once, before the tape
+if frame.pad.is_down(.South) { frame.rumble = .Some(host.Rumble { strong: 0.6, seconds: 0.15 }) }
+```
+
+| Name | What it is | Example |
+|---|---|---|
+| `PadState` | A pad at one look, as plain data: `there`, `left` and `right` (`Stick`, up is positive), `left_trigger`, `right_trigger` (0 to 1), `buttons`. The default is no pad, all at rest: one pulled out leaves nothing held. | `frame.pad.left.y` |
+| `PadButton`, `bit()`, `word()`, `PAD_BUTTONS` | Fourteen buttons by where they lie: `.South .East .West .North .LeftShoulder .RightShoulder .LeftStick .RightStick .Up .Down .Left .Right .Menu .Options`. | `frame.pad.is_down(.South)` |
+| `Stick.shaped(feel)` | After a round dead zone and a curve. Grows from nothing at the zone's edge, never longer than 1. | above |
+| `Feel` | The caller's numbers: `dead`, `full`, `bend` (0 even, 1 the third power). | `host.Feel { bend: 0.5 }` |
+| `rounded(x)`, `rounded_trigger(x)` | -127 to 127, and 0 to 255. | `host.rounded(1.0) == 127` |
+| `Frame.pad`, `Frame.pad_change` | The pad, and `.Plugged`, `.Unplugged` or `.Same` since the frame before. | `if frame.pad_change is .Unplugged { .. }` |
+| `Frame.rumble` | Set it to shake the pad once: `Rumble { strong, weak, seconds }`. | above |
+| `PadScript` | A stand-in pad from text, for tests and runs with no hardware: `parse(text)`, `len()`, `at(look)`, `hold(looks, state)`. | `PadScript.parse("60 left=0,1 south")?.at(3)` |
+| `Gamepads.open()`, `read()`, `shake(r)`, `why()` | The system's pads. `run` does this for you. Off macOS `why()` says "no gamepad here: ..." and `read()` is no pad. | `pads.read()` |
+| `Loop.take_pad(state)` | What `run` calls once a frame; a test calls it with a script. | `l.take_pad(script.at(n))` |
+
+The pad that was used last is the one read. It is looked at once a frame: a press shorter than a frame is not seen.
+
+**Holding the pointer** (macOS). Set `frame.hold_pointer = true` and from the next frame the pointer is hidden and kept in
+the window, and `frame.turned` is how far the mouse went since the frame before, without end. `frame.pointer_held` says
+whether it is held: never while another window has the keyboard. It is let go when the loop ends.
+
+## Input
+
+```blood
+let i = host.Input {}
+i.take(.Key { key: .Char(87), down: true })      // W went down
+i.take(.PointerMoved { x: 400.0, y: 300.0 })
+assert i.is_held(.Char(87)) && i.was_pressed(.Char(87))
+let tick = i.summary(host.Bindings.usual())      // move_y == 1; the changes are now settled
+```
+
+| Name | What it is | Example |
+|---|---|---|
+| `Key` | `.Escape .Enter .Space .Tab .Backspace .Left .Right .Up .Down .Shift .Control .Alt`, `.Char(u8)` (digit or capital letter), `.Other(u32)`. | `.Char(65)` is A |
+| `Button` | `.Left .Right .Middle`; `bit()` is 1, 2, 4. | `host.Button.Left.bit()` |
+| `Event` | `.CloseAsked`, `.Resized { width, height }`, `.Key { key, down }`, `.PointerMoved { x, y }`, `.Button { button, down }`, `.Scrolled(lines)`. | above |
+| `Input` | What is held (`held`, `buttons`, `pointer_x/y`) and what changed since the last settle (`pressed`, `released`, `buttons_pressed`, `buttons_released`, `look_dx/dy`, `scrolled`), `close_asked`, `events`. | above |
+| `Input.take(event)` | Folds one event in. The system's repeats of a held key are not changes. | above |
+| `Input.settle()` | Forgets the changes, keeps what is held. | `frame.input.settle()` |
+| `is_held`, `was_pressed`, `was_released`, `is_active` | Of one key. `is_active`: held now, or pressed since the last settle. | `i.is_active(.Space)` |
+| `Bindings` | Which keys make which part of a summary: `left right forward back`, and up to `BOUND_KEYS` (13) `buttons`. Data: a game brings its own. | `host.Bindings.usual()` (W A S D, arrows) |
+| `Input.summary(bindings)` | Cuts one tick's `Summary` and settles. Call it once a tick. | above |
+| `Summary` | `move_x`, `move_y` (-1, 0, 1), `buttons` (bits 0–2 the mouse, bit `3 + k` the `k`th bound key), `look_dx`, `look_dy` (quarter dots, `LOOK_PER_DOT`). | `tick.buttons & 1 != 0` |
+| `Summary.bytes()`, `Summary.from_bytes(b)` | The `SUMMARY_BYTES` (8) a tape keeps, and back. The same on every machine. | `host.Summary.from_bytes(tick.bytes())` |
+
+Changes stay until they are settled, so a frame that takes no tick loses none; a key that went down and up between
+two looks is in both `pressed` and `released`, and counts in the next summary once. Summaries of the pointer add up
+to the whole way it went, to the quarter dot.
+
+## Grants (`caps`) and why
+
+| Grant | Why |
+|---|---|
+| `.Env` | bgpu and the window code read the environment (`WGPU_*`, the Linux display). |
+| `.Stdio`, `.Fs` | `gfx` must be granted them (its `look` program uses them), and `host.demo.main` prints one line, looks for the stop file, and writes the PNG of the frame it read back. The library uses neither. |
+| `ffi` symbols | The gamepad and the held pointer find Apple's frameworks with `dlopen` and `dlsym`, as the window does. The window code calls the system's window API. They are the vendored window package's list, and `duniya_host_quit`, which the system calls when the program is asked to quit. |
+
+## Two things to know
+
+1. **The window code is a copy.** `src/bgpu_window/` is `vendor/bgpu/pkg/bgpu-window` at bgpu-native-v0.1.3 with
+   the namespace renamed to `host.bgpu_window`, keys with Command given to the menu, and one line changed, because Blood 0.0.24 refuses that line and so
+   refuses to build anything that opens a window through the vendored package (see [`COPIED.md`](src/bgpu_window/COPIED.md)). When the
+   vendored package builds, delete the folder, depend on `bgpu_window`, and drop the `ffi` symbols; only
+   `src/window.blood` names it. `diff -r vendor/bgpu/pkg/bgpu-window pkg/host/src/bgpu_window` shows the whole change.
+2. **No clock.** `window.sh` keeps the seconds: it makes a file the demo looks for once a frame. While a window is
+   put away the loop has nothing to wait on and turns without rest; a wait from the platform would end that.
+
+## Not here
+
+Game meaning for keys, the 60 Hz tick, text, sound, more than one window or gamepad, gamepads off macOS.
+**Not tried by a person yet:** a real pad in the hand, its rumble, the held pointer, and the menu: Command-Q, the Dock's Quit, a log-out,
+Hide and full screen. The reading of a pad is tested through Apple's own framework with a controller made in memory; a rumble's pattern is
+made by the system in a test and played on nothing. The menu is tested through AppKit with no window: a Command-Q made in memory goes
+the way of a real one from the event queue on, and a quit event goes through the system's own dispatcher. That `Window.next` asks for the
+note, and that the bar shows, no test holds.
+**Weak:** a key that is held while the program is hidden or another is chosen stays held until it is pressed again, for the system
+never tells that it came up.
