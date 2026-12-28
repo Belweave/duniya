@@ -35,6 +35,11 @@ SLOWLY = "a stick that is hardly pushed still moves a walker, and a walker that 
 TOLD = "what walkers did in a tick is told in the order of the walkers: what it landed on and how fast, that it left, and the sensors it is in"
 MIDDLE = "water and depths are in the state: going back into the middle of a rise and on gives the same hashes"
 BYTES = "every number of a water and of a depth is in the bytes, and one that is not a number is refused by its name"
+GO = "people come and go by the tape: a seat is left, its walker stands still, and another sits down in it"
+SITS = "who sits where is in the snapshot: going back brings it back, and what cannot be is refused and changes nothing"
+MANY_TAPE = "a tape of many goes to bytes and back, record for record, and one of one seat is what it always was"
+CHANGED = "what an input changed is read back as it was, for every part of it, and said in no other way"
+BENT = "a tape of many that is cut, bent or says what cannot be is refused, and what is taken is the only way to say it"
 TOO_MANY = "a snapshot with more depths or waters than there is room for, or a curve that is none, is refused and changes nothing"
 
 PLANTS = [
@@ -58,17 +63,17 @@ PLANTS = [
      "a game that says it cannot go on stops the tick with its own code", "GameStopped { tick: 1, code: 9 }"),
     # edits and the tape
     ("an edit applied after the input instead of before", "step.blood",
-     "    apply_edits(mut w, record.edits)?\n    steer_player(mut w, record.input)?\n",
-     "    steer_player(mut w, record.input)?\n    apply_edits(mut w, record.edits)?\n",
+     "    apply_edits(mut w, record.edits)?\n    steer_seats(mut w)?\n",
+     "    steer_seats(mut w)?\n    apply_edits(mut w, record.edits)?\n",
      "an edit is applied before its tick's input", "(1.0f32 + 5.0f32 * TURN_STEP)"),
     ("an edit is dropped when a tape is read", "tape.blood",
      "            t.edits.push(e)\n            next += 1\n", "            if next > 0 { t.edits.push(e) }\n            next += 1\n",
      "a tape goes to bytes and back, record for record, and has one hash", "back.edit_count() == t.edit_count()"),
     ("the tape's file changes: turn is written before the buttons", "tape.blood",
-     "        out.push_byte(i.buttons)\n        out.push_byte(i.turn.to_u8())\n", "        out.push_byte(i.turn.to_u8())\n        out.push_byte(i.buttons)\n",
+     "            out.push_byte(i.buttons)\n            out.push_byte(i.turn.to_u8())\n", "            out.push_byte(i.turn.to_u8())\n            out.push_byte(i.buttons)\n",
      "the committed tape is what the generator makes from its seed", "assert encoded(made).view_of() == on_disk.view_of()"),
     ("a NaN let through onto the tape", "tape.blood",
-     "    for e in edits { if !e.is_finite() { fail .NotFinite } }\n", "",
+     "        if !e.is_finite() { fail .NotFinite }\n        if e.seat_past", "        if e.seat_past",
      "a float on the tape that is not finite is refused, on the way in and on the way out", "assert refused_push(mut t, Input {}, [nan])"),
     ("a NaN let through when a tape is read", "tape.blood",
      "            if !e.is_finite() { fail .NotFinite }\n", "",
@@ -237,10 +242,10 @@ PLANTS = [
      "    if !tape.fits(mut w) { fail BadSnapshot.OtherShapes }\n", "",
      TAPE_SHAPES, "assert refused && other.tick == 0"),
     ("a tape's shapes are not read", "tape.blood",
-     "    if says_world { t.shapes =", "    if false { t.shapes =",
+     "    if says_world { .Some(phys.Shapes {", "    if says_world && data.len == 0 { .Some(phys.Shapes {",
      TAPE_SHAPES, "assert back.shapes() =="),
     ("a tape that says its shapes calls itself version 1", "tape.blood",
-     "else if hands { '4' } else { '2' })", "else if hands { '4' } else { '1' })",
+     "(if t.shapes is .None { 0 } else { 1 })", "(if t.shapes is .None { 0 } else { 0 })",
      TAPE_SHAPES, "assert said.byte(7) == '2'"),
     # water, depths, and what is told of walkers
     ("bodies in the water are found and not floated", "../../phys/src/fluid.blood",
@@ -344,7 +349,7 @@ PLANTS = [
      "    w.frame.bodies.clear()\n", "    w.frame.bodies = Vec.with_capacity<BodyPose>(64)\n",
      QUICK_BUDGET, "heap_budget_exceeded in sim:sim.phase_snapshot"),
     ("the physics allocation ceiling exceeded: one fewer is allowed than bbox3d asks for over the tape", "testworld.blood",
-     "@budget(max_heap_allocs: 222)", "@budget(max_heap_allocs: 221)",
+     "@budget(max_heap_allocs: 218)", "@budget(max_heap_allocs: 217)",
      "over the steady part of the tape our phases ask for no memory, and bbox3d for no more than its stated number", "heap_budget_exceeded"),
     # everything in one world: the test level
     ("how far a surface has come is not taken back", "snapshot.blood",
@@ -362,6 +367,55 @@ PLANTS = [
     ("the new shape's ceiling exceeded: one fewer is allowed than writing the image asks for", "testlevel.blood",
      "@budget(max_heap_allocs: 51)", "@budget(max_heap_allocs: 50)",
      "everything at once: our phases ask for no memory, and bbox3d for no more than its stated numbers", "heap_budget_exceeded"),
+    # many players: seats.blood, change.blood
+    ("every seat is steered by the first seat's input", "step.blood",
+     "steer(mut w.walkers[i], w.inputs[seat])", "steer(mut w.walkers[i], w.inputs[0])",
+     "each seat steers its own walker, and an empty one steers nobody", "assert w.walkers[0].wish_speed == 0.0 && w.walkers[0].wants_jump"),
+    ("a walker whose player left walks on", "seats.blood",
+     "    let_go(mut w, w.seats[at])\n", "",
+     GO, "assert w.walkers[1].wish_speed == 0.0 && w.walkers[1].wish == phys.Vec3 {}"),
+    ("a walker sits in two seats", "seats.blood",
+     "    for i in 0..w.seats.len() { if w.seats[i] == id { w.seats[i] = NOBODY } }\n", "",
+     GO, "assert w.walker_in(0) is .None && w.walker_in(1)"),
+    ("an input for a seat too many is dropped and nobody told", "step.blood",
+     "    if record.inputs.len > w.seats.len() { fail no_seat(w.seats.len()) }\n", "",
+     "a seat or a walker that is not there is refused, and an input for a seat too many", "assert refused is .None"),
+    ("the seats are not in the snapshot", "seats.blood",
+     "    for i in 1..w.seats.len() { if w.seats[i] != NOBODY { return true } }\n", "    for i in 1..w.seats.len() { if w.seats[i] != NOBODY { return false } }\n",
+     SITS, "assert s.bytes()[7] == '5'"),
+    ("the seats are not given back", "snapshot.blood",
+     "        w.seats[seat.to_u64()] = id\n", "        if id == NOBODY { w.seats[seat.to_u64()] = id }\n",
+     SITS, "assert w.seats == [NOBODY, id(3)"),
+    ("who sat down since is still there after going back", "snapshot.blood",
+     "    for i in 0..w.seats.len() { w.seats[i] = NOBODY }\n", "",
+     SITS, "assert w.seats == [NOBODY, id(3)"),
+    ("a snapshot's seats may stand in any order, and twice", "seats.blood",
+     "    if seat <= before || seat.to_u64()", "    if seat.to_u64()",
+     "a snapshot whose seats are out of order, twice taken, empty or of a walker that is not there is refused", "assert done == Result.Err(BadSnapshot.Broken)"),
+    ("one player's world has other bytes when there is room for more", "snapshot.blood",
+     "    let others = w.has_others()\n", "    let others = w.has_others() || w.seats.len() > 1\n",
+     "a world with room for many and one player has the bytes of a world for one", "assert a == b && a[7] == '3'"),
+    ("a tape writes what changed since the start and not since the last tick", "tape.blood",
+     "            put_change(mut out, was[i], now[i])\n            was[i] = now[i]\n", "            put_change(mut out, was[i], now[i])\n",
+     MANY_TAPE, "returned error sim.BadTape"),
+    ("a part of an input that changed is not written", "change.blood",
+     "        if a.left != b.left || a.right != b.right { what = what | 16 }\n", "",
+     "what an input changed is read back as it was, for every part of it, and said in no other way", "assert take_change(out.view_of(), mut at, a)? == b"),
+    ("a tape of many can say one thing in two ways", "change.blood",
+     "        if now.turn == was.turn { fail .NotCanonical }\n", "",
+     CHANGED, "assert (try take_change(out.view_of(), mut twice, b)) == Result.Err(BadTape.NotCanonical)"),
+    ("a tape of many takes seats in any order", "tape.blood",
+     "        if seat < least { fail .NotCanonical }\n", "",
+     BENT, "assert refused(bend(bend(told, 21, 1), 25, 0)) == Option.Some(BadTape.NotCanonical)"),
+    ("our own maths changes by one part in a hundred and twenty-seven, seen by the field's written hash", "step.blood",
+     "priv const STICK_FULL: f32 = 127.0", "priv const STICK_FULL: f32 = 128.0",
+     "a field of 128 has the same hashes twice, after going back 8 ticks at every tick, and those written here", "assert field(128,"),
+    ("an allocation in a steady phase: the input of many", "step.blood",
+     "    for i in 0..w.inputs.len() { w.inputs[i]", ALLOC + "    for i in 0..w.inputs.len() { w.inputs[i]",
+     "what is ours in a tick of 128 seats asks for no memory", "heap_budget_exceeded"),
+    ("what is left from the tick before is a field's half that is not packed", "testmany.blood",
+     "    for n in h.pressed { out.push_u32_le(n) }\n", "    for _ in h.pressed { out.push_u32_le(0) }\n",
+     "a field of 8 has the same hashes twice, after going back 8 ticks at every tick, and those written here", "assert field(8,"),
 ]
 
 planting.main("pkg/sim", "pkg/sim/src/", PLANTS)

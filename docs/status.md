@@ -13,6 +13,8 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 | What | Shown by |
 |---|---|
 | A world of physics stepped 60 times a second. A tape of 10,000 ticks gives the same 100 of 100 state hashes on both machines | `pkg/sim/tools/same.sh` |
+| A world for many players: up to 128 seats, joined and left by the tape. After going back 8 ticks at every one of 10,000, and among sixteen worlds at once on many threads, the hashes are those of one run straight through (Apple M4) | `MANY_FULL=1 blood test --release pkg/sim -k "field of" --timeout 900` |
+| 2, 4 and 8 players over a pretend line of 200 ms that loses a fifth of all messages: every world ends as the one that had the true inputs from the start. What differs first is named (Apple M4) | `NET_FULL=1 blood test --release pkg/net -k "over a bad line" --show-output`, [its page](../pkg/net/README.md) |
 | The same through the program itself: a tape recorded by commands, with 11 edits in it, replayed by two daemons | `pkg/cli/tools/same.sh` |
 | Load, step, look at, change, save, rewind and replay a world from a command line, each session a world of its own | [the drive](drive.md), or `pkg/cli/tools/drive.sh` |
 | The same commands for an agent, over MCP: 14 tools, and `call` for the rest. Tried with Claude Code and with a plain client | `duniya mcp`, with [the skill](../skills/duniya/SKILL.md) |
@@ -82,7 +84,8 @@ Nobody has listened to any of it, and no game uses it yet.
 - **No saves** but tapes.
 - **No Windows and no console.** On Linux there is no window.
 - **`--host`**, to drive a daemon on another machine, is refused.
-- **No multiplayer yet.** A world has one player and nothing goes over a network. The engine is being kept ready for it.
+- **No multiplayer yet.** A world can have many players, and a session for 2 to 8 of them is proved over a pretend line. There is no transport, nobody can
+  leave or join a match that runs, and nobody has played one. The commands steer the first player only.
 - Open worlds are not what Duniya is for.
 
 The [design](design/) describes much that is not built. Each chapter says so where it matters.

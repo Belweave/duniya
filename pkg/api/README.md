@@ -67,7 +67,10 @@ pub service World {
     fn move_level(place: u32, to: f32, ticks: u64, smooth: bool) -> bool
 
     // the player, and questions
-    fn controls() -> Controls                    // sticks, triggers, buttons, where the camera looks: as the tape has them
+    fn controls() -> Controls                    // sticks, triggers, buttons, where the camera looks: as the tape has them. Seat 0's
+    fn seats() -> u32                            // how many players there is room for
+    fn seat(place: u32) -> Seat                  // Seat { taken, walker }: who sits there
+    fn controls_of(seat: u32) -> Controls        // the same as `controls`, of any seat
     fn steer(walker: u32, wish: V3, part: f32, jump: bool) -> bool   // what a walker wants in this tick, in place of the input's
     fn face(walker: u32, facing: f32) -> bool
     fn ray(from: V3, along: V3, who: Asking) -> Hit
@@ -108,6 +111,15 @@ pub fn hand_over(mut _g: State) needs { api.World } {
         let _ = api.World.set_pace(i, PACE)
         let _ = api.World.set_depth(i, 0, api.Depth { name: api.name_of("paddling"), from: 0.2, back: 0.05, speed: 0.8 })
     }
+}
+```
+
+**A game for many** asks for each seat, every tick, for people come and go; a game for one asks `controls()` and need not know the word:
+
+```blood
+for i in 0..api.World.seats() {
+    let s = api.World.seat(i)
+    if s.taken { act(mut g, s.walker, api.World.controls_of(i)) }
 }
 ```
 

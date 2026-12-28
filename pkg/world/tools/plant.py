@@ -108,7 +108,7 @@ PLANTS = [
      ".Sphere { radius: BALL_RADIUS }, tint(0.9, 0.15, 0.12))?", ".Box { half: phys.Vec3.new(BALL_RADIUS, BALL_RADIUS, BALL_RADIUS) }, tint(0.9, 0.15, 0.12))?",
      "test", LOOKS),
     ("the walker has the colour of the ball", "gym.blood",
-     "half_height: mover.half_height }, tint(0.15, 0.4, 0.9))?", "half_height: mover.half_height }, tint(0.9, 0.15, 0.12))?",
+     "half_height: mover.half_height }, tint(0.15, 0.4, 0.9))?\n    for i in 1..players {", "half_height: mover.half_height }, tint(0.9, 0.15, 0.12))?\n    for i in 1..players {",
      "test", LOOKS),
     # the tape file, version 2: which image ran from which tick, and the hash it was saved with
     ("the hash a tape was saved with is not written", "tapefile.blood",

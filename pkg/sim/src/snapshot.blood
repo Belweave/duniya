@@ -14,9 +14,10 @@
 ///
 /// Layout, version 3, little-endian: `DUNSNAP3`, u64 tick, u64 chance, u8 has_player, the
 /// player's handle (u32 index, u32 generation), u32 walker budget, u32 walkers, u32 waters, 400
-/// bytes a walker (see `put_walker`), 81 a water (see `put_water`), in version 4 the table of made bodies (made.blood), u64 length of the physics state, the physics state, u64 length of the
-/// game's half, the game's half. Version 4 is `DUNSNAP4`, and is written only by a world in which a body was ever made: every
-/// other has the bytes and the hash it always had.
+/// bytes a walker (see `put_walker`), 81 a water (see `put_water`), in versions 4 and 6 the table of made bodies (made.blood), in 5 and 6 the seats but the first (seats.blood), u64 length of the physics state, the physics state, u64 length of the
+/// game's half, the game's half. Version 4 is `DUNSNAP4`, and is written only by a world in which a body was ever made; 5, and 6
+/// with both, only by one in which somebody sits in a seat but the first: every other has the bytes and the hash it always had.
+/// "The player" is who sits in seat 0. How many seats there are is no part of it, as what the host allows is none.
 namespace sim
 
 /// A float of the state is not a number. `field` is which, and `index` which walker or body.
@@ -38,9 +39,12 @@ pub enum BadSnapshot {
     OtherShapes,
 }
 
-priv const SNAP_MAGIC: [u8; 8] = b"DUNSNAP3"
-/// The version with a table of made bodies in it.
-priv const SNAP_MADE: u8 = 52
+priv const SNAP_MAGIC: [u8; 7] = b"DUNSNAP"
+/// The last byte says the version: 3, one more with a table of made bodies in it, and two more with seats.
+priv const SNAP_PLAIN: u8 = '3'
+priv const SNAP_LAST: u8 = '6'
+priv fn says_made(version: u8) -> bool { version == '4' || version == '6' }
+priv fn says_seats(version: u8) -> bool { version == '5' || version == '6' }
 priv const SNAP_HEADER: u64 = 45
 /// 122 of the walker and 278 of its definition, 220 of them its depths.
 priv const WALKER_BYTES: u64 = 400
@@ -62,6 +66,11 @@ pub fn Snapshot.tick(s: Snapshot) -> u64 { s.tick }
 /// `xxh64` of its bytes.
 pub fn Snapshot.hash(s: Snapshot) -> u64 { s.hash }
 pub fn Snapshot.bytes(s: Snapshot) -> [u8] from { s } { s.bytes.view_of() }
+/// The game's half of it, as `Game.pack` wrote it. Nothing of an empty one.
+pub fn Snapshot.game(s: Snapshot) -> [u8] from { s } {
+    let data = s.bytes.view_of()
+    if (try sections(data)) is .Ok(at) { data[at.game_from..at.game_to] } else { data[..0] }
+}
 /// Forgets what it holds and keeps its room.
 pub fn Snapshot.clear(mut s: Snapshot) {
     s.bytes.clear()
@@ -168,19 +177,22 @@ priv fn put_walker(mut out: std.bytes.Bytes, k: Walker, i: u64) fails { Nan } {
 
 priv fn write(mut w: World, mut out: std.bytes.Bytes, pack: (mut std.bytes.Bytes) -> ()) fails { Nan, phys.Refusal } {
     if w.physics.find_nan()? is .Some(found) { fail Nan { field: "body.${found.field}", index: found.index } }
-    out.push_bytes(SNAP_MAGIC[..7])
-    out.push_byte(if w.has_made() { SNAP_MADE } else { SNAP_MAGIC[7] })
+    out.push_bytes(SNAP_MAGIC)
+    let others = w.has_others()
+    out.push_byte(SNAP_PLAIN + (if w.has_made() { 1 } else { 0 }) + (if others { 2 } else { 0 }))
     out.push_u64_le(w.tick)
     out.push_u64_le(w.chance)
-    out.push_byte(if w.has_player { 1 } else { 0 })
-    out.push_u32_le(w.player.handle.index)
-    out.push_u32_le(w.player.handle.generation)
+    let player = w.player()
+    out.push_byte(if player == NOBODY { 0 } else { 1 })
+    out.push_u32_le(player.handle.index)
+    out.push_u32_le(player.handle.generation)
     out.push_u32_le(w.walker_budget)
     out.push_u32_le(w.walkers.len().to_u32())
     out.push_u32_le(w.waters.len().to_u32())
     for i in 0..w.walkers.len() { put_walker(mut out, w.walkers[i], i)? }
     for i in 0..w.waters.len() { put_water(mut out, w.waters[i], i)? }
     if w.has_made() { put_made(mut out, w.made) }
+    if others { put_seats(mut out, w.seats) }
     let length_at = out.len()
     out.push_u64_le(0)
     let from = out.len()
@@ -222,17 +234,18 @@ pub fn Snapshot.from_bytes(data: [u8]) -> Snapshot fails { BadSnapshot } {
 
 /// Where the physics state and the game's half are in a snapshot.
 @derive(Copy)
-priv struct Sections { made_from: u64, physics_from: u64, physics_to: u64, game_from: u64, game_to: u64 }
+priv struct Sections { made_from: u64, seats_from: u64, physics_from: u64, physics_to: u64, game_from: u64, game_to: u64 }
 
 /// The two sections, if the bytes have the shape of a snapshot.
 priv fn sections(data: [u8]) -> Sections fails { BadSnapshot } {
     if data.len < SNAP_HEADER + 16 { fail .NotASnapshot }
     for i in 0..7u64 { if data[i] != SNAP_MAGIC[i] { fail .NotASnapshot } }
-    if data[7] != SNAP_MAGIC[7] && data[7] != SNAP_MADE { fail .OtherVersion }
+    if data[7] < SNAP_PLAIN || data[7] > SNAP_LAST { fail .OtherVersion }
     let walkers = std.bytes.load_u32_le(data, 37).to_u64()
     let waters = std.bytes.load_u32_le(data, 41).to_u64()
     let made_from = SNAP_HEADER + WALKER_BYTES * walkers + WATER_BYTES * waters
-    let length_at = made_from + if data[7] == SNAP_MADE { made_length(data, made_from)? } else { 0 }
+    let seats_from = made_from + if says_made(data[7]) { made_length(data, made_from)? } else { 0 }
+    let length_at = seats_from + if says_seats(data[7]) { seats_length(data, seats_from)? } else { 0 }
     if data.len < length_at + 16 { fail .Broken }
     let physics_from = length_at + 8
     let physics_length = std.bytes.load_u64_le(data, length_at)
@@ -240,7 +253,7 @@ priv fn sections(data: [u8]) -> Sections fails { BadSnapshot } {
     let physics_to = physics_from + physics_length
     let game_from = physics_to + 8
     if data.len - game_from != std.bytes.load_u64_le(data, physics_to) { fail .Broken }
-    Sections { made_from: made_from, physics_from: physics_from, physics_to: physics_to, game_from: game_from, game_to: data.len }
+    Sections { made_from: made_from, seats_from: seats_from, physics_from: physics_from, physics_to: physics_to, game_from: game_from, game_to: data.len }
 }
 
 /// Bytes read in the order they were written. Going past the end cannot be: `sections` has checked the length.
@@ -394,7 +407,16 @@ pub fn World.restore_with(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes)
     // Every walker and water is read once before anything is changed, so that a bad one changes nothing.
     for i in 0..count { let _ = get_walker(data, SNAP_HEADER + WALKER_BYTES * i)? }
     for i in 0..waters { let _ = get_water(data, waters_at + WATER_BYTES * i)? }
-    let made = if data[7] == SNAP_MADE { get_made(data, at.made_from)? } else {
+    let player = WalkerId { handle: core.Handle { index: std.bytes.load_u32_le(data, 25), generation: std.bytes.load_u32_le(data, 29) } }
+    let sits = data[24] != 0
+    if sits && (w.seats.is_empty() || player.handle.generation != 1 || player.handle.index.to_u64() >= count) { fail .Broken }
+    let others = if says_seats(data[7]) { std.bytes.load_u32_le(data, at.seats_from).to_u64() } else { 0 }
+    let before: u32 = 0
+    for n in 0..others {
+        let (seat, _) = get_seat(data, at.seats_from, n, before, w.seats.len(), count)?
+        before = seat
+    }
+    let made = if says_made(data[7]) { get_made(data, at.made_from)? } else {
         // None was ever made by then; what the host allows is no part of such a snapshot.
         let none = MadeBodies.new()
         none.most = w.made.most
@@ -413,8 +435,12 @@ pub fn World.restore_with(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes)
     }
     w.tick = std.bytes.load_u64_le(data, 8)
     w.chance = std.bytes.load_u64_le(data, 16)
-    w.has_player = data[24] != 0
-    w.player = WalkerId { handle: core.Handle { index: std.bytes.load_u32_le(data, 25), generation: std.bytes.load_u32_le(data, 29) } }
+    for i in 0..w.seats.len() { w.seats[i] = NOBODY }
+    if sits { w.seats[0] = player }
+    for n in 0..others {
+        let (seat, id) = get_seat(data, at.seats_from, n, 0, w.seats.len(), count)?
+        w.seats[seat.to_u64()] = id
+    }
     w.walkers.clear()
     for i in 0..count { w.walkers.push(get_walker(data, SNAP_HEADER + WALKER_BYTES * i)?) }
     w.waters.clear()

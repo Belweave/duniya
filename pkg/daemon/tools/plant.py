@@ -155,7 +155,7 @@ PLANTS = [
      "        try { s.tape.push(input, s.waiting.view_of())? }", "        try { s.tape.push(input, none.view_of())? }",
      "test", REPLAY),
     ("world: an edit is done when it is made and again by the step", "scene.blood",
-     "        try { tick_both(mut s, sim.Record { input, edits: none.view_of() })? } catch {", "        try { tick_both(mut s, sim.Record { input, edits: s.waiting.view_of() })? } catch {",
+     "        try { tick_both(mut s, sim.Record { inputs: [input], edits: none.view_of() })? } catch {", "        try { tick_both(mut s, sim.Record { inputs: [input], edits: s.waiting.view_of() })? } catch {",
      "test", REPLAY),
     ("world: the jump button is not recorded", "world_commands.blood",
      "buttons: if jump { sim.BUTTON_JUMP } else { 0 }", "buttons: 0",

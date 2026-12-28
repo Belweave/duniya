@@ -4,7 +4,8 @@ The tick loop of the engine: phases, the tape, the snapshot and its hash, rewind
 12](../../docs/design/12-simulation-and-scripts.md), sections 1, 2 and 6).
 
 - Nothing in `sim.World` or in a phase reads a clock, a random source, a file or a thread's
-  identity. Time is `World.tick`, input is one `Record` of the tape, chance is `World.chance`.
+  identity. Time is `World.tick`, input is one `Record` of the tape, with an input for each player, chance is `World.chance`.
+  Nothing is kept outside a world either, so any number of them run in one process, each on whatever thread is free.
   No function of the simulation has a `needs` row.
 - `caps: [.Scheduler]`, passed on because bbox3d's package declares it. Not granted: clock,
   random, files, network, processes, arguments, the terminal. The program that reads a tape and
@@ -15,8 +16,9 @@ The tick loop of the engine: phases, the tape, the snapshot and its hash, rewind
   rises, what a blow means: a definition or a call of the game's. The defaults are a test room's.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test pkg/sim      # 49 tests; most of the time is one test, tagged "slow"
-python3 pkg/sim/tools/plant.py                   # 102 planted faults, each caught by the test named for it
+BLOOD_NO_VERDICT_CACHE=1 blood test pkg/sim      # 68 tests; most of the time is a few of them
+MANY_FULL=1 blood test --release pkg/sim -k "field of" --timeout 900 --show-output    # many players: all 10,000 ticks
+python3 pkg/sim/tools/plant.py                   # 118 planted faults, each caught by the test named for it
 pkg/sim/tools/same.sh                            # both rooms' tapes, against every other machine's hashes
 ```
 
@@ -103,15 +105,37 @@ while w.tick < tape.len() { sim.step(mut w, b.game, tape.at(w.tick))? }
 
 | Name | What | Example |
 |---|---|---|
-| `World.new(physics, seed, walker_budget)` | a world at tick 0 around a physics world | `sim.World.new(move physics, 7, 4)` |
+| `World.new(physics, seed, walker_budget)` | a world at tick 0 around a physics world, for one player | `sim.World.new(move physics, 7, 4)` |
+| `World.with_seats(physics, seed, walker_budget, seats)` | the same with room for so many players (below) | `sim.World.with_seats(move physics, 7, 160, 128)` |
 | `Walker` | its `def`, a `phys.Mover`, `facing`, what it wants this tick, how deep in water it is, a body it watches and the angle to it | `sim.Walker { mover: phys.Mover { pos: start }, watch: head }` |
 | `World.add_walker(walker)` | gives a `WalkerId`; fails `core.PoolFull` over the budget | `let id = w.add_walker(k)?` |
-| `World.set_player(id)` | the walker that the tape's input moves | `w.set_player(id)?` |
+| `World.set_player(id)`, `World.player()` | the walker in seat 0, which is all a game for one needs | `w.set_player(id)?` |
+| `Walker.want(way, part, jump)` | what a walker wants in this tick, whoever says it: a mind or a script. It holds until said otherwise | `w.walkers[i].want(way, 0.7, false)` |
 | `World.walker(id)` | a copy of a walker | `w.walker(id)?.mover.pos` |
 | `World.draw()` | the next number of the chance generator: the only chance in a tick | `let r = w.draw()` |
 | `World.apply_edit(e)` | what one edit says; a command layer can try it on a world before it writes the edit to the tape | `w.apply_edit(e)?` |
 | `w.frame` | the frame value: `tick`, `pushes`, `jumps`, a pose for each walker and each body | `w.frame.bodies[i].position` |
 | `sim.DT`, `sim.SUB_STEPS`, `sim.TURN_STEP` | seconds a tick, bbox3d's sub-steps, radians a unit of turn | |
+
+## Many players: seats (`seats.blood`)
+
+A world has as many **seats** as it was made with; no number is built in, and 128 is tried. A seat is empty or holds a walker, and a
+walker sits in one at most. One tick's record has one input for each seat, and they are steered in their order. Walkers
+in no seat are the game's to move.
+
+| Name | What | Example |
+|---|---|---|
+| `World.take_seat(seat, walker)` | sits it down, in place of who sat there. It has left any other seat | `w.take_seat(3, id)?` |
+| `World.leave_seat(seat)` | empties it; its walker stands still where it is | `w.leave_seat(3)?` |
+| `Edit.TakeSeat { seat, walker }`, `Edit.LeaveSeat { seat }` | the same, on the tape: how people join and drop out of a world that runs | `tape.push_all(inputs, [.LeaveSeat { seat: 3 }])?` |
+| `World.walker_in(seat)`, `World.seat_of(walker)` | who sits there; where one sits | `w.walker_in(3)` is `.Some(id)` |
+| `World.input_of(seat)` | a seat's input in the tick being made | `w.input_of(3).buttons` |
+
+A seat or a walker that is not there fails with `core.Stale`, and so does a record with more inputs than there are seats. Who
+sits where is state. As long as nobody sits but in seat 0 the snapshot has the bytes it always had, however many seats there are.
+
+What it costs, on an Apple M4 with other work beside it (Blood 0.0.25, a release build): 10,000 ticks of a field with 128 players and 24
+crates, and the same again going back 8 ticks at every one of them, are 100,000 ticks, 30,000 snapshots and 10,000 restores in all. They took 25 s on one thread.
 
 ## Bodies made while the world runs (`made.blood`)
 
@@ -166,7 +190,7 @@ says how many had no room. A walker is no body: a crate on its head is no contac
 
 ## The tape
 
-A record is one tick: the player's `Input` (small integers) and any number of `Edit`s, which are
+A record is one tick: an `Input` for each player (small integers) and any number of `Edit`s, which are
 what a command from outside did. A command never changes the world directly: it is written to the
 next tick's record and applied at the start of that tick's input phase, so a session an agent
 drove replays to the same bits.
@@ -183,14 +207,16 @@ tape.encode(mut file)
 |---|---|
 | `Input` | `move_x`, `move_y` (-127 to 127; y is forwards), `buttons` (`BUTTON_JUMP`), `turn` (steps of `TURN_STEP`), `hands` |
 | `Input.hands`, `Hands` | a gamepad's worth, if the host has one: `look_x`, `look_y`, the triggers `left`, `right`, `buttons` (16 bits, the game's to name), and where the camera looks, `yaw` and `pitch` in units of `LOOK_STEP`. With it the move is counted from the camera, right is its right, and input turns no walker. `yaw_units(radians)`, `pitch_units(radians)`, `yaw_radians()`, `pitch_radians()` |
-| `World.input` | the record's input in the tick being made, for the game to read. No state |
 | `Edit.SetBodyPosition { body, position }` | puts a body somewhere; rotation and velocity stay. A sleeping body stays asleep where it is put, in the air too |
 | `Edit.SetBodyPosition { body, position, wake: true }` | the same, and the body wakes: put in the air, it falls. What a hand that moves a thing wants |
 | `Edit.PushBody { body, impulse }` | an impulse through its centre of mass |
 | `Edit.PlaceWalker { walker, position, facing }` | puts a walker somewhere, facing some way, standing still |
-| `Tape.new()`, `Tape.with_capacity(ticks)` | an empty tape |
-| `Tape.push(input, edits)` | the record of the next tick; refuses a float that is not finite and an unknown button |
-| `Tape.at(tick)` | the `Record` (`input`, `edits`) that `step` reads when `World.tick` is `tick` |
+| `Tape.new()`, `Tape.with_capacity(ticks)` | an empty tape for one player |
+| `Tape.with_seats(ticks, seats)`, `Tape.seats()` | the same for so many |
+| `Tape.push(input, edits)` | the record of the next tick; refuses a float that is not finite and an unknown button. The input is seat 0's |
+| `Tape.push_all(inputs, edits)` | the same with an input for each seat; those it has none for are at rest |
+| `Tape.at(tick)` | the `Record` (`inputs`, `edits`) that `step` reads when `World.tick` is `tick`. `record.input(seat)` is one of them |
+| `put_change(mut out, was, now)`, `take_change(data, mut at, was)` | an input as what changed since another, 1 to 15 bytes: how a tape of many is written, and what `pkg/net` sends |
 | `Tape.len()`, `Tape.edit_count()` | |
 | `Tape.truncate(ticks)` | forgets every record from tick `ticks` on, with its edits: the tape that was recorded only that far. Nothing happens if the tape is no longer than that |
 | `Tape.encode(mut out)`, `Tape.parse(data)` | the file, and back; `parse` fails with `BadTape` |
@@ -198,9 +224,21 @@ tape.encode(mut file)
 | `Tape.made_for(shapes)`, `Tape.shapes()`, `Tape.fits(mut w)` | says which world the tape is of (`w.physics.shapes()` at its beginning); which it said; whether a world's shapes begin with those. `Rewind.seek` refuses one that does not fit (`BadSnapshot.OtherShapes`) |
 
 The file, little-endian: `DUNTAPE1`, u32 ticks, u32 edits, or `DUNTAPE2` with 12 bytes of shapes after them for a tape that says its world (`DUNTAPE3` and `4` are the same two for a tape with `hands`, 15 bytes a tick); then 4 bytes a tick, 29 bytes an
-edit (tick, kind, handle, four floats as bits). A tape has exactly one encoding; anything else is
+edit (tick, kind, handle, four floats as bits). A tape for more than one player is `DUNTAPE5`, or `6` if it says its world: it has u32 seats
+more, and of each tick only the seats whose input is another than in the tick before. A tape for one is the bytes it always was. A tape has exactly one encoding; anything else is
 refused. The layout is at the top of `src/tape.blood`. An edit that wakes is kind 4, added after
-the first tapes were recorded: a tape without one is the bytes it always was.
+the first tapes were recorded, and the two for seats are 5 and 6: a tape without one is the bytes it always was.
+
+A minute of tape, with players who change what they do about once a second and of whom half turn a camera for half of the time:
+
+| Players | File | In memory |
+|---|---|---|
+| 1 | 16 KB | 58 KB |
+| 8 | 52 KB | 0.5 MB |
+| 128 | 753 KB | 7.4 MB |
+
+A tick in which nobody changed anything is one byte. In memory every input is there in full, 16 bytes each; a match of hours for 128 would be
+written away in pieces, which is not built.
 
 ## Snapshot and hash
 
@@ -215,6 +253,7 @@ w.restore(game, s)?                                  // both halves back, or nei
 |---|---|
 | `World.snapshot(game, mut into)` | packs the tick, the generator, the walkers with their definitions, the waters, the physics world's bytes and the game's bytes. Fails with `Nan { field, index }` |
 | `Snapshot.hash()`, `tick()`, `bytes()`, `is_empty()`, `clear()` | |
+| `Snapshot.game()` | the game's half of it, as `Game.pack` wrote it |
 | `Snapshot.from_bytes(data)` | a snapshot from another process or machine |
 | `World.restore(game, s)` | fails with `BadSnapshot` (`.Empty`, `.NotASnapshot`, `.OtherVersion`, `.Broken`, `.GameRefused`, `.OtherShapes`), and then nothing has changed in either half |
 
@@ -301,6 +340,12 @@ jumps, and 20 edits. `steady_with_sleep` and `steady_whole_ticks` run ticks unde
 memory; the ceilings are in their `@budget` attributes and nowhere else. `close(game)` gives the
 stand-in's state back.
 
+## `sim.testmany`
+
+Test content: a field for up to 132 players, with walls, blocks, a slope and 24 crates; what each player's hands do, made from a seed; and a game half that is a plain
+value, so that a match runs on any thread. Its hashes are written in `src/seats_tests.blood`, for 8 and for 128 players, and are the same after going
+back 8 ticks at every tick, and among sixteen matches at once on many threads. A machine that computes another world goes red there.
+
 ## `sim.testlevel`
 
 Test content too: a second room, with what the first has none of, in one world. A mesh for ground
@@ -318,11 +363,12 @@ Counted by `@budget(max_heap_allocs: N)` on each phase, in the two rooms' `stead
 |---|---|---|
 | input, water, the game's second call, the frame value | 0 | 0 |
 | the game's first call | 0 of its own; a push that wakes sleepers asks inside bbox3d | at most 38 in a tick: it makes and removes bodies |
-| bbox3d's step | at most 10 in a step | at most 8 |
-| the walkers | 0 | at most 4: bbox3d on a mesh |
+| bbox3d's step | at most 10 in a step | at most 4 |
+| the walkers | 0 | 0, on a mesh too since bbox3d 0.2.3 |
 | numbers for new shapes (`list_shapes`) | 0 | at most 51, in the tick a new kind of shape is made; 0 in others |
 
-The first room's whole run asks at most 222 times. With sleeping off its whole tick asks for none
+With 128 players (`sim.testmany`) all that is ours asks for none either; bbox3d's step does, whenever more crates touch than ever did.
+The first room's whole run asks at most 218 times. With sleeping off its whole tick asks for none
 from tick 4,801. A snapshot asks about 30 times, inside bbox3d, between ticks. Why is in
 [`phys`](../phys/README.md#memory-in-a-step).
 

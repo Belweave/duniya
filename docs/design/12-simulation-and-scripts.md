@@ -7,12 +7,27 @@
   As built the tape also holds what commands change (`move`, `push`): an edit is done to the
   world at once and written into the tape with the next tick, and a replay applies it at the
   start of that tick. A recording and its replay give the same hash.
+- **A tick knows a list of players** (D-163). A world is made with so many seats, 1 or 128; a record has an input for each, and the seats are
+  steered in their order. People join and drop out by a record on the tape. A walker in no seat is moved by the game. A world
+  in which nobody sits but in the first seat has the tape, the snapshot and the hashes it had when a tick knew one player.
 - No clock, no random source, no file and no thread identity is visible inside the simulation.
   Time is the tick number. Chance is a seeded generator stored in the world.
 - Work spread over several ticks is spread by **count per tick**, never by a time budget, or two
   machines diverge.
 - Ties have a total order: lowest entity id, then lowest clip and frame index.
 - Buffered inputs and cancel windows are counted in ticks.
+
+### Players over a line (D-163)
+
+**Built**: [`pkg/net`](../../pkg/net/README.md), a session for 2 to 8 players, with no transport under it.
+
+- Only inputs travel, several ticks in each message, and again until the other says it has them. So a lost message does no harm.
+- Each player steps their own world at once and **guesses** what has not come: the last input held. When the real one is another, the world goes back to
+  that tick and plays again. The state after a tick for which every input has come is the same on every machine, whatever the line did.
+- **Such a tick is final; what is after it is shown and not decided.** A sound that would be odd to take back, and a score, wait for it.
+- The hashes of final ticks are compared, and the first that differs is named. That is how a fault in determinism is found in the field.
+- **128 players want something else**: a server that decides, sends each player what is near, and lets a player's machine guess only their own walker. Guessing for
+  everybody means playing everybody again on every machine. Not built. The seats, the tape, the snapshot and the message of inputs serve both.
 
 ### What determinism buys
 
@@ -88,6 +103,9 @@ walkers that landed) is there as events in the image's second call of the same t
 - **Immediate**: delivered inside the same tick, in phase order. For animation-timed gameplay
   (a hit frame spawning a projectile), where a tick's delay is visible. Santa Monica's deferral
   hurt combat for exactly this reason. An immediate handler's reach is stated in its type.
+
+A list of the **noises** made in a tick, for whoever hears, is designed and not built. The game would say a noise in either call (where, how
+far it reaches, whose), and it would lie in the same list of events, behind those of the walkers. It would be no state: what somebody heard is, and that is the mind's.
 
 Subscriptions carry **filters** that the engine evaluates before calling gameplay code: "only when
 the entity is the player", "only when the region is this one". The rule from Santa Monica: when a

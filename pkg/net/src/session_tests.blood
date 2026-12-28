@@ -1,0 +1,458 @@
+/// The proof of the session: players over a bad line end with the world of one who was given the true inputs from the start.
+/// The hashes are written here, so that a machine that computes another world goes red. All of it, 10,000 ticks a match:
+/// `NET_FULL=1 blood test --release pkg/net -k "over a bad line" --show-output`. The gate runs the first of them.
+namespace net
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn is_full() -> bool needs { std.sys.Env } { std.sys.Env.var("NET_FULL") is .Some(_) }
+
+/// The field's game half, asked as a session asks. With `fault` a crate is pushed in that tick in this world only.
+priv fn ask_half(mut h: sim.testmany.Half, ask: Ask, mut w: sim.World, mut bytes: std.bytes.Bytes, fault: u64) -> u32 {
+    match ask {
+        .Before => {
+            if fault != 0 && w.tick == fault {
+                let last = w.physics.bodies()[w.physics.bodies().len - 1]
+                let _ = try w.physics.push(last, phys.Vec3.new(0.0, 0.5, 0.0))
+            }
+            h.tick(.Before, mut w)
+        }
+        .After => h.tick(.After, mut w),
+        .Pack => {
+            h.pack(mut bytes)
+            0
+        }
+        .Unpack => if h.unpack(bytes.view_of()) { 0 } else { 1 },
+    }
+}
+priv fn tick_field(mut s: Session, mut w: sim.World, mut h: sim.testmany.Half, input: sim.Input, fault: u64) -> Went fails { sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } {
+    s.tick_with(mut w, input) { ask, mut world, mut bytes => ask_half(mut h, ask, mut world, mut bytes, fault) }?
+}
+priv fn settle_field(mut s: Session, mut w: sim.World, mut h: sim.testmany.Half, fault: u64) fails { sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } {
+    let _ = s.settle_with(mut w) { ask, mut world, mut bytes => ask_half(mut h, ask, mut world, mut bytes, fault) }?
+}
+priv fn begin_field(setup: Setup, mut w: sim.World, mut h: sim.testmany.Half) -> Session fails { BadSetup, sim.Nan, phys.Refusal, sim.GameStopped } {
+    Session.begin_with(setup, mut w) { ask, mut world, mut bytes => ask_half(mut h, ask, mut world, mut bytes, 0) }?
+}
+
+/// One player: their world, their session, and a hash of everything that was told as final, in the order it was told.
+priv struct Side { field: sim.testmany.Match, session: Session, told: std.hash.Xxh64, next: u64, tape: sim.Tape }
+
+priv fn Side.new(setup: Setup) -> Side fails { BadSetup, sim.Nan, phys.Refusal, core.PoolFull, core.Stale, sim.GameStopped } {
+    let m = sim.testmany.Match.new(setup.players, true)?
+    let s = begin_field(setup, mut m.world, mut m.half)?
+    Side { field: move m, session: move s, told: std.hash.Xxh64.new(0), next: 1, tape: sim.Tape.with_seats(0, setup.players) }
+}
+
+priv fn put_event(mut h: std.hash.Xxh64, tick: u64, e: sim.Event) {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_u64_le(tick)
+    b.push_u32_le(e.body.handle.index)
+    b.push_u32_le(e.other.handle.index)
+    b.push_u32_le(e.walker.handle.index)
+    b.push_u32_le(e.speed.to_bits())
+    b.push_u32_le(e.point.x.to_bits())
+    b.push_byte(match e.what { .Met => 1u8, .MetAgain => 2, .CameIn => 3, .WentOut => 4, .Landed => 5, .Left => 6, .ChangedDepth => 7, .IsIn => 8 })
+    h.update(b)
+}
+
+/// What the last call made final, told once and in order.
+priv fn Side.listen(mut d: Side) -> bool {
+    let (from, to) = d.session.settled()
+    for t in from..to {
+        if t != d.next || !d.session.keeps(t) || d.session.missed(t) != 0 { return false }
+        d.next += 1
+        for e in d.session.happened(t) { put_event(mut d.told, t, e) }
+        let inputs: Vec<sim.Input> = []
+        for seat in 0..d.tape.seats() {
+            let .Some(i) = d.session.given(seat, t) else { return false }
+            inputs.push(i)
+        }
+        if (try d.tape.push_all(inputs, [])) is .Err(_) { return false }
+    }
+    true
+}
+
+/// The true record of a tick: what each player gave, `delay` ticks before.
+priv fn true_inputs(tape: sim.Tape, tick: u64, delay: u64, mut into: Vec<sim.Input>) {
+    into.clear()
+    for seat in 0..tape.seats().to_u64() { into.push(if tick < delay { sim.Input {} } else { tape.at(tick - delay).input(seat) }) }
+}
+
+/// The world that was given the true inputs from the start: its hash at the end, that of all that happened, and the low half of each tick's.
+priv struct Truth { hash: u64, told: u64, each: Vec<u32> }
+priv fn truth(tape: sim.Tape, ticks: u64, delay: u64) -> Truth fails { sim.Nan, phys.Refusal, core.PoolFull, core.Stale, sim.GameStopped } {
+    let m = sim.testmany.Match.new(tape.seats(), true)?
+    let inputs: Vec<sim.Input> = []
+    let told = std.hash.Xxh64.new(0)
+    let s = sim.Snapshot.new()
+    let each: Vec<u32> = [0]
+    for t in 0..ticks {
+        true_inputs(tape, t, delay, mut inputs)
+        m.step(sim.Record { inputs: inputs, edits: [] })?
+        for i in 0..m.world.events() { if m.world.event(i) is .Some(e) { put_event(mut told, t + 1, e) } }
+        m.snapshot(mut s)?
+        each.push(low(s.hash()))
+    }
+    Truth { hash: s.hash(), told: told.finish(), each: move each }
+}
+
+/// How a match went.
+@derive(Copy, Eq, Show)
+priv struct Story { turns: u64, times: u64, ticks: u64, furthest: u64, waited: u64, bytes: u64, sent: u64, lost: u64, parted: bool, hash: u64 }
+
+/// What went wrong in a match, in words.
+priv struct Wrong { why: str }
+priv fn must(so: bool, why: str) fails { Wrong } { if !so { fail Wrong { why: why.clone() } } }
+
+/// One player's part of a turn: what has come is heard, the world goes on or waits, what is final is told, and everybody is written to.
+priv fn Side.turn(mut d: Side, me: u64, players: u32, mut line: Line, turn: u64, tape: sim.Tape, fault: u64, mut out: std.bytes.Bytes) fails { Wrong, Refused, sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } {
+    loop {
+        let .Some(data) = line.take(turn, me.to_u32()) else { break }
+        let _ = d.session.hear(data)?
+    }
+    let at = d.field.world.tick
+    if at < tape.len() { let _ = tick_field(mut d.session, mut d.field.world, mut d.field.half, tape.at(at).input(me), fault)? }
+    else { settle_field(mut d.session, mut d.field.world, mut d.field.half, fault)? }
+    must(d.listen(), "a final tick was told twice, not at all or out of order")?
+    for j in 0..players {
+        if j.to_u64() == me { continue }
+        out.clear()
+        d.session.say(j, mut out)
+        line.send(turn, j, out.view_of())
+    }
+}
+
+/// A match of `players` until every world is final at `ticks`: the hash of each world and of what it told is held against the truth. With `fault` the last
+/// player's world gets a push of its own in that tick.
+priv fn played(setup: Setup, weather: Weather, ticks: u64, seed: u64, fault: u64) -> Story fails { Wrong, BadSetup, Refused, sim.BadTape, sim.BadSnapshot, sim.Nan, phys.Refusal, core.PoolFull, core.Stale, sim.GameStopped } {
+    let players = setup.players.to_u64()
+    let sides: Vec<Side> = []
+    for i in 0..setup.players { sides.push(Side.new(Setup { me: i, ..setup })?) }
+    let tape = sim.testmany.tape(sides[0].field.world, setup.players, seed, ticks, false)?
+    let want = truth(tape, ticks, setup.delay.to_u64())?
+    let line = Line.new(weather, seed)
+    let out = std.bytes.Bytes.with_capacity(MESSAGE_MOST)
+    let turn: u64 = 0
+    loop {
+        let done: u64 = 0
+        for i in 0..players {
+            sides[i].turn(i, setup.players, mut line, turn, tape, if i == players - 1 { fault } else { 0 }, mut out)?
+            if sides[i].session.final_tick() >= ticks { done += 1 }
+        }
+        turn += 1
+        if done == players { break }
+        must(turn < ticks * 20 + 1000, "the match stands still")?
+    }
+    let all = Story { turns: turn, times: 0, ticks: 0, furthest: 0, waited: 0, bytes: line.bytes, sent: line.sent, lost: line.lost, parted: false, hash: want.hash }
+    let s = sim.Snapshot.new()
+    for i in 0..players {
+        sides[i].field.snapshot(mut s)?
+        if fault == 0 {
+            must(sides[i].field.world.tick == ticks && s.hash() == want.hash, "player $i ended in another world than the true one")?
+            must(sides[i].told.finish() == want.told, "player $i was told something else than what happened")?
+        }
+        // The tape that a player wrote of final ticks is the true one, also of a match that parted.
+        must(sides[i].tape.len() == ticks, "player $i has a tape of ${sides[i].tape.len()} ticks")?
+        let inputs: Vec<sim.Input> = []
+        for t in 0..ticks {
+            true_inputs(tape, t, setup.delay.to_u64(), mut inputs)
+            must(sides[i].tape.at(t).inputs == inputs, "player $i wrote another input for tick $t than the true one")?
+        }
+        let c = sides[i].session.count()
+        all.times += c.times
+        all.ticks += c.ticks
+        all.furthest = std.num.max(all.furthest, c.furthest)
+        all.waited += c.waited
+        if sides[i].session.parted() is .Some(p) {
+            all.parted = true
+            // The very tick, and only the one player's hash is not the true world's.
+            must(fault != 0 && p.tick == fault && (p.mine == want.each[p.tick]) == (i != players - 1), "player $i names tick ${p.tick}")?
+            must(i == players - 1 || p.seat.to_u64() == players - 1, "player $i names another player")?
+        } else { must(fault == 0, "player $i did not see that the worlds parted")? }
+    }
+    all
+}
+
+priv fn how_it_went(setup: Setup, weather: Weather, ticks: u64, seed: u64, fault: u64) -> Result<Story, str> {
+    try { Result<Story, str>.Ok(played(setup, weather, ticks, seed, fault)?) } catch {
+        Wrong { why } => .Err(why.clone()),
+        core.Stale { .. } => .Err("a stale handle"),
+        sim.GameStopped { tick, code } => .Err("the game stopped at $tick with $code"),
+        _ => .Err("something was refused"),
+    }
+}
+
+/// 100 ms and 200 ms there and back, in ticks one way, with a twentieth and a fifth lost.
+priv const FAIR: Weather = Weather { delay: 3, jitter: 2, lost: 50, twice: 20 }
+priv const FOUL: Weather = Weather { delay: 6, jitter: 4, lost: 200, twice: 50 }
+
+/// The end hashes, as an Apple M4 made them (Blood 0.0.25), for 2, 4 and 8 players: they are the true world's, so the line is nowhere in them.
+priv const SHORT: [u64; 3] = [10553908278825950635, 4259827235662754040, 5368916491074837504]
+priv const WHOLE: [u64; 3] = [2673903476099410501, 13737809310009606165, 1836774775257800454]
+
+test "2, 4 and 8 players over a bad line all end in the world of one who had the true inputs from the start" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ticks: u64 = if is_full() { 10000 } else { 400 }
+        let cases: Vec<(u32, Weather, str)> = []
+        for players in [2u32, 4, 8] {
+            cases.push((players, FAIR, "100 ms, 5% lost"))
+            cases.push((players, FOUL, "200 ms, 20% lost"))
+        }
+        let ends = std.tasks.par_map(cases) { c => how_it_went(Setup { game: 7, me: 0, players: c.0, ahead: 14 }, c.1, ticks, 20261227, 0) }
+        for i in 0..cases.len() {
+            let (players, _, name) = cases[i]
+            match ends[i] {
+                .Err(why) => return std.test.fail_msg("$players players, $name: $why"),
+                .Ok(s) => say("$players players, $name, $ticks ticks: back ${s.times} times, ${s.ticks} ticks in all, ${s.furthest} at most, waited ${s.waited}, ${s.turns} turns, ${s.bytes / s.sent} bytes a message, ${s.lost} of ${s.sent} lost, hash ${s.hash}"),
+            }
+        }
+        for i in 0..cases.len() {
+            let .Ok(s) = ends[i] else { return std.test.fail_msg("it was well a moment ago") }
+            assert s.times > ticks / 20 && s.furthest <= 14 && s.lost > 0
+            assert s.hash == (if is_full() { WHOLE } else { SHORT })[i / 2]
+        }
+    }
+}
+
+test "worlds that are not the same any more are seen by everybody, by the first tick that differs and whose it is" {
+    for (players, fault) in [(2u32, 97u64), (4, 150)] {
+        match how_it_went(Setup { game: 9, me: 0, players, ahead: 12 }, FAIR, 260, 5, fault) {
+            .Err(why) => return std.test.fail_msg("$players players: $why"),
+            .Ok(s) => assert s.parted,
+        }
+    }
+}
+
+// ---- one at a time, by hand
+
+priv fn small() -> sim.World fails { phys.Refusal, core.PoolFull, core.Stale } { sim.testmany.build(2, true)? }
+priv fn pair(ahead: u32, delay: u32) -> Vec<Side> fails { BadSetup, sim.Nan, phys.Refusal, core.PoolFull, core.Stale, sim.GameStopped } {
+    let sides: Vec<Side> = []
+    for i in 0..2u32 { sides.push(Side.new(Setup { game: 1, me: i, players: 2, ahead, delay })?) }
+    sides
+}
+priv fn said(s: Session, to: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    s.say(to, mut out)
+    out.into_vec()
+}
+priv fn go(mut d: Side, input: sim.Input) -> Went fails { sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } { tick_field(mut d.session, mut d.field.world, mut d.field.half, input, 0)? }
+priv fn refusal(mut s: Session, data: [u8]) -> Option<Refused> {
+    match try s.hear(data) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+/// All that a message can change, as one number.
+priv fn trace(s: Session) -> u64 {
+    let b = std.bytes.Bytes.new()
+    for p in s.peers { for n in [p.have, p.acked, p.heard, p.checked, p.told] { b.push_u64_le(n) } }
+    for i in s.inputs { sim.put_change(mut b, sim.Input {}, i) }
+    for h in s.theirs { b.push_u32_le(h) }
+    b.push_u64_le(s.wrong ?? 77777)
+    b.push_u64_le(if s.parted is .Some(p) { p.tick } else { 88888 })
+    std.hash.xxh64(b.view_of(), 0)
+}
+/// The message with a right sum again, as somebody writes it who knows how.
+priv fn sealed(data: [u8]) -> Vec<u8> {
+    let v = data.to_vec()
+    let end = v.len() - SUM
+    v.put_u32_le(end, sum_of(v.view_of()[..end]))
+    v
+}
+
+test "a guess holds the last input that came, and it goes back only when that was wrong, as far as it must" {
+    let sides = pair(8, 0)?
+    let walk = sim.Input { move_y: 100 }
+    // The other plays three ticks and is heard once: two guesses of rest were right and the third was not.
+    for t in 0..3u64 { assert go(mut sides[1], if t == 2 { walk } else { sim.Input {} })? == Went.Stepped { back: 0 } }
+    for _ in 0..5u64 { assert go(mut sides[0], sim.Input {})? == Went.Stepped { back: 0 } }
+    assert sides[0].session.final_tick() == 0
+    let _ = sides[0].session.hear(said(sides[1].session, 0))?
+    assert sides[0].session.final_tick() == 0
+    assert go(mut sides[0], sim.Input {})? == Went.Stepped { back: 3 }
+    assert sides[0].session.final_tick() == 3 && sides[0].session.settled() == (1, 4)
+    // It walks on, as it did last. That turns out right, so nothing is played again.
+    for _ in 0..2u64 { let _ = go(mut sides[1], walk)? }
+    let _ = sides[0].session.hear(said(sides[1].session, 0))?
+    assert go(mut sides[0], sim.Input {})? == Went.Stepped { back: 0 }
+    assert sides[0].session.final_tick() == 5 && sides[0].session.settled() == (4, 6) && sides[0].session.count() == Count { times: 1, ticks: 3, furthest: 3, waited: 0 }
+}
+
+test "it waits when it is as far ahead as it may be, says for whom, and the input given then is not taken" {
+    let sides = pair(3, 1)?
+    for _ in 0..3u64 { assert go(mut sides[0], sim.Input {})? is .Stepped { .. } }
+    let tick = sides[0].field.world.tick
+    for _ in 0..4u64 { assert go(mut sides[0], sim.Input { move_x: 9 })? == Went.Waits { seat: 1, back: 0 } }
+    assert sides[0].field.world.tick == tick && sides[0].session.count().waited == 4
+    // What the other hears has no such input in it: three given, and one tick of delay before them.
+    let _ = sides[1].session.hear(said(sides[0].session, 1))?
+    assert sides[1].session.peers[0].have == 4
+    for r in 0..4u64 { assert sides[1].session.inputs[r] == sim.Input {} }
+    let _ = go(mut sides[1], sim.Input {})?
+    let _ = sides[0].session.hear(said(sides[1].session, 0))?
+    assert go(mut sides[0], sim.Input {})? is .Stepped { .. }
+}
+
+test "what the other has is not sent again, and what was lost is in the next message" {
+    let sides = pair(8, 0)?
+    for t in 0..4u64 { let _ = go(mut sides[0], sim.Input { move_x: t.to_i8() })? }
+    // The first is lost. The second has everything.
+    let _ = said(sides[0].session, 1)
+    let all = said(sides[0].session, 1)
+    assert all[14] == 4
+    let _ = sides[1].session.hear(all)?
+    // The same again, late or twice, does nothing.
+    let was = trace(sides[1].session)
+    let _ = sides[1].session.hear(all)?
+    assert trace(sides[1].session) == was
+    let _ = go(mut sides[1], sim.Input {})?
+    let _ = sides[0].session.hear(said(sides[1].session, 0))?
+    assert said(sides[0].session, 1)[14] == 0
+    let _ = go(mut sides[0], sim.Input {})?
+    assert said(sides[0].session, 1)[14] == 1
+}
+
+test "each thing that can be wrong with a message is refused by its name, and nothing of it is kept" {
+    let sides = pair(8, 2)?
+    for t in 0..3u64 {
+        let _ = go(mut sides[0], sim.Input { move_y: 90, turn: t.to_i8() })?
+        let _ = go(mut sides[1], sim.Input { move_y: 50, turn: t.to_i8() })?
+    }
+    let good = said(sides[1].session, 0)
+    let three = Side.new(Setup { game: 1, me: 1, players: 3, ahead: 8 })?
+    let other = Side.new(Setup { game: 2, me: 1, players: 2, ahead: 8 })?
+    let s = std.mem.replace(mut sides[0].session, move three.session)
+    let was = trace(s)
+    assert refusal(mut s, good[..31]) == Option.Some(Refused.TooShort) && refusal(mut s, []) == Option.Some(Refused.TooShort)
+    let long: Vec<u8> = Vec.filled<u8>(MESSAGE_MOST + 1, 0)
+    assert refusal(mut s, long) == Option.Some(Refused.TooLong)
+    assert refusal(mut s, sealed(bend(good, 0, 'X'))) == Option.Some(Refused.NotOurs)
+    assert refusal(mut s, sealed(bend(good, 3, '2'))) == Option.Some(Refused.OtherVersion)
+    for at in 4..good.len() { assert refusal(mut s, bend(good, at, good[at] ^ 16)) == Option.Some(Refused.Damaged) }
+    assert refusal(mut s, said(other.session, 0)) == Option.Some(Refused.OtherMatch)
+    assert refusal(mut s, said(sides[0].session, 0)) == Option.Some(Refused.OtherMatch)
+    assert refusal(mut s, sealed(bend(good, 9, 1))) == Option.Some(Refused.NotForMe)
+    assert refusal(mut s, sealed(bend(good, 8, 0))) == Option.Some(Refused.NotAPlayer) && refusal(mut s, sealed(bend(good, 8, 2))) == Option.Some(Refused.NotAPlayer)
+    assert refusal(mut s, sealed(bend(good, 14, good[14] + 1))) == Option.Some(Refused.Broken) && refusal(mut s, sealed(bend(good, 15, good[15] + 1))) == Option.Some(Refused.Broken)
+    assert refusal(mut s, sealed(bend(good, 10, 200))) == Option.Some(Refused.TooFar) && refusal(mut s, sealed(bend(good, 13, 255))) == Option.Some(Refused.TooFar)
+    assert refusal(mut s, sealed(bend(good, 20, 200))) == Option.Some(Refused.TooFar)
+    assert refusal(mut s, sealed(bend(good, 10, 3))) == Option.Some(Refused.Gap)
+    assert refusal(mut s, sealed(bend(good, 16, 99))) == Option.Some(Refused.NeverSent) && refusal(mut s, sealed(bend(good, 24, 99))) == Option.Some(Refused.NeverSent)
+    assert trace(s) == was
+    assert refusal(mut s, good) is .None && trace(s) != was
+    // Said once, a tick's input stays what it was. The last input's turn is the last byte before the one hash.
+    let had = trace(s)
+    assert refusal(mut s, sealed(bend(good, good.len() - 9, 77))) == Option.Some(Refused.Contradicts)
+    assert trace(s) == had
+}
+
+priv fn bend(data: [u8], at: u64, v: u8) -> Vec<u8> {
+    let b = data.to_vec()
+    b[at] = v
+    b
+}
+
+test "rubbish of every kind is refused or does no harm, and leaves nothing behind when it is refused" {
+    let sides = pair(6, 1)?
+    let s: u64 = 4711
+    let (refused, taken) = (0u64, 0u64)
+    for t in 0..40u64 {
+        for i in 0..2u64 { let _ = go(mut sides[i], sim.Input { move_x: (t % 5).to_i8(), hands: if t % 3 == 0 { .None } else { .Some(sim.Hands { yaw: t.to_u16() }) } })? }
+        let good = said(sides[1].session, 0)
+        let kept = trace(sides[0].session)
+        for n in 0..60u64 {
+            s = stir(s)
+            let bad: Vec<u8> = if n % 3 == 0 { [(stir(s + k) >> 32).to_u8() for k in 0..s % 300] } else {
+                let b = good.clone()
+                for k in 0..1 + s % 4 { b[stir(s ^ k) % b.len()] = (stir(s + k) >> 32).to_u8() }
+                if n % 3 == 1 { b.truncate(SUM + s % (b.len() - SUM)) }
+                b
+            }
+            // Half of it with a right sum, so that it is read to the end.
+            let given = if n % 2 == 0 && bad.len() >= SUM { sealed(bad) } else { move bad }
+            // A lie that is well told cannot be told from the truth: such a one is only not to end the program. It is heard by a session that is thrown away.
+            if refusal(mut sides[0].session, given) is .Some(_) {
+                assert trace(sides[0].session) == kept
+                refused += 1
+            } else {
+                taken += 1
+                let again = pair(6, 1)?
+                sides = move again
+                break
+            }
+        }
+        for i in 0..2u64 {
+            let data = said(sides[1 - i].session, i.to_u32())
+            let _ = sides[i].session.hear(data)?
+        }
+    }
+    assert refused > 800 && taken > 3
+}
+
+@overflow(wrap)
+priv fn stir(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+test "a setup that cannot be is refused by its name" {
+    let w = small()?
+    let ok = Setup { game: 1, me: 0, players: 2 }
+    for (setup, why) in [(Setup { players: 1, ..ok }, BadSetup.Players), (Setup { players: 9, ..ok }, .Players), (Setup { me: 2, ..ok }, .NotAPlayer), (Setup { players: 3, ..ok }, .NoSeats), (Setup { ahead: 61, ..ok }, .TooFar), (Setup { delay: 31, ..ok }, .TooFar), (Setup { delay: 0, ahead: 0, ..ok }, .TooFar)] {
+        let got: Option<BadSetup> = try { let _ = Session.begin(setup, mut w, sim.Game.none())?; Option<BadSetup>.None } catch { BadSetup.Players => .Some(.Players), BadSetup.NotAPlayer => .Some(.NotAPlayer), BadSetup.NoSeats => .Some(.NoSeats), BadSetup.TooFar => .Some(.TooFar), _ => .None }
+        assert got == Option.Some(why)
+    }
+}
+
+test "with the longest delay and the furthest ahead every message fits, and the worlds are still one" {
+    match how_it_went(Setup { game: 3, me: 0, players: 2, delay: 30, ahead: 60 }, Weather { delay: 40, jitter: 10, lost: 300, twice: 100 }, 300, 11, 0) {
+        .Err(why) => return std.test.fail_msg(why),
+        .Ok(s) => assert s.furthest > 14 && s.bytes / s.sent < MESSAGE_MOST,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn talk(mut a: Session, b: Session, mut out: std.bytes.Bytes) fails { Refused } {
+    out.clear()
+    b.say(0, mut out)
+    let _ = a.hear(out)?
+}
+
+test "to say and to hear asks for no memory" {
+    let sides = pair(8, 2)?
+    let out = std.bytes.Bytes.with_capacity(MESSAGE_MOST)
+    for t in 0..30u64 {
+        for i in 0..2u64 { let _ = go(mut sides[i], sim.Input { move_x: (t % 7).to_i8() })? }
+        let one = sides.pop()?
+        talk(mut sides[0].session, one.session, mut out)?
+        sides.push(move one)
+        let _ = sides[1].session.hear(said(sides[0].session, 1))?
+    }
+    assert sides[0].session.final_tick() >= 28
+}
+
+test "a line does what its weather says, the same for the same seed" {
+    let went: Vec<Vec<u64>> = []
+    for _ in 0..2u64 {
+        let l = Line.new(Weather { delay: 3, jitter: 2, lost: 100, twice: 50 }, 9)
+        let order: Vec<u64> = []
+        for t in 0..2000u64 {
+            l.send(t, 1, [(t & 255).to_u8(), (t >> 8).to_u8()])
+            assert l.take(t, 0) is .None
+            loop {
+                let .Some(d) = l.take(t, 1) else { break }
+                let n = d[0].to_u64() + (d[1].to_u64() << 8)
+                assert t >= n + 3 && t <= n + 5
+                order.push(n)
+            }
+        }
+        let behind: u64 = 0
+        for i in 1..order.len() { if order[i] < order[i - 1] { behind += 1 } }
+        assert l.sent == 2000 && l.lost > 150 && l.lost < 250 && behind > 200 && order.len() > 1800 && order.len() + l.lost > 2050
+        went.push(move order)
+    }
+    assert went[0] == went[1]
+}

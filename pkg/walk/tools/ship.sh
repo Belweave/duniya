@@ -10,6 +10,7 @@
 #
 # Wants out/clips.anim of pkg/walk (tools/clips.sh). The last line is GREEN or RED. About a minute, and the first build.
 set -u
+plants=${1:-}
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../../.." && pwd); cd "$root" || exit 2
 PATH=$HOME/.blood/bin:$PATH; export PATH
 out=$root/pkg/walk/out; app="$root/out/Grey Room.app"; proof=$root/out/proof; json=pkg/walk/app/app.json
@@ -34,12 +35,11 @@ walk tour script=pkg/walk/tapes/tour.pad name=ship-tour || red="$red development
 for t in pool stairs low corner; do walk $t "script=pkg/walk/tapes/$t.pad" "name=ship-$t" & done; wait
 # The pictures are of the tape: a script's look is rounded only on its way to the tape.
 walk drawn "play=$out/ship-tour.tape" name=ship-tour frame=small shots=60,268 || red="$red development-pictures"
-tapes=""; for t in $tours; do [ -f "$out/ship-$t.tape" ] || red="$red development-$t"; tapes="$tapes $out/ship-$t.tape"; done
+set --; for t in $tours; do [ -f "$out/ship-$t.tape" ] || red="$red development-$t"; set -- "$@" "$out/ship-$t.tape"; done
 [ -z "$red" ] || { echo "RED:$red"; exit 1; }
 
 python3 pkg/ship/tools/ship.py $json || { echo "RED: not shipped"; exit 1; }
-# shellcheck disable=SC2086  # the checkout's path has no space, or walk.sh would not work either
-python3 pkg/ship/tools/alone.py "$app" $tapes --pictures "60,268=$out" --pad pkg/walk/tapes/round.pad || red="$red alone"
+python3 pkg/ship/tools/alone.py "$app" "$@" --pictures "60,268=$out" --pad pkg/walk/tapes/round.pad || red="$red alone"
 # What its window shows first, drawn by the app itself through the deferred frame, off screen.
 rm -rf "$proof/home-first"; mkdir -p "$proof/home-first"
 env -i HOME="$proof/home-first" PATH=/usr/bin:/bin "$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")" first > "$out/ship-first.txt" 2>&1
@@ -49,7 +49,7 @@ walk back "play=$proof/session.tape" name=ship-back || red="$red session-played-
 grep -E '^(NOTE|DIFFERS|figure ticks|replay)' "$out/ship-back.txt" | sed 's/^/the kept session, played by the development build: /'
 grep -q '^replay ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" && grep -q '^figure ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" || red="$red session-differs"
 
-if [ "${1:-}" = --plants ]; then
+if [ "$plants" = --plants ]; then
     one=$out/ship-tour.tape; planted=$proof/planted
     must() { want=$1; name=$2; shift 2; "$@" > "$proof/$name.txt" 2>&1; got=$?
         if [ $got = "$want" ]; then echo "as it must: $name: $(grep -E 'NOT HELD|GREEN' "$proof/$name.txt" | head -1 | cut -c1-230)"; else echo "NOT AS IT MUST: $name ended $got, not $want"; tail -5 "$proof/$name.txt"; red="$red $name"; fi; }

@@ -1,0 +1,88 @@
+/// What one player sends another: inputs, what of the other's has come, and the hashes of ticks that are final.
+///
+///     0   "DNT1"                the last byte is the version
+///     4   u32 key               which match it is of, and of which setup (`key_of`)
+///     8   u8 from, u8 to        seats
+///     10  u32 first             the tick whose record the first input is for
+///     14  u8 inputs, u8 hashes  how many of each
+///     16  u32 have              "I have your inputs for every record before this one"
+///     20  u32 hashed            the tick the first hash is of
+///     24  u32 heard             "I have your hashes of every tick before this one"
+///     28  the inputs            each as what changed since the one before it (sim's change.blood), the first since rest
+///     ..  the hashes            u32 each: the low half of the snapshot's
+///     ..  u32 sum               over all bytes before it
+///
+/// The sum finds damage, not malice: whoever can write to the line can make it right. So nothing that is read is believed for it.
+namespace net
+
+/// The longest message, so that it fits one packet of any line. What does not fit goes with the next.
+pub const MESSAGE_MOST: u64 = 1200
+priv const MAGIC: [u8; 3] = b"DNT"
+priv const VERSION: u8 = '1'
+priv const HEAD: u64 = 28
+priv const SUM: u64 = 4
+/// Room that the inputs leave for the first fifteen hashes, and the sum.
+priv const LEAST_HASHES: u64 = 64
+
+/// Why a message was not taken. Nothing of it was kept.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// No message of ours is so short, or so long.
+    TooShort,
+    TooLong,
+    /// It is no message of a session, or one of another version of it.
+    NotOurs,
+    OtherVersion,
+    /// A bit of it changed on the way.
+    Damaged,
+    /// It is of another match, or its sender was set up with other numbers.
+    OtherMatch,
+    /// It is for another seat, or from one that is not another player's.
+    NotForMe,
+    NotAPlayer,
+    /// What it says is not said so: an input or a length that cannot be.
+    Broken,
+    /// It is for ticks that nobody can have come to yet, or leaves out some before them.
+    TooFar,
+    Gap,
+    /// It has something from me that I never sent.
+    NeverSent,
+    /// It says another thing of a tick than its sender said before.
+    Contradicts,
+}
+
+/// A message, but for its inputs and hashes, which lie in the session's own room.
+@derive(Copy)
+priv struct Head { from: u64, first: u64, inputs: u64, have: u64, hashed: u64, hashes: u64, heard: u64 }
+
+priv fn sum_of(data: [u8]) -> u32 { (std.hash.xxh64(data, 0x444E_5431) & 0xFFFF_FFFF).to_u32() }
+
+/// Reads all of a message, or refuses it. What lies in `inputs` and `hashes` is then of it.
+priv fn read(data: [u8], key: u32, me: u32, players: u32, mut inputs: Vec<sim.Input>, mut hashes: Vec<u32>) -> Head fails { Refused } {
+    if data.len < HEAD + SUM { fail .TooShort }
+    if data.len > MESSAGE_MOST { fail .TooLong }
+    for i in 0..3u64 { if data[i] != MAGIC[i] { fail .NotOurs } }
+    if data[3] != VERSION { fail .OtherVersion }
+    let end = data.len - SUM
+    if std.bytes.load_u32_le(data, end) != sum_of(data[..end]) { fail .Damaged }
+    if std.bytes.load_u32_le(data, 4) != key { fail .OtherMatch }
+    if data[9].to_u32() != me { fail .NotForMe }
+    if data[8].to_u32() >= players || data[8].to_u32() == me { fail .NotAPlayer }
+    let h = Head {
+        from: data[8].to_u64(), first: std.bytes.load_u32_le(data, 10).to_u64(), inputs: data[14].to_u64(), hashes: data[15].to_u64(),
+        have: std.bytes.load_u32_le(data, 16).to_u64(), hashed: std.bytes.load_u32_le(data, 20).to_u64(), heard: std.bytes.load_u32_le(data, 24).to_u64(),
+    }
+    inputs.clear()
+    hashes.clear()
+    // Nobody has more to say than there is room for.
+    if h.inputs > inputs.cap() || h.hashes > hashes.cap() { fail .TooFar }
+    let at = HEAD
+    let was = sim.Input {}
+    for _ in 0..h.inputs {
+        was = try { sim.take_change(data[..end], mut at, was)? } catch { _ => fail Refused.Broken }
+        inputs.push(was)
+    }
+    if end - at != 4 * h.hashes { fail .Broken }
+    for i in 0..h.hashes { hashes.push(std.bytes.load_u32_le(data, at + 4 * i)) }
+    h
+}

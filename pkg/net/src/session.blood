@@ -1,0 +1,448 @@
+/// A session: one player's side of a match of 2 to 8, each with a world of their own.
+///
+/// **It guesses.** In each tick the world is stepped at once with what is known. For a player whose input has not come the last
+/// one that came is held. When the real one comes and is another, the world goes back to the tick it is for and plays
+/// again, with every input as it is known then. So the state after a tick for which all inputs have come is the one that anybody has who was given
+/// them from the start, whatever the line did; such a tick is **final**.
+///
+/// **It never goes further ahead** of the last final tick than it was set up to: then it waits, and says for whom.
+///
+/// It is as `sim` is: plain data, with all its room taken at the beginning, and no clock. The world is the caller's, as is the game half;
+/// the session keeps a snapshot of each tick that is not final.
+///
+/// Records are counted as `sim.Tape` counts them: the record of tick `t` is the one read when `World.tick` is `t`, and leads to tick `t + 1`.
+namespace net
+
+/// The most players, and the most ticks of delay and of going ahead. A match of more wants something else: see the README.
+pub const PLAYERS_MOST: u32 = 8
+pub const DELAY_MOST: u32 = 30
+pub const AHEAD_MOST: u32 = 60
+
+/// What a match is played with. All players give the same but for `me`, or they do not hear one another.
+@derive(Copy, Eq, Show)
+pub struct Setup {
+    /// Which match it is: any number they agreed on, another for each match, so that what is still on its way from the last one is not taken.
+    pub game: u64
+    /// The seat of the player here, and how many play. They sit in the seats from 0 on.
+    pub me: u32
+    pub players: u32
+    /// How many ticks after it was given an input is played. Each of them is one tick less to guess, and one more until the player sees what they did.
+    pub delay: u32 = 2
+    /// How many ticks the world may be ahead of the last final one. 0 never guesses.
+    pub ahead: u32 = 8
+    /// How many events of a tick are kept until it is final.
+    pub events: u32 = 64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadSetup {
+    /// Fewer than 2 players, or more than `PLAYERS_MOST`.
+    Players,
+    /// `me` is not one of them.
+    NotAPlayer,
+    /// The world has fewer seats than there are players.
+    NoSeats,
+    /// `delay` or `ahead` is over the most it can be, or both are 0.
+    TooFar,
+}
+
+/// What a tick came to.
+@derive(Copy, Eq, Show)
+pub enum Went {
+    /// The world is one tick on. `back` is how many ticks it had to play again first.
+    Stepped { back: u32 },
+    /// It would be too far ahead: the input of `seat` has not come. The input given was not taken; give the one of then
+    /// next time. `back` is as above.
+    Waits { seat: u32, back: u32 },
+}
+
+/// Two worlds are not the same any more: the first tick whose hashes differ, and whose hash it is that differs from the one here.
+/// Nothing brings them together again. It is a fault in the game, in the engine, or in one player's honesty.
+@derive(Copy, Eq, Show)
+pub struct Parted { pub tick: u64, pub seat: u32, pub mine: u32, pub theirs: u32 }
+
+/// What the session asks of the game half given as one closure (`tick_with`).
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    /// The two calls of a tick (`sim.When`), with the world. 0, or the game's code for why it cannot go on.
+    Before,
+    After,
+    /// Append the half to the bytes. The world is not to be touched. 0, or the game's code for why it cannot.
+    Pack,
+    /// Become what the bytes say. 0, or anything else if they are not its own.
+    Unpack,
+}
+
+/// How often it went back and how far, since the beginning.
+@derive(Copy, Eq, Show)
+pub struct Count { pub times: u64 = 0, pub ticks: u64 = 0, pub furthest: u64 = 0, pub waited: u64 = 0 }
+
+/// What is known of a player.
+@derive(Copy)
+priv struct Peer {
+    /// Their inputs for every record before this one are here.
+    have: u64
+    /// They have mine for every record before this one.
+    acked: u64
+    /// Their hashes of every tick before this one are here, and those before that one were compared with mine.
+    heard: u64
+    checked: u64
+    /// They have my hashes of every tick before this one.
+    told: u64
+}
+
+pub struct Session {
+    priv setup: Setup
+    priv key: u32
+    /// The tick the world was at when it began.
+    priv start: u64
+    /// The world's tick, and the last one that is final.
+    priv now: u64
+    priv final: u64
+    /// The first tick that the last call made final.
+    priv fresh: u64
+    /// The first record the world was stepped with a wrong guess for.
+    priv wrong: Option<u64>
+    /// So many records and hashes are kept, at their tick modulo this.
+    priv room: u64
+    priv peers: Vec<Peer>
+    /// By seat, then by record: the inputs that came, and those that the world was stepped with.
+    priv inputs: Vec<sim.Input>
+    priv used: Vec<sim.Input>
+    /// The low half of each final tick's hash, here and, by seat, elsewhere.
+    priv mine: Vec<u32>
+    priv theirs: Vec<u32>
+    /// The state after each tick from the last final one on, and what happened in it.
+    priv ring: Vec<sim.Snapshot>
+    priv events: Vec<Vec<sim.Event>>
+    priv missed: Vec<u32>
+    priv parted: Option<Parted>
+    priv count: Count
+    /// Room for a message being read, a record being made and the game's half being packed.
+    priv came: Vec<sim.Input>
+    priv said: Vec<u32>
+    priv record: Vec<sim.Input>
+    priv half: std.bytes.Bytes
+}
+
+/// How many records there is room for. A player can be `ahead` past the last input that came from here, and their inputs are for `delay`
+/// later; the same again for what they have not heard of yet.
+priv fn room_of(s: Setup) -> u64 { 2 * (s.ahead + s.delay).to_u64() + 2 }
+
+/// Both sides have to have the same numbers and begin at the same tick.
+priv fn key_of(s: Setup, start: u64) -> u32 {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_u64_le(s.game)
+    b.push_u32_le(s.players)
+    b.push_u32_le(s.delay)
+    b.push_u32_le(s.ahead)
+    b.push_u64_le(start)
+    (std.hash.xxh64(b.view_of(), 0) & 0xFFFF_FFFF).to_u32()
+}
+
+/// Begins a match with the world as it stands, which is to be the same everywhere: every player in their seat. The game's half is a `sim.Game`.
+pub fn Session.begin(setup: Setup, mut w: sim.World, game: sim.Game) -> Session fails { BadSetup, sim.Nan, phys.Refusal, sim.GameStopped } {
+    Session.begin_with(setup, mut w) { ask, mut world, mut bytes => ask_game(game, ask, mut world, mut bytes) }?
+}
+
+pub fn Session.begin_with(setup: Setup, mut w: sim.World, half: (Ask, mut sim.World, mut std.bytes.Bytes) -> u32) -> Session fails { BadSetup, sim.Nan, phys.Refusal, sim.GameStopped } {
+    if setup.players < 2 || setup.players > PLAYERS_MOST { fail .Players }
+    if setup.me >= setup.players { fail .NotAPlayer }
+    if w.seats.len() < setup.players.to_u64() { fail .NoSeats }
+    if setup.delay > DELAY_MOST || setup.ahead > AHEAD_MOST || setup.delay + setup.ahead == 0 { fail .TooFar }
+    let (players, room, slots, start) = (setup.players.to_u64(), room_of(setup), setup.ahead.to_u64() + 1, w.tick)
+    let s = Session {
+        setup: setup, key: key_of(setup, start), start: start, now: start, final: start, fresh: start + 1, wrong: .None, room: room,
+        peers: Vec.filled<Peer>(players, Peer { have: start, acked: start, heard: start, checked: start, told: start }),
+        inputs: Vec.filled<sim.Input>(players * room, sim.Input {}), used: Vec.filled<sim.Input>(players * room, sim.Input {}),
+        mine: Vec.filled<u32>(room, 0), theirs: Vec.filled<u32>(players * room, 0),
+        ring: [], events: [], missed: Vec.filled<u32>(slots, 0), parted: .None, count: Count {},
+        came: Vec.with_capacity<sim.Input>(room), said: Vec.with_capacity<u32>(room), record: Vec.filled<sim.Input>(players, sim.Input {}), half: std.bytes.Bytes.new(),
+    }
+    for _ in 0..slots {
+        s.ring.push(sim.Snapshot.new())
+        s.events.push(Vec.with_capacity<sim.Event>(setup.events.to_u64()))
+    }
+    // Nobody has done anything in the first ticks: what is given in the first is played `delay` later.
+    s.peers[setup.me.to_u64()].have = start + setup.delay.to_u64()
+    s.keep(mut w, half)?
+    s.mine[start % room] = low(s.ring[start % slots].hash())
+    s
+}
+
+priv fn low(hash: u64) -> u32 { (hash & 0xFFFF_FFFF).to_u32() }
+
+/// A `sim.Game` as the one closure.
+priv fn ask_game(game: sim.Game, ask: Ask, mut w: sim.World, mut bytes: std.bytes.Bytes) -> u32 {
+    match ask {
+        .Before => { let f = game.phase; f(game.state, mut w) }
+        .After => { let f = game.after; f(game.state, mut w) }
+        .Pack => { let f = game.pack; f(game.state, mut bytes); 0 }
+        .Unpack => { let f = game.unpack; if f(game.state, bytes.view_of()) { 0 } else { 1 } }
+    }
+}
+
+// ---- what is known
+
+/// The last tick that is final: every input up to it has come, and neither its state nor what happened in it can be taken back.
+/// What is after it is shown, and not decided.
+pub fn Session.final_tick(s: Session) -> u64 { s.final }
+
+/// The ticks that the last `tick` or `settle` made final, as the first of them and the one after the last. Each tick is told once
+/// and in order. This is where a sound that must not be taken back, or a score that is shown, waits for its tick.
+pub fn Session.settled(s: Session) -> (u64, u64) { (s.fresh, s.final + 1) }
+
+/// What a seat truly did in the tick that led to `tick`, for whoever writes the match on a tape: of each tick that `settled` tells the
+/// input of every seat is here. `None` if it has not come, or is no longer kept.
+pub fn Session.given(s: Session, seat: u32, tick: u64) -> Option<sim.Input> {
+    if seat >= s.setup.players || tick <= s.start { return .None }
+    let (record, have) = (tick - 1, s.peers[seat.to_u64()].have)
+    if record >= have || record + s.room < have { return .None }
+    .Some(s.inputs[s.place(seat.to_u64(), record)])
+}
+
+/// What happened in a tick (`World.event`), as it was when that was last played: of the ticks after the last final one before the last call, up to the
+/// world's own. Ask right after `tick`; the next one writes over it. Of a tick that is not final it can still change.
+pub fn Session.happened(s: Session, tick: u64) -> [sim.Event] from { s } requires s.keeps(tick) { s.events[s.slot(tick)].view_of() }
+
+/// How much more happened in it than there was room for.
+pub fn Session.missed(s: Session, tick: u64) -> u32 requires s.keeps(tick) { s.missed[s.slot(tick)] }
+
+/// Whether what happened in a tick is still here.
+pub fn Session.keeps(s: Session, tick: u64) -> bool { tick > s.start && tick <= s.now && tick + s.ring.len() > s.now }
+
+/// The first tick in which another player's world is not this one, if there is any.
+pub fn Session.parted(s: Session) -> Option<Parted> { s.parted }
+
+/// The last tick up to which every player's world is known to be this one, by every hash that came.
+pub fn Session.agreed(s: Session) -> Option<u64> {
+    let least = s.final + 1
+    for i in 0..s.peers.len() { if i != s.me() { least = std.num.min(least, s.peers[i].checked) } }
+    if s.parted is .Some(p) { least = std.num.min(least, p.tick) }
+    if least == s.start { .None } else { .Some(least - 1) }
+}
+
+pub fn Session.count(s: Session) -> Count { s.count }
+
+priv fn Session.me(s: Session) -> u64 { s.setup.me.to_u64() }
+priv fn Session.slot(s: Session, tick: u64) -> u64 { tick % s.ring.len() }
+priv fn Session.place(s: Session, seat: u64, tick: u64) -> u64 { seat * s.room + tick % s.room }
+
+/// The other player of whom the fewest inputs have come.
+priv fn Session.slowest(s: Session) -> u64 {
+    let worst = if s.me() == 0 { 1u64 } else { 0 }
+    for i in 0..s.peers.len() { if i != s.me() && s.peers[i].have < s.peers[worst].have { worst = i } }
+    worst
+}
+
+/// The input of a seat for a record: the one that came, or the last one that did.
+priv fn Session.input_for(s: Session, seat: u64, record: u64) -> sim.Input {
+    let have = s.peers[seat].have
+    if record < have { return s.inputs[s.place(seat, record)] }
+    if have == s.start { sim.Input {} } else { s.inputs[s.place(seat, have - 1)] }
+}
+
+// ---- messages
+
+/// Takes a message from another player, or refuses it, and then has kept nothing of it. Answers whose it was. The world is not touched: the
+/// next `tick` sees to it.
+pub fn Session.hear(mut s: Session, data: [u8]) -> u32 fails { Refused } {
+    let h = read(data, s.key, s.setup.me, s.setup.players, mut s.came, mut s.said)?
+    let p = s.peers[h.from]
+    // Before any of it is kept, all of it is held against what is known.
+    let limit = s.final + s.room
+    if h.first < s.start || h.hashed < s.start || h.have < s.start || h.heard < s.start { fail .Broken }
+    if h.first + h.inputs > limit || h.hashed + h.hashes > limit { fail .TooFar }
+    if h.first > p.have { fail .Gap }
+    if h.have > s.peers[s.me()].have || h.heard > s.final + 1 { fail .NeverSent }
+    // What was said before has to be said again. Of what is long past nothing is kept to hold it against.
+    for i in 0..h.inputs {
+        let r = h.first + i
+        if r < p.have && r + s.room >= p.have && s.inputs[s.place(h.from, r)] != s.came[i] { fail .Contradicts }
+    }
+    for i in 0..h.hashes {
+        let t = h.hashed + i
+        if t < p.heard && t + s.room >= p.heard && s.theirs[s.place(h.from, t)] != s.said[i] { fail .Contradicts }
+    }
+    for i in 0..h.inputs {
+        let r = h.first + i
+        if r < p.have { continue }
+        let at = s.place(h.from, r)
+        s.inputs[at] = s.came[i]
+        if r < s.now && s.used[at] != s.came[i] { s.wrong = .Some(std.num.min(s.wrong ?? r, r)) }
+    }
+    // One who could not send the hashes of ticks long past begins later: those go unchecked.
+    if h.hashes > 0 && h.hashed > p.heard { p.checked = h.hashed }
+    for i in 0..h.hashes { if h.hashed + i >= p.heard { s.theirs[s.place(h.from, h.hashed + i)] = s.said[i] } }
+    p.have = std.num.max(p.have, h.first + h.inputs)
+    if h.hashes > 0 { p.heard = std.num.max(p.heard, h.hashed + h.hashes) }
+    p.acked = std.num.max(p.acked, h.have)
+    p.told = std.num.max(p.told, h.heard)
+    s.peers[h.from] = p
+    s.compare(h.from)
+    h.from.to_u32()
+}
+
+/// Appends the message for another player: every input of mine that they have not said they have, and every hash. Say it to each of them after every
+/// `tick`, also when it waited: what was lost is in the next one. At most `MESSAGE_MOST` bytes.
+pub fn Session.say(s: Session, seat: u32, mut out: std.bytes.Bytes) requires seat < s.setup.players && seat != s.setup.me {
+    let from = out.len()
+    let (p, me) = (s.peers[seat.to_u64()], s.me())
+    // Of a hash that is no longer kept nothing can be said.
+    let hashed = if p.told + s.room > s.final { p.told } else { s.final + 1 - s.room }
+    out.push_bytes(MAGIC)
+    out.push_byte(VERSION)
+    out.push_u32_le(s.key)
+    out.push_byte(s.setup.me.to_u8())
+    out.push_byte(seat.to_u8())
+    out.push_u32_le(p.acked.to_u32())
+    let counts = out.len()
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(p.have.to_u32())
+    out.push_u32_le(hashed.to_u32())
+    out.push_u32_le(p.heard.to_u32())
+    let was = sim.Input {}
+    let inputs: u8 = 0
+    for r in p.acked..s.peers[me].have {
+        // The oldest go first, and the rest with the next message.
+        if out.len() - from + sim.CHANGE_MOST + LEAST_HASHES > MESSAGE_MOST { break }
+        let now = s.inputs[s.place(me, r)]
+        sim.put_change(mut out, was, now)
+        was = now
+        inputs += 1
+    }
+    let hashes: u8 = 0
+    for t in hashed..s.final + 1 {
+        if out.len() - from + 4 + SUM > MESSAGE_MOST { break }
+        out.push_u32_le(s.mine[t % s.room])
+        hashes += 1
+    }
+    let head = out.slice_mut(counts, counts + 2)
+    head[0] = inputs
+    head[1] = hashes
+    out.push_u32_le(sum_of(out.view_of()[from..]))
+}
+
+/// Holds what another player said of final ticks against what is so here.
+priv fn Session.compare(mut s: Session, seat: u64) {
+    let p = s.peers[seat]
+    // Of one who has sent no hash for longer than is kept, what is past goes unchecked.
+    if p.checked + s.room <= s.final { p.checked = s.final + 1 - s.room }
+    while p.checked < p.heard && p.checked <= s.final {
+        let t = p.checked
+        let (here, there) = (s.mine[t % s.room], s.theirs[s.place(seat, t)])
+        if here != there && (s.parted is .None || (s.parted is .Some(old) && t < old.tick)) { s.parted = .Some(Parted { tick: t, seat: seat.to_u32(), mine: here, theirs: there }) }
+        p.checked += 1
+    }
+    s.peers[seat] = p
+}
+
+// ---- ticks
+
+/// THE call of a tick, after what has come was heard. It goes back first, if a guess was wrong, and plays again up to where it was. Then it takes `input`,
+/// which is played `delay` ticks later, and steps the world once, or waits. `w` is the world it began with, and nobody else steps it.
+pub fn Session.tick(mut s: Session, mut w: sim.World, game: sim.Game, input: sim.Input) -> Went fails { sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } {
+    s.tick_with(mut w, input) { ask, mut world, mut bytes => ask_game(game, ask, mut world, mut bytes) }?
+}
+
+/// `tick` with the game's half as one closure, which is told what is asked of it: for a half that is a value, or that is reached through a service.
+pub fn Session.tick_with(mut s: Session, mut w: sim.World, input: sim.Input, half: (Ask, mut sim.World, mut std.bytes.Bytes) -> u32) -> Went fails { sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } requires input.is_known() {
+    let back = s.settle_with(mut w, half)?
+    let slowest = s.slowest()
+    if s.now + 1 > s.peers[slowest].have + s.setup.ahead.to_u64() {
+        s.count.waited += 1
+        return .Waits { seat: slowest.to_u32(), back: back }
+    }
+    let me = s.me()
+    let at = s.place(me, s.peers[me].have)
+    s.inputs[at] = input
+    s.peers[me].have = s.peers[me].have + 1
+    s.step(mut w, half)?
+    s.decide()
+    .Stepped { back: back }
+}
+
+/// Goes back and plays again if a guess was wrong, and steps no further: for the end of a match, or while it is held. Answers how many ticks were
+/// played again.
+pub fn Session.settle(mut s: Session, mut w: sim.World, game: sim.Game) -> u32 fails { sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } {
+    s.settle_with(mut w) { ask, mut world, mut bytes => ask_game(game, ask, mut world, mut bytes) }?
+}
+
+pub fn Session.settle_with(mut s: Session, mut w: sim.World, half: (Ask, mut sim.World, mut std.bytes.Bytes) -> u32) -> u32 fails { sim.BadSnapshot, sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } requires w.tick == s.now {
+    s.fresh = s.final + 1
+    let back: u64 = 0
+    if s.wrong is .Some(record) {
+        let to = s.now
+        back = to - record
+        s.go_back(mut w, record, half)?
+        while s.now < to { s.step(mut w, half)? }
+        s.wrong = .None
+        s.count.times += 1
+        s.count.ticks += back
+        s.count.furthest = std.num.max(s.count.furthest, back)
+    }
+    s.decide()
+    back.to_u32()
+}
+
+/// Makes both halves what they were after a tick that is kept.
+priv fn Session.go_back(mut s: Session, mut w: sim.World, tick: u64, half: (Ask, mut sim.World, mut std.bytes.Bytes) -> u32) fails { sim.BadSnapshot } {
+    let at = s.slot(tick)
+    if s.ring[at].is_empty() || s.ring[at].tick() != tick { fail .Empty }
+    s.half.clear()
+    s.half.push_bytes(s.ring[at].game())
+    if half(.Unpack, mut w, mut s.half) != 0 { fail .GameRefused }
+    // The game's half is done; the world is given its own.
+    w.restore_with(s.ring[at], { mut _out => {} }) { _data => true }?
+    s.now = tick
+}
+
+/// One tick, with every input as it is known now.
+priv fn Session.step(mut s: Session, mut w: sim.World, half: (Ask, mut sim.World, mut std.bytes.Bytes) -> u32) fails { sim.Nan, phys.Refusal, core.Stale, sim.GameStopped } {
+    for seat in 0..s.peers.len() {
+        let input = s.input_for(seat, s.now)
+        let at = s.place(seat, s.now)
+        s.used[at] = input
+        s.record[seat] = input
+    }
+    let bytes = std.mem.take(mut s.half)
+    bytes.clear()
+    step_world(mut w, s.record, mut bytes, half)?
+    s.half = move bytes
+    s.now += 1
+    let at = s.slot(s.now)
+    s.events[at].clear()
+    s.missed[at] = w.events_missed()
+    for i in 0..w.events() {
+        let .Some(e) = w.event(i) else { break }
+        if s.events[at].len() < s.setup.events.to_u64() { s.events[at].push(e) } else { s.missed[at] = s.missed[at] + 1 }
+    }
+    s.keep(mut w, half)?
+}
+
+priv fn step_world(mut w: sim.World, inputs: [sim.Input], mut bytes: std.bytes.Bytes, half: (Ask, mut sim.World, mut std.bytes.Bytes) -> u32) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    sim.step_in_two(mut w, sim.Record { inputs: inputs, edits: [] }) { when, mut world => half(if when == .Before { .Before } else { .After }, mut world, mut bytes) }?
+}
+
+/// Keeps the state as it is now.
+priv fn Session.keep(mut s: Session, mut w: sim.World, half: (Ask, mut sim.World, mut std.bytes.Bytes) -> u32) fails { sim.Nan, phys.Refusal, sim.GameStopped } {
+    s.half.clear()
+    let code = half(.Pack, mut w, mut s.half)
+    if code != 0 { fail sim.GameStopped { tick: s.now, code: code } }
+    let bytes = std.mem.take(mut s.half)
+    let at = s.slot(s.now)
+    w.snapshot_with(mut s.ring[at]) { mut out => out.push_bytes(bytes) }?
+    s.half = move bytes
+}
+
+/// Every tick for which all inputs have come is final from now on.
+priv fn Session.decide(mut s: Session) {
+    let known = s.now
+    for p in s.peers { known = std.num.min(known, p.have) }
+    while s.final < known {
+        s.final += 1
+        s.mine[s.final % s.room] = low(s.ring[s.slot(s.final)].hash())
+    }
+    for i in 0..s.peers.len() { if i != s.me() { s.compare(i) } }
+}

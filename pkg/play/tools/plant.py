@@ -47,6 +47,7 @@ T_ACT = "the image's systems act on the real bodies, and the game phase comes af
 T_TALLY = "the tally says which system did what to which body, and that it did nothing to the others"
 T_REPORT = "the tally is no state: the hash of both halves is the same whether it is read, cleared or left; and the same ticks give the same tally after a rewind"
 T_STILL = "a push on a body that does not give way is not counted as something the game did to it"
+T_SEATS = "a game reads each player's controls and which walker is theirs, and seat 0 is the one a game for one asks"
 T_MADE = "a game makes a box, a ball and a capsule, moves them, meets them and takes them away; and never a body of the level"
 T_TWICE = "seventy thousand bodies at one place: bbox3d's handle comes round again, and no number does"
 T_KEPT = "a made body is in the hash and the snapshot from the tick it is made in; a world that never made one has the bytes it always had"
@@ -168,6 +169,12 @@ PLANTS = [
     ("spare-pushed", "the world is not lent to the stage: the game acts on the spare", SESSION,
      "    if !change_places(s.stage, mut w, true) { return STOP_NO_STAGE }\n    // Whose", "    if false && !change_places(s.stage, mut w, true) { return STOP_NO_STAGE }\n    // Whose",
      T_ACT, None),
+    ("one-player", "every seat's controls are the first one's", STAGE,
+     "controls_of(s.world[0].input_of(seat))", "controls_of(s.world[0].input_of(seat * 0))",
+     T_SEATS, None),
+    ("seat-number", "a seat says its own number and not its walker's", STAGE,
+     "api.Seat { taken: true, walker: id.handle.index }", "api.Seat { taken: true, walker: id.handle.index * 0 + place }",
+     T_SEATS, None),
 ]
 
 

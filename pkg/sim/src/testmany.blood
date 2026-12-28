@@ -1,0 +1,212 @@
+/// TEST CONTENT, not engine: a field for many players, their made-up inputs, and a small game half that counts what each of
+/// them pressed, throws one body about by chance, and is a plain value, so that a world with it runs on any thread.
+namespace sim.testmany
+
+pub const CHANCE_SEED: u64 = 0x4D41_4E59_2026_1227u64
+pub const TAPE_SEED: u64 = 20261227
+priv const CRATES: u64 = 24
+/// Somebody leaves their seat every so many ticks, and is back so many later.
+priv const LEAVE_EVERY: u64 = 211
+priv const AWAY: u64 = 60
+
+priv fn block(mut p: phys.World, at: phys.Vec3, half: phys.Vec3) fails { phys.Refusal } {
+    let b = p.add_body(phys.BodyDef { position: at })?
+    let _ = p.add_box(b, half, phys.Material {})?
+}
+
+/// Where the walker of a seat stands at first.
+priv fn start_of(seat: u32) -> phys.Vec3 { phys.Vec3.new((seat % 12).to_f32() * 3.7 - 20.0, 0.95, (seat / 12 % 11).to_f32() * 3.7 - 18.0) }
+
+/// The field at tick 0 with `seats` walkers, each in its seat: a floor of 48 m, a wall about it, six blocks and a slope to go
+/// round and over, and 24 crates. With `sleep` false no body ever falls asleep.
+pub fn build(seats: u32, sleep: bool) -> sim.World fails { phys.Refusal, core.PoolFull, core.Stale } {
+    let p = phys.World.new(phys.WorldDef { sleep: sleep })?
+    block(mut p, phys.Vec3.new(0.0, -0.5, 0.0), phys.Vec3.new(24.0, 0.5, 24.0))?
+    for side in [-1.0f32, 1.0] {
+        block(mut p, phys.Vec3.new(side * 23.5, 1.0, 0.0), phys.Vec3.new(0.5, 1.0, 24.0))?
+        block(mut p, phys.Vec3.new(0.0, 1.0, side * 23.5), phys.Vec3.new(24.0, 1.0, 0.5))?
+        for i in 0..3u64 { block(mut p, phys.Vec3.new(i.to_f32() * 9.0 - 9.0, 0.6, side * 9.3), phys.Vec3.new(1.0, 0.6, 1.2))? }
+    }
+    let slope = p.add_body(phys.BodyDef { position: phys.Vec3.new(2.0, 0.4, 0.0), rotation: phys.Quat.about(phys.Vec3.new(0.0, 0.0, 1.0), 0.3) })?
+    let _ = p.add_box(slope, phys.Vec3.new(2.5, 0.1, 2.0), phys.Material {})?
+    for i in 0..CRATES {
+        let b = p.add_body(phys.BodyDef { kind: .Dynamic, position: phys.Vec3.new((i % 6).to_f32() * 6.4 - 16.0, 0.3, (i / 6).to_f32() * 9.0 - 14.0) })?
+        let _ = p.add_box(b, phys.Vec3.new(0.3, 0.3, 0.3), phys.Material { density: 200.0 })?
+    }
+    let w = sim.World.with_seats(move p, CHANCE_SEED, seats, seats)
+    for i in 0..seats {
+        let id = w.add_walker(sim.Walker { mover: phys.Mover { pos: start_of(i) } })?
+        w.take_seat(i, id)?
+    }
+    w
+}
+
+/// What a player's hands do, made from a seed: 15 to 90 ticks of the same, mostly walking. Every other player has a camera, which
+/// turns a little in every tick of half its stretches, as a mouse does.
+priv struct Player { chance: u64, left: i32, turning: i32, now: sim.Input, camera: bool }
+
+priv fn Player.next(mut p: Player) -> sim.Input {
+    let look = p.now.hands ?? sim.Hands {}
+    if p.left == 0 {
+        p.left = 15 + sim.testworld.below(mut p.chance, 76)
+        let walks = sim.testworld.below(mut p.chance, 5) != 0
+        p.now.move_x = if walks { (sim.testworld.below(mut p.chance, 3) * 42 - 42).to_i8() } else { 0 }
+        p.now.move_y = if walks { (42 + sim.testworld.below(mut p.chance, 86)).to_i8() } else { 0 }
+        p.now.turn = if p.camera { 0 } else { (sim.testworld.below(mut p.chance, 13) - 6).to_i8() }
+        p.turning = if sim.testworld.below(mut p.chance, 2) == 0 { 0 } else { sim.testworld.below(mut p.chance, 401) - 200 }
+        look.buttons = sim.testworld.below(mut p.chance, 16).to_u16()
+    }
+    p.left -= 1
+    p.now.buttons = if sim.testworld.below(mut p.chance, 120) == 0 { sim.BUTTON_JUMP } else { 0 }
+    look.yaw = ((look.yaw.to_i32() + p.turning + 65536) % 65536).to_u16()
+    p.now.hands = if p.camera { .Some(look) } else { .None }
+    p.now
+}
+
+/// The inputs of `seats` players for `ticks` ticks. With `edits` somebody leaves now and then and comes back, and a crate is pushed.
+pub fn tape(w: sim.World, seats: u32, seed: u64, ticks: u64, edits: bool) -> sim.Tape fails { sim.BadTape } {
+    let out = sim.Tape.with_seats(ticks, seats)
+    let players: Vec<Player> = []
+    for i in 0..seats {
+        // Each has chance of its own: what one does is the same however many there are.
+        let s = seed ^ (i.to_u64() << 40)
+        players.push(Player { chance: sim.testworld.split_mix(mut s), left: 0, turning: 0, now: sim.Input {}, camera: i % 2 == 1 })
+    }
+    let inputs: Vec<sim.Input> = []
+    let did: Vec<sim.Edit> = []
+    let e = seed ^ 0xED17
+    let bodies = w.physics.bodies()
+    let gone: u32 = 0
+    for t in 0..ticks {
+        inputs.clear()
+        for p in mut players { inputs.push(p.next()) }
+        did.clear()
+        if edits && t % LEAVE_EVERY == LEAVE_EVERY / 2 {
+            gone = (sim.testworld.below(mut e, seats.to_u64())).to_u32()
+            did.push(.LeaveSeat { seat: gone })
+        }
+        if edits && t % LEAVE_EVERY == LEAVE_EVERY / 2 + AWAY { did.push(.TakeSeat { seat: gone, walker: sim.WalkerId { handle: core.Handle { index: gone, generation: 1 } } }) }
+        if edits && t % 300 == 200 {
+            let crate_ = bodies[bodies.len - 1 - sim.testworld.below(mut e, CRATES).to_u64()]
+            did.push(.PushBody { body: crate_, impulse: phys.Vec3.new(40.0, 120.0, (sim.testworld.below(mut e, 9) - 4).to_f32() * 20.0) })
+        }
+        out.push_all(inputs, did)?
+    }
+    out
+}
+
+/// The game half: how often each seat pressed to jump, and how many landed.
+pub struct Half { pub pressed: Vec<u32>, pub landed: u64 }
+
+pub fn Half.new(seats: u32) -> Half { Half { pressed: Vec.filled<u32>(seats.to_u64(), 0), landed: 0 } }
+
+pub fn Half.tick(mut h: Half, when: sim.When, mut w: sim.World) -> u32 {
+    if when == .After {
+        for i in 0..w.events() { if w.event(i) is .Some(e) && e.what == sim.What.Landed { h.landed += 1 } }
+        return 0
+    }
+    for i in 0..h.pressed.len() { if w.input_of(i.to_u32()).buttons & sim.BUTTON_JUMP != 0 { h.pressed[i] = h.pressed[i] + 1 } }
+    if w.tick % 90 != 0 { return 0 }
+    let r = w.draw()
+    let bodies = w.physics.bodies()
+    let body = bodies[bodies.len - 1 - r % CRATES]
+    let done = try w.physics.push(body, phys.Vec3.new(60.0 * sim.testworld.signed_unit(r, 8), 90.0, 60.0 * sim.testworld.signed_unit(r, 16)))
+    if done is .Ok(_) { 0 } else { 1 }
+}
+
+pub fn Half.pack(h: Half, mut out: std.bytes.Bytes) {
+    for n in h.pressed { out.push_u32_le(n) }
+    out.push_u64_le(h.landed)
+}
+
+pub fn Half.unpack(mut h: Half, data: [u8]) -> bool {
+    let n = h.pressed.len()
+    if data.len != 4 * n + 8 { return false }
+    for i in 0..n { h.pressed[i] = std.bytes.load_u32_le(data, 4 * i) }
+    h.landed = std.bytes.load_u64_le(data, 4 * n)
+    true
+}
+
+/// A field with its game half, for whoever runs one.
+pub struct Match { pub world: sim.World, pub half: Half }
+
+pub fn Match.new(seats: u32, sleep: bool) -> Match fails { phys.Refusal, core.PoolFull, core.Stale } { Match { world: build(seats, sleep)?, half: Half.new(seats) } }
+
+priv fn step_both(mut w: sim.World, mut h: Half, record: sim.Record) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    sim.step_in_two(mut w, record) { when, mut world => h.tick(when, mut world) }?
+}
+
+pub fn Match.step(mut m: Match, record: sim.Record) fails { phys.Refusal, core.Stale, sim.GameStopped } { step_both(mut m.world, mut m.half, record)? }
+
+priv fn snapshot_both(mut w: sim.World, h: Half, mut into: sim.Snapshot) fails { sim.Nan, phys.Refusal } { w.snapshot_with(mut into) { mut out => h.pack(mut out) }? }
+
+pub fn Match.snapshot(mut m: Match, mut into: sim.Snapshot) fails { sim.Nan, phys.Refusal } { snapshot_both(mut m.world, m.half, mut into)? }
+
+priv fn restore_both(mut w: sim.World, mut h: Half, s: sim.Snapshot) fails { sim.BadSnapshot } {
+    let was = std.bytes.Bytes.new()
+    h.pack(mut was)
+    w.restore_with(s, { mut out => out.push_bytes(was) }) { data => h.unpack(data) }?
+}
+
+pub fn Match.restore(mut m: Match, s: sim.Snapshot) fails { sim.BadSnapshot } { restore_both(mut m.world, mut m.half, s)? }
+
+/// All the hashes of every hundredth tick in one number, and the last. With `back`, at every tick it goes back so many and comes
+/// again, and has to find the state it had: `None` if it once did not.
+pub fn run(seats: u32, seed: u64, ticks: u64, back: u64) -> Option<(u64, u64)> fails { phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.GameStopped, sim.Nan, sim.BadSnapshot } {
+    let m = Match.new(seats, true)?
+    let tape = tape(m.world, seats, seed, ticks, true)?
+    let ring: Vec<sim.Snapshot> = []
+    for _ in 0..std.num.max(back, 1) { ring.push(sim.Snapshot.new()) }
+    let (now, again) = (sim.Snapshot.new(), sim.Snapshot.new())
+    let chain = std.hash.Xxh64.new(0)
+    let word = std.bytes.Bytes.with_capacity(8)
+    while m.world.tick < ticks {
+        if back > 0 { m.snapshot(mut ring[m.world.tick % back])? }
+        m.step(tape.at(m.world.tick))?
+        let tick = m.world.tick
+        if back == 0 && tick % 100 != 0 { continue }
+        m.snapshot(mut now)?
+        if back > 0 && tick >= back {
+            m.restore(ring[tick % back])?
+            if m.world.tick + back != tick { return .None }
+            while m.world.tick < tick { m.step(tape.at(m.world.tick))? }
+            m.snapshot(mut again)?
+            if again.hash() != now.hash() { return .None }
+        }
+        if tick % 100 == 0 {
+            word.clear()
+            word.push_u64_le(now.hash())
+            chain.update(word)
+        }
+    }
+    .Some((chain.finish(), now.hash()))
+}
+
+/// Ticks before this one are warming up: lists still grow to their sizes.
+pub const WARM_TICKS: u64 = 300
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_before(mut w: sim.World, mut h: Half, record: sim.Record) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    w.tick += 1
+    sim.phase_input(mut w, record)?
+    sim.phase_game_with(mut w) { mut world => h.tick(.Before, mut world) }?
+    sim.phase_water(mut w)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_after(mut w: sim.World, mut h: Half) fails { phys.Refusal, sim.GameStopped } {
+    sim.move_walkers(mut w)?
+    sim.phase_game_with(mut w) { mut world => h.tick(.After, mut world) }?
+    sim.phase_end(mut w)?
+}
+
+/// Ticks up to `to` in which all that is ours asks for no memory at all: the inputs of every seat, both of the game's calls, the
+/// walkers, the frame value. bbox3d's step stands between them and is free: its lists grow whenever more crates touch than ever did
+/// (pkg/phys/README.md).
+pub fn steady_our_phases(mut m: Match, tape: sim.Tape, to: u64) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    while m.world.tick < to {
+        budgeted_before(mut m.world, mut m.half, tape.at(m.world.tick))?
+        m.world.physics.step(sim.DT, sim.SUB_STEPS)?
+        budgeted_after(mut m.world, mut m.half)?
+    }
+}

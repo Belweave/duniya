@@ -1,0 +1,314 @@
+/// The checks of many players in one world: seats, the tape of many, and what neither may change for one.
+/// The hashes of the field are written here, so that a machine that computes another world goes red. All of it, 10,000 ticks:
+/// `MANY_FULL=1 blood test --release pkg/sim -k "field of" --timeout 900 --show-output`. The gate runs the first of them.
+namespace sim
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn is_full() -> bool needs { std.sys.Env } { std.sys.Env.var("MANY_FULL") is .Some(_) }
+
+priv fn plain(seats: u32, walkers: u32) -> World fails { phys.Refusal, core.PoolFull } {
+    let p = phys.World.new(phys.WorldDef {})?
+    let b = p.add_body(phys.BodyDef { position: phys.Vec3.new(0.0, -0.5, 0.0) })?
+    let _ = p.add_box(b, phys.Vec3.new(20.0, 0.5, 20.0), phys.Material {})?
+    let w = World.with_seats(move p, 1, walkers, seats)
+    for i in 0..walkers { let _ = w.add_walker(Walker { mover: phys.Mover { pos: phys.Vec3.new(i.to_f32() * 2.0, 0.95, 0.0) } })? }
+    w
+}
+priv fn id(i: u32) -> WalkerId { WalkerId { handle: core.Handle { index: i, generation: 1 } } }
+priv fn hash_of(mut w: World) -> u64 fails { Nan, phys.Refusal } {
+    let s = Snapshot.new()
+    w.snapshot(Game.none(), mut s)?
+    s.hash()
+}
+priv fn bytes_of(mut w: World) -> Vec<u8> fails { Nan, phys.Refusal } {
+    let s = Snapshot.new()
+    w.snapshot(Game.none(), mut s)?
+    s.bytes().to_vec()
+}
+priv fn is_stale(done: Result<(), core.Stale>) -> bool { done is .Err(_) }
+
+test "each seat steers its own walker, and an empty one steers nobody" {
+    let w = plain(3, 3)?
+    w.take_seat(0, id(2))?
+    w.take_seat(2, id(0))?
+    step(mut w, Game.none(), Record { inputs: [Input { move_y: 127 }, Input { move_y: 127 }, Input { turn: 5, buttons: BUTTON_JUMP }], edits: [] })?
+    assert w.walkers[2].wish_speed == 5.0 && w.walkers[2].facing == 0.0
+    assert w.walkers[1].wish_speed == 0.0
+    assert w.walkers[0].wish_speed == 0.0 && w.walkers[0].wants_jump && w.walkers[0].facing == 5.0 * TURN_STEP
+    // A record may be shorter than the world has seats: the rest is at rest.
+    step(mut w, Game.none(), Record { inputs: [Input { move_y: 127 }], edits: [] })?
+    assert !w.walkers[0].wants_jump && w.input_of(2) == Input {} && w.input_of(9) == Input {}
+}
+
+test "people come and go by the tape: a seat is left, its walker stands still, and another sits down in it" {
+    let w = plain(2, 3)?
+    let go = Input { move_y: 127 }
+    let tape = Tape.with_seats(4, 2)
+    tape.push_all([go, go], [.TakeSeat { seat: 0, walker: id(0) }, .TakeSeat { seat: 1, walker: id(1) }])?
+    tape.push_all([go, go], [.LeaveSeat { seat: 1 }])?
+    tape.push_all([go, go], [.TakeSeat { seat: 1, walker: id(2) }])?
+    // Who sits down elsewhere has left the seat they had.
+    tape.push_all([go, go], [.TakeSeat { seat: 1, walker: id(0) }])?
+    step(mut w, Game.none(), tape.at(0))?
+    assert w.walkers[0].wish_speed == 5.0 && w.walkers[1].wish_speed == 5.0 && w.seat_of(id(1)) == Option.Some(1u32)
+    step(mut w, Game.none(), tape.at(1))?
+    assert w.walkers[1].wish_speed == 0.0 && w.walkers[1].wish == phys.Vec3 {} && w.walker_in(1) is .None && w.seat_of(id(1)) is .None
+    step(mut w, Game.none(), tape.at(2))?
+    assert w.walkers[2].wish_speed == 5.0 && w.walkers[1].wish_speed == 0.0
+    step(mut w, Game.none(), tape.at(3))?
+    assert w.walker_in(0) is .None && w.walker_in(1) == Option.Some(id(0)) && w.player() == NOBODY
+    assert w.walkers[2].wish_speed == 0.0 && w.walkers[0].wish_speed == 5.0
+}
+
+test "a seat or a walker that is not there is refused, and an input for a seat too many" {
+    let w = plain(2, 2)?
+    assert is_stale(try w.take_seat(2, id(0))) && is_stale(try w.take_seat(0, id(2))) && is_stale(try w.take_seat(0, NOBODY)) && is_stale(try w.leave_seat(2))
+    assert w.walker_in(0) is .None && w.walker_in(7) is .None
+    w.leave_seat(1)?
+    let refused: Option<()> = try { step(mut w, Game.none(), Record { inputs: [Input {}, Input {}, Input {}], edits: [] })? }
+    assert refused is .None
+}
+
+test "a mind steers a walker that sits nowhere, and what it wants holds until it says otherwise" {
+    let w = plain(1, 2)?
+    w.set_player(id(0))?
+    w.walkers[1].want(phys.Vec3.new(0.0, 9.0, -3.0), 0.5, false)
+    for _ in 0..30u64 { step(mut w, Game.none(), Record { inputs: [Input {}], edits: [] })? }
+    assert w.walkers[1].wish == phys.Vec3.new(0.0, 0.0, -1.0) && w.walkers[1].wish_speed == 2.5 && w.walkers[1].mover.pos.z < -0.5
+    w.walkers[1].want(phys.Vec3.new(0.0, 9.0, 0.0), 1.0, true)
+    assert w.walkers[1].wish_speed == 0.0 && w.walkers[1].wants_jump
+}
+
+test "a world with room for many and one player has the bytes of a world for one" {
+    let (one, many) = (plain(1, 3)?, plain(128, 3)?)
+    one.set_player(id(1))?
+    many.take_seat(0, id(1))?
+    for t in 0..40u64 {
+        let input = Input { move_y: 100, turn: 3, buttons: if t == 20 { BUTTON_JUMP } else { 0 } }
+        step(mut one, Game.none(), Record { inputs: [input], edits: [] })?
+        step(mut many, Game.none(), Record { inputs: [input], edits: [] })?
+    }
+    let (a, b) = (bytes_of(mut one)?, bytes_of(mut many)?)
+    assert a == b && a[7] == '3'
+    // And one in which somebody else sat and left has them again.
+    many.take_seat(100, id(2))?
+    assert bytes_of(mut many)?[7] == '5'
+    many.leave_seat(100)?
+    assert bytes_of(mut many)? == b
+}
+
+test "who sits where is in the snapshot: going back brings it back, and what cannot be is refused and changes nothing" {
+    let w = plain(6, 4)?
+    w.take_seat(1, id(3))?
+    w.take_seat(5, id(0))?
+    let s = Snapshot.new()
+    w.snapshot(Game.none(), mut s)?
+    assert s.bytes()[7] == '5'
+    w.take_seat(0, id(1))?
+    w.take_seat(5, id(2))?
+    w.leave_seat(1)?
+    assert hash_of(mut w)? != s.hash()
+    w.restore(Game.none(), s)?
+    assert w.seats == [NOBODY, id(3), NOBODY, NOBODY, NOBODY, id(0)]
+    assert hash_of(mut w)? == s.hash()
+    // A body made beside it: the version with both.
+    let _ = w.make(.Ball { radius: 0.2 }, .Dynamic, phys.Vec3.new(0.0, 5.0, 5.0), phys.Quat {}, phys.Material {}, "test")?
+    w.snapshot(Game.none(), mut s)?
+    assert s.bytes()[7] == '6'
+    w.leave_seat(5)?
+    w.restore(Game.none(), s)?
+    assert w.walker_in(5) == Option.Some(id(0)) && w.made.rows.len() == 1 && hash_of(mut w)? == s.hash()
+    // A world with fewer seats has no place for seat 5.
+    let small = plain(5, 4)?
+    let before = hash_of(mut small)?
+    assert (try small.restore(Game.none(), s)) == Result.Err(BadSnapshot.Broken) && hash_of(mut small)? == before
+}
+
+test "a snapshot whose seats are out of order, twice taken, empty or of a walker that is not there is refused" {
+    let w = plain(6, 2)?
+    w.take_seat(2, id(0))?
+    w.take_seat(4, id(1))?
+    let good = bytes_of(mut w)?
+    let before = hash_of(mut w)?
+    // After the walkers: how many, then a seat, an index and a generation each.
+    let at = SNAP_HEADER + WALKER_BYTES * 2
+    assert good[at] == 2 && good[at + 4] == 2 && good[at + 16] == 4
+    for (place, value) in [(at + 4, 4u8), (at + 4, 0), (at + 4, 5), (at + 16, 2), (at + 16, 6), (at + 8, 2), (at + 12, 0), (at + 12, 2), (at, 0), (at, 3), (at, 200)] {
+        let bad = good.clone()
+        bad[place] = value
+        let done = try { w.restore(Game.none(), Snapshot.from_bytes(bad)?)? }
+        assert done == Result.Err(BadSnapshot.Broken)
+    }
+    assert hash_of(mut w)? == before
+}
+
+// ---- the tape of many
+
+priv fn crowd_tape(seats: u32, ticks: u64) -> Tape fails { BadTape, phys.Refusal, core.PoolFull, core.Stale } {
+    let w = sim.testmany.build(seats, true)?
+    sim.testmany.tape(w, seats, sim.testmany.TAPE_SEED, ticks, true)?
+}
+
+test "a tape of many goes to bytes and back, record for record, and one of one seat is what it always was" {
+    let w = plain(1, 1)?
+    let t = crowd_tape(9, 700)?
+    assert t.seats() == 9 && t.len() == 700 && t.edit_count() > 6
+    let bytes = encoded(t)
+    assert bytes.view_of()[7] == '5'
+    let back = Tape.parse(bytes.view_of())?
+    assert back.seats() == 9 && back.len() == 700
+    for i in 0..700u64 { assert same_record(t.at(i), back.at(i)) }
+    assert encoded(back).view_of() == bytes.view_of() && back.hash() == t.hash()
+    t.made_for(w.physics.shapes())
+    let says = encoded(t)
+    assert says.view_of()[7] == '6' && Tape.parse(says.view_of())?.shapes() == Option.Some(w.physics.shapes())
+    // Cut short it is the tape that was recorded only that far.
+    t.truncate(350)
+    assert t.len() == 350 && same_record(t.at(349), back.at(349))
+    // One player on a tape for one, whichever call wrote it.
+    let (a, b) = (Tape.new(), Tape.with_seats(1, 1))
+    a.push(Input { move_x: 3 }, [.LeaveSeat { seat: 0 }])?
+    b.push_all([Input { move_x: 3 }], [.LeaveSeat { seat: 0 }])?
+    assert encoded(a).view_of() == encoded(b).view_of() && encoded(a).view_of()[7] == '1' && encoded(a).len() == 16 + 4 + 29
+    assert same_record(Tape.parse(encoded(a).view_of())?.at(0), a.at(0))
+}
+
+test "a tick in which 128 seats hold what they held is one byte" {
+    let t = Tape.with_seats(1001, 128)
+    let hold = [Input { move_y: (i % 100).to_i8(), hands: .Some(Hands { yaw: i.to_u16() }) } for i in 0..128u64]
+    for _ in 0..1001u64 { t.push_all(hold, [])? }
+    let one = Tape.with_seats(1, 128)
+    one.push_all(hold, [])?
+    assert encoded(t).len() == encoded(one).len() + 1000
+}
+
+test "what an input changed is read back as it was, for every part of it, and said in no other way" {
+    let full = Hands { look_x: -1, look_y: 2, left: 3, right: 4, buttons: 0x8005, yaw: 6, pitch: -7 }
+    let some: Vec<Input> = [Input {}, Input { move_x: 1 }, Input { move_y: -127 }, Input { buttons: BUTTON_JUMP }, Input { turn: -5 }, Input { hands: .Some(Hands {}) }, Input { hands: .Some(full) }, Input { move_x: 9, move_y: 8, turn: 7, buttons: 1, hands: .Some(full) }]
+    for (i, h) in [(0u64, Hands { look_x: 5 }), (1, Hands { look_y: 5 }), (2, Hands { left: 5 }), (3, Hands { right: 5 }), (4, Hands { buttons: 256 }), (5, Hands { yaw: 256 }), (6, Hands { pitch: -256 })] {
+        assert i < 7
+        some.push(Input { hands: .Some(h) })
+    }
+    for a in some {
+        for b in some {
+            let out = std.bytes.Bytes.new()
+            put_change(mut out, a, b)
+            assert out.len() <= CHANGE_MOST
+            let at: u64 = 0
+            assert take_change(out.view_of(), mut at, a)? == b && at == out.len()
+            assert (a == b) == (out.view_of()[0] == 0)
+            // Said after what is so already it says that something changed which did not.
+            let twice: u64 = 0
+            if out.view_of()[0] & 127 != 0 { assert (try take_change(out.view_of(), mut twice, b)) == Result.Err(BadTape.NotCanonical) }
+            // Cut anywhere it is too short.
+            for n in 0..out.len() {
+                let p: u64 = 0
+                assert (try take_change(out.view_of()[..n], mut p, a)) == Result.Err(BadTape.TooShort)
+            }
+        }
+    }
+}
+
+priv fn bend(data: [u8], at: u64, v: u8) -> Vec<u8> {
+    let b = data.to_vec()
+    b[at] = v
+    b
+}
+
+test "a tape of many that is cut, bent or says what cannot be is refused, and what is taken is the only way to say it" {
+    let good = encoded(crowd_tape(3, 240)?)
+    let data = good.view_of()
+    assert refused(bend(data, 16, 1)) == Option.Some(BadTape.NotCanonical) && refused(bend(data, 16, 0)) == Option.Some(BadTape.NotCanonical)
+    assert refused(bend(data, 19, 255)) == Option.Some(BadTape.TooLarge)
+    assert refused(bend(data, 20, 4)) == Option.Some(BadTape.NoSuchSeat)
+    for n in 0..data.len { assert refused(data[..n]) is .Some(_) }
+    // One byte changed at a time, by chance: refused, or another tape whose one encoding it is.
+    let s: u64 = 77
+    let (no, other) = (0u64, 0u64)
+    for _ in 0..3000u64 {
+        let r = sim.testworld.split_mix(mut s)
+        let bad = bend(data, r % data.len, (r >> 40).to_u8())
+        match try Tape.parse(bad) {
+            .Ok(t) => {
+                assert encoded(t).view_of() == bad.view_of()
+                other += 1
+            }
+            .Err(_) => no += 1
+        }
+    }
+    assert no > 300 && other > 300
+    // Two seats that changed, four bytes each behind their count, the second first; then one of them twice.
+    let two = Tape.with_seats(1, 3)
+    two.push_all([Input { move_x: 1 }, Input { move_x: 2 }], [])?
+    let told = encoded(two).view_of().to_vec()
+    assert told.len() == 29 && told[20] == 2 && told[21] == 0 && told[25] == 1
+    assert refused(bend(bend(told, 21, 1), 25, 0)) == Option.Some(BadTape.NotCanonical) && refused(bend(told, 25, 0)) == Option.Some(BadTape.NotCanonical)
+    let t = Tape.with_seats(1, 2)
+    assert (try t.push_all([Input {}, Input {}, Input {}], [])) == Result.Err(BadTape.NoSuchSeat)
+    assert (try t.push_all([], [.LeaveSeat { seat: 2 }])) == Result.Err(BadTape.NoSuchSeat)
+    assert (try t.push_all([Input {}, Input { buttons: 4 }], [])) == Result.Err(BadTape.UnknownButton) && t.len() == 0
+}
+
+test "what a minute of tape costs" {
+    provide { std.sys.Host } {
+        for (seats, most) in [(1u32, 0u64), (8, 90_000), (128, 1_300_000)] {
+            let t = crowd_tape(seats, 3600)?
+            say("a minute of $seats: ${encoded(t).len()} bytes, in memory ${t.inputs.len() * std.mem.size_of<Input>()}")
+            assert most == 0 || encoded(t).len() < most
+        }
+    }
+}
+
+// ---- the field
+
+/// Every hundredth hash of the field in one number, and the last of them, as an Apple M4 made them (Blood 0.0.25): of 8 and of 128
+/// seats, in the first ticks for the gate and in all 10,000.
+priv const EIGHT_SHORT: (u64, u64) = (9380534406927977201, 2731290946193477135)
+priv const EIGHT_WHOLE: (u64, u64) = (8521749389538008136, 14836093953495601202)
+priv const CROWD_SHORT: (u64, u64) = (13147186517705842220, 13826715917281503873)
+priv const CROWD_WHOLE: (u64, u64) = (17651118913477293783, 9052200785261161668)
+
+/// The hashes of a field that went straight through, if one that went back 8 ticks at every tick has the same.
+priv fn field(seats: u32, ticks: u64) -> Option<(u64, u64)> needs { std.sys.Stdio } fails { phys.Refusal, core.PoolFull, core.Stale, BadTape, GameStopped, Nan, BadSnapshot } {
+    let once = sim.testmany.run(seats, sim.testmany.TAPE_SEED, ticks, 0)?
+    say("a field of $seats, $ticks ticks: $once")
+    let back = sim.testmany.run(seats, sim.testmany.TAPE_SEED, ticks, 8)?
+    if back == once { once } else { .None }
+}
+
+test "a field of 8 has the same hashes twice, after going back 8 ticks at every tick, and those written here" {
+    provide { std.sys.Host } { assert field(8, if is_full() { 10000 } else { 500 })? == Option.Some(if is_full() { EIGHT_WHOLE } else { EIGHT_SHORT }) }
+}
+
+test "a field of 128 has the same hashes twice, after going back 8 ticks at every tick, and those written here" {
+    provide { std.sys.Host } { assert field(128, if is_full() { 10000 } else { 200 })? == Option.Some(if is_full() { CROWD_WHOLE } else { CROWD_SHORT }) }
+}
+
+/// Sixteen fields at once, each on whatever thread is free; every fourth is the one whose hashes are written here.
+priv fn sixteen(seats: u32, ticks: u64, back: u64) -> Vec<Option<(u64, u64)>> needs { std.tasks.Tasks } {
+    let which: Vec<u64> = [i for i in 0..16u64]
+    std.tasks.par_map(which) { i =>
+        try { sim.testmany.run(seats, sim.testmany.TAPE_SEED + i % 4, ticks, back)? } catch { _ => .None }
+    }
+}
+
+test "a field of 8 or of 128 is the same among sixteen at once on many threads, going back or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (seats, ticks, want) in [(8u32, if is_full() { 10000u64 } else { 500 }, if is_full() { EIGHT_WHOLE } else { EIGHT_SHORT }), (128, if is_full() { 10000 } else { 200 }, if is_full() { CROWD_WHOLE } else { CROWD_SHORT })] {
+            let got = sixteen(seats, ticks, if seats == 8 || is_full() { 8 } else { 0 })
+            for i in 0..16u64 { assert got[i] is .Some(_) && got[i] == got[i % 4] }
+            assert got[0] == Option.Some(want) && got[1] != got[0]
+        }
+    }
+}
+
+test "what is ours in a tick of 128 seats asks for no memory" {
+    provide { std.sys.Host } {
+        let ticks = if is_full() { 10000u64 } else { 600 }
+        let m = sim.testmany.Match.new(128, false)?
+        let tape = sim.testmany.tape(m.world, 128, sim.testmany.TAPE_SEED, ticks, true)?
+        while m.world.tick < sim.testmany.WARM_TICKS { m.step(tape.at(m.world.tick))? }
+        sim.testmany.steady_our_phases(mut m, tape, ticks)?
+        assert m.world.tick == ticks
+    }
+}

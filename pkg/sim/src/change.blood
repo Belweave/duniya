@@ -1,0 +1,145 @@
+/// An input as what changed since the one before it: how a tape of many seats is written, and what players send one another
+/// (`pkg/net`). An input that stayed as it was costs one byte here, and nothing on a tape.
+///
+///     u8 what changed, one bit each, then those in this order:
+///       1  move_x i8, move_y i8        8  look_x i8, look_y i8     32  the hands' buttons u16
+///       2  buttons u8                 16  left u8, right u8        64  yaw u16, pitch i16
+///       4  turn i8                                                128  whether there are hands: there were none, or are none now
+///
+/// One input has one form after a given other: what is said to have changed and has not is refused. Without hands all of
+/// theirs is zero.
+namespace sim
+
+/// The most bytes that `put_change` appends.
+pub const CHANGE_MOST: u64 = 15
+
+priv fn push_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 0xFF).to_u8())
+    out.push_byte((v >> 8).to_u8())
+}
+
+/// Appends what `now` is other in than `was`.
+pub fn put_change(mut out: std.bytes.Bytes, was: Input, now: Input) {
+    let (a, b) = (was.hands ?? Hands {}, now.hands ?? Hands {})
+    let what: u8 = 0
+    if now.move_x != was.move_x || now.move_y != was.move_y { what = what | 1 }
+    if now.buttons != was.buttons { what = what | 2 }
+    if now.turn != was.turn { what = what | 4 }
+    // What goes away with the hands is not said twice.
+    if now.hands is .Some(_) {
+        if a.look_x != b.look_x || a.look_y != b.look_y { what = what | 8 }
+        if a.left != b.left || a.right != b.right { what = what | 16 }
+        if a.buttons != b.buttons { what = what | 32 }
+        if a.yaw != b.yaw || a.pitch != b.pitch { what = what | 64 }
+    }
+    if now.hands.is_some() != was.hands.is_some() { what = what | 128 }
+    out.push_byte(what)
+    if what & 1 != 0 {
+        out.push_byte(now.move_x.to_u8())
+        out.push_byte(now.move_y.to_u8())
+    }
+    if what & 2 != 0 { out.push_byte(now.buttons) }
+    if what & 4 != 0 { out.push_byte(now.turn.to_u8()) }
+    if what & 8 != 0 {
+        out.push_byte(b.look_x.to_u8())
+        out.push_byte(b.look_y.to_u8())
+    }
+    if what & 16 != 0 {
+        out.push_byte(b.left)
+        out.push_byte(b.right)
+    }
+    if what & 32 != 0 { push_u16(mut out, b.buttons) }
+    if what & 64 != 0 {
+        push_u16(mut out, b.yaw)
+        push_u16(mut out, b.pitch.to_u16())
+    }
+}
+
+/// How many bytes follow a first byte.
+priv fn change_length(what: u8) -> u64 {
+    let n: u64 = 0
+    for (bit, bytes) in [(1u8, 2u64), (2, 1), (4, 1), (8, 2), (16, 2), (32, 2), (64, 4)] { if what & bit != 0 { n += bytes } }
+    n
+}
+
+/// The input that `put_change` wrote at `at` after `was`; `at` is then past it. Anything it would not have written is refused.
+pub fn take_change(data: [u8], mut at: u64, was: Input) -> Input fails { BadTape } {
+    if at >= data.len { fail .TooShort }
+    let what = data[at]
+    let p = at + 1
+    if data.len - p < change_length(what) { fail .TooShort }
+    let now = was
+    let h = was.hands ?? Hands {}
+    if what & 1 != 0 {
+        now.move_x = data[p].to_i8()
+        now.move_y = data[p + 1].to_i8()
+        if now.move_x == was.move_x && now.move_y == was.move_y { fail .NotCanonical }
+        p += 2
+    }
+    if what & 2 != 0 {
+        now.buttons = data[p]
+        if now.buttons & ~KNOWN_BUTTONS != 0 { fail .UnknownButton }
+        if now.buttons == was.buttons { fail .NotCanonical }
+        p += 1
+    }
+    if what & 4 != 0 {
+        now.turn = data[p].to_i8()
+        if now.turn == was.turn { fail .NotCanonical }
+        p += 1
+    }
+    let there = was.hands.is_some() != (what & 128 != 0)
+    if !there && what & 120 != 0 { fail .NotCanonical }
+    let old = h
+    if what & 8 != 0 {
+        h.look_x = data[p].to_i8()
+        h.look_y = data[p + 1].to_i8()
+        if h.look_x == old.look_x && h.look_y == old.look_y { fail .NotCanonical }
+        p += 2
+    }
+    if what & 16 != 0 {
+        h.left = data[p]
+        h.right = data[p + 1]
+        if h.left == old.left && h.right == old.right { fail .NotCanonical }
+        p += 2
+    }
+    if what & 32 != 0 {
+        h.buttons = load_u16(data, p)
+        if h.buttons == old.buttons { fail .NotCanonical }
+        p += 2
+    }
+    if what & 64 != 0 {
+        h.yaw = load_u16(data, p)
+        h.pitch = load_u16(data, p + 2).to_i16()
+        if h.yaw == old.yaw && h.pitch == old.pitch { fail .NotCanonical }
+        p += 4
+    }
+    now.hands = if there { .Some(h) } else { .None }
+    at = p
+    now
+}
+
+/// A count in as few bytes as it needs: seven bits each, the lowest first, the top bit set on all but the last.
+fn put_count(mut out: std.bytes.Bytes, n: u32) {
+    let left = n
+    while left >= 128 {
+        out.push_byte((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+fn take_count(data: [u8], mut at: u64) -> u32 fails { BadTape } {
+    let n: u64 = 0
+    for i in 0..5u64 {
+        if at >= data.len { fail .TooShort }
+        let b = data[at]
+        at += 1
+        n = n | ((b & 127).to_u64() << (7 * i))
+        if b < 128 {
+            // A last byte of nothing: the same count is shorter without it.
+            if (b == 0 && i > 0) || n > 0xFFFF_FFFF { fail .NotCanonical }
+            return n.to_u32()
+        }
+    }
+    fail .NotCanonical
+}

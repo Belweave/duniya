@@ -249,6 +249,10 @@ image of those sources.
 - **Floats as text.** The game's half is hashed as JSON text. An M3 and a Haswell write the same text for the 10,000 ticks
   of the tape. That is a run, not a proof for every float.
 - **An image is never unloaded**: every swap leaves the one before mapped.
+- **A match of many players** ([`net`](../net/README.md)) with an image as the game half was tried for two players and 120 ticks, going back all the while
+  (`src/net_tests.blood` shows the closure). An image packs itself as text at every tick there; what that costs is not measured.
+- **A session stays on the thread that made it.** Its state and its stage lie in `std.hot` boxes, which belong to one thread. Many sessions can run
+  in one process, each on a thread of its own; that was not tried with images. A `sim.World` alone may go to any thread.
 - Not tried: a snapshot packed by a *newer* image and read by an *older* one; `live.Reload`, the paced path, with `play`.
 
 ## What it costs

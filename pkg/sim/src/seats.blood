@@ -1,0 +1,113 @@
+/// Seats: which walker each player's input moves.
+///
+/// A world has as many seats as it was made with (`World.with_seats`), and one tick's record has an input for each. A
+/// seat is empty or holds one walker, and a walker sits in one seat at most. People come and go: `Edit.TakeSeat` and
+/// `Edit.LeaveSeat` lie on the tape as any other edit does. A game for one has seat 0 and need not know the word.
+///
+/// Who sits where is state. A world in which nobody sits but in seat 0 has the snapshot it had before there were others.
+namespace sim
+
+/// What a refusal says of a seat that is not there: its number, with a generation no walker has.
+priv fn no_seat(seat: u64) -> core.Stale { core.Stale { handle: core.Handle { index: std.num.min(seat, 0xFFFF_FFFF).to_u32(), generation: 0 } } }
+
+/// Stands still from now on: nobody steers it any more.
+priv fn let_go(mut w: World, id: WalkerId) {
+    let i = id.handle.index.to_u64()
+    if id.handle.generation == 0 || i >= w.walkers.len() { return }
+    w.walkers[i].wish = phys.Vec3 {}
+    w.walkers[i].wish_speed = 0.0
+    w.walkers[i].wants_jump = false
+}
+
+/// Puts a walker in a seat, in place of who sat there. One that sat in another seat has left that one.
+pub fn World.take_seat(mut w: World, seat: u32, id: WalkerId) fails { core.Stale } {
+    let at = seat.to_u64()
+    if at >= w.seats.len() { fail no_seat(at) }
+    let _ = w.walker_index(id)?
+    if w.seats[at] == id { return }
+    w.leave_seat(seat)?
+    for i in 0..w.seats.len() { if w.seats[i] == id { w.seats[i] = NOBODY } }
+    w.seats[at] = id
+}
+
+/// Empties a seat. Its walker stays where it is and stands still. An empty seat stays as it is.
+pub fn World.leave_seat(mut w: World, seat: u32) fails { core.Stale } {
+    let at = seat.to_u64()
+    if at >= w.seats.len() { fail no_seat(at) }
+    let_go(mut w, w.seats[at])
+    w.seats[at] = NOBODY
+}
+
+/// Who sits there, if anybody does.
+pub fn World.walker_in(w: World, seat: u32) -> Option<WalkerId> {
+    if seat.to_u64() >= w.seats.len() || w.seats[seat.to_u64()] == NOBODY { return .None }
+    .Some(w.seats[seat.to_u64()])
+}
+
+/// The seat a walker sits in.
+pub fn World.seat_of(w: World, id: WalkerId) -> Option<u32> {
+    if id == NOBODY { return .None }
+    for i in 0..w.seats.len() { if w.seats[i] == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The input of a seat in the tick being made, for the game to read; at rest for a seat that is not there. What an
+/// empty seat has is what the record says, and it moves nobody.
+pub fn World.input_of(w: World, seat: u32) -> Input { if seat.to_u64() < w.inputs.len() { w.inputs[seat.to_u64()] } else { Input {} } }
+
+/// A game for one: puts its walker in seat 0.
+pub fn World.set_player(mut w: World, id: WalkerId) fails { core.Stale } { w.take_seat(0, id)? }
+
+/// Who sits in seat 0: the player of a game for one. A handle that is none if nobody does.
+pub fn World.player(w: World) -> WalkerId { w.walker_in(0) ?? NOBODY }
+
+/// Whether anybody sits in a seat but the first.
+fn World.has_others(w: World) -> bool {
+    for i in 1..w.seats.len() { if w.seats[i] != NOBODY { return true } }
+    false
+}
+
+/// What a walker wants in this tick, whoever says it: a mind, a script, a game. `way` is a direction over the ground, of
+/// any length, or zero to stand; `part` of its speed is from 0 to 1. It holds until somebody says otherwise: for a walker
+/// in a seat that is the next tick's input.
+pub fn Walker.want(mut k: Walker, way: phys.Vec3, part: f32, jump: bool) {
+    let long = core.maths.sqrt(way.x * way.x + way.z * way.z)
+    k.wish = if long > 0.0 { phys.Vec3.new(way.x / long, 0.0, way.z / long) } else { phys.Vec3 {} }
+    k.wish_speed = if long > 0.0 { k.def.speed * (if !(part > 0.0) { 0.0f32 } else if part > 1.0 { 1.0 } else { part }) } else { 0.0 }
+    k.wants_jump = jump
+}
+
+// ---- in the snapshot, for a world with somebody in a seat but the first
+
+const SEAT_BYTES: u64 = 12
+
+/// How many such seats are taken, then each: its number, and its walker's handle.
+fn put_seats(mut out: std.bytes.Bytes, seats: [WalkerId]) {
+    let count: u32 = 0
+    for i in 1..seats.len { if seats[i] != NOBODY { count += 1 } }
+    out.push_u32_le(count)
+    for i in 1..seats.len {
+        if seats[i] == NOBODY { continue }
+        out.push_u32_le(i.to_u32())
+        out.push_u32_le(seats[i].handle.index)
+        out.push_u32_le(seats[i].handle.generation)
+    }
+}
+
+/// How long the part that begins at `at` is, if it can be one.
+fn seats_length(data: [u8], at: u64) -> u64 fails { BadSnapshot } {
+    if data.len < at + 4 { fail .Broken }
+    let count = std.bytes.load_u32_le(data, at).to_u64()
+    // With none the snapshot is of the version without this part.
+    if count == 0 { fail .Broken }
+    4 + SEAT_BYTES * count
+}
+
+/// Seat `n` of that part, whose length was checked. It has to come after `before`, and be there; its walker too.
+fn get_seat(data: [u8], at: u64, n: u64, before: u32, room: u64, walkers: u64) -> (u32, WalkerId) fails { BadSnapshot } {
+    let r = Reader { at: at + 4 + SEAT_BYTES * n }
+    let seat = get_u32(mut r, data)
+    let id = WalkerId { handle: get_body(mut r, data).handle }
+    if seat <= before || seat.to_u64() >= room || id.handle.generation != 1 || id.handle.index.to_u64() >= walkers { fail .Broken }
+    (seat, id)
+}
