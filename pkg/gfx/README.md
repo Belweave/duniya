@@ -156,17 +156,20 @@ A stale frame does not show by itself. A caller that forgets `before` sees a sha
 | `Thing.still(solid, material, at)` | A thing that did not move. | above |
 | `Place` | `position`, `rotation`, `scale`. | `gfx.Place { position: gfx.v3(0.0, 1.0, 0.0), scale: gfx.v3(2.0, 1.0, 1.0) }` |
 | `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `wet` 0, `porosity` 0.5, `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1. | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
-| `Lamp` | `id` (the same from frame to frame), `position`, `colour` (at one metre), `radius`, `kind`, `shadow`, `reach`, `in_fog` 1, `fast`. | above |
+| `Lamp` | `id` (the same from frame to frame), `position`, `colour` (at one metre), `radius`, `kind`, `shadow`, `reach`, `in_fog` 1, `fast`, `contact` 0, `source` 0. | above |
 | `LampKind` | `.Round`, or `.Cone { towards, inner, outer }` in radians from its middle. | above |
 | `Shadow` | `.Never`, or `.Wanted(priority)`: a map if one is free, by priority and then by size on the picture. | `shadow: .Wanted(2)` |
 | `Lamp.reach` | Metres along a cone's axis to the first wall, from one ray you cast. With no map its light ends there. | `reach: 8.6` |
+| `Lamp.contact` | Metres towards the lamp in which whatever stands close to a surface shades it, also with no map. 0: not looked for. | `contact: 0.3` |
+| `Lamp.source` | Metres from the lamp's middle to its rim. Its shadow is then sharp beside what throws it and soft far from it. It wants a map; 0 is a point. | `source: 0.06` |
+| `Ambient.hidden_within` | Metres in which a corner hides itself from the light from all around. 0: not looked for. | `hidden_within: 0.8` |
 | `Ambient` | Light that is there without a lamp, from above and from below. **Baked light and probes plug in here**: `ambient_at` in `frame_shaders.blood` is the only shader function that reads it. | above |
 | `Fog` | `density` (light lost a metre), `low_density` / `low_from` / `low_height` near the ground, `colour`, `boxes`, `near`, `far`, `fresh`. | `gfx.Fog { density: 0.012, low_density: 0.045 }` |
 | `FogBox` | More or less fog in a box: `centre`, `half`, `density` (may be below 0), `edge`. | `gfx.FogBox { centre: c, half: h, density: -0.02 }` |
 | `Pool` | A fixed number of particles, drawn from numbers alone: `look`, `within`, `count`, `weight`, `velocity`, `travelled`, `size`, `life`, `shutter`, `ground`, `colour`, `opacity`, `seed`. Add `velocity * dt` to `travelled` each frame. | see `proof_place.blood` |
 | `PoolLook` | `.Drops` (streaks), `.Rings` (on the ground), `.Puffs` (soft and round). | `look: .Drops` |
 | `PoolWhere` | `.AroundCamera { half }`: the box goes with the camera and the drops do not. `.In { centre, half }`. | `within: .AroundCamera { half: gfx.v3(7.0, 5.0, 7.0) }` |
-| `Parts` | `shadows`, `fog`, `reflections`, `transparents`: leave one out, for a quality setting or to time it. | `parts: gfx.Parts { fog: false }` |
+| `Parts` | `shadows`, `fog`, `reflections`, `transparents`, `contact`, `soft_shadows`, `occlusion`: leave one out, for a quality setting or to time it. | `parts: gfx.Parts { fog: false }` |
 | `SHADOW_FADE` | Frames a shadow takes to come or go: 10. | |
 
 ### Meshes and pictures
@@ -186,18 +189,20 @@ A stale frame does not show by itself. A caller that forgets `before` sees a sha
 
 | Name | What it is | Example |
 |---|---|---|
-| `Frames` | The service. `chip()`, `sizes()`, `add_solid(s)`, `add_image(i)`, `draw(frame)`, `enlarged_by()`, `times()`, `read(which)`. | `gfx.Frames.draw(frame)?` |
-| `Frames.Bgpu(sizes, how)` | The real layer, off screen. Every pipeline is made here and none later. | above |
+| `Frames` | The service. `chip()`, `sizes()`, `add_solid(s)`, `add_image(i)`, `draw(frame)`, `present(frame, size)`, `present_and_read(frame, size)`, `enlarged_by()`, `times()`, `read(which)`. | `gfx.Frames.draw(frame)?` |
+| `Frames.Bgpu(sizes, how)` | The real layer. Every pipeline is made here and none later. | above |
+| `Frames.present(frame, size)` | Draws a frame to the window of `How.to`, `size` dots large, and waits for the display. `.Skipped` if the window took none. | `gfx.Frames.present(frame, size)? is .Presented` |
 | `Frames.TestBox(sizes)` | No chip: packs and refuses as the real one does, and draws one flat grey. | `provide { gfx.Frames.TestBox(gfx.Sizes {}) } { .. }` |
 | `FramesBelow` | What the real layer needs under it; provide it in the same `provide`. | above |
 | `Sizes` | Every size there is: `inner` 1280×832, `output` 2560×1664, `tile`, `slices`, `fog`, `shadows` 3, `shadow_dots` 1024, room for meshes and pictures, and the most of each thing in a frame. | `gfx.Sizes { shadows: 2 }` |
 | `s.grid()`, `s.fault()` | The clusters across, down and deep; why these sizes cannot be. | `gfx.Sizes {}.fault() is .None` |
 | `MAPS_AT_MOST`, `LAMPS_AT_ONCE` | 8 shadow maps; 128 lamps lit in one picture, the largest first (`Packs.lamps_left_out` counts the rest). | |
-| `How` | `timed`: each frame is waited for and timed. `plain`: no MetalFX and no jitter. | `gfx.How { timed: true }` |
-| `Drew` | What `draw` did: `packs`, `particles`, `metalfx`, `pipelines`. | `gfx.Frames.draw(frame)?.pipelines == 11` |
+| `s.shown_at(size)` | These sizes for a window: all of its dots reckoned up to 1280 by 832 of them (`RECKONED_AT_MOST`), and from there on enlarged, three times each way at most. | `gfx.Sizes {}.shown_at(size).inner` |
+| `How` | `to`: `.OffScreen`, or a window (`host.Window.target()`). `timed`: each frame is waited for and timed. `plain`: no MetalFX and no jitter. | `gfx.How { timed: true }` |
+| `Drew` | What `draw` did: `packs`, `particles`, `metalfx`, `pipelines`. | `gfx.Frames.draw(frame)?.pipelines == 13`; one more with a window: the tone map in its format |
 | `Packs` | Counts: `things`, `seen`, `triangles`, `lamps`, `lamps_left_out`, `asked`, `held`, `redrawn`, `cast_triangles`. | `drew.packs.held` |
 | `Frames.enlarged_by()` | `metalfx`, or `plain: ` and why. | `plain: MetalFX is only on Metal` |
-| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the 10 passes and the 11 pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
+| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the 11 passes and the 13 pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
 | `Which` | What can be read back: `.Shown`, `.Motion`, `.Depth`, `.Light`. Slow: the frame is waited for. | `gfx.Frames.read(.Shown)?` |
 
 A frame over a budget, or one that names a mesh, material or picture that is not there, is refused with the number.
@@ -205,11 +210,29 @@ A frame over a budget, or one that names a mesh, material or picture that is not
 **Memory.** Once its lists have grown the packing asks for none. bgpu asks by itself, for encoders, passes and submissions:
 about 90 times a frame in the tests' scene on an M3 (130 is the ceiling). Two tests hold both numbers, by `@budget`.
 
+**In a window** the frame goes the way of the picture, pass for pass, and only the last pass draws to the window's own texture
+instead. `present` follows the window: at a new size the pictures are made anew and the frame is a cut, and so is the first after
+one the window did not take. A test holds that a window is given the bytes of the picture off screen, at two sizes and back; it
+does so on a view of AppKit's that is in no window, so what no test sees is the system's last step, the picture on the glass.
+
 **The same bytes again.** With `plain` the same frames after a cut give the same bytes. MetalFX keeps a little of its
 own over its reset: in the proof place a repeat differs by 0.07 steps of a byte a dot.
 
 **Off Metal** the picture is enlarged by a plain filter, and `enlarged_by()` says so. llvmpipe draws the proof place,
 slowly: `frame.sh --small` on Linux.
+
+### Shade where things touch
+
+Three parts, each off until it is asked for, and all from **this** frame's depth and normals (`src/shade.blood`). They are ported
+from Bones, an engine in Blood under the MIT licence: [COPIED.md](COPIED.md) says what and how it was changed.
+
+- **Contact** marches from a surface towards a lamp over the depth picture, twelve looks for a dot and a lamp. It finds the gap between
+  a shoe and the floor that a shadow map is too coarse for. A picture has only the near side of things: what stands behind another
+  thing gives no shade, and a thing is taken to be as thick as three looks are long, so a surface that close behind the rim of a thing
+  can be shaded when it should not.
+- **A wide lamp** looks for what stands in the way in its map first, and then spreads its looks by how far that is. It costs more than
+  the plain four looks only where the lamp's cone falls.
+- **Occlusion** is at half the size, and darkens only `ambient`. It has no part in a lamp's light.
 
 ### For a new layer, or a test of the packing
 
@@ -222,7 +245,7 @@ slowly: `frame.sh --small` on Linux.
 | `halton`, `jitter_of`, `JITTERS` | Where in its dot each of 32 frames looks. |
 | `Held`, `Asks`, `deal_maps` | Which cone has which shadow map, and how a shadow comes and goes. |
 | `frame_text`, `FRAME_LAYOUT_WGSL` | A shader's whole text; the structs they share. |
-| `PART_SHADOWS`, `PART_FOG`, `PART_REFLECTIONS`, `PART_BEFORE`, `POOL_SHIFT` | Bits the shaders and the packing agree on. |
+| `PART_SHADOWS`, `PART_FOG`, `PART_REFLECTIONS`, `PART_CONTACT`, `PART_SOFT_SHADOWS`, `PART_OCCLUSION`, `PART_BEFORE`, `POOL_SHIFT` | Bits the shaders and the packing agree on. |
 | `FRAME_GLOBALS_BYTES`, `LAMP_BYTES`, `THING_BYTES`, `MATERIAL_BYTES`, `SOLID_POINT_BYTES`, `FOG_BOX_BYTES`, `POOL_BYTES`, `CAST_BYTES` | Struct sizes. A test reads the shaders' own structs and holds every member to its place. |
 | `Fx` | The few foreign calls behind MetalFX. It is in `FramesBelow`; nobody else needs it. |
 
@@ -259,7 +282,7 @@ A home for tool programs outside engine packages would take those two away again
 
 In neither path: textures from files, text, sound.
 
-In the deferred path: a window (it draws off screen), a sun and its cascades, baked light and probes, ambient occlusion,
+In the deferred path: a sun and its cascades, baked light and probes,
 skinned meshes, skin, hair, eyes, depth of field, open water, UI, ids of what is under a dot.
 
 bgpu v0.1.3 traps on Metal when a bind group has fewer buffers than the one before it

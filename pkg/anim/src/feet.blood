@@ -28,6 +28,9 @@ struct Foot {
     slope_rate: f32 = 0.0
     /// How much the heel and the ball are pressed to the ground, 0 to 1.
     press: [f32; 2] = [0.0; 2]
+    /// How far it has risen on its ball for a leg that is too short for it, and how fast that changes.
+    tip: f32 = 0.0
+    tip_rate: f32 = 0.0
     /// Which of the two the foot is placed by: 0 the heel, 1 the ball.
     by: u64 = 1
     /// Where the clip had heel and ball a tick ago, and where they were shown, in the world; and the clip's way of pointing.
@@ -56,6 +59,9 @@ fn Foot.let_go(mut o: Foot, now: [V3; 2], yaw: f32) {
     o.twist_rate = angle_between(o.was_yaw, yaw) * HZ
     o.on = 0
 }
+
+/// How much further a foot is pulled before it is let go while the other does not stand.
+priv const ALONE: f32 = 1.5
 
 /// Places both feet, lowers the hips as far as they need, and bends the legs. `f.local` and `f.spun` are the pose's when it is
 /// called, and the finished ones when it returns.
@@ -94,9 +100,14 @@ fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pel
         // ---- what holds it ----
         let down = if aloft { 0 } else { of_foot(l.contacts[f.row], side) }
         let want: u8 = if down & BALL != 0 { BALL } else { down }
+        let other = f.feet[1 - side]
         if o.on != 0 {
             let k = place_of(o.on)
-            let too_far = level(o.at.sub(now[k])) > t.foot_pull || size(angle_between(o.yaw, yaw)) > t.foot_twist
+            // One that is twisted too far turns on the spot it stands on.
+            let twisted = angle_between(o.yaw, yaw)
+            if size(twisted) > t.foot_twist { o.yaw = core.maths.wrap_angle(yaw + within(twisted, 0.0 - t.foot_twist, t.foot_twist)) }
+            // One foot after the other: while the other does not stand it is pulled further before it is let go.
+            let too_far = level(o.at.sub(now[k])) > t.foot_pull * (if other.on != 0 { 1.0f32 } else { ALONE })
             // One who stands puts a foot that is not where the clip has it there with a small step: one foot after the other.
             let settles = f.still > SETTLES && level(o.at.sub(now[k])) > t.settle && !f.feet[1 - side].waits
             if want == 0 || too_far || settles {
@@ -113,7 +124,9 @@ fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pel
             fade(mut o.off.z, mut o.off_rate.z, t.blend_half)
             fade(mut o.twist, mut o.twist_rate, t.blend_half)
             if want == 0 { o.waits = false }
-            if want != 0 && (!o.waits || (level(o.off) < 0.03 && size(o.twist) < 0.1)) {
+            // One that steps back is set down where the clip has it, or short of that when nothing else carries.
+            let short = if other.on != 0 { 0.03f32 } else { 0.5 * t.foot_pull }
+            if want != 0 && (!o.waits || (level(o.off) < short && size(o.twist) < most(0.1, 3.0 * short))) {
                 o.on = want
                 o.waits = false
                 o.at = o.shown[place_of(want)]
@@ -160,9 +173,6 @@ fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pel
         let ahead = V3.new(flat.x, 0.0, flat.z).unit()
         let across = V3.new(0.0 - ahead.z, 0.0, ahead.x)
         let turn = Quat.about_axis(across, bent - tilt).mul(Quat.about(1, twist)).mul(spun).normalised()
-        // Toes that carry lie on the ground while the heel is up.
-        let level_toes = turn.conj().mul(Quat.about_axis(across, o.slope - bent)).mul(turn)
-        o.toes = f.pose[leg.ball].nlerp(level_toes, o.press[1])
 
         // ---- where: by the place that holds it, and never into the ground ----
         let grounds = [o.ground - length * o.slope, o.ground]
@@ -176,9 +186,22 @@ fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pel
         }
         fade(mut o.off.y, mut o.off_rate.y, t.ground_half)
         let to = V3.new(now[k].x + off.x - f.root.x, y + o.off.y - f.root.y, now[k].z + off.z - f.root.z).turned(0.0 - sn, cs)
+        // One that pushes off behind the body rises on its ball before the hips come down for it.
+        let hip = f.local[leg.thigh]
+        let behind = (to.x - hip.x) * ahead.x + (to.z - hip.z) * ahead.z < 0.0
+        let rise = if o.on == BALL && f.began && behind { tip_for(V3.new(hip.x, hip.y - f.sink, hip.z), to, turn, across, leg.tread, s.reach(leg)) } else { 0.0 }
+        if rise >= o.tip && o.on == BALL { o.tip = rise; o.tip_rate = 0.0 } else {
+            let (tp, tr) = spring(o.tip, o.tip_rate, rise, t.press_half)
+            o.tip = most(tp, 0.0)
+            o.tip_rate = tr
+        }
+        if o.tip > 0.0 { turn = Quat.about_axis(across, 0.0 - o.tip).mul(turn).normalised() }
+        // Toes that carry lie on the ground while the heel is up.
+        let level_toes = turn.conj().mul(Quat.about_axis(across, o.slope - bent + o.tip)).mul(turn)
+        o.toes = f.pose[leg.ball].nlerp(level_toes, o.press[1])
         o.ankle = to.sub(turn.rotate(if k == 0 { leg.heel } else { leg.tread }))
-        let other = o.ankle.y + turn.rotate(if k == 0 { leg.tread } else { leg.heel }).y + f.root.y - grounds[1 - k]
-        if other < 0.0 { o.ankle.y -= other }
+        let end = o.ankle.y + turn.rotate(if k == 0 { leg.tread } else { leg.heel }).y + f.root.y - grounds[1 - k]
+        if end < 0.0 { o.ankle.y -= end }
         o.turn = turn
         // In the air the feet come up, and one goes ahead of the other if it goes anywhere.
         o.ankle = o.ankle.add(V3.new(0.0, t.air_tuck * f.air, (if side == f.ahead { t.air_part } else { 0.0 - t.air_part }) * f.air * least(0.5 * speed, 1.0)))
@@ -194,11 +217,12 @@ fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pel
         let leg = s.legs[side]
         let hip = f.local[leg.thigh]
         let to = f.feet[side].ankle.sub(hip)
-        let reach = s.offsets[leg.calf].length() + s.offsets[leg.foot].length() - SLACK
+        let reach = s.reach(leg)
         let flat = level(to)
-        if flat < reach { need = most(need, 0.0 - to.y - f.sink - core.maths.sqrt(reach * reach - flat * flat)) }
+        // Far down only for a foot that stands lower than the body: on level ground one that is too far behind is let go.
+        let far = least(t.hips_level + most(a.model.at.y - f.feet[side].ground, 0.0), t.hips_drop)
+        if flat < reach { need = most(need, least(0.0 - to.y - f.sink - core.maths.sqrt(reach * reach - flat * flat), far)) }
     }
-    need = least(need, t.hips_drop)
     if need >= f.hips { f.hips = need; f.hips_rate = 0.0 } else {
         let (h, r) = spring(f.hips, f.hips_rate, need, t.blend_half)
         f.hips = most(h, need)
@@ -211,10 +235,11 @@ fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pel
         let o = f.feet[side]
         let short = f.bend(s, leg, o.ankle, o.turn)
         f.pose[leg.ball] = o.toes
-        if short > 0.02 && o.on != 0 {
+        if short > 0.0005 && o.on != 0 {
             // The leg does not reach it: let go. This tick shows the straight leg, and the rest dies away.
             f.feet[side].let_go(o.was, o.was_yaw)
             f.feet[side].waits = true
+            f.down[side] = 0
             f.slips += 1
         }
     }
@@ -223,6 +248,27 @@ fn Figure.stand(mut f: Figure, l: Library, s: Skeleton, t: Tuning, a: Asked, pel
 
 /// A leg is never made quite straight: so much is kept back.
 priv const SLACK: f32 = 0.002
+/// The furthest a foot rises on its ball for a leg that is too short.
+priv const TIP_MOST: f32 = 0.7
+
+/// The length of a leg from hip to ankle.
+fn Skeleton.reach(s: Skeleton, leg: Leg) -> f32 { s.offsets[leg.calf].length() + s.offsets[leg.foot].length() - SLACK }
+
+/// How far a foot whose ball stands at `ball` must rise on it, about `across`, for a leg of that reach from `hip` to come to its ankle: 0 if it
+/// does so as it is.
+fn tip_for(hip: V3, ball: V3, turn: Quat, across: V3, tread: V3, reach: f32) -> f32 {
+    let from = turn.rotate(tread)
+    if from_hip(hip, ball, from, across, 0.0) <= reach { return 0.0 }
+    let (lo, hi): (f32, f32) = (0.0, TIP_MOST)
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi)
+        if from_hip(hip, ball, from, across, mid) > reach { lo = mid } else { hi = mid }
+    }
+    hi
+}
+
+/// How far the ankle of a foot risen by `tip` is from the hip; `from` is its ball seen from its ankle.
+fn from_hip(hip: V3, ball: V3, from: V3, across: V3, tip: f32) -> f32 { ball.sub(Quat.about_axis(across, 0.0 - tip).rotate(from)).sub(hip).length() }
 
 /// Bends one leg so that its ankle comes to `target` and its foot is turned as `turn`, both in the root's space. The knee stays in
 /// the plane it is bent in. Only the pose is changed. Answers how far short of it the straight leg ends.

@@ -53,7 +53,7 @@ print(" ".join(l.split(":")[0].strip() for l in menu.splitlines() if l.startswit
         (cd "$T" && "$bin" describe "$name" --usage) | sed '$d' > "$1/help-$name.txt" || return 1
         (cd "$T" && "$bin" guide "$name") | sed '$d' > "$1/guide-$name.txt" || return 1
     done
-    (cd "$T" && MCP_SERVER="$bin mcp" python3 -I "$ROOT/tools/mcp-client.py" --raw list) | python3 -I -c 'import json, sys
+    (cd "$T" && MCP_SERVER="'$bin' mcp" python3 -I "$ROOT/tools/mcp-client.py" --raw list) | python3 -I -c 'import json, sys
 tools = json.loads(sys.stdin.read())["result"]["tools"]
 for t in tools:
     with open(sys.argv[1] + "/schema-" + t["name"] + ".txt", "w") as f:

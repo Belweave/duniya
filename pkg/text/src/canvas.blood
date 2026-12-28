@@ -1,0 +1,142 @@
+/// The canvas: plates and words put down one after another become a list of plain items. After Bones' canvas (COPIED.md), with
+/// what subtitles, prompts and a menu need of it and no more.
+namespace text
+
+/// One thing to draw, in dots from the top left of the picture. Forty-eight bytes: what the shader reads.
+@derive(Copy, Eq, Show) pub struct Item {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// A letter's place in the atlas, in texels. All 0 for a plate.
+    pub u: f32 = 0.0
+    pub v: f32 = 0.0
+    pub uw: f32 = 0.0
+    pub vh: f32 = 0.0
+    /// Letters: how many dots from its edge a letter's distances reach. Plates: the radius of the corners.
+    pub reach: f32 = 0.0
+    /// `Colour.pack`: sRGB bytes, red lowest.
+    pub fill: u32
+    pub kind: Kind
+}
+@derive(Copy, Eq, Show) pub enum Kind { Plate, Letter }
+/// How many bytes `Canvas.bytes` gives for an item.
+pub const ITEM_BYTES: u64 = 48
+
+/// Words that were laid out, kept for the frames after.
+priv struct Kept { key: u64, text: str, layout: Layout, seen: u64 }
+/// Words of this frame, for the judge: which, where, in what room, and which items came before and with them.
+@derive(Copy) priv struct Mark { kept: u64, at: Rect, room: Rect, size: f32, colour: Colour, first: u64, last: u64, lost: u32 }
+
+/// Holds the letters, the words laid out so far and the items of one frame. Make one, keep it, and fill it anew each frame.
+pub struct Canvas {
+    pub atlas: Atlas
+    /// What to draw, back to front.
+    pub items: Vec<Item> = []
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// Dots to a unit. Sizes in this package are in units: 720 of them are the height of a wide picture, or the width of a narrow one.
+    pub unit: f32 = 1.0
+    kept: Vec<Kept> = []
+    marks: Vec<Mark> = []
+    frame: u64 = 0
+}
+pub fn Canvas.new() -> Canvas { Canvas.of(Atlas.new()) }
+pub fn Canvas.of(move atlas: Atlas) -> Canvas { Canvas { atlas: move atlas } }
+
+/// Starts a frame for a picture of `w` by `h` dots: nothing is on it.
+pub fn Canvas.begin(mut c: Canvas, w: u32, h: u32) {
+    c.atlas.begin()
+    c.frame += 1
+    c.items.clear()
+    c.marks.clear()
+    c.w = w.to_f32()
+    c.h = h.to_f32()
+    c.unit = std.f32.min(c.w, c.h) / 720.0
+}
+/// A plain box with round corners.
+pub fn Canvas.plate(mut c: Canvas, r: Rect, fill: Colour, radius: f32) {
+    let s = r.snapped()
+    c.items.push(Item { x: s.x, y: s.y, w: s.w, h: s.h, reach: std.f32.min(radius, std.f32.min(s.w, s.h) * 0.5), fill: fill.pack(), kind: .Plate })
+}
+/// Takes off what is on the canvas and lays `fill` over the whole picture: a menu is not read through a subtitle.
+pub fn Canvas.cover(mut c: Canvas, fill: Colour) {
+    c.items.clear()
+    c.marks.clear()
+    c.items.push(Item { x: 0.0, y: 0.0, w: c.w, h: c.h, fill: fill.pack(), kind: .Plate })
+}
+
+@overflow(wrap) fn key_of(t: str, s: Style, width: f32) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let b: [u8] = t
+    for x in b { h = (h ^ x.to_u64()) * 0x100000001b3 }
+    let align: u32 = match s.align { .Left => 0, .Centre => 1, .Right => 2 }
+    for x in [s.size.to_bits(), s.line.to_bits(), width.to_bits(), align | (if s.even { 4 } else { 0 })] { h = (h ^ x.to_u64()) * 0x9e3779b97f4a7c15 ^ h >> 31 }
+    h
+}
+/// Where in `kept` the layout of `t` is, made if it is not there. Words that were on the last frame cost a look and no memory.
+fn Canvas.find(mut c: Canvas, t: str, s: Style, width: f32) -> u64 {
+    let key = key_of(t, s, width)
+    let old = c.kept.len()
+    for i in 0..c.kept.len() {
+        if c.kept[i].key == key && c.kept[i].text == t {
+            c.kept[i].seen = c.frame
+            return i
+        }
+        // The place of words that have not been seen for a second.
+        if c.kept[i].seen + 60 < c.frame && (old == c.kept.len() || c.kept[i].seen < c.kept[old].seen) { old = i }
+    }
+    let made = Kept { key, text: t.clone(), layout: c.atlas.font.layout(t, s, width), seen: c.frame }
+    if old == c.kept.len() { c.kept.push(move made) } else { c.kept[old] = move made }
+    old
+}
+/// The width and height that `t` takes in lines no wider than `width` (0: no limit).
+pub fn Canvas.measure(mut c: Canvas, t: str, s: Style, width: f32) -> (f32, f32) {
+    let i = c.find(t, s, width)
+    (c.kept[i].layout.w, c.kept[i].layout.h)
+}
+/// Puts words into a room, in lines no wider than it, and gives back the place they take. What does not fit is drawn all the
+/// same, and the judge says so.
+pub fn Canvas.words(mut c: Canvas, t: str, room: Rect, s: Style) -> Rect {
+    let i = c.find(t, s, room.w)
+    let (w, h) = (c.kept[i].layout.w, c.kept[i].layout.h)
+    let x = match s.align { .Left => room.x, .Centre => room.x + (room.w - w) * 0.5, .Right => room.right() - w }
+    let y = match s.stand { .Top => room.y, .Middle => room.y + (room.h - h) * 0.5, .Bottom => room.bottom() - h }
+    let at = Rect { x: (x + 0.5).floor(), y: (y + 0.5).floor(), w, h }
+    let first = c.items.len()
+    let fill = s.colour.pack()
+    let lost: u32 = 0
+    for k in 0..c.kept[i].layout.glyphs.len() {
+        let g = c.kept[i].layout.glyphs[k]
+        let n = c.atlas.slot(g.glyph, s.size)
+        if n < 2 {
+            if c.atlas.full { lost += 1 }
+            continue
+        }
+        let q = c.atlas.slots[n.to_u64()]
+        let scale = s.size / q.em
+        // The baseline is on a whole dot, so that all letters of a line stand alike.
+        c.items.push(Item {
+            x: at.x + g.x + q.x * s.size, y: at.y + (g.y + 0.5).floor() + q.y * s.size, w: q.w * scale, h: q.h * scale
+            u: q.u, v: q.v, uw: q.w, vh: q.h, reach: q.spread * scale, fill, kind: .Letter
+        })
+    }
+    if !t.is_empty() { c.marks.push(Mark { kept: i, at, room, size: s.size, colour: s.colour, first, last: c.items.len(), lost }) }
+    at
+}
+/// What can be read on this frame, in the order it was put down.
+pub fn Canvas.says(c: Canvas) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in c.marks { out.push(c.kept[m.kept].text.clone()) }
+    out
+}
+/// The items as the shader reads them, `ITEM_BYTES` each, into `out`, which is emptied first.
+pub fn Canvas.bytes(c: Canvas, mut out: Vec<u8>) {
+    out.clear()
+    for i in c.items {
+        for x in [i.x, i.y, i.w, i.h, i.u, i.v, i.uw, i.vh, i.reach] { out.push_u32_le(x.to_bits()) }
+        out.push_u32_le(i.fill)
+        out.push_u32_le(match i.kind { .Plate => 0, .Letter => 1 })
+        out.push_u32_le(0)
+    }
+}

@@ -15,8 +15,8 @@ A physics world behind handles. The rest of the engine names bodies by `phys.Bod
 Run its checks from the repository root:
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test pkg/phys     # 49 tests
-python3 pkg/phys/tools/plant.py                  # 70 planted faults, each caught by the test named for it
+BLOOD_NO_VERDICT_CACHE=1 blood test pkg/phys     # 52 tests
+python3 pkg/phys/tools/plant.py                  # 74 planted faults, each caught by the test named for it
 ```
 
 ## A world, bodies, shapes
@@ -45,6 +45,7 @@ let at = w.position(crate)?                                     // a phys.Vec3
 | `World.add_box(b, half, m)` | a box around the body's origin | above |
 | `World.add_box_at(b, half, middle, turned, m)` | a box beside the origin, turned: several make one body of many parts | `w.add_box_at(stairs, half, at, phys.Quat {}, m)?` |
 | `World.add_mesh(b, points, triangles, m)` | the ground of a level: three places in `points` a triangle, the front to whoever sees them turn left. Only on a body that is not loose (`.NotStatic`). It stops what comes from its front only | `w.add_mesh(ground, points.view_of(), triangles.view_of(), phys.Material {})?` |
+| `World.add_hull(b, points, m)` | the solid that a skin drawn tight over the points would hold, on any body: the shape of a thing that somebody brought. It has no hollows and at most `HULL_CORNERS` corners (44); those that matter least are left out. `.Invalid` if it is nowhere as thick as 5 mm, or as a thousandth of its length. It asks for memory | `w.add_hull(rock, points.view_of(), phys.Material { density: 2600.0 })?` |
 | `World.add_sphere(b, radius, m)` | a ball around the origin | `w.add_sphere(ball, 0.25, phys.Material {})?` |
 | `World.add_capsule(b, from, to, radius, m)` | a capsule between two points counted from the origin | `w.add_capsule(arm, phys.Vec3.new(-0.3, 0.0, 0.0), phys.Vec3.new(0.3, 0.0, 0.0), 0.05, m)?` |
 | `BallJoint`, `World.join_ball(j)` | two bodies turn about a point; a cone and a twist limit | `w.join_ball(phys.BallJoint { a: torso, b: head, frame_a: fa, frame_b: fb, limit_cone: true, cone: 0.6 })?` |
@@ -155,7 +156,7 @@ and a step later a body's angular velocity was not a number. Between ticks a `sa
 **A state is refused by a world whose shapes are made of other things.** bbox3d's snapshot names a
 hull or a mesh by its number in a table and does not hold it. The header says what the table was,
 so a state is loaded by the same world, one built by the same calls, or one that was told; every
-other says `.OtherShapes`. Balls and capsules are in the state itself.
+other says `.OtherShapes`. A hull made of points is told from another by all its corners. Balls and capsules are in the state itself.
 
 Shapes get their numbers at fixed moments of a tick, not when somebody saves, so a world that was
 saved more often has the same bytes. A shape made between two ticks, beside the simulation, gets

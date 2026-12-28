@@ -1,0 +1,235 @@
+/// What a level is made of, as a walker meets it: closed boxes and solids, one-sided ground, zones, doors and links.
+/// `bake` reads it once. It is no part of a world's state.
+namespace nav
+
+/// Kinds of ground: 0 cannot be walked, 1 to 15 can, each with its own cost in a `Filter`. 6 to 15 are a game's to name.
+pub const BLOCKED: u8 = 0
+pub const WALK: u8 = 1
+pub const ROAD: u8 = 2
+pub const ROUGH: u8 = 3
+pub const SHALLOWS: u8 = 4
+pub const DANGER: u8 = 5
+
+/// Kinds of link. `WALK_LINK` joins pieces of ground that touch; all others leave the ground.
+pub const WALK_LINK: u8 = 0
+pub const JUMP: u8 = 1
+pub const DROP: u8 = 2
+pub const LADDER: u8 = 3
+/// A link given by a level that is none of the above: a lift, a vault, a gap to squeeze through.
+pub const CUSTOM: u8 = 4
+
+/// Who walks. A mesh is baked for one size of walker. The defaults are `phys.Mover`'s and `phys.Gait`'s, and it stays on the ground.
+@derive(Copy, Eq, Show)
+pub struct Walker {
+    /// From the middle to the shoulder, 0.1 to 5 metres.
+    pub radius: f32 = 0.4
+    /// The headroom it needs.
+    pub height: f32 = 1.8
+    /// The highest edge it takes without a jump.
+    pub step: f32 = 0.35
+    /// The steepest ground it stands on, in radians.
+    pub slope: f32 = 0.785
+    /// The highest ledge it reaches by a jump. 0: it does not jump up.
+    pub jump_up: f32 = 0.0
+    /// The widest gap it jumps, between the edges its middle can stand on. 0: it does not jump.
+    pub jump_far: f32 = 0.0
+    /// The deepest fall it takes on purpose. 0: none.
+    pub drop: f32 = 0.0
+    /// How far above `jump_up` its feet may rise on the way over something.
+    pub hop: f32 = 0.0
+    /// How fast it goes over the map in a leap, in metres per second: the higher the far side, the shorter the leap. 0: any rise leaves all of `jump_far`.
+    pub run: f32 = 0.0
+    /// Its fall, in metres per second squared.
+    pub gravity: f32 = 10.0
+}
+
+/// Kept back from what a walker can do at best: nobody takes off to the centimetre.
+priv const SPARE: f32 = 0.02
+
+/// The walker that `phys` moves by these numbers, on the ground.
+pub fn Walker.of(m: phys.Mover, g: phys.Gait) -> Walker {
+    Walker { radius: m.radius, height: 2.0 * (m.half_height + m.radius), step: least(g.step_up, g.step_down), slope: g.slope, gravity: g.gravity }
+}
+
+/// The same walker, that also leaps: it leaves the ground at `up` metres per second, and goes `run` over the map.
+/// How deep it lets itself fall is the game's to say.
+pub fn Walker.leaping(k: Walker, up: f32, run: f32, drop: f32) -> Walker {
+    let w = Walker { jump_up: most(up * up / (2.0 * k.gravity) - SPARE, 0.0), run: run, drop: drop, hop: 0.0, ..k }
+    w.jump_far = w.leap(0.0)
+    w
+}
+
+/// How far it gets over the map in a jump that ends `dy` metres higher.
+fn Walker.leap(k: Walker, dy: f32) -> f32 {
+    let top = k.jump_up + k.hop
+    k.run * (core.maths.sqrt(2.0 * top / k.gravity) + core.maths.sqrt(2.0 * most(top - dy, 0.0) / k.gravity))
+}
+
+/// How a mesh is baked.
+@derive(Copy, Eq, Show)
+pub struct Bake {
+    pub walker: Walker = Walker {}
+    /// Metres a voxel: about a quarter of the radius. Smaller is sharper and slower.
+    pub cell: f32 = 0.1
+    /// Voxels on a tile's side, 16 to 128.
+    pub tile: u32 = 48
+    /// How far a wall may be straightened, in voxels, 0.5 to 2.
+    pub error: f32 = 1.1
+    /// Islands of ground smaller than this many square metres are dropped.
+    pub min_island: f32 = 1.0
+}
+
+/// One thing of a level: its triangles in the world, three corners each, seen from their front as they turn left.
+struct Thing { from: u64, to: u64, area: u8, solid: bool, lo: phys.Vec3, hi: phys.Vec3 }
+/// An upright box, turned by `yaw`, that says what the ground inside it is.
+@derive(Copy)
+struct Zone { middle: phys.Vec3, half: phys.Vec3, sin: f32, cos: f32, area: u8, door: u16 }
+
+/// A link that a level gives.
+@derive(Copy, Eq, Show)
+pub struct Given {
+    pub from: phys.Vec3
+    pub to: phys.Vec3
+    pub kind: u8 = LADDER
+    pub both_ways: bool = true
+    /// How many more metres of walking this link is worth avoiding.
+    pub cost: f32 = 0.0
+}
+/// Where the voxels are smaller.
+@derive(Copy)
+struct Fine { lo: phys.Vec3, hi: phys.Vec3, times: u32 }
+
+/// The most doors of one level: each is a bit of `Doors`.
+pub const MAX_DOORS: u16 = 256
+
+/// What a level is made of. Put in what stands fixed; a crate that can be pushed is no ground, and is told to `Mesh.steer` as it goes.
+pub struct Shapes {
+    corner: Vec<phys.Vec3>
+    things: Vec<Thing>
+    zones: Vec<Zone>
+    given: Vec<Given>
+    fines: Vec<Fine>
+    doors: u16
+}
+
+pub fn Shapes.new() -> Shapes { Shapes { corner: [], things: [], zones: [], given: [], fines: [], doors: 0 } }
+
+fn Shapes.add(mut s: Shapes, from: u64, area: u8, solid: bool) {
+    let lo = v3(FAR, FAR, FAR)
+    let hi = v3(-FAR, -FAR, -FAR)
+    for i in from..s.corner.len() {
+        lo = lowest(lo, s.corner[i])
+        hi = highest(hi, s.corner[i])
+    }
+    s.things.push(Thing { from: from, to: s.corner.len(), area: area, solid: solid, lo: lo, hi: hi })
+}
+
+/// A box about `at`, by its half sizes. Nobody walks inside it; its top is ground of the kind `area`, or none if that is `BLOCKED`.
+pub fn Shapes.box(mut s: Shapes, half: phys.Vec3, at: phys.Vec3, turn: phys.Quat, area: u8) {
+    let from = s.corner.len()
+    for face in 0..6u32 {
+        let k: f32 = if face % 2 == 0 { 1.0 } else { -1.0 }
+        // The side's own way out, and two along it that turn left about it.
+        let quad: [(f32, f32); 6] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        for (u, v) in quad {
+            let p = if face / 2 == 0 { v3(k, u, v * k) } else if face / 2 == 1 { v3(v * k, k, u) } else { v3(u, v * k, k) }
+            s.corner.push(turned(turn, v3(p.x * half.x, p.y * half.y, p.z * half.z)).add(at))
+        }
+    }
+    s.add(from, area, true)
+}
+
+/// The box of `half` about a body of `w`, where the body is now.
+pub fn Shapes.body_box(mut s: Shapes, w: phys.World, b: phys.Body, half: phys.Vec3, area: u8) fails { phys.Refusal } {
+    s.box(half, w.position(b)?, w.rotation(b)?, area)
+}
+
+/// The ground of a level as `phys.World.add_mesh` takes it: three places in `points` a triangle, walked on from its front.
+/// What is under it is not filled. With `closed`, the triangles are the skin of a solid, and nobody walks inside.
+pub fn Shapes.mesh(mut s: Shapes, points: [phys.Vec3], triangles: [u32], at: phys.Vec3, turn: phys.Quat, area: u8, closed: bool) requires triangles.len % 3 == 0 {
+    let from = s.corner.len()
+    for i in triangles { s.corner.push(turned(turn, points[i.to_u64()]).add(at)) }
+    s.add(from, area, closed)
+}
+
+/// The ground inside an upright box is of another kind. `BLOCKED` keeps walkers out.
+pub fn Shapes.zone(mut s: Shapes, middle: phys.Vec3, half: phys.Vec3, yaw: f32, area: u8) {
+    let (sin, cos) = core.maths.sin_cos(yaw)
+    s.zones.push(Zone { middle: middle, half: half, sin: sin, cos: cos, area: area, door: 0 })
+}
+
+/// A doorway: the ground inside the box can be shut and opened by its number in a `Doors`. Numbers begin at 1. The leaf of the
+/// door itself is no shape of the level: it moves.
+pub fn Shapes.door(mut s: Shapes, middle: phys.Vec3, half: phys.Vec3, yaw: f32) -> u16 requires s.doors < MAX_DOORS {
+    let (sin, cos) = core.maths.sin_cos(yaw)
+    s.doors += 1
+    s.zones.push(Zone { middle: middle, half: half, sin: sin, cos: cos, area: WALK, door: s.doors })
+    s.doors
+}
+
+/// A ladder, a lift, a vault: both ends are put onto the nearest ground within 2 m.
+pub fn Shapes.link(mut s: Shapes, l: Given) { s.given.push(l) }
+
+priv const MOST_VOXELS: u32 = 144
+
+/// Smaller voxels where it is narrow, as at a door or a stair: `Bake.cell / times` in every tile that the box touches.
+/// A tile has at most 144 voxels on a side; what is asked beyond that counts as the most there can be.
+pub fn Shapes.finer(mut s: Shapes, middle: phys.Vec3, half: phys.Vec3, times: u32) {
+    s.fines.push(Fine { lo: middle.sub(half), hi: middle.add(half), times: times })
+}
+
+/// How many times finer the tile with its corner at `x`, `z` is.
+fn Shapes.times(s: Shapes, x: f32, z: f32, d: Bake) -> u32 {
+    let side = d.tile.to_f32() * d.cell
+    let k: u32 = 1
+    for f in s.fines { if f.lo.x < x + side && f.hi.x > x && f.lo.z < z + side && f.hi.z > z { k = std.num.max(k, f.times) } }
+    std.num.max(std.num.min(k, MOST_VOXELS / d.tile), 1)
+}
+
+fn Shapes.bounds(s: Shapes) -> (phys.Vec3, phys.Vec3) {
+    let lo = v3(FAR, FAR, FAR)
+    let hi = v3(-FAR, -FAR, -FAR)
+    for t in s.things {
+        lo = lowest(lo, t.lo)
+        hi = highest(hi, t.hi)
+    }
+    (lo, hi)
+}
+
+/// Whether a place on the map lies in a zone, and how far in height from its middle it is.
+fn Zone.covers(z: Zone, x: f32, pz: f32) -> bool {
+    let (dx, dz) = (x - z.middle.x, pz - z.middle.z)
+    size(dx * z.cos - dz * z.sin) <= z.half.x && size(dx * z.sin + dz * z.cos) <= z.half.z
+}
+
+/// Why nothing was baked.
+@derive(Copy, Eq, Show)
+pub enum NotBaked {
+    /// There is no shape at all.
+    Empty,
+    /// A shape has no corner, or one that is no number.
+    NotFinite,
+    /// The cell, the radius or the height is not above 0, or the tile is not 16 to 128 voxels.
+    BadNumbers,
+    /// The cell is under a sixteenth of the radius.
+    CellTooSmall,
+    /// More than `MAX_TILES` tiles: a larger cell or tile, or a smaller level.
+    TooBig,
+    /// One tile has more than 2,047 pieces of ground, or more than 65,535 storeys over all its voxels.
+    TooFine,
+}
+
+/// The tile's number and the piece's go into one word of 32 bits.
+pub const MAX_TILES: u32 = 65536
+
+fn Shapes.problem(s: Shapes, d: Bake) -> Option<NotBaked> {
+    if s.things.len() == 0 { return .Some(.Empty) }
+    if !(d.cell > 0.0) || !(d.walker.radius > 0.0) || !(d.walker.height > 0.0) || d.tile < 16 || d.tile > 128 { return .Some(.BadNumbers) }
+    if d.walker.radius / d.cell > 16.0 { return .Some(.CellTooSmall) }
+    for c in s.corner { if !(size(c.x) < FAR && size(c.y) < FAR && size(c.z) < FAR) { return .Some(.NotFinite) } }
+    for t in s.things { if t.from == t.to { return .Some(.NotFinite) } }
+    let (lo, hi) = s.bounds()
+    let side = d.tile.to_f32() * d.cell
+    if !(((hi.x - lo.x) / side + 1.0) * ((hi.z - lo.z) / side + 1.0) <= MAX_TILES.to_f32()) { return .Some(.TooBig) }
+    .None
+}

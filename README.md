@@ -17,7 +17,7 @@ For story-led third-person action games. 100% Blood 🩸
 <p align="center"><sub>The garden is drawn for the website. <a href="#what-it-looks-like-today">What the engine draws today</a> is further down.</sub></p>
 
 > [!WARNING]
-> **Duniya is early pre-alpha.** There are grey test rooms and no playable game. There is no sound and no finished picture, and anything may change.
+> **Duniya is early pre-alpha.** There is a lit test room to walk about in, on a Mac, and no playable game. The game is silent, and anything may change.
 
 Duniya is a game engine written entirely in [Blood](https://blood-lang.org). AI agents work it, through one program, and a few people direct them. *Duniya* (दुनिया, دنیا) is the everyday word for *world* in Hindi and Urdu.
 
@@ -95,7 +95,7 @@ It is [`examples/ramen`](examples/ramen/). `examples/ramen/draw.sh` draws it aga
 
 ## What is not there yet
 
-Sound. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Bringing in your own models and motion. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
+Sound in a game: the mixer is there and nothing plays through it yet. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Bringing in your own models and motion. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
 
 Duniya is made for third-person story games, and not for open worlds. Multiplayer is not built yet; the engine is being kept ready for it.
 

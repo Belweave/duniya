@@ -1,0 +1,418 @@
+/// The mixer: sounds, voices and buses. Its state is plain data, and nothing here knows a device, a clock or a thread.
+/// How a block is made of it is in `mix.blood`.
+namespace sound
+
+/// A sound that can be played, from `Mixer.add`. `id` 0 is none.
+@derive(Copy, Eq) pub struct Sound { pub id: u32 = 0 }
+/// One playing sound: a slot, and the how-manieth voice in it. After its sound has ended every call with it does nothing.
+@derive(Copy, Eq) pub struct Voice { pub slot: u32 = 0, pub gen: u32 = 0 }
+@derive(Copy, Eq) pub struct Bus { pub id: u32 = 0 }
+pub const MASTER: Bus = Bus { id: 0 }
+pub const MUSIC: Bus = Bus { id: 1 }
+pub const EFFECTS: Bus = Bus { id: 2 }
+pub const SPEECH: Bus = Bus { id: 3 }
+pub const AMBIENCE: Bus = Bus { id: 4 }
+/// The two rooms are buses of their own, after those with a name.
+const ROOM_A: u64 = 5
+/// Older samples kept for each voice: as far as an ear or a shoulder can be late.
+const HISTORY: u64 = 128
+/// Voices there can be at once, heard or not.
+pub const SLOTS: u64 = 512
+
+/// How to play a sound. The defaults play it once, now, in the middle.
+@derive(Copy) pub struct Play {
+    /// Whose fader it follows: `sound.MUSIC`, `sound.EFFECTS` and the others.
+    pub bus: Bus = Bus { id: 2 }
+    /// Times the loudness of the sound: 0.5 is 6 dB quieter.
+    pub gain: f32 = 1.0
+    /// 2 is an octave up.
+    pub pitch: f32 = 1.0
+    /// -1 left .. 1 right, for sounds without a place.
+    pub pan: f32 = 0.0
+    /// 0..100. When there are too many voices the least audible give way first; ten points weigh as much as 6 dB.
+    pub priority: f32 = 50.0
+    /// Repeats between the clip's loop points, or from end to start if it has none.
+    pub looped: bool = false
+    /// Seconds from now, exact to the sample. `at` gives the moment on `Mixer.now` instead.
+    pub delay: f32 = 0.0
+    pub at: u64 = 0
+    /// Seconds into the sound to start from.
+    pub from: f32 = 0.0
+    /// Seconds until it is at full loudness.
+    pub fade_in: f32 = 0.0
+    /// Where it is in the world. Without a place it goes straight to the ears.
+    pub place: Option<Place> = Option<Place>.None
+}
+
+struct Stored { name: str, l: Vec<f32> = [], r: Vec<f32> = [], frames: u64 = 0, rate: u32 = 48000, loop_start: u64 = 0, loop_end: u64 = 0, loud: f32 = 0.2, origin: Origin = Origin {} }
+
+@derive(Copy) struct Slot {
+    on: bool = false
+    gen: u32 = 0
+    /// Which of `Mixer.sounds`.
+    index: u64 = 0
+    bus: u64 = 2
+    start: u64 = 0
+    /// Where it is in the sound, in 32.32 fixed point.
+    pos: i64 = 0
+    looped: bool = false
+    priority: f32 = 50.0
+    gain: f32 = 1.0
+    gain_to: f32 = 1.0
+    gain_step: f32 = 0.0
+    pitch: f32 = 1.0
+    pitch_to: f32 = 1.0
+    pan: f32 = 0.0
+    placed: bool = false
+    place: Place = Place {}
+    /// How much stands between it and the ears, 0..1.
+    block: f32 = 0.0
+    ending: bool = false
+    paused: bool = false
+    /// 1 while it is among the voices that are mixed, gliding to 0 when it is not.
+    live: f32 = 1.0
+    chosen: bool = true
+    fresh: bool = true
+    loud: f32 = 0.2
+    score: f32 = 0.0
+    now: Ears = Ears {}
+    was: Ears = Ears {}
+    rate: f32 = 1.0
+    cut: f32 = 1.0
+    vu: f32 = 0.0
+    f1: f32 = 0.0
+    f2: f32 = 0.0
+}
+/// Lowers one bus while another speaks.
+@derive(Copy) pub struct Duck {
+    /// The bus listened to.
+    pub by: Bus
+    /// Decibels taken away while it is louder than `threshold_db`.
+    pub amount_db: f32 = 9.0
+    pub threshold_db: f32 = -40.0
+    /// Seconds to go down, and to come back.
+    pub attack: f32 = 0.06
+    pub release: f32 = 0.5
+}
+@derive(Copy) struct Send { to: u64, gain: f32, now: f32 }
+struct Node {
+    name: str
+    parent: u64 = 0
+    gain: f32 = 1.0
+    now: f32 = 1.0
+    mute: bool = false
+    solo: bool = false
+    fx: Vec<Fx> = []
+    sends: Vec<Send> = []
+    duck: Option<Duck> = Option<Duck>.None
+    ducked: f32 = 0.0
+    level: f32 = 0.0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    peak: f32 = 0.0
+    /// A room that rests: it is empty when somebody comes back.
+    stale: bool = false
+    /// Blocks since anything came in.
+    idle: u32 = 0
+    l: Vec<f32>
+    r: Vec<f32>
+}
+/// How loud a bus is right now, after its fader. `left` and `right` are plain levels, 0..1.
+@derive(Copy) pub struct Meter { pub rms_db: f32, pub peak_db: f32, pub ducked_db: f32, pub left: f32, pub right: f32 }
+
+pub struct Mixer {
+    pub listener: Listener = Listener {}
+    /// 0 plain panning, for loudspeakers .. 1 a full head model, for headphones.
+    pub head: f32 = 0.7
+    /// How much the folds of the outer ear colour a sound by where it is, above, below and behind: 0 not at all .. 1 as
+    /// modelled. Straight ahead they change nothing. `head` scales it too.
+    pub folds: f32 = 1.0
+    /// Voices mixed at once. Loops beyond it fall silent and come back; what plays once plays out unheard.
+    pub max_voices: u32 = 64
+    /// Samples made so far, 48000 a second: the clock that `Play.at` counts on. It moves by whole blocks.
+    pub now: u64 = 0
+    /// What surrounds the listener outside every zone.
+    pub outside: Room
+    pub zones: Vec<ReverbZone> = []
+    priv sounds: Vec<Stored> = []
+    priv slots: Vec<Slot> = []
+    /// No voice sounds in the slots from here on.
+    priv busy: u64 = 0
+    /// Room to choose the voices in, as long as `slots`.
+    priv scores: Vec<f32> = []
+    /// The last `HISTORY` samples of every slot.
+    priv past: Vec<f32> = []
+    priv pinnae: Pinnae
+    priv ears: Vec<EarFilters>
+    priv nodes: Vec<Node> = []
+    priv order: Vec<u64> = []
+    /// The last thing there is: nothing leaves above -1 dB.
+    priv guard: Fx
+    /// Which zone each room rings as; -1 is `outside`.
+    priv rooms: [i64; 2] = [-1; 2]
+    priv room_age: u32 = 0
+    priv xl: Vec<f32>
+    priv xr: Vec<f32>
+    /// The block that is being handed out, and how much of it is gone.
+    priv spare: Vec<f32> = []
+    priv spare_used: u64
+    priv mixed: u32 = 0
+}
+
+fn node(name: str, parent: u64) -> Node { Node { name: name.clone(), parent, l: Vec.filled(BLOCK, 0.0f32), r: Vec.filled(BLOCK, 0.0f32) } }
+/// A mixer with the buses master > music, effects, speech, ambience. Speech ducks music and ambience, and a limiter guards the end.
+/// All the memory that a block needs is asked for here.
+pub fn Mixer.new() -> Mixer {
+    let m = Mixer {
+        outside: Room.outdoors(), slots: Vec.filled(SLOTS, Slot {}), scores: Vec.with_capacity<f32>(SLOTS), past: Vec.filled(SLOTS * HISTORY, 0.0f32), pinnae: Pinnae.new(),
+        ears: [EarFilters {} for _ in 0..SLOTS], guard: Fx.new(.Limiter {}), xl: Vec.filled(HISTORY + BLOCK, 0.0f32), xr: Vec.filled(HISTORY + BLOCK, 0.0f32), spare: Vec.filled(BLOCK * 2, 0.0f32), spare_used: BLOCK * 2,
+    }
+    for n in ["master", "music", "effects", "speech", "ambience", "room a", "room b"] { m.nodes.push(node(n, 0)) }
+    m.sounds.push(Stored { name: "none" })
+    m.nodes[MUSIC.id.to_u64()].duck = .Some(Duck { by: SPEECH, amount_db: 8.0 })
+    m.nodes[AMBIENCE.id.to_u64()].duck = .Some(Duck { by: SPEECH, amount_db: 5.0 })
+    let _ = m.reorder()
+    for i in 0..2u64 { m.nodes[ROOM_A + i].fx.push(Fx.new(.Reverb { seconds: 0.8, high_seconds: 0.5, size: 8.0, mix: 1.0 })) }
+    m.choose_rooms(true)
+    m
+}
+
+// ---- Buses
+
+/// Puts the buses in an order where all that a bus needs has been mixed before it. False if they feed each other in a circle.
+fn Mixer.reorder(mut m: Mixer) -> bool {
+    let n = m.nodes.len()
+    let left: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        if i > 0 { left[m.nodes[i].parent] += 1 }
+        for s in m.nodes[i].sends { left[s.to] += 1 }
+        if m.nodes[i].duck is .Some(_) { left[i] += 1 }
+    }
+    let out: Vec<u64> = []
+    while out.len() < n {
+        let next = n
+        for i in 0..n { if left[i] == 0 && !out.contains(i) {
+            next = i
+            break
+        } }
+        if next == n { return false }
+        out.push(next)
+        if next > 0 { left[m.nodes[next].parent] -= 1 }
+        for s in m.nodes[next].sends { left[s.to] -= 1 }
+        for i in 0..n { if m.nodes[i].duck is .Some(d) { if d.by.id.to_u64() == next { left[i] -= 1 } } }
+    }
+    m.order = out
+    true
+}
+fn Mixer.has(m: Mixer, b: Bus) -> bool { b.id.to_u64() < m.nodes.len() }
+/// A new bus feeding `parent`.
+pub fn Mixer.bus(mut m: Mixer, name: str, parent: Bus) -> Bus {
+    m.nodes.push(node(name, if m.has(parent) { parent.id.to_u64() } else { 0 }))
+    let _ = m.reorder()
+    Bus { id: (m.nodes.len() - 1).to_u32() }
+}
+/// Fader of a bus, as a factor. It glides over about 10 ms.
+pub fn Mixer.set_bus(mut m: Mixer, b: Bus, gain: f32) { if m.has(b) { m.nodes[b.id.to_u64()].gain = gain.clamp(0.0, 8.0) } }
+pub fn Mixer.mute(mut m: Mixer, b: Bus, on: bool) { if m.has(b) { m.nodes[b.id.to_u64()].mute = on } }
+/// While any bus is soloed only the soloed ones, what feeds them and what they feed are heard.
+pub fn Mixer.solo(mut m: Mixer, b: Bus, on: bool) { if m.has(b) { m.nodes[b.id.to_u64()].solo = on } }
+/// Also sends a bus into another one, for shared effects. False if that would make a circle.
+pub fn Mixer.send(mut m: Mixer, from: Bus, to: Bus, gain: f32) -> bool {
+    if !m.has(from) || !m.has(to) || from.id == to.id { return false }
+    let i = from.id.to_u64()
+    for k in 0..m.nodes[i].sends.len() { if m.nodes[i].sends[k].to == to.id.to_u64() {
+        m.nodes[i].sends[k].gain = gain
+        return true
+    } }
+    let count = m.nodes[i].sends.len()
+    m.nodes[i].sends.push(Send { to: to.id.to_u64(), gain, now: 0.0 })
+    if m.reorder() { return true }
+    m.nodes[i].sends.truncate(count)
+    let _ = m.reorder()
+    false
+}
+/// Lowers `b` while another bus is loud; `.None` stops that. False if it would make a circle.
+pub fn Mixer.duck(mut m: Mixer, b: Bus, d: Option<Duck>) -> bool {
+    if !m.has(b) { return false }
+    if d is .Some(x) { if !m.has(x.by) || x.by.id == b.id { return false } }
+    let old = m.nodes[b.id.to_u64()].duck
+    m.nodes[b.id.to_u64()].duck = d
+    if m.reorder() { return true }
+    m.nodes[b.id.to_u64()].duck = old
+    let _ = m.reorder()
+    false
+}
+/// Adds an effect at the end of a bus and returns its number there. Add effects once, then change them with `set_fx`.
+pub fn Mixer.add_fx(mut m: Mixer, b: Bus, d: FxDesc) -> u32 {
+    if !m.has(b) { return 0 }
+    m.nodes[b.id.to_u64()].fx.push(Fx.new(d))
+    (m.nodes[b.id.to_u64()].fx.len() - 1).to_u32()
+}
+pub fn Mixer.set_fx(mut m: Mixer, b: Bus, i: u32, d: FxDesc) { if m.has(b) && i.to_u64() < m.nodes[b.id.to_u64()].fx.len() { m.nodes[b.id.to_u64()].fx[i.to_u64()].set(d) } }
+/// Switches an effect in or out, fading.
+pub fn Mixer.enable_fx(mut m: Mixer, b: Bus, i: u32, on: bool) { if m.has(b) && i.to_u64() < m.nodes[b.id.to_u64()].fx.len() { m.nodes[b.id.to_u64()].fx[i.to_u64()].on = on } }
+pub fn Mixer.meter(m: Mixer, b: Bus) -> Meter {
+    if !m.has(b) { return Meter { rms_db: -180.0, peak_db: -180.0, ducked_db: 0.0, left: 0.0, right: 0.0 } }
+    let n = b.id.to_u64()
+    Meter { rms_db: to_db(m.nodes[n].level), peak_db: to_db(m.nodes[n].peak), ducked_db: m.nodes[n].ducked, left: m.nodes[n].left, right: m.nodes[n].right }
+}
+fn Mixer.heard(m: Mixer, i: u64) -> bool {
+    let any = false
+    for n in m.nodes { if n.solo { any = true } }
+    if m.nodes[i].mute { return false }
+    if !any || i == 0 || i == ROOM_A || i == ROOM_A + 1 { return true }
+    // Soloed itself, or inside a soloed bus, or holding one.
+    let k = i
+    while k != 0 {
+        if m.nodes[k].solo { return true }
+        k = m.nodes[k].parent
+    }
+    for j in 0..m.nodes.len() { if m.nodes[j].solo {
+        let p = j
+        while p != 0 {
+            if p == i { return true }
+            p = m.nodes[p].parent
+        }
+    } }
+    false
+}
+
+// ---- Sounds
+
+/// Keeps a clip for playing, as long as the mixer lives. An empty clip is `Sound { id: 0 }`, which plays nothing.
+pub fn Mixer.add(mut m: Mixer, move c: Clip) -> Sound {
+    if c.l.is_empty() { return Sound {} }
+    m.sounds.push(stored(move c))
+    Sound { id: (m.sounds.len() - 1).to_u32() }
+}
+fn stored(move c: Clip) -> Stored {
+    let n = c.l.len()
+    let loops = c.loop_end > c.loop_start && c.loop_end <= n
+    let r: Vec<f32> = if c.is_stereo() { padded(c.r, c.loop_start, c.loop_end) } else { [] }
+    Stored { name: c.name.clone(), l: padded(c.l, c.loop_start, c.loop_end), r, frames: n, rate: c.rate, loop_start: if loops { c.loop_start } else { 0 }, loop_end: if loops { c.loop_end } else { 0 }, loud: std.f32.max(rms_of(c.l), 0.01), origin: move c.origin }
+}
+/// Where every sound came from, one line each.
+pub fn Mixer.credits(m: Mixer) -> str {
+    let out: str = ""
+    for i in 1..m.sounds.len() { out.push("${m.sounds[i].name}: ${m.sounds[i].origin.line()}\n") }
+    out
+}
+
+// ---- Playing
+
+/// Starts a sound. When every slot is taken by something that is heard, the answer is a voice that has already ended.
+pub fn Mixer.play(mut m: Mixer, s: Sound, p: Play) -> Voice {
+    let i = s.id.to_u64()
+    if i == 0 || i >= m.sounds.len() { return Voice {} }
+    let from = std.num.min((std.f32.max(p.from, 0.0) * m.sounds[i].rate.to_f32()).to_u64(), m.sounds[i].frames - 1)
+    m.begin(Slot { bus: p.bus.id.to_u64(), looped: p.looped, loud: m.sounds[i].loud, index: i, pos: from.to_i64() << 32, rate: m.sounds[i].rate.to_f32() / SR }, p)
+}
+/// `play` at a point in the world.
+pub fn Mixer.play_at(mut m: Mixer, s: Sound, pos: Vec3) -> Voice { m.play(s, Play { place: .Some(Place { pos }) }) }
+fn Mixer.begin(mut m: Mixer, q: Slot, p: Play) -> Voice {
+    let s = q
+    if s.bus >= m.nodes.len() { s.bus = 2 }
+    let free = SLOTS
+    let (worst, low) = (SLOTS, 0.0f32)
+    for i in 0..SLOTS {
+        if !m.slots[i].on {
+            free = i
+            break
+        }
+        // Only a voice that nobody hears may be replaced on the spot.
+        if m.slots[i].live == 0.0 && (worst == SLOTS || m.slots[i].score < low) {
+            worst = i
+            low = m.slots[i].score
+        }
+    }
+    if free == SLOTS { free = worst }
+    if free == SLOTS { return Voice {} }
+    s.on = true
+    s.gen = m.slots[free].gen + 1
+    s.start = if p.at > 0 { p.at } else { m.now + (std.f32.max(p.delay, 0.0) * SR).to_u64() }
+    s.gain_to = std.f32.max(p.gain, 0.0)
+    s.gain = if p.fade_in > 0.0 { 0.0 } else { s.gain_to }
+    s.gain_step = s.gain_to / std.f32.max(p.fade_in * SR / BLOCK.to_f32(), 1.0)
+    s.pitch = p.pitch.clamp(0.01, 16.0)
+    s.pitch_to = s.pitch
+    s.pan = p.pan
+    s.priority = p.priority
+    if p.place is .Some(x) {
+        s.placed = true
+        s.place = x
+    }
+    // Starting in the middle of a sound needs a moment's fade; starting at its beginning must stay sharp.
+    if p.from > 0.0 && p.fade_in <= 0.0 { s.gain = 0.0 }
+    m.slots[free] = s
+    m.busy = std.num.max(m.busy, free + 1)
+    for k in 0..HISTORY { m.past[free * HISTORY + k] = 0.0 }
+    Voice { slot: free.to_u32(), gen: s.gen }
+}
+fn Mixer.valid(m: Mixer, v: Voice) -> bool { v.slot.to_u64() < SLOTS && v.gen > 0 && m.slots[v.slot.to_u64()].on && m.slots[v.slot.to_u64()].gen == v.gen }
+pub fn Mixer.playing(m: Mixer, v: Voice) -> bool { m.valid(v) && !m.slots[v.slot.to_u64()].ending }
+/// Fades out over `seconds` and ends. Even 0 takes 3 ms, so nothing clicks.
+pub fn Mixer.stop(mut m: Mixer, v: Voice, seconds: f32) {
+    if !m.valid(v) { return }
+    let i = v.slot.to_u64()
+    if m.slots[i].start >= m.now + BLOCK {
+        m.slots[i].on = false
+        return
+    }
+    m.slots[i].ending = true
+    m.set_gain(v, 0.0, seconds)
+}
+/// Glides to a new gain over `seconds`.
+pub fn Mixer.set_gain(mut m: Mixer, v: Voice, gain: f32, seconds: f32) {
+    if !m.valid(v) { return }
+    let i = v.slot.to_u64()
+    m.slots[i].gain_to = std.f32.max(gain, 0.0)
+    m.slots[i].gain_step = std.f32.max((m.slots[i].gain_to - m.slots[i].gain).abs() / std.f32.max(seconds * SR / BLOCK.to_f32(), 1.0), 1.0e-6)
+}
+/// Glides to a new pitch in about 20 ms.
+pub fn Mixer.set_pitch(mut m: Mixer, v: Voice, pitch: f32) { if m.valid(v) { m.slots[v.slot.to_u64()].pitch_to = pitch.clamp(0.01, 16.0) } }
+pub fn Mixer.set_pan(mut m: Mixer, v: Voice, pan: f32) { if m.valid(v) { m.slots[v.slot.to_u64()].pan = pan.clamp(-1.0, 1.0) } }
+/// Moves a placed sound. `vel` is for Doppler only.
+pub fn Mixer.move_to(mut m: Mixer, v: Voice, pos: Vec3, vel: Vec3) {
+    if !m.valid(v) { return }
+    m.slots[v.slot.to_u64()].place.pos = pos
+    m.slots[v.slot.to_u64()].place.vel = vel
+}
+/// Changes everything about where a sound is.
+pub fn Mixer.set_place(mut m: Mixer, v: Voice, p: Place) { if m.valid(v) {
+    m.slots[v.slot.to_u64()].placed = true
+    m.slots[v.slot.to_u64()].place = p
+} }
+pub fn Mixer.pause(mut m: Mixer, v: Voice, on: bool) { if m.valid(v) { m.slots[v.slot.to_u64()].paused = on } }
+/// Ends everything, for a change of scene.
+pub fn Mixer.stop_all(mut m: Mixer, seconds: f32) { for i in 0..SLOTS { if m.slots[i].on { m.stop(Voice { slot: i.to_u32(), gen: m.slots[i].gen }, seconds) } } }
+/// How much stands between a voice and the ears: 0 a clear line .. 1 a thick wall. It glides. For a world that has worked it out on its tick.
+pub fn Mixer.muffle(mut m: Mixer, v: Voice, block: f32) { if m.valid(v) && block.is_finite() { m.slots[v.slot.to_u64()].block = block.clamp(0.0, 1.0) } }
+/// The same for every placed voice that can be heard, by asking: `f(ears, sound)` returns 0 .. 1. Once a tick, or less often.
+pub fn Mixer.occlude(mut m: Mixer, f: |Vec3, Vec3| -> f32 from {}) {
+    for i in 0..m.busy {
+        let s = m.slots[i]
+        if s.on && s.placed && s.live > 0.0 {
+            let (at, _) = s.place.nearest(m.listener.pos)
+            m.muffle(Voice { slot: i.to_u32(), gen: s.gen }, f(m.listener.pos, at))
+        }
+    }
+}
+
+// ---- What it is doing
+
+/// How loud a voice is at its source right now, 0..1, before distance: for mouths and lamps.
+pub fn Mixer.level(m: Mixer, v: Voice) -> f32 { if m.valid(v) { m.slots[v.slot.to_u64()].vu } else { 0.0 } }
+/// Voices there are, and voices that were mixed in the last block.
+pub fn Mixer.counts(m: Mixer) -> (u32, u32) {
+    let n: u32 = 0
+    for s in m.slots { if s.on { n += 1 } }
+    (n, m.mixed)
+}
+/// The state of the mixer as text, for a reader without ears.
+pub fn Mixer.text(m: Mixer) -> str {
+    let (n, k) = m.counts()
+    let out = "$n voices, $k mixed, ${m.sounds.len() - 1} sounds\n"
+    for b in m.nodes { out.push("  ${b.name}: ${fixed(to_db(b.level), 0)} dB, fader ${fixed(b.now, 2)}${if b.ducked > 0.5 { ", ducked ${fixed(b.ducked, 1)} dB" } else { "" }}${if b.mute { ", muted" } else { "" }}\n") }
+    for s in m.slots { if s.on { out.push("  - ${m.sounds[s.index].name} on ${m.nodes[s.bus].name}, gain ${fixed(s.gain, 2)}, ear ${fixed(s.now.gl, 2)}/${fixed(s.now.gr, 2)}${if s.placed { ", ${fixed(s.now.dist, 1)} m, blocked ${fixed(s.block, 1)}" } else { "" }}${if s.chosen { "" } else { ", silent" }}\n") } }
+    out
+}

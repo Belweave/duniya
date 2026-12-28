@@ -1,0 +1,79 @@
+/// Sound on its way to the device: a ring in memory of its own, that one thread fills and the system's sound thread empties.
+/// Neither ever waits for the other. The two counters are the only thing both of them touch: each is written by one side,
+/// and a sample is only read after the counter that says it is there.
+namespace host
+
+/// What the ring needs of the system. Any thread may call it. The counters are read and written whole, by the C library's
+/// own atomics.
+pub shareable extern service RingMemory {
+    @target(os: "macos") fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    @target(os: "macos") fn free(p: u64) = "free"
+    @target(os: "macos") fn load(at: u64, order: i32) -> u64 = "__atomic_load_8"
+    @target(os: "macos") fn store(at: u64, value: u64, order: i32) = "__atomic_store_8"
+    @target(os: "macos") fn put(to: u64, @ptr from_: [f32], bytes: u64) -> u64 = "memcpy"
+    @target(os: "macos") fn copy(to: u64, from_: u64, bytes: u64) -> u64 = "memcpy"
+    @target(os: "macos") fn wipe(to: u64, byte: i32, bytes: u64) -> u64 = "memset"
+}
+
+/// Two samples, left and right.
+const FRAME: u64 = 8
+/// Frames there is room for: 85 ms. A power of two, so that the counters may run on for ever.
+const ROOM: u64 = 4096
+/// Where things are in the memory, in bytes. The counters lie apart, so that the two threads do not slow each other down.
+const WRITTEN: u64 = 0
+const TAKEN: u64 = 128
+const MISSED: u64 = 136
+const FRAMES: u64 = 256
+/// The orders of C's atomics.
+const RELAXED: i32 = 0
+const ACQUIRE: i32 = 2
+const RELEASE: i32 = 3
+
+/// The ring, by the address of its memory. The sound thread is given the same number.
+@derive(Copy) pub struct Ring { priv at: u64 = 0 }
+
+fn Ring.new() -> Ring needs { RingMemory } {
+    if std.os.target() is std.os.Os.MacOs { return Ring { at: RingMemory.calloc(1, FRAMES + ROOM * FRAME) } }
+    Ring {}
+}
+/// Gives the memory back. Only when the device has let go of it.
+fn Ring.free(r: Ring) needs { RingMemory } { if std.os.target() is std.os.Os.MacOs { RingMemory.free(r.at) } }
+
+/// One of the counters.
+fn Ring.count(r: Ring, which: u64, order: i32) -> u64 needs { RingMemory } {
+    if std.os.target() is std.os.Os.MacOs { return RingMemory.load(r.at + which, order) }
+    0
+}
+fn Ring.set(r: Ring, which: u64, n: u64) needs { RingMemory } { if std.os.target() is std.os.Os.MacOs { RingMemory.store(r.at + which, n, RELEASE) } }
+
+/// Frames that wait to be heard. For the side that fills.
+fn Ring.waiting(r: Ring) -> u64 needs { RingMemory } { r.count(WRITTEN, RELAXED) - r.count(TAKEN, ACQUIRE) }
+
+/// Puts samples in, left and right by turns, and says how many frames there was room for. Only one thread may.
+fn Ring.fill(r: Ring, samples: [f32]) -> u64 needs { RingMemory } {
+    let at = r.count(WRITTEN, RELAXED)
+    let n = std.num.min(samples.len() / 2, ROOM - r.waiting())
+    // To the end of the memory, and then on from its beginning.
+    let first = std.num.min(n, ROOM - at % ROOM)
+    if std.os.target() is std.os.Os.MacOs {
+        if first > 0 { let _ = RingMemory.put(r.at + FRAMES + at % ROOM * FRAME, samples[0..first * 2], first * FRAME) }
+        if n > first { let _ = RingMemory.put(r.at + FRAMES, samples[first * 2..n * 2], (n - first) * FRAME) }
+    }
+    r.set(WRITTEN, at + n)
+    n
+}
+
+/// Takes `frames` frames out to the memory at `to`. What is not there is silence, and is counted. For the sound thread: it
+/// copies, and does nothing that could make it wait.
+fn Ring.take(r: Ring, to: u64, frames: u64) needs { RingMemory } {
+    let at = r.count(TAKEN, RELAXED)
+    let n = std.num.min(frames, r.count(WRITTEN, ACQUIRE) - at)
+    let first = std.num.min(n, ROOM - at % ROOM)
+    if std.os.target() is std.os.Os.MacOs {
+        let _ = RingMemory.copy(to, r.at + FRAMES + at % ROOM * FRAME, first * FRAME)
+        let _ = RingMemory.copy(to + first * FRAME, r.at + FRAMES, (n - first) * FRAME)
+        let _ = RingMemory.wipe(to + n * FRAME, 0, (frames - n) * FRAME)
+    }
+    r.set(TAKEN, at + n)
+    if n < frames { r.set(MISSED, r.count(MISSED, RELAXED) + frames - n) }
+}

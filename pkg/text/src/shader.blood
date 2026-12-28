@@ -1,0 +1,66 @@
+/// The same painter as `paint.blood`, for the chip. Its target must be sRGB, as the last pass of the frame has it: the chip then
+/// blends light. Item for item it draws what `Picture.draw` draws. README.md says how `gfx` calls it.
+namespace text
+
+/// Group 0: binding 0 the items (storage, read), 1 the picture's width and height in dots (uniform, 16 bytes: two floats and two
+/// zeros), 2 the atlas (`R8Unorm`). Six corners an item, one instance an item.
+/// It mixes the texels itself: a chip's sampler may round as it likes, and with Linux's software driver a letter's faint edge was up to 44 of 255 off.
+/// Blend: one, one minus source alpha.
+pub const WORDS_WGSL: str = "
+struct Item { place: vec4<f32>, texels: vec4<f32>, reach: f32, fill: u32, kind: u32, none: u32 };
+@group(0) @binding(0) var<storage, read> items: array<Item>;
+@group(0) @binding(1) var<uniform> picture: vec4<f32>;
+@group(0) @binding(2) var atlas: texture_2d<f32>;
+
+struct Corner { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) which: u32, @location(1) @interpolate(flat) fill: vec4<f32> };
+
+fn light_of(x: vec3<f32>) -> vec3<f32> {
+    return select(pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
+}
+
+@vertex
+fn vs_words(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Corner {
+    let it = items[i];
+    let corner = vec2<f32>(f32((0x32u >> v) & 1u), f32((0x2cu >> v) & 1u));
+    let p = it.place.xy + corner * it.place.zw;
+    let c = unpack4x8unorm(it.fill);
+    return Corner(vec4<f32>(p.x / picture.x * 2.0 - 1.0, 1.0 - p.y / picture.y * 2.0, 0.0, 1.0), i, vec4<f32>(light_of(c.rgb) * c.a, c.a));
+}
+
+fn cover(outside: f32) -> f32 { return clamp(0.5 - outside, 0.0, 1.0); }
+fn texel(p: vec2<i32>) -> f32 { return textureLoad(atlas, p, 0).r * 255.0; }
+fn inside(at: vec2<f32>, reach: f32) -> f32 {
+    let last = vec2<i32>(textureDimensions(atlas)) - 1;
+    let b = clamp(at - 0.5, vec2<f32>(0.0), vec2<f32>(last));
+    let p = vec2<i32>(floor(b));
+    let q = min(p + 1, last);
+    let f = b - floor(b);
+    let up = mix(texel(p), texel(vec2<i32>(q.x, p.y)), f.x);
+    let low = mix(texel(vec2<i32>(p.x, q.y)), texel(q), f.x);
+    return (mix(up, low, f.y) - 128.0) / 127.0 * reach;
+}
+
+@fragment
+fn fs_words(in: Corner) -> @location(0) vec4<f32> {
+    let it = items[in.which];
+    let q = in.clip.xy - it.place.xy;
+    var k = 0.0;
+    if (it.kind == 0u) {
+        let b = abs(q - it.place.zw * 0.5) - it.place.zw * 0.5 + it.reach;
+        k = cover(length(max(b, vec2<f32>(0.0))) + min(max(b.x, b.y), 0.0) - it.reach);
+    } else {
+        let to = it.texels.zw / it.place.zw;
+        let at = it.texels.xy + q * to;
+        if (to.x > 1.4) {
+            // Small words: four looks within the dot keep thin strokes even.
+            let e = to * 0.25;
+            for (var i = 0u; i < 4u; i++) {
+                k += cover(-inside(at + (vec2<f32>(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0) * e, it.reach) * 1.6) * 0.25;
+            }
+        } else {
+            k = cover(-inside(at, it.reach));
+        }
+    }
+    return in.fill * k;
+}
+"

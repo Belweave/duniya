@@ -77,19 +77,35 @@ Rules for the door:
 
 ## 5. Sound device
 
-Not built. Blood's `audio` package is DSP only. Output is ours:
+Built, for macOS. Making the samples and handing them to a device are two things that know nothing of each other (D-157):
 
-| System | API |
+| Where | What it is |
 |---|---|
-| macOS | CoreAudio |
-| Linux | PipeWire (ALSA as the fallback) |
-| Windows | WASAPI |
+| [`pkg/sound`](../../pkg/sound/README.md) | The mixer: a plain function from what plays to samples. No device, no file, no clock, no thread, and `caps: []`. The judge of a sound is here too |
+| `pkg/host/src/sound.blood` | `Speakers`, the service a game asks for, with the machine's own sound and a layer for tests that keeps every sample. And `keep_fed`, which mixes a little ahead on a thread of its own |
+| `pkg/host/src/sound_ring.blood`, `sound_mac.blood` | The ring between that thread and the system's, and CoreAudio |
 
-Streams are FLAC, decoded by Blood's `flac` package, which 0.0.24 lists as early; Blood has no
-Ogg decoder (D-143).
+**The way of a sample.** The feeding thread holds the mixer for 128 frames at a time, so the game waits for one such block at most when it
+wants to change something. It keeps 1,024 frames (21 ms) ready in a ring of 4,096. CoreAudio's thread calls a C function of ours
+(`@c_fn`), which copies out of the ring. It takes no lock and asks for no memory, held by `@budget(max_heap_allocs: 0)`. What is not there in time is
+silence, and is counted (`SoundState.missed`). A block with 64 placed voices takes 99 us of the 2,667 it lasts, on a quiet MacBook Air M3. The two sides share two counters, each written by one of them, and nothing else.
 
-One package exposes a callback. The callback is a C function declared to Blood
-(`@c_fn`) and must be real-time safe: no locks, no allocation, tested under `@budget(max_heap_allocs: 0)`.
+**Proved without a sound**: the ring and the callback are called as the system calls them, through the C address, also with two threads at
+once. The real output was opened with zeros only. **Not proved**: that it sounds right on a loudspeaker, that 21 ms are enough while a
+game runs and the machine is warm, and what happens when headphones are plugged in while it plays.
+
+| System | API | State |
+|---|---|---|
+| macOS | CoreAudio's default output unit, found at run time | Built |
+| Linux | PipeWire, with ALSA as the fallback | Not built. `Speakers.System` fails with words, and a game goes on without sound |
+| Windows | WASAPI | Not built |
+
+No game uses it yet: the room to walk in is still silent.
+
+**Files.** WAV is read and written. Streams are not built: a clip is whole in memory, 23 MB a minute in stereo. Which kind of file long music and
+speech are to have is open. *FLAC* has a reader in Blood's own `flac` package (early in 0.0.25) and loses nothing, at about half the size of a
+WAV. *Ogg Vorbis* is about a tenth of the size and loses a little; Blood has no reader for it, but Bones has one in Blood (MIT), which could be ported as the
+mixer was. What decides is the size of a chapter's music and speech, and the time to decode several streams at once. Neither has been measured.
 
 ## 6. The director's console
 
@@ -147,7 +163,7 @@ weak places are in [its README](../../pkg/ship/README.md).
   hashes, and two pictures its bytes (MacBook Air M3).
 - **It is quit as every program of the Mac is.** Command-Q, the Dock and a log-out leave a note that the loop reads as a closed window
   (`pkg/host`), so the session is kept. The system never ends the program itself, and a key with Command never reaches the game.
-- **Small, and not slower for it (D-155).** Data is packed, and the receipt gives the size by part. The grey room is 9.6 MB, 5.1 as a zip: 8.2 of program and 1.2 of clips. What is left to win is in the program: the graphics back
+- **Small, and not slower for it (D-155).** Data is packed, and the receipt gives the size by part. The grey room is 9.9 MB, 5.2 as a zip: 8.5 of program and 1.2 of clips. What is left to win is in the program: the graphics back
   ends of other systems, about a quarter of its code, which bgpu links because it picks one while the program runs; and the shader compiler, which prepared shaders would let stay out.
 - **Not here:** prepared shaders (D-110), a signature that names its maker and Apple's notarisation,
   Windows and Linux.

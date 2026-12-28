@@ -1,6 +1,8 @@
 # 17 — Bringing your own
 
-*Not built. A trial of motion and sound was made in December 2026, and what it showed is in section 6.*
+*Built: the reader of GLB models, a judge of their shapes, and a tool that shows a file ([section 7](#7-the-glb-reader)). Not built: the
+`bring` command, mending, the record of where a file came from, every other reader but BVH, and a level that uses such a model. A trial of motion and
+sound was made in December 2026; section 6 has what it showed.*
 
 ## 1. The idea to hold on to
 
@@ -51,11 +53,11 @@ the file in, says plainly what is wrong with it, mends what it can, and remember
 | WAV, loudness, true peak, resampling, loop-seam checks | Blood's official `audio` | Run: a 1 kHz tone reads -19.996 LUFS, ffmpeg says -20.0. Resampling and the seam check read about, not run |
 | FLAC; XML | Blood's official `flac` (marked early), `xml` | Not run |
 | BVH | Ours (`pkg/anim`, `tools/motion`) | Runs on 100STYLE. Bloodshot (MIT) has another to check against |
-| GLB: meshes, maps | Ours, with Bloodshot's `gltf3d` (MIT, 675 lines) as the model | Tried: bones and animation. That one reads neither |
+| GLB: meshes, maps, bones, clips, morphs | Ours (`pkg/glb`), begun from the reader of Bones (MIT) | Runs: section 7 |
 | MP3 | Ours, written from the standard | Tried: ffmpeg's answer differs by 127 dB under the sound or less |
 | FBX | Ours | Not written. A GPL reader cannot go into an MIT engine, so none is read either |
 
-MP3, FBX and the bones in GLB are the large pieces.
+MP3 and FBX are the large pieces that are left.
 
 A film played inside the game is not covered.
 
@@ -86,7 +88,7 @@ This is the real work. Reading a file is the small part; a clip that reads perfe
 - One channel for anything with a place in the world; a stereo file is folded and said so.
 - A voice line gets its length in ticks (D-143). Word times, where the maker gives them, are kept: faces need them (D-134).
 
-**Models.** Scale against the figure, triangles against a budget, holes and loose parts counted, maps
+**Models.** What is wrong with a shape whatever it is for is judged today (section 7). Still to come: scale against the figure, triangles against a budget, maps
 sorted into our material's slots, light painted into the colour flagged, since it fights ours. A generated
 model can have one to two million triangles, so it is cut down before use, by Baku.
 
@@ -111,3 +113,44 @@ Twenty-two files of motion and sound from several makers were read, judged and m
 - **A planted foot must be allowed to pivot on its ball**, or turns cannot be held.
 - **Hands must be held to what they lean on**, as feet are to the ground.
 - **One GLB reader** serves motion and models.
+
+## 7. The GLB reader
+
+`pkg/glb` turns a GLB file into plain lists: meshes, materials, pictures, a tree of nodes, skeletons, clips, morphs and lamps
+([its page](../../pkg/glb/README.md)). The package may open no file and read no clock.
+
+**An exchange type, not the engine's own.** What it gives is what a file can say, not what our renderer or our figure can use today:
+two sets of coordinates, tangents, varnish with its maps, how a picture goes on past its edge. Whoever takes it on says what is lost.
+
+**Nothing is left behind in silence.** Every extension that is not read is a warning, also one that nobody has heard of; where the file calls it
+required, the file is refused. A refusal has a code, a place in the file and what to do next.
+
+**The budget.** A caller gives a limit in bytes, and everything is charged against it *before* it is taken.
+- The JSON is where that is easy to miss. Blood's reader of JSON has no limit, and a file of nothing but brackets took 151 bytes of memory for
+  each of its own. So its values are counted first, without making any, and charged for.
+- A picture is charged for its dots and for what its decoder holds meanwhile. That was measured for PNG and JPEG, not for WebP.
+- Time in a picture's decoder has no bound.
+
+**The judge** sorts what it finds in two: a *fault* is wrong for every use, a *note* may be meant. Faults: numbers that are none, a unit that cannot be,
+bodies with their faces inwards, holes that one can look into, two colours in one plane. Notes: a model on its back or off the ground, sheets,
+a room seen from within, a thing that hangs in the air. It says what it did not look at. It counts its work in steps and not in seconds, so a model
+gets the same words on every machine.
+
+**A body for it.** `phys.World.add_hull` makes a solid for physics out of a model's points (`Model.at_rest()` gives them where they stand): at most 44
+corners and no hollows. Nothing joins the two yet, and no brought model has been dropped in a world.
+
+**What it was tried on.** Fourteen files, all read, with no warning; every count and bound equal to what the file declares, as read by other code.
+
+| Files | Triangles | Joints | Clips | The judge |
+|---|---|---|---|---|
+| Five figures from a generator | 20,000 | none or 24 | none or 1 | no fault; in four, holes are not judged, for both sides are shown |
+| Two skeletons drawn as bodies, from the same | 288 | 24 | 1 | one of 24 small bodies is inside out, which is true |
+| Three figures from another generator, 3 pictures each | 29,106 | none or 78 | none to 2 | no fault |
+| A walking man and a simple figure, free samples | 4,672 and 256 | 19 | 1 | no fault |
+| A fox, a free sample | 576 | 24 | 3 | 155 m long: made in centimetres |
+| A test of curves, a free sample | 14 | none | 9 | cubes hang in the air, which is meant |
+
+No file from a market or from a person's own Blender was among them, none with a hole, and none with an extension that is not read. Those cases are
+made in the tests.
+
+`pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png` prints all of this for a file and draws it.

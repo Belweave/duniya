@@ -1,0 +1,210 @@
+/// Bones' own tests of a bake and its ways, on a yard, two ledges, a bank and a door. What each asks is theirs; how a level is
+/// told to `nav` is ours.
+namespace nav
+
+priv fn put(mut s: Shapes, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) {
+    s.box(v3((x1 - x0) * 0.5, (y1 - y0) * 0.5, (z1 - z0) * 0.5), v3((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5), phys.Quat {}, WALK)
+}
+/// The walker that Bones' tests are written for.
+priv fn hopper() -> Walker { Walker { radius: 0.35, height: 1.8, step: 0.4, slope: 0.8, jump_up: 1.0, jump_far: 3.2, drop: 4.0, hop: 0.6, gravity: 9.81 } }
+priv fn theirs() -> Bake { Bake { walker: hopper(), cell: 0.2 } }
+/// The same, that stays on the ground.
+priv const STILL: Walker = Walker { radius: 0.35, step: 0.35, slope: 0.85 }
+
+/// Floor 40 m square, a wall with a gap at x 6 to 8, a block, stairs up to a 2.4 m deck.
+priv fn yard() -> Shapes {
+    let s = Shapes.new()
+    put(mut s, -20.0, -1.0, -20.0, 20.0, 0.0, 20.0)
+    put(mut s, -20.0, 0.0, -0.2, 6.0, 3.0, 0.2)
+    put(mut s, 8.0, 0.0, -0.2, 20.0, 3.0, 0.2)
+    put(mut s, -5.0, 0.0, 5.0, -2.0, 3.0, 9.0)
+    for i in 0..12u32 { put(mut s, -18.0 + i.to_f32() * 0.4, 0.0, -18.0, -17.6 + i.to_f32() * 0.4, 0.2 + i.to_f32() * 0.2, -15.0) }
+    put(mut s, -13.2, 0.0, -18.0, -6.0, 2.4, -12.0)
+    s
+}
+/// Two 8 m floors `gap` metres apart, the second `rise` higher, and a pit too deep to climb.
+priv fn ledges(gap: f32, rise: f32) -> Shapes {
+    let s = Shapes.new()
+    put(mut s, -8.0, -9.0, -4.0, 0.0, 0.0, 4.0)
+    put(mut s, gap, -9.0, -4.0, gap + 8.0, rise, 4.0)
+    s
+}
+priv fn way_of(m: Mesh, mut s: Search, a: phys.Vec3, b: phys.Vec3, f: Filter) -> Way {
+    let w = Way {}
+    m.path(mut s, a, b, f, mut w)
+    w
+}
+
+test "walkable area, storeys and stairs of a yard" {
+    provide { std.tasks.PoolTasks } {
+        let m = bake(yard(), theirs())?
+        // On the deck, under nothing; the block is filled, so nobody stands inside it.
+        let deck = m.nearest(v3(-9.0, 2.4, -15.0), 0.5, Filter {})
+        assert deck.found() && close_to(deck.pos.y, 2.4, 0.02)
+        assert !m.nearest(v3(-3.5, 0.0, 7.0), 1.0, Filter {}).found()
+        let s = Search.on(m)
+        let p = way_of(m, mut s, v3(0.0, 0.0, 10.0), v3(-9.0, 2.4, -15.0), Filter { links: false })
+        assert p.found()
+        // Through the gap, then round to the foot of the stairs.
+        assert p.length > 45.0 && p.length < 58.0
+        let climbed = false
+        for k in 0..p.count.to_u64() { if p.turns[k].pos.y > 1.0 { climbed = true } }
+        assert climbed
+    }
+}
+test "what cannot be baked is refused with its reason" {
+    provide { std.tasks.PoolTasks } {
+        assert (try bake(Shapes.new(), Bake {})) is .Err(NotBaked.Empty)
+        let s = yard()
+        assert (try bake(s, Bake { cell: 0.0 })) is .Err(NotBaked.BadNumbers)
+        assert (try bake(s, Bake { cell: 0.01 })) is .Err(NotBaked.CellTooSmall)
+        put(mut s, 0.0, 0.0, 0.0, 1000000.0, 1.0, 1.0)
+        assert (try bake(s, Bake {})) is .Err(NotBaked.TooBig)
+        let s = yard()
+        s.box(v3(1.0, 1.0, 1.0), v3(0.0, 0.0 / most(0.0, 0.0), 0.0), phys.Quat {}, WALK)
+        assert (try bake(s, Bake {})) is .Err(NotBaked.NotFinite)
+    }
+}
+test "gaps are jumped only as far and as high as the walker can" {
+    provide { std.tasks.PoolTasks } {
+        for (gap, rise, there, back) in [(1.5f32, 0.0f32, true, true), (2.2, 0.0, true, true), (5.0, 0.0, false, false), (1.5, 0.8, true, true), (1.5, 1.6, false, true), (1.5, -3.0, true, false), (1.5, -6.0, false, false)] {
+            let m = bake(ledges(gap, rise), theirs())?
+            let s = Search.on(m)
+            let (a, b) = (v3(-6.0, 0.0, 0.0), v3(gap + 6.0, rise, 0.0))
+            assert way_of(m, mut s, a, b, Filter {}).found() == there
+            assert way_of(m, mut s, b, a, Filter {}).found() == back
+            assert way_of(m, mut s, a, b, Filter { links: false }).partial
+        }
+    }
+}
+test "ladders and doors do what the level says, and a door is no part of the mesh" {
+    provide { std.tasks.PoolTasks } {
+        let l = ledges(6.0, 0.0)
+        l.link(Given { from: v3(-0.6, 0.0, 0.0), to: v3(6.6, 0.0, 0.0), kind: LADDER, both_ways: false })
+        let m = bake(l, theirs())?
+        let s = Search.on(m)
+        assert way_of(m, mut s, v3(-6.0, 0.0, 0.0), v3(12.0, 0.0, 0.0), Filter {}).found()
+        assert !way_of(m, mut s, v3(12.0, 0.0, 0.0), v3(-6.0, 0.0, 0.0), Filter {}).found()
+        let y = yard()
+        let door = y.door(v3(7.0, 0.5, 0.0), v3(1.0, 1.0, 0.3), 0.0)
+        let m = bake(y, theirs())?
+        let s = Search.on(m)
+        let before = m.hash()
+        let (a, b) = (v3(0.0, 0.0, 10.0), v3(0.0, 0.0, -8.0))
+        let open = Filter {}
+        let shut = Filter {}
+        shut.doors.set(door, false)
+        assert way_of(m, mut s, a, b, open).found() && way_of(m, mut s, a, b, shut).partial
+        // One who will wait before it goes there all the same.
+        assert way_of(m, mut s, a, b, Filter { door_wait: 5.0, ..shut }).found()
+        let at = m.nearest(v3(7.0, 0.0, 3.0), 1.0, open)
+        assert m.ray(at, v3(7.0, 0.0, -3.0), shut).t < 0.6 && m.ray(at, v3(7.0, 0.0, -3.0), open).t == 1.0
+        shut.doors.set(door, true)
+        assert shut == open && way_of(m, mut s, a, b, shut).found() && m.hash() == before
+    }
+}
+test "dear ground is walked round, and forbidden ground never walked" {
+    provide { std.tasks.PoolTasks } {
+        let l = Shapes.new()
+        put(mut l, -32.0, -1.0, -32.0, 32.0, 0.0, 32.0)
+        // A strip of mud across the way with one dry crossing far to the side.
+        l.zone(v3(-3.5, 0.0, 0.0), v3(28.5, 1.0, 2.5), 0.0, ROUGH)
+        let m = bake(l, theirs())?
+        let s = Search.on(m)
+        let (a, b) = (v3(0.0, 0.0, -12.0), v3(0.0, 0.0, 12.0))
+        let f = Filter {}
+        assert way_of(m, mut s, a, b, f).length < 24.1
+        f.cost[ROUGH.to_u64()] = 20.0
+        assert way_of(m, mut s, a, b, f).found() && way_of(m, mut s, a, b, f).length > 50.0
+        f.cost[ROUGH.to_u64()] = 1.0
+        f.allow = 0xffff & ~(1u32 << ROUGH.to_u32())
+        assert way_of(m, mut s, a, b, f).length > 50.0
+        assert m.ray(m.nearest(a, 1.0, f), b, f).t < 0.5
+        assert !m.nearest(v3(0.0, 0.0, 0.0), 1.0, f).found()
+    }
+}
+/// A bank along x: flat, then up by `rise` over each metre of one row of cells, then flat.
+priv fn bank(rise: f32, cell: f32) -> Shapes {
+    let (points, triangles): (Vec<phys.Vec3>, Vec<u32>) = ([], [])
+    let row = [(-16.0f32, 0.0f32), (-cell, 0.0f32), (0.0f32, rise * cell), (16.0f32, rise * cell)]
+    for (z, y) in row {
+        points.push(v3(-16.0, y, z))
+        points.push(v3(16.0, y, z))
+    }
+    for k in 0..3u32 { for i in [k * 2, k * 2 + 2, k * 2 + 1, k * 2 + 1, k * 2 + 2, k * 2 + 3] { triangles.push(i) } }
+    let s = Shapes.new()
+    s.mesh(points, triangles, phys.Vec3 {}, phys.Quat {}, WALK, false)
+    s
+}
+test "a bank a little too steep keeps walkers out" {
+    provide { std.tasks.PoolTasks } {
+        // tan 0.85 is 1.138: one bank below it, the others above.
+        for (rise, cell, can) in [(1.08f32, 2.0f32, true), (1.17, 2.0, false), (1.2, 2.0, false), (1.3, 1.0, false), (2.0, 0.5, false)] {
+            let m = bake(bank(rise, cell), Bake { walker: STILL, cell: 0.1 })?
+            let s = Search.on(m)
+            assert way_of(m, mut s, v3(1.0, 0.0, -10.0), v3(1.0, rise * cell, 10.0), Filter {}).found() == can
+        }
+    }
+}
+test "finer voxels in one place find a door that coarse ones do not" {
+    provide { std.tasks.PoolTasks } {
+        let l = Shapes.new()
+        for (size, at) in [(v3(60.0, 1.0, 60.0), v3(0.0, -0.5, 0.0)), (v3(35.0, 3.0, 0.4), v3(-12.5, 1.5, 1.1)), (v3(24.05, 3.0, 0.4), v3(17.975, 1.5, 1.1))] { l.box(size.scale(0.5), at, phys.Quat {}, WALK) }
+        let b = Bake { cell: 0.3, tile: 32, walker: STILL }
+        let (from, to) = (v3(2.0, 0.0, -20.0), v3(-6.0, 0.0, 20.0))
+        let m = bake(l, b)?
+        let s = Search.on(m)
+        assert !way_of(m, mut s, from, to, Filter {}).found()
+        l.finer(v3(5.5, 0.0, 1.0), v3(1.0, 1.0, 1.0), 4)
+        let fine = bake(l, b)?
+        let s = Search.on(fine)
+        let way = way_of(fine, mut s, from, to, Filter {})
+        // Elsewhere the voxels are as they were.
+        assert way.found() && fine.tiles[0].col.len() == m.tiles[0].col.len()
+        let through = false
+        for i in 1..way.count.to_u64() {
+            let (p, q) = (way.turns[i - 1].pos, way.turns[i].pos)
+            if p.z <= 1.1 && q.z >= 1.1 {
+                let x = if q.z > p.z { p.x + (q.x - p.x) * (1.1 - p.z) / (q.z - p.z) } else { p.x }
+                through = x > 5.2 && x < 5.8
+            }
+        }
+        assert through
+        // Heights go over the seam between coarse and fine as over any other.
+        for i in 0..200u32 { assert size(fine.height(-10.0 + i.to_f32() * 0.1, 0.4, 0.0)) < 0.02 }
+    }
+}
+test "a walker is what phys moves" {
+    let k = Walker.of(phys.Mover { radius: 0.5, half_height: 0.6 }, phys.Gait { step_up: 0.3, slope: 0.6 })
+    assert k.radius == 0.5 && close_to(k.height, 2.2, 0.0001) && k.step == 0.3 && k.slope == 0.6 && k.jump_far == 0.0 && k.drop == 0.0
+    // At 5.5 m/s it rises 1.5125 m and is in the air for 1.1 s, less what is kept back.
+    let j = k.leaping(5.5, 5.0, 2.0)
+    assert close_to(j.jump_up, 1.4925, 0.0001) && j.jump_far > 5.4 && j.jump_far < 5.5 && j.drop == 2.0
+    assert close_to(j.leap(j.jump_up), j.jump_far * 0.5, 0.001)
+}
+@budget(max_heap_allocs: 0)
+priv fn asked(m: Mesh, mut s: Search, a: phys.Vec3, b: phys.Vec3, mut w: Way) {
+    m.path(mut s, a, b, Filter {}, mut w)
+    let at = m.nearest(a, 1.0, Filter {})
+    let _ = m.ray(at, b, Filter {})
+    let _ = m.steer(mut w, Me { pos: a }, [Near { pos: a.add(v3(1.0, 0.0, 0.0)) }], Filter {})
+}
+test "an answer does not depend on what was asked before, comes back from its bytes, and asks for no memory" {
+    provide { std.tasks.PoolTasks } {
+        let m = bake(yard(), theirs())?
+        let (s, fresh, way) = (Search.on(m), Search.on(m), Way {})
+        let places = [v3(0.0, 0.0, 10.0), v3(-9.0, 2.4, -15.0), v3(15.0, 0.0, -8.0), v3(-15.0, 0.0, 12.0), v3(7.0, 0.0, 1.0)]
+        let first = way_of(m, mut fresh, places[0], places[1], Filter {})
+        for a in places { for b in places { asked(m, mut s, a, b, mut way) } }
+        m.path(mut s, places[0], places[1], Filter {}, mut way)
+        assert way == first && way.count > 3
+        let out = std.bytes.Bytes.new()
+        way.at = 2
+        way.pack(mut out)
+        assert out.len() == WAY_BYTES && Way.unpack(out.view_of()) == Option.Some(way)
+        assert Way.unpack(out.view_of()[0..WAY_BYTES - 1]).is_none()
+        let bad = out.view_of().to_vec()
+        bad[0] = 17
+        assert Way.unpack(bad).is_none()
+    }
+}

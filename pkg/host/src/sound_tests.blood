@@ -1,0 +1,226 @@
+/// The way to the device, without a device: the ring and the system's callback are called here as the system would call them.
+/// The last test opens the real one, and only when asked; it plays nothing but zeros.
+namespace host
+
+shareable extern service AskFill { @indirect fn ask(f: u64, ring: u64, flags: u64, at: u64, bus: u32, frames: u32, @ptr mut out: [u32]) -> i32 }
+
+/// Memory of the system's kind, for the callback to write to.
+struct Heard { at: u64, room: u64 }
+fn Heard.new(frames: u64) -> Heard needs { RingMemory } {
+    let at: u64 = 0
+    if std.os.target() is std.os.Os.MacOs { at = RingMemory.calloc(frames * 2, 4) }
+    let h = Heard { at, room: frames }
+    h
+}
+fn Heard.sample(h: Heard, i: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr<f32>.from_raw(h.at).read_at(i) }
+fn Heard.dirty(h: Heard) needs { std.Unsafe } { for i in 0..h.room * 2 { std.ffi.MutPtr<f32>.from_raw(h.at).write_at(i, 9.0) } }
+fn Heard.free(h: Heard) needs { RingMemory } { if std.os.target() is std.os.Os.MacOs { RingMemory.free(h.at) } }
+/// The system's list of one buffer, word by word and not by our own struct: how many buffers at byte 0, then from byte 8 the
+/// channels, the bytes and the address.
+fn Heard.list(h: Heard, frames: u64) -> [u32; 6] { [1, 0xFFFF_FFFF, 2, (frames * 8).to_u32(), (h.at & 0xFFFF_FFFF).to_u32(), (h.at >> 32).to_u32()] }
+/// Asks as the system does, for a buffer with room for `frames`.
+fn Heard.ask(h: Heard, ring: Ring, frames: u64) needs { AskFill, SoundSystem } {
+    let b = h.list(std.num.min(frames, h.room))
+    assert AskFill.ask(filler_address(), ring.at, 0, 0, 0, frames.to_u32(), mut b) == 0
+}
+
+/// Frames that count: the left is n, the right is -n.
+fn counted(from_: u64, frames: u64) -> Vec<f32> {
+    [if i % 2 == 0 { (from_ + i / 2).to_f32() } else { -(from_ + i / 2).to_f32() } for i in 0..frames * 2]
+}
+
+test "what goes into the ring comes out once and in order, round its end and round again" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } { provide { RingMemory, SoundSystem, AskFill } {
+        let (ring, h) = (Ring.new(), Heard.new(512))
+        let (fed, got): (u64, u64) = (0, 0)
+        while got < ROOM * 5 {
+            fed += ring.fill(counted(fed, 700))
+            while ring.waiting() >= 512 {
+                h.ask(ring, 512)
+                for i in 0..512u64 {
+                    assert h.sample(i * 2) == (got + i).to_f32()
+                    assert h.sample(i * 2 + 1) == -(got + i).to_f32()
+                }
+                got += 512
+            }
+        }
+        assert ring.count(MISSED, RELAXED) == 0
+        h.free()
+        ring.free()
+    } }
+}
+
+test "a full ring takes what it has room for, and loses nothing it has" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } { provide { RingMemory, SoundSystem, AskFill } {
+        let (ring, h) = (Ring.new(), Heard.new(512))
+        assert ring.fill(counted(0, ROOM - 100)) == ROOM - 100
+        assert ring.fill(counted(ROOM - 100, 300)) == 100
+        assert ring.fill(counted(0, 300)) == 0
+        h.ask(ring, 512)
+        assert h.sample(0) == 0.0
+        assert h.sample(1022) == 511.0
+        assert ring.waiting() == ROOM - 512
+        h.free()
+        ring.free()
+    } }
+}
+
+test "what is not there in time is silence and is counted, and what follows is not lost" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } { provide { RingMemory, SoundSystem, AskFill } {
+        let (ring, h) = (Ring.new(), Heard.new(512))
+        assert ring.fill(counted(1000, 200)) == 200
+        h.dirty()
+        h.ask(ring, 512)
+        assert h.sample(398) == 1199.0
+        for i in 400..1024u64 { assert h.sample(i) == 0.0 }
+        assert ring.count(MISSED, RELAXED) == 312
+        assert ring.fill(counted(5000, 512)) == 512
+        h.ask(ring, 512)
+        assert h.sample(0) == 5000.0
+        assert ring.count(MISSED, RELAXED) == 312
+        h.free()
+        ring.free()
+    } }
+}
+
+test "the callback never writes past the buffer it was given, whatever it is asked for" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } { provide { RingMemory, SoundSystem, AskFill } {
+        let (ring, h) = (Ring.new(), Heard.new(512))
+        h.dirty()
+        let _ = ring.fill(counted(1, 512))
+        let b = h.list(256)
+        assert AskFill.ask(filler_address(), ring.at, 0, 0, 0, 512, mut b) == 0
+        assert h.sample(510) == 256.0
+        for i in 512..1024u64 { assert h.sample(i) == 9.0 }
+        h.free()
+        ring.free()
+    } }
+}
+
+// This holds that no frame is lost, doubled or moved. It would not see a counter that goes up before the samples are written: the
+// taker is always a little behind the filler. That order is held by reading `Ring.fill`, and by nothing else.
+test "two threads at once: every frame arrives, whole and in its place" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, RingMemory, SoundSystem, AskFill } {
+        let ring = Ring.new()
+        let all: u64 = 400000
+        let wrong = std.sync.Atomic.new(0u64)
+        scope {
+            let filler = fork {
+                let fed: u64 = 0
+                while fed < all && wrong.load(.Relaxed) == 0 { fed += ring.fill(counted(fed, std.num.min(37, all - fed))) }
+            }
+            let taker = fork {
+                let h = Heard.new(256)
+                let got: u64 = 0
+                while got < all && wrong.load(.Relaxed) == 0 {
+                    let n = std.num.min(ring.waiting(), 256)
+                    if n > 0 { h.ask(ring, n) }
+                    for i in 0..n { if h.sample(i * 2) != (got + i).to_f32() || h.sample(i * 2 + 1) != -(got + i).to_f32() { let _ = wrong.fetch_add(1, .Relaxed) } }
+                    got += n
+                }
+                h.free()
+            }
+            std.tasks.Task.join_ok(move filler)
+            std.tasks.Task.join_ok(move taker)
+        }
+        assert wrong.load(.Relaxed) == 0
+        assert ring.waiting() == 0
+        ring.free()
+    } }
+}
+
+/// A mixer with one tone in it.
+fn humming() -> sound.Mixer {
+    let m = sound.Mixer.new()
+    let s = m.add(sound.Clip.mono("hum", [std.f32.sin(i.to_f32() * 0.05) * 0.3 for i in 0..48000u64]))
+    let _ = m.play(s, sound.Play { looped: true, place: .Some(sound.Place { pos: sound.Vec3.new(1.0, 0.0, -1.0) }) })
+    m
+}
+
+@budget(max_heap_allocs: 0)
+fn feed_with_no_memory(mixer: std.sync.Mutex<sound.Mixer>) -> u64 needs { Speakers } { feed(mixer) }
+
+test "what a test plays into keeps the mixer's own samples, to the bit" {
+    let kept = std.sync.Shared.new_mutex<Vec<f32>>(Vec.with_capacity<f32>(20000))
+    let mixer = std.sync.Mutex.new(humming())
+    provide { Speakers.Kept(kept, 500) } {
+        // Whole parts only: 500 is met with 512.
+        for _ in 0..10u64 { assert feed_with_no_memory(mixer) == 512 }
+        assert Speakers.state().played == 5120
+    }
+    let want: Vec<f32> = Vec.filled(5120 * 2, 0.0f32)
+    let m = humming()
+    m.render(mut want)
+    let got = std.sync.Shared.with_mutex(kept) { mut k => k.clone() }
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert std.f32.to_bits(got[i]) == std.f32.to_bits(want[i]) }
+    let _ = std.sync.Mutex.into_inner(move mixer)
+    std.sync.Shared.release_mutex(move kept)
+}
+
+test "the feeder feeds while the game changes the mixer, and ends when it is told" {
+    let kept = std.sync.Shared.new_mutex<Vec<f32>>([])
+    let mixer = std.sync.Mutex.new(humming())
+    let done = std.sync.Atomic.new(false)
+    provide { std.tasks.PoolTasks, Speakers.Kept(kept, 256) } {
+        scope {
+            let feeder = fork { keep_fed(mixer, done) }
+            while Speakers.state().played < 2560 { mixer.with { mut m => m.set_bus(sound.MASTER, 0.5) } }
+            done.store(true, .Release)
+            std.tasks.Task.join_ok(move feeder)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move mixer)
+    std.sync.Shared.release_mutex(move kept)
+}
+
+test "the device wants no more than what makes up the frames kept ready" {
+    if !(std.os.target() is std.os.Os.MacOs) { return }
+    provide { std.Unsafe } { provide { RingMemory } {
+        let o = SoundOut { ring: Ring.new(), ahead: 1000 }
+        assert o.wants() == 1000
+        let _ = o.ring.fill(counted(0, 700))
+        assert o.wants() == 300
+        let _ = o.ring.fill(counted(0, 700))
+        assert o.wants() == 0
+        o.ring.free()
+    } }
+}
+
+test "only with DUNIYA_OPEN_SOUND=1: the machine's sound opens, is fed zeros by its thread, and closes" {
+    let asked = provide { std.sys.SystemEnv } { std.sys.Env.var("DUNIYA_OPEN_SOUND") ?? "" }
+    if asked != "1" { return }
+    // A mixer in which nothing plays gives zeros and nothing else. That is held before the device is opened.
+    let zeros: Vec<f32> = Vec.filled(48000 * 4, 1.0f32)
+    let quiet = sound.Mixer.new()
+    quiet.render(mut zeros)
+    for x in zeros { assert x == 0.0 }
+    provide { std.Unsafe } { for _ in 0..3u64 {
+        let mixer = std.sync.Mutex.new(sound.Mixer.new())
+        let done = std.sync.Atomic.new(false)
+        let after = try { provide { std.tasks.PoolTasks, SoundSystem, RingMemory, Speakers.System(AHEAD) } {
+            scope {
+                let feeder = fork { keep_fed(mixer, done) }
+                std.tasks.sleep(std.time.millis(1000)) ?? ()
+                let state = Speakers.state()
+                done.store(true, .Release)
+                std.tasks.Task.join_ok(move feeder)
+                state
+            }
+        } } catch { NoSound { why } => {
+            dbg(why)
+            SoundState {}
+        } }
+        let _ = std.sync.Mutex.into_inner(move mixer)
+        dbg(after)
+        // The device took about a second's worth, and the thread kept no more ready than it was asked to.
+        assert after.played - after.waiting > 24000
+        assert after.played - after.waiting < 60000
+        assert after.waiting <= AHEAD + PART
+    } }
+}

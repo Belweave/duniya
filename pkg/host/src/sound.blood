@@ -1,0 +1,83 @@
+/// Sound out of the machine. The mixer (`pkg/sound`) makes samples and knows no device; here is the device, and what
+/// carries samples from the one to the other: a thread that mixes a little ahead, and a ring that the system empties.
+///
+///     provide { std.tasks.PoolTasks, host.SoundSystem, host.RingMemory, host.Speakers.System(host.AHEAD) } {
+///         scope {
+///             let feeder = fork { host.keep_fed(mixer, done) }
+///             ..the game's loop, which changes the mixer with `mixer.with`..
+///             done.store(true, .Release)
+///             std.tasks.Task.join_ok(move feeder)
+///         }
+///     }
+///
+/// Only macOS has a device so far. On other systems `Speakers.System` fails with words, and a game goes on without sound.
+namespace host
+
+/// Why there can be no sound.
+@derive(Show) pub struct NoSound { pub why: str }
+
+/// How the way to the device stands. In frames, 48000 a second.
+@derive(Copy, Eq, Show) pub struct SoundState {
+    /// Handed over so far.
+    pub played: u64 = 0
+    /// Of these, how many are not heard yet.
+    pub waiting: u64 = 0
+    /// Frames the device asked for that were not there: each stretch of them is a gap that can be heard.
+    pub missed: u64 = 0
+}
+
+/// Where the sound goes. The thread that feeds it is the only one that may call `wants` and `play`.
+pub service Speakers {
+    /// How many frames it wants now, so that as many wait as it was made for.
+    fn wants() -> u64;
+    /// Takes samples, left and right by turns, at 48 kHz.
+    fn play(samples: [f32]);
+    fn state() -> SoundState;
+}
+
+/// Frames kept ready for the device: 21 ms. More is safer and later. A choice, and not yet tried in a game under load.
+pub const AHEAD: u64 = 1024
+
+/// The machine's own sound: whatever loudspeaker or headphone the user has chosen. It starts silent, and is closed when the
+/// `provide` ends.
+pub layer Speakers.System(ahead: u64): Speakers needs { SoundSystem, RingMemory } fails { NoSound } {
+    let out: SoundOut = open_sound(ahead)?
+    defer close_sound(out)
+    fn wants() -> u64 { out.wants() }
+    fn play(samples: [f32]) { let _ = out.ring.fill(samples) }
+    fn state() -> SoundState { SoundState { played: out.ring.count(WRITTEN, RELAXED), waiting: out.ring.waiting(), missed: out.ring.count(MISSED, RELAXED) } }
+}
+
+/// What a test plays into: it keeps every sample, and wants the same number of frames each time it is asked.
+pub layer Speakers.Kept(kept: std.sync.Shared<std.sync.Mutex<Vec<f32>>>, at_once: u64): Speakers {
+    fn wants() -> u64 { at_once }
+    fn play(samples: [f32]) { std.sync.Shared.with_mutex(kept) { mut k => for x in samples { k.push(x) } } }
+    fn state() -> SoundState { SoundState { played: std.sync.Shared.with_mutex(kept) { mut k => k.len() / 2 } } }
+}
+
+/// Frames mixed while the mixer is held. The game waits for no more than this when both want it.
+const PART: u64 = 128
+
+/// Mixes what the device wants and hands it over. How many frames that were. It asks for no memory.
+pub fn feed(mixer: std.sync.Mutex<sound.Mixer>) -> u64 needs { Speakers } {
+    let want = Speakers.wants()
+    let given: u64 = 0
+    while given < want {
+        mixer.with { mut m =>
+            let part: [f32; 256] = [0.0; 256]
+            m.render(mut part)
+            Speakers.play(part)
+        }
+        given += PART
+    }
+    given
+}
+
+/// Feeds the device until `done` is true. For a thread of its own.
+pub fn keep_fed(mixer: std.sync.Mutex<sound.Mixer>, done: std.sync.Atomic<bool>) needs { Speakers, std.tasks.Tasks } {
+    while !done.load(.Acquire) {
+        let _ = feed(mixer)
+        // A cancelled scope ends the sound too.
+        try { std.tasks.sleep(std.time.millis(3))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}

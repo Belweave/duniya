@@ -53,11 +53,14 @@ together measured 1.74 ms in the alley (980,000 triangles, seven lamps) and abou
 million triangles, 64 lights), so their two lines of 2.0 have room for real materials.
 
 **Built** (`pkg/gfx`, `Frames.draw`; its [README](../../pkg/gfx/README.md)): G-buffer, clusters and lighting, shadowed spots, fog, reflections, rain, splashes and
-glass, MetalFX, the last pass. Not built: the bake and its lookup, ambient occlusion and capsule shadows, skin, hair and eyes, post, UI, sun cascades, and the deferred frame in a window.
+glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); and the same frame in a window. Not built: the bake and its lookup, capsule shadows, skin, hair and eyes, post, UI, sun cascades.
 
 **Timed** (macOS 27.0.1, load 3.8 before and 4.0 after; 355,000 triangles, 51 lamps, 3 shadow maps, 9,960 particles): the whole frame
-**8.12 ms** of 12.7, the 99th of 100 frames 8.62. G-buffer and lighting 2.60 of 4.0, shadows 0.44 of 1.8, fog 0.55 of 0.9, reflections 0.33 of 0.9, transparents 0.66 of 0.7, the last pass 0.45 of 1.3, the upscale 2.94 of 3.1.
+**8.12 ms** of 12.7 (before D-159), the 99th of 100 frames 8.62. G-buffer and lighting 2.60 of 4.0, shadows 0.44 of 1.8, fog 0.55 of 0.9, reflections 0.33 of 0.9, transparents 0.66 of 0.7, the last pass 0.45 of 1.3, the upscale 2.94 of 3.1.
 These were short runs on a cool machine; minute twenty is not measured.
+
+**With the shade of D-159 in the same scene** (load 3.8 before and 3.3 after): **9.72 ms** of 13.5, the 99th of 100 frames 10.30. Occlusion 0.57 of 0.8. Contact 0.40, which is part of the lighting's line, 2.60 of 4.0 with it.
+The wide lamps' shadows 0.78, more than the 0.6 that was guessed for them, and part of the shadows' line, 1.29 of 1.8 with them.
 
 **The alley, with everything on at once**: the whole frame 9.4 ms cool and 10.2 ms at minute twenty (99th
 percentile 10.8). Shadows 1.29 to 1.76 of 1.8; fog 0.44 to 0.55 of 0.9; reflections 0.27 to 0.44 of 0.9;
@@ -88,6 +91,21 @@ materials, 64 lights and a sun):
 
 On other back ends the G-buffer and lighting are two passes. **On Metal they are two passes too**: WGSL has no way to read a colour attachment in the pass that wrote it, so the
 single-pass form that keeps the G-buffer in tile memory cannot be written through bgpu v0.1.3.
+
+**The grey room of `pkg/walk`**, the first place a person can walk about in under this frame, with five lamps and a torch, six shadow maps
+and all of the above on, at 1920×1200 from 1280×800: flat out the chip takes
+**5.6 ms** a frame at the median and 9.2 for the 99th of 100 (its line here is 13.5): lighting 2.1, the upscale 1.7, fog 1.1, occlusion 0.7, by marks that overlap.
+Handed over at sixty a second as a window's frames are, with the frame two before waited for and no other, **5 of 3,597 came late**, over a minute with no window (MacBook Air M3,
+macOS 27.0.1, load 3.4 before and 2.4 after). Waited for one by one at that pace, a third of them took longer than a refresh: the chip lowers its clock until the work fills the time, also for a
+frame of 4 ms. So a count of late frames is only worth something with the frame in hand that a window has.
+
+### In a window (D-159)
+
+- **Only the last pass differs.** It draws to the window's own texture instead of a picture, by the same shader in the window's format. So
+  a test off screen holds all of the frame but the system's last step, and a test on a view that is in no window holds the bytes.
+- **What is reckoned follows the window's size**: all of its dots up to 1280×832 of them, and from there on MetalFX enlarges, which it does by three times each
+  way at most. A new size makes the pictures anew, and that frame is a cut.
+- **A machine that cannot draw it still plays.** The caller says why in the terminal and goes on in the same window with the small renderer.
 
 ## 3. Baked lighting
 
@@ -257,6 +275,9 @@ Shaders are text in the repository.
 - **A `cut` starts the jitter and the noise again**, or two pictures of one moment differ.
 - A surface nearly edge-on to a lamp shadows itself unless it is moved along its normal by more the more it is turned.
 - A check that a part is drawn must compare it with a plain repeat of the same picture. Before that `frame.sh` said GREEN with shadows, fog, mirrors, rain or glass missing.
+- **A march over the picture sees only the near side of things.** Take what it meets for thick, and the floor behind the rim of a crate is dark; take it for
+  thin, and a shoe gives no shade. It is as thick as three looks are long. Every measure in it is a slope and no step, or the grain leaves the edge ragged.
+- **Shade is read from this frame's depth.** The port's source had only the last frame's, and there the shade of a foot lies where the foot was.
 - On Metal a bind group with fewer buffers than the one before it can trap in bgpu v0.1.3 ([bgpu#11](https://github.com/Joseluk/bgpu/issues/11)); the shaders step round it.
 
 ## 9. Lessons
@@ -294,7 +315,7 @@ At night there is no sun, many lamps that can be baked, and a few lights that mo
 
 - A light part says `shadow: Never` or `shadow: Wanted(priority)`.
 - Presentation gives a shadow map to at most **N = 3** `Wanted` spots, by priority, then by size on
-  screen. N is a budget in `gfx`. Three spots took 1.29 to 1.76 ms of the 1.8 in the alley.
+  screen. N is a budget in `gfx`. The grey room asks for six: it is a small place that nothing else is drawn in. Three spots took 1.29 to 1.76 ms of the 1.8 in the alley.
 - A shadow fades in and out over about ten frames. Nothing switches in one frame (section 9).
 - A spot's map is 1024² and is redrawn only when the light, or something in its cone, moved. With
   no sun, the 1.8 ms shadow line pays for the spots. In a level with a sun they share it and N falls.
@@ -415,7 +436,24 @@ gives one fixed grid of points through a whole clip, which this format needs.
   hero pass, so they write the G-buffer, take fog and are seen in reflections.
 - **Screen type** (a title, prompt glyphs): quads in "UI and composite", after the upscale, at the
   output's size. A fade is a parameter.
-- Left open: text that changes at run time (numbers, subtitles, other languages).
+- Text that changes at run time is below.
+
+### Words that change while the game runs (D-161)
+
+*Built in `pkg/text`; `gfx` does not draw them yet. Its [README](../../pkg/text/README.md) says what to call.*
+
+- **Plain items.** A subtitle, a prompt and the pause menu become a list of boxes and letters, 48 bytes each, and one picture of
+  2048 by 2048 bytes that holds how far each dot of a letter is from its edge. No chip is needed to make or to test them. A
+  frame whose words have not changed asks for no memory.
+- **Where.** Last in the frame's last pass, at the output's size, so the upscale never sees a letter. One pipeline, one draw.
+- **Light, not bytes.** That pass writes to an sRGB target, so the chip blends light. A dark plate then covers less than its number
+  suggests: over white, one of 0.82 leaves pure white words a contrast of 4.5 to 1, the least that is asked for. The plates are at 0.9.
+- **The judge** (`check_screen`) takes the picture behind the words to be anything from black to white and asks for 4.5 to 1. It also
+  finds words cut, broken, over each other, under a plate, off the picture, too small, or with a letter missing, and lines that
+  are gone before they can be read. It found the first colour of the speaker's name too faint, at 3.4 to 1.
+- **Time** is the tick's. A subtitle has a first and a last tick, so a replay shows it on the same ticks.
+- **The chip and the software painter agree**: no byte is further than 2 from the other's, on an Apple M3 and with Linux's software driver. The shader mixes the atlas's texels itself, for each chip's sampler rounds in its own way.
+- **Not there**: letters that join or run from the right, Chinese signs, a second weight, signs of gamepad buttons, the mouse in the menu, settings.
 
 ## 17. The frame in weather, and presentation's own budgets (D-142)
 

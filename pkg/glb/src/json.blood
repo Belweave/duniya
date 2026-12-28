@@ -1,0 +1,141 @@
+namespace glb
+
+/// Where in the file something is, small enough to hand to every helper; it becomes text only when somebody must read it.
+@derive(Copy) priv enum List { Root, Buffers, BufferViews, Accessors, Images, Textures, Samplers, Materials, Meshes, Nodes, Skins, Animations, Scenes }
+@derive(Copy) priv struct At { list: List = List.Root, i: u64 = 0, sub: u64 = NONE }
+priv const NONE: u64 = 0xFFFFFFFF
+/// The largest whole number a file may hold: an index or a count of glTF fits 32 bits.
+priv const WHOLE: f64 = 4294967295.0
+
+priv fn key_of(l: List) -> str {
+    match l {
+        .Root => "", .Buffers => "buffers", .BufferViews => "bufferViews", .Accessors => "accessors", .Images => "images", .Textures => "textures",
+        .Samplers => "samplers", .Materials => "materials", .Meshes => "meshes", .Nodes => "nodes", .Skins => "skins", .Animations => "animations", .Scenes => "scenes",
+    }
+}
+priv fn at_of(list: List, i: u64) -> At { At { list, i } }
+priv fn path_of(a: At) -> str {
+    let s = if a.list is .Root { "" } else { "/${key_of(a.list)}/${a.i}" }
+    if a.sub != NONE { s.push(if a.list is .Animations { "/channels/${a.sub}" } else { "/primitives/${a.sub}" }) }
+    s
+}
+priv fn under(a: At, key: str) -> str { "${path_of(a)}/$key" }
+
+priv const AGAIN: str = "export it again; if it is refused again, the program that wrote it is at fault"
+
+priv fn no(code: str, at: str, what: str, next: str) -> Refusal { Refusal { code: code.clone(), at: at.clone(), what: what.clone(), next: next.clone() } }
+/// A name from the file, short enough to print.
+priv fn short(s: str) -> str { if s.len() <= 80 { s.clone() } else { "${s[0..s.floor_char_boundary(80)]}..." } }
+
+/// The whole number at `key`, or `fallback` when it is not there. A value of another kind is refused, never guessed at.
+priv fn uint(v: std.json.Value, key: str, fallback: u64, at: At) -> u64 fails { Refusal } {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    whole_of(x) ?? { fail no("bad_value", under(at, key), "it must be a whole number from 0 to 4294967295", AGAIN) }
+}
+priv fn whole_of(x: std.json.Value) -> Option<u64> {
+    let f = x.as_f64() ?? -1.0
+    if !(f >= 0.0 && f <= WHOLE) || f.floor() != f { return .None }
+    .Some(f.to_u64())
+}
+/// An index into another list, or nothing when it is not there.
+priv fn index(v: std.json.Value, key: str, at: At) -> Option<u64> fails { Refusal } {
+    if v.get_view(key) is .None { return .None }
+    .Some(uint(v, key, 0, at)?)
+}
+priv fn number(v: std.json.Value, key: str, fallback: f32, at: At) -> f32 fails { Refusal } {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    let f = (x.as_f64() ?? std.f64.INFINITY).to_f32()
+    if !f.is_finite() { fail no("bad_value", under(at, key), "it must be a number that a float holds", AGAIN) }
+    f
+}
+/// A number that the format keeps from 0 to 1.
+priv fn share(v: std.json.Value, key: str, fallback: f32, at: At) -> f32 fails { Refusal } { std.f32.clamp(number(v, key, fallback, at)?, 0.0, 1.0) }
+/// `N` numbers at `key`, or `fallback`.
+priv fn numbers(v: std.json.Value, key: str, fallback: [f32], at: At) -> Vec<f32> fails { Refusal } {
+    let out: Vec<f32> = [f for f in fallback]
+    let .Some(l) = v.get_view(key) else { return out }
+    if !l.is_array() || l.len() != out.len() { fail no("bad_value", under(at, key), "it must be a list of ${out.len()} numbers", AGAIN) }
+    for i in 0..out.len() {
+        let f = if l.at_view(i) is .Some(x) { (x.as_f64() ?? std.f64.INFINITY).to_f32() } else { 0.0 }
+        if !f.is_finite() { fail no("bad_value", under(at, key), "number $i of it is not one that a float holds", AGAIN) }
+        out[i] = f
+    }
+    out
+}
+/// The text at `key`, or "". It is copied: a long one is charged for by whoever keeps it.
+priv fn text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) && x.as_str_view() is .Some(s) { s.to_owned() } else { "" }
+}
+priv fn text_len(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) && x.as_str_view() is .Some(s) { s.len() } else { 0 }
+}
+priv fn count(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) && x.is_array() { x.len() } else { 0 }
+}
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+/// Item `i` of the list at `key`.
+priv fn item(v: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> { v.get_view(key)?.at_view(i) }
+priv fn extension(v: std.json.Value, name: str) -> Option<view std.json.Value> { v.get_view("extensions")?.get_view(name) }
+
+/// The two parts of a GLB: from where to where.
+@derive(Copy) priv struct Parts { json: (u64, u64), bin: (u64, u64), odd: bool = false }
+priv fn split(b: [u8]) -> Parts fails { Refusal } {
+    let i: u64 = 0
+    while i < b.len() && i < 8 && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t' || b[i] == 0xEF || b[i] == 0xBB || b[i] == 0xBF) { i += 1 }
+    if i < b.len() && b[i] == '{' { fail no("not_glb", "byte 0", "this is text, as a .gltf file is, and not a GLB", "export it as one .glb file, which holds its buffers and pictures too") }
+    if b.len() < 4 || std.bytes.load_u32_le(b, 0) != 0x46546C67u32 { fail no("not_glb", "byte 0", "this is not a GLB: it does not begin with the letters glTF", "give a .glb file; other formats are exported as GLB first") }
+    if b.len() < 20 { fail no("cut_short", "byte ${b.len()}", "the file ends inside its header", "copy or download it again") }
+    let version = std.bytes.load_u32_le(b, 4)
+    if version != 2 { fail no("wrong_version", "byte 4", "this is GLB version $version", "export it again as glTF 2.0") }
+    let says = std.bytes.load_u32_le(b, 8).to_u64()
+    if says > b.len() { fail no("cut_short", "byte 8", "the header says $says bytes, and the file has ${b.len()}", "copy or download it again") }
+    let p = Parts { json: (0, 0), bin: (0, 0), odd: says < b.len() }
+    let (at, first): (u64, bool) = (12, true)
+    while at + 8 <= says {
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        let kind = std.bytes.load_u32_le(b, at + 4)
+        if n > says - at - 8 { fail no("cut_short", "byte $at", "a part says it holds $n bytes, more than are left", "copy or download it again") }
+        if first && kind != 0x4E4F534Au32 { fail no("bad_json", "byte ${at + 4}", "the first part of a GLB must be its JSON", AGAIN) }
+        if first { p.json = (at + 8, at + 8 + n) } else if kind == 0x004E4942u32 && p.bin.1 == 0 { p.bin = (at + 8, at + 8 + n) } else { p.odd = true }
+        first = false
+        at += 8 + n
+    }
+    if first { fail no("cut_short", "byte 12", "the GLB holds no parts", "copy or download it again") }
+    p
+}
+
+/// The most memory that reading this JSON can take, found without taking any. `std.json` has no limit of its own, and a `0,` of
+/// two bytes becomes a value of some fifty that a growing list copies again and again: up to 126 bytes for one of the file.
+/// So values are counted (each ends at a comma or a bracket), and what they can cost is charged before they are made.
+priv fn json_cost(b: [u8]) -> u64 {
+    let (n, i): (u64, u64) = (1, 0)
+    let quoted = false
+    while i < b.len() {
+        let c = b[i]
+        if quoted { if c == '\\' { i += 1 } else if c == '"' { quoted = false } } else if c == '"' { quoted = true } else if c == ',' { n += 1 } else if c == '[' || c == '{' { n += 2 }
+        i += 1
+    }
+    n * JSON_VALUE + b.len() * JSON_BYTE
+}
+priv const JSON_VALUE: u64 = 256
+priv const JSON_BYTE: u64 = 3
+/// More names than any object of the format has. One looked through a million times for each of a million others would take days.
+priv const MAX_NAMES: u64 = 1024
+
+priv fn parse(b: [u8]) -> std.json.Value fails { Refusal } {
+    let v = std.json.Value.parse_bytes(b) catch { e => fail no("bad_json", "byte ${e.at + 20}", "the JSON cannot be read: ${short(e.format_in(b))}", AGAIN) }
+    if !v.is_object() { fail no("bad_json", "byte 20", "the JSON must be an object", AGAIN) }
+    v
+}
+
+/// The bytes of a `data:` address. The caller has charged for them.
+priv fn data_uri(uri: str, at: At) -> Vec<u8> fails { Refusal } {
+    let from = uri.find(";base64,") catch { _ => fail no("bad_value", under(at, "uri"), "a data: address that is not base64", AGAIN) }
+    std.enc.base64_decode_vec(std.bytes.of_str(uri[from + 8..]), .Standard) catch { _ => fail no("bad_value", under(at, "uri"), "a data: address with broken base64", AGAIN) }
+}
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}

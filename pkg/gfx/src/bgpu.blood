@@ -78,7 +78,10 @@ fn wrong(d: bgpu.Device, doing: str) fails { GpuError } {
     if !errors.is_empty() { fail GpuError { why: "bgpu found fault while $doing: ${errors[0].message}" } }
 }
 
-fn Chip.open(target: Target) -> Chip needs { bgpu.Gpu, std.Log } fails { GpuError } {
+/// The way to a chip: what both paths of this package open first.
+linear struct Door { instance: bgpu.Instance, adapter: bgpu.Adapter, surface: Option<bgpu.Surface> }
+
+fn Door.open(target: Target) -> Door needs { bgpu.Gpu, std.Log } fails { GpuError } {
     let display: Option<bgpu_types.RawDisplayHandle> = match target { .Window(handle) => handle.display, .OffScreen => .None }
     let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { display })
     let surface: Option<bgpu.Surface> = match target {
@@ -92,32 +95,44 @@ fn Chip.open(target: Target) -> Chip needs { bgpu.Gpu, std.Log } fails { GpuErro
         .OffScreen => .None,
     }
     let found = if surface is .Some(s) { try { instance.request_adapter(compatible_surface: .Some(s))? } } else { try { instance.request_adapter()? } }
-    let adapter = match move found {
-        .Ok(a) => move a,
+    match move found {
+        .Ok(a) => Door { instance: move instance, adapter: move a, surface: move surface },
         .Err(e) => {
             close_surface(move surface)
             instance.close()
             fail GpuError { why: "no GPU adapter: gfx draws through bgpu and found no Metal, Vulkan or Direct3D 12 adapter on this machine (bgpu said: ${e.message})" }
         }
     }
-    let api = "${adapter.get_info().backend}".replace("Backend.", "")
-    let name = "${adapter.get_info().name} ($api)"
-    let device = match try { adapter.request_device()? } {
+}
+
+fn Door.close(move d: Door) needs { bgpu.Gpu, std.Log } {
+    let Door { instance, adapter, surface } = move d
+    close_surface(move surface)
+    adapter.close()
+    instance.close()
+}
+
+/// The format of the window's frames, if there is a window and it can show anything.
+fn Door.window_format(d: Door) -> Option<bgpu_types.TextureFormat> needs { bgpu.Gpu, std.Log } {
+    if d.surface is .Some(s) && s.get_default_config(d.adapter, 64, 64) is .Some(config) { .Some(config.format.add_srgb_suffix()) } else { .None }
+}
+
+fn Chip.open(target: Target) -> Chip needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let door = Door.open(target)?
+    let api = "${door.adapter.get_info().backend}".replace("Backend.", "")
+    let name = "${door.adapter.get_info().name} ($api)"
+    let device = match try { door.adapter.request_device()? } {
         .Ok(d) => move d,
         .Err(e) => {
-            close_surface(move surface)
-            adapter.close()
-            instance.close()
+            door.close()
             fail GpuError { why: "the adapter $name gave no device: ${e.message}" }
         }
     }
     // A mistake comes back as a failure with bgpu's words, not as a stopped program.
     device.keep_errors()
-    let window_format: Option<bgpu_types.TextureFormat> = .None
-    if surface is .Some(s) {
-        if s.get_default_config(adapter, 64, 64) is .Some(config) { window_format = .Some(config.format.add_srgb_suffix()) }
-    }
+    let window_format = door.window_format()
     let gear = Gear.new(device, window_format)
+    let Door { instance, adapter, surface } = move door
     let chip = Chip { instance: move instance, adapter: move adapter, device: move device, surface: move surface, gear, name }
     match try { wrong(chip.device, "making the pipelines")? } {
         .Ok(_) => (),
@@ -344,11 +359,11 @@ fn Chip.present_on(c: Chip, surface: bgpu.Surface, mut kept: Kept, frame: Packed
     if !fits || (read && !kept.readable) {
         // Once a frame has been read the window's frames stay readable: making them anew every time would flicker.
         kept.readable = kept.readable || read
-        c.configure(surface, frame.size, kept.readable)?
+        configure(surface, c.adapter, c.device, c.name, c.gear.window_format, frame.size, kept.readable)?
     }
     let shot = try { surface.get_current_texture(c.device)? } catch { why => {
         if why is .Lost | .Validation { fail GpuError { why: "the window gave no frame: $why" } }
-        if why is .Outdated { c.configure(surface, frame.size, kept.readable)? }
+        if why is .Outdated { configure(surface, c.adapter, c.device, c.name, c.gear.window_format, frame.size, kept.readable)? }
         return .None
     } }
     let t = c.targets(mut kept, frame.size)
@@ -359,28 +374,31 @@ fn Chip.present_on(c: Chip, surface: bgpu.Surface, mut kept: Kept, frame: Packed
     shot.present(surface, c.device)
     wrong(c.device, "presenting")?
     let bytes = match seen { .Ok(b) => move b, .Err(e) => fail e }
-    // Most windows keep blue first; a picture keeps red first.
-    if c.gear.window_format is .Bgra8UnormSrgb | .Bgra8Unorm {
-        for i in 0..bytes.len() / 4 {
-            let blue = bytes[i * 4]
-            bytes[i * 4] = bytes[i * 4 + 2]
-            bytes[i * 4 + 2] = blue
-        }
-    }
+    red_first(mut bytes, c.gear.window_format)
     .Some(bytes)
 }
 
+/// Most windows keep blue first; a picture keeps red first.
+fn red_first(mut bytes: Vec<u8>, format: bgpu_types.TextureFormat) {
+    if !(format is .Bgra8UnormSrgb | .Bgra8Unorm) { return }
+    for i in 0..bytes.len() / 4 {
+        let blue = bytes[i * 4]
+        bytes[i * 4] = bytes[i * 4 + 2]
+        bytes[i * 4 + 2] = blue
+    }
+}
+
 /// Frames are shown at the display's own rate (`Fifo`): one a refresh, none torn, none dropped.
-fn Chip.configure(c: Chip, surface: bgpu.Surface, size: Size, readable: bool) needs { bgpu.Gpu, std.Log } fails { GpuError } {
-    let .Some(config) = surface.get_default_config(c.adapter, size.width, size.height) else { fail GpuError { why: "the adapter ${c.name} cannot show anything in the window" } }
+fn configure(surface: bgpu.Surface, adapter: bgpu.Adapter, device: bgpu.Device, name: str, format: bgpu_types.TextureFormat, size: Size, readable: bool) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let .Some(config) = surface.get_default_config(adapter, size.width, size.height) else { fail GpuError { why: "the adapter $name cannot show anything in the window" } }
     config.present_mode = .Fifo
     if readable {
-        if surface.get_capabilities(c.adapter).usages & bgpu_types.TextureUsages.COPY_SRC == 0 { fail GpuError { why: "the frames of this window cannot be read back on ${c.name}" } }
+        if surface.get_capabilities(adapter).usages & bgpu_types.TextureUsages.COPY_SRC == 0 { fail GpuError { why: "the frames of this window cannot be read back on $name" } }
         config.usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC
     }
-    config.view_formats = [c.gear.window_format]
-    surface.configure(c.device, config)
-    wrong(c.device, "configuring the window's surface")?
+    config.view_formats = [format]
+    surface.configure(device, config)
+    wrong(device, "configuring the window's surface")?
 }
 
 /// The real `Gpu`. `target` says whether it draws pictures only or also shows frames in a window.

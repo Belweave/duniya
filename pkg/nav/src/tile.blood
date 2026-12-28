@@ -1,0 +1,161 @@
+/// One tile of the mesh: its pieces of ground, who lies beside whom, and the true height of what is solid in every column.
+namespace nav
+
+/// A convex piece of floor, counter-clockwise from above.
+@derive(Copy)
+struct Poly {
+    v: [u16; 6] = [0; 6]
+    /// Piece across each side within the tile, or `NONE16`.
+    beside: [u16; 6] = [0; 6]
+    n: u8 = 0
+    area: u8 = 0
+    door: u16 = 0
+    mid: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    lo: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    hi: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+struct Tile {
+    vert: Vec<phys.Vec3> = []
+    poly: Vec<Poly> = []
+    /// Its voxels are so many times smaller than those of `Bake`.
+    times: u32 = 1
+    /// It has more in it than its numbers can count: nothing of it is to be used.
+    full: bool = false
+    /// Solid intervals per column in 1/128 m above `base`: true ground height, and what jumps must clear.
+    base: f32 = 0.0
+    col: Vec<u16> = []
+    lo: Vec<u16> = []
+    hi: Vec<u16> = []
+}
+priv const FINE: f32 = 128.0
+priv const MAX_POLYS: u64 = 2047
+
+priv fn padding(d: Bake) -> u64 { (d.walker.radius / d.cell).ceil().to_u64() + 2 }
+
+priv fn build_tile(shapes: Shapes, soup: Soup, slot: u64, ox: f32, oz: f32, b: Bake) -> Tile {
+    let t = Tile { times: shapes.times(ox, oz, b) }
+    let d = Bake { cell: b.cell / t.times.to_f32(), tile: b.tile * t.times, ..b }
+    let pad = padding(d)
+    let tile = d.tile.to_u64()
+    let n = tile + pad * 2
+    let (px, pz) = (ox - pad.to_f32() * d.cell, oz - pad.to_f32() * d.cell)
+    let s = solidify(shapes, soup, slot, n, px, pz, d)
+    if s.lo.len() == 0 { return t }
+    keep_columns(mut t, s, pad, tile)
+    let f = Floors.new(s, d)
+    f.clear_of(s, d)
+    for z in shapes.zones { stamp(mut f, z, px, pz, d.cell) }
+    let of = regions(f, pad, tile, (d.min_island / (d.cell * d.cell)).to_u32())
+    let done: Vec<bool> = []
+    let chain: Vec<i32> = Vec.filled((tile + 1) * (tile + 1), -1i32)
+    let next: Vec<i32> = []
+    for z in pad..pad + tile { for x in pad..pad + tile {
+        for i in f.first[z * n + x].to_u64()..f.first[z * n + x + 1].to_u64() {
+            if of[i] == NONE16 { continue }
+            let r = of[i].to_u64()
+            while done.len() <= r { done.push(false) }
+            if done[r] { continue }
+            done[r] = true
+            let c = straighten(outline(f, of, i, x, z, pad, tile), d.error)
+            let tris = triangulate(c)
+            for p in convex(c, tris) {
+                if t.poly.len() >= MAX_POLYS {
+                    t.full = true
+                    break
+                }
+                let q = Poly { n: p.len().to_u8(), area: (f.area[i] & 15).to_u8(), door: f.area[i] >> 4 }
+                let mid = phys.Vec3 {}
+                let lo = v3(FAR, FAR, FAR)
+                let hi = v3(-FAR, -FAR, -FAR)
+                for k in 0..p.len() {
+                    let e = c[p[k].to_u64()]
+                    let at = (e.z * (tile.to_i32() + 1) + e.x).to_u64()
+                    let v = chain[at]
+                    while v >= 0 && size(t.vert[v.to_u64()].y - e.y) > d.walker.step { v = next[v.to_u64()] }
+                    if v < 0 {
+                        v = t.vert.len().to_i32()
+                        t.vert.push(v3(ox + e.x.to_f32() * d.cell, e.y, oz + e.z.to_f32() * d.cell))
+                        next.push(chain[at])
+                        chain[at] = v
+                    }
+                    q.v[k] = v.to_u16()
+                    q.beside[k] = NONE16
+                    let g = t.vert[v.to_u64()]
+                    mid = mid.add(g)
+                    lo = lowest(lo, g)
+                    hi = highest(hi, g)
+                }
+                q.mid = mid.scale(1.0 / p.len().to_f32())
+                q.lo = lo
+                q.hi = hi
+                t.poly.push(q)
+            }
+        }
+    } }
+    t.pair_sides()
+    t
+}
+priv fn keep_columns(mut t: Tile, s: Solid, pad: u64, tile: u64) {
+    let base = FAR
+    for h in s.hi { base = least(base, h) }
+    t.base = base - 1.0
+    for z in pad..pad + tile { for x in pad..pad + tile {
+        t.col.push(t.lo.len().to_u16())
+        let i = s.head[z * s.n + x]
+        while i >= 0 && t.lo.len() < 0xffff {
+            t.lo.push(((s.lo[i.to_u64()] - t.base) * FINE).to_u16())
+            t.hi.push(((s.hi[i.to_u64()] - t.base) * FINE + 0.5).to_u16())
+            i = s.next[i.to_u64()]
+        }
+    } }
+    t.col.push(t.lo.len().to_u16())
+    if t.lo.len() >= 0xffff { t.full = true }
+}
+priv fn stamp(mut f: Floors, z: Zone, ox: f32, oz: f32, cell: f32) {
+    let r = core.maths.sqrt(z.half.x * z.half.x + z.half.z * z.half.z)
+    let side = f.n.to_f32() * cell
+    if z.middle.x + r < ox || z.middle.z + r < oz || z.middle.x - r > ox + side || z.middle.z - r > oz + side { return }
+    for v in 0..f.n { for u in 0..f.n {
+        if !z.covers(ox + (u.to_f32() + 0.5) * cell, oz + (v.to_f32() + 0.5) * cell) { continue }
+        for i in f.first[v * f.n + u].to_u64()..f.first[v * f.n + u + 1].to_u64() {
+            if f.area[i] != 0 && size(f.y[i] - z.middle.y) <= z.half.y {
+                f.area[i] = if z.area == BLOCKED { 0 } else if z.door != 0 { (f.area[i] & 15) | z.door << 4 } else { z.area.to_u16() }
+            }
+        }
+    } }
+}
+/// Finds the piece across every inner side.
+fn Tile.pair_sides(mut t: Tile) {
+    let keys: Vec<u64> = []
+    for p in 0..t.poly.len() {
+        let q = t.poly[p]
+        for k in 0..q.n.to_u64() {
+            let (a, b) = (q.v[k], q.v[(k + 1) % q.n.to_u64()])
+            keys.push(std.num.min(a, b).to_u64() << 48 | std.num.max(a, b).to_u64() << 32 | p << 8 | k)
+        }
+    }
+    keys.sort()
+    for i in 1..keys.len() {
+        let (a, b) = (keys[i - 1], keys[i])
+        if a >> 32 != b >> 32 { continue }
+        let (p, q) = ((a >> 8) & 0xffffff, (b >> 8) & 0xffffff)
+        t.poly[p].beside[a & 255] = q.to_u16()
+        t.poly[q].beside[b & 255] = p.to_u16()
+    }
+}
+/// Height of the piece's own flat shape at a point, good enough to tell storeys apart.
+fn Tile.flat_height(t: Tile, p: Poly, x: f32, z: f32) -> f32 {
+    let a = t.vert[p.v[0].to_u64()]
+    let best = (FAR, a.y)
+    for k in 1..p.n.to_u64() - 1 {
+        let (b, c) = (t.vert[p.v[k].to_u64()], t.vert[p.v[k + 1].to_u64()])
+        let area = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)
+        if area <= 0.000001 { continue }
+        let u = ((z - a.z) * (c.x - a.x) - (x - a.x) * (c.z - a.z)) / area
+        let v = ((b.z - a.z) * (x - a.x) - (b.x - a.x) * (z - a.z)) / area
+        let miss = most(most(most(-u, -v), u + v - 1.0), 0.0)
+        if miss < best.0 { best = (miss, a.y + (b.y - a.y) * u + (c.y - a.y) * v) }
+        if miss == 0.0 { break }
+    }
+    best.1
+}

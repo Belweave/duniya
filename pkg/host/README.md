@@ -1,7 +1,6 @@
 # host
 
-A window that shows a `gfx` scene each frame, and input sampled into plain data. No game meaning, no clock, no
-sound. Every public name is below with one example.
+A window that shows a `gfx` scene each frame, and input sampled into plain data, and a way to the Mac's loudspeaker (`Speakers`). No game meaning, no clock. Every public name is below with one example.
 
 ## Try it
 
@@ -49,6 +48,8 @@ provide { std.Unsafe } { provide { host.System } {
 | `Window.close()` | Closes it. Leave the `Gpu`'s `provide` first. | above |
 | `Error` | `why: str`: there is no window. | `catch { host.Error { why } => .. }` |
 | `run(window, quit_key, each)` | The loop: takes events, asks `each` for a scene, shows it. Ends when the window is closed or the program is quit, `quit_key` goes down, or `each` says `.Quit`. Gives `Ran`. | above |
+| `run_frames(window, quit_key, each)` | `run` for `gfx`'s deferred path: `each` says a `NextFrame`, and the `Frames` in reach presents. If it fails, leave the `Frames` layer and go on in the same window with `run`. | `host.run_frames(mut window, .None) { (mut f: host.Frame) -> host.NextFrame => .. }` |
+| `NextFrame` | `.Show(frame)`, `.ShowAndKeep(frame)`, `.Quit`, of `gfx.Frame`. | `host.NextFrame.Quit` |
 | `Frame` | What `each` is given: `number` (from 0), `size`, `input`, `seen`. | `frame.number` |
 | `Next` | What `each` says: `.Show(scene)`, `.ShowAndKeep(scene)`, `.Quit`. | `host.Next.Quit` |
 | `Seen` | After `.ShowAndKeep`, the next frame's `seen` holds what the window was given: `size`, `rgba`. | `gfx.png(seen.rgba, seen.size)` |
@@ -141,7 +142,7 @@ to the whole way it went, to the quarter dot.
 
 ## Not here
 
-Game meaning for keys, the 60 Hz tick, text, sound, more than one window or gamepad, gamepads off macOS.
+Game meaning for keys, the 60 Hz tick, text, mixing ([`sound`](../sound/README.md) does it), more than one window or gamepad, gamepads off macOS.
 **Not tried by a person yet:** a real pad in the hand, its rumble, the held pointer, and the menu: Command-Q, the Dock's Quit, a log-out,
 Hide and full screen. The reading of a pad is tested through Apple's own framework with a controller made in memory; a rumble's pattern is
 made by the system in a test and played on nothing. The menu is tested through AppKit with no window: a Command-Q made in memory goes

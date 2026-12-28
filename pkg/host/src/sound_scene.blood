@@ -1,0 +1,94 @@
+/// A scene to judge the mixer by: somebody walks round the listener in a stone room, twice. Half of the way lies behind a
+/// wall. The first time it is shut, and then it slides open. Each step of the second round is the same sound on the same
+/// spot as one of the first, so what is different between the two is the wall and nothing else.
+namespace host.sound_tool
+
+/// Steps in one round, and samples from one to the next: 0.8 m at 1.5 m a second.
+const STEPS: u64 = 24
+const STEP: u64 = 25000
+/// Metres from the listener.
+const ROUND: f32 = 3.0
+/// The wall stands across the room at this `z`, in front of the listener, who looks along -z.
+const WALL: f32 = -1.0
+/// How much of a sound a shut wall keeps back.
+const THICK: f32 = 0.85
+const TURN: f32 = 6.2831855
+
+/// A footstep, made from nothing: a stand-in for a recorded one. A heel's thud, the click of a hard sole, and the toe that
+/// follows it with a little sand.
+fn footstep(seed: u32) -> sound.Clip {
+    let r = sound.Rng.new(seed)
+    let n: u64 = 14400
+    let x: Vec<f32> = Vec.filled(n, 0.0f32)
+    let toe = r.range(0.07, 0.1)
+    let deep = r.range(85.0, 105.0)
+    let (low, high, turn): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..n {
+        let t = i.to_f32() / sound.SR
+        let noise = r.both()
+        // Noise between about 700 and 5000 Hz: what is left of it between two filters of one pole.
+        low += 0.088 * (noise - low)
+        high += 0.48 * (noise - high)
+        let sand = high - low
+        turn += (deep * std.f32.exp(-t * 9.0)) / sound.SR
+        let thud = std.f32.sin(turn * TURN) * std.f32.exp(-t * 38.0)
+        let click = sand * std.f32.exp(-t * 170.0)
+        let late = std.f32.max(t - toe, 0.0)
+        let slap = if t > toe { sand * (std.f32.exp(-late * 75.0) * 0.45 + std.f32.exp(-late * 22.0) * 0.08) } else { 0.0 }
+        x[i] = thud * 0.22 + click * 1.6 + slap * 1.5
+    }
+    let c = sound.Clip.mono("footstep $seed, made", x)
+    c.fade(0.0005, 0.03)
+    c.scale(0.8 / std.f32.max(c.peak(), 0.001))
+    c
+}
+
+/// How far the wall has slid open on each side of its middle, in metres, `t` seconds in.
+fn opened(t: f32) -> f32 { ((t - STEPS.to_f32() * STEP.to_f32() / sound.SR + 0.3) * 2.5).clamp(0.0, 4.0) }
+/// What the wall keeps back of what goes from `a` to `b`.
+fn kept_back(a: sound.Vec3, b: sound.Vec3, open: f32) -> f32 {
+    if (a.z - WALL) * (b.z - WALL) >= 0.0 { return 0.0 }
+    let x = a.x + (b.x - a.x) * ((WALL - a.z) / (b.z - a.z))
+    if x.abs() < open { 0.0 } else { THICK }
+}
+/// Where the walker's foot comes down for a step: they start behind the listener and go round by the right.
+fn footfall(step: u64) -> sound.Vec3 {
+    let turn = step.to_f32() / STEPS.to_f32() * TURN
+    sound.Vec3.new(std.f32.sin(turn) * ROUND, 0.05, std.f32.cos(turn) * ROUND)
+}
+/// Whether a step comes down on the far side of the wall.
+fn is_behind(step: u64) -> bool { footfall(step).z < WALL }
+
+/// The whole scene as a sound.
+fn walk_round() -> sound.Clip {
+    let m = sound.Mixer.new()
+    m.outside = sound.Room { size: sound.Vec3.new(10.0, 4.0, 10.0), walls: .Stone, floor: .Stone, soft: 0.12 }
+    m.listener = sound.Listener { pos: sound.Vec3.new(0.0, 1.65, 0.0) }
+    let steps = [m.add(footstep(i.to_u32() + 1)) for i in 0..5u64]
+    for i in 0..STEPS * 2 {
+        let turn = i % STEPS
+        let _ = m.play(steps[turn % 5], sound.Play { at: (i + 1) * STEP, gain: 2.0 + 0.2 * (turn % 2).to_f32(), place: .Some(sound.Place { pos: footfall(turn) }) })
+    }
+    // The wall is asked about sixty times a second, as a game's tick would.
+    let ticks = ((STEPS * 2 + 4) * STEP) / 800
+    let all: Vec<f32> = Vec.filled(ticks * 1600, 0.0f32)
+    let part: Vec<f32> = Vec.filled(1600, 0.0f32)
+    for t in 0..ticks {
+        let open = opened(t.to_f32() / 60.0)
+        m.occlude { a, b => kept_back(a, b, open) }
+        m.render(mut part)
+        for i in 0..1600u64 { all[t * 1600 + i] = part[i] }
+    }
+    let c = sound.Clip.from_interleaved("footsteps round the listener, a wall that opens", all)
+    c.origin = sound.Origin { source: "made by pkg/host/src/sound_scene.blood" }
+    c
+}
+
+/// How loud a stretch of a clip is, both ears together, in decibels.
+fn level(c: sound.Clip, from_: u64, n: u64) -> f32 {
+    let sum: f64 = 0.0
+    for i in from_..std.num.min(from_ + n, c.frames()) { sum += c.l[i].to_f64() * c.l[i].to_f64() + c.r[i].to_f64() * c.r[i].to_f64() }
+    sound.to_db(std.f64.sqrt(sum / (n.to_f64() * 2.0)).to_f32())
+}
+/// The first 80 ms of a step: more the step itself than the room.
+fn step_level(c: sound.Clip, step: u64) -> f32 { level(c, (step + 1) * STEP, 3840) }

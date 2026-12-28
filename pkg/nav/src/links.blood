@@ -1,0 +1,211 @@
+/// The ways out of each piece: to the one beside it, over a tile's border, by a jump or a drop that a walker can do, and those a
+/// level gives.
+namespace nav
+
+/// Upward speed and seconds in the air for a jump that ends `dy` higher and rises `hop` above its higher end.
+priv fn ballistic(gravity: f32, dy: f32, hop: f32) -> (f32, f32) {
+    let up = most(dy, 0.0) + hop
+    let v = core.maths.sqrt(2.0 * gravity * up)
+    (v, (v + core.maths.sqrt(2.0 * gravity * (up - dy))) / gravity)
+}
+/// Where a jumper is `s` (0 to 1) of the way through.
+priv fn arc(gravity: f32, a: phys.Vec3, b: phys.Vec3, hop: f32, s: f32) -> phys.Vec3 {
+    let (v, time) = ballistic(gravity, b.y - a.y, hop)
+    let t = time * s
+    v3(a.x + (b.x - a.x) * s, a.y + v * t - 0.5 * gravity * t * t, a.z + (b.z - a.z) * s)
+}
+
+priv fn close_to(p: f32, q: f32, eps: f32) -> bool { size(p - q) <= eps }
+
+priv struct Draft { poly: u64, l: Link }
+/// A side of a neighbour tile's piece that lies on the shared border: from `lo` to `hi` along it.
+@derive(Copy)
+priv struct Border { lo: f32, hi: f32, poly: u32, a: phys.Vec3, b: phys.Vec3 }
+
+/// Finds every way out of the pieces of tile `t`.
+priv fn join_tile(m: Mesh, shapes: Shapes, t: u64) -> Joins {
+    let out: Vec<Draft> = []
+    let (tx, tz) = m.home(t)
+    let (x0, z0) = (m.grid.ox + tx.to_f32() * m.grid.side, m.grid.oz + tz.to_f32() * m.grid.side)
+    let eps = m.how.cell * 0.05
+    let across: Vec<Vec<Border>> = []
+    for s in 0..4u64 {
+        let list: Vec<Border> = []
+        let (ax, az) = (tx + side_x(s), tz + side_z(s))
+        if m.tiles[t].poly.len() > 0 && m.grid.has(ax, az) {
+            let o = m.slot(ax, az)
+            for p in 0..m.tiles[o].poly.len() {
+                let q = m.tiles[o].poly[p]
+                for k in 0..q.n.to_u64() {
+                    let (a, b) = m.side_ends(make_ref(o, p), k)
+                    if border_side(a, b, x0, z0, m.grid.side, eps) != s { continue }
+                    let (u, v) = if s % 2 == 0 { (a.z, b.z) } else { (a.x, b.x) }
+                    list.push(Border { lo: least(u, v), hi: most(u, v), poly: p.to_u32(), a, b })
+                }
+            }
+        }
+        across.push(list)
+    }
+    let wall: Vec<u8> = Vec.filled(m.tiles[t].poly.len(), 0u8)
+    let barred = [z for z in shapes.zones if z.area == BLOCKED]
+    for p in 0..m.tiles[t].poly.len() {
+        let q = m.tiles[t].poly[p]
+        for k in 0..q.n.to_u64() {
+            let (a, b) = m.side_ends(make_ref(t, p), k)
+            if q.beside[k] != NONE16 {
+                out.push(Draft { poly: p, l: walk_link(make_ref(t, q.beside[k].to_u64()), a, b) })
+                continue
+            }
+            let s = border_side(a, b, x0, z0, m.grid.side, eps)
+            let met = false
+            if s < 4 {
+                let (u, v) = if s % 2 == 0 { (a.z, b.z) } else { (a.x, b.x) }
+                let o = m.slot(tx + side_x(s), tz + side_z(s))
+                for e in across[s] {
+                    let (lo, hi) = (most(e.lo, least(u, v)), least(e.hi, most(u, v)))
+                    if hi - lo < m.how.cell * 0.5 { continue }
+                    let (f, g) = ((lo - u) / (v - u), (hi - u) / (v - u))
+                    let (c, d) = (mix(a, b, least(f, g)), mix(a, b, most(f, g)))
+                    let mid = mix(c, d, 0.5)
+                    let (eu, ev) = if s % 2 == 0 { (e.a.z, e.b.z) } else { (e.a.x, e.b.x) }
+                    let other = mix(e.a, e.b, ((lo + hi) * 0.5 - eu) / (ev - eu))
+                    // Both sides are looked up in the ground itself: long sides float over hills.
+                    let (hx, hz) = (side_x(s).to_f32() * m.how.cell * 0.5, side_z(s).to_f32() * m.how.cell * 0.5)
+                    let (y0, y1) = (m.top(mid.x - hx, mid.z - hz, mid.y), m.top(mid.x + hx, mid.z + hz, other.y))
+                    if size(y0 - y1) > m.how.walker.step + 0.02 { continue }
+                    out.push(Draft { poly: p, l: walk_link(make_ref(o, e.poly.to_u64()), c, d) })
+                    met = true
+                }
+            }
+            if met { continue }
+            wall[p] |= 1u8 << k.to_u8()
+            leaps(m, t, p, a, b, barred, mut out)
+        }
+    }
+    for a in shapes.given {
+        for back in [false, true] {
+            if back && !a.both_ways { continue }
+            let (from, to) = if back { (a.to, a.from) } else { (a.from, a.to) }
+            if from.x < x0 - 2.0 || from.z < z0 - 2.0 || from.x > x0 + m.grid.side + 2.0 || from.z > z0 + m.grid.side + 2.0 { continue }
+            let (f, g) = (m.nearest(from, 2.0, Filter {}), m.nearest(to, 2.0, Filter {}))
+            if !f.found() || !g.found() || tile_of(f.poly) != t { continue }
+            out.push(Draft { poly: poly_of(f.poly), l: Link { to: g.poly, kind: a.kind, a: f.pos, b: f.pos, c: g.pos, d: g.pos, cost: a.cost, hop: 0.3 } })
+        }
+    }
+    let j = sort_out(m.tiles[t].poly.len(), out)
+    j.wall = wall
+    j
+}
+priv fn walk_link(to: u32, a: phys.Vec3, b: phys.Vec3) -> Link { Link { to, kind: WALK_LINK, a, b, c: a, d: b } }
+/// The side of a tile that a piece side lies on, or 4.
+priv fn border_side(a: phys.Vec3, b: phys.Vec3, x0: f32, z0: f32, side: f32, eps: f32) -> u64 {
+    if close_to(a.x, x0 + side, eps) && close_to(b.x, x0 + side, eps) { 0 } else if close_to(a.z, z0, eps) && close_to(b.z, z0, eps) { 1 } else if close_to(a.x, x0, eps) && close_to(b.x, x0, eps) { 2 } else if close_to(a.z, z0 + side, eps) && close_to(b.z, z0 + side, eps) { 3 } else { 4 }
+}
+
+/// A place a jump from a wall could land.
+@derive(Copy)
+priv struct Landing { at: Spot, hop: f32 }
+/// Tries jumps and drops outwards from one wall, and keeps each stretch that reaches the same piece as one wide link.
+priv fn leaps(m: Mesh, t: u64, p: u64, a: phys.Vec3, b: phys.Vec3, barred: [Zone], mut out: Vec<Draft>) {
+    let k = m.how.walker
+    if k.jump_far <= 0.0 && k.drop <= 0.0 { return }
+    let (dx, dz) = (b.x - a.x, b.z - a.z)
+    let len = core.maths.sqrt(dx * dx + dz * dz)
+    if len < m.how.cell * 1.5 { return }
+    let (nx, nz) = (-dz / len, dx / len)
+    let n = (len / most(k.radius, 0.4)).ceil().to_u32()
+    let open: Option<Link> = .None
+    for i in 0..n {
+        let p0 = mix(a, b, (i.to_f32() + 0.5) / n.to_f32())
+        let from = v3(p0.x, m.height(p0.x - nx * 0.05, p0.z - nz * 0.05, p0.y), p0.z)
+        let hit = land(m, from, nx, nz, barred)
+        let joined = false
+        if open is .Some(l) {
+            if hit is .Some(h) && h.at.poly == l.to && size(h.at.pos.y - l.d.y) <= k.step && size(far(h.at.pos, from) - far(l.b, l.d)) < 0.5 {
+                open = .Some(Link { b: from, d: h.at.pos, hop: most(l.hop, h.hop), ..l })
+                joined = true
+            } else {
+                out.push(Draft { poly: p, l })
+                open = .None
+            }
+        }
+        if !joined && hit is .Some(h) {
+            let dy = h.at.pos.y - from.y
+            let gone = flat(h.at.pos, from)
+            let kind = if dy < -k.step && gone < k.radius * 2.0 + 0.8 { DROP } else { JUMP }
+            open = .Some(Link { to: h.at.poly, kind, a: from, b: from, c: h.at.pos, d: h.at.pos, cost: 1.0 + size(dy), hop: h.hop })
+        }
+    }
+    if open is .Some(l) { out.push(Draft { poly: p, l }) }
+}
+priv fn land(m: Mesh, from: phys.Vec3, nx: f32, nz: f32, barred: [Zone]) -> Option<Landing> {
+    let k = m.how.walker
+    let step = m.how.cell
+    let d = step
+    while d <= most(k.jump_far, k.radius * 2.0 + 0.6) {
+        let (x, z) = (from.x + nx * d, from.z + nz * d)
+        d += step
+        for b in barred { if b.covers(x, z) && size(from.y - b.middle.y) <= b.half.y + 1.0 { return .None } }
+        // Something solid at chest height ends the search.
+        if !m.open_between(x, z, from.y + k.jump_up + 0.3, from.y + k.height + 0.2) { return .None }
+        let s = m.poly_under(x, z, from.y - k.drop, from.y + k.jump_up, from.y)
+        if !s.found() { continue }
+        let low = s.pos.y < from.y - k.step
+        if !low && d - step > k.jump_far { continue }
+        let rise = most(s.pos.y - from.y, 0.0)
+        if k.run > 0.0 && !low && d - step > k.leap(rise) { continue }
+        for low_arc in [0.25f32, 0.6f32, 1.0f32] {
+            // The lowest arc is made lower still for a ledge as high as it can jump.
+            let hop = if low_arc == 0.25 { least(low_arc, most(k.jump_up + k.hop - rise, 0.05)) } else { low_arc }
+            if low_arc > 0.25 && rise + hop > k.jump_up + k.hop { break }
+            if arc_clear(m, from, s.pos, hop, nx, nz) { return .Some(Landing { at: s, hop }) }
+        }
+    }
+    .None
+}
+priv fn arc_clear(m: Mesh, a: phys.Vec3, b: phys.Vec3, hop: f32, nx: f32, nz: f32) -> bool {
+    let k = m.how.walker
+    let gone = flat(a, b)
+    let n = (gone / m.how.cell).ceil().to_u32() * 2
+    let w = k.radius * 0.6
+    let last = a.y
+    for i in 1..n {
+        let q = arc(k.gravity, a, b, hop, i.to_f32() / n.to_f32())
+        // The body sweeps from the last height to this one.
+        let (lo, hi) = (least(q.y, last) + 0.03, most(q.y, last) + k.height * 0.9)
+        last = q.y
+        for s in [0.0f32, w, -w] { if !m.open_between(q.x - nz * s, q.z + nx * s, lo, hi) { return false } }
+    }
+    true
+}
+/// The piece that contains a point on the map with its ground between two heights, nearest to `y`.
+fn Mesh.poly_under(m: Mesh, x: f32, z: f32, lo: f32, hi: f32, y: f32) -> Spot {
+    let best = Spot {}
+    let miss = FAR
+    let .Some(k) = m.tile_at(x, z) else { return best }
+    for i in 0..m.tiles[k].poly.len() {
+        let q = m.tiles[k].poly[i]
+        if x < q.lo.x || x > q.hi.x || z < q.lo.z || z > q.hi.z || q.lo.y - 1.0 > hi || q.hi.y + 1.0 < lo { continue }
+        let (d, _, _) = m.tiles[k].closest(q, x, z)
+        if d > 0.0 { continue }
+        let h = m.top(x, z, m.tiles[k].flat_height(q, x, z))
+        if h >= lo && h <= hi && size(h - y) < miss {
+            miss = size(h - y)
+            best = Spot { poly: make_ref(k, i), pos: v3(x, h, z) }
+        }
+    }
+    best
+}
+/// Puts the links in the order of their pieces.
+priv fn sort_out(pieces: u64, drafts: [Draft]) -> Joins {
+    let j = Joins { first: Vec.filled(pieces + 1, 0u32) }
+    for d in drafts { j.first[d.poly + 1] += 1 }
+    for p in 0..pieces { j.first[p + 1] += j.first[p] }
+    let at = j.first.clone()
+    if drafts.len > 0 { j.link = Vec.filled(drafts.len, drafts[0].l) }
+    for d in drafts {
+        j.link[at[d.poly].to_u64()] = d.l
+        at[d.poly] += 1
+    }
+    j
+}

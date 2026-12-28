@@ -1,0 +1,206 @@
+/// From a way to a walker's legs. `steer` says which way to go now and how hard, as a stick would; the walker in the simulation
+/// owns the place, and goes there or is held up. Nothing is remembered here but how far along the `Way` it has come.
+namespace nav
+
+/// Who goes, as the world has it now.
+@derive(Copy, Eq, Show)
+pub struct Me {
+    /// Its feet.
+    pub pos: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub vel: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub radius: f32 = 0.4
+    /// How fast it means to go, in metres per second: `Wish.push` is a part of this. One who strolls says so here, for whom it has to
+    /// go round depends on it.
+    pub speed: f32 = 5.0
+    pub on_ground: bool = true
+}
+/// Somebody or something near, that is not in the mesh: another walker, or a crate that can be pushed.
+@derive(Copy, Eq, Show)
+pub struct Near {
+    /// Its feet, or its underside.
+    pub pos: phys.Vec3
+    pub vel: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub radius: f32 = 0.4
+    /// How much of giving way is left to `Me`: a half for one who gives way too, 1 for one who does not, and for a crate.
+    pub share: f32 = 0.5
+}
+/// What a walker is to do in this tick: the same as a stick and a button say.
+@derive(Copy, Eq, Show)
+pub struct Wish {
+    /// Which way, on the map: a unit direction, or zero to stand.
+    pub dir: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// How far the stick is pushed, from 0 to 1.
+    pub push: f32 = 0.0
+    /// It stands where a link leaves the ground, and this is the link's kind; `WALK_LINK` if not. For a `JUMP` press the button. A
+    /// `DROP` needs nothing. A ladder or a level's own link is the game's to carry it over.
+    pub leave: u8 = WALK_LINK
+    /// It is at the end of the way.
+    pub there: bool = false
+    /// It cannot see the next corner any more, or is not on the mesh, or the way was cut and ends here: ask for a new way.
+    pub lost: bool = false
+}
+/// The direction as the angle that a walker's `facing` is, in radians from +z. 0 if it is to stand.
+pub fn Wish.yaw(w: Wish) -> f32 { core.maths.atan2(w.dir.x, w.dir.z) }
+
+/// How near to the end of its way a walker is there.
+pub const THERE: f32 = 0.15
+/// How near to a corner it goes on though it does not see the next one yet.
+priv const ROUND: f32 = 0.12
+/// How near to where a jump begins it takes off.
+priv const TAKE_OFF: f32 = 0.2
+/// It slows down towards the end so that it is this many of its own seconds away.
+priv const EASE: f32 = 0.2
+/// How many seconds ahead it looks for others.
+priv const HORIZON: f32 = 1.5
+/// Of those near, so many are heeded: the nearest.
+priv const HEEDED: u64 = 8
+priv const LINES: u64 = 14
+
+/// Whether one walks straight from `on` to `to` along the ground, and comes out on its storey.
+fn Mesh.sees(m: Mesh, on: Spot, to: phys.Vec3, f: Filter) -> bool {
+    let s = m.ray(on, to, f)
+    s.t >= 1.0 && s.at.found() && size(s.at.pos.y - to.y) <= 1.0
+}
+
+/// What `me` is to do to follow `way`, going round who is `near`. Moves `way.at` on when a corner is done with. The filter is the
+/// one the way was asked with. `near` may be all of a level's walkers,
+/// `me` among them: whoever stands exactly where `me` does is `me`, and the far ones and those on other storeys are left out.
+pub fn Mesh.steer(m: Mesh, mut way: Way, me: Me, near: [Near], f: Filter) -> Wish {
+    if way.count == 0 { return Wish { lost: true } }
+    let last = way.count - 1
+    // Over a gap there is no mesh: it holds on to where it will land.
+    if !me.on_ground { return towards(me, way.turns[way.at.to_u64()].pos, 1.0) }
+    let on = m.nearest(me.pos, 1.0, f)
+    let wish = Wish { lost: !on.found() }
+    while way.at < last {
+        let t = way.turns[way.at.to_u64()]
+        if t.kind != WALK_LINK {
+            if flat(me.pos, t.pos) > TAKE_OFF { break }
+            wish.leave = t.kind
+            way.at += 1
+            break
+        }
+        let next = way.turns[(way.at + 1).to_u64()].pos
+        if !(on.found() && m.sees(on, next, f)) && flat(me.pos, t.pos) > ROUND { break }
+        way.at += 1
+    }
+    let to = way.turns[way.at.to_u64()]
+    let gap = flat(me.pos, to.pos)
+    if way.at == last && gap <= THERE && size(me.pos.y - to.pos.y) <= 1.0 {
+        return Wish { there: !way.cut, lost: way.cut, ..wish }
+    }
+    // Pushed back round a corner that it had passed: the way does not hold any more. Landings are not seen from where a leap begins.
+    let leaping = way.at > 0 && way.turns[(way.at - 1).to_u64()].kind != WALK_LINK
+    if on.found() && !leaping && gap > ROUND && !m.sees(on, mix(to.pos, on.pos, least(0.05 / most(gap, 0.05), 1.0)), f) { wish.lost = true }
+    let push = if way.at == last && !way.cut { within(gap / (me.speed * EASE), 0.15, 1.0) } else { 1.0 }
+    let go = towards(me, to.pos, push)
+    let round = m.avoid(on, me, near, m.past_the_still(on, me, near, go, gap, f), go.push)
+    Wish { leave: wish.leave, lost: wish.lost, ..round }
+}
+priv fn towards(me: Me, to: phys.Vec3, push: f32) -> Wish {
+    let gap = flat(me.pos, to)
+    if gap < 0.001 { return Wish {} }
+    Wish { dir: v3((to.x - me.pos.x) / gap, 0.0, (to.z - me.pos.z) / gap), push: push }
+}
+/// Slower than this, in metres per second, somebody stands.
+priv const STILL_SPEED: f32 = 0.3
+/// How much room it leaves beside what it goes round.
+priv const BESIDE: f32 = 0.08
+/// `go`, turned to pass beside what stands in the way before `gap` metres. `avoid` alone would slow down before a crate that is dead ahead
+/// and stand there for good, for no velocity a little to the side is better than none. It passes on the side that is nearer, on
+/// the right of two as near, and on the other if there is no ground on the first.
+fn Mesh.past_the_still(m: Mesh, on: Spot, me: Me, near: [Near], go: Wish, gap: f32, f: Filter) -> phys.Vec3 {
+    let dir = go.dir
+    let hand: f32 = 0.0
+    // Past one it may head for the next: a stack has more than one crate.
+    for _ in 0..4 {
+        let (first, best) = (near.len, FAR)
+        for k in 0..near.len {
+            let (px, pz) = (near[k].pos.x - me.pos.x, near[k].pos.z - me.pos.z)
+            let (d2, r) = (px * px + pz * pz, me.radius + near[k].radius + BESIDE)
+            let along = px * dir.x + pz * dir.z
+            if !(along > 0.0) || d2 >= best || size(near[k].pos.y - me.pos.y) > m.how.walker.height { continue }
+            if near[k].vel.x * near[k].vel.x + near[k].vel.z * near[k].vel.z > STILL_SPEED * STILL_SPEED { continue }
+            // Beside the line by its own width, or beyond where the line ends. A little less counts, or its own edge would turn it again.
+            if size(px * dir.z - pz * dir.x) >= r - 0.01 || along - r >= least(gap, me.speed * HORIZON) { continue }
+            first = k
+            best = d2
+        }
+        if first == near.len { return dir }
+        let (px, pz) = (near[first].pos.x - me.pos.x, near[first].pos.z - me.pos.z)
+        let (d, r) = (most(core.maths.sqrt(best), 0.001), me.radius + near[first].radius + BESIDE)
+        // To its left if it lies to the right of the line.
+        if hand == 0.0 { hand = if px * dir.z - pz * dir.x < 0.0 { 1.0 } else { -1.0 } }
+        let leg = core.maths.sqrt(most(d * d - r * r, 0.0))
+        let (c, s) = (leg / d, least(r / d, 1.0) * hand)
+        let turn = v3((px * c + pz * s) / d, 0.0, (pz * c - px * s) / d)
+        let other = v3((px * c - pz * s) / d, 0.0, (pz * c + px * s) / d)
+        let reach = most(leg, 0.3)
+        if on.found() && m.ray(on, v3(me.pos.x + turn.x * reach, 0.0, me.pos.z + turn.z * reach), f).t < 0.95
+            && m.ray(on, v3(me.pos.x + other.x * reach, 0.0, me.pos.z + other.z * reach), f).t >= 0.95 {
+            turn = other
+            hand = -hand
+        }
+        dir = turn
+    }
+    dir
+}
+/// The wish nearest to `dir` that meets nobody in the next moments, and does not leave the mesh to do so.
+fn Mesh.avoid(m: Mesh, on: Spot, me: Me, near: [Near], dir: phys.Vec3, push: f32) -> Wish {
+    // The nearest few, nearest first; of two as near the one given first.
+    let (who, far_off, count): ([u64; 8], [f32; 8], u64) = ([0; 8], [0.0; 8], 0)
+    for k in 0..near.len {
+        let o = near[k]
+        let d = flat(o.pos, me.pos)
+        if d - o.radius - me.radius > me.speed * HORIZON || size(o.pos.y - me.pos.y) > m.how.walker.height || !(d > 0.0) { continue }
+        let i = count
+        if count == HEEDED {
+            if d >= far_off[HEEDED - 1] { continue }
+            i = HEEDED - 1
+        } else { count += 1 }
+        while i > 0 && far_off[i - 1] > d {
+            far_off[i] = far_off[i - 1]
+            who[i] = who[i - 1]
+            i -= 1
+        }
+        far_off[i] = d
+        who[i] = k
+    }
+    if count == 0 { return Wish { dir: dir, push: push } }
+    let lines: [Line; 14] = [Line { x: 0.0, z: 0.0, dx: 1.0, dz: 0.0 }; 14]
+    let tmp = lines
+    let n: u64 = 0
+    if on.found() {
+        let q = m.tiles[tile_of(on.poly)].poly[poly_of(on.poly)]
+        let wall = m.joins[tile_of(on.poly)].wall[poly_of(on.poly)]
+        for k in 0..q.n.to_u64() {
+            if (wall >> k.to_u8()) & 1 == 0 { continue }
+            let (u, v) = m.side_ends(on.poly, k)
+            // From the nearest place of the wall itself: past its end it does not hold up who walks through the opening beside it.
+            let to = nearest_on(on.pos, u, v)
+            let l = most(flat(u, v), 0.000001)
+            let gap = flat(on.pos, to)
+            let beyond = gap > 0.01 && ((on.pos.x - u.x) * (v.z - u.z) - (on.pos.z - u.z) * (v.x - u.x)) / l < gap * 0.999
+            let (nx, nz) = if beyond { ((on.pos.x - to.x) / gap, (on.pos.z - to.z) / gap) } else { ((v.z - u.z) / l, (u.x - v.x) / l) }
+            let d = most((on.pos.x - to.x) * nx + (on.pos.z - to.z) * nz, 0.0) / 0.25
+            if d > me.speed { continue }
+            lines[n] = Line { x: -nx * d, z: -nz * d, dx: nz, dz: -nx }
+            n += 1
+        }
+    }
+    let hard = n
+    for i in 0..count {
+        let o = near[who[i]]
+        lines[n] = give_way(me.vel.x, me.vel.z, o.pos.x - me.pos.x, o.pos.z - me.pos.z, me.vel.x - o.vel.x, me.vel.z - o.vel.z, me.radius + o.radius, HORIZON, o.share)
+        n += 1
+    }
+    let (held, x, z) = best_velocity(lines, n, me.speed, dir.x * push * me.speed, dir.z * push * me.speed, false)
+    if held < n {
+        let (a, b) = least_bad(lines, n, hard, held, me.speed, x, z, mut tmp)
+        x = a
+        z = b
+    }
+    let speed = core.maths.sqrt(x * x + z * z)
+    if speed < 0.001 * me.speed { return Wish {} }
+    Wish { dir: v3(x / speed, 0.0, z / speed), push: least(speed / me.speed, 1.0) }
+}

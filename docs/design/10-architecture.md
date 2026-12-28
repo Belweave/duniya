@@ -267,8 +267,11 @@ symbols (Keiren 2025).
 | `live` | The host's side of hot swap: assemble and build an image, load, rehearse, swap, keep or carry state | `Fs`, `Process`, the loader through FFI |
 | `anim` | Clips, motion matching, feet held to the ground | none |
 | `camera` | The camera behind a walker, and the way round walls | none |
+| `nav` | Where a walker can stand, ways over it, and a wish to follow one (chapter 15, section 2) | threads, for the bake alone |
+| `mind` | Sight, hearing, suspicion, memory, behaviour trees, and one hunter | none |
 | `gfx` | The simple picture for `look`, and the deferred frame: passes, lights, shadows, fog, MetalFX | the GPU, through bgpu and Metal |
 | `host` | Window and input, the gamepad too | OS through FFI |
+| `text` | Subtitles, prompt and pause menu as plain items, the letters' atlas, and the judge of what can be read | none; its tests draw with bgpu |
 | `sense` | What a look reports: what is seen, what is hidden and behind what | the GPU |
 | `play` | A session: the game image joined to the real world, swap, rewind | the loader, `Fs`, `Process` |
 | `walk` | The grey test room with a window, and the figure in it | window |

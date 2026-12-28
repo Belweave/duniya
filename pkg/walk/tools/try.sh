@@ -28,7 +28,7 @@ toolchain=$(sed -n 's/^ *toolchain: *"\([^"]*\)".*/\1/p' workspace.blood)
 walk() { "$out/walk" "root=$root" "out=$out" "scratch=$scratch" "toolchain=$toolchain" "$@" 2>&1; }
 red=""
 tour() {
-    walk "script=pkg/walk/tapes/$1.pad" "name=$1" "shots=$2" > "$out/$1.txt" && walk "play=$out/$1.tape" "name=again" > "$out/$1-again.txt" || red="$red $1"
+    walk "script=pkg/walk/tapes/$1.pad" "name=$1" frame=small "shots=$2" > "$out/$1.txt" && walk "play=$out/$1.tape" "name=again" > "$out/$1-again.txt" || red="$red $1"
     # A look moves the eye by the turn (0.1 m at most, two looks a tick), the walk and 0.125 m; a cut only where crates come between.
     awk -v most=$([ "$1" = corner ] && echo 1 || echo 0) '/^camera /{ for (i = 2; i <= NF; i++) { split($i, a, "="); v[a[1]] = a[2] } ok = v["in_wall"] == 0 && v["jumps"] <= most && v["furthest_between_looks_mm"] <= 275 } END { exit !ok }' "$out/$1.txt" || red="$red $1-camera"
     grep -q "^replay ticks_that_differ=0 of [1-9]" "$out/$1-again.txt" || red="$red $1-again"
@@ -43,11 +43,11 @@ look() {
     python3 -I pkg/walk/tools/measure.py "$out/$n.fig" > "$out/$n-feet.txt"; head -1 "$out/$n-feet.txt"
     awk -v most="${1:-1}" 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "mean" && $(i - 1) == "slide") { exit !($(i + 1) < most) } exit 1 }' "$out/$n-feet.txt" || red="$red $n-slides"
 }
-tour tour 30,60,98,150,268,318
-tour pool 218,300,330,396
-tour stairs 184,240,290,340,400,450
-tour low 288,316,360,446,506,600,760
-tour corner 230,290,320,350,530,660
+tour tour 30,82,128,218,423,473
+tour pool 376,497,548,662
+tour stairs 269,345,431,517,620,707
+tour low 497,525,600,747,807,973,1174
+tour corner 293,353,383,413,593,764
 
 if [ -f "$out/clips.anim" ]; then
     walk script=pkg/walk/tapes/tour.pad name=bare body=capsule > "$out/bare.txt" || red="$red bare"
@@ -75,9 +75,9 @@ rm -rf "$scratch/edit" "$out/edit.tape" "$out/edit.log" "$out/edit.txt"; mkdir -
 walk "live=pkg/walk/tapes/round.pad" "game=$scratch/edit" name=edit > "$out/edit.txt" &
 pid=$!
 until grep -q '^tick 18[0-9] ' "$out/edit.txt" 2>/dev/null || ! kill -0 $pid 2>/dev/null; do sleep 0.1; done
-sed 's/^pub const WALK: f32 = 2.6/pub const WALK: f32 = 1.3/' "$scratch/edit/game.blood" > "$scratch/edit.new" && mv "$scratch/edit.new" "$scratch/edit/game.blood"
+sed 's/^pub const WALK: f32 = 1.5/pub const WALK: f32 = 0.8/' "$scratch/edit/game.blood" > "$scratch/edit.new" && mv "$scratch/edit.new" "$scratch/edit/game.blood"
 until grep -q 'tick [0-9]* .*kept' "$out/edit.txt" || ! kill -0 $pid 2>/dev/null; do sleep 0.1; done
-sed 's/^pub const WALK: f32 = 1.3/pub const WALK: f32 = oops/' "$scratch/edit/game.blood" > "$scratch/edit.new" && mv "$scratch/edit.new" "$scratch/edit/game.blood"
+sed 's/^pub const WALK: f32 = 0.8/pub const WALK: f32 = oops/' "$scratch/edit/game.blood" > "$scratch/edit.new" && mv "$scratch/edit.new" "$scratch/edit/game.blood"
 wait $pid || red="$red edit"
 walk "play=$out/edit.tape" "game=$scratch/edit" name=again > "$out/edit-again.txt" || red="$red edit-again"
 cut -c1-420 "$out/edit.txt" | sed 's/^/edit: /'
@@ -85,6 +85,6 @@ grep -E "^(replay|DIFF)" "$out/edit-again.txt" | sed 's/^/edit played again: /'
 grep -q "^replay ticks_that_differ=0 of [1-9]" "$out/edit-again.txt" || red="$red edit-again"
 grep -q "^NOT TAKEN" "$out/edit.txt" || red="$red broken-edit-not-refused"
 first=$(sed -n 's/^tick 18[0-9] speed=//p' "$out/edit.txt"); last=$(sed -n 's/^tick [0-9]* speed=//p' "$out/edit.txt" | tail -1)
-awk -v a="$first" -v b="$last" 'BEGIN { exit !(a > 2.4 && b < 1.4 && b > 1.1) }' || red="$red speed($first,$last)"
+awk -v a="$first" -v b="$last" 'BEGIN { exit !(a > 1.4 && b < 0.9 && b > 0.7) }' || red="$red speed($first,$last)"
 if [ -n "$red" ]; then echo "RED: did not hold:$red"; exit 1; fi
 echo "GREEN: tours, tapes and the edit held; speed $first m/s before the edit, $last after"

@@ -1,0 +1,334 @@
+namespace glb
+
+/// The extensions that are read. Of any other that a file uses there is a warning; a file that cannot do without one is refused.
+pub const READ: [str; 11] = [
+    "KHR_materials_clearcoat", "KHR_materials_transmission", "KHR_materials_diffuse_transmission", "KHR_materials_sheen", "KHR_materials_ior",
+    "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_texture_transform", "KHR_mesh_quantization", "KHR_lights_punctual", "EXT_texture_webp",
+]
+
+/// Reads a GLB. Any bytes are safe: what cannot be read is a `Refusal`, never a trap, and no more memory is asked for than
+/// `limits.max_bytes`.
+///
+/// Each part of a glTF mesh becomes one `Mesh`. Where a picture is moved, turned or scaled on a surface, that is worked into
+/// `uv` or `uv2`. Curves become straight lines, small whole numbers floats, strips and fans triangles. Nothing else is changed
+/// without a warning.
+pub fn read(bytes: [u8], limits: Limits) -> Brought fails { Refusal } {
+    let p = split(bytes)?
+    let json = bytes[p.json.0..p.json.1]
+    let r = Reader { root: std.json.Value.Null, left: limits.max_bytes, least: limits.max_bytes }
+    charge(mut r, json_cost(json), At {})?
+    r.root = parse(json)?
+    let version = if r.root.get_view("asset") is .Some(a) { text(a, "version") } else { "" }
+    if !version.starts_with("2.") { fail no("wrong_version", "/asset/version", "this is glTF version \"${short(version)}\"", "export it again as glTF 2.0") }
+    survey(mut r)?
+    if p.odd { warn(mut r, "byte 8", "the file holds more than the JSON and the one buffer of a GLB; the rest was not read") }
+    load_buffers(mut r, bytes[p.bin.0..p.bin.1])?
+    let m = Model { name: scene_name(r.root) }
+    read_materials(mut r, mut m)?
+    let prims = read_meshes(mut r, mut m)?
+    let map = read_nodes(mut r, mut m, prims)?
+    read_skins(mut r, mut m, map)?
+    read_clips(mut r, mut m, map, std.f32.clamp(limits.key_rate, 1.0, 240.0))?
+    let lights = read_lights(mut r, m, map)?
+    if count(r.root, "cameras") > 0 { warn(mut r, "/cameras", "cameras are not read") }
+    // Nothing above lets such a mesh through. If it ever does, this is a refusal and not a fault for whoever draws it.
+    for g in m.meshes { if g.problem() is .Some(why) { fail no("does_not_fit", "/meshes", "mesh \"${short(g.name)}\": $why", AGAIN) } }
+    Brought { model: move m, warnings: move r.warnings, warnings_left_out: r.warnings_left_out, lights, charged: limits.max_bytes - r.least, asked: r.asked }
+}
+priv fn scene_name(root: std.json.Value) -> str {
+    let i = if root.get_view("scene") is .Some(s) { whole_of(s) ?? 0 } else { 0 }
+    if item(root, "scenes", i) is .Some(s) { text(s, "name") } else { "" }
+}
+
+/// An extension's name, how many places use it, and the first of them.
+priv struct Seen { name: str, places: u64, first: str }
+/// Looks at everything in the file once: which extensions are used and where, and that no object is too wide to be looked through.
+priv fn survey(mut r: Reader) fails { Refusal } {
+    let seen: Vec<Seen> = []
+    let more: u64 = 0
+    if r.root is std.json.Value.Object { keys, values } {
+        if keys.len() > MAX_NAMES { fail wide("", keys.len()) }
+        for k in 0..keys.len() {
+            if keys[k] == "extras" { continue }
+            if keys[k] == "extensions" { note_extensions(values[k], "", 0, false, mut seen, mut more)?; continue }
+            if values[k] is std.json.Value.List { items } { for i in 0..items.len() { look_into(items[i], keys[k], i, true, mut seen, mut more)? } } else { look_into(values[k], keys[k], 0, false, mut seen, mut more)? }
+        }
+    }
+    let required: Vec<str> = []
+    for (key, must) in [("extensionsRequired", true), ("extensionsUsed", false)] {
+        for i in 0..count(r.root, key) {
+            let name = if item(r.root, key, i) is .Some(e) && e.as_str_view() is .Some(s) { s.to_owned() } else { "" }
+            if must && !listed(READ, name) {
+                if name.contains("draco") || name.contains("meshopt") || name.contains("mesh_compression") { fail no("compressed", "/$key/$i", "the file is packed with ${short(name)}, which is not unpacked here", "export it again with mesh compression off") }
+                fail no("extension_not_read", "/$key/$i", "the file cannot be shown without the extension ${short(name)}, which is not read here", "export it again without it${if name == "KHR_texture_basisu" { ", with PNG, JPEG or WebP pictures" } else { "" }}")
+            }
+            if !must && !listed(READ, name) { let _ = saw(mut seen, mut more, name, "/$key/$i", 0) }
+        }
+    }
+    for s in seen {
+        let used = if s.places == 0 { "the file says it uses it" } else if s.places == 1 { "it is used here" } else { "it is used in ${s.places} places, first here" }
+        warn(mut r, s.first, "the extension ${short(s.name)} is not read, and $used: ${lost(s.name)}")
+    }
+    r.warnings_left_out += more
+}
+priv fn wide(at: str, n: u64) -> Refusal { no("too_large", if at.is_empty() { "/" } else { at }, "an object with $n names in it, where at most $MAX_NAMES are looked through", AGAIN) }
+/// What is not there because an extension was not read.
+priv fn lost(name: str) -> str {
+    match name {
+        "KHR_materials_specular" => "how strongly, and in what colour, a surface shines is left out"
+        "KHR_materials_volume" => "glass has no thickness and no tint"
+        "KHR_materials_variants" => "only the first colouring is there"
+        "KHR_materials_pbrSpecularGlossiness" => "the material may come out plain and white"
+        "KHR_texture_basisu" => "a picture is there only where a PNG or a JPEG lies beside it"
+        "MSFT_lod" => "only the finest level of detail is read"
+        "EXT_mesh_gpu_instancing" => "one copy is there, not all"
+        "KHR_animation_pointer" => "what it moves stands still"
+        "KHR_draco_mesh_compression" | "EXT_meshopt_compression" | "KHR_meshopt_compression" => "the plain data beside it is read"
+        _ => "what it says is left out"
+    }
+}
+/// Counts one more use of `name`. Past 200 names only their number is kept.
+priv fn saw(mut seen: Vec<Seen>, mut more: u64, name: str, at: str, places: u64) {
+    for s in mut seen { if s.name == name { if s.places == 0 && places > 0 { s.first = at.clone() }; s.places += places; return } }
+    if seen.len() >= MAX_WARNINGS { more += 1; return }
+    seen.push(Seen { name: name.clone(), places, first: at.clone() })
+}
+priv fn note_extensions(v: std.json.Value, key: str, i: u64, in_list: bool, mut seen: Vec<Seen>, mut more: u64) fails { Refusal } {
+    let std.json.Value.Object { keys, values } = v else { return }
+    if keys.len() > MAX_NAMES { fail wide("/$key/$i", keys.len()) }
+    for k in 0..keys.len() {
+        if !listed(READ, keys[k]) { saw(mut seen, mut more, keys[k], if key.is_empty() { "/extensions" } else if in_list { "/$key/$i" } else { "/$key" }, 1) }
+        look_into(values[k], key, i, in_list, mut seen, mut more)?
+    }
+}
+priv fn look_into(v: std.json.Value, key: str, i: u64, in_list: bool, mut seen: Vec<Seen>, mut more: u64) fails { Refusal } {
+    match v {
+        .List { items } => { for q in 0..items.len() { look_into(items[q], key, i, in_list, mut seen, mut more)? } }
+        .Object { keys, values } => {
+            if keys.len() > MAX_NAMES { fail wide(if in_list { "/$key/$i" } else { "/$key" }, keys.len()) }
+            for k in 0..keys.len() {
+                if keys[k] == "extras" { continue }
+                if keys[k] == "extensions" { note_extensions(values[k], key, i, in_list, mut seen, mut more)? } else { look_into(values[k], key, i, in_list, mut seen, mut more)? }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn load_buffers(mut r: Reader, bin: [u8]) fails { Refusal } {
+    for i in 0..count(r.root, "buffers") {
+        let at = at_of(.Buffers, i)
+        let (long, want) = if item(r.root, "buffers", i) is .Some(b) { (text_len(b, "uri"), uint(b, "byteLength", 0, at)?) } else { (0u64, 0u64) }
+        let data: Vec<u8> = []
+        if long == 0 {
+            if i != 0 { fail no("outside_file", path_of(at), "only the first buffer may be the GLB's own, and this one names no other place", AGAIN) }
+            charge(mut r, bin.len(), at)?
+            data = bin.to_vec()
+        } else {
+            // The text once more, as bytes, and what comes out of it. The first two are gone again after this.
+            charge(mut r, long * 3, at)?
+            let uri = if item(r.root, "buffers", i) is .Some(b) { text(b, "uri") } else { "" }
+            if !uri.starts_with("data:") { fail no("outside_file", path_of(at), "its data lies in another file, \"${short(uri)}\"", "export it as one .glb with everything in it") }
+            data = data_uri(uri, at)?
+            give_back(mut r, long * 2)
+        }
+        if data.len() < want { fail no("past_end", path_of(at), "it should hold $want bytes and has ${data.len()}", "copy or download the file again") }
+        r.buffers.push(move data)
+    }
+}
+
+/// Where the points of a picture come from: which set of the file, and `u' = a u + b v + e`, `v' = c u + d v + f`.
+@derive(Copy, Eq) priv struct Uv { set: u64 = 0, a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 1.0, e: f32 = 0.0, f: f32 = 0.0 }
+/// The two ways a material's pictures lie. `ways` says how many it needs.
+@derive(Copy) priv struct Plan { first: Uv = Uv {}, second: Uv = Uv {}, ways: u64 = 0, normal: Uv = Uv {} }
+@derive(Copy) priv struct Use { texture: u64, uv: Uv }
+
+priv fn use_of(v: std.json.Value, key: str, at: At) -> Option<Use> fails { Refusal } {
+    let .Some(t) = v.get_view(key) else { return .None }
+    let .Some(texture) = index(t, "index", at)? else { fail no("missing", under(at, key), "it names no texture", AGAIN) }
+    let u = Uv { set: uint(t, "texCoord", 0, at)? }
+    if extension(t, "KHR_texture_transform") is .Some(x) {
+        let (o, s) = (numbers(x, "offset", [0.0, 0.0], at)?, numbers(x, "scale", [1.0, 1.0], at)?)
+        let (sin, cos) = core.maths.sin_cos(number(x, "rotation", 0.0, at)?)
+        u = Uv { set: uint(x, "texCoord", u.set, at)?, a: cos * s[0], b: sin * s[1], c: -(sin * s[0]), d: cos * s[1], e: o[0], f: o[1] }
+    }
+    .Some(Use { texture, uv: u })
+}
+
+/// Everything the JSON says of a material, before a picture is decoded: that needs the reader to itself.
+priv struct Raw { k: Material, uses: Vec<Option<Use>>, odd: Vec<str>, name: str }
+/// The order of `Raw.uses`, for people.
+priv const PARTS: [str; 8] = ["the colour", "roughness and metal", "the normal map", "occlusion", "the glow", "the clear coat", "the clear coat's roughness", "the clear coat's normal map"]
+priv fn raw_material(root: std.json.Value, i: u64) -> Raw fails { Refusal } {
+    let at = at_of(.Materials, i)
+    let w = Raw { k: Material {}, uses: [], odd: [], name: "" }
+    let .Some(j) = item(root, "materials", i) else { return w }
+    w.name = text(j, "name")
+    if j.get_view("pbrMetallicRoughness") is .Some(p) {
+        let c = numbers(p, "baseColorFactor", [1.0, 1.0, 1.0, 1.0], at)?
+        w.k.albedo = Vec3.new(c[0], c[1], c[2])
+        w.k.opacity = std.f32.clamp(c[3], 0.0, 1.0)
+        w.k.metal = share(p, "metallicFactor", 1.0, at)?
+        w.k.rough = share(p, "roughnessFactor", 1.0, at)?
+        w.uses.push(use_of(p, "baseColorTexture", at)?)
+        w.uses.push(use_of(p, "metallicRoughnessTexture", at)?)
+    } else { for _k in 0..2u64 { w.uses.push(.None) } }
+    for key in ["normalTexture", "occlusionTexture", "emissiveTexture"] { w.uses.push(use_of(j, key, at)?) }
+    if j.get_view("normalTexture") is .Some(t) { w.k.normal_scale = number(t, "scale", 1.0, at)? }
+    if j.get_view("occlusionTexture") is .Some(t) { w.k.occlusion = share(t, "strength", 1.0, at)? }
+    let e = numbers(j, "emissiveFactor", [0.0, 0.0, 0.0], at)?
+    let power = if extension(j, "KHR_materials_emissive_strength") is .Some(x) { std.f32.max(number(x, "emissiveStrength", 1.0, at)?, 0.0) } else { 1.0 }
+    w.k.emissive = Vec3.new(e[0], e[1], e[2]).scale(power)
+    if !w.k.emissive.is_finite() { fail no("bad_value", under(at, "emissiveFactor"), "it glows more strongly than a float holds", AGAIN) }
+    let mode = text(j, "alphaMode")
+    w.k.alpha = match mode { "MASK" => .Mask, "BLEND" => .Blend, _ => .Opaque }
+    if !(mode is "" | "OPAQUE" | "MASK" | "BLEND") { w.odd.push("alphaMode \"${short(mode)}\" is none that glTF has; it is taken as opaque") }
+    w.k.cutoff = number(j, "alphaCutoff", 0.5, at)?
+    w.k.double_sided = flag(j, "doubleSided")
+    w.k.unlit = extension(j, "KHR_materials_unlit") is .Some(_)
+    if extension(j, "KHR_materials_clearcoat") is .Some(x) {
+        w.k.clearcoat = share(x, "clearcoatFactor", 0.0, at)?
+        w.k.clearcoat_rough = share(x, "clearcoatRoughnessFactor", 0.0, at)?
+        for key in ["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"] { w.uses.push(use_of(x, key, at)?) }
+        if x.get_view("clearcoatNormalTexture") is .Some(t) { w.k.clearcoat_normal_scale = number(t, "scale", 1.0, at)? }
+    } else { for _k in 0..3u64 { w.uses.push(.None) } }
+    if extension(j, "KHR_materials_transmission") is .Some(x) { w.k.transmission = share(x, "transmissionFactor", 0.0, at)?; maps_left_out(x, mut w.odd) }
+    if extension(j, "KHR_materials_diffuse_transmission") is .Some(x) {
+        w.k.translucency = share(x, "diffuseTransmissionFactor", 0.0, at)?
+        maps_left_out(x, mut w.odd)
+        if x.get_view("diffuseTransmissionColorFactor") is .Some(_) { w.odd.push("diffuseTransmissionColorFactor is not read; the light that comes through has the surface's own colour") }
+    }
+    if extension(j, "KHR_materials_ior") is .Some(x) { w.k.ior = std.f32.clamp(number(x, "ior", 1.5, at)?, 1.0, 10.0) }
+    if extension(j, "KHR_materials_sheen") is .Some(x) {
+        let s = numbers(x, "sheenColorFactor", [0.0, 0.0, 0.0], at)?
+        w.k.sheen = Vec3.new(s[0], s[1], s[2])
+        w.k.sheen_rough = share(x, "sheenRoughnessFactor", 0.0, at)?
+        maps_left_out(x, mut w.odd)
+    }
+    w
+}
+/// The pictures of an extension of which only the numbers are read.
+priv fn maps_left_out(x: std.json.Value, mut odd: Vec<str>) {
+    if x is std.json.Value.Object { keys, .. } { for q in 0..keys.len() { if keys[q].ends_with("Texture") { odd.push("${short(keys[q])} is not read; its number holds for the whole surface") } } }
+}
+
+priv fn read_materials(mut r: Reader, mut m: Model) fails { Refusal } {
+    let images = count(r.root, "images")
+    charge(mut r, images * 4, At {})?
+    let picture_of: Vec<i32> = Vec.filled(images, UNSEEN)
+    let n = count(r.root, "materials")
+    charge(mut r, n * MATERIAL_BYTES, At {})?
+    for i in 0..n {
+        let at = at_of(.Materials, i)
+        let w = raw_material(r.root, i)?
+        for o in w.odd { warn(mut r, path_of(at), o) }
+        let plan = Plan {}
+        let slots: Vec<Slot> = Vec.filled(PARTS.len(), Slot {})
+        for part in 0..PARTS.len() {
+            let .Some(u) = w.uses[part] else { continue }
+            let second = false
+            if plan.ways == 0 { plan.first = u.uv; plan.ways = 1 } else if u.uv != plan.first {
+                if plan.ways == 1 { plan.second = u.uv; plan.ways = 2 }
+                second = u.uv == plan.second
+                if !second { warn(mut r, path_of(at), "its pictures lie on the surface in more than two ways; ${PARTS[part]} now lies as the first of them does") }
+            }
+            if part == 2 { plan.normal = u.uv }
+            slots[part] = Slot { second, ..read_texture(mut r, mut m, mut picture_of, u.texture, at)? }
+        }
+        let k = Material {
+            albedo_map: slots[0], rough_metal_map: slots[1], normal_map: slots[2], occlusion_map: slots[3], emissive_map: slots[4]
+            clearcoat_map: slots[5], clearcoat_rough_map: slots[6], clearcoat_normal_map: slots[7], ..w.k
+        }
+        m.materials.push(k)
+        charge(mut r, w.name.len(), at)?
+        m.material_names.push(w.name.clone())
+        r.plans.push(plan)
+    }
+    for i in 0..images { if picture_of[i] == UNSEEN { warn(mut r, path_of(at_of(.Images, i)), "no material that is read uses this picture; it was left out") } }
+}
+priv const UNSEEN: i32 = -2
+/// A material, its name's place and its plan, with room for a list that grows by doubling.
+priv const MATERIAL_BYTES: u64 = 1024
+
+/// The slot of a texture: its picture, decoded at its first use, and how it goes on beyond its edge.
+priv fn read_texture(mut r: Reader, mut m: Model, mut picture_of: Vec<i32>, t: u64, by: At) -> Slot fails { Refusal } {
+    let at = at_of(.Textures, t)
+    let .Some(tex) = item(r.root, "textures", t) else { fail no("missing", path_of(by), "it names texture $t, which is not there", AGAIN) }
+    let source = if extension(tex, "EXT_texture_webp") is .Some(w) && w.get_view("source") is .Some(_) { index(w, "source", at)? } else { index(tex, "source", at)? }
+    let s = Slot {}
+    if index(tex, "sampler", at)? is .Some(k) {
+        let .Some(q) = item(r.root, "samplers", k) else { fail no("missing", under(at, "sampler"), "it names sampler $k, which is not there", AGAIN) }
+        let by = at_of(.Samplers, k)
+        s.wrap_u = wrap_of(q, "wrapS", by)?
+        s.wrap_v = wrap_of(q, "wrapT", by)?
+        s.nearest = uint(q, "magFilter", 9729, by)? == 9728
+    }
+    let .Some(i) = source else {
+        warn(mut r, path_of(at), "it has no picture that can be read here; the surface goes without")
+        return s
+    }
+    if i >= picture_of.len() { fail no("missing", under(at, "source"), "it names image $i, which is not there", AGAIN) }
+    if picture_of[i] == UNSEEN {
+        picture_of[i] = -1
+        if read_picture(mut r, i)? is .Some(p) { m.pictures.push(p); picture_of[i] = (m.pictures.len() - 1).to_i32() }
+    }
+    s.picture = picture_of[i]
+    s
+}
+priv fn wrap_of(q: std.json.Value, key: str, at: At) -> Wrap fails { Refusal } {
+    match uint(q, key, 10497, at)? { 10497 => .Repeat, 33648 => .Mirror, 33071 => .Clamp, _ => { fail no("bad_value", under(at, key), "it must be 10497 (repeat), 33648 (mirror) or 33071 (clamp)", AGAIN) } }
+}
+/// Decodes image `i`. Nothing, with a warning, when it cannot be read: a model without a picture is still a model.
+priv fn read_picture(mut r: Reader, i: u64) -> Option<Picture> fails { Refusal } {
+    let at = at_of(.Images, i)
+    let .Some(im) = item(r.root, "images", i) else { return .None }
+    let (long, view) = (text_len(im, "uri"), index(im, "bufferView", at)?)
+    let (data, name, held): (Vec<u8>, str, u64) = ([], text(im, "name"), 0)
+    charge(mut r, name.len(), at)?
+    if view is .Some(v) {
+        let len = if item(r.root, "bufferViews", v) is .Some(b) { uint(b, "byteLength", 0, at_of(.BufferViews, v))? } else { 0 }
+        let s = span(r, v, 0, 1, len, at)?
+        if s.2 != 1 { fail no("bad_value", path_of(at_of(.BufferViews, v)), "a picture's bytes have no stride", AGAIN) }
+        held = len
+        charge(mut r, held, at)?
+        data = r.buffers[s.0].view_of()[s.1..s.1 + len].to_vec()
+    } else {
+        held = long * 3
+        charge(mut r, held, at)?
+        let uri = if item(r.root, "images", i) is .Some(im) { text(im, "uri") } else { "" }
+        if !uri.starts_with("data:") {
+            give_back(mut r, held)
+            warn(mut r, path_of(at), "the picture lies in another file, \"${short(uri)}\", and was left out; export one .glb with everything in it")
+            return .None
+        }
+        data = data_uri(uri, at)?
+    }
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    let head = try image.inspect(data, caps)
+    let .Ok(h) = head else {
+        give_back(mut r, held)
+        warn(mut r, path_of(at), if head is .Err(image.Error.PixelLimit { w, h }) { "the picture is $w x $h, larger than can be read; it was left out" } else { "the picture is no PNG, JPEG or WebP that can be read; it was left out" })
+        return .None
+    }
+    // Decoders work in whole blocks and hold rows, planes and numbers of their own meanwhile.
+    let (dots, padded) = (h.w.to_u64() * h.h.to_u64(), (h.w.to_u64() + 31) / 32 * 32 * ((h.h.to_u64() + 31) / 32 * 32))
+    let work = padded * DECODE_DOT + DECODE_BYTES + data.len() * 2
+    charge(mut r, dots * 4, at)?
+    charge(mut r, work, at)?
+    let got = (try decode(data, caps)).ok()
+    give_back(mut r, work + held)
+    let .Some(p) = got else {
+        give_back(mut r, dots * 4)
+        warn(mut r, path_of(at), "the picture is damaged; it was left out")
+        return .None
+    }
+    .Some(Picture { name, w: p.w, h: p.h, rgba: move p.pixels })
+}
+/// What a decoder may hold for a dot, and besides, while it works.
+priv const DECODE_DOT: u64 = 24
+priv const DECODE_BYTES: u64 = 1_048_576
+/// A PNG's numbers are taken as they are, with no correction for the screen it was made on: so glTF wants it.
+priv fn decode(b: [u8], caps: image.Caps) -> image.Image fails { image.Error } {
+    if b.len() >= 4 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' { return image.png_decode(b, caps, .Libpng)? }
+    image.decode(b, caps)?
+}

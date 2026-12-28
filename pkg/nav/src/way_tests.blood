@@ -1,0 +1,267 @@
+/// How good the ways are where a level is not a gym: on rough land there and back, and in mazes against the best on a grid.
+/// From Bones, with the measure that its open fault asked for (`notes/next/nav-reach.md` there).
+///
+/// `WAYS_FULL=1 blood test --release pkg/nav -k "rough land" --show-output` asks ten lands of 200 m and 20,000 ways, as they did.
+namespace nav
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn is_full() -> bool needs { std.sys.Env } { std.sys.Env.var("WAYS_FULL") is .Some(_) }
+
+/// Bones' land number `k`: hills with bumps on them, some too steep.
+priv fn high(k: f32, x: f32, z: f32) -> f32 {
+    core.maths.sin(x * 0.11 + k) * core.maths.cos(z * 0.09 - k * 0.7) * 5.0 + core.maths.sin(x * 0.37 + z * 0.21 + k * 2.1) * 1.2 + core.maths.sin(x * 0.9 - z * 0.7 + k) * 0.35
+}
+/// `n` by `n` places 1.25 m apart, as the triangles that `phys` would stand on.
+priv fn land_of(n: u32, h: |f32, f32| -> f32) -> Shapes {
+    let (points, triangles): (Vec<phys.Vec3>, Vec<u32>) = ([], [])
+    let half = (n - 1).to_f32() * 0.625
+    for j in 0..n { for i in 0..n {
+        let (x, z) = (i.to_f32() * 1.25 - half, j.to_f32() * 1.25 - half)
+        points.push(v3(x, h(x, z), z))
+        if i + 1 < n && j + 1 < n { for q in [j * n + i, (j + 1) * n + i, j * n + i + 1, j * n + i + 1, (j + 1) * n + i, (j + 1) * n + i + 1] { triangles.push(q) } }
+    } }
+    let s = Shapes.new()
+    s.mesh(points, triangles, phys.Vec3 {}, phys.Quat {}, WALK, false)
+    s
+}
+
+/// What the ways over some lands were like. A way is `uneven` if it is more than a tenth and 0.3 m longer one way than the other.
+@derive(Copy)
+priv struct Rough { short: u32 = 0, uneven: u32 = 0, worst: f32 = 1.0, ways: u32 = 0, wrong: u32 = 0, opened: u64 = 0 }
+
+priv fn rough(seed: u64, n: u32, ways: u64) -> Rough needs { std.tasks.Tasks } {
+    let k = seed.to_f32()
+    let out = Rough {}
+    let .Ok(m) = try bake(land_of(n) { x, z => high(k, x, z) }, Bake { cell: 0.3, walker: Walker { radius: 0.35, step: 0.4, slope: 0.6 } }) else { return out }
+    let s = Search.on(m)
+    let wide = (n - 1).to_f32() * 1.25 - 20.0
+    for i in 0..ways {
+        let a = v3(noise(1, i) * wide - wide * 0.5, 0.0, noise(2, i) * wide - wide * 0.5)
+        // One of four goes anywhere, the others up to 8 m to each side: long ways hide the fault.
+        let b = if i % 4 == 0 { v3(noise(3, i) * wide - wide * 0.5, 0.0, noise(4, i) * wide - wide * 0.5) } else { v3(a.x + noise(3, i) * 16.0 - 8.0, 0.0, a.z + noise(4, i) * 16.0 - 8.0) }
+        a.y = high(k, a.x, a.z)
+        b.y = high(k, b.x, b.z)
+        let p = way_of(m, mut s, a, b, Filter {})
+        out.opened += s.opened().to_u64()
+        let q = way_of(m, mut s, b, a, Filter {})
+        if !p.found() || !q.found() { continue }
+        // A label keeps the length of its way without walking it. Corners are put onto the ground afterwards, which makes a little more of it.
+        out.ways += 1
+        if size(p.length - p.cost) > 0.5 + p.cost * 0.02 { out.wrong += 1 }
+        if i % 4 == 0 { continue }
+        out.short += 1
+        let (lo, hi) = (least(p.length, q.length), most(p.length, q.length))
+        if hi >= lo * 1.1 + 0.3 {
+            out.uneven += 1
+            out.worst = most(out.worst, hi / lo)
+        }
+    }
+    out
+}
+test "on rough land a way is as long back as there, and as long as the search believed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (lands, n, ways) = if is_full() { (10u64, 161u32, 2667u64) } else { (3u64, 61u32, 400u64) }
+        let sum = Rough {}
+        let all = std.tasks.par_map([i for i in 0..lands]) { seed => rough(seed, n, ways) }
+        for r in all {
+            sum.short += r.short
+            sum.uneven += r.uneven
+            sum.ways += r.ways
+            sum.wrong += r.wrong
+            sum.opened += r.opened
+            sum.worst = most(sum.worst, r.worst)
+        }
+        say("rough land: ${sum.uneven} of ${sum.short} short ways differ there and back by more than a tenth and 0.3 m, at most ${sum.worst} times; ${sum.wrong} of ${sum.ways} are not as long as believed; ${sum.opened} labels opened")
+        assert sum.short > 300 && sum.wrong == 0
+        assert sum.uneven == 0
+    }
+}
+/// Ways on Bones' lands that its search, or ours on the way here, took round the wrong side: as (land, way).
+priv const KNOWN: [(u64, u64); 8] = [(4, 433), (0, 1523), (6, 494), (2, 506), (4, 1560), (9, 344), (9, 1978), (8, 2085)]
+test "the ways that were taken round the wrong side are straight now" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = std.tasks.par_map([0u64, 2, 4, 6, 8, 9]) { seed =>
+            let k = seed.to_f32()
+            let worst: f32 = 1.0
+            if (try bake(land_of(161) { x, z => high(k, x, z) }, Bake { cell: 0.3, walker: Walker { radius: 0.35, step: 0.4, slope: 0.6 } })) is .Ok(m) {
+                let s = Search.on(m)
+                for (land, i) in KNOWN {
+                    if land != seed { continue }
+                    let a = v3(noise(1, i) * 180.0 - 90.0, 0.0, noise(2, i) * 180.0 - 90.0)
+                    let b = if i % 4 == 0 { v3(noise(3, i) * 180.0 - 90.0, 0.0, noise(4, i) * 180.0 - 90.0) } else { v3(a.x + noise(3, i) * 16.0 - 8.0, 0.0, a.z + noise(4, i) * 16.0 - 8.0) }
+                    a.y = high(k, a.x, a.z)
+                    b.y = high(k, b.x, b.z)
+                    let (p, q) = (way_of(m, mut s, a, b, Filter {}), way_of(m, mut s, b, a, Filter {}))
+                    if !p.found() || !q.found() { return FAR }
+                    worst = most(worst, most(most(p.length, q.length) / least(p.length, q.length), most(p.length, p.cost) / least(p.length, p.cost)))
+                }
+            } else { worst = FAR }
+            worst
+        }
+        for worst in all { assert worst < 1.05 }
+    }
+}
+test "a string that bends always bends round a corner of a later portal, or a search would never end" {
+    let o = v3(0.0, 0.0, 0.0)
+    let fresh = reach_from(o, 0.0, 3)
+    // Going along x, the right hand is at z above 0: a portal as it should be, and one seen from behind.
+    let (seen, bend) = narrow(fresh, v3(1.0, 0.0, 1.0), v3(1.0, 0.0, -1.0), 7)
+    assert bend is .Straight && seen.right_at == 7 && seen.left_at == 7
+    let (behind, bend) = narrow(fresh, v3(1.0, 0.0, -1.0), v3(1.0, 0.0, 1.0), 7)
+    assert bend is .Right && bent(behind, bend).left_at == 7
+    // With its left side on the apex still, a left corner past the right side bends it.
+    let half = Reach { right: v3(1.0, 0.0, -1.0), right_at: 5, ..fresh }
+    assert narrow(half, v3(2.0, 0.0, -2.0), v3(1.0, 0.0, 1.0), 7).1 is .Right
+    // One that it stands on bounds nothing.
+    let (over, bend) = narrow(fresh, v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0), 7)
+    assert bend is .Straight && over.right_at == 3 && same_place(over.left, o)
+}
+/// Who stands on the border of two tiles has both ends of the first crossing on one line with himself.
+test "nobody who starts on a tile's border goes to its end and back" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..4u64 {
+            let k = seed.to_f32()
+            let l = land_of(61) { x, z => core.maths.sin(x * 0.11 + k) * core.maths.cos(z * 0.09 - k * 0.7) * 2.0 + k * 3.7 }
+            let m = bake(l, Bake { cell: 0.3, walker: Walker { radius: 0.35, step: 0.4, slope: 0.8 } })?
+            let s = Search.on(m)
+            for i in 0..600u64 {
+                let (tx, tz) = ((noise(1, i) * 3.0).floor() + 1.0, (noise(2, i) * 3.0).floor() + 1.0)
+                let a = v3(m.grid.ox + (tx + (if i % 2 == 0 { 0.0 } else { noise(3, i) })) * m.grid.side, k * 3.7, m.grid.oz + (tz + (if i % 2 == 1 { 0.0 } else { noise(3, i) })) * m.grid.side)
+                let b = v3(a.x + noise(4, i) * 12.0 - 6.0, k * 3.7, a.z + noise(5, i) * 12.0 - 6.0)
+                a.y = m.height(a.x, a.z, a.y)
+                b.y = m.height(b.x, b.z, b.y)
+                for (u, v) in [(a, b), (b, a)] {
+                    let p = way_of(m, mut s, u, v, Filter {})
+                    assert !p.found() || p.length < far(u, v) * 1.1 + 0.3
+                }
+            }
+        }
+    }
+}
+
+// ---- mazes, against a grid that knows the shapes themselves
+
+@derive(Copy)
+priv struct Rect { x0: f32, z0: f32, x1: f32, z1: f32 }
+priv struct Maze { half: f32, rects: Vec<Rect>, r: f32 }
+priv fn maze(seed: u64, half: f32, n: u64) -> Maze {
+    let m = Maze { half, rects: [], r: 0.35 }
+    for i in 0..n {
+        let (x, z) = ((noise(seed, i * 4) - 0.5) * 2.0 * half, (noise(seed, i * 4 + 1) - 0.5) * 2.0 * half)
+        let (w, d) = (0.5 + noise(seed, i * 4 + 2) * 6.0, 0.5 + noise(seed, i * 4 + 3) * 6.0)
+        m.rects.push(if i % 2 == 0 { Rect { x0: x, z0: z, x1: x + w, z1: z + 0.5 } } else { Rect { x0: x, z0: z, x1: x + 0.5, z1: z + d } })
+    }
+    m
+}
+priv fn is_free(m: Maze, x: f32, z: f32) -> bool {
+    if size(x) > m.half - m.r || size(z) > m.half - m.r { return false }
+    for q in m.rects {
+        let (dx, dz) = (most(most(q.x0 - x, x - q.x1), 0.0), most(most(q.z0 - z, z - q.z1), 0.0))
+        if dx * dx + dz * dz < m.r * m.r { return false }
+    }
+    true
+}
+priv fn clear_line(m: Maze, a: phys.Vec3, b: phys.Vec3) -> bool {
+    let n = (flat(a, b) / 0.04).ceil().to_u32() + 1
+    for i in 0..n + 1 {
+        let q = mix(a, b, i.to_f32() / n.to_f32())
+        if !is_free(m, q.x, q.z) { return false }
+    }
+    true
+}
+/// The shortest ways from `a` over a 10 cm grid with 32 directions, each then pulled straight by line of sight.
+priv fn grid_lengths(m: Maze, a: phys.Vec3, goals: [phys.Vec3]) -> Vec<f32> {
+    let n = (m.half * 20.0).to_i32() + 1
+    let cells = (n * n).to_u64()
+    let open: Vec<bool> = Vec.filled(cells, false)
+    for j in 0..n { for i in 0..n { open[(j * n + i).to_u64()] = is_free(m, i.to_f32() * 0.1 - m.half, j.to_f32() * 0.1 - m.half) } }
+    let heap: Vec<Entry> = Vec.filled(cells * 8, Entry { f: 0.0, r: 0 })
+    let s = Search { head: [], stamp: [], pool: [], row: [], heap: move heap, polys: [], via: [] }
+    let dist: Vec<f32> = Vec.filled(cells, FAR)
+    let from: Vec<u32> = Vec.filled(cells, NOWHERE)
+    let moves: Vec<(i32, i32, f32)> = []
+    for y in -3i32..4 { for x in -3i32..4 {
+        let (u, v) = (std.num.max(x, -x), std.num.max(y, -y))
+        if (u == 1 && v == 0) || (u == 0 && v == 1) || (u == 1 && v > 0) || (v == 1 && u > 0) || (u == 2 && v == 3) || (u == 3 && v == 2) { moves.push((x, y, core.maths.sqrt((x * x + y * y).to_f32()) * 0.1)) }
+    } }
+    let first = (((a.z + m.half) * 10.0).round().to_i32() * n + ((a.x + m.half) * 10.0).round().to_i32()).to_u32()
+    dist[first.to_u64()] = 0.0
+    s.push(Entry { f: 0.0, r: first })
+    while s.size > 0 {
+        let e = s.pop()
+        let (x, y) = (e.r.to_i32() % n, e.r.to_i32() / n)
+        if e.f > dist[e.r.to_u64()] { continue }
+        for d in moves {
+            let (u, v) = (x + d.0, y + d.1)
+            if u < 0 || v < 0 || u >= n || v >= n { continue }
+            let k = (v * n + u).to_u64()
+            // Long strides also need the cell half way.
+            if !open[k] || !open[((y + d.1 / 2) * n + x + d.0 / 2).to_u64()] || dist[k] <= e.f + d.2 { continue }
+            dist[k] = e.f + d.2
+            from[k] = e.r
+            s.push(Entry { f: e.f + d.2, r: k.to_u32() })
+        }
+    }
+    let out: Vec<f32> = []
+    for b in goals {
+        let k = (((b.z + m.half) * 10.0).round().to_i32() * n + ((b.x + m.half) * 10.0).round().to_i32()).to_u32()
+        if dist[k.to_u64()] == FAR {
+            out.push(FAR)
+            continue
+        }
+        let way: Vec<phys.Vec3> = [v3(b.x, 0.0, b.z)]
+        while k != NOWHERE {
+            way.push(v3((k.to_i32() % n).to_f32() * 0.1 - m.half, 0.0, (k.to_i32() / n).to_f32() * 0.1 - m.half))
+            k = from[k.to_u64()]
+        }
+        way.push(v3(a.x, 0.0, a.z))
+        let (i, total): (u64, f32) = (0, 0.0)
+        while i + 1 < way.len() {
+            let j = way.len() - 1
+            while j > i + 1 && !clear_line(m, way[i], way[j]) { j -= 1 }
+            total += flat(way[i], way[j])
+            i = j
+        }
+        out.push(total)
+    }
+    out
+}
+/// Of 24 ways in a maze, how long each is as a part of the best.
+priv fn maze_ratios(seed: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = []
+    let z = maze(seed, 20.0, 45)
+    let l = Shapes.new()
+    put(mut l, -z.half, -1.0, -z.half, z.half, 0.0, z.half)
+    for q in z.rects { put(mut l, q.x0, -0.5, q.z0, q.x1, 3.0, q.z1) }
+    let .Ok(m) = try bake(l, Bake { walker: STILL }) else { return out }
+    let s = Search.on(m)
+    let pts: Vec<phys.Vec3> = []
+    let k: u64 = 0
+    while pts.len() < 25 {
+        let p = v3((noise(seed + 50, k) - 0.5) * 39.0, 0.0, (noise(seed + 90, k) - 0.5) * 39.0)
+        k += 1
+        if is_free(z, p.x, p.z) && m.nearest(p, 0.01, Filter {}).found() { pts.push(p) }
+    }
+    let best = grid_lengths(z, pts[0], pts)
+    for i in 1..pts.len() {
+        let p = way_of(m, mut s, pts[0], pts[i], Filter {})
+        // Now and then a gap is open to one and not to the other: it is within a voxel of the walker's width.
+        if p.found() && best[i] < 1000.0 && best[i] >= 3.0 { out.push(p.length / best[i]) }
+    }
+    out
+}
+test "in a maze ways are as short as over a fine grid" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = std.tasks.par_map([1u64, 2, 3, 4]) { seed => maze_ratios(seed) }
+        let (sum, worst, n): (f32, f32, u32) = (0.0, 0.0, 0)
+        for ratios in all { for r in ratios {
+            sum += r
+            worst = most(worst, r)
+            n += 1
+        } }
+        say("mazes: $n ways, ${sum / n.to_f32()} of the best at the mean, $worst at worst")
+        assert n > 60
+        // Bones' bounds. The gym is held to 1.1; here a gap may be a voxel too narrow for the mesh, and the way goes round.
+        assert sum / n.to_f32() < 1.01 && worst < 1.15
+    }
+}

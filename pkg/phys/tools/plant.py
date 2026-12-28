@@ -26,6 +26,9 @@ FALLEN = "a crate that falls on the floor is told once, when it meets it: where,
 SENSED = "a sensor tells what comes in and what goes out, stops nothing, and sees only the layers it is asked to"
 LEAVE = "a mover walks on ground that moves as on ground that does not, and leaves it with its velocity if the gait says so"
 
+HULL = "a hull is the solid around its points: a box of eight is a box, a wedge has its slope and its weight, a cloud keeps its size"
+HULL_NO = "a hull is refused when its points make no solid, are not finite, or its body is gone, and the world is as it was"
+HULL_STATE = "a hull is in the state by its number and in the whole by its corners, and one of other corners is another"
 OTHERS = "a state is refused by a world whose shapes are made of other things, and that world is as it was"
 WENT_BACK = "a world that went back past the making of a shape and took another way has the bytes of one that went that way at once"
 SAVED_OR_NOT = "the numbers of shapes do not depend on whether a state was saved in between, nor on the body being gone by the next"
@@ -247,6 +250,18 @@ PLANTS = [
     ("a NaN in a body is not seen", "state.blood",
      "if core.maths.is_nan(v[i]) { return .Some(names[i].clone()) }", "if false { return .Some(names[i].clone()) }",
      "a float that is not a number is found by the name of its field", 'assert first_nan([1.0, nan, nan], ["a", "b", "c"]) == Option.Some("b")'),
+    ("a hull made of points is not told to the state", "world.blood",
+     "else { fail .Invalid }\n    w.unlisted = true\n    shape_of(try { w.inner.create_hull(", "else { fail .Invalid }\n    shape_of(try { w.inner.create_hull(",
+     HULL_STATE, "assert bad_load(mut b, saved.view_of()) is .None"),
+    ("a point that is no number goes into a hull", "world.blood",
+     "        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() { fail .Invalid }\n        cloud", "        cloud",
+     HULL_NO, "b, points, Material {})) == Result.Err(Refusal.Invalid)"),
+    ("a hull keeps more corners than a solid can have", "world.blood",
+     "HULL_CORNERS: u64 = 44", "HULL_CORNERS: u64 = 128",
+     HULL, "returned error phys.Refusal"),
+    ("a hull keeps too few corners", "world.blood",
+     "HULL_CORNERS: u64 = 44", "HULL_CORNERS: u64 = 8",
+     HULL, "assert w.mass(stone)? > 0.8 * ball"),
 ]
 
 planting.main("pkg/phys", "pkg/phys/src/", PLANTS)

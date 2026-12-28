@@ -1,0 +1,204 @@
+/// Two surfaces of different looks in one plane. Which of them wins a dot is left to rounding, so the place flickers as soon as
+/// the camera moves.
+namespace glb
+
+/// What a surface looks like, as far as the eye tells two apart. The colour is as in pictures, not linear. `gone`: cut out.
+@derive(Copy) struct Ink { color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }, rough: f32 = 1.0, metal: f32 = 0.0, glow: f32 = 0.0, gone: bool = false }
+fn Ink.differs(a: Ink, b: Ink) -> bool {
+    let d = a.color.sub(b.color).abs()
+    std.f32.max(d.x, std.f32.max(d.y, d.z)) > 0.06 || (a.rough - b.rough).abs() > 0.3 || (a.metal - b.metal).abs() > 0.4 || (a.glow - b.glow).abs() > 0.15
+}
+/// One colour in more light and in less, as baked shade makes them: nobody sees such a pair flicker.
+fn Ink.shade_of(a: Ink, b: Ink) -> bool {
+    let (x, y) = (a.color.add(Vec3.splat(0.008)), b.color.add(Vec3.splat(0.008)))
+    let (r, g, c) = (x.x / y.x, x.y / y.y, x.z / y.z)
+    let (lo, hi) = (std.f32.min(r, std.f32.min(g, c)), std.f32.max(r, std.f32.max(g, c)))
+    hi / lo < 1.06 && hi < 1.4 && lo > 1.0 / 1.4
+}
+priv fn Ink.hex(k: Ink) -> str {
+    let t = "#"
+    for x in [k.color.x, k.color.y, k.color.z] {
+        let b = (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+        for d in [b / 16, b % 16] { t.push("0123456789abcdef"[d..d + 1]) }
+    }
+    t
+}
+/// The look of one triangle: its material, its vertex colours, and the picture at its middle.
+fn Model.ink(m: Model, g: Mesh, k: Material, a: u64, b: u64, c: u64) -> Ink {
+    let (color, alpha) = (k.albedo, 1.0f32)
+    if g.color.len() > 0 {
+        let s = Vec3.ZERO
+        for i in [a, b, c] { s = s.add(Vec3.new(g.color[i * 4], g.color[i * 4 + 1], g.color[i * 4 + 2])) }
+        color = color.mul(s.scale(1.0 / 3.0))
+    }
+    let s = k.albedo_map
+    let uv = if s.second { g.uv2.view_of() } else { g.uv.view_of() }
+    if s.picture >= 0 && s.picture.to_u64() < m.pictures.len() && uv.len() > 0 {
+        let (x, y) = ((uv[a * 2] + uv[b * 2] + uv[c * 2]) / 3.0, (uv[a * 2 + 1] + uv[b * 2 + 1] + uv[c * 2 + 1]) / 3.0)
+        let (q, clear) = m.pictures[s.picture.to_u64()].dot_at(turn(x, s.wrap_u), turn(y, s.wrap_v))
+        color = color.mul(q)
+        alpha = clear
+    }
+    let glow = std.f32.max(k.emissive.x, std.f32.max(k.emissive.y, k.emissive.z))
+    Ink { color: Vec3.new(shown(color.x), shown(color.y), shown(color.z)), rough: k.rough, metal: k.metal, glow, gone: k.alpha is .Mask && alpha < k.cutoff }
+}
+/// A place on a picture that goes on past its edge, brought back onto it.
+priv fn turn(u: f32, w: Wrap) -> f32 {
+    match w {
+        .Repeat => std.f32.rem_euclid(u, 1.0)
+        .Clamp => std.f32.clamp(u, 0.0, 1.0)
+        .Mirror => {
+            let t = std.f32.rem_euclid(u, 2.0)
+            if t > 1.0 { 2.0 - t } else { t }
+        }
+    }
+}
+/// Linear colour and alpha of the dot at a place from 0 to 1.
+priv fn Picture.dot_at(p: Picture, u: f32, v: f32) -> (Vec3, f32) {
+    if p.rgba.len() < 4 { return (Vec3.ONE, 1.0) }
+    let x = std.num.min((u * p.w.to_f32()).to_u64(), p.w.to_u64() - 1)
+    let y = std.num.min((v * p.h.to_f32()).to_u64(), p.h.to_u64() - 1)
+    let i = (y * p.w.to_u64() + x) * 4
+    (Vec3.new(linear(p.rgba[i]), linear(p.rgba[i + 1]), linear(p.rgba[i + 2])), p.rgba[i + 3].to_f32() / 255.0)
+}
+// The curve of sRGB both ways, by sums and roots that come out the same everywhere; off by less than a step of a byte.
+priv fn linear(b: u8) -> f32 {
+    let x = b.to_f32() / 255.0
+    x * (x * (x * 0.305306 + 0.682171) + 0.012523)
+}
+priv fn shown(x0: f32) -> f32 {
+    let x = std.f32.clamp(x0, 0.0, 1.0)
+    let a = core.maths.sqrt(x)
+    let b = core.maths.sqrt(a)
+    std.f32.clamp(0.662003 * a + 0.684122 * b - 0.323584 * core.maths.sqrt(b) - 0.022541 * x, 0.0, 1.0)
+}
+
+/// A place where two surfaces lie in one plane, face the same way and look different.
+struct Clash {
+    /// The two, by name and colour.
+    one: str
+    other: str
+    /// The middle of the largest spot that can be seen, which way it faces, and the area of all spots of the two together.
+    at: Vec3
+    facing: Vec3
+    area: f32
+}
+@derive(Copy) struct Spot { at: Vec3, n: Vec3, area: f32 }
+priv struct Pile { a: u64, b: u64, area: f32 = 0.0, spots: Vec<Spot> = [] }
+
+/// Where surfaces flicker, worst first: nearer to each other than half a thousandth of the whole, and never more than half a
+/// millimetre. Left out are specks, what nobody can see, the underside a thing stands on, and one colour in two shades. The
+/// heap must be as `Joined.of` made it. `bends`: skin does, so that a spot of a thumb's width is in one plane by chance.
+fn Joined.clashes(f: Joined, bends: bool, mut w: Work) -> Vec<Clash> {
+    let s = f.s
+    let b = bounds_of(s.p)
+    let size = b.size().length()
+    let near = std.f32.min(size * 0.0005, 0.0005)
+    let speck = std.f32.max(std.f32.min(size * size * 0.00002, 0.002), if bends { 0.0008 } else { 0.0 })
+    // Things stand on their lowest point, or on zero when a little of them is sunk into the ground.
+    let floor = std.f32.max(b.min.y, std.f32.min(0.0, b.min.y + 0.15)) + std.f32.min(size * 0.02, 0.06)
+    let normal = [s.normal(i) for i in 0..s.faces()]
+    let tree = Tree.of(s.p, s.tri)
+    let piles: Vec<Pile> = []
+    let known: Map<u64, u64> = Map.new()
+    let found: Vec<u32> = []
+    for i in 0..s.faces() {
+        if f.ink[i].gone || normal[i] == Vec3.ZERO { continue }
+        let (lo, hi) = (s.corner(i, 0).min(s.corner(i, 1)).min(s.corner(i, 2)).sub(Vec3.splat(near)), s.corner(i, 0).max(s.corner(i, 1)).max(s.corner(i, 2)).add(Vec3.splat(near)))
+        tree.meet(lo, hi, mut found, mut w)
+        for q in found {
+            let j = q.to_u64()
+            if j <= i || f.ink[j].gone || normal[i].dot(normal[j]) < 0.99995 || !f.ink[i].differs(f.ink[j]) || f.ink[i].shade_of(f.ink[j]) { continue }
+            if !w.step() { return [] }
+            let (area, at, gap) = s.shared(i, j, normal[i], normal[j])
+            if area <= 0.0 || gap > near || (normal[i].y < -0.6 && at.y < floor) { continue }
+            let key = f.kin(i, j)
+            let row = known.lookup(key) ?? piles.len()
+            if row == piles.len() {
+                known.insert(key, row)
+                piles.push(Pile { a: i, b: j })
+            }
+            piles[row].area += area
+            keep(mut piles[row].spots, Spot { at, n: normal[i], area })
+        }
+    }
+    piles.sort_by { (a: Pile, b: Pile) -> Ordering => if a.area > b.area { Ordering.Less } else if a.area < b.area { Ordering.Greater } else if a.a != b.a { a.a.cmp(b.a) } else { a.b.cmp(b.b) } }
+    let out: Vec<Clash> = []
+    for p in piles {
+        if p.area < speck || out.len() >= 40 { break }
+        // The largest spot may lie on a side that nobody sees: the one that is told of can be seen.
+        for q in p.spots { if tree.sky(q, near, mut w) {
+            out.push(Clash { one: f.called(p.a), other: f.called(p.b), at: q.at, facing: q.n, area: p.area })
+            break
+        } }
+    }
+    out
+}
+/// The largest four, largest first.
+priv fn keep(mut v: Vec<Spot>, s: Spot) {
+    let i = v.len()
+    v.push(s)
+    while i > 0 && v[i].area > v[i - 1].area {
+        v.swap(i, i - 1)
+        i -= 1
+    }
+    v.truncate(4)
+}
+priv fn Joined.called(f: Joined, t: u64) -> str { "\"${f.sheet[f.s.of[t].to_u64()].name}\" ${f.ink[t].hex()}" }
+/// The same for all pairs of the same two meshes in about the same two colours.
+priv fn Joined.kin(f: Joined, a: u64, b: u64) -> u64 {
+    let (x, y) = (f.kind(a), f.kind(b))
+    if x < y { (x << 32) | y } else { (y << 32) | x }
+}
+priv fn Joined.kind(f: Joined, t: u64) -> u64 {
+    let c = f.ink[t].color
+    let k = f.s.of[t].to_u64() & 0xfffff
+    for x in [c.x, c.y, c.z] { k = (k << 4) | (std.f32.clamp(x, 0.0, 1.0) * 15.0 + 0.5).to_u64() }
+    k
+}
+/// The part that two triangles of about one plane share: its area, its middle, and how far apart the planes are there.
+priv fn Solid.shared(s: Solid, a: u64, b: u64, na: Vec3, nb: Vec3) -> (f32, Vec3, f32) {
+    let o = s.corner(a, 0)
+    let u = (if na.x.abs() < 0.7 { Vec3.X } else { Vec3.Y }).cross(na).normalize_or_zero()
+    let v = na.cross(u)
+    let poly: Vec<(f32, f32)> = [(d.dot(u), d.dot(v)) for d in [s.corner(a, k).sub(o) for k in 0..3u64]]
+    let cut: Vec<(f32, f32)> = [(d.dot(u), d.dot(v)) for d in [s.corner(b, k).sub(o) for k in 0..3u64]]
+    for e in 0..3u64 {
+        let (p, q) = (cut[e], cut[(e + 1) % 3])
+        let next: Vec<(f32, f32)> = []
+        for i in 0..poly.len() {
+            let (g, h) = (poly[i], poly[(i + 1) % poly.len()])
+            let (dg, dh) = ((q.0 - p.0) * (g.1 - p.1) - (q.1 - p.1) * (g.0 - p.0), (q.0 - p.0) * (h.1 - p.1) - (q.1 - p.1) * (h.0 - p.0))
+            if dg >= 0.0 { next.push(g) }
+            if (dg >= 0.0) != (dh >= 0.0) {
+                let k = dg / (dg - dh)
+                next.push((g.0 + (h.0 - g.0) * k, g.1 + (h.1 - g.1) * k))
+            }
+        }
+        poly = move next
+        if poly.len() < 3 { return (0.0, o, 0.0) }
+    }
+    let (area, mx, my, gap) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for i in 0..poly.len() {
+        let (g, h) = (poly[i], poly[(i + 1) % poly.len()])
+        area += (g.0 * h.1 - g.1 * h.0) * 0.5
+        mx += g.0
+        my += g.1
+        gap = std.f32.max(gap, o.add(u.scale(g.0)).add(v.scale(g.1)).sub(s.corner(b, 0)).dot(nb).abs())
+    }
+    let n = poly.len().to_f32()
+    (area, o.add(u.scale(mx / n)).add(v.scale(my / n)), gap)
+}
+/// Whether the sky can be seen from a spot, in one of thirteen ways.
+priv fn Tree.sky(t: Tree, s: Spot, near: f32, mut w: Work) -> bool {
+    let u = (if s.n.x.abs() < 0.7 { Vec3.X } else { Vec3.Y }).cross(s.n).normalize_or_zero()
+    let v = s.n.cross(u)
+    let from = s.at.add(s.n.scale(near * 2.5))
+    if t.ray(from, s.n, 1.0e12, true, mut w).0 < 0.0 { return true }
+    for k in 0..12u32 {
+        let (sa, ca) = core.maths.sin_cos(k.to_f32() * 1.0472 + 0.2)
+        let (st, ct) = core.maths.sin_cos(if k < 6 { 0.6 } else { 1.2 })
+        if t.ray(from, s.n.scale(ct).add(u.scale(ca * st)).add(v.scale(sa * st)), 1.0e12, true, mut w).0 < 0.0 { return true }
+    }
+    false
+}

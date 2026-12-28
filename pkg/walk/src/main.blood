@@ -16,6 +16,10 @@ priv const USAGE: str = r#"words, each key=value:
   swap=K:DIR            with script=: the game half is that folder from tick K on
   skip=no               with play=: whoever skipped a scene on that tape watches it: the button that ends one is taken out
   from=X,Z,YAW          with script= or live=: the walker begins there; the tape plays again only with the same word
+  frame=WAY             what draws: deferred (chapter 13's frame, with the room's lamps; on Metal) or small (the forward renderer)
+  pace=yes              with play= or script=: no picture is kept; the frames are drawn by the deferred path one after another,
+                        for what each part takes, and then sixty a second, for how many come late
+  without=PART,PART     the deferred frame without shadows, contact, soft-shadows, occlusion, fog, reflections or transparents
   body=capsule          the capsule of the world is drawn, and not the figure that follows it
   view=WAY              where shots, sheets and films are taken from: play (the player's camera), side, other (the other side), front
   sheet=FROM:EVERY:N    N pictures from that tick on beside one another, in OUT/NAME-WAY.png
@@ -44,6 +48,10 @@ struct Asked {
     sheet: [u64; 3] = [0; 3]
     film: str = ""
     cook: str = ""
+    small: bool = false
+    pace: bool = false
+    /// Parts of the deferred frame that are left out, to see what one costs.
+    parts: gfx.Parts = gfx.Parts {}
 }
 
 /// From tick `at` on, the image `id` ran.
@@ -96,6 +104,15 @@ fn asked(args: Vec<str>) -> Asked fails { Bad } {
                 if a.from.len() != 3 { fail Bad { why: "from wants X,Z,YAW" } }
             },
             "skip" => a.watches = value == "no",
+            "frame" => { if value != "deferred" && value != "small" { fail Bad { why: "frame= is deferred or small" } }; a.small = value == "small" },
+            "pace" => a.pace = value == "yes",
+            "without" => for part in value.split(",") {
+                match part.clone() {
+                    "contact" => a.parts.contact = false, "soft-shadows" => a.parts.soft_shadows = false, "occlusion" => a.parts.occlusion = false,
+                    "shadows" => a.parts.shadows = false, "fog" => a.parts.fog = false, "reflections" => a.parts.reflections = false, "transparents" => a.parts.transparents = false,
+                    x => fail Bad { why: "no part of the frame is called '$x'" },
+                }
+            },
             "body" => a.capsule = value == "capsule",
             "view" => { if value != "play" && value != "side" && value != "other" && value != "front" { fail Bad { why: "no view is called '$value'" } }; a.view = value },
             "sheet" => {
@@ -110,6 +127,7 @@ fn asked(args: Vec<str>) -> Asked fails { Bad } {
             _ => fail Bad { why: "unknown word '$word'" },
         }
     }
+    if a.pace && a.small { fail Bad { why: "pace= is of the deferred frame" } }
     if a.out.is_empty() || a.scratch.is_empty() || a.toolchain.is_empty() { fail Bad { why: "out=, scratch= and toolchain= are required" } }
     a
 }
@@ -191,13 +209,29 @@ fn begin(a: Asked, move room: walk.Room, image: str) -> (walk.Run, play.Session)
 
 fn tenths(x: f32) -> str { "${(x * 100.0).to_i64().to_f64() / 100.0}" }
 
-/// A picture to be drawn once the run is over.
-struct Shot { tick: u64, scene: gfx.Scene, at: str }
+/// A picture to be drawn once the run is over: by the small renderer from `scene`, by the deferred one from `lit`, which are the
+/// frames that lead up to it, for it leans on those before it.
+struct Shot { tick: u64, scene: gfx.Scene, at: str, lit: Vec<gfx.Frame> = [], made_ns: u64 = 0 }
+
+/// How many frames lead up to a picture: a shadow has come and the light and the fog have settled.
+const LEAD: u64 = 40
 
 /// The size of a picture, and of one in a sheet.
 const WHOLE: gfx.Size = gfx.Size { width: 960, height: 600 }
 const PANEL: gfx.Size = gfx.Size { width: 330, height: 440 }
 const FILM: gfx.Size = gfx.Size { width: 960, height: 540 }
+/// The same for the deferred frame: the window's size, and a film's.
+const WHOLE_LIT: gfx.Size = gfx.Size { width: 1920, height: 1200 }
+const FILM_LIT: gfx.Size = gfx.Size { width: 1280, height: 720 }
+
+fn Asked.size(a: Asked, lit: bool) -> gfx.Size { if a.sheet[2] > 0 { PANEL } else if a.film.is_empty() { if lit { WHOLE_LIT } else { WHOLE } } else if lit { FILM_LIT } else { FILM } }
+
+/// Whether the frame of this tick is needed: it is drawn, or a picture leans on it.
+fn Asked.leads_up(a: Asked, tick: u64) -> bool {
+    if a.pace || !a.film.is_empty() { return true }
+    for s in a.shots { if tick <= s && tick + LEAD > s { return true } }
+    false
+}
 
 /// Where a picture of the figure is taken from that is not the player's: level, always from the same way in the world, and
 /// far enough to see all of it. `side` sees one who faces +z from their left.
@@ -212,7 +246,20 @@ fn posed(view: str, r: walk.Run) -> camera.Seen {
 }
 
 /// What the camera did over a whole run without a window: two looks a tick.
-struct Watched { looks: u64 = 0, blocked: u64 = 0, in_wall: u64 = 0, in_wall_at: u64 = 0, furthest: f32 = 0.0, jumps: u64 = 0, jumped_at: u64 = 0, last: Option<camera.V3> = .None, shots: Vec<Shot> = [], handover: walk.Handover = walk.Handover {} }
+struct Watched { looks: u64 = 0, blocked: u64 = 0, in_wall: u64 = 0, in_wall_at: u64 = 0, furthest: f32 = 0.0, jumps: u64 = 0, jumped_at: u64 = 0, last: Option<camera.V3> = .None, shots: Vec<Shot> = [], handover: walk.Handover = walk.Handover {}, stage: Option<walk.Stage> = .None, lead: Vec<gfx.Frame> = [] }
+
+/// The frame of a look, for the pictures that lean on it.
+fn Watched.light(mut w: Watched, a: Asked, r: walk.Run, seen: camera.Seen, look: camera.Look, corner: walk.Corner) {
+    let stage = std.mem.replace(mut w.stage, .None)
+    if move stage is .Some(s) {
+        if a.leads_up(r.room.world.tick) {
+            let f = s.frame(r, seen, look, 1.0, a.capsule, corner)
+            f.parts = a.parts
+            w.lead.push(move f)
+        } else { s.forget() }
+        w.stage = .Some(move s)
+    }
+}
 
 fn Watched.watch(mut w: Watched, a: Asked, mut r: walk.Run, was: camera.Look, look: camera.Look, shoot: bool) {
     // Ticks that were skipped lie before this one: the picture is a cut, and the only one that was asked for.
@@ -229,45 +276,143 @@ fn Watched.watch(mut w: Watched, a: Asked, mut r: walk.Run, was: camera.Look, lo
         if w.last is .Some(eye) && !seen.jumped { w.furthest = std.f32.max(w.furthest, seen.pose.eye.sub(eye).length()) }
         w.last = .Some(seen.pose.eye)
         if t == 1.0 { w.handover.note(r, seen, cut) }
-        if shoot && t == 1.0 { 
+        if t == 1.0 {
+            let sheet = a.sheet[2] > 0
+            w.light(a, r, if a.view == "play" { seen } else { posed(a.view, r) }, between, walk.Corner { text: if sheet { "TEST BOX ${r.room.world.tick}" } else { "TEST BOX" }, narrow: if sheet { 0.55 } else { 1.0 }, letters: if sheet { 0.8 } else { 1.0 } })
+        }
+        if shoot && t == 1.0 {
             let p = r.now.walker.position
             let sheet = a.sheet[2] > 0
             let from = if a.view == "play" { seen } else { posed(a.view, r) }
             let label = if sheet { "TEST BOX ${r.room.world.tick}" } else { "TEST BOX" }
-            w.shots.push(Shot { tick: r.room.world.tick, scene: walk.scene(r.room, r.before, r.now, r.figure, t, from, label, if sheet { 0.55 } else { 1.0 }, if sheet { 0.8 } else { 1.0 }), at: "walker=${tenths(p.x)},${tenths(p.y)},${tenths(p.z)} yaw=${tenths(look.yaw)} eye_away=${tenths(seen.away)} blocked=${seen.blocked}" })
+            w.shots.push(Shot { tick: r.room.world.tick, scene: walk.scene(r.room, r.before, r.now, r.figure, t, from, label, if sheet { 0.55 } else { 1.0 }, if sheet { 0.8 } else { 1.0 }), at: "walker=${tenths(p.x)},${tenths(p.y)},${tenths(p.z)} yaw=${tenths(look.yaw)} eye_away=${tenths(seen.away)} blocked=${seen.blocked}", lit: std.mem.take(mut w.lead) })
          }
     }
 }
 
 fn Watched.line(w: Watched) -> str { "camera looks=${w.looks} blocked=${w.blocked} in_wall=${w.in_wall} last_in_wall_at=${w.in_wall_at} jumps=${w.jumps} last_jump_at=${w.jumped_at} furthest_between_looks_mm=${(w.furthest * 1000.0).to_u64()}" }
 
-fn drawn(a: Asked, shots: Vec<Shot>) needs { gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { Bad } {
-    let sheet = a.sheet[2] > 0
-    let across = if a.sheet[2] % 6 == 0 || a.sheet[2] > 10 { 6u64 } else { 5 }
-    let down = (shots.len() + across - 1) / across
-    let (wide, high) = (PANEL.width.to_u64(), PANEL.height.to_u64())
-    let whole: Vec<u8> = if sheet { Vec.filled(across * wide * down * high * 4, 255) } else { [] }
-    for n in 0..shots.len() {
-        let shot = shots[n]
-        let size = if sheet { PANEL } else if a.film.is_empty() { WHOLE } else { FILM }
-        let p = try { gfx.render(shot.scene, size)? } catch { _ => fail Bad { why: "tick ${shot.tick} could not be drawn" } }
-        if sheet {
-            let corner = (n / across * high * across + n % across) * wide * 4
-            for y in 0..high { for x in 0..(wide * 4 - 8) { whole[corner + y * across * wide * 4 + x] = p.colour[y * wide * 4 + x] } }
-            continue
-        }
-        let number = "0000$n"
-        let file = if a.film.is_empty() { std.path.join(a.out, "${a.name}-${shot.tick}.png") } else { std.path.join(a.film, "${number[(number.len() - 5)..number.len()]}.png") }
-        try { std.sys.Fs.write(file, p.colour_png())? } catch { _ => fail Bad { why: "$file could not be written" } }
-        if a.film.is_empty() { say("picture $file check=${gfx.check(p.colour).word()} walker_dots=${p.dots_of(walk.WALKER)} ${shot.at}") }
+/// Draws the pictures through the deferred path, off screen, each after the frames that lead up to it.
+fn drawn_lit(a: Asked, stage: walk.Stage, shots: Vec<Shot>) needs { gfx.Frames, std.sys.Fs, std.sys.Stdio } fails { Bad, gfx.GpuError } {
+    stage.put()?
+    say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()} reckoned=${gfx.Frames.sizes().inner.width}x${gfx.Frames.sizes().inner.height}")
+    let out = Album.new(a, shots.len(), true)
+    for shot in shots {
+        for f in shot.lit { let _ = gfx.Frames.draw(f)? }
+        out.take(a, shot, gfx.Frames.read(.Shown)?, "")?
     }
-    if sheet {
+    out.close(a, shots)?
+}
+
+/// What a frame costs: every fourth of a whole run, one after another, off screen, each waited for and timed by the chip's own clock.
+fn costs(stage: walk.Stage, shots: Vec<Shot>) needs { gfx.Frames, std.sys.Clock, std.sys.Stdio } fails { gfx.GpuError } {
+    stage.put()?
+    let (whole, chip): (Vec<f32>, Vec<f32>) = ([], [])
+    let (worst, at): (f32, u64) = (0.0, 0)
+    let parts: Vec<Vec<f32>> = []
+    for _ in gfx.PASSES { parts.push([]) }
+    // The first frames wait for the chip to wake: they are drawn and not counted.
+    for i in 0..std.num.min(shots.len(), 60) { let _ = gfx.Frames.draw(shots[i].lit[0])? }
+    for i in 0..shots.len() / 4 {
+        let start = std.sys.Clock.now()
+        let _ = gfx.Frames.draw(shots[i * 4].lit[0])?
+        whole.push((std.sys.Clock.now() - start).to_f32() / 1000000.0)
+        let times = gfx.Frames.times()
+        if times.chip > worst { worst = times.chip; at = shots[i * 4].tick }
+        chip.push(times.chip)
+        for p in 0..parts.len() { if times.passes[p] >= 0.0 { parts[p].push(times.passes[p]) } }
+    }
+    say("one after another frames=${whole.len()} ${middle("whole_ms", whole)} ${middle("chip_ms", chip)} dearest_tick=$at")
+    for p in 0..parts.len() { if parts[p].len() > 0 { say("  ${middle(gfx.PASSES[p], parts[p])}") } }
+}
+
+/// How many of a whole run's frames come late at sixty a second, off screen, handed over as a window's are: a frame waits for the
+/// one two before it and for no other. That one is due when this one begins, so a frame that has to wait shows that it was late. To hand
+/// a frame over takes a while by itself: `HANDED` is more than that ever is with nothing to wait for. A chip that is given time runs
+/// slower, so none of this says what a frame costs.
+fn paced(stage: walk.Stage, shots: Vec<Shot>) needs { gfx.Frames, std.sys.Clock, std.sys.Stdio } fails { gfx.GpuError } {
+    stage.put()?
+    let refresh: u64 = 16_666_667
+    for i in 0..std.num.min(shots.len(), 60) { let _ = gfx.Frames.draw(shots[i].lit[0])? }
+    let (handed, behind): (Vec<f32>, Vec<f32>) = ([], [])
+    let late: Vec<u64> = Vec.filled((shots.len() + 299) / 300, 0)
+    let began = std.sys.Clock.now()
+    for i in 0..shots.len() {
+        let due = began + i * refresh
+        let now = std.sys.Clock.now()
+        if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+        let start = std.sys.Clock.now()
+        let _ = gfx.Frames.draw(shots[i].lit[0])?
+        let done = std.sys.Clock.now()
+        let made = shots[i].made_ns
+        if done - start + made > HANDED { late[i / 300] += 1 }
+        handed.push((done - start + made).to_f32() / 1000000.0)
+        behind.push((done + made - due).to_f32() / 1000000.0)
+    }
+    let all: u64 = 0
+    for n in late { all += n }
+    say("pace frames=${shots.len()} late=$all in_each_five_seconds=$late ${middle("handed_over_in_ms", handed)} ${middle("behind_ms", behind)} longest_behind_ms=${tenths(share(behind, 1.0))}")
+}
+
+/// Making a frame and handing it over, in nanoseconds, at the longest with nothing to wait for.
+const HANDED: u64 = 6_000_000
+
+fn middle(name: str, all: Vec<f32>) -> str { "$name median=${tenths(share(all, 0.5))} of_100_the_worst=${tenths(share(all, 0.99))}" }
+
+/// What the share `k` of all of them is not above.
+fn share(all: Vec<f32>, k: f32) -> f32 {
+    if all.len() == 0 { return 0.0 }
+    let s = all.clone()
+    s.sort_by { a, b => a.cmp(b) }
+    s[(k * (s.len() - 1).to_f32()).to_u64()]
+}
+
+/// Where the pictures of a run go: files of their own, a film's, or one sheet.
+struct Album { size: gfx.Size, across: u64, down: u64, whole: Vec<u8>, taken: u64 = 0 }
+
+fn Album.new(a: Asked, n: u64, lit: bool) -> Album {
+    let across = if a.sheet[2] % 6 == 0 || a.sheet[2] > 10 { 6u64 } else { 5 }
+    let down = (n + across - 1) / across
+    Album { size: a.size(lit), across, down, whole: if a.sheet[2] > 0 { Vec.filled(across * down * PANEL.dots() * 4, 255) } else { [] } }
+}
+
+fn Album.take(mut b: Album, a: Asked, shot: Shot, rgba: Vec<u8>, more: str) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let n = b.taken
+    b.taken += 1
+    if a.sheet[2] > 0 {
+        let (wide, high) = (PANEL.width.to_u64(), PANEL.height.to_u64())
+        let corner = (n / b.across * high * b.across + n % b.across) * wide * 4
+        for y in 0..high { for x in 0..(wide * 4 - 8) { b.whole[corner + y * b.across * wide * 4 + x] = rgba[y * wide * 4 + x] } }
+        return
+    }
+    let number = "0000$n"
+    let file = if a.film.is_empty() { std.path.join(a.out, "${a.name}-${shot.tick}.png") } else { std.path.join(a.film, "${number[(number.len() - 5)..number.len()]}.png") }
+    try { std.sys.Fs.write(file, gfx.png(rgba, b.size))? } catch { _ => fail Bad { why: "$file could not be written" } }
+    if a.film.is_empty() { say("picture $file check=${gfx.check(rgba).word()} $more${shot.at}") }
+}
+
+fn Album.close(b: Album, a: Asked, shots: Vec<Shot>) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if a.sheet[2] > 0 {
         let file = std.path.join(a.out, "${a.name}-${a.view}.png")
-        try { std.sys.Fs.write(file, gfx.png(whole, gfx.Size { width: (across * wide).to_u32(), height: (down * high).to_u32() }))? } catch { _ => fail Bad { why: "$file could not be written" } }
+        try { std.sys.Fs.write(file, gfx.png(b.whole, gfx.Size { width: b.across.to_u32() * PANEL.width, height: b.down.to_u32() * PANEL.height }))? } catch { _ => fail Bad { why: "$file could not be written" } }
         say("sheet $file ticks=${shots[0].tick}..${shots[shots.len() - 1].tick} every=${a.sheet[1]}")
     }
     if !a.film.is_empty() { say("film ${a.film} pictures=${shots.len()}") }
 }
+
+fn drawn(a: Asked, shots: Vec<Shot>) needs { gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let out = Album.new(a, shots.len(), false)
+    for shot in shots {
+        let p = try { gfx.render(shot.scene, a.size(false))? } catch { _ => fail Bad { why: "tick ${shot.tick} could not be drawn" } }
+        out.take(a, shot, p.colour, "walker_dots=${p.dots_of(walk.WALKER)} ")?
+    }
+    out.close(a, shots)?
+}
+
+/// The deferred frame is held to its time on Metal only, and only there MetalFX enlarges it.
+fn can_be_lit() -> bool { std.os.target() is std.os.Os.MacOs }
+const NO_METAL: str = "this machine has no Metal"
+fn small_instead(why: str) -> str { "NOTE the deferred frame is not drawn: ${live.one_line(why)}. The small renderer draws instead: one sun, none of the room's lamps (frame=small asks for it)" }
 
 /// Makes the library of clips from the files, once: reading text takes seconds, reading the library does not.
 fn cook(a: Asked) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, walk.Stopped } {
@@ -315,8 +460,12 @@ fn figure(a: Asked, r: walk.Run) -> Option<walk.Moving> needs { std.sys.Fs, std.
 /// What a replay in another room ends with.
 priv const ANOTHER_ROOM: u8 = 3
 
+/// What a run with no window leaves: its exit status, and what is to be drawn.
+struct Left { status: u8, shots: Vec<Shot> = [], stage: Option<walk.Stage> = .None }
+fn Watched.left(mut w: Watched, status: u8) -> Left { Left { status, shots: std.mem.take(mut w.shots), stage: std.mem.replace(mut w.stage, .None) } }
+
 /// Plays a script or a tape with no window. Answers the exit status and the pictures to be drawn.
-fn unseen(a: Asked, move room: walk.Room, mark: u64) -> (u8, Vec<Shot>) needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Bad, walk.Stopped } {
+fn unseen(a: Asked, move room: walk.Room, mark: u64) -> Left needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Bad, walk.Stopped } {
     let replay = !a.play.is_empty()
     let script: Option<host.PadScript> = .None
     let tape = sim.Tape.new()
@@ -330,7 +479,7 @@ fn unseen(a: Asked, move room: walk.Room, mark: u64) -> (u8, Vec<Shot>) needs { 
         let (can, why) = walk.same_room(want.room, mark)
         if !can {
             say("ANOTHER ROOM $why. Nothing was played. (Its log names the room ${hex(want.room ?? 0)}; this one is ${hex(mark)}.)")
-            return (ANOTHER_ROOM, [])
+            return Left { status: ANOTHER_ROOM }
         }
         if !why.is_empty() { say("NOTE $why") }
     } else {
@@ -342,6 +491,7 @@ fn unseen(a: Asked, move room: walk.Room, mark: u64) -> (u8, Vec<Shot>) needs { 
     let log = Log { room: .Some(mark), first: s.id() }
     if replay && s.id() != want.first { say("NOTE the tape was made on the image ${want.first}, which is not kept here: the sources as they are now play it") }
     let (touch, look, keys, watched) = (walk.Touch {}, camera.Look { yaw: if a.from.len() == 3 { a.from[2] } else { 0.0 } }, host.Input.new(), Watched {})
+    if !a.small && (a.pace || !a.film.is_empty() || a.shots.len() > 0) { watched.stage = .Some(walk.Stage.new(r)) }
     let ticks = if replay { tape.len() } else if script is .Some(p) { p.len() } else { 0 }
     let (differs, last_differs, skipped): (u64, u64, u64) = (0, 0, 0)
     // The last tick at which a scene had anything of the picture, and the last with the button in the tape that ends one.
@@ -360,6 +510,7 @@ fn unseen(a: Asked, move room: walk.Room, mark: u64) -> (u8, Vec<Shot>) needs { 
             if receipt.taken() { log.taken.push(walk.main.Taken { at: i + 1, id: s.id() }) }
         }
         let was = look
+        let began = std.sys.Clock.now()
         let input = if replay {
             let input = tape.at(i).input
             if a.watches && input.hands is .Some(h) {
@@ -382,7 +533,8 @@ fn unseen(a: Asked, move room: walk.Room, mark: u64) -> (u8, Vec<Shot>) needs { 
         if r.seen.eyes > 0.0 { scene_until = i + 1 }
         // What the player skips is shown to nobody, here too.
         if r.seen.hurry { skipped += 1; continue }
-        watched.watch(a, mut r, was, look, a.shots.contains(i + 1) || (!a.film.is_empty() && i % 2 == 1))
+        watched.watch(a, mut r, was, look, a.pace || a.shots.contains(i + 1) || (!a.film.is_empty() && i % 2 == 1))
+        if a.pace && watched.shots.len() > 0 { watched.shots[watched.shots.len() - 1].made_ns = std.sys.Clock.now() - began }
     }
     s.close()
     log.hashes = r.hashes.clone()
@@ -404,11 +556,11 @@ fn unseen(a: Asked, move room: walk.Room, mark: u64) -> (u8, Vec<Shot>) needs { 
         let may = std.num.max(scene_until, button_until)
         let same = last_differs <= may && may < ticks
         say("watched differs=$last_differs scene_until=$scene_until button_until=$button_until of $ticks same_world_after=$same last=${hex(r.hashes[ticks - 1])}")
-        return (if watched.in_wall > 0 || !same { 1 } else { 0 }, std.mem.take(mut watched.shots))
+        return watched.left(if watched.in_wall > 0 || !same { 1 } else { 0 })
     }
     if replay { say("replay ticks_that_differ=$differs of $ticks") } else { keep(a, r, log)? }
     let status: u8 = if differs > 0 || watched.in_wall > 0 { 1 } else { 0 }
-    (status, std.mem.take(mut watched.shots))
+    watched.left(status)
 }
 
 // ---- by hand ------------------------------------------------------------------------------
@@ -435,8 +587,8 @@ fn Bench.new(s: play.Session) -> Bench needs { std.sys.Fs } {
     Bench { hand: walk.Hand.new(), folder: folder.clone(), on_disk: sources_now(folder) }
 }
 
-/// One picture of a run by hand (`walk.Hand.frame`), with edits of the game taken as they come. The window's loop calls it, and `live=` with no window.
-fn Bench.frame(mut b: Bench, a: Asked, mut reload: live.Reload, mut r: walk.Run, mut s: play.Session, mut log: Log, mut frame: host.Frame) -> host.Next needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+/// The look for one picture of a run by hand (`walk.Hand.turn`), with edits of the game taken as they come. The window's loop calls it, and `live=` with no window.
+fn Bench.turn(mut b: Bench, a: Asked, mut reload: live.Reload, mut r: walk.Run, mut s: play.Session, mut log: Log, mut frame: host.Frame) -> Option<walk.Looked> needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     // ---- an edit of the game, on its way without a wait ----
     if frame.number % LOOK_AT_SOURCES == 0 {
         let is_now = sources_now(b.folder)
@@ -452,7 +604,7 @@ fn Bench.frame(mut b: Bench, a: Asked, mut reload: live.Reload, mut r: walk.Run,
         if ended is .Some(refused) { say("NOT TAKEN, the old code goes on: ${refused.line()}") }
     }
     if frame.pad_change != .Same { say("gamepad ${if frame.pad.there { "there" } else { "gone: keyboard and mouse" }}") }
-    let next = b.hand.frame(mut r, mut frame, std.sys.Clock.now()) { mut run, input =>
+    let next = b.hand.turn(mut r, mut frame, std.sys.Clock.now()) { mut run, input =>
         if reload.ready() {
             let receipt = reload.swap(mut s.live, std.sys.Clock.now()) { => std.sys.Clock.now() }
             if receipt.taken() { log.taken.push(walk.main.Taken { at: run.room.world.tick + 1, id: s.id() }) }
@@ -475,9 +627,25 @@ fn keep_now(a: Asked, r: walk.Run, mut log: Log) needs { std.sys.Fs } fails { Ba
     keep(a, r, log)?
 }
 
-fn by_hand(a: Asked, mut window: host.Window, mut r: walk.Run, mut s: play.Session, mut log: Log) -> host.Ran needs { gfx.Gpu, host.System, live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
-    let (b, reload) = (Bench.new(s), live.Reload.new(s.plan.clone()))
-    let ran = try host.run(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.Next => b.frame(a, mut reload, mut r, mut s, mut log, mut frame) }
+fn by_hand(a: Asked, mut window: host.Window, mut b: Bench, mut r: walk.Run, mut s: play.Session, mut log: Log) -> host.Ran needs { gfx.Gpu, host.System, live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
+    let reload = live.Reload.new(s.plan.clone())
+    let ran = try host.run(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.Next =>
+        match b.turn(a, mut reload, mut r, mut s, mut log, mut frame) { .Some(l) => host.Next.Show(r.shown(l.seen, l.t, b.hand.capsule)), .None => host.Next.Quit }
+    }
+    reload.close()
+    if !b.hand.broke.is_empty() { say("STOPPED ${b.hand.broke}") }
+    ran?
+}
+
+/// The same through the deferred frame, with the room's lamps.
+fn by_hand_lit(a: Asked, mut window: host.Window, mut b: Bench, mut r: walk.Run, mut s: play.Session, mut log: Log) -> host.Ran needs { gfx.Frames, host.System, live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
+    let stage = walk.Stage.new(r)
+    stage.put()?
+    say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
+    let reload = live.Reload.new(s.plan.clone())
+    let ran = try host.run_frames(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.NextFrame =>
+        match b.turn(a, mut reload, mut r, mut s, mut log, mut frame) { .Some(l) => host.NextFrame.Show(stage.frame(r, l.seen, b.hand.look, l.t, b.hand.capsule, walk.Corner {})), .None => host.NextFrame.Quit }
+    }
     reload.close()
     if !b.hand.broke.is_empty() { say("STOPPED ${b.hand.broke}") }
     ran?
@@ -496,7 +664,7 @@ fn with_no_window(a: Asked, mut r: walk.Run, mut s: play.Session, mut log: Log) 
         let began = std.sys.Clock.now()
         frame.number = frames
         frame.pad = script.at(r.room.world.tick)
-        let _ = b.frame(a, mut reload, mut r, mut s, mut log, mut frame)
+        let _ = b.turn(a, mut reload, mut r, mut s, mut log, mut frame)
         let took = std.sys.Clock.now() - began
         longest = std.num.max(longest, took)
         if r.room.world.tick / 60 != said {
@@ -536,11 +704,29 @@ pub fn main() -> u8 {
         let marked: Option<u64> = try room.mark()
         let Option.Some(mark) = marked else { return stopped("the room as built could not be packed") }
         if !a.script.is_empty() || !a.play.is_empty() {
-            let (status, shots) = try { unseen(a, move room, mark)? } catch {
+            let left = try { unseen(a, move room, mark)? } catch {
                 Bad { why } => return stopped(why),
                 walk.Stopped { why } => return stopped(why),
             }
+            let (status, shots) = (left.status, left.shots)
             if shots.len() == 0 { return status }
+            if left.stage is .Some(stage) {
+                let sizes = walk.stage_sizes().shown_at(a.size(true))
+                let is_done = try {
+                    if !can_be_lit() { fail gfx.GpuError { why: NO_METAL.clone() } }
+                    if a.pace { provide { gfx.FramesBelow, gfx.Frames.Bgpu(sizes, gfx.How { timed: true }) } { costs(stage, shots)? } }
+                    provide { gfx.FramesBelow, gfx.Frames.Bgpu(sizes, gfx.How {}) } { if a.pace { paced(stage, shots)? } else { drawn_lit(a, stage, shots)? } }
+                    true
+                } catch {
+                    Bad { why } => return stopped(why),
+                    gfx.GpuError { why } => {
+                        if a.pace { return stopped(why) }
+                        say(small_instead(why))
+                        false
+                    }
+                }
+                if is_done { return status }
+            }
             try { provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } { drawn(a, shots)? } } catch {
                 Bad { why } => return stopped(why),
                 gfx.GpuError { why } => return stopped(why),
@@ -558,9 +744,16 @@ pub fn main() -> u8 {
             if ended is .Err(e) { return stopped(e.why) }
             return if kept is .Err(e) { stopped(e.why) } else { 0 }
         }
-        let window = try { host.Window.open(title: "TEST BOX: duniya, a grey room", width: 1440, height: 900, takes_focus: true)? } catch { host.Error { why } => return stopped(why) }
-        // The Gpu presents to the window, so it goes first: its `provide` is left before the window is closed.
-        let shown = try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { by_hand(a, mut window, mut r, mut s, mut log)? } }
+        let first = if a.small { gfx.Size { width: 1440, height: 900 } } else { WHOLE_LIT }
+        let window = try { host.Window.open(title: "TEST BOX: duniya, a grey room", width: first.width, height: first.height, takes_focus: true)? } catch { host.Error { why } => return stopped(why) }
+        // The layer presents to the window, so it goes first: its `provide` is left before the window is closed, and before another
+        // presents there. What stops the deferred frame ends neither the run nor the window: the small renderer goes on from the same tick.
+        let b = Bench.new(s)
+        let lit: Option<Result<host.Ran, gfx.GpuError>> = if a.small { .None } else if !can_be_lit() { say(small_instead(NO_METAL)); .None } else {
+            let ran = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(walk.stage_sizes(), gfx.How { to: window.target() }) } { by_hand_lit(a, mut window, mut b, mut r, mut s, mut log)? } }
+            if ran is .Err(e) { say(small_instead(e.why)); .None } else { .Some(move ran) }
+        }
+        let shown = lit ?? try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { by_hand(a, mut window, mut b, mut r, mut s, mut log)? } }
         window.close()
         s.close()
         let kept = try keep_now(a, r, mut log)

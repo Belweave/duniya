@@ -1,0 +1,99 @@
+# glb
+
+A model somebody brings, as plain data. A GLB file goes in as bytes; meshes, materials, pictures, a skeleton, clips and morphs
+come out, with a warning for everything that was left behind; a judge then says in words what is wrong with the shape. It opens no
+file, reads no clock, draws nothing and is granted nothing (`caps: []`); it depends on `core` and on Blood's own `image`. Parts of it came from Bones: [COPIED.md](COPIED.md).
+
+```sh
+pkg/glb/tools/look-at.sh FILE.glb              # what is in a file, what was left behind, what the judge says
+pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png     # and a picture of it, from the front and from the back
+blood test pkg/glb                             # on GLBs made in the tests: nobody's model is needed
+python3 pkg/glb/tools/plant.py                 # plants faults, each of which a test must catch (in copies only)
+python3 -I pkg/glb/tools/compare.py FILE.glb…  # the reader held against the files' own numbers, read by other code
+```
+
+```blood
+let b = glb.read(bytes, glb.Limits { max_bytes: 256 * 1_048_576 }) catch { e => return refuse(e.code, e.at, e.what, e.next) }
+for w in b.warnings { say("${w.at}: ${w.what}") }
+let j = glb.judge(b.model, "old_barrel.glb")
+if !j.sound() { say(j.text(true)) }
+for g in b.model.meshes { draw(g.pos, g.nrm, g.idx, b.model.materials[g.material.to_u64()]) }
+```
+
+| Name | What it is |
+|---|---|
+| `read(bytes, limits)` | The reader. Any bytes are safe: a `Brought` or a `Refusal`, never a trap. |
+| `Limits` | `max_bytes` (1 GiB) for everything the read asks for, and `key_rate` (30 keys a second) for curves. |
+| `Brought` | `model`, `warnings`, `lights`, `charged` (the most at one time: a limit of this much is just enough), `asked`, `hash()`. |
+| `Refusal` | `code`, `at` (a path into the JSON such as `/accessors/3`, or `byte 12`), `what`, `next`. |
+| `Model` | Lists that name each other by index: `meshes`, `materials`, `pictures`, `nodes`, `skeletons`, `clips`. `weight()`, `hash()`. |
+| `Mesh` | Flat lists: `pos nrm tan uv uv2 color joints weights idx`, and `morphs`. `flat` when the file had no normals. `problem()`, `bounds()`. |
+| `Material`, `Slot` | Numbers and eight picture slots. A slot says which picture, which of the two sets of coordinates, how it goes on past its edge, and whether its dots are squares. |
+| `Node`, `Skeleton`, `Clip`, `Track`, `MorphTrack` | The tree, parents first; joints as nodes; keys with straight lines between them, or jumps. |
+| `Light` | A lamp of the file, where its node stands at rest. |
+| `READ` | The extensions that are read. |
+| `judge(model, name)` | What is wrong with the shape. `name` says what it is, for its usual size: the file's name will do. |
+| `Judged`, `Finding` | `about`, `faults`, `notes`, `unlooked`; each finding with its places. `sound()`: no fault. `text(long)`: one a line. |
+| `Model.problem()` | Nothing, or which index names nothing or which number is none. What `read` gives has no problem. |
+| `Model.at_rest()` | The meshes where their nodes and joints put them, for a look at the whole. |
+
+Codes: `not_glb` `cut_short` `wrong_version` `bad_json` `bad_value` `missing` `past_end` `does_not_fit` `too_large` `compressed`
+`extension_not_read` `outside_file`.
+
+## What it changes
+
+- Where a picture is moved, turned or scaled on a surface (`KHR_texture_transform`), that is worked into `uv` or `uv2`. A material may
+  place its pictures in two ways; a third is told and follows the first. When no picture needs a second way, `uv2` is the file's
+  other set as it is.
+- Curves become straight lines; strips and fans become triangles; small whole numbers become floats.
+- No normals: every triangle gets three points of its own and a flat normal, as glTF asks.
+- Of more than four joints a vertex the four strongest stay. Weights add up to one.
+- Nodes outside the scene that the file shows keep their place and show nothing.
+- Numbers that are not finite are mended where a model can live with it, and told. A position that is none is refused.
+
+## What it says no to, and what it says
+
+A warning is given for **every extension that is not read**, known by name or not, wherever it stands; for one that a file calls
+required, the file is refused. So are attributes, morph parts, maps and cameras told that are not read. Files packed with Draco or
+meshopt are refused with what to do. A picture that is damaged, missing or of an unknown kind is told, and the model comes without it.
+
+## The budget
+
+Everything the read takes is charged against `max_bytes` **before** it is taken, so a small file made to do harm cannot ask for much.
+
+- **The JSON.** `std.json` has no limit of its own: a file of `[[[[[[0]]]]]],` over and over took 151 bytes of memory for each of its own.
+  So the values are counted first, without making any, and 256 bytes are charged for each value and bracket and 3 for each byte.
+- **Pictures.** Their four bytes a dot, and 24 more a dot while the decoder works. Measured on 4096 x 4096: a PNG of 16 bits took
+  12 a dot in all, a progressive JPEG 11. WebP was not measured.
+- An object with more than 1024 names is refused: looking through it again and again would take time, not memory.
+
+Tests pin what two files are charged, to the byte, so a charge that is taken out shows. The damage test reads 400 broken files a
+seed. What is not bounded is time in a picture's decoder.
+
+## The judge
+
+Nobody wrote down what a file was meant to be. So a **fault** is only what is wrong for every use, and a **note** is what may be meant.
+
+| Looked at | Fault | Note |
+|---|---|---|
+| Numbers | An index that names nothing, a number that is none, a model in one point | |
+| Unit | More than 20 times off from what its name says it is: a fox of 155 m; it says by what to scale | 5 to 20 times off; over 500 m, under 1 cm |
+| Axis, ground | | It lies on its back; it stands off centre, above or below the ground |
+| Bodies | Faces that look inwards | The same in what holds all the rest: a room, a sky |
+| Holes | One that somebody outside can look into | Open underneath; sheets such as leaves and cloth |
+| Flicker | Two colours in one plane, facing one way | Slivers; triangles that lie twice |
+| Whole | | Hangs in the air; wholly hidden in another body |
+
+The back of a lining is not taken for a body inside out when another body covers it. A mesh whose material shows both sides is not
+judged for holes and sides, and that is said. A model with a skeleton is judged where its joints put it at rest.
+
+What it did not look at it says: over 2,000,000 triangles it judges nothing but the numbers, over 400,000 it leaves out what flickers
+and what hangs, over 300 bodies what hangs, and each look ends after a counted number of steps. It never waits on a clock, so the same model
+gets the same words everywhere. Its own memory is **not** charged against `Limits`: it grows with the number of triangles.
+
+It does not judge clips, weights, pictures or taste, nor whether a body cuts through another.
+
+## The same bits
+
+The same file gives the same `hash()` on every machine: sines come from `core.maths`, and no number in a model is a NaN. A test pins
+the hash of two GLBs, one with a PNG and a JPEG in it.

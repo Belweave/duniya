@@ -1,0 +1,101 @@
+/// The bodies of a model against one another: which touch, which hang in the air, which nobody sees.
+namespace glb
+
+struct Bodies { body: Vec<Solid> = [], tree: Vec<Tree> = [], box: Vec<Aabb> = [], reach: f32 = 0.0, floor: f32 = 0.0 }
+/// Bodies nearer than a two hundred and fiftieth of the whole count as touching.
+fn Bodies.of(s: Solid, faces: [[u32]], whole: Aabb) -> Bodies {
+    let o = Bodies { reach: whole.size().length() * 0.004, floor: whole.min.y }
+    for f in faces {
+        let b = s.part(f)
+        o.box.push(bounds_of(b.p))
+        o.tree.push(Tree.of(b.p, b.tri))
+        o.body.push(move b)
+    }
+    o
+}
+fn root(g: [u64], i0: u64) -> u64 {
+    let i = i0
+    while g[i] != i { i = g[i] }
+    i
+}
+/// For each body the first of those it hangs together with.
+fn Bodies.groups(s: Bodies, mut w: Work) -> Vec<u64> {
+    let up = [i for i in 0..s.body.len()]
+    for i in 0..up.len() { for j in 0..i {
+        let (a, b) = (root(up, i), root(up, j))
+        if a != b && s.touch(i, j, mut w) { up[std.num.max(a, b)] = std.num.min(a, b) }
+    } }
+    [root(up, i) for i in 0..up.len()]
+}
+/// Whether each body hangs together with the most surface, which is the model, or stands on the ground.
+fn Bodies.held(s: Bodies, group: [u64]) -> Vec<bool> {
+    let area: Vec<f32> = Vec.filled(group.len(), 0.0f32)
+    let low: Vec<f32> = Vec.filled(group.len(), std.f32.MAX)
+    for i in 0..group.len() {
+        for f in 0..s.body[i].faces() { area[group[i]] += s.body[i].across(f).length() }
+        low[group[i]] = std.f32.min(low[group[i]], s.box[i].min.y)
+    }
+    let most: u64 = 0
+    for i in 0..area.len() { if area[i] > area[most] { most = i } }
+    [g == most || low[g] - s.floor <= s.reach for g in group]
+}
+priv fn Bodies.touch(s: Bodies, i: u64, j: u64, mut w: Work) -> bool {
+    if box_gap(s.box[i], s.box[j]) > s.reach { return false }
+    for (a, b) in [(i, j), (j, i)] {
+        let (lo, hi) = (s.box[b].min.sub(Vec3.splat(s.reach)), s.box[b].max.add(Vec3.splat(s.reach)))
+        for p in s.body[a].p { if within(p, lo, hi) && (s.tree[b].nearest(p, s.reach, mut w).1 != NO_INDEX || s.tree[b].inside(p, mut w)) { return true } }
+    }
+    // They may cross with no corner near: edges through faces.
+    for (a, b) in [(i, j), (j, i)] { for c in 0..s.body[a].tri.len() {
+        let (p, e) = (s.body[a].p[s.body[a].tri[c].to_u64()], s.body[a].p[s.body[a].tri[after(c)].to_u64()])
+        let len = p.distance(e)
+        if len > s.reach && s.tree[b].ray(p, e.sub(p).scale(1.0 / len), len, true, mut w).0 >= 0.0 { return true }
+    } }
+    false
+}
+fn box_gap(a: Aabb, b: Aabb) -> f32 { a.min.sub(b.max).max(b.min.sub(a.max)).max(Vec3.ZERO).length() }
+
+/// How far a loose group is from what is held, and from which body: `NO_INDEX` is the ground. From forty-eight points of each and
+/// back again, so it may be told a little too far.
+fn Bodies.gap(s: Bodies, group: [u64], held: [bool], g: u64, mut w: Work) -> (f32, u32) {
+    let best = (std.f32.MAX, NO_INDEX)
+    for i in 0..group.len() {
+        if group[i] != g { continue }
+        // Models that stand elsewhere than on 0 fly, or hang: their lowest point is no ground.
+        if s.floor.abs() <= s.reach && s.box[i].min.y - s.floor < best.0 { best = (s.box[i].min.y - s.floor, NO_INDEX) }
+        for j in 0..group.len() {
+            if !held[j] || box_gap(s.box[i], s.box[j]) >= best.0 { continue }
+            for (a, b) in [(i, j), (j, i)] { for k in 0..s.body[a].p.len() { if k % (s.body[a].p.len() / 48 + 1) == 0 {
+                let (p, d) = (s.body[a].p[k], std.f32.MAX)
+                for _n in 0..4 {
+                    let q = s.tree[b].nearest(p, std.f32.MAX, mut w)
+                    let r = s.tree[a].nearest(q.2, std.f32.MAX, mut w)
+                    if !(r.0 < d) { break }
+                    d = r.0
+                    p = r.2
+                }
+                if d < best.0 { best = (d, j.to_u32()) }
+            } } }
+        }
+    }
+    best
+}
+/// Whether the whole surface of a body lies inside of these others by more than a hair. Its points are looked at a twentieth of
+/// it apart: between two bodies that hide its ends, a long side may be in plain view.
+fn Bodies.hidden(s: Bodies, i: u64, near: [u64], hair: f32, mut w: Work) -> bool {
+    if near.is_empty() { return false }
+    let q = s.body[i]
+    let step = std.f32.max(s.box[i].size().length() * 0.05, hair)
+    for f in 0..q.faces() {
+        let up = q.normal(f).scale(hair)
+        let (a, b, d) = (q.corner(f, 0), q.corner(f, 1), q.corner(f, 2))
+        let n = std.num.clamp(std.f32.ceil(std.f32.max(a.distance(b), std.f32.max(b.distance(d), d.distance(a))) / step).to_u64(), 2u64, 24u64)
+        for x in 0..=n { for y in 0..=n - x {
+            let at = a.add(b.sub(a).scale(x.to_f32() / n.to_f32())).add(d.sub(a).scale(y.to_f32() / n.to_f32())).add(up)
+            let held = false
+            for j in near { if !held && s.tree[j].inside(at, mut w) { held = true } }
+            if !held { return false }
+        } }
+    }
+    true
+}

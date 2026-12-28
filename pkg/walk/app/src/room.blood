@@ -5,7 +5,7 @@ namespace walk_app
 
 const TITLE: str = "TEST BOX: a grey room"
 /// The part of the window to draw in, and a picture of a replay as `pkg/walk` draws one, in dots.
-const WINDOW: gfx.Size = gfx.Size { width: 1440, height: 900 }
+const WINDOW: gfx.Size = gfx.Size { width: 1920, height: 1200 }
 const PICTURE: gfx.Size = gfx.Size { width: 960, height: 600 }
 
 struct Stop { why: str }
@@ -92,26 +92,48 @@ fn drawn(mut j: ship.Journal, shots: Vec<Shot>) needs { gfx.Gpu, std.sys.Fs, std
     }
 }
 
-fn in_window(mut j: ship.Journal, mut window: host.Window, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Gpu, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
-    let h = walk.Hand.new()
-    let ran = try host.run(mut window, .Some(.Escape)) { (mut frame: host.Frame) -> host.Next =>
-        let now = std.sys.Clock.now()
-        // The second time it is asked, the first picture has been shown.
-        if frame.number == 1 { j.say("first_picture_ms=${(now - began) / 1_000_000}") }
-        let next = h.frame(mut r, mut frame, now) { mut run, input => tick(mut run, input, s) }
-        if h.is_due(r) { let _ = j.keep_session("session", built.APP.half, r.tape, r.hashes, r.figure_hashes()) }
-        next
-    }
+/// What the window shows first, through the window's own path but for the window: the deferred frame, off screen, at the window's size.
+fn first(mut j: ship.Journal, mut r: walk.Run) needs { gfx.Frames, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let stage = walk.Stage.new(r)
+    stage.put()?
+    let seen = r.look(camera.Look {}, 1.0, sim.DT)
+    let _ = gfx.Frames.draw(stage.frame(r, seen, camera.Look {}, 1.0, false, walk.Corner {}))?
+    let dots = gfx.Frames.read(.Shown)?
+    let kept = j.place.keep("first.png", gfx.png(dots, gfx.Frames.sizes().output))
+    j.say("picture first.png frame=deferred check=${gfx.check(dots).word()} kept=$kept")
+}
+
+/// One turn of the window's loop, whichever renderer is to draw what it answers.
+fn turn(mut j: ship.Journal, mut h: walk.Hand, mut r: walk.Run, s: play.Session, mut frame: host.Frame, began: u64) -> Option<walk.Looked> needs { api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    // The second time it is asked, the first picture has been shown.
+    if frame.number == 1 { j.say("first_picture_ms=${(now - began) / 1_000_000}") }
+    let looked = h.turn(mut r, mut frame, now) { mut run, input => tick(mut run, input, s) }
+    if h.is_due(r) { let _ = j.keep_session("session", built.APP.half, r.tape, r.hashes, r.figure_hashes()) }
     if !h.broke.is_empty() { j.say("STOPPED ${h.broke}") }
-    ran?
+    looked
+}
+
+fn in_window(mut j: ship.Journal, mut window: host.Window, mut h: walk.Hand, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Gpu, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    host.run(mut window, .Some(.Escape), { (mut frame: host.Frame) -> host.Next =>
+        match turn(mut j, mut h, mut r, s, mut frame, began) { .Some(l) => host.Next.Show(r.shown(l.seen, l.t, h.capsule)), .None => host.Next.Quit }
+    })?
+}
+
+/// The same through the deferred frame, with the room's lamps.
+fn in_window_lit(mut j: ship.Journal, mut window: host.Window, mut h: walk.Hand, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let stage = walk.Stage.new(r)
+    stage.put()?
+    j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
+    host.run_frames(mut window, .Some(.Escape), { (mut frame: host.Frame) -> host.NextFrame =>
+        match turn(mut j, mut h, mut r, s, mut frame, began) { .Some(l) => host.NextFrame.Show(stage.frame(r, l.seen, h.look, l.t, h.capsule, walk.Corner {})), .None => host.NextFrame.Quit }
+    })?
 }
 
 /// All that is asked for without a window. Answers what is to be drawn.
 fn unseen(a: ship.Asked, mut j: ship.Journal, mut r: walk.Run, s: play.Session) -> Vec<Shot> needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     if !a.pad.is_empty() { by_pad(a, mut j, mut r, s)?; return [] }
-    if !a.replay.is_empty() { return replay(a, mut j, mut r, s)? }
-    let seen = r.look(camera.Look {}, 1.0, sim.DT)
-    [Shot { name: "first.png", scene: r.shown(seen, 1.0, false), size: WINDOW }]
+    replay(a, mut j, mut r, s)?
 }
 
 fn stopped(mut j: ship.Journal, why: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } { j.say("STOPPED $why"); 1 }
@@ -126,6 +148,13 @@ pub fn main() -> u8 {
         let (r, s) = try { begin(mut j)? } catch { Stop { why } => return stopped(mut j, why) }
         j.say("ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
 
+        if a.first && a.pad.is_empty() && a.replay.is_empty() {
+            let drawn = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(walk.stage_sizes(), gfx.How {}) } { first(mut j, mut r)? } }
+            s.close()
+            if drawn is .Err(e) { return stopped(mut j, "the deferred frame is not drawn: ${e.why}") }
+            j.say("pictures_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
+            return 0
+        }
         if !a.plays() {
             let shots = try unseen(a, mut j, mut r, s)
             s.close()
@@ -141,7 +170,13 @@ pub fn main() -> u8 {
 
         let window = try { host.Window.open(title: TITLE, width: WINDOW.width, height: WINDOW.height, takes_focus: true)? } catch { host.Error { why } => return stopped(mut j, why) }
         // The Gpu presents to the window, so it goes first: its `provide` is left before the window is closed.
-        let ran = try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { in_window(mut j, mut window, mut r, s, began)? } }
+        let h = walk.Hand.new()
+        let lit = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(walk.stage_sizes(), gfx.How { to: window.target() }) } { in_window_lit(mut j, mut window, mut h, mut r, s, began)? } }
+        let ran = if lit is .Err(e) {
+            // Neither the run nor the window ends with it: the small renderer goes on from the same tick.
+            j.say("NOTE the deferred frame is not drawn: ${live.one_line(e.why)}. The small renderer draws instead")
+            try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { in_window(mut j, mut window, mut h, mut r, s, began)? } }
+        } else { move lit }
         window.close()
         s.close()
         session(mut j, r)

@@ -10,6 +10,7 @@ pkg/walk/tools/walk.sh                          # builds, OPENS A WINDOW and pla
 pkg/walk/tools/walk.sh --replay --shots 300     # plays your last session again with no window, holds every tick, draws tick 300
 pkg/walk/tools/try.sh                           # all that can be shown with no window: tours, tapes, an edit while it runs
 pkg/walk/tools/scene.sh                         # the grey scene with no window: both hand-overs, skips, hashes; --plants for its faults
+pkg/walk/tools/walk.sh --pace FILE.tape         # no window: a tape's frames at sixty a second, what each part took, how many came late
 pkg/walk/tools/film.sh                          # twenty seconds from the player's camera: out/film.mp4
 blood test pkg/walk                             # and python3 pkg/walk/tools/plant.py for the planted faults
 ```
@@ -22,6 +23,7 @@ blood test pkg/walk                             # and python3 pkg/walk/tools/pla
 | Keep facing where the camera looks: step back and aside, slowly | left trigger | Q |
 | Jump | the lower button (A, cross) | Space |
 | End a scene that runs | the right button (B, circle) | Enter |
+| The torch, on and off | a click of the right stick | F |
 | The figure or the bare capsule | the upper button (Y, triangle) | C |
 | Let the mouse go, take it again | | Tab |
 | End | | Escape, or close the window |
@@ -31,6 +33,27 @@ code runs, or why it was not taken; the old code goes on until then, and you sta
 needs a new start.
 
 **Change how the figure moves while it runs**, in the same way, in `game/src/figure.blood`: any number of `anim.Tuning` by its name.
+
+## The light
+
+TEST BOX: all of it is there to judge light by (`src/lamps.blood`). It is night and the hall has no roof. A warm lamp hangs beside the
+pillar and a cool one over the stairs, a low one grazes the floor behind the crates, one hangs over the pool, and one in the closet,
+whose light comes out when the gate goes up. The low room has no lamp: it is there to be dark, and for the torch. Every lamp has a
+shadow, so none shines through a wall, and an even fill keeps the dark from being black.
+
+Where a shoe meets the floor a lamp and the torch are darkened by what stands close (`TOUCH`), a hung lamp's shadow is sharp at the foot
+and softer further off (`GLASS`), and corners get less of the fill. Each of the three is one number in `lamps.blood`.
+
+The torch is held before the chest and lights what the middle of the picture shows, but no further round than an arm goes. It is no
+part of the world: the tape has the button, so a replay shows it as it was, and no hash moves.
+
+The window is drawn by the deferred frame of [`gfx`](../gfx/README.md) (`Frames`), which wants a chip with Metal. Where it cannot be
+had, or stops, the terminal says why and the small renderer goes on in the same window from the same tick. `--frame small` asks for that one.
+It has none of these lamps; the tools whose pictures are held byte by byte use it.
+
+`src/lit.blood` makes the frame out of a `Run` and changes nothing in it: `Stage.new` makes every mesh, picture and material once,
+`Stage.frame` says where each thing is and where it was in the picture before. A jump of the eye is a cut, and then nothing is kept of the
+pictures before. `tapes/look/light.pad` goes past every lamp, and into the low room with the torch.
 
 ## The scene
 
@@ -79,7 +102,8 @@ tick of it, and the app of `app/` does not.
 2. The ticks that are due are made, 60 a second. One record a tick goes on the tape (`src/hands.blood`): the stick after its dead
    zone and curve, the triggers, the buttons and where the camera looks, all rounded once. The world is given what is read back
    from the tape, so there is nothing it got that the tape does not hold.
-3. Everything is drawn between the last two ticks. The camera asks the real physics how far a ball gets.
+3. Everything is drawn between the last two ticks. The camera asks the real physics how far a ball gets. `Hand.frame_lit` answers a
+   frame for the deferred path and `Hand.frame` a scene for the small one; the ticks and the camera are the same.
 
 The walker is therefore seen up to a tick late, and the look is not. Neither the camera nor the picture's rate reaches the world.
 
@@ -101,4 +125,4 @@ A tour (`tapes/*.pad`) is what a pad does, as text: see `host.PadScript`.
 
 `Scheduler`: `phys`. `Fs`: the tape, the log, the pictures, the game's sources. `Process`: the compiler, and the rehearsal, which is
 this program again. `Clock`: the pace of a run by hand; a script and a tape read it only to say how long a build took. `Stdio`: what
-it says. `Env`: `gfx` finding its chip. `src/run.blood`, `level.blood`, `hands.blood` and `draw.blood` need none of them.
+it says. `Env`: `gfx` finding its chip. `src/run.blood`, `level.blood`, `hands.blood` and `draw.blood`, `lit.blood` and `lamps.blood` need none of them.

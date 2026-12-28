@@ -1,0 +1,141 @@
+/// The judge: what a player could not read. It looks at what was really put on the canvas and trusts nothing that the drawing code
+/// says of itself. The idea is Bones' (COPIED.md); the rules are for this canvas.
+namespace text
+
+/// `Cut`: more words than room, a word broken inside, or words off the picture. `Overlap`: over or under something else.
+/// `Faint`: too little contrast over the worst picture that could lie behind. `Missing`: a letter that was not drawn.
+/// `Small`: too few dots. `Brief`: gone before it can be read.
+@derive(Copy, Eq, Show) pub enum Fault { Cut, Overlap, Faint, Missing, Small, Brief }
+/// Something wrong, and a sentence that says which words, what and by how much.
+pub struct Problem { pub fault: Fault, pub text: str }
+
+/// The least contrast between words and what is behind them: WCAG's for body text.
+pub const LEAST_CONTRAST: f32 = 4.5
+/// The fewest dots to an em. Below it the strokes of a letter are thinner than a dot.
+pub const LEAST_DOTS: f32 = 14.0
+/// Letters a second that a reader is asked to take in at most, and the shortest a line may stand. Ours, chosen and not measured.
+pub const MOST_LETTERS_A_SECOND: u64 = 20
+const TICKS_A_SECOND: u64 = 60
+const LEAST_TICKS: u64 = 60
+
+/// The pictures to try words at: our own output, two common ones, and a narrow window.
+pub fn check_sizes() -> Vec<(u32, u32)> { [(2560, 1664), (1920, 1080), (1280, 720), (600, 1000)] }
+
+fn quoted(t: str) -> str {
+    let end = t.floor_char_boundary(std.num.min(t.len(), 40))
+    "\"${t[0..end]}${if end < t.len() { "…" } else { "" }}\""
+}
+fn tenths(x: f32) -> str {
+    let n = (std.f32.max(x, 0.0) * 10.0 + 0.5).to_u64()
+    "${n / 10}.${n % 10}"
+}
+/// A code point as Unicode writes it: at least four digits.
+fn code(n: u32) -> str {
+    let out: str = "U+"
+    for k in [20u32, 16, 12, 8, 4, 0] {
+        if k > 12 && n >> k == 0 { continue }
+        let d = (n >> k & 15).to_u64()
+        out.push("0123456789ABCDEF"[d..d + 1])
+    }
+    out
+}
+
+/// The darkest and the brightest that can lie behind `at`, given that the picture may be anything from black to white:
+/// `items` are the plates and letters that were put down before the words.
+fn ground(items: [Item], before: u64, at: Rect) -> (f32, f32) {
+    let (lo, hi) = (0.0f32, 1.0f32)
+    for i in 0..before {
+        let p = items[i]
+        if !(p.kind is .Plate) { continue }
+        let r = rect(p.x, p.y, p.w, p.h)
+        let common = r.cut(at)
+        if common.w <= 0.5 || common.h <= 0.5 { continue }
+        let fill = unpack(p.fill)
+        let light = fill.luminance()
+        let (a, b) = (lo + (light - lo) * fill.a, hi + (light - hi) * fill.a)
+        // A plate that ends under the words leaves some of them on what was there before.
+        if r.holds(at) {
+            lo = a
+            hi = b
+        } else {
+            lo = std.f32.min(lo, a)
+            hi = std.f32.max(hi, b)
+        }
+    }
+    (lo, hi)
+}
+/// The least contrast that words of `ink` can have on a ground between `lo` and `hi`.
+fn least_contrast(ink: Colour, lo: f32, hi: f32) -> f32 {
+    let light = ink.luminance()
+    let (a, b) = (lo + (light - lo) * ink.a, hi + (light - hi) * ink.a)
+    // A ground as bright as the words lies between the two.
+    if light >= lo && light <= hi { return 1.0 }
+    std.f32.min(contrast(a, lo), contrast(b, hi))
+}
+
+/// Looks over the words of this frame. An empty list is a pass.
+pub fn Canvas.check(c: Canvas) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let picture = rect(0.0, 0.0, c.w, c.h)
+    for n in 0..c.marks.len() {
+        let m = c.marks[n]
+        let name = quoted(c.kept[m.kept].text)
+        let l: view Layout = c.kept[m.kept].layout
+        if l.broken { out.push(Problem { fault: .Cut, text: "$name has a word longer than its line of ${tenths(m.room.w)} dots; the word is broken" }) }
+        // Words that were given no width have a room as wide as they are.
+        let room = if m.room.w > 0.0 { m.room } else { Rect { x: m.at.x, w: m.at.w, ..m.room } }
+        if m.at.h > room.h + 1.0 || m.at.w > room.w + 1.0 { out.push(Problem { fault: .Cut, text: "$name needs ${tenths(m.at.w)} by ${tenths(m.at.h)} dots and has room for ${tenths(room.w)} by ${tenths(room.h)}" }) }
+        if !picture.holds(m.at) { out.push(Problem { fault: .Cut, text: "$name leaves the picture: it stands at ${tenths(m.at.x)}, ${tenths(m.at.y)} (0.0 if it begins outside) and takes ${tenths(m.at.w)} by ${tenths(m.at.h)} dots" }) }
+        if m.size < LEAST_DOTS { out.push(Problem { fault: .Small, text: "$name is ${tenths(m.size)} dots an em, needs ${tenths(LEAST_DOTS)}" }) }
+        if !l.missing.is_empty() {
+            let which: str = ""
+            for k in l.missing { which.push(" ${code(k)}") }
+            out.push(Problem { fault: .Missing, text: "$name has letters that are not in the face:$which" })
+        }
+        if m.lost > 0 { out.push(Problem { fault: .Missing, text: "$name lacks ${m.lost} letters: the atlas is full" }) }
+        let (lo, hi) = ground(c.items, m.first, m.at)
+        let has = least_contrast(m.colour, lo, hi)
+        if has < LEAST_CONTRAST { out.push(Problem { fault: .Faint, text: "$name can have a contrast of ${tenths(has)} to 1 over some picture, needs ${tenths(LEAST_CONTRAST)}" }) }
+        for i in m.last..c.items.len() {
+            let p = c.items[i]
+            if !(p.kind is .Plate) { continue }
+            let common = rect(p.x, p.y, p.w, p.h).cut(m.at)
+            if common.w > 2.0 && common.h > 2.0 { out.push(Problem { fault: .Overlap, text: "$name is under a plate that was put down later: ${tenths(common.w)} by ${tenths(common.h)} dots of it" }) }
+        }
+        for k in n + 1..c.marks.len() {
+            let common = c.marks[k].at.cut(m.at)
+            if common.w > 2.0 && common.h > 2.0 { out.push(Problem { fault: .Overlap, text: "$name and ${quoted(c.kept[c.marks[k].kept].text)} lie over each other by ${tenths(common.w)} by ${tenths(common.h)} dots" }) }
+        }
+    }
+    out
+}
+/// Draws a screen at every size and gathers what `Canvas.check` finds, each sentence led by the size. `screen` only draws:
+/// the frame is begun here.
+pub fn check_screen(mut c: Canvas, sizes: [(u32, u32)], screen: |mut Canvas| -> ()) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for s in sizes {
+        c.begin(s.0, s.1)
+        screen(mut c)
+        for p in c.check() { out.push(Problem { fault: p.fault, text: "${s.0}x${s.1}: ${p.text}" }) }
+    }
+    out
+}
+
+fn letters_in(t: str) -> u64 {
+    let n: u64 = 0
+    for _ in t.chars() { n += 1 }
+    n
+}
+/// How many ticks a line has to stand so that it can be read: what `check_lines` asks for.
+pub fn reading_ticks(words: str) -> u64 { std.num.max((letters_in(words) * TICKS_A_SECOND + MOST_LETTERS_A_SECOND - 1) / MOST_LETTERS_A_SECOND, LEAST_TICKS) }
+/// Looks over the lines of a scene, in their order: each has to stand long enough, and be gone when the next comes.
+pub fn check_lines(lines: [Line]) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for i in 0..lines.len() {
+        let l: view Line = lines[i]
+        let (has, needs) = (if l.until > l.from { l.until - l.from } else { 0 }, reading_ticks(l.words))
+        if has < needs { out.push(Problem { fault: .Brief, text: "${quoted(l.words)} stands for $has ticks, needs $needs" }) }
+        if i + 1 < lines.len() && lines[i + 1].from < l.until { out.push(Problem { fault: .Overlap, text: "${quoted(lines[i + 1].words)} begins at tick ${lines[i + 1].from}, before ${quoted(l.words)} has ended at ${l.until}" }) }
+    }
+    out
+}

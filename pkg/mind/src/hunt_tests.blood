@@ -1,0 +1,419 @@
+/// The trial: hunters in the gym (`pkg/world`) after walkers of `pkg/sim`. The world, its walkers and the ray between two places are
+/// `sim`'s and `phys`'s; the hunters are a game's half, kept in the snapshot beside them.
+///
+/// The whole of it, ten thousand ticks and back eight at every one, wants a release build:
+/// `WAYS_FULL=1 blood test --release pkg/mind -k "taped player" --show-output`. The gate runs the first of them.
+namespace mind
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn is_full() -> bool needs { std.sys.Env } { std.sys.Env.var("WAYS_FULL") is .Some(_) }
+
+/// Short-sighted, so that in a room of 14 m somebody can get away from it.
+priv fn gym_habits() -> Habits { Habits { sight: Sight { range: 6.5 }, chase: 0.7, search: 0.6 } }
+
+/// What never changes while a world runs: the mesh, the kind of hunter, and which bodies can be pushed.
+priv struct Stage { mesh: nav.Mesh, kind: Hunting, loose: Vec<(phys.Body, f32)> }
+/// What has its room from the start and says nothing from one tick to the next.
+priv struct Scratch { search: nav.Search, others: Vec<Other>, noises: Vec<Noise>, near: Vec<nav.Near> }
+priv fn Scratch.on(m: nav.Mesh) -> Scratch { Scratch { search: nav.Search.on(m), others: Vec.with_capacity<Other>(128), noises: Vec.with_capacity<Noise>(128), near: Vec.with_capacity<nav.Near>(160) } }
+/// The game's half: hunter `i` moves walker `first + i`.
+priv struct Pack { first: u64, hunters: Vec<Hunter> }
+
+priv fn gym_shapes(built: world.Built) -> nav.Shapes fails { phys.Refusal } {
+    let s = nav.Shapes.new()
+    for r in built.names.rows() {
+        if r.thing is .Body { body } && r.shape is .Box { half } && built.world.physics.kind(body)? == phys.BodyKind.Fixed {
+            s.body_box(built.world.physics, body, half, if r.name.contains("wall") { nav.BLOCKED } else { nav.WALK })?
+        }
+    }
+    s
+}
+priv fn stage(built: world.Built) -> Stage needs { std.tasks.Tasks } fails { phys.Refusal, nav.NotBaked } {
+    let loose: Vec<(phys.Body, f32)> = []
+    for r in built.names.rows() { if r.thing is .Body { body } && built.world.physics.kind(body)? == phys.BodyKind.Dynamic { loose.push((body, if r.name.contains("ball") { 0.3 } else { 0.43 })) } }
+    Stage { mesh: nav.bake(gym_shapes(built)?, nav.Bake { walker: nav.Walker.of(phys.Mover {}, phys.Gait {}) })?, kind: Hunting.new(gym_habits()), loose: move loose }
+}
+priv fn walker_at(x: f32, z: f32) -> sim.Walker { sim.Walker { mover: phys.Mover { pos: phys.Vec3.new(x, 0.95, z) } } }
+priv fn feet(k: sim.Walker) -> phys.Vec3 { phys.Vec3.new(k.mover.pos.x, k.mover.pos.y - k.mover.half_height - k.mover.radius, k.mover.pos.z) }
+priv fn walker_id(i: u64) -> core.Handle { core.Handle { index: i.to_u32(), generation: 1 } }
+
+/// What all hunters of a tick are told: who may be hunted, what is to be heard, what stands about.
+priv fn gather(w: sim.World, st: Stage, first: u64, mut s: Scratch) {
+    s.others.clear()
+    s.noises.clear()
+    s.near.clear()
+    for i in 0..w.walkers.len() {
+        let k = w.walkers[i]
+        let at = feet(k)
+        s.near.push(nav.Near { pos: at, vel: k.mover.vel, radius: k.mover.radius })
+        if i >= first { continue }
+        s.others.push(Other { who: walker_id(i), feet: at, seen_at: phys.Vec3.new(at.x, at.y + 1.3, at.z), vel: k.mover.vel })
+        let speed = core.maths.sqrt(k.mover.vel.x * k.mover.vel.x + k.mover.vel.z * k.mover.vel.z)
+        // Whoever walks softly is not heard.
+        if k.mover.on_ground && speed > 2.5 { s.noises.push(Noise { pos: at, reach: speed * 1.6, by: walker_id(i) }) }
+    }
+    for (b, r) in st.loose {
+        if (try w.physics.position(b)) is .Ok(p) && (try w.physics.linear_velocity(b)) is .Ok(vel) { s.near.push(nav.Near { pos: phys.Vec3.new(p.x, p.y - 0.3, p.z), vel: vel, radius: r, share: 1.0 }) }
+    }
+}
+/// One hunter's tick, from a world that nobody changes meanwhile.
+priv fn think_one(w: sim.World, st: Stage, walker: u64, mut h: Hunter, mut search: nav.Search, others: [Other], noises: [Noise], near: [nav.Near], tick: u64) -> nav.Wish {
+    let k = w.walkers[walker]
+    let me = nav.Me { pos: feet(k), vel: k.mover.vel, radius: k.mover.radius, speed: k.def.speed, on_ground: k.mover.on_ground }
+    st.kind.think(mut h, st.mesh, mut search, me, others, noises, near, nav.Filter {}, tick) { from, to => (try w.physics.ray(from, to.sub(from))) is .Ok(.None) }
+}
+/// What a wish is to a walker of `sim`: what its input phase makes of a stick and a button.
+priv fn heed(mut k: sim.Walker, wish: nav.Wish, h: Hunter) {
+    k.wish = wish.dir
+    k.wish_speed = k.def.speed * wish.push
+    k.wants_jump = wish.leave == nav.JUMP
+    k.facing = h.facing
+}
+/// The game's first call of a tick: every hunter thinks, one after the other. No memory is asked for.
+@budget(max_heap_allocs: 0)
+priv fn think(mut w: sim.World, st: Stage, mut p: Pack, mut s: Scratch) {
+    gather(w, st, p.first, mut s)
+    for i in 0..p.hunters.len() {
+        let walker = p.first + i
+        let wish = think_one(w, st, walker, mut p.hunters[i], mut s.search, s.others, s.noises, s.near, w.tick)
+        heed(mut w.walkers[walker], wish, p.hunters[i])
+    }
+}
+priv fn pack_all(p: Pack, mut out: std.bytes.Bytes) { for h in p.hunters { h.pack(mut out) } }
+priv fn unpack_all(mut p: Pack, data: [u8]) -> bool {
+    if data.len != p.hunters.len() * HUNTER_BYTES { return false }
+    for i in 0..p.hunters.len() {
+        let .Some(h) = Hunter.unpack(data[i * HUNTER_BYTES..data.len]) else { return false }
+        p.hunters[i] = h
+    }
+    true
+}
+priv fn tick(mut w: sim.World, st: Stage, mut p: Pack, mut s: Scratch, r: sim.Record) fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    sim.step_with(mut w, r) { mut world =>
+        think(mut world, st, mut p, mut s)
+        0
+    }?
+}
+
+/// What a player did, made from a seed: it runs, walks softly, stands, turns, and jumps now and then. Every 900 ticks it is set down in
+/// a corner and stands there for a while, as one who has got away: in one open room nobody loses a hunter by running.
+priv fn taped(seed: u64, ticks: u64, player: sim.WalkerId) -> sim.Tape fails { sim.BadTape } {
+    let t = sim.Tape.with_capacity(ticks)
+    let s = seed
+    let (left, move_y, yaw, jump) = (0u64, 0i8, 0u16, false)
+    for k in 0..ticks {
+        if k % 900 == 450 {
+            s = stir(s)
+            let (x, z) = (if s & 1 == 0 { 6.0f32 } else { -6.0f32 }, if s & 2 == 0 { 6.0f32 } else { -6.0f32 })
+            t.push(sim.Input {}, [sim.Edit.PlaceWalker { walker: player, position: phys.Vec3.new(x, 0.95, z), facing: 0.0 }])?
+            move_y = 0
+            jump = false
+            left = 420
+            continue
+        }
+        if left == 0 {
+            s = stir(s)
+            // Of eight stretches four are run, two walked softly, two stood.
+            let kind = s % 8
+            move_y = if kind < 4 { 127 } else if kind < 6 { 50 } else { 0 }
+            yaw = ((s >> 8) & 0xffff).to_u16()
+            left = 40 + (s >> 24) % 160
+            jump = kind == 0 && (s >> 40) % 2 == 0
+        }
+        t.push(sim.Input { move_y: move_y, buttons: if jump && left == 20 { sim.BUTTON_JUMP } else { 0 }, hands: .Some(sim.Hands { yaw: yaw }) }, [])?
+        left -= 1
+    }
+    t
+}
+@overflow(wrap)
+priv fn stir(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+/// What a hunter went through.
+@derive(Copy, Show)
+priv struct Story { chases: u32 = 0, searches: u32 = 0, rounds: u32 = 0, given_up: u32 = 0, home: u32 = 0, wonders: u32 = 0, chasing: u32 = 0, metres: f32 = 0.0, caught: u32 = 0 }
+priv fn Story.note(mut s: Story, was: Hunter, now: Hunter, from: phys.Vec3, to: phys.Vec3, prey: phys.Vec3) {
+    if now.doing != was.doing {
+        match now.doing {
+            .Chases => s.chases += 1,
+            .Searches => s.searches += 1,
+            .LooksRound => s.rounds += 1,
+            .Stands => s.home += 1,
+            .Wonders => s.wonders += 1,
+            .GoesHome => if was.doing == Doing.LooksRound { s.given_up += 1 },
+        }
+    }
+    if now.doing == Doing.Chases { s.chasing += 1 }
+    s.metres += far(from, to)
+    if far(to, prey) < 1.4 { s.caught += 1 }
+}
+
+priv const POST_X: f32 = 0.0
+priv const POST_Z: f32 = -4.0
+/// The gym with one hunter at its post by the south wall.
+priv fn one_hunter() -> (sim.World, Stage, Pack) needs { std.tasks.Tasks } fails { phys.Refusal, nav.NotBaked, world.NotBuilt, core.PoolFull } {
+    let built = world.build("gym")?
+    let st = stage(built)?
+    let w = built.world
+    let _ = w.add_walker(walker_at(POST_X, POST_Z))?
+    let p = Pack { first: 1, hunters: [Hunter.at(phys.Vec3.new(POST_X, 0.0, POST_Z), 0.0, st.kind)] }
+    (move w, move st, move p)
+}
+
+/// The hash of the state after every hundredth tick, and all of them in one number. With `back` it goes back so many ticks at every
+/// tick, comes again, and must find the state it had.
+priv fn run(ticks: u64, back: u64, mut story: Story) -> (u64, u64) needs { std.tasks.Tasks } fails { phys.Refusal, core.Stale, core.PoolFull, sim.GameStopped, sim.BadTape, sim.Nan, sim.BadSnapshot, nav.NotBaked, world.NotBuilt } {
+    let (w, st, p) = one_hunter()?
+    let tape = taped(20261227, ticks, w.player)?
+    let s = Scratch.on(st.mesh)
+    let ring: Vec<sim.Snapshot> = [sim.Snapshot.new() for _ in 0..std.num.max(back, 1)]
+    let now = sim.Snapshot.new()
+    let (chain, first) = (0u64, 0u64)
+    while w.tick < ticks {
+        if back > 0 { w.snapshot_with(mut ring[w.tick % back]) { mut out => pack_all(p, mut out) }? }
+        let (was, from) = (p.hunters[0], feet(w.walkers[1]))
+        tick(mut w, st, mut p, mut s, tape.at(w.tick))?
+        story.note(was, p.hunters[0], from, feet(w.walkers[1]), feet(w.walkers[0]))
+        if back == 0 && w.tick % 100 != 0 { continue }
+        w.snapshot_with(mut now) { mut out => pack_all(p, mut out) }?
+        if back > 0 && w.tick >= back {
+            // The oldest in the ring is of `back` ticks ago.
+            let to = w.tick
+            // What `sim` puts back if the snapshot is refused has to be a copy: the hunters are being written meanwhile.
+            let kept = Pack { first: p.first, hunters: p.hunters.clone() }
+            w.restore_with(ring[to % back], { mut out => pack_all(kept, mut out) }, { data => unpack_all(mut p, data) })?
+            assert w.tick + back == to
+            while w.tick < to { tick(mut w, st, mut p, mut s, tape.at(w.tick))? }
+            let again = sim.Snapshot.new()
+            w.snapshot_with(mut again) { mut out => pack_all(p, mut out) }?
+            assert again.hash() == now.hash()
+        }
+        if w.tick % 100 == 0 {
+            chain = stir(chain ^ now.hash())
+            if w.tick == 100 { first = now.hash() }
+        }
+    }
+    (chain, first)
+}
+
+/// The hashes of the trial as an Apple M4 made them (Blood 0.0.25): after 1,000 ticks for the gate, after 10,000 for the whole.
+priv const SHORT: u64 = 0x7244f896337287c8u64
+priv const WHOLE: u64 = 0xdebd19a500fb32c2u64
+/// And of six hunters after four players, in 400 ticks and in 10,000.
+priv const SIX_SHORT: u64 = 0x9b6ed5d82636625eu64
+priv const SIX_WHOLE: u64 = 0xd3111b96104b72e9u64
+
+test "a hunter after a taped player has the same hash twice, after going back 8 ticks at every tick, and on one thread and many" {
+    provide { std.sys.Host } {
+        let (ticks, want) = if is_full() { (10000u64, WHOLE) } else { (1000u64, SHORT) }
+        let story = Story {}
+        let (one, _) = provide { std.tasks.Tasks.Deterministic } { run(ticks, 0, mut story)? }
+        say("one hunter, $ticks ticks: hash $one, $story")
+        let other = Story {}
+        let (many, _) = provide { std.tasks.PoolTasks } { run(ticks, 0, mut other)? }
+        assert many == one
+        let (back, _) = provide { std.tasks.PoolTasks } { run(ticks, 8, mut other)? }
+        say("the same, back 8 ticks at every tick: hash $back")
+        assert back == one
+        assert one == want
+        // All of it happened: it went after somebody, lost them, looked, gave up and came home.
+        let least_of: u32 = if is_full() { 4 } else { 1 }
+        assert story.chases >= least_of && story.searches >= least_of && story.rounds >= least_of && story.given_up >= least_of && story.home >= least_of
+    }
+}
+// ---- many
+
+/// A hunter with what it needs to think beside others on another thread.
+priv struct Desk { hunter: Hunter, search: nav.Search, wish: nav.Wish }
+
+/// Six hunters after four players, `ticks` long: each tick they think all at once, from one world, and then their walkers are told.
+priv fn six(ticks: u64) -> (u64, u32) needs { std.tasks.Tasks } fails { phys.Refusal, core.Stale, core.PoolFull, sim.GameStopped, sim.BadTape, sim.Nan, nav.NotBaked, world.NotBuilt } {
+    let built = world.build("gym")?
+    let st = stage(built)?
+    let w = built.world
+    // The gym is made for four walkers.
+    w.walker_budget = 16
+    for (x, z) in [(5.0f32, 5.0f32), (-5.0, 0.0), (4.0, -5.0)] { let _ = w.add_walker(walker_at(x, z))? }
+    let desks: Vec<Desk> = []
+    for (x, z) in [(0.0f32, -4.0f32), (-6.0, -6.0), (6.0, 0.0), (0.0, 6.0), (-6.0, 1.0), (1.5, 0.0)] {
+        let _ = w.add_walker(walker_at(x, z))?
+        desks.push(Desk { hunter: Hunter.at(phys.Vec3.new(x, 0.0, z), 0.0, st.kind), search: nav.Search.on(st.mesh), wish: nav.Wish {} })
+    }
+    let tape = taped(7, ticks, w.player)?
+    let s = Scratch.on(st.mesh)
+    let (chain, busy) = (0u64, 0u32)
+    let now = sim.Snapshot.new()
+    while w.tick < ticks {
+        gather(w, st, 4, mut s)
+        // The other three players go by a rule of their own: a world has one tape.
+        for i in 1..4u64 {
+            let turn = (stir(i * 1000 + w.tick / 90) >> 40).to_f32() / 16777216.0 * core.maths.TAU
+            let (x, z) = core.maths.sin_cos(turn)
+            w.walkers[i].wish = phys.Vec3.new(x, 0.0, z)
+            w.walkers[i].wish_speed = if stir(i + w.tick / 90) % 3 == 0 { 0.0 } else { 4.0 }
+        }
+        let (others, noises, near) = (s.others.view_of(), s.noises.view_of(), s.near.view_of())
+        std.tasks.par_for_chunks_mut(mut desks, 1) { i, mut d =>
+            let wish = think_one(w, st, 4 + i, mut d[0].hunter, mut d[0].search, others, noises, near, w.tick + 1)
+            d[0].wish = wish
+        }
+        for i in 0..desks.len() {
+            heed(mut w.walkers[4 + i], desks[i].wish, desks[i].hunter)
+            if desks[i].hunter.doing == Doing.Chases { busy += 1 }
+        }
+        sim.step(mut w, sim.Game.none(), tape.at(w.tick))?
+        if w.tick % 50 == 0 {
+            w.snapshot_with(mut now) { mut out => for d in desks { d.hunter.pack(mut out) } }?
+            chain = stir(chain ^ now.hash())
+        }
+    }
+    (chain, busy)
+}
+test "six hunters after four players think at once, and end the same on one thread and on many" {
+    provide { std.sys.Host } {
+        let ticks = if is_full() { 10000u64 } else { 400u64 }
+        let (one, busy) = provide { std.tasks.Tasks.Deterministic } { six(ticks)? }
+        let (many, _) = provide { std.tasks.PoolTasks } {
+            assert std.tasks.Tasks.width() > 1
+            six(ticks)?
+        }
+        say("six hunters, $ticks ticks: hash $one on one thread and $many on many, $busy ticks of chasing")
+        assert one == many && busy > ticks.to_u32() / 4
+        assert one == if is_full() { SIX_WHOLE } else { SIX_SHORT }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted(k: Hunting, mut h: Hunter, m: nav.Mesh, mut s: nav.Search, others: [Other], tick: u64, mut rays: u32) -> nav.Wish {
+    k.think(mut h, m, mut s, nav.Me {}, others, [], [], nav.Filter {}, tick) { _from, _to =>
+        rays += 1
+        true
+    }
+}
+test "of 128 players a hunter looks at four in a tick, goes after the clearest, and stays with that one" {
+    provide { std.tasks.PoolTasks } {
+        let st = stage(world.build("gym")?)?
+        let s = nav.Search.on(st.mesh)
+        let others: Vec<Other> = []
+        for i in 0..128u64 {
+            let at = phys.Vec3.new((i % 8).to_f32() * 0.1 - 0.4, 0.0, 6.0 - (i % 64).to_f32() * 0.05)
+            others.push(Other { who: walker_id(i), feet: at, seen_at: phys.Vec3.new(at.x, 1.3, at.z) })
+        }
+        let h = Hunter.at(phys.Vec3 {}, 0.0, st.kind)
+        let rays: u32 = 0
+        for k in 1..121u64 {
+            let before = rays
+            let _ = budgeted(st.kind, mut h, st.mesh, mut s, others, k, mut rays)
+            assert rays - before == LOOKS.to_u32()
+        }
+        let first = h.after
+        assert h.doing == Doing.Chases && first.index % 64 >= 60
+        // Another comes nearer: it stays with the one it is after.
+        others[0].seen_at.z = 1.5
+        others[0].feet.z = 1.5
+        for k in 121..181u64 { let _ = budgeted(st.kind, mut h, st.mesh, mut s, others, k, mut rays) }
+        assert h.after == first
+        // That one is gone, and it takes the nearer one.
+        others[first.index.to_u64()].seen_at.z = -500.0
+        for k in 181..241u64 { let _ = budgeted(st.kind, mut h, st.mesh, mut s, others, k, mut rays) }
+        assert h.after == walker_id(0) && h.doing == Doing.Chases
+    }
+}
+test "a sound behind it brings a hunter to the place, and it gives up and goes home" {
+    provide { std.tasks.PoolTasks } {
+        let (w, st, p) = one_hunter()?
+        let s = Scratch.on(st.mesh)
+        // The straight way home goes by a crate, and leaves room enough.
+        let from = phys.Vec3.new(-6.4, 0.0, -4.4)
+        let (told, there, home, metres) = (false, false, 0u64, 0.0f32)
+        let seen: Vec<Doing> = []
+        let looked: u32 = 0
+        while w.tick < 1000 && home == 0 {
+            // For half a second, and nobody is to be seen there.
+            let noises: Vec<Noise> = if w.tick >= 30 && w.tick < 90 { [Noise { pos: from, reach: 20.0, by: walker_id(7) }] } else { [] }
+            gather(w, st, 0, mut s)
+            let wish = think_one(w, st, 1, mut p.hunters[0], mut s.search, [], noises, s.near, w.tick + 1)
+            heed(mut w.walkers[1], wish, p.hunters[0])
+            let was = feet(w.walkers[1])
+            sim.step(mut w, sim.Game.none(), sim.Record { input: sim.Input {}, edits: [] })?
+            let h = p.hunters[0]
+            if there && h.doing == Doing.GoesHome { metres += far(was, feet(w.walkers[1])) }
+            if seen.len() == 0 || seen[seen.len() - 1] != h.doing { seen.push(h.doing) }
+            if far(feet(w.walkers[1]), from) < 0.5 { there = true }
+            if h.doing == Doing.LooksRound { looked += 1 }
+            if there && h.doing == Doing.Stands { home = w.tick }
+            told = told || h.after == walker_id(7)
+        }
+        assert told && there && home > 0
+        assert looked >= 180
+        assert seen == [Doing.GoesHome, Doing.Stands, Doing.Searches, Doing.LooksRound, Doing.GoesHome, Doing.Stands]
+        // Nothing is in its way home, so it goes straight. Asked about a pace that is not its own, the steering once made a wide bow here.
+        assert metres > 5.8 && metres < 6.8
+        assert p.hunters[0].after.is_none() && far(feet(w.walkers[1]), p.hunters[0].post) < 0.3
+    }
+}
+test "a hunter comes back from its bytes, and bytes that cannot be one are refused" {
+    provide { std.tasks.PoolTasks } {
+        let (w, st, p) = one_hunter()?
+        let (s, tape) = (Scratch.on(st.mesh), taped(20261227, 700, w.player)?)
+        let out = std.bytes.Bytes.new()
+        while w.tick < 700 {
+            tick(mut w, st, mut p, mut s, tape.at(w.tick))?
+            out.clear()
+            p.hunters[0].pack(mut out)
+            assert out.len() == HUNTER_BYTES && Hunter.unpack(out.view_of()) == Option.Some(p.hunters[0])
+        }
+        assert Hunter.unpack(out.view_of()[0..HUNTER_BYTES - 1]).is_none()
+        // The number of corners of its way, and what it is doing.
+        for at in [0u64, nav.WAY_BYTES + 60] {
+            let bad = out.view_of().to_vec()
+            bad[at] = 200
+            assert Hunter.unpack(bad).is_none()
+        }
+    }
+}
+/// With `WAYS_PICTURE` the mesh, the ways and the trails are printed, for `tools/picture.py`.
+test "what a picture from above needs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let loud = std.sys.Env.var("WAYS_PICTURE") is .Some(_)
+        let (w, st, p) = one_hunter()?
+        let lines: Vec<str> = []
+        st.mesh.each_piece() { c, n, _area =>
+            let line = "piece"
+            for k in 0..n { line.push(" ${c[k].x} ${c[k].y} ${c[k].z}") }
+            lines.push(line)
+        }
+        let search = nav.Search.on(st.mesh)
+        let way = nav.Way {}
+        for (from, to) in [(phys.Vec3.new(6.0, 0.0, -6.0), phys.Vec3.new(-2.2, 1.05, 3.5)), (phys.Vec3.new(-6.0, 0.0, 6.0), phys.Vec3.new(-3.0, 0.0, 1.0))] {
+            st.mesh.path(mut search, from, to, nav.Filter {}, mut way)
+            assert way.found()
+            let line = "way"
+            for k in 0..way.count.to_u64() { line.push(" ${way.turns[k].pos.x} ${way.turns[k].pos.y} ${way.turns[k].pos.z}") }
+            lines.push(line)
+        }
+        for (b, r) in st.loose {
+            let at = w.physics.position(b)?
+            lines.push("loose ${at.x} ${at.y} ${at.z} $r 0")
+        }
+        let (s, tape) = (Scratch.on(st.mesh), taped(20261227, 1100, w.player)?)
+        while w.tick < 1100 {
+            tick(mut w, st, mut p, mut s, tape.at(w.tick))?
+            let (a, b) = (feet(w.walkers[1]), feet(w.walkers[0]))
+            lines.push("trail ${w.tick} ${p.hunters[0].doing} ${a.x} ${a.y} ${a.z} ${p.hunters[0].facing} ${b.x} ${b.y} ${b.z}")
+            // Where what can be pushed lies now: the ball is kicked, and the hunter goes round it where it comes to rest.
+            if w.tick % 20 == 0 {
+                for (b, r) in st.loose {
+                    let at = w.physics.position(b)?
+                    lines.push("loose ${at.x} ${at.y} ${at.z} $r ${w.tick}")
+                }
+            }
+        }
+        assert lines.len() > 1100
+        if loud { for l in lines { say(l) } }
+    }
+}

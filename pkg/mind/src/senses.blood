@@ -1,0 +1,150 @@
+/// Eyes, ears, suspicion and memory. Each is a few numbers and a sum. None of them casts a ray: whoever asks does, and only when
+/// the sum says that there is something to ask.
+namespace mind
+
+/// Seconds a tick.
+priv const TICK: f32 = 1.0 / core.TICKS_PER_SECOND.to_f32()
+priv fn least(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+priv fn most(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+priv fn far(a: phys.Vec3, b: phys.Vec3) -> f32 { core.maths.sqrt(a.sub(b).length_squared()) }
+
+/// What eyes can do: a cone that is wide near by and narrow far off.
+@derive(Copy, Eq, Show)
+pub struct Sight {
+    /// Metres. Beyond it nothing is seen.
+    pub range: f32 = 14.0
+    /// Half the opening of the cone at the eyes and at `range`, in radians.
+    pub wide: f32 = 1.1
+    pub narrow: f32 = 0.5
+    /// Within so many metres it notices from any side.
+    pub near: f32 = 1.2
+}
+/// How clearly a target is seen, from 0 to 1: less with distance and towards the edge of the cone. `facing` is a unit direction,
+/// `light` says how well lit the target is. Whether a wall stands between is for a ray to say, and only if this is above 0.
+pub fn Sight.sees(s: Sight, eye: phys.Vec3, facing: phys.Vec3, target: phys.Vec3, light: f32) -> f32 {
+    let d = target.sub(eye)
+    let r = core.maths.sqrt(d.length_squared())
+    if r <= s.near { return 1.0 }
+    if !(r < s.range) { return 0.0 }
+    let part = r / s.range
+    let edge = core.maths.cos(s.wide + (s.narrow - s.wide) * part)
+    let c = d.dot(facing) / r
+    if c <= edge { return 0.0 }
+    let side = least((c - edge) / (1.0 - edge) * 3.0, 1.0)
+    (1.0 - part * part) * (0.35 + 0.65 * side) * light
+}
+
+/// Something to be heard, for one tick. It is a thing of the world, apart from what a loudspeaker plays.
+@derive(Copy, Eq, Show)
+pub struct Noise {
+    pub pos: phys.Vec3
+    /// How far it carries with nothing between, in metres.
+    pub reach: f32 = 8.0
+    /// Who makes it, or `Handle.none()`.
+    pub by: core.Handle = core.Handle { index: 0, generation: 0 }
+    /// What it is, by the game's own numbers.
+    pub kind: u32 = 0
+}
+/// How loud it is at `ear`, from 0 to 1. Each of `walls` between takes half of it away.
+pub fn Noise.heard(n: Noise, ear: phys.Vec3, walls: u32) -> f32 {
+    let v = most(1.0 - far(n.pos, ear) / most(n.reach, 0.001), 0.0)
+    for _ in 0..std.num.min(walls, 8) { v = v * 0.5 }
+    if v < 0.03 { 0.0 } else { v }
+}
+
+/// How sure somebody is that something is there.
+@derive(Copy, Eq, Show)
+pub enum Mood { Calm, Curious, Alarmed }
+
+/// Suspicion that builds up and fades. It goes up at other levels than it comes down at, so that no mood flickers.
+@derive(Copy, Eq, Show)
+pub struct Alert {
+    /// From 0 to 1.
+    pub level: f32 = 0.0
+    /// Seconds of a perfectly clear view until 1.
+    pub rise: f32 = 0.7
+    /// Seconds from 1 back to 0.
+    pub fall: f32 = 9.0
+    pub mood: Mood = Mood.Calm
+}
+/// Takes in how clearly something is sensed in this tick. True if the mood is another one now.
+pub fn Alert.step(mut a: Alert, clear: f32) -> bool {
+    a.level = if clear > 0.0 { least(a.level + clear * TICK / a.rise, 1.0) } else { most(a.level - TICK / a.fall, 0.0) }
+    // Up at 1 and 0.35, down again at 0.45 and 0.1.
+    let m = match a.mood {
+        .Calm => if a.level >= 1.0 { Mood.Alarmed } else if a.level > 0.35 { Mood.Curious } else { Mood.Calm },
+        .Curious => if a.level >= 1.0 { Mood.Alarmed } else if a.level < 0.1 { Mood.Calm } else { Mood.Curious },
+        .Alarmed => if a.level < 0.45 { Mood.Curious } else { Mood.Alarmed },
+    }
+    let new = m != a.mood
+    a.mood = m
+    new
+}
+
+/// Where somebody was last noticed.
+@derive(Copy, Eq, Show)
+pub struct Trace {
+    pub who: core.Handle = core.Handle { index: 0, generation: 0 }
+    pub pos: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub vel: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub tick: u64 = 0
+    /// From 0 to 1: a sound says less than a look.
+    pub sure: f32 = 0.0
+}
+/// How many others one can keep in mind.
+pub const TRACES: u64 = 8
+/// A short memory of others. A world may have far more of them: when all places are taken, the one it is least sure of now gives way,
+/// or the new one if that is less sure still.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    traces: [Trace; 8] = [Trace {}; 8]
+    /// Ticks until somebody is forgotten.
+    pub forget: u32 = 1200
+}
+priv fn Memory.sure(m: Memory, k: u64, tick: u64) -> f32 {
+    let t = m.traces[k]
+    if t.who.is_none() || tick < t.tick || tick - t.tick >= m.forget.to_u64() { return 0.0 }
+    t.sure * (1.0 - (tick - t.tick).to_f32() / m.forget.to_f32())
+}
+/// Writes down what was noticed of `t.who`, in place of what was known of them.
+pub fn Memory.note(mut m: Memory, t: Trace) {
+    if t.who.is_none() { return }
+    let (at, weakest) = (TRACES, t.sure)
+    for k in 0..TRACES {
+        if m.traces[k].who == t.who {
+            m.traces[k] = t
+            return
+        }
+        let s = m.sure(k, t.tick)
+        if s < weakest || (at == TRACES && s == 0.0) {
+            at = k
+            weakest = s
+        }
+    }
+    if at < TRACES { m.traces[at] = t }
+}
+/// What is still known of `who`, less sure with every tick.
+pub fn Memory.recall(m: Memory, who: core.Handle, tick: u64) -> Option<Trace> {
+    if who.is_none() { return .None }
+    for k in 0..TRACES {
+        if m.traces[k].who == who {
+            let s = m.sure(k, tick)
+            return if s > 0.0 { .Some(Trace { sure: s, ..m.traces[k] }) } else { .None }
+        }
+    }
+    .None
+}
+/// Who of all it is surest of now. Of two as sure, the one it has kept in the earlier place.
+pub fn Memory.surest(m: Memory, tick: u64) -> Option<Trace> {
+    let (at, best) = (TRACES, 0.0f32)
+    for k in 0..TRACES {
+        let s = m.sure(k, tick)
+        if s > best {
+            best = s
+            at = k
+        }
+    }
+    if at < TRACES { .Some(Trace { sure: best, ..m.traces[at] }) } else { .None }
+}
+/// Forgets `who`.
+pub fn Memory.drop(mut m: Memory, who: core.Handle) { for k in 0..TRACES { if m.traces[k].who == who { m.traces[k] = Trace {} } } }

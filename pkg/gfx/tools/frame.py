@@ -13,11 +13,17 @@ LINES = {  # chapter 13, section 2: milliseconds on an Apple M3 at 1280x832 show
     "transparents": 0.7,
     "upscale": 3.1,
     "last pass": 1.3,
+    "occlusion": 0.8,
+    # These two have no line of their own: the march is part of the lighting and the soft edge of the shadows, whose lines have the room.
+    "contact": 1.0,
+    "soft-shadows": 1.0,
 }
-WHOLE = 12.7  # the sum of the lines above: what of the frame's 15.5 is drawn here
+WHOLE = 13.5  # the sum of the lines above: what of the frame's 15.5 is drawn here
 QUIET_LOAD, QUIET_CHIP, PATIENCE = 4.0, 25, 180
-PASSES = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map"]
-PARTS = ["shadows", "fog", "reflections", "pools", "transparents"]
+PASSES = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map", "occlusion"]
+PARTS = ["fog", "reflections", "pools", "transparents"]
+# These darken little of a picture, and that plainly: they are held by how many dots in a thousand they change.
+SHADE = {"shadows": 4.0, "contact": 1.8, "soft-shadows": 1.8, "occlusion": 5.0}
 
 failed = []
 
@@ -90,7 +96,7 @@ def pictures(small):
     check("full", full, "at least 200000 triangles, 24 lamps, 3 shadow maps and 5 moving things are in it" if full else "too little is in it")
     # What no part of may be missing: a part that is on and changes nothing was not drawn.
     # Two pictures of one setting may differ a little, by what MetalFX keeps over a cut: that much is no part's doing.
-    least = {"shadows": 0.15, "fog": 5.0, "reflections": 0.5, "pools": 0.5, "transparents": 0.5}
+    least = {"fog": 5.0, "reflections": 0.5, "pools": 0.5, "transparents": 0.5}
     again = float(got["again"]["changes"])
     check("again", again <= 0.2, f"the same moment drawn a second time differs by {again:.2f} steps of a byte a dot (0.2 at most)")
     for part in PARTS:
@@ -98,9 +104,16 @@ def pictures(small):
         changes = float(got[part]["changes"])
         floor = max(least[part], 3.0 * min(again, 0.2))  # over 0.2 "again" is red by itself
         check(name, changes >= floor, f"without it the picture differs by {changes:.2f} steps of a byte a dot ({floor:.2f} at least)")
+    alike = float(got["again"]["plainly"])
+    for part, least in SHADE.items():
+        if part == "soft-shadows" and "shadows" in failed:
+            print("..   soft-shadows: not looked at, for there are no shadows")
+            continue
+        dots, floor = float(got[part]["plainly"]), max(least, 1.5 * min(alike, 5.0))
+        check(part, dots >= floor, f"without it {dots:.2f} dots in a thousand are plainly another ({floor:.2f} at least; {alike:.2f} of the same moment drawn again)")
     want = "metalfx" if "(Metal)" in whole["chip"] else "plain: MetalFX is only on Metal"
     check("upscale", whole["enlarged"] == want, whole["enlarged"])
-    steady = {f["pipelines"] for f in got.values()} == {"11"}
+    steady = {f["pipelines"] for f in got.values()} == {"13"}
     check("steady", steady, "pipelines after each setting: " + ", ".join(f["pipelines"] for f in got.values()))
     return whole
 
@@ -125,7 +138,7 @@ def times():
         return median([float(r["passes"].split(",")[i]) for r in rows if r["off"] == off])
     cost = {"upscale": mark(8), "last pass": mark(9)}
     cost["G-buffer, clusters and lighting"] = median([chip["extras"][n] for n in rounds]) - mark(8, "extras") - mark(9, "extras")
-    for part in ("shadows", "fog", "reflections", "transparents"):
+    for part in ("shadows", "fog", "reflections", "transparents", "occlusion", "contact", "soft-shadows"):
         cost[part] = without(part)
     everything = median([float(r["chip"]) for r in whole])
     print(f"\nmilliseconds of the chip, medians of {len(whole)} frames a setting in {len(rounds)} rounds; load {load:.2f} before and {after:.2f} after, "

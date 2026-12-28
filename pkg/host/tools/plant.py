@@ -32,6 +32,7 @@ KEPT = "a frame that is kept is in the next frame's seen, whole and from the sce
 STAYS = "input reaches the caller and stays until the caller settles it"
 COMMAND_Q = "Command-Q asks the program to quit once, and the window never hears of a Q"
 DOCK = "the quit event of the Dock and of a log-out is taken with no error, and the program is asked to quit"
+SAME_LOOP = "the deferred path has the same loop: numbered, sized, skipped with no dots, kept when asked, and over in the same three ways"
 NOT_ITSELF = "the system is told not to end the program itself: the loop does"
 MENU = "the menu has Hide, full screen and Quit, each with the key that every program of macOS has for it"
 
@@ -110,7 +111,7 @@ PLANTS = [
      "Frame { number: 0, size, input: Input {}, seen: .None }", "Frame { number: 1, size, input: Input {}, seen: .None }",
      ASKS, "assert numbers == [0u64, 1, 2]"),
     ("a frame the window did not take is counted as shown", "run.blood",
-     "    if shown { l.frames += 1 } else { l.skipped += 1 }\n", "    if shown || true { l.frames += 1 } else { l.skipped += 1 }\n",
+     "{ if shown { l.frames += 1 } else { l.skipped += 1 } }\n", "{ if shown || true { l.frames += 1 } else { l.skipped += 1 } }\n",
      SIZE, "assert l.frames == 1"),
     ("a new size does not reach the caller", "run.blood",
      "    if e is .Resized { width, height } { l.frame.size = gfx.Size { width, height } }\n", "",
@@ -119,12 +120,17 @@ PLANTS = [
      "    l.frame.number += 1\n    l.frame.seen = .None\n", "    l.frame.number += 1\n",
      KEPT, "assert !still"),
     ("a frame asked to be kept is shown and not kept", "run.blood",
-     "            if size.dots() != 0 && gfx.show_and_read(scene, size)? is .Some(rgba) { l.frame.seen = .Some(Seen { size, rgba }) }\n            l.frame.seen is .Some(_)\n",
-     "            size.dots() != 0 && gfx.show(scene, size)? is .Presented\n",
+     "        .ShowAndKeep(scene) => l.keep(size,", "        .ShowAndKeep(scene) => l.keep(gfx.Size { width: 0, height: 0 },",
      KEPT, "assert bytes == SMALL.dots() * 4 && size == SMALL"),
     ("the loop settles the input itself: a frame that takes no tick loses the changes", "run.blood",
-     "    let next = each(mut l.frame)\n", "    let next = each(mut l.frame)\n    l.frame.input.settle()\n",
+     "    l.frame.number += 1\n", "    l.frame.number += 1\n    l.frame.input.settle()\n",
      STAYS, "assert pressed && look == 3.0"),
+    ("the deferred path is given a window with no dots", "run.blood",
+     "l.count(size.dots() != 0 && gfx.Frames.present(f, size)? is .Presented)", "l.count(gfx.Frames.present(f, size)? is .Presented || true)",
+     SAME_LOOP, "assert l.frames == 3 && l.skipped == 2"),
+    ("a frame of the deferred path asked to be kept is not", "run.blood",
+     "if size.dots() != 0 { gfx.Frames.present_and_read(f, size)? } else { .None }", "if size.dots() != 0 && gfx.Frames.present(f, size)? is .Skipped { gfx.Frames.present_and_read(f, size)? } else { .None }",
+     SAME_LOOP, "assert kept == [0u64, 0, 1600 * 1000 * 4, 0, 0]"),
     ("Command-Q reaches the game as Q", "bgpu_window/appkit.blood",
      "        s.set(s.get(app, c\"mainMenu\"), c\"performKeyEquivalent:\", event)\n        return\n", "        s.set(s.get(app, c\"mainMenu\"), c\"performKeyEquivalent:\", event)\n",
      COMMAND_Q, "key_event(m, 10, c\"q\", 12, COMMAND)) == 0"),

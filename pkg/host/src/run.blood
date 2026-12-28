@@ -13,6 +13,16 @@ pub enum Next {
     Quit,
 }
 
+/// The same for the deferred path: what `run_frames` is given.
+pub enum NextFrame {
+    /// Show this and go on.
+    Show(gfx.Frame),
+    /// Show this, and keep what the window was given: it is in the next frame's `seen`. Slower than `Show`.
+    ShowAndKeep(gfx.Frame),
+    /// Stop: the loop ends and nothing more is shown.
+    Quit,
+}
+
 /// Why the loop ended.
 @derive(Copy, Eq, Show)
 pub enum Stopped {
@@ -112,19 +122,38 @@ pub fn Loop.stopped(l: Loop) -> Option<Stopped> {
 pub fn Loop.turn(mut l: Loop, each: (mut Frame) -> Next from { each }) -> Option<Stopped> needs { gfx.Gpu } fails { gfx.GpuError } {
     if l.stopped() is .Some(why) { return .Some(why) }
     let next = each(mut l.frame)
+    let size = l.asked()
+    match next {
+        .Quit => return .Some(.Asked),
+        .Show(scene) => l.count(size.dots() != 0 && gfx.show(scene, size)? is .Presented),
+        .ShowAndKeep(scene) => l.keep(size, if size.dots() != 0 { gfx.show_and_read(scene, size)? } else { .None }),
+    }
+    .None
+}
+
+/// `turn` for the deferred path.
+pub fn Loop.turn_frames(mut l: Loop, each: (mut Frame) -> NextFrame from { each }) -> Option<Stopped> needs { gfx.Frames } fails { gfx.GpuError } {
+    if l.stopped() is .Some(why) { return .Some(why) }
+    let next = each(mut l.frame)
+    let size = l.asked()
+    match next {
+        .Quit => return .Some(.Asked),
+        .Show(f) => l.count(size.dots() != 0 && gfx.Frames.present(f, size)? is .Presented),
+        .ShowAndKeep(f) => l.keep(size, if size.dots() != 0 { gfx.Frames.present_and_read(f, size)? } else { .None }),
+    }
+    .None
+}
+
+/// The caller was asked once more. The size to show what it said at.
+fn Loop.asked(mut l: Loop) -> gfx.Size {
     l.frame.number += 1
     l.frame.seen = .None
-    let size = l.frame.size
-    let shown = match next {
-        .Quit => return .Some(.Asked),
-        .Show(scene) => size.dots() != 0 && gfx.show(scene, size)? is .Presented,
-        .ShowAndKeep(scene) => {
-            if size.dots() != 0 && gfx.show_and_read(scene, size)? is .Some(rgba) { l.frame.seen = .Some(Seen { size, rgba }) }
-            l.frame.seen is .Some(_)
-        }
-    }
-    if shown { l.frames += 1 } else { l.skipped += 1 }
-    .None
+    l.frame.size
+}
+fn Loop.count(mut l: Loop, shown: bool) { if shown { l.frames += 1 } else { l.skipped += 1 } }
+fn Loop.keep(mut l: Loop, size: gfx.Size, move given: Option<Vec<u8>>) {
+    l.frame.seen = match given { .Some(rgba) => .Some(Seen { size, rgba: move rgba }), .None => .None }
+    l.count(l.frame.seen is .Some(_))
 }
 
 pub fn Loop.ran(l: Loop, stopped: Stopped) -> Ran {
@@ -138,24 +167,54 @@ pub fn Loop.ran(l: Loop, stopped: Stopped) -> Ran {
 /// put away it has nothing to wait on and turns without rest; see README.md.
 pub fn run(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> Next from { each }) -> Ran needs { gfx.Gpu, System } fails { gfx.GpuError } {
     let l = Loop.new(window.size(), quit_key)
-    let pads = Gamepads.open()
-    let pointer = Pointer.open()
+    let hands = Hands { pads: Gamepads.open(), pointer: Pointer.open() }
     while true {
-        while window.next() is .Some(e) { l.take(e) }
-        l.take_pad(pads.read())
-        let (x, y) = pointer.look(window.view_of(), l.frame.hold_pointer)
-        l.frame.turned = Stick { x, y }
-        l.frame.pointer_held = pointer.is_held()
+        l.hear(mut window, mut hands)
         // The pointer is let go whichever way the loop ends.
         let over = l.turn(each) catch { e => {
-            let _ = pointer.look(window.view_of(), false)
+            hands.let_go(window)
             fail e
         } }
         if over is .Some(why) {
-            let _ = pointer.look(window.view_of(), false)
+            hands.let_go(window)
             return l.ran(why)
         }
-        if std.mem.take(mut l.frame.rumble) is .Some(r) { let _ = pads.shake(r) }
+        hands.shake(mut l)
     }
     l.ran(.Asked)
 }
+
+/// `run` for the deferred path. The `Frames` in reach must be one that presents to this window:
+/// `gfx.Frames.Bgpu(sizes, gfx.How { to: window.target() })`. If a frame cannot be drawn it fails and says why; the window is
+/// still open then, and the caller can go on in it with `run` and the small path, once the `Frames` layer is left.
+pub fn run_frames(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> NextFrame from { each }) -> Ran needs { gfx.Frames, System } fails { gfx.GpuError } {
+    let l = Loop.new(window.size(), quit_key)
+    let hands = Hands { pads: Gamepads.open(), pointer: Pointer.open() }
+    while true {
+        l.hear(mut window, mut hands)
+        let over = l.turn_frames(each) catch { e => {
+            hands.let_go(window)
+            fail e
+        } }
+        if over is .Some(why) {
+            hands.let_go(window)
+            return l.ran(why)
+        }
+        hands.shake(mut l)
+    }
+    l.ran(.Asked)
+}
+
+/// What is read once a frame beside the window's events.
+struct Hands { pads: Gamepads, pointer: Pointer }
+
+/// Takes all that happened since the frame before.
+fn Loop.hear(mut l: Loop, mut window: Window, mut h: Hands) needs { System } {
+    while window.next() is .Some(e) { l.take(e) }
+    l.take_pad(h.pads.read())
+    let (x, y) = h.pointer.look(window.view_of(), l.frame.hold_pointer)
+    l.frame.turned = Stick { x, y }
+    l.frame.pointer_held = h.pointer.is_held()
+}
+fn Hands.let_go(mut h: Hands, window: Window) needs { System } { let _ = h.pointer.look(window.view_of(), false) }
+fn Hands.shake(mut h: Hands, mut l: Loop) needs { System } { if std.mem.take(mut l.frame.rumble) is .Some(r) { let _ = h.pads.shake(r) } }

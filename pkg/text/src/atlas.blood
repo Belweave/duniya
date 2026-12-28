@@ -1,0 +1,180 @@
+/// The letters as pictures: one grey picture (the atlas) that holds, for every letter that was ever drawn, how far each of its dots
+/// is from the letter's edge. A painter can then draw the letter sharp at any size. From Bones (COPIED.md).
+namespace text
+
+/// The atlas is this many texels wide and high, one byte each.
+pub const ATLAS: u32 = 2048
+/// A full atlas is emptied at most once in so many frames. If one screen alone needs more than it holds, the rest stays away.
+const KEPT_AT_LEAST: u32 = 120
+
+/// Where a letter lies in the atlas. `x` and `y` put its top left corner beside the pen, in ems, y down.
+@derive(Copy) priv struct Slot { u: f32 = 0.0, v: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, em: f32 = 1.0, spread: f32 = 1.0 }
+
+pub struct Atlas {
+    pub font: Font
+    /// `ATLAS` rows of `ATLAS` bytes: 128 on a letter's edge, more inside.
+    pub texels: Vec<u8>
+    slots: Vec<Slot> = []
+    /// The slot by [level][glyph]: 0 not made yet, 1 nothing to draw.
+    table: Vec<Vec<u32>> = []
+    shelf_x: u32 = 1
+    shelf_y: u32 = 1
+    shelf_h: u32 = 0
+    dirty0: u32 = 0
+    dirty1: u32 = 0
+    full: bool = false
+    kept: u32 = 1000
+}
+/// With the one face that `text` carries.
+pub fn Atlas.new() -> Atlas {
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(FACE), std.enc.Base64.Standard)? } catch { _ => [] }
+    // A face without letters if the bytes were damaged: every word would then be `Missing` for the judge. A test reads them.
+    Atlas.of(match Font.parse("Bones Sans", move bytes) { .Ok(f) => move f, .Err(_) => Font { name: "none", data: [] } })
+}
+/// With a face of yours, a TrueType file read by `Font.parse`.
+pub fn Atlas.of(move font: Font) -> Atlas {
+    let n = font.glyphs.to_u64()
+    let a = Atlas { font: move font, texels: Vec.filled((ATLAS * ATLAS).to_u64(), 0u8), slots: [Slot {}, Slot {}] }
+    for _ in 0..3u32 { a.table.push(Vec.filled(n, 0u32)) }
+    a
+}
+/// The rows that changed since `taken`, first and one past the last; `.None` if the painter has them all.
+pub fn Atlas.changed(a: Atlas) -> Option<(u32, u32)> { if a.dirty1 > a.dirty0 { .Some((a.dirty0, a.dirty1)) } else { .None } }
+/// The painter has copied what `changed` said.
+pub fn Atlas.taken(mut a: Atlas) {
+    a.dirty0 = 0
+    a.dirty1 = 0
+}
+/// Begins a frame, with an empty atlas if it had filled up.
+fn Atlas.begin(mut a: Atlas) {
+    a.kept = std.num.min(a.kept + 1, 1000)
+    if a.full && a.kept >= KEPT_AT_LEAST { a.empty() }
+}
+fn Atlas.empty(mut a: Atlas) {
+    a.full = false
+    a.kept = 0
+    for k in 0..a.table.len() { for g in 0..a.table[k].len() { a.table[k][g] = 0 } }
+    a.slots.truncate(2)
+    a.shelf_x = 1
+    a.shelf_y = 1
+    a.shelf_h = 0
+    for p in mut a.texels { p = 0 }
+    a.dirty0 = 0
+    a.dirty1 = ATLAS
+}
+/// The slot of a letter shown at `px` dots an em, made if it is not there; below 2 there is nothing to draw. Three sizes are kept,
+/// so that small words stay light and large ones sharp.
+fn Atlas.slot(mut a: Atlas, g: u32, px: f32) -> u32 {
+    let level: u64 = if px <= 44.0 { 0 } else if px <= 130.0 { 1 } else { 2 }
+    if g.to_u64() >= a.table[level].len() { return 1 }
+    let known = a.table[level][g.to_u64()]
+    if known != 0 { return known }
+    // A later frame starts with an empty atlas; until then no more shapes are drawn for nothing.
+    if a.full { return 1 }
+    let em: f32 = if level == 0 { 36.0 } else if level == 1 { 84.0 } else { 200.0 }
+    let spread: f32 = if level == 0 { 6.0 } else if level == 1 { 9.0 } else { 16.0 }
+    let o = a.font.outline(g)
+    if o.pts.len() < 6 {
+        a.table[level][g.to_u64()] = 1
+        return 1
+    }
+    let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for i in 0..o.pts.len() / 2 {
+        x0 = std.f32.min(x0, o.pts[i * 2])
+        x1 = std.f32.max(x1, o.pts[i * 2])
+        y0 = std.f32.min(y0, o.pts[i * 2 + 1])
+        y1 = std.f32.max(y1, o.pts[i * 2 + 1])
+    }
+    let left = (x0 * em).floor() - spread
+    let top = (-y1 * em).floor() - spread
+    let w = ((x1 * em).ceil() + spread - left).clamp(1.0, 600.0).to_u32()
+    let h = ((-y0 * em).ceil() + spread - top).clamp(1.0, 600.0).to_u32()
+    let deep = distances(o, em, left, top, w.to_u64(), h.to_u64(), spread)
+    let .Some((u, v)) = a.store(deep, w, h) else { return 1 }
+    a.slots.push(Slot { u: u.to_f32(), v: v.to_f32(), w: w.to_f32(), h: h.to_f32(), x: left / em, y: top / em, em, spread })
+    let s = (a.slots.len() - 1).to_u32()
+    a.table[level][g.to_u64()] = s
+    s
+}
+/// Puts a letter of `w` by `h` into the atlas and says where; `.None` when it is full.
+fn Atlas.store(mut a: Atlas, deep: [f32], w: u32, h: u32) -> Option<(u32, u32)> {
+    if a.shelf_x + w + 1 > ATLAS {
+        a.shelf_x = 1
+        a.shelf_y += a.shelf_h + 1
+        a.shelf_h = 0
+    }
+    if a.shelf_y + h + 1 > ATLAS {
+        a.full = true
+        return .None
+    }
+    let (u, v) = (a.shelf_x, a.shelf_y)
+    a.shelf_x += w + 1
+    a.shelf_h = std.num.max(a.shelf_h, h)
+    for y in 0..h.to_u64() {
+        let line = (v.to_u64() + y) * ATLAS.to_u64() + u.to_u64()
+        for x in 0..w.to_u64() { a.texels[line + x] = (128.0 + deep[y * w.to_u64() + x] * 127.0).clamp(0.0, 255.0).to_u8() }
+    }
+    a.dirty0 = if a.dirty1 == 0 { v } else { std.num.min(a.dirty0, v) }
+    a.dirty1 = std.num.max(a.dirty1, v + h)
+    .Some((u, v))
+}
+
+/// How far each texel is from the outline: 0 on the edge and more inside, 1 and -1 at `spread` texels from it.
+/// Every segment visits only the texels it can reach; the sign comes from a nonzero winding scan of each row.
+fn distances(o: Outline, em: f32, left: f32, top: f32, w: u64, h: u64, spread: f32) -> Vec<f32> {
+    let d: Vec<f32> = Vec.filled(w * h, spread * spread)
+    let cross: Vec<Vec<(f32, i32)>> = Vec.with_capacity(h)
+    for _ in 0..h { cross.push([]) }
+    let from: u64 = 0
+    for e in o.ends {
+        let to = e.to_u64()
+        for i in from..to {
+            let j = if i + 1 == to { from } else { i + 1 }
+            let ax = o.pts[i * 2] * em - left - 0.5
+            let ay = -o.pts[i * 2 + 1] * em - top - 0.5
+            let bx = o.pts[j * 2] * em - left - 0.5
+            let by = -o.pts[j * 2 + 1] * em - top - 0.5
+            let (dx, dy) = (bx - ax, by - ay)
+            let len = dx * dx + dy * dy
+            let inv: f32 = if len > 0.0 { 1.0 / len } else { 0.0 }
+            let x0 = (std.f32.min(ax, bx) - spread).ceil().clamp(0.0, w.to_f32()).to_u64()
+            let x1 = (std.f32.max(ax, bx) + spread + 1.0).floor().clamp(0.0, w.to_f32()).to_u64()
+            let y0 = (std.f32.min(ay, by) - spread).ceil().clamp(0.0, h.to_f32()).to_u64()
+            let y1 = (std.f32.max(ay, by) + spread + 1.0).floor().clamp(0.0, h.to_f32()).to_u64()
+            for y in y0..y1 {
+                let py = y.to_f32() - ay
+                for x in x0..x1 {
+                    let px = x.to_f32() - ax
+                    let t = ((px * dx + py * dy) * inv).clamp(0.0, 1.0)
+                    let (qx, qy) = (px - dx * t, py - dy * t)
+                    let q = qx * qx + qy * qy
+                    let k = y * w + x
+                    if q < d[k] { d[k] = q }
+                }
+            }
+            if ay != by {
+                let (lo, hi) = (std.f32.min(ay, by), std.f32.max(ay, by))
+                let r0 = lo.ceil().clamp(0.0, h.to_f32()).to_u64()
+                let r1 = hi.ceil().clamp(0.0, h.to_f32()).to_u64()
+                for y in r0..r1 { cross[y].push((ax + (y.to_f32() - ay) * dx / dy, if by > ay { 1 } else { -1 })) }
+            }
+        }
+        from = to
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for y in 0..h {
+        cross[y].sort_by { (a: (f32, i32), b: (f32, i32)) -> std.Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let wind: i32 = 0
+        let c: u64 = 0
+        let n = cross[y].len()
+        for x in 0..w {
+            while c < n && cross[y][c].0 <= x.to_f32() {
+                wind += cross[y][c].1
+                c += 1
+            }
+            let s = d[y * w + x].sqrt() / spread
+            out[y * w + x] = if wind != 0 { s } else { -s }
+        }
+    }
+    out
+}

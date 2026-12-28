@@ -1,0 +1,120 @@
+/// The room as the deferred frame is given it: with no chip, so what is held here is the frame's data and not its picture.
+namespace walk
+
+/// Ticks a run on with the same hands.
+fn on(mut r: Run, ticks: u32, pad: host.PadState, look: camera.Look) fails { Stopped } {
+    let (touch, keys) = (Touch {}, host.Input.new())
+    for _ in 0..ticks { r.tick_alone(record_of(touch, look, pad, mut keys))? }
+}
+
+fn seen_now(mut r: Run) -> camera.Seen { r.look(camera.Look {}, 1.0, sim.DT) }
+
+fn put_twice(l: gfx.Frame) -> bool {
+    for i in 0..l.lamps.len() { for k in 0..i { if l.lamps[k].id == l.lamps[i].id { return true } } }
+    false
+}
+
+test "the torch goes on with one press and off with the next, is as long about it as its shadow, and the world does not know of it" {
+    let (lit, dark) = (Run.start(build()?)?, Run.start(build()?)?)
+    let press = host.PadState { there: true, buttons: TORCH_BUTTON.bit() }
+    let eye = gfx.v3(0.0, 1.5, -3.0)
+    assert torch(lit, lit.now.walker, camera.Look {}, eye, 1.0) is .None
+    // Held for four ticks: one press.
+    on(mut lit, 4, press, camera.Look {})?
+    let half = torch(lit, lit.now.walker, camera.Look {}, eye, 1.0)
+    on(mut lit, 16, host.PadState {}, camera.Look {})?
+    let whole = torch(lit, lit.now.walker, camera.Look {}, eye, 1.0)
+    let .Some(a) = half else { std.test.fail_msg("no torch after four ticks"); return }
+    let .Some(b) = whole else { std.test.fail_msg("no torch after twenty ticks"); return }
+    assert a.colour.r > 0.35 * BEAM.r && a.colour.r < 0.45 * BEAM.r && b.colour == BEAM
+    on(mut lit, 1, press, camera.Look {})?
+    on(mut lit, 12, host.PadState {}, camera.Look {})?
+    assert torch(lit, lit.now.walker, camera.Look {}, eye, 1.0) is .None
+    on(mut dark, 33, host.PadState {}, camera.Look {})?
+    assert lit.hashes == dark.hashes
+}
+
+test "the torch is in no wall and lights the way the player looks, but no further round than an arm goes" {
+    let r = toured(TOUR)?.run
+    let p = r.room.world.physics
+    r.torch.light = 1.0
+    r.torch.light_before = 1.0
+    // As close before a wall as the chest is thick, whichever way: the hand is on this side of it.
+    for i in 0u32..8 {
+        let me = r.now.walker
+        me.facing = i.to_f32() * 0.785
+        let way = camera.Look { yaw: me.facing }.ahead()
+        let chest = c3(me.position).add(camera.v3(0.0, HELD.y, 0.0))
+        let far = free(p, chest, 0.07, way.scale(30.0)) * 30.0
+        let moved = way.scale(far - 0.1)
+        me.position = me.position.add(v(moved.x, moved.y, moved.z))
+        let .Some(l) = torch(r, me, camera.Look { yaw: me.facing }, gfx.v3(0.0, 1.5, -3.0), 1.0) else { std.test.fail_msg("no torch"); return }
+        let from = chest.add(moved)
+        if free(p, from, 0.02, camera.v3(l.position.x, l.position.y, l.position.z).sub(from)) < 1.0 { std.test.fail_msg("facing ${me.facing} the hand is through the wall") }
+    }
+    for yaw in [-3.0f32, -1.0, 0.0, 0.7, 2.5] {
+        let .Some(l) = torch(r, r.now.walker, camera.Look { yaw: r.now.walker.facing + yaw }, gfx.v3(0.0, 1.5, -3.0), 1.0) else { std.test.fail_msg("no torch"); return }
+        let .Cone { towards, .. } = l.kind else { std.test.fail_msg("the torch is no cone"); return }
+        let held = camera.Look { yaw: r.now.walker.facing + std.f32.clamp(yaw, 0.0 - ARM, ARM) }.ahead()
+        if towards.dot(gfx.v3(held.x, held.y, held.z)) < 0.98 { std.test.fail_msg("turned by $yaw the torch looks to $towards and not to $held") }
+    }
+}
+
+test "the deferred frame takes the whole room, tick after tick, and says of each thing where it was in the frame before" {
+    let r = Run.start(build()?)?
+    let s = Stage.new(r)
+    provide { gfx.Frames.TestBox(stage_sizes()) } { try {
+        s.put()?
+        let first = s.frame(r, seen_now(mut r), camera.Look {}, 1.0, false, Corner {})
+        assert first.cut && gfx.Frames.draw(first)?.packs.things > 40
+        r.torch.light = 1.0
+        r.torch.light_before = 1.0
+        let last = first
+        for i in 0u32..40 {
+            on(mut r, 1, host.PadState { there: true, left: host.Stick { x: 0.0, y: 1.0 } }, camera.Look {})?
+            let f = s.frame(r, seen_now(mut r), camera.Look {}, 1.0, false, Corner {})
+            assert !f.cut && f.things.len() == last.things.len() && !put_twice(f) && f.camera_before == last.camera
+            for k in 0..f.things.len() { if f.things[k].before != last.things[k].now { std.test.fail_msg("tick $i: thing $k was at ${last.things[k].now.position} and the frame says ${f.things[k].before.position}") } }
+            assert gfx.Frames.draw(f)?.packs.asked <= stage_sizes().shadows
+            last = f
+        }
+        // One who walks is at another place than before, so the list does say something.
+        let moved: u64 = 0
+        for x in last.things { if x.now != x.before { moved += 1 } }
+        assert moved > 0
+        s.forget()
+        assert s.frame(r, seen_now(mut r), camera.Look {}, 1.0, false, Corner {}).cut
+    } catch {
+        gfx.GpuError { why } => std.test.fail_msg(why),
+        Stopped { why } => std.test.fail_msg(why),
+    } }
+}
+
+test "a picture taken from elsewhere is a cut, and one from beside the last is not" {
+    let r = Run.start(build()?)?
+    let s = Stage.new(r)
+    let seen = seen_now(mut r)
+    let _ = s.frame(r, seen, camera.Look {}, 1.0, false, Corner {})
+    for (by, turn, cut) in [(0.1f32, 0.05f32, false), (2.0, 0.0, true), (0.0, 1.2, true), (0.0, 0.0, false)] {
+        let there = seen
+        there.pose.eye = seen.pose.eye.add(camera.v3(by, 0.0, 0.0))
+        there.pose.look = camera.Look { yaw: turn }
+        if s.frame(r, there, camera.Look {}, 1.0, false, Corner {}).cut != cut { std.test.fail_msg("moved by $by and turned by $turn: a cut is $cut") }
+        let _ = s.frame(r, seen, camera.Look {}, 1.0, false, Corner {})
+        let _ = s.frame(r, seen, camera.Look {}, 1.0, false, Corner {})
+    }
+}
+
+test "the loop by hand gives the deferred frame the ticks and the camera it gives the small one" {
+    let (a, b, ra, rb, fa, fb) = (Hand {}, Hand {}, Run.start(build()?)?, Run.start(build()?)?, still(), still())
+    let s = Stage.new(rb)
+    for i in 0u64..30 {
+        let now = 5_000_000_000 + i * TICK * 5 / 3
+        let small = a.frame(mut ra, mut fa, now, alone)
+        let lit = b.frame_lit(mut s, mut rb, mut fb, now, alone)
+        let .Show(x) = small else { std.test.fail_msg("no small picture"); return }
+        let .Show(y) = lit else { std.test.fail_msg("no deferred picture"); return }
+        assert x.camera.eye == y.camera.eye && x.camera.target == y.camera.target
+    }
+    assert ra.hashes == rb.hashes && ra.hashes.len() > 40
+}

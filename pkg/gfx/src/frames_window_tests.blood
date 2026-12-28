@@ -1,0 +1,103 @@
+/// Tests of `Frames.present`: how large a picture is reckoned for a window, and what the window is given. No window is opened:
+/// the real surface is made on an AppKit view that belongs to none, so all is held but the last step, which is the system's
+/// own: putting the picture on the glass.
+namespace gfx
+
+/// What is reckoned for a window of `w` by `h`.
+fn of(w: u32, h: u32) -> Size { Sizes {}.shown_at(Size { width: w, height: h }).inner }
+
+test "for a window as many dots are reckoned as there is time for, in the window's shape, and it is never enlarged more than MetalFX can" {
+    // A small window is not enlarged at all; one of an odd width neither.
+    assert of(640, 400) == Size { width: 640, height: 400 } && of(1281, 831) == Size { width: 1281, height: 831 } && of(1, 1) == Size { width: 1, height: 1 }
+    // The window the room opens, the whole of a MacBook Air's screen, and four times the dots of either.
+    assert of(1920, 1200) == Size { width: 1306, height: 816 } && of(2560, 1664) == Size { width: 1280, height: 832 }
+    assert of(5120, 2880) == Size { width: 1708, height: 960 }
+    for (w, h) in [(1440u32, 900u32), (1920, 1200), (2560, 1600), (2560, 1664), (3456, 2234), (3840, 2160), (5120, 2880), (4000, 301), (333, 5001), (6016, 3384)] {
+        let size = Size { width: w, height: h }
+        let s = Sizes {}.shown_at(size)
+        assert s.fault() is .None && s.output == size
+        let (x, y) = (w.to_f32() / s.inner.width.to_f32(), h.to_f32() / s.inner.height.to_f32())
+        assert x >= 1.0 && y >= 1.0 && x <= 3.0 && y <= 3.0
+        // Its shape is the window's, to a dot or two; its dots are within the time there is, unless no smaller can be enlarged.
+        assert std.f32.abs(x / y - 1.0) < 0.02
+        assert s.inner.dots() <= RECKONED_AT_MOST * 102 / 100 || x > 2.95
+        // All else is what the layer was made with.
+        assert s.shadow_dots == Sizes {}.shadow_dots && s.fog == Sizes {}.fog && s.things == Sizes {}.things
+    }
+}
+
+/// How often a run of sizes was presented, and what the sizes were at its end.
+fn run_of(f: Frame, sizes: [Size]) -> Vec<(bool, Size, bool)> needs { Frames } fails { GpuError } {
+    let out: Vec<(bool, Size, bool)> = []
+    for size in sizes {
+        let shown = Frames.present(f, size)? is .Presented
+        let now = Frames.sizes()
+        out.push((shown, now.output, now.inner == Sizes {}.shown_at(now.output).inner))
+    }
+    out
+}
+
+test "the pictures follow the window's size, and a window with no dots is shown nothing" {
+    provide { Frames.TestBox(small()) } {
+        let f = bare(Bench.new()?)
+        let (a, b, none) = (Size { width: 900, height: 600 }, Size { width: 2560, height: 1664 }, Size { width: 0, height: 600 })
+        let went = run_of(f, [a, a, none, b, a])?
+        assert went == [(true, a, true), (true, a, true), (false, a, true), (true, b, true), (true, a, true)]
+        assert Frames.present_and_read(f, none)? is .None
+        let .Some(bytes) = Frames.present_and_read(f, b)? else { std.test.fail_msg("nothing was read"); return }
+        assert bytes.len() == b.dots() * 4
+    } catch { GpuError { why } => std.test.fail_msg(why) }
+}
+
+/// A view of AppKit's that is in no window, or `.None` where there is no AppKit.
+fn lone_view() -> Option<Target> needs { Fx } {
+    if !(std.os.target() is std.os.Os.MacOs) { return .None }
+    let _ = Fx.dlopen(c"/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW)
+    let (send, register, class) = (Fx.dlsym(RTLD_DEFAULT, c"objc_msgSend"), Fx.dlsym(RTLD_DEFAULT, c"sel_registerName"), Fx.dlsym(RTLD_DEFAULT, c"objc_getClass"))
+    let made = Fx.to_u(send, Fx.look_up(class, c"NSView"), Fx.look_up(register, c"alloc"))
+    let ns_view = Fx.to_u(send, made, Fx.look_up(register, c"init"))
+    assert ns_view != 0
+    .Some(Target.Window(bgpu_core.WindowHandle { display: .Some(.AppKit), window: .AppKit { ns_view } }))
+}
+
+/// The room of `small()` with a lamp that has a shadow, fog and a mirror: every pass runs.
+fn windowed(b: Bench) -> Frame {
+    let f = everything(b)
+    f.camera_before = Camera { eye: v3(0.95, 3.0, 9.0), ..f.camera }
+    f
+}
+
+test "a window is given, byte for byte, the picture that is drawn off screen, at each size it takes, and nothing of the size before" {
+    provide { std.Unsafe } { try {
+        let (a, b) = (Size { width: 500, height: 300 }, Size { width: 1500, height: 940 })
+        let seen: Vec<Vec<u8>> = []
+        let target = provide { Fx } { lone_view() }
+        let .Some(to) = target else { return }
+        provide { FramesBelow, Frames.Bgpu(small(), How { to }) } {
+            let f = windowed(Bench.new()?)
+            assert Frames.present(f, Size { width: 0, height: 0 })? is .Skipped
+            for size in [a, b, a] {
+                assert Frames.present(f, size)? is .Presented
+                assert Frames.present(f, size)? is .Presented
+                let .Some(bytes) = Frames.present_and_read(f, size)? else { fail GpuError { why: "the window took no picture" } }
+                assert Frames.enlarged_by() == "metalfx"
+                seen.push(move bytes)
+            }
+            // It draws to a picture as well as before.
+            let drew = Frames.draw(f)?
+            assert drew.pipelines.to_u64() == PIPELINES.len() + 1
+        }
+        assert bytes_apart(seen[0], seen[2]) == 0
+        for i in 0u64..2 {
+            let size = if i == 0 { a } else { b }
+            provide { FramesBelow, Frames.Bgpu(small().shown_at(size), How {}) } {
+                let f = windowed(Bench.new()?)
+                for _ in 0u32..3 { let _ = Frames.draw(f)? }
+                let apart = bytes_apart(seen[i], Frames.read(.Shown)?)
+                if apart > 0 { std.test.fail_msg("$apart bytes of ${size.width}x${size.height} are not those of the picture off screen") }
+                let refused = try { Frames.present(f, size)? }
+                assert refused is .Err(_)
+            }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

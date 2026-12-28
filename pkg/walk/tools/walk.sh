@@ -10,6 +10,12 @@
 #        with either: --body capsule  the capsule of the world is drawn and not the figure that follows it
 #                     --view side|other|front --sheet FROM:EVERY:N   pictures beside one another, out/N-VIEW.png
 #                     --from X,Z,YAW  the walker begins there: give the same to --replay
+#        with any form: --frame deferred|small   what draws: the deferred frame with the room's lamps and the torch (the default;
+#                     it needs Metal, and without it the small one draws and this terminal says so), or the small renderer
+#   walk.sh --pace [FILE.tape]                 no window and no picture: a tape's frames through the deferred path, sixty a second;
+#                                              says what each part took and how many came late (tools/quiet.sh run ...)
+#        with pictures or --pace: --without PART,PART   the deferred frame without contact, soft-shadows, occlusion, shadows, fog,
+#                     reflections or transparents: to see what one gives, or costs
 #   walk.sh --clean                            remove out/ and the build stores of the game half
 #
 # While the window is open, change a number in pkg/walk/game/src/game.blood and save: the new code runs some seconds later
@@ -27,16 +33,17 @@ out=$root/pkg/walk/out
 PATH=$HOME/.blood/bin:$PATH
 export PATH
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 what=play; file=""; name=""; shots=""; swap=""; more=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --replay) what=replay; name=${name:-replay}; case "${2:-}" in ''|--*) ;; *) file=$2; shift ;; esac; shift ;;
+        --pace) what=replay; more="$more pace=yes"; name=${name:-pace}; case "${2:-}" in ''|--*) ;; *) file=$2; shift ;; esac; shift ;;
         --script) what=script; file=${2:-}; [ -n "$file" ] || usage; name=${name:-script}; shift 2 ;;
         --name) name=${2:-}; [ -n "$name" ] || usage; shift 2 ;;
         --shots) shots=${2:-}; [ -n "$shots" ] || usage; shift 2 ;;
         --swap) swap=${2:-}; [ -n "$swap" ] || usage; shift 2 ;;
-        --body|--view|--sheet|--from) [ -n "${2:-}" ] || usage; more="$more ${1#--}=$2"; shift 2 ;;
+        --body|--view|--sheet|--from|--frame|--without) [ -n "${2:-}" ] || usage; more="$more ${1#--}=$2"; shift 2 ;;
         --clean)
             for o in "$HOME"/.cache/blood/v1/ws/*/origin; do
                 [ -f "$o" ] && grep -q "\"physical_path\":\"$scratch/" "$o" && rm -rf "$(dirname "$o")"

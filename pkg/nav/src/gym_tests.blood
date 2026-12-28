@@ -1,0 +1,241 @@
+/// The gym (`pkg/world`) as a walker of its own size meets it: the bake, and how good the ways are.
+///
+/// The best ways are found without the mesh: physics is asked where the walker fits, on a lattice of 5 cm, and the shortest
+/// ways are searched over every second place of it, in 32 directions, then pulled straight by line of sight.
+namespace nav
+
+/// What stands fixed in the gym. A wall's top is no ground.
+priv fn gym_shapes(built: world.Built) -> Shapes fails { phys.Refusal } {
+    let s = Shapes.new()
+    for r in built.names.rows() {
+        if r.thing is .Body { body } && r.shape is .Box { half } && built.world.physics.kind(body)? == phys.BodyKind.Fixed {
+            s.body_box(built.world.physics, body, half, if r.name.contains("wall") { BLOCKED } else { WALK })?
+        }
+    }
+    s
+}
+priv fn gym_bake() -> Bake { Bake { walker: Walker.of(phys.Mover {}, phys.Gait {}) } }
+
+// ---- the truth, from physics
+
+priv const FINEST: f32 = 0.05
+priv const ACROSS: i32 = 281
+/// Where a walker fits, and how high the ground is there, over the 14 m square between the gym's walls.
+priv struct Truth { fits: Vec<bool>, ground: Vec<f32>, step: f32 }
+
+priv fn truth(w: phys.World, step: f32) -> Truth fails { phys.Refusal } {
+    let n = (ACROSS * ACROSS).to_u64()
+    let t = Truth { fits: Vec.filled(n, false), ground: Vec.filled(n, 0.0f32), step: step }
+    let who = phys.Asking { loose: false }
+    for j in 0..ACROSS { for i in 0..ACROSS {
+        let (x, z) = (i.to_f32() * FINEST - 7.0, j.to_f32() * FINEST - 7.0)
+        let k = (j * ACROSS + i).to_u64()
+        let .Some(hit) = w.ray_to(v3(x, 2.9, z), v3(0.0, -4.0, 0.0), who)? else { continue }
+        t.ground[k] = hit.point.y
+        // Lifted by what it steps over: lower things are no wall to it.
+        let m = phys.Mover { pos: v3(x, hit.point.y + step + 0.9, z) }
+        let free = true
+        w.touched_by(m, phys.ALL_LAYERS, false, { _shape, body =>
+            if (try w.kind(body)) is .Ok(kind) && kind == phys.BodyKind.Fixed { free = false }
+            free
+        })?
+        t.fits[k] = free
+    } }
+    t
+}
+priv fn Truth.at(t: Truth, x: f32, z: f32) -> u64 {
+    let (i, j) = (((x + 7.0) / FINEST).round().to_i32(), ((z + 7.0) / FINEST).round().to_i32())
+    (std.num.clamp(j, 0, ACROSS - 1) * ACROSS + std.num.clamp(i, 0, ACROSS - 1)).to_u64()
+}
+priv fn Truth.sees(t: Truth, a: phys.Vec3, b: phys.Vec3) -> bool {
+    let n = (flat(a, b) / 0.025).ceil().to_u32() + 1
+    let last = t.ground[t.at(a.x, a.z)]
+    for i in 0..n + 1 {
+        let q = mix(a, b, i.to_f32() / n.to_f32())
+        let k = t.at(q.x, q.z)
+        if !t.fits[k] || size(t.ground[k] - last) > t.step { return false }
+        last = t.ground[k]
+    }
+    true
+}
+/// Metres over the ground, up and down with it.
+priv fn Truth.metres(t: Truth, a: phys.Vec3, b: phys.Vec3) -> f32 {
+    let n = (flat(a, b) / 0.1).ceil().to_u32() + 1
+    let (sum, last) = (0.0f32, v3(a.x, t.ground[t.at(a.x, a.z)], a.z))
+    for i in 1..n + 1 {
+        let q = mix(a, b, i.to_f32() / n.to_f32())
+        q.y = t.ground[t.at(q.x, q.z)]
+        sum += far(last, q)
+        last = q
+    }
+    sum
+}
+
+priv const EVERY: i32 = 2
+priv struct Best { dist: Vec<f32>, from: Vec<u32>, heap: Search }
+priv fn Best.new(m: Mesh) -> Best { Best { dist: [], from: [], heap: Search { heap: Vec.filled(600_000, Entry { f: 0.0, r: 0 }), ..Search.on(m) } } }
+/// The shortest ways from `a` to everywhere.
+priv fn Best.spread(mut b: Best, t: Truth, a: phys.Vec3) {
+    let n = (ACROSS * ACROSS).to_u64()
+    b.dist = Vec.filled(n, FAR)
+    b.from = Vec.filled(n, NOWHERE)
+    let first = t.at(a.x, a.z).to_u32()
+    b.dist[first.to_u64()] = 0.0
+    b.heap.size = 0
+    b.heap.push(Entry { f: 0.0, r: first })
+    while b.heap.size > 0 {
+        let e = b.heap.pop()
+        if e.f > b.dist[e.r.to_u64()] { continue }
+        let (x, y) = (e.r.to_i32() % ACROSS, e.r.to_i32() / ACROSS)
+        for v in -3i32..4 { for u in -3i32..4 {
+            let (p, q) = (std.num.max(u, -u), std.num.max(v, -v))
+            if !((p == 1 && q == 0) || (p == 0 && q == 1) || (p == 1 && q > 0) || (q == 1 && p > 0) || (p == 2 && q == 3) || (p == 3 && q == 2)) { continue }
+            let (i, j) = (x + u * EVERY, y + v * EVERY)
+            if i < 0 || j < 0 || i >= ACROSS || j >= ACROSS { continue }
+            let k = (j * ACROSS + i).to_u64()
+            // Long strides also need the place half way.
+            let mid = ((y + v) * ACROSS + x + u).to_u64()
+            let (g0, g1, g2) = (t.ground[e.r.to_u64()], t.ground[mid], t.ground[k])
+            if !t.fits[k] || !t.fits[mid] || size(g1 - g0) > t.step || size(g2 - g1) > t.step { continue }
+            let l = core.maths.sqrt((u * u + v * v).to_f32() * 0.01 + (g2 - g0) * (g2 - g0))
+            if b.dist[k] <= e.f + l { continue }
+            b.dist[k] = e.f + l
+            b.from[k] = e.r
+            b.heap.push(Entry { f: e.f + l, r: k.to_u32() })
+        } }
+    }
+}
+/// How long the best way to `g` is, pulled straight. `FAR` if there is none.
+priv fn Best.metres(b: Best, t: Truth, g: phys.Vec3, mut way: Vec<phys.Vec3>) -> f32 {
+    let k = t.at(g.x, g.z).to_u32()
+    if b.dist[k.to_u64()] == FAR { return FAR }
+    way.clear()
+    while k != NOWHERE {
+        way.push(v3((k.to_i32() % ACROSS).to_f32() * FINEST - 7.0, 0.0, (k.to_i32() / ACROSS).to_f32() * FINEST - 7.0))
+        k = b.from[k.to_u64()]
+    }
+    let (i, sum) = (0u64, 0.0f32)
+    while i + 1 < way.len() {
+        let j = way.len() - 1
+        while j > i + 1 && !t.sees(way[i], way[j]) { j -= 1 }
+        sum += t.metres(way[i], way[j])
+        i = j
+    }
+    sum
+}
+priv fn Truth.along(t: Truth, w: Way) -> f32 {
+    let sum: f32 = 0.0
+    for k in 1..w.count.to_u64() { sum += t.metres(w.turns[k - 1].pos, w.turns[k].pos) }
+    sum
+}
+
+/// What a measure of the ways between all places of a lattice says.
+@derive(Copy)
+priv struct Measured { ways: u32 = 0, over: u32 = 0, worst: f32 = 0.0, sum: f64 = 0.0 }
+priv fn Measured.note(mut m: Measured, r: f32) {
+    m.ways += 1
+    m.sum += r.to_f64()
+    if r > 1.1 { m.over += 1 }
+    m.worst = most(m.worst, r)
+}
+priv fn Measured.text(m: Measured) -> str { "${m.ways} ways, ${m.over} over 1.1, ${m.sum / m.ways.to_f64()} at the mean, ${m.worst} at worst" }
+
+test "every way between places a metre apart in the gym is at most 1.1 times the best, and as long back as there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let built = world.build("gym")?
+        let m = bake(gym_shapes(built)?, gym_bake())?
+        let t = truth(built.world.physics, m.how().walker.step)?
+        let spots: Vec<phys.Vec3> = []
+        let on: Vec<bool> = []
+        for j in -6i32..7 { for i in -6i32..7 {
+            let p = v3(i.to_f32(), 0.0, j.to_f32())
+            p.y = t.ground[t.at(p.x, p.z)]
+            if !t.fits[t.at(p.x, p.z)] { continue }
+            spots.push(p)
+            on.push(m.nearest(p, 0.001, Filter {}).found())
+        } }
+        let n = spots.len()
+        // From each place to all others, ours and the best, the places shared out over threads.
+        let rows = std.tasks.par_map_dynamic([a for a in 0..n], 8) { a =>
+            let (s, best, line, row): (Search, Best, Vec<phys.Vec3>, Vec<(f32, f32)>) = (Search.on(m), Best.new(m), [], [])
+            best.spread(t, spots[a])
+            for b in 0..n {
+                let w = way_of(m, mut s, spots[a], spots[b], Filter {})
+                let ours = if w.found() && !w.cut { t.along(w) + t.metres(spots[a], w.turns[0].pos) + t.metres(w.end(), spots[b]) } else { FAR }
+                row.push((ours, best.metres(t, spots[b], mut line)))
+            }
+            row
+        }
+        // Between places on the mesh; and those that begin or end where the mesh does not let a walker stand, on the edge of the ramp.
+        let (inside, edge, back) = (Measured {}, Measured {}, Measured {})
+        for a in 0..n { for b in 0..n {
+            if a == b { continue }
+            let (ours, theirs) = rows[a][b]
+            assert ours < FAR && theirs < FAR
+            if on[a] && on[b] { inside.note(ours / theirs) } else { edge.note(ours / theirs) }
+        } }
+        for a in 0..n { for b in 0..a { back.note(most(rows[a][b].0, rows[b][a].0) / least(rows[a][b].0, rows[b][a].0)) } }
+        say("gym, both ends on the mesh: ${inside.text()}")
+        say("gym, an end on the ramp's edge: ${edge.text()}")
+        say("gym, there against back: ${back.text()}")
+        assert inside.ways > 18000 && inside.over == 0
+        assert back.over == 0 && back.worst < 1.01
+        // The mesh keeps a walker its radius from a drop, and these begin or end nearer to it: up to 0.4 m each has to go first.
+        assert edge.over <= EDGE_OVER && edge.worst < 1.8
+    }
+}
+priv const EDGE_OVER: u32 = 188
+
+test "where the mesh of the gym says that a walker can stand, physics agrees to 8 cm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let built = world.build("gym")?
+        let m = bake(gym_shapes(built)?, gym_bake())?
+        let t = truth(built.world.physics, m.how().walker.step)?
+        let (inside, wrong, deepest, missed) = (0u32, 0u32, 0.0f32, 0u32)
+        for j in 0..ACROSS { for i in 0..ACROSS {
+            let k = (j * ACROSS + i).to_u64()
+            let p = v3(i.to_f32() * FINEST - 7.0, t.ground[k], j.to_f32() * FINEST - 7.0)
+            if p.y > 2.0 { continue }
+            if !m.nearest(p, 0.001, Filter {}).found() {
+                // Not on the mesh: then it does not fit, or the mesh is near.
+                if t.fits[k] && !m.nearest(p, 0.6, Filter {}).found() { missed += 1 }
+                continue
+            }
+            inside += 1
+            if t.fits[k] { continue }
+            wrong += 1
+            let near: f32 = 9.0
+            for v in -9i32..10 { for u in -9i32..10 {
+                let q = v3(p.x + u.to_f32() * FINEST, 0.0, p.z + v.to_f32() * FINEST)
+                if size(q.x) < 7.0 && size(q.z) < 7.0 && t.fits[t.at(q.x, q.z)] { near = least(near, flat(p, q)) }
+            } }
+            deepest = most(deepest, near)
+        } }
+        say("gym: of $inside places on the mesh $wrong do not fit, at most $deepest m from one that does; $missed that fit are 0.6 m from the mesh")
+        assert inside > 60000 && deepest < 0.08 && missed == 0
+    }
+}
+
+/// The hash of the gym's mesh, as an Apple M4 made it (Blood 0.0.25). Another kind of machine that runs this test says by itself
+/// whether it bakes the same bytes.
+priv const GYM_MESH: u64 = 0x51e1a5072ccd21bfu64
+
+test "the gym is baked to the same bytes twice, on one thread and on many, and on every machine" {
+    provide { std.sys.Host } {
+        let built = world.build("gym")?
+        let (one, two, many) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        provide { std.tasks.Tasks.Deterministic } {
+            bake(gym_shapes(built)?, gym_bake())?.bytes(mut one)
+            bake(gym_shapes(built)?, gym_bake())?.bytes(mut two)
+        }
+        provide { std.tasks.PoolTasks } {
+            assert std.tasks.Tasks.width() > 1
+            let m = bake(gym_shapes(built)?, gym_bake())?
+            m.bytes(mut many)
+            say(m.report())
+            say("gym mesh ${many.len()} bytes, hash ${std.hash.xxh64(many.view_of(), 0)}")
+            assert m.hash() == GYM_MESH
+        }
+        assert one.view_of() == two.view_of() && one.view_of() == many.view_of()
+    }
+}

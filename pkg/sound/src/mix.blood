@@ -1,0 +1,435 @@
+/// Making a block of 128 samples: which voices are mixed, what the ears get of each, the rooms, the buses, the limiter.
+/// Nothing in a block asks for memory: a test holds it under `@budget(max_heap_allocs: 0)`, with voices that start, are
+/// stolen and change rooms in it.
+namespace sound
+
+/// Picks the voices to mix: all that can be heard, or the best `max_voices` by loudness and priority.
+fn Mixer.arrange(mut m: Mixer) {
+    m.scores.clear()
+    for i in 0..m.busy {
+        if !m.slots[i].on { continue }
+        let s = m.slots[i]
+        let level = std.f32.max(s.now.gl, s.now.gr) * std.f32.max(s.gain, s.gain_to) * s.loud
+        s.score = to_db(level) + s.priority * 0.6
+        s.chosen = level > 0.00003 && !s.paused && s.start < m.now + BLOCK
+        m.slots[i] = s
+        if s.chosen { m.scores.push(s.score) }
+    }
+    let most = m.max_voices.to_u64()
+    if m.scores.len() <= most { return }
+    let bar = if most == 0 { std.f32.INFINITY } else { kth_highest(mut m.scores, most) }
+    // Those above the bar are in. Of those on it as many as there is room for, in the order of their slots.
+    let ties = most
+    for i in 0..m.busy { if m.slots[i].on && m.slots[i].chosen && m.slots[i].score > bar { ties -= 1 } }
+    for i in 0..m.busy { if m.slots[i].on && m.slots[i].chosen && m.slots[i].score <= bar {
+        m.slots[i].chosen = m.slots[i].score == bar && ties > 0
+        if m.slots[i].chosen { ties -= 1 }
+    } }
+}
+/// The `k`th highest of `x`, 1 being the highest. It changes the order of `x` and asks for no memory: a heap, and `k` taken from its top.
+fn kth_highest(mut x: [f32], k: u64) -> f32 {
+    let n = x.len()
+    for i in 0..n / 2 { sink(mut x, n / 2 - 1 - i, n) }
+    for i in 1..k {
+        let last = n - i
+        x[0] = x[last]
+        sink(mut x, 0, last)
+    }
+    x[0]
+}
+fn sink(mut x: [f32], from: u64, n: u64) {
+    let i = from
+    loop {
+        let c = i * 2 + 1
+        if c >= n { return }
+        if c + 1 < n && x[c + 1] > x[c] { c += 1 }
+        if x[c] <= x[i] { return }
+        let v = x[i]
+        x[i] = x[c]
+        x[c] = v
+        i = c
+    }
+}
+fn ReverbZone.volume(z: ReverbZone) -> f32 { z.half.x * z.half.y * z.half.z }
+/// The two rooms that matter most at the listener ring. A third waits until one of them has faded.
+fn Mixer.choose_rooms(mut m: Mixer, first: bool) {
+    let left: f32 = 1.0
+    let best = [-1i64, -1]
+    let gain = [0.0f32, 0.0]
+    // Smaller zones lie inside larger ones, so they are asked first: each time the next larger, and of equal ones the next in the list.
+    let (size, at) = (-1.0f32, 0u64)
+    for _ in 0..m.zones.len() {
+        let pick = m.zones.len()
+        for k in 0..m.zones.len() {
+            let v = m.zones[k].volume()
+            if !(v > size || (v == size && k > at)) { continue }
+            if pick == m.zones.len() || v < m.zones[pick].volume() { pick = k }
+        }
+        if pick == m.zones.len() { break }
+        size = m.zones[pick].volume()
+        at = pick
+        let w = m.zones[pick].weight(m.listener.pos) * left
+        if !w.is_finite() { continue }
+        left -= w
+        if w > gain[0] {
+            best = [pick.to_i64(), best[0]]
+            gain = [w, gain[0]]
+        } else if w > gain[1] {
+            best[1] = pick.to_i64()
+            gain[1] = w
+        }
+    }
+    // The open air is number -1 for want of a zone; it takes what is left.
+    if left > gain[0] {
+        best = [-1, best[0]]
+        gain = [left, gain[0]]
+    } else if left > gain[1] {
+        best[1] = -1
+        gain[1] = left
+    }
+    let taken = [first, first]
+    if first { m.rooms = best }
+    for k in 0..2u64 {
+        if gain[k] < 0.001 || m.rooms[0] == best[k] || m.rooms[1] == best[k] { continue }
+        // Take over a reverb that nobody wants, once it is silent.
+        for j in 0..2u64 {
+            let wanted = m.rooms[j] == best[1 - k] && gain[1 - k] >= 0.001 && !(j == 1 && m.rooms[0] == m.rooms[1])
+            if !wanted && m.nodes[ROOM_A + j].now < 0.01 {
+                m.rooms[j] = best[k]
+                taken[j] = true
+                break
+            }
+        }
+    }
+    for j in 0..2u64 {
+        let want = if m.rooms[j] == best[0] { gain[0] } else if m.rooms[j] == best[1] { gain[1] } else { 0.0 }
+        if j == 1 && m.rooms[1] == m.rooms[0] { want = 0.0 }
+        let room = if m.rooms[j] < 0 || m.rooms[j].to_u64() >= m.zones.len() { m.outside } else { m.zones[m.rooms[j].to_u64()].room }
+        if room.reverb() is .Reverb { seconds, high_seconds, size, mix } {
+            m.nodes[ROOM_A + j].fx[0].set(.Reverb { seconds, high_seconds, size, mix: 1.0 })
+            m.nodes[ROOM_A + j].gain = mix * want.sqrt()
+            // Gliding to another room's lengths would bend the pitch of what rings.
+            if taken[j] { m.nodes[ROOM_A + j].fx[0].begin() }
+        }
+    }
+}
+/// Fills `x[HISTORY..]` with the next block of a clip at a gliding rate. False when the clip has ended within it.
+@overflow(wrap) fn read_clip(d: [f32], end: i64, turn: i64, mut pos: i64, step0: i64, step1: i64, from: u64, mut x: [f32]) -> bool {
+    let n = x.len()
+    let step = step0
+    let ds = (step1 - step0) / BLOCK.to_i64()
+    let i = from
+    while i < n {
+        if pos >= end {
+            if turn <= 0 {
+                while i < n {
+                    x[i] = 0.0
+                    i += 1
+                }
+                return false
+            }
+            pos -= turn
+            continue
+        }
+        // Run to the end of the block or of the clip, whichever is first, without looking at the end again.
+        let room = (end - pos - 1) / std.num.max(std.num.max(step, step1), 1i64) + 1
+        let m = std.num.min(n - i, room.to_u64())
+        if step == 4294967296 && ds == 0 && pos & 0xffffffff == 0 {
+            let k = (pos >> 32).to_u64()
+            let from_d = d[k + 1..k + 1 + m]
+            for j in 0..m { x[i + j] = from_d[j] }
+            pos += step * m.to_i64()
+        } else {
+            let j: u64 = 0
+            while j + 4 <= m {
+                let p1 = pos + step
+                let p2 = p1 + step + ds
+                let p3 = p2 + step + ds * 2
+                std.simd.f32x4.store_slice(cubic4(d, [pos, p1, p2, p3]), mut x, i + j)
+                pos = p3 + step + ds * 3
+                step += ds * 4
+                j += 4
+            }
+            for j in j..m {
+                let k = (pos >> 32).to_u64()
+                let w = d[k..k + 4]
+                x[i + j] = cubic(w[0], w[1], w[2], w[3], (pos & 0xffffffff).to_f32() * FP)
+                pos += step
+                step += ds
+            }
+        }
+        i += m
+    }
+    true
+}
+fn fixed_step(x: f32) -> i64 { (x.clamp(0.0001, 64.0).to_f64() * 4294967296.0).to_i64() }
+
+fn Mixer.mix_voice(mut m: Mixer, i: u64) {
+    let s = m.slots[i]
+    if s.start >= m.now + BLOCK { return }
+    let lead = if s.start > m.now { s.start - m.now } else { 0 }
+    // All that glides moves once a block.
+    let gain0 = s.gain * s.live
+    if s.gain < s.gain_to { s.gain = std.f32.min(s.gain + s.gain_step, s.gain_to) } else { s.gain = std.f32.max(s.gain - s.gain_step, s.gain_to) }
+    s.live = if s.chosen { std.f32.min(s.live + 0.5, 1.0) } else { std.f32.max(s.live - 0.5, 0.0) }
+    let gain1 = s.gain * s.live
+    let rate0 = s.rate * s.pitch * s.was.pitch
+    s.pitch += (s.pitch_to - s.pitch) * 0.15
+    if (s.pitch - s.pitch_to).abs() < 0.0001 { s.pitch = s.pitch_to }
+    let rate1 = s.rate * s.pitch * s.now.pitch
+    if s.fresh { rate0 = rate1 }
+    if s.paused && s.live == 0.0 && gain0 == 0.0 {
+        if s.ending { s.on = false }
+        m.slots[i] = s
+        return
+    }
+    let c = s.index
+    let wide = m.sounds[c].r.len() > 0
+    let (a, b) = (m.sounds[c].loop_start, m.sounds[c].loop_end)
+    let end = if s.looped && b > 0 { b } else { m.sounds[c].frames }
+    let turn = if s.looped { (if b > 0 { b - a } else { m.sounds[c].frames }).to_i64() << 32 } else { 0 }
+    let stop = end.to_i64() << 32
+    let (alive, loud) = (true, 0.0f32)
+    if gain0 == 0.0 && gain1 == 0.0 {
+        // A voice that nobody hears only keeps its place in the sound.
+        s.pos += fixed_step(rate1) * (BLOCK - lead).to_i64()
+        while turn > 0 && s.pos >= stop { s.pos -= turn }
+        alive = s.pos < stop
+    } else {
+        let p = s.pos
+        alive = read_clip(m.sounds[c].l, stop, turn, mut p, fixed_step(rate0), fixed_step(rate1), lead, mut m.xl[HISTORY..HISTORY + BLOCK])
+        if wide {
+            p = s.pos
+            let _ = read_clip(m.sounds[c].r, stop, turn, mut p, fixed_step(rate0), fixed_step(rate1), lead, mut m.xr[HISTORY..HISTORY + BLOCK])
+        }
+        s.pos = p
+        for k in 0..lead {
+            m.xl[HISTORY + k] = 0.0
+            m.xr[HISTORY + k] = 0.0
+        }
+        m.mixed += 1
+        for k in 0..BLOCK / 4 { loud += m.xl[HISTORY + k * 4] * m.xl[HISTORY + k * 4] }
+        let (e0, e1) = (if s.fresh { s.now } else { s.was }, s.now)
+        if s.placed {
+            if wide { for k in HISTORY..HISTORY + BLOCK { m.xl[k] = (m.xl[k] + m.xr[k]) * 0.5 } }
+            copy(mut m.xl[0..HISTORY], m.past[i * HISTORY..(i + 1) * HISTORY])
+            shape(mut s, e0, e1, gain0, gain1, mut m.xl)
+            copy(mut m.past[i * HISTORY..(i + 1) * HISTORY], m.xl[BLOCK..BLOCK + HISTORY])
+            m.ears[i].aim(m.pinnae, s.now.turn, s.now.up, s.now.folds * m.head.clamp(0.0, 1.0) * m.folds.clamp(0.0, 1.0), e1.al, e1.ar, m.listener.head.clamp(0.05, 0.15), s.fresh)
+            m.ears[i].run(e0, e1, m.xl, mut m.nodes[s.bus].l, mut m.nodes[s.bus].r)
+            // What the room hears: the same sound without the head.
+            for j in 0..2u64 {
+                let to = m.nodes[ROOM_A + j].now * 0.7 + m.nodes[ROOM_A + j].gain * 0.3
+                if to < 0.0005 { continue }
+                add_ramp(m.xl[HISTORY..HISTORY + BLOCK], e0.send, e1.send, mut m.nodes[ROOM_A + j].l, mut m.nodes[ROOM_A + j].r)
+            }
+        } else {
+            add_line(m.xl[HISTORY..HISTORY + BLOCK], gain0 * e0.gl, gain1 * e1.gl, mut m.nodes[s.bus].l)
+            if wide { add_line(m.xr[HISTORY..HISTORY + BLOCK], gain0 * e0.gr, gain1 * e1.gr, mut m.nodes[s.bus].r) } else { add_line(m.xl[HISTORY..HISTORY + BLOCK], gain0 * e0.gr, gain1 * e1.gr, mut m.nodes[s.bus].r) }
+        }
+    }
+    s.vu += ((loud / (BLOCK / 4).to_f32()).sqrt() * gain1 - s.vu) * 0.25
+    s.fresh = false
+    s.was = s.now
+    if !alive || (s.ending && s.gain == 0.0) { s.on = false }
+    m.slots[i] = s
+}
+@overflow(wrap) fn add_line(x: [f32], g0: f32, g1: f32, mut out: [f32]) {
+    let d = (g1 - g0) / BLOCK.to_f32()
+    let y = x[0..BLOCK]
+    for k in 0..BLOCK { out[k] += y[k] * (g0 + d * (k + 1).to_f32()) }
+}
+@overflow(wrap) fn add_ramp(x: [f32], g0: f32, g1: f32, mut l: [f32], mut r: [f32]) {
+    let d = (g1 - g0) / BLOCK.to_f32()
+    let y = x[0..BLOCK]
+    for k in 0..BLOCK {
+        let v = y[k] * (g0 + d * (k + 1).to_f32())
+        l[k] += v
+        r[k] += v
+    }
+}
+/// Gain and the two-pole low-pass of distance and walls, in place.
+@overflow(wrap) fn shape(mut s: Slot, e0: Ears, e1: Ears, g0: f32, g1: f32, mut x: [f32]) {
+    let a1 = lp_coef(e1.cut)
+    let a = if s.fresh { a1 } else { s.cut }
+    let (da, dg) = ((a1 - a) / BLOCK.to_f32(), (g1 - g0) / BLOCK.to_f32())
+    let (f1, f2, g) = (s.f1, s.f2, g0)
+    for k in HISTORY..HISTORY + BLOCK {
+        a += da
+        g += dg
+        f1 += (x[k] * g - f1) * a + TINY
+        f2 += (f1 - f2) * a
+        x[k] = f2
+    }
+    s.f1 = f1
+    s.f2 = f2
+    s.cut = a1
+}
+/// What the ears get of a voice, smoothed so that 60 moves a second sound like one motion.
+fn Slot.listen(mut s: Slot, l: Listener, head: f32) {
+    let q = if s.placed { s.place.hear(l, head, s.block) } else {
+        let a = (s.pan.clamp(-1.0, 1.0) + 1.0) * 0.7853982
+        Ears { gl: a.cos() * 1.41421356, gr: a.sin() * 1.41421356 }
+    }
+    // A place or an ear that is not a number: this voice is not heard, and the mix goes on. One such sample would ring in the rooms for ever.
+    if !q.is_sane() { q = Ears { dl: s.now.dl, dr: s.now.dr } }
+    if s.fresh {
+        s.now = q
+        return
+    }
+    s.now = s.now.toward(q, 0.2)
+    s.now.turn = q.turn
+    s.now.up = q.up
+    s.now.folds = q.folds
+    s.now.dist = q.dist
+}
+/// Mixes one block. What leaves is in the first bus.
+fn Mixer.block(mut m: Mixer) {
+    for n in mut m.nodes {
+        for x in mut n.l { x = 0.0 }
+        for x in mut n.r { x = 0.0 }
+    }
+    m.mixed = 0
+    let (l, head) = (m.listener, m.head.clamp(0.0, 1.0))
+    while m.busy > 0 && !m.slots[m.busy - 1].on { m.busy -= 1 }
+    for i in 0..m.busy { if m.slots[i].on && m.slots[i].start < m.now + BLOCK { m.slots[i].listen(l, head) } }
+    m.arrange()
+    if m.room_age % 8 == 0 { m.choose_rooms(m.now == 0) }
+    m.room_age = (m.room_age + 1) % 8
+    for i in 0..m.busy { if m.slots[i].on { m.mix_voice(i) } }
+    for at in 0..m.order.len() { m.mix_bus(m.order[at]) }
+    m.now += BLOCK
+}
+fn Mixer.mix_bus(mut m: Mixer, i: u64) {
+    if i == ROOM_A || i == ROOM_A + 1 {
+        // A room nobody is in costs nothing, and starts empty when somebody comes back. So does one that has rung out: nothing came in for longer
+        // than its longest echo, and what comes out is below -140 dB.
+        m.nodes[i].idle = if silent(m.nodes[i].l) && silent(m.nodes[i].r) { m.nodes[i].idle + 1 } else { 0 }
+        let out = m.nodes[i].idle > 64 && m.nodes[i].peak < 1.0e-7
+        if out || m.nodes[i].now == 0.0 && m.nodes[i].gain == 0.0 {
+            m.nodes[i].stale = true
+            if out {
+                // The fader and the sway go on, so that the next sound rings as if nothing had rested.
+                m.nodes[i].now += (m.nodes[i].gain - m.nodes[i].now) * 0.03
+                m.nodes[i].fx[0].verb.settle()
+                let turned = m.nodes[i].fx[0].verb.lfo + BLOCK.to_f32() * 0.7 / SR
+                m.nodes[i].fx[0].verb.lfo = turned - turned.floor()
+            }
+            return
+        }
+        if m.nodes[i].stale {
+            m.nodes[i].stale = false
+            m.nodes[i].fx[0].verb.silence()
+        }
+    }
+    for k in 0..m.nodes[i].fx.len() {
+        let (l, r) = (std.mem.take(mut m.nodes[i].l), std.mem.take(mut m.nodes[i].r))
+        m.nodes[i].fx[k].run(mut l, mut r)
+        m.nodes[i].l = move l
+        m.nodes[i].r = move r
+    }
+    let hold = m.nodes[i].ducked
+    if m.nodes[i].duck is .Some(d) {
+        let on = to_db(m.nodes[d.by.id.to_u64()].level) > d.threshold_db
+        let goal = if on { d.amount_db } else { 0.0 }
+        hold += (goal - hold) * std.f32.min(BLOCK.to_f32() / SR / std.f32.max(if goal > hold { d.attack } else { d.release }, 0.003), 1.0)
+        m.nodes[i].ducked = hold
+    }
+    let goal = if m.heard(i) { m.nodes[i].gain * db(-hold) } else { 0.0 }
+    let g0 = m.nodes[i].now
+    let slow = if i == ROOM_A || i == ROOM_A + 1 { 0.03 } else { 0.25 }
+    let g1 = g0 + (goal - g0) * slow
+    if (goal - g1).abs() < 0.00002 { g1 = goal }
+    m.nodes[i].now = g1
+    if i > 0 && m.nodes[i].fx.is_empty() && silent(m.nodes[i].l) && silent(m.nodes[i].r) {
+        // Nobody plays here: only the meters fall and the faders glide.
+        m.nodes[i].level -= m.nodes[i].level * 0.15
+        m.nodes[i].left -= m.nodes[i].left * 0.15
+        m.nodes[i].right -= m.nodes[i].right * 0.15
+        m.nodes[i].peak *= 0.985
+        for s in mut m.nodes[i].sends { s.now += (s.gain - s.now) * 0.25 }
+        return
+    }
+    let d = (g1 - g0) / BLOCK.to_f32()
+    let (l, r) = (std.mem.take(mut m.nodes[i].l), std.mem.take(mut m.nodes[i].r))
+    if g0 != 1.0 || d != 0.0 { fade(g0, d, mut l, mut r) }
+    // After the last fader, so that no fader can lift the end over it.
+    if i == 0 { m.guard.run(mut l, mut r) }
+    let (peak, sl, sr) = measured(l, r)
+    m.nodes[i].level += (((sl + sr) / (BLOCK * 2).to_f32()).sqrt() - m.nodes[i].level) * 0.15
+    m.nodes[i].left += ((sl / BLOCK.to_f32()).sqrt() - m.nodes[i].left) * 0.15
+    m.nodes[i].right += ((sr / BLOCK.to_f32()).sqrt() - m.nodes[i].right) * 0.15
+    m.nodes[i].peak = std.f32.max(peak, m.nodes[i].peak * 0.985)
+    if i == 0 {
+        m.nodes[0].l = move l
+        m.nodes[0].r = move r
+        return
+    }
+    let up = m.nodes[i].parent
+    add_line(l, 1.0, 1.0, mut m.nodes[up].l)
+    add_line(r, 1.0, 1.0, mut m.nodes[up].r)
+    for k in 0..m.nodes[i].sends.len() {
+        let (to, a) = (m.nodes[i].sends[k].to, m.nodes[i].sends[k].now)
+        let b = a + (m.nodes[i].sends[k].gain - a) * 0.25
+        m.nodes[i].sends[k].now = b
+        add_line(l, a, b, mut m.nodes[to].l)
+        add_line(r, a, b, mut m.nodes[to].r)
+    }
+    m.nodes[i].l = move l
+    m.nodes[i].r = move r
+}
+@overflow(wrap) fn fade(from: f32, d: f32, mut l: [f32], mut r: [f32]) {
+    let g = from
+    for k in 0..BLOCK {
+        g += d
+        l[k] *= g
+        r[k] *= g
+    }
+}
+/// The highest sample, and the sums of the squares.
+@overflow(wrap) fn measured(l: [f32], r: [f32]) -> (f32, f32, f32) {
+    let (sl, sr, top) = (0.0f32, 0.0f32, std.simd.f32x4.splat(0.0))
+    for k in 0..BLOCK / 4 {
+        let (a, b) = (std.simd.f32x4.load_slice(l, k * 4), std.simd.f32x4.load_slice(r, k * 4))
+        top = top.max(a.abs()).max(b.abs())
+        let (p, q) = (a * a, b * b)
+        sl = sl + std.simd.f32x4.lane(p, 0) + std.simd.f32x4.lane(p, 1) + std.simd.f32x4.lane(p, 2) + std.simd.f32x4.lane(p, 3)
+        sr = sr + std.simd.f32x4.lane(q, 0) + std.simd.f32x4.lane(q, 1) + std.simd.f32x4.lane(q, 2) + std.simd.f32x4.lane(q, 3)
+    }
+    (std.simd.f32x4.reduce_max(top), sl, sr)
+}
+/// Whether every sample is 0.
+fn silent(x: [f32]) -> bool {
+    let any: u32 = 0
+    for v in x { any |= v.to_bits() }
+    any << 1 == 0
+}
+/// What is under -180 dB is only the filters' guard against slow numbers: silence is zeros.
+@inline fn swept(x: f32) -> f32 { if x.abs() < 1.0e-9 { 0.0 } else { x } }
+/// Fills `out` with left and right by turns. What comes does not depend on how the time is cut into calls, only on what was
+/// changed between which blocks. The last thing before you is a limiter at -1 dB, so nothing clips.
+pub fn Mixer.render(mut m: Mixer, mut out: [f32]) {
+    let at: u64 = 0
+    while at < out.len() {
+        if m.spare_used == BLOCK * 2 {
+            m.block()
+            for k in 0..BLOCK {
+                m.spare[k * 2] = swept(m.nodes[0].l[k])
+                m.spare[k * 2 + 1] = swept(m.nodes[0].r[k])
+            }
+            m.spare_used = 0
+        }
+        let n = std.num.min(out.len() - at, BLOCK * 2 - m.spare_used)
+        copy(mut out[at..at + n], m.spare[m.spare_used..m.spare_used + n])
+        m.spare_used += n
+        at += n
+    }
+}
+/// Renders `seconds` to a clip: for tests, tapes and tools.
+pub fn Mixer.record(mut m: Mixer, name: str, seconds: f32) -> Clip {
+    let v: Vec<f32> = Vec.filled((seconds * SR).to_u64() * 2, 0.0f32)
+    m.render(mut v)
+    let c = Clip.from_interleaved(name, v)
+    c.origin = Origin { kind: "code", source: "Mixer.record" }
+    c
+}

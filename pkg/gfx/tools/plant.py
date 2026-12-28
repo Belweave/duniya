@@ -69,6 +69,14 @@ F_WEIGHT = "a pool brought down by its weight goes with no jump, and at none it 
 F_DROP = "a drop stays where it is in the world when the camera moves, and moves by as much as its pool did"
 F_LEANS = "rain leans towards a camera that runs, and falls straight for one that stands or has just cut"
 F_SCALE = "in motion the upscale over time is nearer to a picture of four times the dots than a plain filter is"
+F_SHOWN_AT = "for a window as many dots are reckoned as there is time for, in the window's shape, and it is never enlarged more than MetalFX can"
+F_FOLLOWS = "the pictures follow the window's size, and a window with no dots is shown nothing"
+F_WINDOW = "a window is given, byte for byte, the picture that is drawn off screen, at each size it takes, and nothing of the size before"
+F_ITSELF = "a surface is no shade on itself: with contact asked for a bare floor has the light it had, to the last bit"
+F_FOOT = "what touches the ground darkens it there and no further than the march goes, in the frame in which it is there"
+F_WIDE = "a lamp that is wide has a shadow that is sharp beside what throws it and soft far from it, and a point's is sharp all along"
+F_CORNER = "light from all around reaches a corner less than open ground, and never none of it"
+F_NONE = "with the shade left out a frame is the frame of one that asks for none, and its passes do not run"
 F_LAYOUT = "every number of a frame lies where the shader's own structs say it does, and each struct is as long as it is packed"
 
 # (what the fault is, file, text to find, text to put, "test", "run" or "frame.sh", what must catch it, words its failure must hold)
@@ -290,14 +298,14 @@ PLANTS = [
      "near: 0.1, far: 120.0, exposure: 1.0 }", "near: 0.1, far: 120.0, exposure: 0.0 }",
      "frame.sh", "picture", "is FAIL-black"),
     ("frame: the proof has a cone less that asks for a shadow", "proof_place.blood",
-     "shadow: .Wanted(1), in_fog: 1.4 })", "shadow: .Never, in_fog: 1.4 })",
+     "shadow: .Wanted(1), in_fog: 1.4, contact", "shadow: .Never, in_fog: 1.4, contact",
      "frame.sh", "full", "too little is in it"),
     ("frame: a cut goes on counting frames, as the proof draws it", "frame_pack.blood",
      "    if f.cut { k.number = 0 }\n    let cut = k.number == 0\n", "    let cut = f.cut || k.number == 0\n",
      "frame.sh", "again", "a second time differs by"),
     ("frame: no lamp looks at its shadow map", "frame_shaders.blood",
      "if (l.shape.y > 0.0 && on(PART_SHADOWS)) {", "if (l.shape.y > 1000.0 && on(PART_SHADOWS)) {",
-     "frame.sh", "shadows", "differs by"),
+     "frame.sh", "shadows", "plainly another"),
     ("frame: the fog that was reckoned is not laid over the picture", "frame_shaders.blood",
      "if (!on(PART_FOG)) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }", "if (!on(PART_FOG) || g.counts.w != 0u) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }",
      "frame.sh", "fog", "differs by"),
@@ -315,18 +323,74 @@ PLANTS = [
      "frame.sh", "upscale", "this system has no MetalFX.framework"),
     ("frame: a pipeline is made while the proof's frames are drawn", "frames_bgpu.blood",
      "    s.fill(g.pack)\n", "    s.fill(g.pack)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
-     "frame.sh", "steady", "12"),
+     "frame.sh", "steady", "14"),
     ("frame: the fog has four times the cells", "proof.blood",
      "} else { gfx.Sizes { images: 4 } }", "} else { gfx.Sizes { images: 4, fog: [256, 168, 100] } }",
      "frame.sh times", "time of fog", "of 0.9 ms"),
-    ("frame: this machine has no adapter: every test of the deferred path on the chip fails and names what is missing", "frames_bgpu.blood",
-     "    let instance = bgpu.Instance.new()\n", "    let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.NOOP })\n",
-     "test", F_LIGHT, "no GPU adapter"),
+    # The shade where things touch.
+    ("frame: the march to a lamp does not hold what it meets against the surface's own plane", "shade.blood",
+     "let out_of = smoothstep(least, least * 1.6, dot(view_at(px + vec2<f32>(0.5), z) - start, out));", "let out_of = 1.0;",
+     "test", F_ITSELF, "the floor shades itself"),
+    ("frame: the lighting reads the depth of the frame before", "frames_bgpu.blood",
+     ".{ binding: 2, resource: .TextureView(kind_view) }, .{ binding: 3, resource: .TextureView(depth_view) },\n        .{ binding: 4, resource: .TextureView(open_view) }",
+     ".{ binding: 2, resource: .TextureView(kind_view) }, .{ binding: 3, resource: .TextureView(depth_copy_view) },\n        .{ binding: 4, resource: .TextureView(open_view) }",
+     "test", F_FOOT, "further than the march goes"),
+    ("frame: the march goes three times as far as it was asked to", "shade.blood",
+     "let q = start + out * lift + way * (t * reach);", "let q = start + out * lift + way * (t * reach * 3.0);",
+     "test", F_FOOT, "further than the march goes"),
+    ("frame: whatever is before a surface shades it, however far behind it the surface is", "shade.blood",
+     "let thick = reach * 0.25 + 0.004 * z;", "let thick = 100.0;",
+     "test", F_FOOT, "further than the march goes"),
+    ("frame: a wide lamp's shadow is as soft at its foot as far away", "shade.blood",
+     "let part = max(sum / hit, 0.01);", "let part = 0.3;",
+     "test", F_WIDE, "the edge is"),
+    ("frame: one look that finds something in the way to a wide lamp is taken for all of them", "shade.blood",
+     "found == WIDE_LOOKS", "found >= 1u",
+     "test", F_WIDE, "the edge is"),
+    ("frame: a wide lamp's shadow is that of a point", "shade.blood",
+     "if (hit < 0.02) { return narrow; }", "if (hit < 100.0) { return narrow; }",
+     "test", F_WIDE, "the edge is"),
+    ("frame: what hides light from all around is looked for in the wrong place down the picture", "shade.blood",
+     "let step = vec2<f32>(dir.x, -dir.y);", "let step = vec2<f32>(dir.x, dir.y);",
+     "test", F_CORNER, "of its light"),
+    ("frame: the light from all around is reckoned hidden and given in full", "frame_shaders.blood",
+     "open_now = open_at(pos.xy, ahead);", "open_now = max(open_at(pos.xy, ahead), 1.0);",
+     "test", F_CORNER, "at the crate's foot"),
+    ("frame: the occlusion's passes run though nothing asks for them", "frame_pack.blood",
+     "f.parts.occlusion && f.ambient.hidden_within > 0.0", "f.parts.occlusion || f.ambient.hidden_within > 0.0",
+     "test", F_NONE, "passes[10] == -1.0"),
+    ("frame: the march to a lamp is not taken", "frame_shaders.blood",
+     "> 0.0002 && on(PART_CONTACT)) {", "> 1000.0 && on(PART_CONTACT)) {",
+     "frame.sh", "contact", "plainly another"),
+    ("frame: no lamp is wide", "frame_shaders.blood",
+     "l.more.z > 0.0 && k > 0.004", "l.more.z > 1000.0 && k > 0.004",
+     "frame.sh", "soft-shadows", "plainly another"),
+    ("frame: the occlusion is drawn and not looked at", "shade.blood",
+     "if (!on(PART_OCCLUSION)) { return 1.0; }", "if (!on(PART_OCCLUSION) || g.counts.w != 0u) { return 1.0; }",
+     "frame.sh", "occlusion", "plainly another"),
+    ("frame: a window that grew keeps the pictures of its old size", "frames_bgpu.blood",
+     "if g.sheets is .None || g.pack.sizes.output != size {", "if g.sheets is .None {",
+     "test", F_WINDOW, "assert"),
+    ("frame: the first frame at a new size leans on the frame before, which had another", "frames_bgpu.blood",
+     "    g.pack.sizes = sizes\n    g.pack.number = 0\n", "    g.pack.sizes = sizes\n",
+     "test", F_WINDOW, "assert"),
+    ("frame: what is read of the window has red and blue changed over", "frames_bgpu.blood",
+     "    red_first(mut bytes, s.works.window_format)\n", "",
+     "test", F_WINDOW, "bytes of 500x300 are not those"),
+    ("frame: a large window is enlarged more than MetalFX can", "frame.blood",
+     "const ENLARGED_AT_MOST: f32 = 3.0", "const ENLARGED_AT_MOST: f32 = 8.0",
+     "test", F_SHOWN_AT, "assert of(5120, 2880)"),
+    ("frame: every dot of a window is reckoned, however many there are", "frame.blood",
+     "1.0 / ENLARGED_AT_MOST, 1.0)", "1.0, 1.0)",
+     "test", F_SHOWN_AT, "width: 1306"),
+    ("frame: a window with no dots is shown a frame", "frames.blood",
+     "    if size.dots() == 0 { return false }\n", "",
+     "test", F_FOLLOWS, "has no dots"),
 ]
 
-# The tests that draw on the chip, by the file whose door to it is shut. With no adapter every one of them must fail; none
-# may be skipped.
-ON_CHIP = {"bgpu.blood": 11, "frames_bgpu.blood": 18}
+# The tests that draw on the chip: of the small path, of the deferred one, of the window, and of the shade. One door leads all of them to it
+# (`Door.open`). With no adapter every one of them must fail; none may be skipped.
+ON_CHIP = 11 + 18 + 1 + 5
 
 
 def run(args):
@@ -409,7 +473,7 @@ def main():
                 caught = catcher in failed and words in failed[catcher] and not refused
                 if caught and words == "no GPU adapter":
                     # Every test on the chip, each naming the adapter: not one, and not some other failure.
-                    caught = len(failed) == ON_CHIP[name] and all("no GPU adapter" in text for text in failed.values())
+                    caught = len(failed) == ON_CHIP and all("no GPU adapter" in text or "no surface on the window" in text for text in failed.values())
                 why = ""
                 if catcher in failed:
                     said = next((l.strip() for l in failed[catcher].splitlines() if words and words in l and "blood failure" not in l), "")

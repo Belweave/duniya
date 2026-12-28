@@ -1,0 +1,113 @@
+/// The receipt of one GLB: what is in it, what was left behind, what nobody checked.
+namespace lookat
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { _ => {} } }
+priv fn v3(v: glb.Vec3) -> str { "${v.x},${v.y},${v.z}" }
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// What was asked for on the command line.
+struct Asked { file: str = "", max_mb: u64 = 1024, picture: str = "", bad: str = "" }
+fn asked(args: [str]) -> Asked {
+    let a = Asked {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--max-mb" && i + 1 < args.len() {
+            a.max_mb = std.num.parse_u64(args[i + 1]) catch { _ => 0 }
+            if a.max_mb == 0 || a.max_mb > 65536 { a.bad = "--max-mb wants a number from 1 to 65536" }
+            i += 1
+        } else if args[i] == "--picture" && i + 1 < args.len() {
+            a.picture = args[i + 1].clone()
+            i += 1
+        } else if args[i].starts_with("--") { a.bad = "there is no option ${args[i]}" } else if a.file.is_empty() { a.file = args[i].clone() } else { a.bad = "one file at a time" }
+        i += 1
+    }
+    if a.bad.is_empty() && a.file.is_empty() { a.bad = "no file was named" }
+    a
+}
+
+/// 0: read. 1: the file was refused. 2: it was called wrongly. 3: read, and the picture that was asked for could not be made.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let a = asked(std.os.args())
+    if !a.bad.is_empty() {
+        say("REFUSED usage: ${a.bad}\n  next: look-at.sh FILE.glb [--picture OUT.png] [--max-mb N]")
+        return 2
+    }
+    let bytes = std.sys.Fs.read(a.file) catch { _ => {
+        say("REFUSED no_file: ${a.file} cannot be read\n  next: give the path of a .glb file")
+        return 2
+    } }
+    let limits = glb.Limits { max_bytes: a.max_mb * 1_048_576 }
+    let b = glb.read(bytes, limits) catch { e => {
+        say("REFUSED ${e.code} at ${if e.at.is_empty() { "the file" } else { e.at.clone() }}: ${e.what}\n  next: ${e.next}")
+        return 1
+    } }
+    receipt(a, bytes.len(), limits, b)
+    let drawn: Option<Result<Drawn, str>> = if a.picture.is_empty() { .None } else { match try ready(b.model) {
+        .Err(e) => .Some(.Err(e.why.clone()))
+        .Ok(d) => match try { provide { std.Unsafe } { provide { gfx.FramesBelow, gfx.Frames.Bgpu(d.sizes, gfx.How { plain: true }) } { draw(b.model, d)? } } } {
+            .Ok(q) => .Some(.Ok(move q))
+            .Err(e) => .Some(.Err(e.why.clone()))
+        }
+    } }
+    if judged(a, b, drawn) || a.picture.is_empty() { 0 } else { 3 }
+}
+/// What the judge says, the picture, what nobody checked, and what to do next. True if there is a picture.
+fn judged(a: Asked, b: glb.Brought, drawn: Option<Result<Drawn, str>>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let name = a.file.split("/")
+    let r = glb.judge(b.model, name[name.len() - 1])
+    say("judge: ${r.text(true)}")
+    let seen = false
+    match drawn {
+        .None => say("picture: none was asked for")
+        .Some(.Err(why)) => say("picture: none could be made: $why")
+        .Some(.Ok(d)) => {
+            if (try { std.sys.Fs.write(a.picture, d.png)? }) is .Err(_) { say("picture: none: ${a.picture} cannot be written; is its folder there?") } else {
+                seen = true
+                say("picture: ${a.picture}, from the front and from the back, by ${d.chip}")
+                if d.without.len() > 0 { say("the picture does not show: ${std.text.join(d.without, "; ")}") }
+            }
+        }
+    }
+    let open: Vec<str> = ["whether it may be used: read the terms it came with"]
+    if b.model.clips.len() > 0 { open.push("how it moves") }
+    if b.model.skeletons.len() > 0 { open.push("how its skin bends") }
+    if b.model.meshes.any({ g => g.morphs.len() > 0 }) { open.push("its morphs") }
+    open.push("whether it looks as it should${if seen { ": look at the picture" } else { "" }}")
+    say("not checked: ${std.text.join(open, "; ")}")
+    say("next: ${if !r.sound() { "put right what is a FAULT in the program that made it, and export it again" } else if !seen { "add --picture OUT.png and look at it" } else { "look at the picture" }}. No level can use the file yet.")
+    seen
+}
+
+fn receipt(a: Asked, size: u64, limits: glb.Limits, b: glb.Brought) needs { std.sys.Stdio } {
+    let m = b.model
+    let (points, triangles): (u64, u64) = (0, 0)
+    for g in m.meshes { points += g.vertex_count(); triangles += g.triangle_count() }
+    say("READ ${a.file}")
+    say("used: bytes=$size max_bytes=${limits.max_bytes} key_rate=${limits.key_rate} charged=${b.charged} weight=${m.weight()}")
+    say("in it: meshes=${m.meshes.len()} points=$points triangles=$triangles materials=${m.materials.len()} pictures=${m.pictures.len()} nodes=${m.nodes.len()} skeletons=${m.skeletons.len()} clips=${m.clips.len()} lights=${b.lights.len()} hash=${b.hash()}")
+    for i in 0..m.meshes.len() {
+        let g = m.meshes[i]
+        let has = ""
+        for (name, n) in [("tan", g.tan.len()), ("uv", g.uv.len()), ("uv2", g.uv2.len()), ("color", g.color.len()), ("joints", g.joints.len())] { if n > 0 { has.push(" $name") } }
+        let r = g.bounds()
+        say("mesh $i ${quoted(g.name)} points=${g.vertex_count()} triangles=${g.triangle_count()} low=${v3(r.min)} high=${v3(r.max)} material=${g.material} morphs=${g.morphs.len()} has:$has${if g.flat { " flat" } else { "" }}")
+    }
+    for i in 0..m.materials.len() {
+        let k = m.materials[i]
+        let maps = ""
+        for (name, s) in [("albedo", k.albedo_map), ("rough_metal", k.rough_metal_map), ("normal", k.normal_map), ("occlusion", k.occlusion_map), ("emissive", k.emissive_map), ("clearcoat", k.clearcoat_map), ("clearcoat_rough", k.clearcoat_rough_map), ("clearcoat_normal", k.clearcoat_normal_map)] { if s.picture >= 0 { maps.push(" $name=${s.picture}") } }
+        say("material $i ${quoted(m.material_names[i])} albedo=${v3(k.albedo)} rough=${k.rough} metal=${k.metal} maps:$maps")
+    }
+    for i in 0..m.pictures.len() { say("picture $i ${quoted(m.pictures[i].name)} ${m.pictures[i].w}x${m.pictures[i].h}") }
+    for i in 0..m.skeletons.len() { say("skeleton $i ${quoted(m.skeletons[i].name)} joints=${m.skeletons[i].joints.len()}") }
+    for i in 0..m.clips.len() {
+        let c = m.clips[i]
+        let keys: u64 = 0
+        for t in c.tracks { keys += t.times.len() }
+        for t in c.morphs { keys += t.times.len() }
+        say("clip $i ${quoted(c.name)} seconds=${c.duration} tracks=${c.tracks.len()} morph_tracks=${c.morphs.len()} keys=$keys")
+    }
+    if b.warnings.len() == 0 { say("left behind: nothing that the reader knows of") }
+    for w in b.warnings { say("warning ${w.at}: ${w.what}") }
+    if b.warnings_left_out > 0 { say("warning: ${b.warnings_left_out} more are not listed") }
+}

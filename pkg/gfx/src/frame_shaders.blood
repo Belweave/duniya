@@ -4,7 +4,7 @@ namespace gfx
 
 /// A shader's whole text: the structs, the switches' bits, the globals, and then `parts` in their order.
 pub fn frame_text(parts: [str]) -> str {
-    let out = "${FRAME_LAYOUT_WGSL}const PART_SHADOWS: u32 = ${PART_SHADOWS}u;\nconst PART_FOG: u32 = ${PART_FOG}u;\nconst PART_REFLECTIONS: u32 = ${PART_REFLECTIONS}u;\nconst PART_BEFORE: u32 = ${PART_BEFORE}u;\nconst POOL_SHIFT: u32 = ${POOL_SHIFT}u;\n"
+    let out = "${FRAME_LAYOUT_WGSL}const PART_SHADOWS: u32 = ${PART_SHADOWS}u;\nconst PART_FOG: u32 = ${PART_FOG}u;\nconst PART_REFLECTIONS: u32 = ${PART_REFLECTIONS}u;\nconst PART_BEFORE: u32 = ${PART_BEFORE}u;\nconst PART_CONTACT: u32 = ${PART_CONTACT}u;\nconst PART_SOFT_SHADOWS: u32 = ${PART_SOFT_SHADOWS}u;\nconst PART_OCCLUSION: u32 = ${PART_OCCLUSION}u;\nconst NEAR_STEPS: u32 = ${NEAR_STEPS}u;\nconst WIDE_LOOKS: u32 = ${WIDE_LOOKS}u;\nconst WIDE_TAPS: u32 = ${WIDE_TAPS}u;\nconst POOL_SHIFT: u32 = ${POOL_SHIFT}u;\n"
     for p in parts { out = "$out$p" }
     out
 }
@@ -298,6 +298,8 @@ fn arrives(l: Lamp, p: vec3<f32>, n: vec3<f32>, loose: f32) -> Arrives {
     let r2 = l.place.w * l.place.w;
     if (d2 >= r2) { return out; }
     out.towards = to * inverseSqrt(max(d2, 0.000001));
+    // A surface that is turned away has nothing of it, and need not ask what stands between.
+    if (loose > 0.5 && dot(n, out.towards) <= 0.0) { return out; }
     var k = 1.0;
     if (l.axis.w > -1.5) {
         k = clamp((dot(-out.towards, l.axis.xyz) - l.axis.w) * l.shape.x, 0.0, 1.0);
@@ -308,7 +310,11 @@ fn arrives(l: Lamp, p: vec3<f32>, n: vec3<f32>, loose: f32) -> Arrives {
         let ends = l.shape.z + loose * (0.15 + 0.06 * l.shape.z);
         let free = 1.0 - smoothstep(ends, ends + 0.1 + 0.3 * loose, dot(-to, l.axis.xyz));
         var held = 1.0;
-        if (l.shape.y > 0.0 && on(PART_SHADOWS)) { held = shadow_at(i32(l.colour.w), p, n, out.towards); }
+        if (l.shape.y > 0.0 && on(PART_SHADOWS)) {
+            held = shadow_at(i32(l.colour.w), p, n, out.towards);
+            // In the air a shadow's edge is not seen; on a surface it is.
+            if (loose > 0.5 && l.more.z > 0.0 && k > 0.004 && on(PART_SOFT_SHADOWS)) { held = wide_shadow(i32(l.colour.w), l.place.xyz, l.axis.xyz, l.more.z, p, n, held); }
+        }
         k *= mix(free, held, l.shape.y);
     }
     let far = d2 / r2;
@@ -351,7 +357,8 @@ struct Lit { thrown: vec3<f32>, mirrored: vec3<f32> };
 fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32, px: vec2<f32>, ahead: f32) -> Lit {
     let v = normalize(g.eye.xyz - p);
     var out: Lit;
-    out.thrown = ambient_at(p, n) * base * (1.0 - metal);
+    dot_now = px;
+    out.thrown = ambient_at(p, n) * open_now * base * (1.0 - metal);
     let words = cluster_of(px, ahead);
     for (var w = 0u; w < 4u; w++) {
         var bits = words[w];
@@ -359,11 +366,17 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
             let i = w * 32u + firstTrailingBit(bits);
             bits &= bits - 1u;
             let a = arrives(lamps[i], p, n, 1.0);
-            if (a.light.x + a.light.y + a.light.z > 0.0) { out.thrown += thrown(n, v, a.towards, base, rough, metal) * a.light; }
+            if (a.light.x + a.light.y + a.light.z > 0.0) {
+                var got = thrown(n, v, a.towards, base, rough, metal) * a.light;
+                // Not all the way to a lamp that is near: its own glass stands there.
+                // And not for light that is less than a step of a byte.
+                if (lamps[i].more.y > 0.0 && max(got.x, max(got.y, got.z)) > 0.0002 && on(PART_CONTACT)) { got *= near_shade(p, n, a.towards, min(lamps[i].more.y, 0.7 * distance(lamps[i].place.xyz, p))); }
+                out.thrown += got;
+            }
         }
     }
     let nv = max(dot(n, v), 0.0);
-    var around = ambient_at(p, reflect(-v, n));
+    var around = ambient_at(p, reflect(-v, n)) * open_now;
     if (on(PART_REFLECTIONS)) {
         // The mirror is half as wide as the picture and has one ray a dot: four looks smooth what single rays leave ragged.
         let uv = px * g.inner.zw;
@@ -427,6 +440,7 @@ fn fs_lighting(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let s = textureLoad(kept_surface, at, 0);
         let n = normalize(textureLoad(kept_normal, at, 0).xyz * 2.0 - vec3<f32>(1.0));
         let p = (g.inv_view * vec4<f32>(view_at(pos.xy, ahead), 1.0)).xyz;
+        open_now = open_at(pos.xy, ahead);
         let l = lit_surface(p, n, textureLoad(kept_base, at, 0).rgb, s.x, s.y, pos.xy, ahead);
         colour = l.thrown + l.mirrored + materials[u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u)].glow.rgb;
     }

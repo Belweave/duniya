@@ -428,7 +428,7 @@ fi
 # Through MCP the marked picture comes back as image content beside the text; the client writes it to a file.
 echo
 echo "\$ tools/mcp-client.py call look '{\"session\":\"r\",\"width\":480,\"height\":300}'"
-out=$(MCP_SERVER="$BIN mcp" timeout 60 python3 -I "$ROOT/tools/mcp-client.py" --log "$T/mcp.log" call look '{"session":"r","width":480,"height":300}' 2>&1); code=$?
+out=$(MCP_SERVER="'$BIN' mcp" timeout 60 python3 -I "$ROOT/tools/mcp-client.py" --log "$T/mcp.log" call look '{"session":"r","width":480,"height":300}' 2>&1); code=$?
 printf '%s\n' "$out" | cut -c1-300
 status_is 0; want "ok look"; want "given: session=r"; want "(a picture, image/png: $T/mcp-picture-"
 SENT=$(printf '%s\n' "$out" | sed -n 's/^(a picture, image\/png: \(.*\))$/\1/p' | head -1)
@@ -438,7 +438,7 @@ if [ -n "$SENT" ] && [ -n "$NAMED" ] && cmp -s "$SENT" "$NAMED"; then echo "SAME
 else echo "MISMATCH: the picture sent over MCP ($SENT) is not the marked picture the receipt names ($NAMED)"; bad=$((bad + 1)); fi
 echo
 echo "\$ tools/mcp-client.py hello"
-out=$(MCP_SERVER="$BIN mcp" timeout 60 python3 -I "$ROOT/tools/mcp-client.py" hello 2>&1); code=$?
+out=$(MCP_SERVER="'$BIN' mcp" timeout 60 python3 -I "$ROOT/tools/mcp-client.py" hello 2>&1); code=$?
 printf '%s\n' "$out" | sed -n 1,8p
 status_is 0; want "Use these tools first"; want '    look {}'; want '    session-new {"name":"try-1"}'; want '`call {"name":"daemon-stop"}` ends it'
 want "session: The session to answer in; without it, \`main\`."; want "Every other command is run through the tool call, by its name:"
@@ -448,7 +448,7 @@ mkdir -p "$T/cold" && : > "$T/cold/duniya.project"
 echo
 echo "\$ the path of an agent that has read only the greeting, in a project of its own"
 cold=$(cd "$T/cold" && python3 -I - "$BIN" "$ROOT/tools/mcp-client.py" "$T/cold/mcp.log" <<'PY' 2>&1
-import os, re, subprocess, sys
+import os, re, shlex, subprocess, sys
 BIN, CLIENT, LOG = sys.argv[1:4]
 MOVERS = ["gym/ball"] + [f"gym/crate-{n}" for n in range(1, 6)] + ["gym/walker"]
 calls, bad = 0, 0
@@ -456,7 +456,7 @@ calls, bad = 0, 0
 def ask(*words):
     global calls
     calls += 1
-    done = subprocess.run([sys.executable, "-I", CLIENT, "--log", LOG, *words], capture_output=True, text=True, timeout=60, env=dict(os.environ, MCP_SERVER=BIN + " mcp"))
+    done = subprocess.run([sys.executable, "-I", CLIENT, "--log", LOG, *words], capture_output=True, text=True, timeout=60, env=dict(os.environ, MCP_SERVER=shlex.quote(BIN) + " mcp"))
     return done.returncode, done.stdout + done.stderr
 
 def wrong(what):

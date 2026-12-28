@@ -1,0 +1,180 @@
+namespace sound
+
+/// A pure tone that begins and ends at silence.
+fn hum(hz: f32, level: f32, seconds: f32) -> Clip {
+    let c = sine_clip(hz, level, (seconds * SR).to_u64())
+    c.fade(0.01, 0.01)
+    c
+}
+/// A tone with fourteen overtones, a whole number of turns long, so that it repeats without a seam.
+fn rich(hz: f32, level: f32, seconds: f32) -> Clip {
+    let n = ((hz * seconds).round() * SR / hz).round().to_u64()
+    let w = (hz * seconds).round() / n.to_f32()
+    let v: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n { for k in 1..15u64 { v[i] += level * 0.6 / k.to_f32() * (TAU * ((i * k).to_f32() * w % 1.0)).sin() } }
+    Clip.mono("rich", move v)
+}
+/// Rough noise that loops, like a fire.
+fn rough(seed: u32, seconds: f32) -> Clip {
+    let (r, p) = (Rng.new(seed), Pink {})
+    let c = Clip.mono("rough", [p.run(r.both()) * 0.5 for _ in 0..(seconds * SR).to_u64()])
+    c.looped(0.05)
+    c
+}
+/// A knock on wood: a short burst that dies in a tenth of a second.
+fn knock() -> Clip {
+    let r = Rng.new(9)
+    let v: Vec<f32> = [((TAU * 180.0 * i.to_f32() / SR).sin() * 0.5 + r.both() * 0.3 * std.f32.exp(i.to_f32() * -0.01)) * std.f32.exp(i.to_f32() * -0.0015) for i in 0..4800u64]
+    let c = Clip.mono("knock", move v)
+    c.fade(0.0005, 0.01)
+    c
+}
+test "a sound starts on its exact sample and comes out as it went in" {
+    let m = Mixer.new()
+    let v: Vec<f32> = Vec.filled(300, 0.0f32)
+    for i in 0..300u64 { v[i] = 0.5 * fast_sin(i.to_f32() / 50.0) }
+    let s = m.add(Clip.mono("t", v.clone()))
+    let _ = m.play(s, Play { at: 1000 })
+    let o = m.record("o", 0.05)
+    // The limiter looks 72 samples ahead.
+    for i in 0..300u64 {
+        assert (o.l[1000 + LOOKAHEAD + i] - v[i]).abs() < 1.0e-6
+        assert (o.l[1000 + LOOKAHEAD + i] - o.r[1000 + LOOKAHEAD + i]).abs() < 1.0e-7
+    }
+    assert o.l[1000 + LOOKAHEAD - 1].abs() < 1.0e-9 && o.l[1000 + LOOKAHEAD + 301].abs() < 1.0e-9
+}
+fn busy_mixer() -> Mixer {
+    let m = Mixer.new()
+    let s = m.add(rough(1, 0.4))
+    for i in 0..20u64 { let _ = m.play(s, Play { looped: true, pitch: 0.8 + i.to_f32() * 0.03, place: .Some(Place { pos: Vec3.new(i.to_f32() - 10.0, 0.0, -3.0) }) }) }
+    m
+}
+test "rendering does not depend on how time is cut" {
+    let a = busy_mixer()
+    let b = busy_mixer()
+    let x: Vec<f32> = Vec.filled(20000, 0.0f32)
+    let y: Vec<f32> = Vec.filled(20000, 0.0f32)
+    a.render(mut x)
+    let i: u64 = 0
+    while i < 20000 {
+        let n = std.num.min(738u64, 20000 - i)
+        b.render(mut y[i..i + n])
+        i += n
+    }
+    for k in 0..20000u64 { assert x[k] == y[k] }
+}
+test "sixty-four loud voices never clip" {
+    let m = Mixer.new()
+    let s = m.add(hum(220.0, 0.9, 1.0))
+    for i in 0..64u64 { let _ = m.play(s, Play { looped: true, pitch: 1.0 + i.to_f32() * 0.001 }) }
+    let q = analyse(m.record("loud", 1.0))
+    assert q.peak_db <= -0.99 && q.peak_db > -3.0 && q.clipped.len() == 0
+}
+test "moving, stopping, stealing and changing pitch make no clicks" {
+    let m = Mixer.new()
+    m.max_voices = 4
+    let s = m.add(hum(180.0, 0.5, 20.0))
+    let v = m.play(s, Play { looped: true, place: .Some(Place { pos: Vec3.new(0.0, 0.0, -3.0) }) })
+    let out: Vec<f32> = []
+    let x: Vec<f32> = Vec.filled(1600, 0.0f32)
+    for t in 0..240u64 {
+        let a = t.to_f32() * 0.09
+        m.move_to(v, Vec3.new(a.sin() * 4.0, 0.0, -a.cos() * 4.0), Vec3.new(a.cos() * 21.0, 0.0, a.sin() * 21.0))
+        if t == 60 { m.set_pitch(v, 1.6) }
+        if t == 90 { m.set_place(v, Place { pos: Vec3.new(30.0, 0.0, 0.0) }) }
+        if t == 120 { for _ in 0..5u64 { let _ = m.play(s, Play { gain: 0.3, priority: 80.0, from: 1.0 }) } }
+        if t == 160 { m.stop_all(0.0) }
+        m.render(mut x)
+        for y in x { out.push(y) }
+    }
+    let q = analyse(Clip.from_interleaved("moves", out))
+    assert q.problems() == ""
+    assert m.counts().0 == 0
+}
+test "the quietest voices give way and loops come back" {
+    let m = Mixer.new()
+    m.max_voices = 2
+    let s = m.add(hum(300.0, 0.5, 2.0))
+    let far = m.play(s, Play { looped: true, place: .Some(Place { pos: Vec3.new(30.0, 0.0, 0.0) }) })
+    let near = m.play(s, Play { looped: true, place: .Some(Place { pos: Vec3.new(2.0, 0.0, 0.0) }) })
+    let _ = m.record("a", 0.05)
+    assert m.counts().1 == 2
+    let extra = m.play(s, Play { looped: true, place: .Some(Place { pos: Vec3.new(3.0, 0.0, 0.0) }) })
+    let _ = m.record("b", 0.05)
+    assert m.slots[far.slot.to_u64()].live == 0.0 && m.slots[near.slot.to_u64()].live == 1.0 && m.counts().1 == 2
+    m.stop(extra, 0.01)
+    let _ = m.record("c", 0.1)
+    assert m.playing(far) && m.slots[far.slot.to_u64()].live == 1.0 && !m.playing(extra)
+    // Priority outweighs distance.
+    let loud = m.play(s, Play { looped: true, priority: 100.0, place: .Some(Place { pos: Vec3.new(30.0, 0.0, 0.0) }) })
+    let _ = m.record("d", 0.05)
+    assert m.slots[loud.slot.to_u64()].live == 1.0 && m.slots[far.slot.to_u64()].live == 0.0
+}
+test "speech ducks music, solo and mute silence the rest" {
+    let m = Mixer.new()
+    let s = m.add(hum(300.0, 0.2, 4.0))
+    let _ = m.play(s, Play { bus: MUSIC, looped: true })
+    let _ = m.record("a", 0.5)
+    let before = m.meter(MUSIC).rms_db
+    let talk = m.play(s, Play { bus: SPEECH, looped: true })
+    let _ = m.record("b", 1.0)
+    let drop = before - m.meter(MUSIC).rms_db
+    assert drop > 7.0 && drop < 9.0
+    m.stop(talk, 0.0)
+    let _ = m.record("c", 3.0)
+    assert (m.meter(MUSIC).rms_db - before).abs() < 0.5
+    m.solo(SPEECH, true)
+    let _ = m.record("d", 0.5)
+    assert m.meter(MASTER).rms_db < -60.0
+    m.solo(SPEECH, false)
+    m.mute(MASTER, true)
+    let _ = m.record("e", 0.5)
+    assert m.meter(MASTER).rms_db < -60.0
+    assert !m.duck(SPEECH, .Some(Duck { by: MUSIC })) && !m.send(MASTER, MUSIC, 1.0) && m.send(EFFECTS, AMBIENCE, 0.5)
+}
+test "walking into a hall brings its reverb" {
+    let m = Mixer.new()
+    m.zones = [ReverbZone { pos: Vec3.new(100.0, 0.0, 0.0), half: Vec3.new(20.0, 10.0, 20.0), fade: 5.0, room: Room { size: Vec3.new(40.0, 20.0, 40.0), floor: .Stone, soft: 0.0 } }]
+    let s = m.add(knock())
+    let tail: [f32; 2] = [0.0; 2]
+    for k in 0..2u64 {
+        m.listener.pos = Vec3.new(k.to_f32() * 100.0, 0.0, 0.0)
+        let _ = m.record("walk", 3.0)
+        let _ = m.play_at(s, m.listener.pos.add(Vec3.new(0.0, 0.0, -2.0)))
+        let o = m.record("o", 1.2)
+        tail[k] = rms_of(o.l[24000..48000])
+    }
+    assert tail[1] > tail[0] * 8.0 && tail[1] > 0.0001
+}
+test "tied voices leave room for a higher priority voice" {
+    let m = Mixer.new()
+    m.max_voices = 2
+    let s = m.add(hum(300.0, 0.5, 2.0))
+    let first = m.play(s, Play { looped: true })
+    let second = m.play(s, Play { looped: true })
+    let v = m.play(s, Play { looped: true, priority: 100.0 })
+    let _ = m.record("mix", 0.05)
+    assert m.slots[v.slot.to_u64()].live == 1.0
+    assert m.slots[first.slot.to_u64()].live == 1.0 && m.slots[second.slot.to_u64()].live == 0.0
+    m.max_voices = 0
+    let _ = m.record("mute", 0.05)
+    assert m.counts().1 == 0
+}
+test "a room that has rung out rests, and rings again at the next sound" {
+    let m = Mixer.new()
+    let knock = m.add(knock())
+    m.zones = [ReverbZone { pos: Vec3 {}, half: Vec3.new(30.0, 30.0, 30.0), fade: 1.0, room: Room { size: Vec3.new(20.0, 8.0, 20.0), walls: .Stone, floor: .Stone, soft: 0.0 } }]
+    let _ = m.record("", 1.0)
+    assert m.nodes[ROOM_A].stale
+    let tails: Vec<f32> = []
+    for _ in 0..2u32 {
+        let _ = m.play_at(knock, Vec3.new(0.0, 0.0, -2.0))
+        let c = m.record("", 1.5)
+        assert !m.nodes[ROOM_A].stale
+        tails.push(rms_of(c.l[57600..72000]))
+        // Long after the last echo there is nothing at all.
+        let rest = m.record("", 25.0)
+        assert m.nodes[ROOM_A].stale && silent(rest.l[1100000..1200000])
+    }
+    assert tails[0] > 1.0e-5 && (tails[1] / tails[0] - 1.0).abs() < 0.1
+}

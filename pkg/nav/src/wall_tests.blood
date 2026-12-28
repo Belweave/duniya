@@ -1,0 +1,81 @@
+/// Outlines and walls: from Bones.
+namespace nav
+
+/// The outline of a hook of floor, one corner at every voxel's edge, with the inside on the left: a passage 4 voxels wide that goes 40 along
+/// x and turns back along itself, round a wall 6 voxels thick. `beyond` says what lies across.
+priv fn hook(beyond: |i32, i32| -> u16) -> Vec<Corner> {
+    let turns: Vec<(i32, i32)> = [(0, 0), (0, 4), (36, 4), (36, 10), (0, 10), (0, 14), (40, 14), (40, 0)]
+    let out: Vec<Corner> = []
+    for k in 0..turns.len() {
+        let (a, b) = (turns[k], turns[(k + 1) % turns.len()])
+        let n = std.num.max((b.0 - a.0).abs(), (b.1 - a.1).abs())
+        for s in 0..n {
+            let (x, z) = (a.0 + (b.0 - a.0) / n * s, a.1 + (b.1 - a.1) / n * s)
+            out.push(Corner { x, z, y: 0.0, beyond: beyond(x, z) })
+        }
+    }
+    out
+}
+test "an outline is straightened to the same corners wherever it begins" {
+    // Walls all round, where no corner is kept from the start, and a neighbour along one stretch.
+    for open in [false, true] {
+        let c = hook() { x, z => if open && z == 14 && x >= 10 && x < 20 { 7 } else { NONE16 } }
+        let n = c.len()
+        let want = if open { 10u64 } else { 8 }
+        for start in 0..n {
+            let round: Vec<Corner> = [c[(i + start) % n] for i in 0..n]
+            let out = straighten(round, 0.5)
+            assert out.len() == want
+            for (x, z) in [(0i32, 0i32), (0, 4), (36, 4), (36, 10), (0, 10), (0, 14), (40, 14), (40, 0)] {
+                let found = false
+                for e in out { if e.x == x && e.z == z { found = true } }
+                assert found
+            }
+        }
+    }
+    assert straighten([], 1.1).len() == 0
+}
+/// The same number from 0 to 1 for the same seed and place.
+@overflow(wrap)
+priv fn stir(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+priv fn noise(seed: u64, i: u64) -> f32 { (stir(stir(seed) ^ i) >> 40).to_f32() / 16777216.0 }
+
+/// How near a border of the mesh comes to one of fourteen walls that stand at any angle on a floor; `FAR` below 0 if there is hardly a mesh.
+priv fn nearest_wall(seed: u64) -> f32 needs { std.tasks.Tasks } {
+    let l = Shapes.new()
+    put(mut l, -15.0, -1.0, -15.0, 15.0, 0.0, 15.0)
+    let walls: Vec<(phys.Vec3, f32, f32)> = []
+    for i in 0..14u64 {
+        let k = seed * 100 + i
+        let (at, yaw, half) = (v3(noise(1, k) * 26.0 - 13.0, 1.0, noise(2, k) * 26.0 - 13.0), noise(3, k) * 3.14, 1.0 + noise(4, k) * 5.0)
+        walls.push((at, yaw, half))
+        l.box(v3(half, 1.2, 0.25), at, phys.Quat.about(v3(0.0, 1.0, 0.0), yaw), BLOCKED)
+    }
+    let .Ok(m) = try bake(l, Bake { walker: STILL, cell: 0.1 }) else { return -FAR }
+    if m.pieces() <= 20 { return -FAR }
+    let near = FAR
+    m.each_piece() { c, n, _area =>
+        for k in 0..n { for e in 0..20u32 {
+            let q = mix(c[k], c[(k + 1) % n], e.to_f32() / 20.0)
+            for (at, yaw, half) in walls {
+                let (dx, dz) = (q.x - at.x, q.z - at.z)
+                let (s, c) = core.maths.sin_cos(yaw)
+                let (u, v) = (most(size(dx * c - dz * s) - half, 0.0), most(size(dx * s + dz * c) - 0.25, 0.0))
+                near = least(near, core.maths.sqrt(u * u + v * v))
+            }
+        } }
+    }
+    near
+}
+test "no piece comes nearer to a wall than the walker's radius, whatever way the wall stands" {
+    provide { std.tasks.PoolTasks } {
+        let all = std.tasks.par_map([seed for seed in 0..12u64]) { seed => nearest_wall(seed) }
+        // The radius, less half a voxel, less what straightening may take.
+        for near in all { assert near > 0.35 - 0.1 * (0.5 + MAX_INTO) }
+    }
+}

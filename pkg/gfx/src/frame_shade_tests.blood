@@ -1,0 +1,202 @@
+/// Tests of the shade where things touch (shade.blood), on a real chip and off screen. Each holds a picture against the same one
+/// without the part that is tested, dot by dot, where the depth picture says the dot is.
+namespace gfx
+
+/// A crate a metre wide that stands on the ground, seen from the side its shade falls to, and a small pane of glass far from it.
+/// The glass is there so that the depth is copied once a frame, as it is wherever there is glass: whoever reads the copy sees the
+/// frame before.
+fn crated(b: Bench, x: f32, lamp: Lamp) -> Frame {
+    let f = bare(b)
+    f.camera = Camera { eye: v3(5.0, 3.2, 3.6), target: v3(0.9, 0.2, 0.0), near: 0.1, far: 60.0 }
+    f.camera_before = f.camera
+    f.ambient = dark()
+    f.materials.push(Material { base: rgb(0.9, 0.9, 0.9), clear: 0.9 })
+    f.things = [
+        Thing.still(b.ground, 0, Place { position: v3(0.0, 0.0, 0.0) })
+        Thing.still(b.box, 2, Place { position: v3(x, 0.5, 0.0), scale: v3(0.5, 0.5, 0.5) })
+        Thing.still(b.box, 3, Place { position: v3(-8.0, 2.0, -9.0), scale: v3(0.1, 0.1, 0.1) })
+    ]
+    f.lamps = [lamp]
+    f.parts = Parts { fog: false, reflections: false }
+    f
+}
+
+/// Light from the left and above, of a lamp that has no shadow map at all: whatever is dark is so by the march alone.
+fn from_the_left(contact: f32) -> Lamp { Lamp { id: 5, position: v3(-6.0, 6.0, 0.0), colour: rgb(90.0, 90.0, 90.0), radius: 30.0, contact } }
+
+fn lit_picture(f: Frame) -> Vec<u8> needs { Frames } fails { GpuError } {
+    let _ = Frames.draw(f)?
+    Frames.read(.Light)?
+}
+
+test "a surface is no shade on itself: with contact asked for a bare floor has the light it had, to the last bit" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        // From above, from a man's height, and with the eye and the lamp a hand's breadth over the floor.
+        for (eye, lamp) in [(6.0f32, 5.0f32), (1.7, 5.0), (1.7, 0.4), (0.25, 5.0), (0.25, 0.4)] {
+            let f = crated(b, 0.0, Lamp { position: v3(-6.0, lamp, 0.0), ..from_the_left(0.0) })
+            f.things.truncate(1)
+            f.camera = Camera { eye: v3(4.0, eye, 3.0), target: v3(0.0, 0.0, 0.0), near: 0.1, far: 60.0 }
+            f.camera_before = f.camera
+            f.cut = true
+            let without = lit_picture(f)?
+            f.lamps[0].contact = 0.4
+            let with = lit_picture(f)?
+            let differ: u32 = 0
+            for i in 0..with.len() / 8 { if with[i * 8] != without[i * 8] || with[i * 8 + 1] != without[i * 8 + 1] { differ += 1 } }
+            if differ > 0 { std.test.fail_msg("the floor shades itself: eye at $eye, lamp at $lamp, $differ dots") }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// Holds the ground behind a crate at `x` against itself without the march.
+fn only_the_foot_is_dark(with: [u8], without: [u8], at: [V3], x: f32, contact: f32, said: str) needs { std.test.Asserts } {
+    let (foot, dark, open, wrong, worst): (u32, u32, u32, u32, f32) = (0, 0, 0, 0, 0.0)
+    for i in 0..at.len() {
+        let p = at[i]
+        if std.f32.abs(p.y) > 0.002 || std.f32.abs(p.x) > 6.0 || std.f32.abs(p.z) > 6.0 { continue }
+        let (a, b) = (half(with, i * 8), half(without, i * 8))
+        if b < 0.01 { continue }
+        let behind = p.x - (x + 0.5)
+        if behind > 0.03 && behind < 0.12 && std.f32.abs(p.z) < 0.4 {
+            foot += 1
+            if a < b * 0.3 { dark += 1 }
+        } else if behind > contact + 0.05 || behind < -1.05 || std.f32.abs(p.z) > 0.5 + contact {
+            open += 1
+            if std.f32.abs(a - b) > b * 0.001 {
+                wrong += 1
+                if behind < worst { worst = behind }
+            }
+        }
+    }
+    if wrong > 0 { std.test.fail_msg("$said: $wrong dots further than the march goes are shaded, the furthest ${0.0 - worst - 1.0} metres before the crate") }
+    if foot < 15 || dark * 10 < foot * 9 { std.test.fail_msg("$said: of the $foot dots at the crate's foot $dark are dark") }
+    assert open > 2000
+}
+
+test "what touches the ground darkens it there and no further than the march goes, in the frame in which it is there" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        // The crate jumps half a metre each frame and nothing says cut: a shade from the frame before would lie where it was.
+        for i in 0u32..if sizes == small() { 3 } else { 1 } {
+            let x = -0.5 + 0.5 * i.to_f32()
+            let without = lit_picture(crated(b, x, from_the_left(0.0)))?
+            // The crate as it was a frame ago is what the chip's copies show.
+            let _ = Frames.draw(crated(b, x - 0.5, from_the_left(0.3)))?
+            let f = crated(b, x, from_the_left(0.3))
+            f.things[1].before = Place { position: v3(x - 0.5, 0.5, 0.0), scale: v3(0.5, 0.5, 0.5) }
+            let with = lit_picture(f)?
+            only_the_foot_is_dark(with, without, places(Frames.read(.Depth)?, f, sizes.inner), x, 0.3, "crate at $x")
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+/// A wall two metres high and wide, with a cone that shines on it from five metres: the edges of its shadow run away from it.
+fn walled_off(b: Bench, source: f32) -> Frame {
+    let at = v3(-5.0, 4.0, 0.0)
+    let f = crated(b, 0.0, Lamp { id: 6, position: at, colour: rgb(90.0, 90.0, 90.0), radius: 30.0, kind: .Cone { towards: v3(1.5, 0.0, 0.0).sub(at), inner: 0.6, outer: 0.8 }, shadow: .Wanted(1), source })
+    f.camera = Camera { eye: v3(2.0, 7.0, 0.01), target: v3(2.0, 0.0, 0.0), fov_y: 0.8, near: 0.1, far: 60.0 }
+    f.camera_before = f.camera
+    f.things[1] = Thing.still(b.box, 2, Place { position: v3(0.0, 1.0, 0.0), scale: v3(0.05, 1.0, 1.0) })
+    f.cut = true
+    f
+}
+
+/// How wide the side edge of the wall's shadow is on the ground, between `from` and `to` metres behind it: the part of the way
+/// across it, in metres, that has neither all of its light nor none.
+fn edge_of(with: [u8], without: [u8], at: [V3], from: f32, to: f32) -> f32 {
+    let (part, all): (f32, f32) = (0.0, 0.0)
+    for i in 0..at.len() {
+        let p = at[i]
+        if std.f32.abs(p.y) > 0.002 || p.x < from || p.x > to || p.z < 0.4 || p.z > 2.4 { continue }
+        let k = half(with, i * 8) / std.f32.max(half(without, i * 8), 0.0001)
+        all += 1.0
+        if k > 0.1 && k < 0.9 { part += 1.0 }
+    }
+    2.0 * part / std.f32.max(all, 1.0)
+}
+
+test "a lamp that is wide has a shadow that is sharp beside what throws it and soft far from it, and a point's is sharp all along" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(Sizes { shadow_dots: 1024, ..small() }, How { plain: true }) } {
+        let b = Bench.new()?
+        let open = walled_off(b, 0.0)
+        open.things[1].casts = false
+        let without = lit_picture(open)?
+        let point = lit_picture(walled_off(b, 0.0))?
+        let wide = lit_picture(walled_off(b, 0.25))?
+        let at = places(Frames.read(.Depth)?, open, small().inner)
+        let (sharp, far) = (edge_of(point, without, at, 0.1, 0.4), edge_of(point, without, at, 2.0, 2.6))
+        let (near_wide, far_wide) = (edge_of(wide, without, at, 0.1, 0.4), edge_of(wide, without, at, 2.0, 2.6))
+        let midway = edge_of(wide, without, at, 0.6, 1.0)
+        // Two and a third metres behind the wall a lamp half a metre wide leaves an edge whose middle part is 0.16 m wide by its
+        // geometry. The few looks give 0.10: narrower than it should be, and three times a point's.
+        if sharp > 0.08 || far > 0.1 || near_wide > 0.06 || midway > 0.065 || far_wide < 0.085 || far_wide > 0.4 { std.test.fail_msg("the edge is $sharp and $far metres wide for a point, $near_wide, $midway and $far_wide for a wide lamp") }
+        // And the middle of it is dark, the open ground bright.
+        let (dark, bright): (u32, u32) = (0, 0)
+        for i in 0..at.len() {
+            let p = at[i]
+            if std.f32.abs(p.y) > 0.002 { continue }
+            let (a, b) = (half(wide, i * 8), half(without, i * 8))
+            if b < 0.02 { continue }
+            if p.x > 0.06 && p.x < 1.5 && std.f32.abs(p.z) < 0.5 {
+                dark += 1
+                if a > b * 0.05 { std.test.fail_msg("light comes through the wall: $p has $a of $b") }
+            } else if p.x > 0.5 && p.x < 2.5 && std.f32.abs(p.z) > 2.3 {
+                bright += 1
+                if a < b * 0.97 { std.test.fail_msg("the open ground is shaded: $p has $a of $b") }
+            }
+        }
+        assert dark > 500 && bright > 200
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "light from all around reaches a corner less than open ground, and never none of it" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let f = crated(b, 0.0, from_the_left(0.0))
+        f.lamps.clear()
+        f.ambient = Ambient { from_above: rgb(0.5, 0.5, 0.5), from_below: rgb(0.5, 0.5, 0.5) }
+        let without = lit_picture(f)?
+        f.ambient.hidden_within = 0.6
+        let with = lit_picture(f)?
+        let at = places(Frames.read(.Depth)?, f, sizes.inner)
+        let (foot, dark, open, less, least): (u32, f32, u32, u32, f32) = (0, 0.0, 0, 0, 1.0)
+        for i in 0..at.len() {
+            let p = at[i]
+            if std.f32.abs(p.y) > 0.002 || std.f32.abs(p.x) > 5.0 || std.f32.abs(p.z) > 5.0 { continue }
+            let k = half(with, i * 8) / half(without, i * 8)
+            if k < 0.15 || k > 1.001 { std.test.fail_msg("$p has $k of its light") }
+            if p.x > 0.52 && p.x < 0.65 && std.f32.abs(p.z) < 0.4 {
+                foot += 1
+                dark += k
+            } else if std.f32.abs(p.x) > 1.4 || std.f32.abs(p.z) > 1.4 {
+                open += 1
+                if k < 0.96 { less += 1 }
+                if k < least { least = k }
+            }
+        }
+        // Ground far off is seen nearly flat, and four looks a side then take a little of it for a horizon: a dot in a hundred.
+        if less * 50 > open || least < 0.88 { std.test.fail_msg("of $open dots of open ground $less have less than 0.96 of their light, the least $least") }
+        // A wall beside a floor hides half of the sky at its foot.
+        if foot < 15 || dark / foot.to_f32() > 0.8 || dark / foot.to_f32() < 0.4 { std.test.fail_msg("the $foot dots at the crate's foot have ${dark / foot.to_f32()} of the light") }
+        assert open > 1000
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "with the shade left out a frame is the frame of one that asks for none, and its passes do not run" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true, timed: true }) } {
+        let b = Bench.new()?
+        let f = walled_off(b, 0.0)
+        f.ambient = Ambient { from_above: rgb(0.1, 0.1, 0.1), from_below: rgb(0.1, 0.1, 0.1) }
+        let none = lit_picture(f)?
+        assert Frames.times().passes[10] == -1.0
+        f.lamps[0].contact = 0.3
+        f.lamps[0].source = 0.25
+        f.ambient.hidden_within = 0.6
+        let all = lit_picture(f)?
+        assert Frames.times().passes[10] >= 0.0 && all != none
+        f.parts = Parts { contact: false, soft_shadows: false, occlusion: false, ..f.parts }
+        assert lit_picture(f)? == none
+        assert Frames.times().passes[10] == -1.0
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

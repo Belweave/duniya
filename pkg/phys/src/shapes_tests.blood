@@ -158,3 +158,117 @@ test "listing asks for no memory when nothing is new, also when a box of a size 
     list_nothing(mut w)
     assert w.shapes().count == 2
 }
+
+/// The corners of a wedge a metre wide, 0.4 m high at one end and nothing at the other, and points inside it and on its faces.
+priv fn wedge() -> Vec<Vec3> {
+    let points: Vec<Vec3> = [Vec3.new(0.0, 0.2, 0.0), Vec3.new(0.2, 0.0, 0.1), Vec3.new(-0.5, 0.2, 0.0)]
+    for z in [-0.5f32, 0.5] { for p in [Vec3.new(-0.5, 0.0, z), Vec3.new(0.5, 0.0, z), Vec3.new(-0.5, 0.4, z)] { points.push(p) } }
+    points
+}
+
+/// Many places on a ball of this size, none of them special.
+priv fn pebble(radius: f32) -> Vec<Vec3> {
+    let points: Vec<Vec3> = []
+    for i in 0..400u32 {
+        let y = 1.0 - (2.0 * i.to_f32() + 1.0) / 400.0
+        let (s, c) = core.maths.sin_cos(i.to_f32() * 2.3999632)
+        let r = core.maths.sqrt(1.0 - y * y)
+        points.push(Vec3.new(radius * r * c, radius * y, radius * r * s))
+    }
+    points
+}
+
+test "a hull is the solid around its points: a box of eight is a box, a wedge has its slope and its weight, a cloud keeps its size" {
+    // Eight corners fall and lie as the box does, but for the order in which the corners are taken.
+    let w = slab(0.5)?
+    let made = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(2.0, 1.0, 0.0) })?
+    let corners: Vec<Vec3> = []
+    for x in [-0.3f32, 0.3] { for y in [-0.2f32, 0.2] { for z in [-0.4f32, 0.4] { corners.push(Vec3.new(x, y, z)) } } }
+    let _ = w.add_hull(made, corners, Material {})?
+    let boxed = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(-2.0, 1.0, 0.0) })?
+    let _ = w.add_box(boxed, Vec3.new(0.3, 0.2, 0.4), Material {})?
+    assert off(w.mass(made)?, w.mass(boxed)?) < 0.01 * w.mass(boxed)?
+    steps(mut w, 120)?
+    assert off(w.position(made)?.y, 0.2) < 0.005 && off(w.position(boxed)?.y, 0.2) < 0.005
+    // A ray from above meets the wedge's slope, not the box around it.
+    let ramp = w.add_body(BodyDef { position: Vec3.new(0.0, 0.0, 5.0) })?
+    let _ = w.add_hull(ramp, wedge(), Material { density: 1000.0 })?
+    let hit = w.ray(Vec3.new(0.25, 3.0, 5.0), Vec3.new(0.0, -5.0, 0.0))?
+    assert hit is .Some(h) && off(h.point.y, 0.1) < 0.001 && w.body_of_shape(h.shape)? == ramp
+    w.set_kind(ramp, .Dynamic)?
+    assert off(w.mass(ramp)?, 200.0) < 1.0
+    // Of four hundred places on a ball, those that are kept make nearly as large a one.
+    let stone = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 0.5, -5.0) })?
+    let _ = w.add_hull(stone, pebble(0.5), Material { density: 1000.0 })?
+    let ball = 523.6
+    assert w.mass(stone)? > 0.8 * ball && w.mass(stone)? < ball
+}
+
+test "a hull is refused when its points make no solid, are not finite, or its body is gone, and the world is as it was" {
+    let w = slab(0.5)?
+    let b = drop_box(mut w, 0.3)?
+    let was = state(mut w)
+    let flat = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 1.0), Vec3.new(0.0, 0.0, 1.0), Vec3.new(0.4, 0.0, 0.7)]
+    assert (try w.add_hull(b, flat, Material {})) == Result.Err(Refusal.Invalid)
+    assert (try w.add_hull(b, flat[..3], Material {})) == Result.Err(Refusal.Invalid)
+    // A sheet of 4 mm is too thin, one of 6 mm is not.
+    for (thick, taken) in [(0.004f32, false), (0.006, true)] {
+        let fresh = slab(0.5)?
+        let c = fresh.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 1.0, 0.0) })?
+        let corners: Vec<Vec3> = []
+        for x in [-0.1f32, 0.1] { for y in [0.0f32, thick] { for z in [-0.1f32, 0.1] { corners.push(Vec3.new(x, y, z)) } } }
+        assert ((try fresh.add_hull(c, corners, Material {})) is .Ok(_)) == taken
+    }
+    let one = [Vec3.new(1.0, 1.0, 1.0); 9]
+    assert (try w.add_hull(b, one, Material {})) == Result.Err(Refusal.Invalid)
+    for bad in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] {
+        // The last is one that is left out of the hull when it is sound.
+        for (i, axis) in [(4u64, 2u32), (3, 0), (5, 1), (0, 0), (1, 1), (0, 2)] {
+            let points = wedge()
+            if axis == 0 { points[i].x = bad } else if axis == 1 { points[i].y = bad } else { points[i].z = bad }
+            assert (try w.add_hull(b, points, Material {})) == Result.Err(Refusal.Invalid)
+        }
+    }
+    // Finite, and so large or so small that what a solid of it weighs is none.
+    for by in [1.0e30f32, 1.0e12, 1.0e-12, 1.0e-30] {
+        let points = [p.scale(by) for p in wedge()]
+        assert (try w.add_hull(b, points, Material {})) == Result.Err(Refusal.Invalid)
+    }
+    assert (try w.add_hull(b, wedge(), Material { density: -1.0 })) == Result.Err(Refusal.Invalid)
+    assert state(mut w).view_of() == was.view_of() && w.shapes().count == 2
+    w.remove_body(b)?
+    assert (try w.add_hull(b, wedge(), Material {})) == Result.Err(Refusal.Stale)
+}
+
+/// A world with a hull of these points that falls on its floor.
+priv fn thrown(points: [Vec3]) -> World fails { Refusal } {
+    let w = slab(0.5)?
+    let b = w.add_body(BodyDef { kind: .Dynamic, position: Vec3.new(0.0, 2.0, 0.0), rotation: Quat.about(Vec3.new(0.0, 0.0, 1.0), 0.4) })?
+    // The shapes that there are have their numbers by now, so the hull must ask for its own.
+    let _ = state(mut w)
+    let _ = w.add_hull(b, points, Material {})?
+    w
+}
+
+test "a hull is in the state by its number and in the whole by its corners, and one of other corners is another" {
+    let a = thrown(wedge())?
+    steps(mut a, 20)?
+    let saved = state(mut a)
+    let whole = std.bytes.Bytes.new()
+    a.save_whole(mut whole)
+    steps(mut a, 100)?
+    // The same calls make a world that takes the state and goes the same way, bit for bit; so does a world made from the whole.
+    let b = thrown(wedge())?
+    assert bad_load(mut b, saved.view_of()) is .None
+    let c = World.from_whole(whole.view_of())?
+    a.load_state(saved.view_of())?
+    steps(mut a, 100)?
+    steps(mut b, 100)?
+    steps(mut c, 100)?
+    assert state(mut a).view_of() == state(mut b).view_of() && state(mut a).view_of() == state(mut c).view_of()
+    // One corner a millimetre further out.
+    let other = wedge()
+    other[3].x = -0.501
+    let d = thrown(other)?
+    assert bad_load(mut d, saved.view_of()) == Option.Some(BadState.OtherShapes)
+}

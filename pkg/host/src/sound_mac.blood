@@ -1,0 +1,81 @@
+/// CoreAudio's default output, found at run time, so that nothing here needs a Mac to be built. The unit follows the
+/// user's choice of loudspeaker by itself. Its thread calls `duniya_sound_fill` for each buffer.
+namespace host
+
+/// `AudioComponentDescription`.
+@repr(C) @derive(Copy) struct UnitName { kind: u32, which: u32, maker: u32, flags: u32, mask: u32 }
+/// `AudioStreamBasicDescription`.
+@repr(C) @derive(Copy) struct Samples { rate: f64, format: u32, flags: u32, packet_bytes: u32, packet_frames: u32, frame_bytes: u32, channels: u32, bits: u32, unused: u32 }
+/// `AURenderCallbackStruct`.
+@repr(C) @derive(Copy) struct Filler { procedure: u64, with: u64 }
+/// `AudioBufferList` with its one buffer: both channels lie in it by turns. The buffer starts at byte 8, for it holds an address.
+@repr(C) @derive(Copy) struct Buffers { count: u32, gap: u32, channels: u32, bytes: u32, at: u64 }
+
+/// What sound needs of the system.
+pub shareable extern service SoundSystem {
+    @target(os: "macos") fn open_library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @c_symbol("duniya_sound_fill") fn filler() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, mut Buffers) -> i32>
+    @indirect fn next_unit(f: u64, after: u64, name: UnitName) -> u64
+    @indirect fn new_unit(f: u64, component: u64, mut unit: u64) -> i32
+    @indirect fn set_samples(f: u64, unit: u64, what: u32, scope_: u32, bus: u32, x: Samples, bytes: u32) -> i32
+    @indirect fn set_filler(f: u64, unit: u64, what: u32, scope_: u32, bus: u32, x: Filler, bytes: u32) -> i32
+    @indirect fn tell(f: u64, unit: u64) -> i32
+}
+
+/// The open device.
+@derive(Copy) struct SoundOut { library: u64 = 0, unit: u64 = 0, ring: Ring = Ring {}, ahead: u64 = 0 }
+/// How many frames are missing from as many as are to be kept ready.
+fn SoundOut.wants(o: SoundOut) -> u64 needs { RingMemory } { o.ahead - std.num.min(o.ring.waiting(), o.ahead) }
+
+/// The system asks here for the next `frames` frames. It is the one place that runs on the system's sound thread, which must
+/// never wait: it copies out of the ring, asks for no memory and takes no lock.
+@c_fn("duniya_sound_fill") @budget(max_heap_allocs: 0)
+pub fn fill_buffer(ring: u64, _flags: u64, _at: u64, _bus: u32, frames: u32, mut out: Buffers) -> i32 {
+    // Never more than the buffer holds, whatever is asked.
+    if std.os.target() is std.os.Os.MacOs {
+        provide { std.Unsafe } { provide { RingMemory } { Ring { at: ring }.take(out.at, std.num.min(frames.to_u64(), out.bytes.to_u64() / FRAME)) } }
+    }
+    0
+}
+// Taken in a function of its own: see docs/lessons.md, "a `@c_symbol` and a provided layer's call".
+fn filler_address() -> u64 needs { SoundSystem } { SoundSystem.filler().raw() }
+
+fn sound_symbol(library: u64, name: std.ffi.CStr) -> u64 needs { SoundSystem } {
+    if std.os.target() is std.os.Os.MacOs { return SoundSystem.find(library, name) }
+    0
+}
+/// Calls one of the functions that take the unit and nothing else.
+fn SoundOut.tell(o: SoundOut, name: std.ffi.CStr) -> i32 needs { SoundSystem } { SoundSystem.tell(sound_symbol(o.library, name), o.unit) }
+
+fn open_sound(ahead: u64) -> SoundOut needs { SoundSystem, RingMemory } fails { NoSound } {
+    let library: u64 = 0
+    if std.os.target() is std.os.Os.MacOs { library = SoundSystem.open_library(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", 2) }
+    if library == 0 { fail NoSound { why: "no sound here: only the sound of macOS is reached yet" } }
+    // 'auou', 'def ' and 'appl': the output that the user has chosen.
+    let component = SoundSystem.next_unit(sound_symbol(library, c"AudioComponentFindNext"), 0, UnitName { kind: 0x6175_6F75, which: 0x6465_6620, maker: 0x6170_706C, flags: 0, mask: 0 })
+    let unit: u64 = 0
+    if component == 0 || SoundSystem.new_unit(sound_symbol(library, c"AudioComponentInstanceNew"), component, mut unit) != 0 { fail NoSound { why: "the system has no sound output" } }
+    let o = SoundOut { library, unit, ring: Ring.new(), ahead: std.num.min(ahead, ROOM) }
+    let set = sound_symbol(library, c"AudioUnitSetProperty")
+    // 'lpcm' of floats, packed. 8 is the format and 23 the callback; 1 is the side that goes in.
+    let x = Samples { rate: sound.SR.to_f64(), format: 0x6C70_636D, flags: 9, packet_bytes: 8, packet_frames: 1, frame_bytes: 8, channels: 2, bits: 32, unused: 0 }
+    let code = SoundSystem.set_samples(set, unit, 8, 1, 0, x, 40)
+    if code == 0 { code = SoundSystem.set_filler(set, unit, 23, 1, 0, Filler { procedure: filler_address(), with: o.ring.at }, 16) }
+    if code == 0 { code = o.tell(c"AudioUnitInitialize") }
+    if code == 0 { code = o.tell(c"AudioOutputUnitStart") }
+    if code != 0 {
+        close_sound(o)
+        fail NoSound { why: "the system's sound output would not start: code $code" }
+    }
+    o
+}
+
+/// Stops the device and then gives the ring back, in this order: after `AudioOutputUnitStop` and the unit's end the system
+/// calls no more.
+fn close_sound(o: SoundOut) needs { SoundSystem, RingMemory } {
+    let _ = o.tell(c"AudioOutputUnitStop")
+    let _ = o.tell(c"AudioUnitUninitialize")
+    let _ = o.tell(c"AudioComponentInstanceDispose")
+    o.ring.free()
+}

@@ -105,8 +105,16 @@ def port(cwd):
 def connect(cwd):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(10)
-    s.connect(port(cwd)["socket"])
-    return s
+    # On Linux a connect with a time limit does not wait when the daemon's queue is full: it says "again" at once.
+    end = time.time() + 10
+    while True:
+        try:
+            s.connect(port(cwd)["socket"])
+            return s
+        except BlockingIOError:
+            if time.time() > end:
+                raise
+            time.sleep(0.02)
 
 def read_line(s):
     """One answer line, or None when the daemon closed the connection first."""

@@ -1,0 +1,592 @@
+/// Questions to a mesh: the way from here to there, a straight line along the ground. They change no mesh and ask for no
+/// memory: a `Search` has its room from the start, and a `Way` is plain data.
+namespace nav
+
+/// A corner of a way. `kind` is not `WALK_LINK` where the way leaves the ground here to land on the next corner.
+@derive(Copy, Eq, Show)
+pub struct Turn { pub pos: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, pub poly: u32 = NOWHERE, pub kind: u8 = WALK_LINK }
+
+/// The most corners a `Way` holds. One that has more is cut there, and `cut` says so: whoever follows it asks again at its end.
+pub const WAY_TURNS: u64 = 16
+
+/// A way: where its corners are, and how far along it somebody has come. Plain data of a fixed size, for a snapshot.
+@derive(Copy, Eq, Show)
+pub struct Way {
+    pub turns: [Turn; 16] = [Turn {}; 16]
+    /// How many of `turns` there are. 0: there is no way, for the start is not on the mesh.
+    pub count: u32 = 0
+    /// The corner to go to next. `Mesh.steer` moves it on.
+    pub at: u32 = 0
+    /// The goal cannot be reached: the way ends at the place nearest to it that can.
+    pub partial: bool = false
+    /// It has more corners than there is room for: it ends on the way.
+    pub cut: bool = false
+    /// The search ran out of room before it found the goal. The way is the best so far, and `partial`.
+    pub tired: bool = false
+    /// Metres, to the very end, whether cut or not.
+    pub length: f32 = 0.0
+    /// What the filter makes of it: metres, and what dear ground, doors and links add.
+    pub cost: f32 = 0.0
+}
+pub fn Way.found(w: Way) -> bool { w.count > 0 && !w.partial }
+/// Where it ends.
+pub fn Way.end(w: Way) -> phys.Vec3 requires w.count > 0 { w.turns[(w.count - 1).to_u64()].pos }
+
+/// How far a search got: a string pulled from the start through the portals so far (Lee and Preparata 1984). `apex` is its last
+/// corner, `g` the cost up to there, and `left` and `right` the corners that bound what the apex sees, with the labels whose
+/// portals they belong to. `at` is where the search thinks it crossed the last portal.
+@derive(Copy)
+priv struct Reach {
+    g: f32
+    apex: phys.Vec3
+    left: phys.Vec3
+    right: phys.Vec3
+    left_at: u32
+    right_at: u32
+    at: phys.Vec3
+}
+priv fn reach_from(p: phys.Vec3, g: f32, at: u32) -> Reach { Reach { g, apex: p, left: p, right: p, left_at: at, right_at: at, at: p } }
+@derive(Copy)
+priv enum Bend { Straight, Left, Right }
+/// Whether `p` lies past a side of the view, on the other hand: `way` is 1 to ask it of the left side and -1 of the right one.
+/// By a millimetre or more: the same corner differs in its last bit from tile to tile, and that must not bend the string.
+priv fn past(apex: phys.Vec3, side: phys.Vec3, p: phys.Vec3, way: f32) -> bool {
+    !same_place(apex, side) && side_of(apex, side, p) * way > 0.001 * flat(apex, side)
+}
+/// Whether the string is over a portal already where it last bent. Then the portal bounds nothing, and it is passed over: it stands
+/// at the start, on the edge between two pieces, or shares the corner. Taken for a bound it opens a view of half the
+/// circle, and that is out of date as soon as the way winds round the corner. Bones took it for one.
+priv fn stands_on(apex: phys.Vec3, left: phys.Vec3, right: phys.Vec3, a: phys.Vec3, b: phys.Vec3) -> bool {
+    same_place(apex, left) && same_place(apex, right) && same_place(apex, nearest_on(apex, a, b))
+}
+/// Narrows the view by the next portal, unless the string must bend round one of its corners first. A side that still lies on
+/// the apex takes any corner that is not past the other side: Bones took any at all, and where the way turned sharply just
+/// after a bend, what came out was up to five times as long as the search believed.
+priv fn narrow(v: Reach, right: phys.Vec3, left: phys.Vec3, id: u32) -> (Reach, Bend) {
+    if stands_on(v.apex, v.left, v.right, right, left) { return (v, .Straight) }
+    let q = v
+    if same_place(v.apex, v.right) || side_of(v.apex, v.right, right) >= 0.0 {
+        if past(v.apex, v.left, right, 1.0) { return (v, .Left) }
+        q.right = right
+        q.right_at = id
+    }
+    if same_place(v.apex, v.left) || side_of(v.apex, v.left, left) <= 0.0 {
+        // Round the right corner as it is now, which may be this portal's own. Bones gave back the view from before: where that still lay on
+        // the apex the string bent round its own last corner, and the search never ended.
+        if past(v.apex, q.right, left, -1.0) { return (q, .Right) }
+        q.left = left
+        q.left_at = id
+    }
+    (q, .Straight)
+}
+priv fn bent(v: Reach, b: Bend) -> Reach {
+    let (p, k) = if b is .Left { (v.left, v.left_at) } else { (v.right, v.right_at) }
+    Reach { at: v.at, ..reach_from(p, v.g + far(v.apex, p), k) }
+}
+/// The least that a way to `p` costs which goes on from here: straight, or over the opening between the last two corners where that is
+/// shortest. Never more than the truth, or the search would settle for a longer way.
+///
+/// Bones took the right corner whenever `p` lies to the right of the view, and never asked about the left one. A place behind the
+/// apex lies outside on both sides, so a way that begins by turning back seemed to be up to twice as long as it is.
+priv fn onto(v: Reach, p: phys.Vec3) -> f32 {
+    let straight = v.g + far(v.apex, p)
+    if same_place(v.left, v.right) { return straight }
+    // Seen between the two corners and beyond them: nothing is in the way.
+    if side_of(v.apex, v.right, p) >= 0.0 && side_of(v.apex, v.left, p) <= 0.0 && side_of(v.right, v.left, p) <= 0.0 { return straight }
+    let x = through(v.apex, p, v.left, v.right)
+    most(straight, v.g + far(v.apex, x) + far(x, p))
+}
+/// Leaves the ground at `at` on `a..b`, lands on `c..d`.
+priv fn leapt(v: Reach, a: phys.Vec3, b: phys.Vec3, c: phys.Vec3, d: phys.Vec3, cost: f32, id: u32) -> Reach {
+    let land = mix(c, d, if far2(a, b) > 0.0001 { least(far(v.at, a) / far(b, a), 1.0) } else { 0.0 })
+    reach_from(land, onto(v, v.at) + far(v.at, land) + cost, id)
+}
+
+/// One way to have come through a link. The nodes of a search are links, numbered through the whole mesh.
+@derive(Copy)
+priv struct Label {
+    shut: bool = false
+    least: f32 = 0.0
+    at_a: f32 = 0.0
+    at_b: f32 = 0.0
+    from: u32 = NOWHERE
+    link: u32 = NOWHERE
+    poly: u32 = NOWHERE
+    node: u32 = 0
+    next: u32 = NOWHERE
+    reach: Reach = Reach { g: 0.0, apex: phys.Vec3 {}, left: phys.Vec3 {}, right: phys.Vec3 {}, left_at: 0, right_at: 0, at: phys.Vec3 {} }
+    a: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    b: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+@derive(Copy)
+priv struct Portal { right: phys.Vec3, left: phys.Vec3, id: u32 }
+@derive(Copy)
+priv struct Entry { f: f32, r: u32 }
+
+/// Working memory for searches, with all its room made at the start. One a thread; use it again and again. No answer depends on
+/// what was asked before, so it is no part of any state.
+pub struct Search {
+    /// The first label of each node, good where `stamp` holds the present mark.
+    head: Vec<u32>
+    stamp: Vec<u32>
+    mark: u32 = 0
+    pool: Vec<Label>
+    used: u64 = 0
+    row: Vec<Portal>
+    heap: Vec<Entry>
+    size: u64 = 0
+    /// The pieces that the way crosses, and the link taken out of each but the last.
+    polys: Vec<u32>
+    via: Vec<u32>
+    /// There was no room for a label.
+    tired: bool = false
+    /// How many labels the last search opened.
+    opened: u32 = 0
+}
+
+/// How many labels of a search there is room for, for each link of the mesh.
+priv const LABELS_A_LINK: u64 = 6
+
+/// A search with room for any way over `m`, or over a mesh that is no larger.
+pub fn Search.on(m: Mesh) -> Search {
+    let nodes = m.links().to_u64() + 2
+    let room = nodes * LABELS_A_LINK + 64
+    Search {
+        head: Vec.filled(nodes, NOWHERE), stamp: Vec.filled(nodes, 0u32), pool: Vec.filled(room, Label {}), row: Vec.with_capacity<Portal>(room + 1),
+        heap: Vec.filled(room, Entry { f: 0.0, r: 0 }), polys: Vec.with_capacity<u32>(room), via: Vec.with_capacity<u32>(room),
+    }
+}
+/// How many labels the last search opened: a measure of its work that is the same on every machine.
+pub fn Search.opened(s: Search) -> u32 { s.opened }
+
+fn Search.push(mut s: Search, e: Entry) {
+    let i = s.size
+    s.size += 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if s.heap[up].f <= e.f { break }
+        s.heap[i] = s.heap[up]
+        i = up
+    }
+    s.heap[i] = e
+}
+fn Search.pop(mut s: Search) -> Entry {
+    let top = s.heap[0]
+    s.size -= 1
+    let e = s.heap[s.size]
+    let i: u64 = 0
+    loop {
+        let c = i * 2 + 1
+        if c >= s.size { break }
+        if c + 1 < s.size && s.heap[c + 1].f < s.heap[c].f { c += 1 }
+        if s.heap[c].f >= e.f { break }
+        s.heap[i] = s.heap[c]
+        i = c
+    }
+    s.heap[i] = e
+    top
+}
+fn Search.begin(mut s: Search) {
+    if s.mark == std.u32.MAX {
+        for i in 0..s.stamp.len() { s.stamp[i] = 0 }
+        s.mark = 0
+    }
+    s.mark += 1
+    s.used = 0
+    s.size = 0
+    s.opened = 0
+    s.tired = false
+}
+
+/// Labels kept open on one node: a wide portal can be reached round several corners, each best for one end of it.
+priv const LABELS: u32 = 4
+/// Files a way to a node, unless one is there already that is as good at both ends of the portal `a..b` and between.
+/// `costs` is what the way costs to the nearest place of the portal and to its ends.
+fn Search.file(mut s: Search, node: u32, poly: u32, link: u32, from: u32, key: f32, v: Reach, a: phys.Vec3, b: phys.Vec3, costs: (f32, f32, f32)) {
+    let n = node.to_u64()
+    let (mid, at_a, at_b) = costs
+    let first = if s.stamp[n] == s.mark { s.head[n] } else { NOWHERE }
+    let count: u32 = 0
+    let i = first
+    while i != NOWHERE {
+        let k = i.to_u64()
+        let o = s.pool[k]
+        if o.least <= mid + 0.001 && o.at_a <= at_a + 0.001 && o.at_b <= at_b + 0.001 { return }
+        if !o.shut && mid <= o.least && at_a <= o.at_a && at_b <= o.at_b { s.pool[k].shut = true } else { count += 1 }
+        i = o.next
+    }
+    if count >= LABELS { return }
+    if s.used == s.pool.len() {
+        s.tired = true
+        return
+    }
+    s.pool[s.used] = Label { least: mid, at_a, at_b, from, link, poly, node, next: first, reach: v, a, b }
+    s.stamp[n] = s.mark
+    s.head[n] = s.used.to_u32()
+    s.push(Entry { f: key, r: s.used.to_u32() })
+    s.used += 1
+}
+
+/// Pulls the string of label `i` on through the portal `right..left`.
+fn Search.onward(mut s: Search, i: u32, right: phys.Vec3, left: phys.Vec3) -> Reach {
+    let id = s.used.to_u32()
+    let v = s.pool[i.to_u64()].reach
+    let (q, bend) = narrow(v, right, left, id)
+    if bend is .Straight { return q }
+    // It bends: start again from the corner through the portals since. Every corner is of a portal after the last one, so this ends.
+    let c = bent(q, bend)
+    if c.left_at == id { return c }
+    s.row.clear()
+    s.row.push(Portal { right, left, id })
+    let k = i
+    while k != c.left_at {
+        let o = s.pool[k.to_u64()]
+        s.row.push(Portal { right: o.a, left: o.b, id: k })
+        k = o.from
+    }
+    let n = s.row.len()
+    while n > 0 {
+        let e = s.row[n - 1]
+        let (q, bend) = narrow(c, e.right, e.left, e.id)
+        if bend is .Straight {
+            c = q
+            n -= 1
+        } else {
+            c = bent(q, bend)
+            // On from the portal of that corner: this one's own, or one of those passed since the last bend.
+            if c.left_at == e.id { n -= 1 } else { while n < s.row.len() && s.row[n].id != c.left_at { n += 1 } }
+        }
+    }
+    c
+}
+
+/// What the way of label `i` costs to `p` on the portal it goes through now, with every corner it goes round. `onto` knows the last
+/// corner only and says too little where the string bends more than once. By such numbers a worse way kept a better one out, and
+/// a way there and the way back differed by up to 1.75 times (the gym, before this was asked).
+fn Search.exact(mut s: Search, i: u32, p: phys.Vec3) -> f32 {
+    let q = s.onward(i, p, p)
+    onto(q, p)
+}
+
+/// What it costs, in metres, to enter a piece; below 0 if it is barred.
+priv fn toll(p: Poly, f: Filter) -> f32 {
+    if (f.allow >> p.area.to_u32()) & 1 == 0 { return -1.0 }
+    if !f.doors.is_open(p.door) { return f.door_wait }
+    0.0
+}
+/// The place on a portal where the shortest way from `p` to `goal` crosses it. If both are on one side the goal is mirrored, as light would do.
+priv fn through(p: phys.Vec3, goal: phys.Vec3, a: phys.Vec3, b: phys.Vec3) -> phys.Vec3 {
+    let (ex, ez) = (b.x - a.x, b.z - a.z)
+    let l = ex * ex + ez * ez
+    if l < 0.000001 { return a }
+    let (px, pz, gx, gz) = (p.x - a.x, p.z - a.z, goal.x - a.x, goal.z - a.z)
+    let (tp, tg) = ((px * ex + pz * ez) / l, (gx * ex + gz * ez) / l)
+    let (dp, dg) = (size(px * ez - pz * ex), size(gx * ez - gz * ex))
+    let t = if dp + dg > 0.000001 { (tp * dg + tg * dp) / (dp + dg) } else { tp }
+    mix(a, b, within(t, 0.0, 1.0))
+}
+
+/// How far from the mesh a place may be to be taken for one on it, for `Mesh.path`.
+pub const SNAP: f32 = 2.0
+
+/// The way from one place to another, both at the feet; each is put onto the nearest ground within `SNAP`. It is written into
+/// `way`, whatever that was. The same question has the same answer whatever `s` was used for before.
+/// `s` must be made for this mesh.
+pub fn Mesh.path(m: Mesh, mut s: Search, from: phys.Vec3, to: phys.Vec3, f: Filter, mut way: Way) {
+    m.path_between(mut s, m.nearest(from, SNAP, f), m.nearest(to, SNAP, f), f, mut way)
+}
+
+/// `path` between two places on the mesh. If the goal is none, there is no way; if only it cannot be reached, the way is `partial`.
+pub fn Mesh.path_between(m: Mesh, mut s: Search, from: Spot, goal: Spot, f: Filter, mut way: Way) requires s.head.len() >= m.links().to_u64() + 2 {
+    way = Way {}
+    if !m.holds(from) || !m.holds(goal) { return }
+    let origin = m.links()
+    s.begin()
+    let first = far(from.pos, goal.pos)
+    s.file(origin, from.poly, NOWHERE, NOWHERE, first, reach_from(from.pos, 0.0, 0), from.pos, from.pos, (0.0, 0.0, 0.0))
+    let (best, best_h) = (0u32, first)
+    let arrived = false
+    while s.size > 0 {
+        let i = s.pop().r
+        let e = s.pool[i.to_u64()]
+        if e.shut { continue }
+        s.pool[i.to_u64()].shut = true
+        s.opened += 1
+        let r = e.poly
+        if e.node == origin + 1 {
+            arrived = true
+            best = e.from
+            way.cost = e.least
+            break
+        }
+        if r == goal.poly {
+            // The way is known to the last piece: its true length decides when it is taken.
+            let q = s.onward(i, goal.pos, goal.pos)
+            let whole = onto(q, goal.pos)
+            s.file(origin + 1, r, NOWHERE, i, whole, reach_from(goal.pos, whole, 0), goal.pos, goal.pos, (whole, whole, whole))
+        }
+        let v = e.reach
+        let back = if e.from == NOWHERE { NOWHERE } else { s.pool[e.from.to_u64()].poly }
+        let h = far(v.at, goal.pos)
+        if h < best_h {
+            best_h = h
+            best = i
+        }
+        let t = tile_of(r)
+        let dear = f.cost[m.tiles[t].poly[poly_of(r)].area.to_u64()] - 1.0
+        for k in m.joins[t].first[poly_of(r)]..m.joins[t].first[poly_of(r) + 1] {
+            let l = m.joins[t].link[k.to_u64()]
+            if l.to == back || (l.kind != WALK_LINK && !f.links) { continue }
+            let pay = toll(m.tiles[tile_of(l.to)].poly[poly_of(l.to)], f)
+            if pay < 0.0 { continue }
+            let q = s.onward(i, l.a, l.b)
+            q.at = through(v.at, goal.pos, l.a, l.b)
+            let more = pay + dear * far(v.at, q.at)
+            q.g += more
+            let costs = if l.kind != WALK_LINK {
+                q = leapt(q, l.a, l.b, l.c, l.d, l.cost + f.link_cost, s.used.to_u32())
+                (onto(q, nearest_on(q.apex, l.c, l.d)), onto(q, l.c), onto(q, l.d))
+            } else {
+                (s.exact(i, nearest_on(q.apex, l.a, l.b)) + more, s.exact(i, l.a) + more, s.exact(i, l.b) + more)
+            }
+            s.file(m.link_base[t] + k, l.to, k, i, onto(q, goal.pos), q, l.c, l.d, costs)
+        }
+    }
+    way.partial = !arrived
+    way.tired = s.tired && !arrived
+    if !arrived { way.cost = s.pool[best.to_u64()].least }
+    s.polys.clear()
+    s.via.clear()
+    let i = best
+    while i != NOWHERE {
+        let v = s.pool[i.to_u64()]
+        s.polys.push(v.poly)
+        if v.from != NOWHERE { s.via.push(v.link) }
+        i = v.from
+    }
+    s.polys.reverse()
+    s.via.reverse()
+    let end = goal.pos
+    if !arrived {
+        let r = s.polys[s.polys.len() - 1]
+        let (_, x, z) = m.tiles[tile_of(r)].closest(m.tiles[tile_of(r)].poly[poly_of(r)], goal.pos.x, goal.pos.z)
+        end = m.grounded(r, x, z)
+    }
+    m.pull(s, from.pos, end, mut way)
+}
+
+/// A string through a row of portals, pulled tight.
+@derive(Copy)
+priv struct Funnel { apex: phys.Vec3, left: phys.Vec3, right: phys.Vec3, left_at: u64, right_at: u64 }
+priv fn funnel_at(p: phys.Vec3, k: u64) -> Funnel { Funnel { apex: p, left: p, right: p, left_at: k, right_at: k } }
+
+/// Turns the row of pieces into corners. `last` is the corner before, for the length.
+fn Mesh.pull(m: Mesh, s: Search, from: phys.Vec3, to: phys.Vec3, mut way: Way) {
+    let last = Turn { pos: from, poly: s.polys[0] }
+    let start = from
+    let i: u64 = 0
+    while i < s.polys.len() {
+        // A stretch on the ground: from here to the next link that leaves it, or the end.
+        let j = i
+        while j < s.via.len() && m.link_of(s, j).kind == WALK_LINK { j += 1 }
+        if j == s.via.len() {
+            m.pull_stretch(s, start, to, i, j, mut last, mut way)
+            break
+        }
+        let l = m.link_of(s, j)
+        // It takes off where the straight way to the end crosses the ledge.
+        let take = through(start, to, l.a, l.b)
+        let t = if far2(l.a, l.b) > 0.0001 { far(take, l.a) / far(l.a, l.b) } else { 0.0 }
+        m.pull_stretch(s, start, take, i, j, mut last, mut way)
+        last.kind = l.kind
+        last.poly = s.polys[j]
+        start = mix(l.c, l.d, t)
+        way.put(mut last, Turn { pos: start, poly: l.to })
+        i = j + 1
+    }
+    way.put_last(last)
+}
+fn Mesh.link_of(m: Mesh, s: Search, i: u64) -> Link { m.joins[tile_of(s.polys[i])].link[s.via[i].to_u64()] }
+fn Mesh.pull_stretch(m: Mesh, s: Search, from: phys.Vec3, to: phys.Vec3, i: u64, j: u64, mut last: Turn, mut way: Way) {
+    let f = funnel_at(from, i)
+    let k = i
+    while k <= j {
+        let (l, r) = if k == j { (to, to) } else {
+            let e = m.link_of(s, k)
+            (e.b, e.a)
+        }
+        // As in `narrow`.
+        if stands_on(f.apex, f.left, f.right, r, l) {
+            k += 1
+            continue
+        }
+        if same_place(f.apex, f.right) || side_of(f.apex, f.right, r) >= 0.0 {
+            if past(f.apex, f.left, r, 1.0) {
+                m.corner(s, f.left, f.left_at, mut last, mut way)
+                k = f.left_at + 1
+                f = funnel_at(f.left, f.left_at)
+                continue
+            }
+            f.right = r
+            f.right_at = k
+        }
+        if same_place(f.apex, f.left) || side_of(f.apex, f.left, l) <= 0.0 {
+            if past(f.apex, f.right, l, -1.0) {
+                m.corner(s, f.right, f.right_at, mut last, mut way)
+                k = f.right_at + 1
+                f = funnel_at(f.right, f.right_at)
+                continue
+            }
+            f.left = l
+            f.left_at = k
+        }
+        k += 1
+    }
+    way.put(mut last, Turn { pos: to, poly: s.polys[j] })
+}
+/// Fixes a corner of the string on portal `k`.
+fn Mesh.corner(m: Mesh, s: Search, at: phys.Vec3, k: u64, mut last: Turn, mut way: Way) {
+    let q = at
+    q.y = m.height(at.x, at.z, at.y)
+    way.put(mut last, Turn { pos: q, poly: s.polys[std.num.min(k + 1, s.polys.len() - 1)] })
+}
+/// The corner after `last`. One is held back, for it may still turn out to be where a leap begins.
+fn Way.put(mut w: Way, mut last: Turn, next: Turn) {
+    if same_place(last.pos, next.pos) && last.kind == WALK_LINK {
+        last.poly = next.poly
+        return
+    }
+    w.length += far(last.pos, next.pos)
+    w.put_last(last)
+    last = next
+}
+fn Way.put_last(mut w: Way, t: Turn) {
+    if w.count.to_u64() == WAY_TURNS {
+        w.cut = true
+        return
+    }
+    w.turns[w.count.to_u64()] = t
+    w.count += 1
+}
+
+/// What a straight walk ran into.
+@derive(Copy, Eq, Show)
+pub struct Slide {
+    pub at: Spot
+    /// From 0 to 1, how much of the way was gone; 1 if nothing was in it.
+    pub t: f32 = 1.0
+    /// The way out of the wall, on the map. Zero if nothing was in the way.
+    pub wall: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+/// The most pieces that a straight line crosses.
+priv const RAY_PIECES: u32 = 4096
+/// A straight line along the ground, from a spot to a place on the map. Walls, ledges and shut doors stop it.
+pub fn Mesh.ray(m: Mesh, from: Spot, to: phys.Vec3, f: Filter) -> Slide {
+    if !m.holds(from) { return Slide { t: 0.0, at: from } }
+    let (x0, z0) = (from.pos.x, from.pos.z)
+    let r = from.poly
+    let start: f32 = 0.0
+    for _ in 0..RAY_PIECES {
+        let (out, side) = m.exit(r, x0, z0, to.x, to.z)
+        if side == SIDES { return Slide { at: Spot { poly: r, pos: m.grounded(r, to.x, to.z) } } }
+        start = most(start, out)
+        let (x, z) = (x0 + (to.x - x0) * start, z0 + (to.z - z0) * start)
+        let n = m.step_over(r, side, x, z, f)
+        if n == NOWHERE {
+            let (a, b) = m.side_ends(r, side)
+            let l = most(flat(a, b), 0.000001)
+            return Slide { at: Spot { poly: r, pos: m.grounded(r, x, z) }, t: start, wall: v3((b.z - a.z) / l, 0.0, (a.x - b.x) / l) }
+        }
+        r = n
+    }
+    Slide { at: from, t: 0.0 }
+}
+
+fn Mesh.side_ends(m: Mesh, r: u32, side: u64) -> (phys.Vec3, phys.Vec3) {
+    let k = tile_of(r)
+    let p = m.tiles[k].poly[poly_of(r)]
+    (m.tiles[k].vert[p.v[side].to_u64()], m.tiles[k].vert[p.v[(side + 1) % p.n.to_u64()].to_u64()])
+}
+/// How much of the way lies inside a piece, and the side it leaves by; `SIDES` if it ends inside.
+fn Mesh.exit(m: Mesh, r: u32, x0: f32, z0: f32, x1: f32, z1: f32) -> (f32, u64) {
+    let k = tile_of(r)
+    let p = m.tiles[k].poly[poly_of(r)]
+    let n = p.n.to_u64()
+    let best: f32 = 2.0
+    let side = SIDES
+    let a = m.tiles[k].vert[p.v[0].to_u64()]
+    for i in 0..n {
+        let b = m.tiles[k].vert[p.v[if i + 1 == n { 0 } else { i + 1 }].to_u64()]
+        let (dx, dz) = (b.x - a.x, b.z - a.z)
+        let d1 = dz * (x1 - a.x) - dx * (z1 - a.z)
+        if d1 < 0.0 {
+            let d0 = dz * (x0 - a.x) - dx * (z0 - a.z)
+            if d0 > d1 {
+                let s = most(d0 / (d0 - d1), 0.0)
+                if s < best {
+                    best = s
+                    side = i
+                }
+            }
+        }
+        a = b
+    }
+    (least(best, 1.0), side)
+}
+/// The piece across a side at a place on it, if one may walk there.
+fn Mesh.step_over(m: Mesh, r: u32, side: u64, x: f32, z: f32, f: Filter) -> u32 {
+    let k = tile_of(r)
+    let p = m.tiles[k].poly[poly_of(r)]
+    if p.beside[side] != NONE16 {
+        let q = m.tiles[k].poly[p.beside[side].to_u64()]
+        return if barred(p, q, f) { NOWHERE } else { make_ref(k, p.beside[side].to_u64()) }
+    }
+    let (a, b) = m.side_ends(r, side)
+    let eps: f32 = 0.002
+    for i in m.joins[k].first[poly_of(r)].to_u64()..m.joins[k].first[poly_of(r) + 1].to_u64() {
+        let l = m.joins[k].link[i]
+        if l.kind != WALK_LINK || tile_of(l.to) == k { continue }
+        if x < least(l.a.x, l.b.x) - eps || x > most(l.a.x, l.b.x) + eps || z < least(l.a.z, l.b.z) - eps || z > most(l.a.z, l.b.z) + eps { continue }
+        // The link must lie on this very side, not on another one round the corner.
+        if size(side_of(a, b, l.a)) > 0.01 || size(side_of(a, b, l.b)) > 0.01 { continue }
+        return if barred(p, m.tiles[tile_of(l.to)].poly[poly_of(l.to)], f) { NOWHERE } else { l.to }
+    }
+    NOWHERE
+}
+/// Whether nobody walks from `p` into `q`. Who stands in a doorway as it shuts may still leave it.
+priv fn barred(p: Poly, q: Poly, f: Filter) -> bool { (f.allow >> q.area.to_u32()) & 1 == 0 || (q.door != p.door && !f.doors.is_open(q.door)) }
+fn Mesh.grounded(m: Mesh, r: u32, x: f32, z: f32) -> phys.Vec3 {
+    let k = tile_of(r)
+    v3(x, m.height(x, z, m.tiles[k].flat_height(m.tiles[k].poly[poly_of(r)], x, z)), z)
+}
+
+// ---- a way in a snapshot
+
+/// How many bytes `Way.pack` writes.
+pub const WAY_BYTES: u64 = 24 + WAY_TURNS * 20
+/// Appends the way, for a game's half of a snapshot: always `WAY_BYTES`, the same on every machine.
+pub fn Way.pack(w: Way, mut out: std.bytes.Bytes) {
+    for x in [w.count, w.at, (if w.partial { 1u32 } else { 0 }) | (if w.cut { 2u32 } else { 0 }) | (if w.tired { 4u32 } else { 0 })] { out.push_u32_le(x) }
+    put_f32(mut out, w.length)
+    put_f32(mut out, w.cost)
+    out.push_u32_le(0)
+    for t in w.turns {
+        put_v3(mut out, t.pos)
+        out.push_u32_le(t.poly)
+        out.push_u32_le(t.kind.to_u32())
+    }
+}
+priv fn take_u32(data: [u8], at: u64) -> u32 { data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16 | data[at + 3].to_u32() << 24 }
+priv fn take_f32(data: [u8], at: u64) -> f32 { std.f32.from_bits(take_u32(data, at)) }
+/// The way that `pack` wrote at the beginning of `data`; none if the bytes are too few or cannot be one.
+pub fn Way.unpack(data: [u8]) -> Option<Way> {
+    if data.len < WAY_BYTES { return .None }
+    let bits = take_u32(data, 8)
+    let w = Way { count: take_u32(data, 0), at: take_u32(data, 4), partial: bits & 1 != 0, cut: bits & 2 != 0, tired: bits & 4 != 0, length: take_f32(data, 12), cost: take_f32(data, 16) }
+    if w.count.to_u64() > WAY_TURNS || w.at > w.count || bits > 7 { return .None }
+    for k in 0..WAY_TURNS {
+        let o = 24 + k * 20
+        w.turns[k] = Turn { pos: v3(take_f32(data, o), take_f32(data, o + 4), take_f32(data, o + 8)), poly: take_u32(data, o + 12), kind: (take_u32(data, o + 16) & 255).to_u8() }
+    }
+    .Some(w)
+}

@@ -1,0 +1,299 @@
+/// The mesh: tiles of convex ground with the ways between them. Baked once, then only read, so that any number of worlds and
+/// threads may ask one mesh. What changes while a game runs, a door that is open or shut, is not in it but in the `Filter`.
+namespace nav
+
+/// Names a piece of ground: its tile and its place there.
+pub const NOWHERE: u32 = 0xffffffff
+priv const SHIFT: u32 = 11
+priv fn make_ref(tile: u64, poly: u64) -> u32 { (tile.to_u32() << SHIFT) | poly.to_u32() }
+priv fn tile_of(r: u32) -> u64 { (r >> SHIFT).to_u64() }
+priv fn poly_of(r: u32) -> u64 { (r & 2047).to_u64() }
+
+/// A place on the mesh. Plain data: it may lie in a snapshot, for a mesh does not change.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub poly: u32 = NOWHERE, pub pos: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+pub fn Spot.found(s: Spot) -> bool { s.poly != NOWHERE }
+
+/// Which doors are shut, by the numbers that `Shapes.door` gave. Part of a world's state, not of the mesh.
+@derive(Copy, Eq, Show)
+pub struct Doors { shut: [u64; 4] = [0; 4] }
+
+pub fn Doors.set(mut d: Doors, door: u16, open: bool) requires door > 0 && door <= MAX_DOORS {
+    let k = (door - 1).to_u64()
+    if open { d.shut[k / 64] = d.shut[k / 64] & ~(1u64 << (k % 64)) } else { d.shut[k / 64] = d.shut[k / 64] | (1u64 << (k % 64)) }
+}
+pub fn Doors.is_open(d: Doors, door: u16) -> bool {
+    if door == 0 || door > MAX_DOORS { return true }
+    let k = (door - 1).to_u64()
+    (d.shut[k / 64] >> (k % 64)) & 1 == 0
+}
+
+/// What a walker may cross, and what it would rather not.
+@derive(Copy, Eq, Show)
+pub struct Filter {
+    /// What a metre costs by the kind of ground, 1 or more.
+    pub cost: [f32; 16] = [1.0; 16]
+    /// The kinds of ground allowed, one bit each. Kind 0 is never walked.
+    pub allow: u32 = 0xffff
+    /// Off keeps a walker on the ground: no jumps, drops, ladders or a level's own links.
+    pub links: bool = true
+    /// So many metres more every link costs that leaves the ground.
+    pub link_cost: f32 = 1.0
+    /// How many metres of detour a shut door is worth, for one who will open it or wait. Below 0 a shut door is a wall.
+    pub door_wait: f32 = -1.0
+    pub doors: Doors = Doors {}
+}
+
+/// A way out of a piece. For who walks out, `a` is on the right and `b` on the left. A link that leaves the ground lands
+/// on `c..d`, `a` meeting `c`.
+@derive(Copy)
+struct Link {
+    to: u32
+    kind: u8
+    a: phys.Vec3
+    b: phys.Vec3
+    c: phys.Vec3
+    d: phys.Vec3
+    /// How many more metres of walking it is worth to avoid this link.
+    cost: f32 = 0.0
+    /// How far a jump rises above its higher end.
+    hop: f32 = 0.0
+}
+struct Joins {
+    /// The sides of each piece that nothing walks through, one bit each.
+    wall: Vec<u8> = []
+    /// The links of piece `p` are `link[first[p]..first[p + 1]]`.
+    first: Vec<u32> = []
+    link: Vec<Link> = []
+}
+
+/// Where one size of walker can go.
+pub struct Mesh {
+    how: Bake
+    grid: Grid
+    tiles: Vec<Tile>
+    joins: Vec<Joins>
+    /// The number of the first link of each tile, when all are counted through; the last is how many there are.
+    link_base: Vec<u32>
+}
+
+priv struct Job { at: u64, tile: Tile = Tile {}, join: Joins = Joins {} }
+
+/// The mesh of a level for one size of walker. The same bytes on any number of threads and on every machine.
+///
+/// For a loader or a cooker, not for a tick: it asks for memory as it likes.
+pub fn bake(shapes: Shapes, how: Bake) -> Mesh needs { std.tasks.Tasks } fails { NotBaked } {
+    if shapes.problem(how) is .Some(why) { fail why }
+    let (lo, hi) = shapes.bounds()
+    let side = how.tile.to_f32() * how.cell
+    let nx = std.num.max(((hi.x - lo.x) / side).ceil().to_i32(), 1)
+    let nz = std.num.max(((hi.z - lo.z) / side).ceil().to_i32(), 1)
+    let g = Grid { ox: lo.x, oz: lo.z, side: side, pad: padding(how).to_f32() * how.cell, nx: nx, nz: nz }
+    let n = (nx * nz).to_u64()
+    let soup = Soup.gather(shapes, g)
+    let jobs: Vec<Job> = [Job { at: k } for k in 0..n]
+    let across = nx.to_u64()
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { k, mut c => c[0].tile = build_tile(shapes, soup, k, g.ox + (k % across).to_f32() * side, g.oz + (k / across).to_f32() * side, how) }
+    let m = Mesh { how: how, grid: g, tiles: [], joins: [], link_base: Vec.filled(n + 1, 0u32) }
+    for j in mut jobs {
+        if j.tile.full { fail .TooFine }
+        m.tiles.push(std.mem.replace(mut j.tile, Tile {}))
+    }
+    // The ways between pieces need every tile, so they come second.
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { k, mut c => c[0].join = join_tile(m, shapes, k) }
+    for j in mut jobs { m.joins.push(std.mem.replace(mut j.join, Joins {})) }
+    for t in 0..n { m.link_base[t + 1] = m.link_base[t] + m.joins[t].link.len().to_u32() }
+    m
+}
+
+fn Mesh.slot(m: Mesh, x: i32, z: i32) -> u64 { (z * m.grid.nx + x).to_u64() }
+fn Mesh.home(m: Mesh, t: u64) -> (i32, i32) { (t.to_i32() % m.grid.nx, t.to_i32() / m.grid.nx) }
+fn Grid.has(g: Grid, x: i32, z: i32) -> bool { x >= 0 && z >= 0 && x < g.nx && z < g.nz }
+
+/// How it was baked: whose size it is for, and how fine.
+pub fn Mesh.how(m: Mesh) -> Bake { m.how }
+/// How many ways there are out of all pieces: what a `Search` measures its room by.
+pub fn Mesh.links(m: Mesh) -> u32 { m.link_base[m.tiles.len()] }
+pub fn Mesh.pieces(m: Mesh) -> u64 {
+    let n: u64 = 0
+    for t in m.tiles { n += t.poly.len() }
+    n
+}
+
+/// Whether the mesh has the piece of a spot.
+pub fn Mesh.holds(m: Mesh, s: Spot) -> bool { s.found() && tile_of(s.poly) < m.tiles.len() && poly_of(s.poly) < m.tiles[tile_of(s.poly)].poly.len() }
+
+fn Mesh.tile_at(m: Mesh, x: f32, z: f32) -> Option<u64> {
+    let (i, j) = (((x - m.grid.ox) / m.grid.side).floor(), ((z - m.grid.oz) / m.grid.side).floor())
+    if i >= 0.0 && j >= 0.0 && i < m.grid.nx.to_f32() && j < m.grid.nz.to_f32() { .Some(m.slot(i.to_i32(), j.to_i32())) } else { .None }
+}
+
+/// The solid stretches of the column at a place: its tile, and the first and the end in that tile's `lo` and `hi`.
+fn Mesh.column(m: Mesh, x: f32, z: f32) -> (u64, u64, u64) {
+    let .Some(k) = m.tile_at(x, z) else { return (0, 0, 0) }
+    if m.tiles[k].col.len() == 0 { return (0, 0, 0) }
+    let last = (m.how.tile * m.tiles[k].times).to_i32() - 1
+    let cell = m.how.cell / m.tiles[k].times.to_f32()
+    let (hx, hz) = m.home(k)
+    let u = std.num.min(((x - m.grid.ox - hx.to_f32() * m.grid.side) / cell).to_i32(), last)
+    let v = std.num.min(((z - m.grid.oz - hz.to_f32() * m.grid.side) / cell).to_i32(), last)
+    let c = (std.num.max(v, 0) * (last + 1) + std.num.max(u, 0)).to_u64()
+    (k, m.tiles[k].col[c].to_u64(), m.tiles[k].col[c + 1].to_u64())
+}
+/// The top nearest to `y` of what is solid at a place; `y` itself where there is nothing.
+fn Mesh.top(m: Mesh, x: f32, z: f32, y: f32) -> f32 {
+    let (t, from, to) = m.column(x, z)
+    m.tiles[t].top(from, to, y)
+}
+fn Tile.top(t: Tile, from: u64, to: u64, y: f32) -> f32 {
+    let best = FAR
+    let at = y
+    for i in from..to {
+        let h = t.base + t.hi[i].to_f32() / FINE
+        if size(h - y) < best {
+            best = size(h - y)
+            at = h
+        }
+    }
+    at
+}
+/// The height of the ground at a place, near `y`, and smooth over stairs.
+pub fn Mesh.height(m: Mesh, x: f32, z: f32, y: f32) -> f32 {
+    let times = if m.tile_at(x, z) is .Some(k) { m.tiles[k].times } else { 1 }
+    let c = m.how.cell / times.to_f32()
+    let (u, v) = ((x - m.grid.ox) / c - 0.5, (z - m.grid.oz) / c - 0.5)
+    let (i, j) = (u.floor(), v.floor())
+    let (fu, fv) = (u - i, v - j)
+    let mid = m.top(x, z, y)
+    let h: f32 = 0.0
+    for (du, dv, k) in [(0.5f32, 0.5f32, (1.0 - fu) * (1.0 - fv)), (1.5f32, 0.5f32, fu * (1.0 - fv)), (0.5f32, 1.5f32, (1.0 - fu) * fv), (1.5f32, 1.5f32, fu * fv)] {
+        let q = m.top(m.grid.ox + (i + du) * c, m.grid.oz + (j + dv) * c, mid)
+        // A neighbour's height, unless that is another storey or a wall.
+        h += (if size(q - mid) <= m.how.walker.step { q } else { mid }) * k
+    }
+    h
+}
+/// Whether there is nothing solid between two heights at a place.
+fn Mesh.open_between(m: Mesh, x: f32, z: f32, lo: f32, hi: f32) -> bool {
+    let (t, from, to) = m.column(x, z)
+    for i in from..to {
+        if m.tiles[t].base + m.tiles[t].lo[i].to_f32() / FINE < hi && m.tiles[t].base + m.tiles[t].hi[i].to_f32() / FINE > lo { return false }
+    }
+    true
+}
+
+/// How far outside a piece a place is on the map, squared, 0 inside; and the nearest place in it.
+fn Tile.closest(t: Tile, p: Poly, x: f32, z: f32) -> (f32, f32, f32) {
+    let inside = true
+    let best = (FAR, x, z)
+    let n = p.n.to_u64()
+    for k in 0..n {
+        let (a, b) = (t.vert[p.v[k].to_u64()], t.vert[p.v[(k + 1) % n].to_u64()])
+        let (dx, dz) = (b.x - a.x, b.z - a.z)
+        if dz * (x - a.x) - dx * (z - a.z) >= 0.0 { continue }
+        inside = false
+        let s = within(((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+        let (qx, qz) = (a.x + dx * s, a.z + dz * s)
+        let e = (qx - x) * (qx - x) + (qz - z) * (qz - z)
+        if e < best.0 { best = (e, qx, qz) }
+    }
+    if inside { (0.0, x, z) } else { best }
+}
+
+/// The place on the mesh nearest to `p`, looking `reach` metres about on the map and as far up and down, among the kinds of ground
+/// that `f` allows. Height counts double, so that the floor of the right storey wins. `p` is at the feet.
+pub fn Mesh.nearest(m: Mesh, p: phys.Vec3, reach: f32, f: Filter) -> Spot {
+    let best = Spot {}
+    let best_d = reach * reach * 5.0001
+    let r = Grid { pad: 0.0, ..m.grid }.cover(p.x - reach, p.z - reach, p.x + reach, p.z + reach)
+    for z in r.z0..r.z1 { for x in r.x0..r.x1 {
+        let k = m.slot(x, z)
+        for i in 0..m.tiles[k].poly.len() {
+            let q = m.tiles[k].poly[i]
+            if (f.allow >> q.area.to_u32()) & 1 == 0 { continue }
+            let (ex, ez) = (most(most(q.lo.x - p.x, p.x - q.hi.x), 0.0), most(most(q.lo.z - p.z, p.z - q.hi.z), 0.0))
+            let ey = most(most(q.lo.y - 1.0 - p.y, p.y - q.hi.y - 1.0), 0.0)
+            if ex * ex + ez * ez + ey * ey * 4.0 >= best_d || ex > reach || ez > reach { continue }
+            let (d, qx, qz) = m.tiles[k].closest(q, p.x, p.z)
+            if d >= best_d || d > reach * reach { continue }
+            let y = m.top(qx, qz, m.tiles[k].flat_height(q, qx, qz))
+            let e = d + (y - p.y) * (y - p.y) * 4.0
+            if e < best_d && size(y - p.y) <= reach {
+                best_d = e
+                best = Spot { poly: make_ref(k, i), pos: v3(qx, y, qz) }
+            }
+        }
+    } }
+    if best.found() { best.pos.y = m.height(best.pos.x, best.pos.z, best.pos.y) }
+    best
+}
+
+// ---- its bytes, and what it looks like
+
+priv fn put_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(x.to_bits()) }
+priv fn put_v3(mut out: std.bytes.Bytes, p: phys.Vec3) {
+    put_f32(mut out, p.x)
+    put_f32(mut out, p.y)
+    put_f32(mut out, p.z)
+}
+
+/// Every number that a mesh is made of, in one order: two meshes are one if these bytes are. There is nothing yet that reads
+/// them back.
+pub fn Mesh.bytes(m: Mesh, mut out: std.bytes.Bytes) {
+    out.push_str("DUNNAVM1")
+    let k = m.how.walker
+    for x in [k.radius, k.height, k.step, k.slope, k.jump_up, k.jump_far, k.drop, k.hop, k.run, k.gravity, m.how.cell, m.how.error, m.how.min_island, m.grid.ox, m.grid.oz, m.grid.side] { put_f32(mut out, x) }
+    for x in [m.how.tile, m.grid.nx.to_u32(), m.grid.nz.to_u32()] { out.push_u32_le(x) }
+    for i in 0..m.tiles.len() {
+        for x in [m.tiles[i].vert.len(), m.tiles[i].poly.len(), m.tiles[i].col.len(), m.tiles[i].lo.len(), m.joins[i].link.len()] { out.push_u32_le(x.to_u32()) }
+        out.push_u32_le(m.tiles[i].times)
+        put_f32(mut out, m.tiles[i].base)
+        for p in m.tiles[i].vert { put_v3(mut out, p) }
+        for p in m.tiles[i].poly {
+            out.push_u32_le(p.n.to_u32() | p.area.to_u32() << 8 | p.door.to_u32() << 16)
+            for c in 0..6u64 { out.push_u32_le(p.v[c].to_u32() | p.beside[c].to_u32() << 16) }
+            put_v3(mut out, p.mid)
+            put_v3(mut out, p.lo)
+            put_v3(mut out, p.hi)
+        }
+        for c in m.tiles[i].col { out.push_u16_le(c) }
+        for c in m.tiles[i].lo { out.push_u16_le(c) }
+        for c in m.tiles[i].hi { out.push_u16_le(c) }
+        out.push_bytes(m.joins[i].wall)
+        for c in m.joins[i].first { out.push_u32_le(c) }
+        for l in m.joins[i].link {
+            out.push_u32_le(l.to)
+            out.push_u32_le(l.kind.to_u32())
+            for p in [l.a, l.b, l.c, l.d] { put_v3(mut out, p) }
+            put_f32(mut out, l.cost)
+            put_f32(mut out, l.hop)
+        }
+    }
+}
+/// The hash of `bytes`.
+pub fn Mesh.hash(m: Mesh) -> u64 {
+    let out = std.bytes.Bytes.new()
+    m.bytes(mut out)
+    std.hash.xxh64(out.view_of(), 0)
+}
+
+/// Shows `f` every piece: its corners, turning left as seen from above, how many of the six are real, and what kind of ground it is. For who draws it.
+pub fn Mesh.each_piece(m: Mesh, f: |[phys.Vec3; 6], u64, u8| -> ()) {
+    for t in m.tiles { for p in t.poly {
+        let c: [phys.Vec3; 6] = [phys.Vec3 {}; 6]
+        for k in 0..p.n.to_u64() { c[k] = t.vert[p.v[k].to_u64()] }
+        f(c, p.n.to_u64(), p.area)
+    } }
+}
+/// Shows `f` every link that leaves the ground: from where, to where, and its kind.
+pub fn Mesh.each_leap(m: Mesh, f: |phys.Vec3, phys.Vec3, u8| -> ()) {
+    for j in m.joins { for l in j.link { if l.kind != WALK_LINK { f(mix(l.a, l.b, 0.5), mix(l.c, l.d, 0.5), l.kind) } } }
+}
+/// A line of text about it.
+pub fn Mesh.report(m: Mesh) -> str {
+    let (jumps, drops, given, area): (u32, u32, u32, f32) = (0, 0, 0, 0.0)
+    for j in m.joins { for l in j.link { if l.kind == JUMP { jumps += 1 } else if l.kind == DROP { drops += 1 } else if l.kind != WALK_LINK { given += 1 } } }
+    for t in m.tiles { for p in t.poly { for k in 1..p.n.to_u64() - 1 { area += side_of(t.vert[p.v[0].to_u64()], t.vert[p.v[k].to_u64()], t.vert[p.v[k + 1].to_u64()]) * 0.5 } } }
+    "nav: radius ${m.how.walker.radius} m, ${m.grid.nx} x ${m.grid.nz} tiles of ${m.grid.side} m, ${m.pieces()} pieces, ${area.round().to_u64()} m2, ${m.links()} links, $jumps jumps, $drops drops, $given given"
+}

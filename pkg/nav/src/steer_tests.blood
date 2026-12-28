@@ -1,0 +1,160 @@
+/// A walker of `pkg/sim` that follows a way: its own legs, steps, slopes and falls, and the crates in the way.
+namespace nav
+
+/// Which bodies of the gym can be pushed, with the radius of the circle about each.
+priv fn loose_of(built: world.Built) -> Vec<(phys.Body, f32)> {
+    let out: Vec<(phys.Body, f32)> = []
+    for r in built.names.rows() {
+        if r.thing is .Body { body } {
+            if r.name.contains("crate") { out.push((body, 0.43)) } else if r.name.contains("ball") { out.push((body, 0.3)) }
+        }
+    }
+    out
+}
+priv fn feet(k: sim.Walker) -> phys.Vec3 { v3(k.mover.pos.x, k.mover.pos.y - k.mover.half_height - k.mover.radius, k.mover.pos.z) }
+priv fn me_of(k: sim.Walker) -> Me { Me { pos: feet(k), vel: k.mover.vel, radius: k.mover.radius, speed: k.def.speed, on_ground: k.mover.on_ground } }
+/// What a wish is to a walker of `sim`: the same three things that its input phase sets from a stick and a button.
+priv fn heed(mut k: sim.Walker, w: Wish) {
+    k.wish = w.dir
+    k.wish_speed = k.def.speed * w.push
+    k.wants_jump = w.leave == JUMP
+    if w.push > 0.0 { k.facing = w.yaw() }
+}
+
+/// How a walk went.
+@derive(Copy, Show)
+priv struct Walked { there: bool = false, ticks: u32 = 0, metres: f32 = 0.0, asked: u32 = 0, touched: u32 = 0, lowest: f32 = 100.0 }
+
+/// Walks walker `i` of `w` to `goal`, asking for a new way whenever it is lost.
+priv fn walk(mut w: sim.World, i: u64, m: Mesh, goal: phys.Vec3, loose: Vec<(phys.Body, f32)>, most_ticks: u32) -> Walked fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    let s = Search.on(m)
+    let way = Way {}
+    let out = Walked {}
+    let near: Vec<Near> = Vec.with_capacity<Near>(8)
+    let last = feet(w.walkers[i])
+    let pushes: u32 = 0
+    for _ in 0..most_ticks {
+        near.clear()
+        for (b, r) in loose {
+            let p = w.physics.position(b)?
+            near.push(Near { pos: v3(p.x, p.y - 0.3, p.z), vel: w.physics.linear_velocity(b)?, radius: r, share: 1.0 })
+        }
+        let wish = m.steer(mut way, me_of(w.walkers[i]), near, Filter {})
+        if wish.lost {
+            m.path(mut s, feet(w.walkers[i]), goal, Filter {}, mut way)
+            out.asked += 1
+            wish = m.steer(mut way, me_of(w.walkers[i]), near, Filter {})
+        }
+        if wish.there {
+            out.there = true
+            break
+        }
+        sim.step_with(mut w, sim.Record { input: sim.Input {}, edits: [] }) { mut world =>
+            heed(mut world.walkers[i], wish)
+            0
+        }?
+        pushes += w.frame.pushes
+        out.ticks += 1
+        let now = feet(w.walkers[i])
+        out.metres += far(last, now)
+        out.lowest = least(out.lowest, now.y)
+        last = now
+    }
+    out.touched = pushes
+    out
+}
+
+test "a walker of the simulation walks every way of the gym to its end, up the ramp and round the crates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mesh = bake(gym_shapes(world.build("gym")?)?, gym_bake())?
+        let (walks, longer, asked, touched) = (0u32, 0.0f32, 0u32, 0u32)
+        let (search, way) = (Search.on(mesh), Way {})
+        for (from, to) in [(v3(6.0, 0.0, -6.0), v3(-2.2, 1.05, 3.5)), (v3(-2.2, 1.05, 3.5), v3(0.0, 0.0, -6.0)), (v3(6.0, 0.0, -5.0), v3(-5.0, 0.0, 1.0)), (v3(3.0, 0.0, -5.0), v3(3.0, 0.0, 1.0)), (v3(0.0, 0.0, 6.5), v3(0.0, 0.0, 2.5)), (v3(-2.0, 0.0, -6.0), v3(-2.0, 0.0, 0.0)), (v3(-6.0, 0.0, 6.0), v3(6.0, 0.0, 6.0)), (v3(5.0, 0.0, 2.0), v3(-1.0, 0.0, 2.0))] {
+            let built = world.build("gym")?
+            let loose = loose_of(built)
+            let w = built.world
+            w.walkers[0].mover.pos = v3(from.x, from.y + 0.95, from.z)
+            let r = walk(mut w, 0, mesh, to, loose, 1200)?
+            mesh.path(mut search, from, to, Filter {}, mut way)
+            say("${from.x} ${from.z} to ${to.x} ${to.z}: $r of ${way.length} m")
+            assert r.there && flat(feet(w.walkers[0]), to) <= THERE + 0.02
+            walks += 1
+            longer = most(longer, r.metres - way.length)
+            asked = std.num.max(asked, r.asked)
+            touched += r.touched
+        }
+        say("gym walks: $walks, at most $longer m more than the way, asked at most $asked times, pushed something in $touched ticks")
+        // A stack of crates is a circle of a metre to go round.
+        assert longer < 1.3 && touched == 0 && asked <= 3
+    }
+}
+/// A walker on a level of boxes, at rest.
+priv fn stood(at: phys.Vec3, boxes: [(phys.Vec3, phys.Vec3)]) -> (sim.World, Shapes) fails { phys.Refusal, core.PoolFull, core.Stale, sim.GameStopped } {
+    let p = phys.World.new(phys.WorldDef {})?
+    let l = Shapes.new()
+    for (half, middle) in boxes {
+        let b = p.add_body(phys.BodyDef { position: middle })?
+        let _ = p.add_box(b, half, phys.Material {})?
+        l.box(half, middle, phys.Quat {}, WALK)
+    }
+    let w = sim.World.new(move p, 1, 4)
+    let _ = w.add_walker(sim.Walker { mover: phys.Mover { pos: v3(at.x, at.y + 0.9, at.z) } })?
+    for _ in 0..10 { sim.step(mut w, sim.Game.none(), sim.Record { input: sim.Input {}, edits: [] })? }
+    (move w, move l)
+}
+test "a walker jumps a gap and steps off a ledge where its way says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let k = Walker.of(phys.Mover {}, phys.Gait {}).leaping(5.5, 5.0, 2.5)
+        let there = v3(6.0, 0.0, 0.0)
+        // Two metres of nothing between, and it comes with a run.
+        let (w, l) = stood(v3(-6.0, 0.0, 0.0), [(v3(4.0, 2.0, 2.0), v3(-5.0, -2.0, 0.0)), (v3(4.0, 2.0, 2.0), v3(5.0, -2.0, 0.0))])?
+        let m = bake(l, Bake { walker: k })?
+        let r = walk(mut w, 0, m, there, [], 900)?
+        say("a gap: $r, ${m.report()}")
+        assert r.there && r.lowest > -0.1
+        // Down from two metres; and it never comes up again.
+        let (w, l) = stood(v3(-6.0, 0.0, 0.0), [(v3(4.0, 2.0, 2.0), v3(-5.0, -2.0, 0.0)), (v3(5.0, 1.0, 2.0), v3(4.0, -3.0, 0.0))])?
+        let m = bake(l, Bake { walker: k })?
+        let r = walk(mut w, 0, m, v3(6.0, -2.0, 0.0), [], 900)?
+        assert r.there && size(feet(w.walkers[0]).y + 2.0) < 0.05
+        let s = Search.on(m)
+        assert way_of(m, mut s, v3(6.0, -2.0, 0.0), v3(-6.0, 0.0, 0.0), Filter {}).partial
+    }
+}
+test "two walkers of the simulation who meet head on pass, and neither stands" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (w, l) = stood(v3(-6.0, 0.0, 0.0), [(v3(8.0, 0.5, 3.0), v3(0.0, -0.5, 0.0))])?
+        let _ = w.add_walker(sim.Walker { mover: phys.Mover { pos: v3(6.0, 0.95, 0.0) } })?
+        let m = bake(l, gym_bake())?
+        let s = Search.on(m)
+        let (ways, goals) = ([way_of(m, mut s, v3(-6.0, 0.0, 0.0), v3(6.0, 0.0, 0.0), Filter {}), way_of(m, mut s, v3(6.0, 0.0, 0.0), v3(-6.0, 0.0, 0.0), Filter {})], [v3(6.0, 0.0, 0.0), v3(-6.0, 0.0, 0.0)])
+        let (closest, ticks, there) = (FAR, 0u32, 0u32)
+        while there < 2 && ticks < 600 {
+            there = 0
+            let me = [me_of(w.walkers[0]), me_of(w.walkers[1])]
+            let wishes: [Wish; 2] = [Wish {}; 2]
+            for i in 0..2u64 {
+                let o = me[1 - i]
+                wishes[i] = m.steer(mut ways[i], me[i], [Near { pos: o.pos, vel: o.vel }], Filter {})
+                if flat(me[i].pos, goals[i]) < 0.3 { there += 1 }
+            }
+            sim.step_with(mut w, sim.Record { input: sim.Input {}, edits: [] }) { mut world =>
+                for i in 0..2u64 { heed(mut world.walkers[i], wishes[i]) }
+                0
+            }?
+            ticks += 1
+            closest = least(closest, flat(feet(w.walkers[0]), feet(w.walkers[1])))
+        }
+        say("head on: both there after $ticks ticks, never nearer than $closest m")
+        assert there == 2 && ticks < 220 && closest > 0.75
+    }
+}
+test "two walkers head on step aside, to opposite hands" {
+    // From Bones: the sum alone.
+    let l = give_way(1.0, 0.0, 4.0, 0.1, 2.0, 0.0, 0.8, 2.0, 0.5)
+    let (n, _, z) = best_velocity([l], 1, 1.5, 1.0, 0.0, false)
+    assert n == 1 && z < -0.01
+    let k = give_way(-1.0, 0.0, -4.0, -0.1, -2.0, 0.0, 0.8, 2.0, 0.5)
+    let (_, _, w) = best_velocity([k], 1, 1.5, -1.0, 0.0, false)
+    assert close_to(w, -z, 0.0001)
+}

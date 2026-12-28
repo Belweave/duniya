@@ -60,9 +60,13 @@ bits on both):
 **As `pkg/anim` runs it** ([its README](../../pkg/anim/README.md); used in the grey room of
 [`pkg/walk`](../../pkg/walk/README.md)). What the room taught beyond the trial:
 
-- **The game's pace leads, and the data must bend to it.** The room's walker is at 2.6 m/s after 0.15 s and stands after
-  0.20 s; people take three times as long. So a clip is played up to 1.2 times as quick and its strides up to 1.25 times as long,
-  and the root may be 30 cm from the capsule, not 15. Between a wall and the capsule there is less room, and it is told.
+- **The pace is a person's, and the push is what legs can give (D-160).** The room's walker went at 2.6 m/s, which is the pace of a jog, and
+  stood or was round in 0.2 s, which is 2 to 5 g: no clip can be true to that. Now it walks at 1.5 m/s and runs at 4.0. It is pushed no
+  harder than 3 m/s² and 1.5 more for each metre a second it goes: 5 at a walk, 9 at a run. The first push is still in the tick the
+  stick moves. So a start, a stop and a turn right about are all slowed by the one rule. A clip is played up to 1.2 times as quick and its strides
+  up to 1.25 times as long, and the root may be 30 cm from the capsule. Between a wall and the capsule there is less room, and it is told.
+- **A jog as slow as a walk hides among the walks.** The search asks where to be, not how: at 1.5 m/s it took frames of a jog, arms bent, for
+  a walk. The jog has the tag of the runs now, and the take that goes from one to the other is cut where the arms go up and come down.
 - **Heel and ball touch apart**: held by the heel, then the ball, flat when both are down.
 - **A foot that must be let go is lifted and set down**, never drawn over the ground. That alone took an about-turn from 94 cm/s of
   mean slide to 0.3.
@@ -71,29 +75,42 @@ bits on both):
 - **The ground is looked for ahead by distance, less the slope it stands on**; else every slope is taken for a step.
 - **Which clips may be chosen counts for more than the weights.** A style called "rushed" gave every start a crouching lunge; with
   it gone the start was good with no number changed. Runs have a tag of their own, for one who runs or did a moment ago.
-- **One who is sent back needs a clip of that, played out.** Two real takes were found (CMU 143_42 and 141_25). Among the everyday
+- **One who is sent back needs a clip of that, played out, once.** Two real takes were found (CMU 143_42 and 141_25). Among the everyday
   clips the matcher took them for steady walking too, and in a turn it left them half way. So they have tags of their own, the
   room names those for one who is sent back, and the engine plays the clip to its end and widens its turn to end where the figure
-  was sent. The capsule is round and at full speed in 0.23 s, which is about 2 g at a walk and 4.6 g at a run: nobody does that.
-  So the root may lag, by 0.7 m at a walk and 1 m at a run, for half a second.
+  was sent. A take ends where its actor is back at speed: with the braking behind it still in, that was chosen.
+- **What made both feet leave the ground in a turn at a run was the capsule, and then the rules of the feet.** The capsule was round
+  in 0.28 s; it now slows, comes round and goes in 0.57 s, as the actor of the take does. And a foot that is twisted too far turns on its spot, where it was let
+  go; one that stands alone is pulled further before it is let go; one that steps is set down sooner when nothing else carries;
+  one left behind rises on its ball (as in the engine Bones), and only then does the body come down, by 5 cm at most on level ground.
+- **It looks at things** (`src/look.blood`, the way of it from the engine Bones). A place in the world is asked for with the tick; the head
+  goes all the way to it, the neck six tenths, the chest a fifth, within 69° to a side and 34° up or down, and not at what is behind the back.
+  In the room it looks at the gate while the scene opens it, and one who stands looks where the camera looks. It lies between the blend and
+  the feet and moves no leg. Actors work with the head joint bent forward by some 20° against their rest pose: the skeleton says by how
+  much (`nod`), or a level look tips the head back. Head and
+  chest put ahead of the hips in a turn, as Bones has it, were tried in pictures and left out: the clips turn the head first of themselves, and
+  with more of it the head swung past the new way. Aiming, hands and eyes are not built; what they ask for has its place beside `look`.
 
-| Measured in the room, M3 | Stick to first movement of the hips | To the speed, nine tenths | To standing: time, way | Foot slide, mean |
-|---|---|---|---|---|
-| Walk, 2.6 m/s | 0.03 s | 0.23 s | 0.47 s, 0.32 m | 0.2 cm/s |
-| Run, 5.2 m/s | 0.03 s | 0.20 s | 0.38 s, 0.66 m | 0.6 cm/s |
-| Turn of 90°, walk; run | | faces it in 0.37 s; 0.40 s | | 0.2; 1.6 cm/s |
-| Turn of 180°, walk; run | | faces it in 0.50 s; 0.52 s (before its own clips: 0.43; 0.72) | | 0.4; 1.3 cm/s (before: 0.3; 3.8) |
+| Measured in the room, M3 | Stick to first movement: capsule, hips | To the speed, nine tenths: capsule, hips | Capsule to standing | Hips to standing | Root from the capsule: mean, most | Foot slide, mean |
+|---|---|---|---|---|---|---|
+| Walk before, 2.6 m/s | 1 tick, 2 | 0.15 s, 0.23 | 0.20 s, 0.20 m | 0.47 s, 0.37 m | 7 cm, 20 | 0.16 cm/s |
+| Walk now, 1.5 m/s | 1 tick, 4 | 0.27 s, 0.37 | 0.35 s, 0.24 m | 0.42 s, 0.38 m | 4 cm, 11 | 0.07 cm/s |
+| Run before, 5.2 m/s | 1 tick, 2 | 0.15 s, 0.20 | 0.28 s, 0.44 m | 0.38 s, 0.76 m | 10 cm, 30 | 0.63 cm/s |
+| Run now, 4.0 m/s | 1 tick, 4 | 0.42 s, 0.40 | 0.70 s, 1.15 m | 0.83 s, 1.33 m | 7 cm, 20 | 0.07 cm/s |
 
-The turn of 180° begun at eight moments of the stride, on the M3: with only everyday clips to choose from
-("before"), and with its own clips ("now"). Mean, and the worst of the eight, over the second after the
-stick; 60 ticks to a second:
+Turns begun at eight moments of the stride, on the M3 (`python3 pkg/anim/tools/turns.py`). Mean, and the worst of the eight, over the 80
+ticks after the stick; 60 ticks to a second. In a run straight on no foot is down for 12 ticks at a time, and before for 10:
 
-| | Hips within 30° of the new way | Longest time with no foot down | Both feet more than 25 cm behind the hips | Root from the capsule, most | Foot slide |
-|---|---|---|---|---|---|
-| Walk, before | 0.50 s, 0.68 | 13.6 ticks, 19 | 5.4 ticks, 8 | 30 cm | 0.6 cm/s, 1.5 |
-| Walk, now | 0.41 s, 0.45 | 6.5 ticks, 10 | none | 73 cm | 0.4 cm/s, 0.5 |
-| Run, before | 0.56 s, 0.75 | 18.9 ticks, 23 | 7.4 ticks, 13 | 30 cm | 2.2 cm/s, 4.2 |
-| Run, now | 0.43 s, 0.47 | 14.5 ticks, 17 | 5.4 ticks, 6 | 100 cm | 2.5 cm/s, 4.6 |
+| | Longest time with no foot down | Root from the capsule, most | Foot slide |
+|---|---|---|---|
+| Right about at a walk, before | 6.8 ticks, 10 | 65 cm, 73 | 0.3 cm/s, 0.7 |
+| Right about at a walk, now | 2.8 ticks, 6 | 16 cm, 18 | 0.3 cm/s, 1.4 |
+| Right about at a run, before | 15.3 ticks, 19 | 100 cm, 100 | 4.2 cm/s, 16 |
+| Right about at a run, now | 10.1 ticks, 12 | 40 cm, 49 | 0.1 cm/s, 0.3 |
+| A quarter at a walk, before | 5.5 ticks, 9 | 26 cm, 29 | 0.7 cm/s, 2.1 |
+| A quarter at a walk, now | 4.8 ticks, 10 | 13 cm, 19 | 0.4 cm/s, 1.6 |
+| A quarter at a run, before | 17.8 ticks, 20 | 30 cm, 30 | 6.1 cm/s, 16 |
+| A quarter at a run, now | 12.1 ticks, 16 | 21 cm, 28 | 0.0 cm/s, 0.1 |
 
 The slide is of the places that carry a foot, in ticks where they carry it. The figure costs about 30 µs a tick (1,500 ticks, load
 8), against the 0.8 and 0.6 ms of chapter 10 for all characters.
@@ -101,11 +118,11 @@ The slide is of the places that carry a foot, in ticks where they carry it. The 
 | Motion | From | How it looks (judged by an agent on sheets of 8 to 12 frames; no person has watched it with care) |
 |---|---|---|
 | Stand, walk back, walk aside | real clips (100STYLE, CMU) | good; aside the steps are wide |
-| Walk at 2.6 m/s | a real clip of a jog, since that is the pace of a jog | a jog and not a walk |
+| Walk at 1.5 m/s | a real walk (100STYLE), played a little quicker and longer | a person walking: heel first, upright, arms hanging and swinging |
 | Run, its start and its stop | real clips (CMU) | good; the first step dips deep, the forearms are level |
-| Start and stop of a walk | matched out of turning and walking clips | good |
+| Start and stop of a walk | matched out of turning and walking clips | good: it leans, steps off, and ends with a small step that puts the feet together |
 | Turn of 90° | the same, and the feet by procedure | good |
-| Turn of 180° | real clips of a plant and turn (CMU), one for a walk, one for a run | at a walk good: it brakes over the front foot, comes round upright, pushes off; for about a sixth of a second in the middle its feet skim the ground. At a run it plants and brakes well, then both feet are off the ground for a quarter of a second as it comes round: better, **not yet good** |
+| Turn of 180° | real clips of a plant and turn (CMU), one for a walk, one for a run | good at a walk: it brakes over the front foot, comes round upright on both feet and walks off. At a run it sits back over the planted foot, comes round on it and pushes off with a long low first step: a person who turns in earnest |
 | Step up, stairs, slope | a level clip; feet, hips by procedure | good up and down; the trunk does not lean into it |
 | Wade | a level clip, feet lifted higher | passable |
 | Fall, jump, land | a held frame, feet drawn up, hips give way | the running jump good; the standing one stiff, arms hanging |
@@ -216,7 +233,8 @@ must be led in again, or stepped from an earlier tick. Faces and secondary motio
 
 ## 2. AI (D-116)
 
-Not built.
+Built are the ground under it, [`pkg/nav`](../../pkg/nav/README.md) and [`pkg/mind`](../../pkg/mind/README.md) (D-162), and one hunter made of them, which so far
+hunts in a test only. Skills, posts, the coordinator and the companion are design.
 
 ### Structure
 
@@ -231,7 +249,12 @@ In Blood, a skill holds only the right to request behaviours and query perceptio
 holds only the right to command its own character. The separation the sources credit for
 stability becomes a type.
 
+**As built**, a behaviour tree is the inside of one skill: a table over the skill's own actions, asked again from the top in every tick, so that a plan is dropped the moment something above it is
+true. What one character remembers of it is sixteen numbers, and lies in the snapshot. The list of skills above it is still to be made.
+
 ### Perception
+
+*Built: the cone with its one ray, suspicion, hearing and a memory of eight others. Not built: sharing what is known, and head or chest by the situation.*
 
 - **Vision**: a cone wide near and narrow far; one ray, to the chest in stealth and the head in
   combat; a seen-timer that rises while visible. Naughty Dog cut a more complex version because
@@ -239,10 +262,20 @@ stability becomes a type.
 - **Hearing**: logical sound events with radii and occlusion rays, apart from audible sound.
 - **Knowledge**: perception creates a timestamped record shared with the group. Unseen, it stays
   at the last known place. Enemies do not cheat on position.
+- **Suspicion** rises with how clearly somebody is sensed and falls slowly. A mood begins at a higher level than it
+  ends at (alarmed at 1, no longer under 0.45), or it would flicker at the border.
+- **Counts, not time**: a hunter casts at most four rays a tick to see, to those who would be clearest, however many players there are.
 
 ### Space
 
-- A navmesh baked from collision, with a local grid for dynamic blockers.
+- A navmesh baked from collision. *Built.* What moves is not in it: walkers and crates are told to the steering as circles, and gone round as they come. The local grid for dynamic
+  blockers is not built, so a passage that crates shut is walked up to before that is known.
+- **The mesh never changes while a game runs**, so all worlds and threads read one. What opens and shuts is a door, a bit in the world's state.
+- **It says where to go and moves nobody.** Its answer is a wish: a direction and a push, which a walker takes as it takes a stick. So a hunter has the player's
+  legs, steps, slopes and falls, and none that the player has not.
+- **How good its ways are is measured**, against the best on a 10 cm grid that physics fills: in the gym at most 1.06 times the best between places on the mesh, and up to
+  1.76 times for 188 of 5,136 ways that begin or end on the ramp's very edge, where the mesh lets nobody stand (Apple M4, December 2026).
+- **A way back is as long as the way there.** It sounds idle and is the sharpest test of a search: it found the faults in the one we took over.
 - **Posts**: cover posts computed offline, open posts generated around the player.
 - **Post selectors**: pure functions multiplying criteria in 0..1 over a table of posts. They are
   Blood, hot-swapped, and evaluated continuously. This is where utility scoring lives.
@@ -312,9 +345,10 @@ Not built.
 - Side effects come from sequence events, never from playback, so skipping a cinematic leaves the
   world exactly as watching it does.
 
-## 5. Sound (D-117)
+## 5. Sound (D-117, D-157)
 
-Not built.
+Built: the mixer, the judge behind `listen` and the way to a Mac's loudspeaker ([`pkg/sound`](../../pkg/sound/README.md), chapter 16, section 5). They stand on code of our own, ported from Bones, and not on Blood's
+`audio` package as the text below still plans. Not built: everything that ties sound to the world, so logical events, occlusion by the world's rays, barks, music's states, streaming, and `listen` as a command.
 
 - **Two layers.** Logical sound events are simulation: they are what AI hears. Audible sound is
   presentation. Keeping them apart is why sound designers at Naughty Dog could change audio without changing AI.

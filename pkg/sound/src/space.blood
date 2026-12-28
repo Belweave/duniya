@@ -1,0 +1,212 @@
+namespace sound
+
+/// How loudness falls between `near` and `far`.
+@derive(Copy, Eq) pub enum Curve {
+    /// Halves with every doubling of distance, as in open air, and reaches silence at `far`.
+    Real
+    /// A straight line: easy to reason about, good for ambience.
+    Line
+    /// Full loudness until close to `far`.
+    Late
+}
+/// The body a sound comes from, around `Place.pos`.
+@derive(Copy) pub enum Area {
+    Point
+    Sphere { radius: f32 }
+    /// Half sizes along the world axes: a lake, a crowd.
+    Box { half: Vec3 }
+    /// A line from `pos` to `to`: a river, a road.
+    Line { to: Vec3 }
+}
+/// Where a sound is and how it spreads. Metres, metres per second, radians.
+@derive(Copy) pub struct Place {
+    pub pos: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub vel: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Full loudness up to here, silence from `far`.
+    pub near: f32 = 1.5
+    pub far: f32 = 80.0
+    pub curve: Curve = Curve.Real
+    pub area: Area = Area.Point
+    /// A cone: full inside `cone_inner` around `dir`, `cone_gain` outside `cone_outer`. Half angles. `dir` zero is all round.
+    pub dir: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub cone_inner: f32 = 0.5
+    pub cone_outer: f32 = 1.4
+    pub cone_gain: f32 = 0.25
+    /// Amounts, 1 natural: dulling by air, Doppler, how much of it the room returns.
+    pub air: f32 = 1.0
+    pub doppler: f32 = 1.0
+    pub reverb: f32 = 1.0
+}
+/// The ears.
+@derive(Copy) pub struct Listener {
+    pub pos: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub forward: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    pub up: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub vel: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Radius of the head in metres, 0.05..0.15: a mouse and a giant hear the same sound come in differently far apart.
+    pub head: f32 = 0.0875
+}
+
+const SOUND_SPEED: f32 = 343.0
+/// What reaches each ear. `turn` and `up` are the direction the sound comes from, `folds` how much of the outer ear it gets.
+@derive(Copy) struct Ears { turn: f32 = 0.0, up: f32 = 0.0, folds: f32 = 0.0, gl: f32 = 0.0, gr: f32 = 0.0, dl: f32 = 0.0, dr: f32 = 0.0, al: f32 = 1.0, ar: f32 = 1.0, cut: f32 = 20000.0, pitch: f32 = 1.0, send: f32 = 0.0, dist: f32 = 0.0 }
+/// Part of the way from one to the other. The direction is not blended: it is taken from the nearer one.
+fn Ears.toward(a: Ears, b: Ears, k: f32) -> Ears {
+    let near = if k < 0.5 { a } else { b }
+    Ears {
+        gl: a.gl + (b.gl - a.gl) * k, gr: a.gr + (b.gr - a.gr) * k, dl: a.dl + (b.dl - a.dl) * k, dr: a.dr + (b.dr - a.dr) * k, al: a.al + (b.al - a.al) * k, ar: a.ar + (b.ar - a.ar) * k,
+        cut: a.cut + (b.cut - a.cut) * k, pitch: a.pitch + (b.pitch - a.pitch) * k, send: a.send + (b.send - a.send) * k, dist: near.dist, turn: near.turn, up: near.up, folds: near.folds,
+    }
+}
+/// Every part is a number. A sum is one only if all that is added are.
+fn Ears.is_sane(e: Ears) -> bool { (e.turn + e.up + e.folds + e.gl + e.gr + e.dl + e.dr + e.al + e.ar + e.cut + e.pitch + e.send + e.dist).is_finite() }
+
+fn safe(v: Vec3, other: Vec3) -> Vec3 {
+    let l = v.length()
+    if l > 1.0e-5 { v.scale(1.0 / l) } else { other }
+}
+/// The point of the source closest to the listener, and how wide the source is there.
+fn Place.nearest(p: Place, l: Vec3) -> (Vec3, f32) {
+    match p.area {
+        .Point => (p.pos, 0.0)
+        .Sphere { radius } => {
+            let d = l.sub(p.pos)
+            let n = d.length()
+            if n <= radius { (l, radius) } else { (p.pos.add(d.scale(radius / n)), radius) }
+        }
+        .Box { half } => {
+            let d = l.sub(p.pos)
+            let q = Vec3.new(d.x.clamp(-half.x.abs(), half.x.abs()), d.y.clamp(-half.y.abs(), half.y.abs()), d.z.clamp(-half.z.abs(), half.z.abs()))
+            (p.pos.add(q), std.f32.min(half.x.abs(), half.z.abs()))
+        }
+        .Line { to } => {
+            let d = to.sub(p.pos)
+            let t = (l.sub(p.pos).dot(d) / std.f32.max(d.dot(d), 1.0e-6)).clamp(0.0, 1.0)
+            (p.pos.add(d.scale(t)), 1.0)
+        }
+    }
+}
+fn Curve.at(c: Curve, d: f32, near: f32, far: f32) -> f32 {
+    let n = std.f32.max(near, 0.01)
+    let f = std.f32.max(far, n + 0.01)
+    if d <= n { return 1.0 }
+    if d >= f { return 0.0 }
+    let t = (d - n) / (f - n)
+    match c {
+        .Real => {
+            // The inverse law, eased to zero over the last stretch.
+            let u = std.f32.min((1.0 - t) * 3.0, 1.0)
+            n / d * u * u * (3.0 - 2.0 * u)
+        }
+        .Line => 1.0 - t
+        .Late => {
+            let u = 1.0 - t * t * t
+            u * u
+        }
+    }
+}
+/// Head shadow and delay for one ear at angle cosine `c` from the source: Brown and Duda's structural model (1998)
+/// with Woodworth's delay formula.
+fn ear(c: f32, radius: f32) -> (f32, f32) {
+    let th = std.f32.acos(c.clamp(-1.0, 1.0))
+    let alpha = 1.05 + 0.95 * (th * 1.2).cos()
+    let delay = radius / SOUND_SPEED * SR * (if th < 1.5707964 { 1.0 - c } else { 1.0 + th - 1.5707964 })
+    (alpha, std.f32.min(delay, 62.0))
+}
+/// How much of the sound goes in a direction, a unit vector away from the source.
+fn Place.cone(p: Place, way: Vec3) -> f32 {
+    if p.dir.dot(p.dir) <= 1.0e-6 { return 1.0 }
+    let a = std.f32.acos(way.dot(safe(p.dir, way)).clamp(-1.0, 1.0))
+    let t = ((a - p.cone_inner) / std.f32.max(p.cone_outer - p.cone_inner, 0.01)).clamp(0.0, 1.0)
+    1.0 + (p.cone_gain - 1.0) * t * t * (3.0 - 2.0 * t)
+}
+/// `head` 0 pans for loudspeakers, 1 models a head for headphones. `block` is 0 open .. 1 fully occluded.
+fn Place.hear(p: Place, l: Listener, head: f32, block: f32) -> Ears {
+    let fwd = safe(l.forward, Vec3.new(0.0, 0.0, -1.0))
+    let right = safe(fwd.cross(l.up), Vec3.new(1.0, 0.0, 0.0))
+    let up = right.cross(fwd)
+    let (at, wide) = p.nearest(l.pos)
+    let rel = at.sub(l.pos)
+    let dist = rel.length()
+    let dir = safe(rel, fwd)
+    // Inside or beside a wide source the sound comes from everywhere.
+    let spread = if wide > 0.0 { (1.0 - dist / wide).clamp(0.0, 1.0) } else { (1.0 - dist / 0.3).clamp(0.0, 1.0) }
+    let x = dir.dot(right) * (1.0 - spread)
+    let back = std.f32.max(-dir.dot(fwd), 0.0) * (1.0 - spread)
+    let over = dir.dot(up).abs() * 0.3
+    let g = p.curve.at(dist, p.near, p.far)
+    let q = Ears { dist }
+    let cone = if dist > 0.05 { p.cone(dir.scale(-1.0)) } else { 1.0 }
+    let shut = block.clamp(0.0, 1.0)
+    let direct = g * cone * (1.0 - 0.78 * shut)
+    let lean = x * (0.92 - 0.42 * head)
+    q.gl = direct * (0.5 * (1.0 - lean)).sqrt()
+    q.gr = direct * (0.5 * (1.0 + lean)).sqrt()
+    let radius = l.head.clamp(0.05, 0.15)
+    let (al, dl) = ear(-x, radius)
+    let (ar, dr) = ear(x, radius)
+    q.turn = dir.dot(right).atan2(dir.dot(fwd))
+    q.up = std.f32.asin(dir.dot(up).clamp(-1.0, 1.0))
+    q.folds = 1.0 - spread
+    q.al = 1.0 + (al - 1.0) * head
+    q.ar = 1.0 + (ar - 1.0) * head
+    q.dl = dl * head
+    q.dr = dr * head
+    // Air eats the highs, walls eat more, and the outer ear shades what is behind.
+    q.cut = 21000.0 / (1.0 + dist * p.air * 0.022) * (1.0 - 0.5 * back * head) * (1.0 - over * 0.4 * head) * std.f32.exp2(-5.0 * shut) * (0.35 + 0.65 * std.f32.min(cone, 1.0))
+    if p.doppler > 0.0 {
+        // Both speeds along the line between them; never past the sound barrier.
+        let vs = p.vel.dot(dir).clamp(-250.0, 250.0)
+        let vl = l.vel.dot(dir).clamp(-250.0, 250.0)
+        q.pitch = std.f32.exp2(std.f32.log2((SOUND_SPEED + vl) / (SOUND_SPEED + vs)) * p.doppler)
+    }
+    q.send = p.reverb * g.sqrt() * (0.45 + 0.55 * cone) * (1.0 - 0.45 * shut)
+    q
+}
+
+/// A room, for reverb: its size and what it is made of decide how it rings (Sabine and Eyring).
+@derive(Copy) pub struct Room {
+    pub size: Vec3 = Vec3 { x: 8.0, y: 3.0, z: 6.0 }
+    /// What the walls and the ceiling are of, and the floor.
+    pub walls: Surface = Surface.Stone
+    pub floor: Surface = Surface.Wood
+    /// Share of the shell that is open to the sky or to the next room, 0..1.
+    pub open: f32 = 0.0
+    /// Furniture, curtains, people: extra absorption, 0..1.
+    pub soft: f32 = 0.1
+    /// Loudness of the reverb, 1 natural.
+    pub wet: f32 = 1.0
+}
+/// What a wall or a floor is made of, for how it swallows sound.
+@derive(Copy, Eq, Show) pub enum Surface { Stone, Dirt, Grass, Sand, Snow, Mud, Gravel, Asphalt, Wood, Metal, Ice, Water, Plaster }
+/// The share of low and of high frequencies it swallows, 0..1, from published tables, rounded.
+fn Surface.absorbs(s: Surface) -> (f32, f32) {
+    match s {
+        .Stone => (0.02, 0.05), .Dirt => (0.15, 0.6), .Grass => (0.11, 0.7), .Sand => (0.15, 0.7), .Snow => (0.35, 0.9), .Mud => (0.1, 0.5),
+        .Gravel => (0.25, 0.7), .Asphalt => (0.02, 0.06), .Wood => (0.14, 0.1), .Metal => (0.05, 0.04), .Ice => (0.02, 0.05), .Water => (0.01, 0.03),
+        .Plaster => (0.05, 0.1),
+    }
+}
+/// The open air: a trace of ground and trees.
+pub fn Room.outdoors() -> Room { Room { size: Vec3.new(60.0, 25.0, 60.0), walls: .Grass, floor: .Grass, open: 0.75, soft: 0.0, wet: 0.6 } }
+/// The reverb this room makes, and its natural level.
+pub fn Room.reverb(r: Room) -> FxDesc {
+    let (x, y, z) = (std.f32.max(r.size.x, 1.0), std.f32.max(r.size.y, 1.0), std.f32.max(r.size.z, 1.0))
+    let (vol, floor, walls) = (x * y * z, x * z, x * z + 2.0 * (x + z) * y)
+    let area = floor + walls
+    let (wa, fa) = (r.walls.absorbs(), r.floor.absorbs())
+    let lo = ((walls * wa.0 + floor * fa.0) / area + 0.2 * r.soft + r.open).clamp(0.01, 0.97)
+    let hi = ((walls * wa.1 + floor * fa.1) / area + 0.5 * r.soft + r.open).clamp(0.01, 0.97)
+    let t_lo = 0.161 * vol / (-area * std.f32.ln(1.0 - lo))
+    let t_hi = 0.161 * vol / (-area * std.f32.ln(1.0 - hi) + 4.0 * 0.006 * vol)
+    // Small hard rooms ring loudest; the exponent is gentler than physics so halls stay audible.
+    let level = 0.95 * std.f32.exp2(std.f32.log2(area * lo / (1.0 - lo)) * -0.2) * r.wet
+    .Reverb { seconds: t_lo.clamp(0.1, 12.0), high_seconds: t_hi.clamp(0.08, 9.0), size: 4.0 * vol / area, mix: level.clamp(0.0, 1.0) }
+}
+/// A box of space with a room's sound. Inside it is full; over `fade` metres outside it blends away. Smaller zones win.
+@derive(Copy) pub struct ReverbZone { pub pos: Vec3, pub half: Vec3, pub fade: f32 = 2.0, pub room: Room = Room {} }
+fn ReverbZone.weight(z: ReverbZone, p: Vec3) -> f32 {
+    let d = p.sub(z.pos)
+    let o = Vec3.new(std.f32.max(d.x.abs() - z.half.x, 0.0), std.f32.max(d.y.abs() - z.half.y, 0.0), std.f32.max(d.z.abs() - z.half.z, 0.0))
+    (1.0 - o.length() / std.f32.max(z.fade, 0.01)).clamp(0.0, 1.0)
+}

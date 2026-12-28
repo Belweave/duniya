@@ -1,0 +1,219 @@
+/// Shade where things touch: what stands close to a surface on the way to a lamp, a shadow that is sharp beside what throws it and
+/// soft far from it, and the corners that light from all around does not reach.
+///
+/// Ported from Bones (MIT, Copyright (c) 2026 spacemandev): COPIED.md says from where and what was changed, LICENSE-BONES is its
+/// licence. Bones looks into the last frame's depth; here all of it reads this frame's depth and normals, so nothing trails behind.
+namespace gfx
+
+/// The number of looks of each kind, for one dot and one lamp.
+const NEAR_STEPS: u32 = 12
+const WIDE_LOOKS: u32 = 12
+const WIDE_TAPS: u32 = 16
+
+/// For every shader that lights: the dot that is being lit, and the wide shadow. It stands before LIGHT_WGSL.
+const SHADE_WGSL: str = "
+// The dot that is lit, for the grain of what looks around it; and how much of the light from all around reaches it.
+var<private> dot_now: vec2<f32>;
+var<private> open_now: f32 = 1.0;
+
+// Point i of n spread evenly over a disc (Vogel 1979).
+fn spread_over(i: u32, n: f32, turn: f32) -> vec2<f32> {
+    let a = f32(i) * 2.3999632 + turn;
+    return vec2<f32>(cos(a), sin(a)) * sqrt((f32(i) + 0.5) / n);
+}
+
+// How much of a lamp that is `source` metres wide passes what stands in its map: towards points spread over it, where the light
+// passes the depth of whatever stands in the way (Fernando 2005). `narrow` is the answer for a lamp that is a point; it holds where
+// nothing is found, or only what touches the surface, for there the edge is as sharp as the map.
+fn wide_shadow(map: i32, c: vec3<f32>, axis: vec3<f32>, source: f32, p: vec3<f32>, n: vec3<f32>, narrow: f32) -> f32 {
+    let m = g.maps[map];
+    let dots = f32(g.cells.w);
+    let dist = length(p - c);
+    let per = 2.0 / (length(vec3<f32>(m[0].x, m[1].x, m[2].x)) * dots);
+    let start = p + n * (dist * per * 1.5 + 0.004);
+    let at = start - c;
+    let near = (m * vec4<f32>(start, 1.0)).z;
+    let side = normalize(cross(select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.y) > 0.9), axis)) * source;
+    let up = cross(axis, side);
+    let turn = grain(dot_now) * 6.2831853;
+    var sum = 0.0;
+    var hit = 0.0;
+    var found = 0u;
+    // Every dot looks in the same directions, for else neighbours find different things in the way and the shadow gets
+    // stripes. The small turn hides where one look begins to find something.
+    for (var i = 0u; i < WIDE_LOOKS; i++) {
+        let q = spread_over(i, f32(WIDE_LOOKS), turn * 0.04);
+        let way = mix(at, side * q.x + up * q.y, 0.1 + 0.7 * fract(f32(i) * 0.618034));
+        let s = m * vec4<f32>(c + way, 1.0);
+        let uv = vec2<f32>(s.x, -s.y) / max(s.w, 0.0001) * 0.5 + vec2<f32>(0.5);
+        if (s.w <= 0.0 || any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { continue; }
+        let z = textureLoad(shadow_maps, vec2<i32>(uv * dots), map, 0);
+        if (z <= 0.0) { continue; }
+        // Whatever stands there counts as far as the way from the surface through it ends on the lamp.
+        let there = way * (near / (z * s.w));
+        let gone = dot(at - there, at) / dot(at, at);
+        if (dot(there - at, n) < 0.01 * dist * gone + 0.002 || gone < 0.004 || gone > 0.85) { continue; }
+        found += 1u;
+        let o = at + (there - at) / gone;
+        let e = max(abs(dot(o, side)), abs(dot(o, up))) / (source * source);
+        let w = 1.0 - smoothstep(0.5, 1.6, e);
+        sum += gone * w;
+        hit += w;
+    }
+    if (hit < 0.02) { return narrow; }
+    // Deep in a shadow every look finds something, and the rest of them would say no more: a lamp behind a wall costs half.
+    if (narrow <= 0.0 && found == WIDE_LOOKS) { return 0.0; }
+    let part = max(sum / hit, 0.01);
+    var lit = 0.0;
+    for (var i = 0u; i < WIDE_TAPS; i++) {
+        let q = spread_over(i, f32(WIDE_TAPS), turn);
+        let way = mix(at, side * q.x + up * q.y, part);
+        let s = m * vec4<f32>(c + way, 1.0);
+        let uv = vec2<f32>(s.x, -s.y) / max(s.w, 0.0001) * 0.5 + vec2<f32>(0.5);
+        if (s.w <= 0.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { lit += 1.0; continue; }
+        // The surface is a plane: `t` times the way lies on it, and that is how deep it is there.
+        let along = dot(n, way);
+        var t = dot(n, at) / select(along, -0.000001, abs(along) < 0.000001);
+        if (t <= 0.0) { t = 4.0; }
+        let deep = max(s.w * min(t, length(at) / length(way) * 1.6), near * 1.002);
+        lit += textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, map, near / (deep * 0.996));
+    }
+    // One tap that slips through is not light.
+    return mix(narrow, clamp(lit / f32(WIDE_TAPS) * 1.1 - 0.05, 0.0, 1.0), smoothstep(0.03, 0.22, hit / f32(WIDE_LOOKS)));
+}
+"
+
+/// For the lighting pass, which has the depth of every dot: a march from a surface towards a lamp over the picture itself.
+const NEAR_WGSL: str = "
+// Light left after what stands close to a surface on the way to a lamp, 0 to 1: `reach` metres towards `l`.
+fn near_shade(p: vec3<f32>, n: vec3<f32>, l: vec3<f32>, reach: f32) -> f32 {
+    if (dot(n, l) <= 0.0) { return 1.0; }
+    let start = (g.view * vec4<f32>(p, 1.0)).xyz;
+    let out = (g.view * vec4<f32>(n, 0.0)).xyz;
+    let way = (g.view * vec4<f32>(l, 0.0)).xyz;
+    let lift = 0.0015 * -start.z + 0.002;
+    let turn = grain(dot_now);
+    var left = 1.0;
+    for (var i = 0u; i < NEAR_STEPS; i++) {
+        let t = (f32(i) + 0.2 + 0.8 * turn) / f32(NEAR_STEPS);
+        let q = start + out * lift + way * (t * reach);
+        if (-q.z <= g.lens.z) { return left; }
+        let c = vec2<f32>(q.x * g.lens.x, q.y * g.lens.y) / -q.z + g.jitter.xy;
+        if (max(abs(c.x), abs(c.y)) >= 1.0) { return left; }
+        let px = floor((c * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * g.inner.xy);
+        let z = ahead_of(textureLoad(kept_depth, vec2<i32>(px), 0));
+        let gap = -q.z - z;
+        // A picture has only the near side of things. How thick one is taken to be is how far the way goes in three looks: enough for
+        // what the way runs into, and no more, for a surface just behind the rim of a thing is not in its shade.
+        let thick = reach * 0.25 + 0.004 * z;
+        if (gap <= 0.0 || gap > thick) { continue; }
+        // What was met must stand out of the surface's own plane: a floor seen flat is no shade on itself.
+        // The further along, the more it must: the normal that was kept leans with the surface's own small unevenness.
+        // Each measure is a slope and no step, for the grain would leave a step ragged.
+        let least = lift * 2.0 + 0.12 * t * reach;
+        let out_of = smoothstep(least, least * 1.6, dot(view_at(px + vec2<f32>(0.5), z) - start, out));
+        left = min(left, 1.0 - out_of * (1.0 - smoothstep(0.6, 1.0, gap / thick)) * (1.0 - smoothstep(0.5, 1.0, t)));
+    }
+    return left;
+}
+"
+/// For the shaders that light what is not in the depth picture.
+const NO_NEAR_WGSL: str = "
+fn near_shade(p: vec3<f32>, n: vec3<f32>, l: vec3<f32>, reach: f32) -> f32 { return 1.0; }
+"
+
+/// Ambient occlusion by horizons (Jimenez and others 2016), at half the picture's size. Writes the open part and the metres ahead.
+const OCCLUDE_WGSL: str = "
+@group(1) @binding(0) var kept_depth: texture_depth_2d;
+@group(1) @binding(1) var kept_normal: texture_2d<f32>;
+
+fn place_at(px: vec2<f32>) -> vec3<f32> {
+    let at = clamp(floor(px), vec2<f32>(0.0), g.inner.xy - vec2<f32>(1.0));
+    return view_at(at + vec2<f32>(0.5), ahead_of(textureLoad(kept_depth, vec2<i32>(at), 0)));
+}
+
+@fragment
+fn fs_occlude(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = min(floor(pos.xy) * 2.0, g.inner.xy - vec2<f32>(1.0));
+    let depth = textureLoad(kept_depth, vec2<i32>(at), 0);
+    if (depth <= 0.0) { return vec4<f32>(1.0, 60000.0, 0.0, 0.0); }
+    let p = view_at(at + vec2<f32>(0.5), ahead_of(depth));
+    let n = normalize((g.view * vec4<f32>(textureLoad(kept_normal, vec2<i32>(at), 0).xyz * 2.0 - vec3<f32>(1.0), 0.0)).xyz);
+    let v = normalize(-p);
+    let within = g.jitter.w;
+    let reach = min(within * g.lens.y / (2.0 * -p.z), 0.15) * g.inner.y;
+    let turn = grain(pos.xy);
+    let first = fract(grain(pos.yx + vec2<f32>(37.0)) + 0.5);
+    var open = 0.0;
+    for (var s = 0; s < 2; s++) {
+        let a = (f32(s) + turn) * 1.5707963;
+        let dir = vec3<f32>(cos(a), sin(a), 0.0);
+        let step = vec2<f32>(dir.x, -dir.y);
+        let across = normalize(cross(dir, v));
+        let flat_n = n - across * dot(n, across);
+        let len = max(length(flat_n), 0.0001);
+        let turned = sign(dot(dir - v * dot(dir, v), flat_n)) * acos(clamp(dot(flat_n, v) / len, -1.0, 1.0));
+        var h = vec2<f32>(cos(turned - 1.5707963), cos(turned + 1.5707963));
+        for (var side = 0; side < 2; side++) {
+            let sg = select(-1.0, 1.0, side == 1);
+            for (var k = 0; k < 4; k++) {
+                let e = (f32(k) + first) / 4.0;
+                let q = place_at(at + step * sg * (e * e * reach + 1.5)) - p;
+                let far = length(q);
+                let c = dot(q / max(far, 0.00001), v);
+                h[side] = max(h[side], mix(h[side], c - 0.02, clamp(1.2 - 1.2 * far / within, 0.0, 1.0)));
+            }
+        }
+        // Horizon angles on both sides, measured from the view and kept within the half space of the normal.
+        let h0 = turned + max(-acos(clamp(h.x, -1.0, 1.0)) - turned, -1.5707963);
+        let h1 = turned + min(acos(clamp(h.y, -1.0, 1.0)) - turned, 1.5707963);
+        open += len * 0.25 * ((cos(turned) + 2.0 * h0 * sin(turned) - cos(2.0 * h0 - turned)) + (cos(turned) + 2.0 * h1 * sin(turned) - cos(2.0 * h1 - turned)));
+    }
+    return vec4<f32>(clamp(open * 0.5, 0.0, 1.0), -p.z, 0.0, 0.0);
+}
+"
+
+/// Evens out what few looks leave ragged, over 5 by 5 dots that lie as far ahead.
+const SOFTEN_WGSL: str = "
+@group(1) @binding(0) var ragged: texture_2d<f32>;
+
+@fragment
+fn fs_soften(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(pos.xy);
+    let last = vec2<i32>(textureDimensions(ragged)) - vec2<i32>(1);
+    let a = textureLoad(ragged, c, 0).xy;
+    var s = 0.0;
+    var t = 0.0;
+    for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {
+        let b = textureLoad(ragged, clamp(c + vec2<i32>(x, y), vec2<i32>(0), last), 0).xy;
+        let w = clamp(1.0 - abs(b.y - a.y) / (0.03 * a.y + 0.02), 0.0, 1.0) + 0.0001;
+        s += b.x * w;
+        t += w;
+    } }
+    return vec4<f32>(s / t, a.y, 0.0, 0.0);
+}
+"
+
+/// How much of the light from all around reaches a dot, from the four of the half picture about it that lie as far ahead.
+const OPEN_WGSL: str = "
+@group(1) @binding(4) var open_near: texture_2d<f32>;
+
+fn open_at(px: vec2<f32>, ahead: f32) -> f32 {
+    if (!on(PART_OCCLUSION)) { return 1.0; }
+    let q = (px - vec2<f32>(0.5)) * 0.5;
+    let b = vec2<i32>(floor(q));
+    let f = fract(q);
+    let last = vec2<i32>(textureDimensions(open_near)) - vec2<i32>(1);
+    var s = 0.0;
+    var t = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let a = textureLoad(open_near, clamp(b + o, vec2<i32>(0), last), 0).xy;
+        let e = mix(vec2<f32>(1.0) - f, f, vec2<f32>(o));
+        let w = (e.x * e.y + 0.001) * clamp(2.0 - abs(a.y - ahead) / (0.02 * ahead + 0.03), 0.0, 1.0);
+        s += a.x * w;
+        t += w;
+    }
+    return select(1.0, s / max(t, 0.000001), t > 0.0001);
+}
+"

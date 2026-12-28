@@ -2,7 +2,7 @@
 # The grey room as an app that needs nothing of ours: makes out/Grey Room.app and proves it with no window and no sound.
 #
 #   ship.sh            makes it; plays five tours' tapes in it, in a sandbox, to the development build's hashes and one picture;
-#                      goes through the window's frames without one and lets the development build play the session that was kept
+#                      goes through the window's frames without one, draws the window's first picture off screen, and lets the development build play the session that was kept
 #   ship.sh --plants   the same, then faults that must be caught: a pack that lies outside the bundle, a game half with one other
 #                      number, and those of pkg/ship/tools/plant.py on the finished bundle
 #   ship.sh --start    times cold and warm starts of the bundle that is there (hold the machine quiet: tools/quiet.sh run)
@@ -33,13 +33,18 @@ tours="tour pool stairs low corner"
 walk tour script=pkg/walk/tapes/tour.pad name=ship-tour || red="$red development-tour"
 for t in pool stairs low corner; do walk $t "script=pkg/walk/tapes/$t.pad" "name=ship-$t" & done; wait
 # The pictures are of the tape: a script's look is rounded only on its way to the tape.
-walk drawn "play=$out/ship-tour.tape" name=ship-tour shots=60,268 || red="$red development-pictures"
+walk drawn "play=$out/ship-tour.tape" name=ship-tour frame=small shots=60,268 || red="$red development-pictures"
 tapes=""; for t in $tours; do [ -f "$out/ship-$t.tape" ] || red="$red development-$t"; tapes="$tapes $out/ship-$t.tape"; done
 [ -z "$red" ] || { echo "RED:$red"; exit 1; }
 
 python3 pkg/ship/tools/ship.py $json || { echo "RED: not shipped"; exit 1; }
 # shellcheck disable=SC2086  # the checkout's path has no space, or walk.sh would not work either
 python3 pkg/ship/tools/alone.py "$app" $tapes --pictures "60,268=$out" --pad pkg/walk/tapes/round.pad || red="$red alone"
+# What its window shows first, drawn by the app itself through the deferred frame, off screen.
+rm -rf "$proof/home-first"; mkdir -p "$proof/home-first"
+env -i HOME="$proof/home-first" PATH=/usr/bin:/bin "$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")" first > "$out/ship-first.txt" 2>&1
+grep '^picture first.png' "$out/ship-first.txt" || tail -2 "$out/ship-first.txt"
+grep -q '^picture first.png frame=deferred .*kept=true' "$out/ship-first.txt" || red="$red first-picture"
 walk back "play=$proof/session.tape" name=ship-back || red="$red session-played-by-the-development-build"
 grep -E '^(NOTE|DIFFERS|figure ticks|replay)' "$out/ship-back.txt" | sed 's/^/the kept session, played by the development build: /'
 grep -q '^replay ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" && grep -q '^figure ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" || red="$red session-differs"
@@ -53,7 +58,7 @@ if [ "${1:-}" = --plants ]; then
     must 1 needs-a-file-outside python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$one"
     must 0 the-same-with-the-sandbox-off python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$one" --open
     rm -rf "$planted"; mkdir -p "$planted/half"; cp pkg/walk/game/src/*.blood "$planted/half/"
-    sed 's/^pub const WALK: f32 = 2.6/pub const WALK: f32 = 2.7/' pkg/walk/game/src/game.blood > "$planted/half/game.blood"
+    sed 's/^pub const WALK: f32 = 1.5/pub const WALK: f32 = 1.6/' pkg/walk/game/src/game.blood > "$planted/half/game.blood"
     cmp -s pkg/walk/game/src/game.blood "$planted/half/game.blood" && red="$red the-number-was-not-planted"
     must 0 another-half-is-shipped python3 pkg/ship/tools/ship.py $json --half "$planted/half" --out "$planted"
     must 1 another-half-plays-otherwise python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$one"

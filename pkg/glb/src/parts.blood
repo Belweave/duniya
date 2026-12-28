@@ -1,0 +1,298 @@
+namespace glb
+
+/// The meshes that one glTF mesh became: from `first` on, `count` of them.
+@derive(Copy) priv struct Prims { first: u64, count: u64 }
+priv const NO_MATERIAL: u32 = 0xFFFFFFFF
+
+priv fn read_meshes(mut r: Reader, mut m: Model) -> Vec<Prims> fails { Refusal } {
+    let n = count(r.root, "meshes")
+    charge(mut r, n * 32, At {})?
+    let out: Vec<Prims> = Vec.with_capacity(n)
+    let plain: Option<u32> = .None
+    for i in 0..n {
+        let first = m.meshes.len()
+        let name = if item(r.root, "meshes", i) is .Some(j) { text(j, "name") } else { "" }
+        if name.is_empty() { name = "mesh $i" }
+        let parts = if item(r.root, "meshes", i) is .Some(j) { count(j, "primitives") } else { 0 }
+        for k in 0..parts {
+            let at = At { list: .Meshes, i, sub: k }
+            // The name goes into each part.
+            charge(mut r, MESH_BYTES + name.len(), at)?
+            let .Some(g) = primitive(mut r, i, k, at)? else { continue }
+            g.name = name.clone()
+            if g.material == NO_MATERIAL {
+                if plain is .None {
+                    m.materials.push(Material {})
+                    m.material_names.push("")
+                    plain = .Some((m.materials.len() - 1).to_u32())
+                }
+                g.material = plain ?? 0
+            }
+            m.meshes.push(g)
+        }
+        out.push(Prims { first, count: m.meshes.len() - first })
+    }
+    out
+}
+/// A `Mesh` without its lists, with room for a list of them that grows by doubling.
+priv const MESH_BYTES: u64 = 1536
+
+/// What the JSON says of one part, taken out before any number is read.
+priv struct Shape {
+    mode: u64, material: Option<u64>, indices: Option<u64>, pos: Option<u64>, nrm: Option<u64>, tan: Option<u64>
+    color: Option<u64>, color_width: u64, uv: Option<u64>, uv2: Option<u64>, uv_from: Uv, uv2_from: Uv
+    joints: Vec<u64>, weights: Vec<u64>, targets: u64, names: bool, odd: Vec<str>
+    low: Option<Vec<f32>>, high: Option<Vec<f32>>
+}
+priv fn attribute(p: std.json.Value, name: str, at: At) -> Option<u64> fails { Refusal } {
+    let .Some(a) = p.get_view("attributes") else { return .None }
+    index(a, name, at)?
+}
+priv fn shape(r: Reader, at: At) -> Shape fails { Refusal } {
+    let .Some(j) = item(r.root, "meshes", at.i) else { fail no("missing", path_of(at), "it is not there", AGAIN) }
+    let .Some(p) = item(j, "primitives", at.sub) else { fail no("missing", path_of(at), "it is not there", AGAIN) }
+    let material = index(p, "material", at)?
+    if material is .Some(k) && k >= r.plans.len() { fail no("missing", under(at, "material"), "it names material $k, which is not there", AGAIN) }
+    let plan = if material is .Some(k) { r.plans[k] } else { Plan {} }
+    let s = Shape {
+        mode: uint(p, "mode", 4, at)?, material, indices: index(p, "indices", at)?, pos: attribute(p, "POSITION", at)?, nrm: attribute(p, "NORMAL", at)?, tan: attribute(p, "TANGENT", at)?
+        color: attribute(p, "COLOR_0", at)?, color_width: 4, uv: attribute(p, "TEXCOORD_${plan.first.set}", at)?, uv2: .None, uv_from: plan.first, uv2_from: Uv { set: 1 }
+        joints: [], weights: [], targets: count(p, "targets"), names: false, odd: [], low: .None, high: .None
+    }
+    // The second list is the one a picture asks for; when none does, a second set of the file is kept as it is, for light maps and the like.
+    let second_set = if plan.ways == 2 { plan.second.set } else if plan.first.set == 0 { 1u64 } else { 0u64 }
+    s.uv2_from = if plan.ways == 2 { plan.second } else { Uv { set: second_set } }
+    s.uv2 = attribute(p, "TEXCOORD_$second_set", at)?
+    if plan.ways > 0 && s.uv is .None { s.odd.push("its material has pictures that lie by TEXCOORD_${plan.first.set}, which it does not have") }
+    if plan.ways > 1 && s.uv2 is .None { s.odd.push("its material has pictures that lie by TEXCOORD_$second_set, which it does not have") }
+    if s.tan is .Some(_) && s.nrm is .Some(_) && (plan.normal.b != 0.0 || plan.normal.c != 0.0 || plan.normal.a < 0.0 || plan.normal.d < 0.0) { s.odd.push("its normal map is turned or mirrored on the surface, and its tangents may not follow") }
+    if s.color is .Some(c) && item(r.root, "accessors", c) is .Some(a) { s.color_width = type_width(text(a, "type")) }
+    if s.color_width != 3 && s.color_width != 4 { fail no("does_not_fit", under(at, "attributes/COLOR_0"), "a colour has 3 or 4 numbers", AGAIN) }
+    let sets: u64 = 0
+    for set in 0..4u64 {
+        let (a, b) = (attribute(p, "JOINTS_$set", at)?, attribute(p, "WEIGHTS_$set", at)?)
+        if a is .Some(x) && b is .Some(y) { s.joints.push(x); s.weights.push(y); sets = set + 1 } else if a is .Some(_) || b is .Some(_) { s.odd.push("JOINTS_$set and WEIGHTS_$set come only together; the one that is there was left out") }
+    }
+    if s.joints.len() > 1 { s.odd.push("its vertices hang on up to ${s.joints.len() * 4} joints each; the four strongest are kept") }
+    if p.get_view("attributes") is .Some(a) && a is std.json.Value.Object { keys, .. } {
+        for q in 0..keys.len() {
+            let k = keys[q].clone()
+            if k is "POSITION" | "NORMAL" | "TANGENT" | "COLOR_0" { continue }
+            if k == "TEXCOORD_${s.uv_from.set}" || k == "TEXCOORD_${s.uv2_from.set}" || k is "JOINTS_0" | "JOINTS_1" | "JOINTS_2" | "JOINTS_3" | "WEIGHTS_0" | "WEIGHTS_1" | "WEIGHTS_2" | "WEIGHTS_3" { continue }
+            if s.odd.len() < 32 { s.odd.push("its attribute ${short(k)} is not read") }
+        }
+    }
+    let other = false
+    for t in 0..s.targets {
+        if item(p, "targets", t) is .Some(q) && q is std.json.Value.Object { keys, .. } { for q in 0..keys.len() { if keys[q] != "POSITION" && keys[q] != "NORMAL" { other = true } } }
+    }
+    if other { s.odd.push("its morphs move more than points and normals; the rest is not read") }
+    s.names = j.get_view("extras") is .Some(x) && x.get_view("targetNames") is .Some(l) && l.len() == s.targets
+    if s.pos is .Some(c) && item(r.root, "accessors", c) is .Some(a) && a.get_view("min") is .Some(_) && a.get_view("max") is .Some(_) {
+        let by = at_of(.Accessors, c)
+        s.low = .Some(numbers(a, "min", [0.0, 0.0, 0.0], by)?)
+        s.high = .Some(numbers(a, "max", [0.0, 0.0, 0.0], by)?)
+    }
+    s
+}
+
+/// `width` floats for each of `n` vertices.
+priv fn per_vertex(mut r: Reader, a: u64, width: u64, n: u64, what: str, at: At) -> Vec<f32> fails { Refusal } {
+    let v = floats(mut r, a, width, at)?
+    if v.len() != n * width { fail no("does_not_fit", under(at, "attributes/$what"), "it has ${v.len() / width} entries for $n vertices", AGAIN) }
+    v
+}
+/// Puts `good` in the place of whatever is no finite number, and says so.
+priv fn mend(mut r: Reader, mut v: Vec<f32>, good: f32, what: str, at: At) {
+    let bad: u64 = 0
+    for f in mut v { if !f.is_finite() { f = good; bad += 1 } }
+    if bad > 0 { warn(mut r, path_of(at), "$bad numbers of its $what are not finite; each is now $good") }
+}
+priv fn placed(mut v: Vec<f32>, u: Uv) {
+    if u.a == 1.0 && u.b == 0.0 && u.c == 0.0 && u.d == 1.0 && u.e == 0.0 && u.f == 0.0 { return }
+    for i in 0..v.len() / 2 {
+        let (x, y) = (v[i * 2], v[i * 2 + 1])
+        v[i * 2] = u.a * x + u.b * y + u.e
+        v[i * 2 + 1] = u.c * x + u.d * y + u.f
+    }
+}
+
+priv fn primitive(mut r: Reader, mesh: u64, prim: u64, at: At) -> Option<Mesh> fails { Refusal } {
+    let s = shape(r, at)?
+    let .Some(pos) = s.pos else { warn(mut r, path_of(at), "it has no positions; it was left out"); return .None }
+    if s.mode < 4 { warn(mut r, path_of(at), "it is made of points or lines; only triangles are read"); return .None }
+    if s.mode > 6 { fail no("bad_value", under(at, "mode"), "it is ${s.mode}, and must be 0 to 6", AGAIN) }
+    for o in s.odd { warn(mut r, path_of(at), o) }
+    let g = Mesh { material: if s.material is .Some(k) { k.to_u32() } else { NO_MATERIAL } }
+    g.pos = floats(mut r, pos, 3, at)?
+    let n = g.pos.len() / 3
+    for f in g.pos { if !f.is_finite() { fail no("bad_value", under(at, "attributes/POSITION"), "a position is not a finite number", AGAIN) } }
+    if n > 0 && s.low is .Some(lo) && s.high is .Some(hi) { check_bounds(mut r, g, pos, lo, hi, at)? }
+    if s.nrm is .Some(a) {
+        g.nrm = per_vertex(mut r, a, 3, n, "NORMAL", at)?
+        mend(mut r, mut g.nrm, 0.0, "normals", at)
+    }
+    if s.tan is .Some(a) {
+        if s.nrm is .Some(_) {
+            g.tan = per_vertex(mut r, a, 4, n, "TANGENT", at)?
+            mend(mut r, mut g.tan, 0.0, "tangents", at)
+        } else { warn(mut r, path_of(at), "it has tangents and no normals; the tangents were left out") }
+    }
+    if s.uv is .Some(a) {
+        g.uv = per_vertex(mut r, a, 2, n, "TEXCOORD_${s.uv_from.set}", at)?
+        placed(mut g.uv, s.uv_from)
+        mend(mut r, mut g.uv, 0.0, "texture coordinates", at)
+    }
+    if s.uv2 is .Some(a) {
+        g.uv2 = per_vertex(mut r, a, 2, n, "TEXCOORD_${s.uv2_from.set}", at)?
+        placed(mut g.uv2, s.uv2_from)
+        mend(mut r, mut g.uv2, 0.0, "second texture coordinates", at)
+    }
+    if s.color is .Some(a) {
+        let c = per_vertex(mut r, a, s.color_width, n, "COLOR_0", at)?
+        if s.color_width == 4 { g.color = c } else {
+            charge(mut r, n * 16, at)?
+            g.color = Vec.filled(n * 4, 1.0f32)
+            for i in 0..n { for k in 0..3u64 { g.color[i * 4 + k] = c[i * 3 + k] } }
+        }
+        mend(mut r, mut g.color, 1.0, "colours", at)
+    }
+    influences(mut r, mut g, s, n, at)?
+    read_morphs(mut r, mut g, s, n, at)?
+    let raw: Vec<u32> = []
+    if s.indices is .Some(a) { raw = uints(mut r, a, 1, at)? } else {
+        charge(mut r, n * 4, at)?
+        raw = Vec.filled(n, 0u32)
+        for i in 0..n { raw[i] = i.to_u32() }
+    }
+    for i in raw { if i.to_u64() >= n { fail no("past_end", under(at, "indices"), "a corner names vertex $i of $n", AGAIN) } }
+    if s.mode == 4 && raw.len() % 3 != 0 { warn(mut r, path_of(at), "its corners make no whole number of triangles; the last ${raw.len() % 3} were left out") }
+    if s.mode > 4 { charge(mut r, raw.len() * 12, at)? }
+    g.idx = triangles(move raw, s.mode)
+    if g.idx.len() == 0 { warn(mut r, path_of(at), "it has no triangle; it was left out"); return .None }
+    if g.nrm.len() == 0 {
+        let each: u64 = 28 + (if g.uv.len() > 0 { 8 } else { 0 }) + (if g.uv2.len() > 0 { 8 } else { 0 }) + (if g.color.len() > 0 { 16 } else { 0 }) + (if g.joints.len() > 0 { 32 } else { 0 }) + g.morphs.len() * 24
+        charge(mut r, g.idx.len() * each, at)?
+        g = faceted(move g)
+    }
+    .Some(g)
+}
+/// The file says how far its positions reach. When that is not so, one of the two was changed and the other forgotten.
+priv fn check_bounds(mut r: Reader, g: Mesh, pos: u64, lo: [f32], hi: [f32], at: At) fails { Refusal } {
+    let a = accessor(r, pos)?
+    let b = g.bounds()
+    let slack = b.max.sub(b.min).length() * 0.0001 + 0.000001
+    let (l, h) = ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
+    for c in 0..3u64 {
+        let (p, q) = if a.norm { (normalised(lo[c], a.comp), normalised(hi[c], a.comp)) } else { (lo[c], hi[c]) }
+        if (p - l[c]).abs() > slack || (q - h[c]).abs() > slack {
+            warn(mut r, path_of(at_of(.Accessors, pos)), "it says its ${["x", "y", "z"][c]} goes from $p to $q, and it goes from ${l[c]} to ${h[c]}")
+            return
+        }
+    }
+}
+priv fn read_morphs(mut r: Reader, mut g: Mesh, s: Shape, n: u64, at: At) fails { Refusal } {
+    for t in 0..s.targets {
+        charge(mut r, 256, at)?
+        let (pos, nrm, name, weight): (Option<u64>, Option<u64>, str, f32) = (.None, .None, "", 0.0)
+        if item(r.root, "meshes", at.i) is .Some(j) {
+            if item(j, "primitives", at.sub) is .Some(p) && item(p, "targets", t) is .Some(q) { pos = index(q, "POSITION", at)?; nrm = index(q, "NORMAL", at)? }
+            if s.names && j.get_view("extras") is .Some(x) && item(x, "targetNames", t) is .Some(q) && q.as_str_view() is .Some(v) { name = v.to_owned() }
+            if item(j, "weights", t) is .Some(q) { weight = (q.as_f64() ?? 0.0).to_f32() }
+        }
+        if !weight.is_finite() { fail no("bad_value", "${path_of(at_of(.Meshes, at.i))}/weights/$t", "it must be a number that a float holds", AGAIN) }
+        charge(mut r, name.len(), at)?
+        let q = Morph { name, weight }
+        if pos is .Some(a) { q.pos = per_vertex(mut r, a, 3, n, "morph $t", at)? } else {
+            charge(mut r, n * 12, at)?
+            q.pos = Vec.filled(n * 3, 0.0f32)
+        }
+        if nrm is .Some(a) { q.nrm = per_vertex(mut r, a, 3, n, "morph $t", at)? }
+        mend(mut r, mut q.pos, 0.0, "morphs", at)
+        mend(mut r, mut q.nrm, 0.0, "morphs", at)
+        g.morphs.push(q)
+    }
+}
+/// Keeps the four strongest joints of each vertex, their weights adding up to one.
+priv fn influences(mut r: Reader, mut g: Mesh, s: Shape, n: u64, at: At) fails { Refusal } {
+    if s.joints.len() == 0 { return }
+    let (js, ws): (Vec<Vec<u32>>, Vec<Vec<f32>>) = ([], [])
+    for k in 0..s.joints.len() {
+        js.push(uints(mut r, s.joints[k], 4, at)?)
+        ws.push(per_vertex(mut r, s.weights[k], 4, n, "WEIGHTS_$k", at)?)
+        if js[k].len() != n * 4 { fail no("does_not_fit", under(at, "attributes/JOINTS_$k"), "it has ${js[k].len() / 4} entries for $n vertices", AGAIN) }
+    }
+    charge(mut r, n * 32, at)?
+    g.joints = Vec.filled(n * 4, 0u32)
+    g.weights = Vec.filled(n * 4, 0.0f32)
+    let none: u64 = 0
+    for v in 0..n {
+        let sum: f32 = 0.0
+        for slot in 0..4u64 {
+            // The strongest that is not taken yet: there are 16 at most, so looking through them is quickest.
+            let (best, bk, bc): (f32, u64, u64) = (0.0, 0, 0)
+            for k in 0..ws.len() { for c in 0..4u64 {
+                let w = ws[k][v * 4 + c]
+                if w > best && w.is_finite() { best = w; bk = k; bc = c }
+            } }
+            if best <= 0.0 { break }
+            g.joints[v * 4 + slot] = js[bk][v * 4 + bc]
+            g.weights[v * 4 + slot] = best
+            ws[bk][v * 4 + bc] = 0.0
+            sum += best
+        }
+        if sum > 0.0 && sum.is_finite() { for c in 0..4u64 { g.weights[v * 4 + c] /= sum } } else {
+            for c in 0..4u64 { g.weights[v * 4 + c] = if c == 0 { 1.0 } else { 0.0 } }
+            none += 1
+        }
+    }
+    if none > 0 { warn(mut r, path_of(at), "$none of its vertices hang on no joint; each now hangs on one") }
+}
+/// Triangles, strips and fans as plain triangles.
+priv fn triangles(move raw: Vec<u32>, mode: u64) -> Vec<u32> {
+    if mode == 4 {
+        raw.truncate(raw.len() / 3 * 3)
+        return raw
+    }
+    if raw.len() < 3 { return [] }
+    let out: Vec<u32> = Vec.with_capacity((raw.len() - 2) * 3)
+    for i in 0..raw.len() - 2 {
+        let (a, b, c) = if mode == 6 { (raw[0], raw[i + 1], raw[i + 2]) } else if i % 2 == 0 { (raw[i], raw[i + 1], raw[i + 2]) } else { (raw[i + 1], raw[i], raw[i + 2]) }
+        if a == b || b == c || a == c { continue }
+        for k in [a, b, c] { out.push(k) }
+    }
+    out
+}
+/// Gives every triangle three vertices of its own and a flat normal, as glTF asks when a file has no normals.
+priv fn faceted(move g: Mesh) -> Mesh {
+    let out = Mesh { material: g.material, flat: true }
+    out.pos = pick(g.pos, g.idx, 3)
+    out.uv = pick(g.uv, g.idx, 2)
+    out.uv2 = pick(g.uv2, g.idx, 2)
+    out.color = pick(g.color, g.idx, 4)
+    out.weights = pick(g.weights, g.idx, 4)
+    if g.joints.len() > 0 {
+        out.joints = Vec.filled(g.idx.len() * 4, 0u32)
+        for i in 0..g.idx.len() { for c in 0..4u64 { out.joints[i * 4 + c] = g.joints[g.idx[i].to_u64() * 4 + c] } }
+    }
+    for m in g.morphs { out.morphs.push(Morph { name: m.name.clone(), pos: pick(m.pos, g.idx, 3), nrm: pick(m.nrm, g.idx, 3), weight: m.weight }) }
+    out.nrm = Vec.filled(g.idx.len() * 3, 0.0f32)
+    out.idx = Vec.filled(g.idx.len(), 0u32)
+    for i in 0..g.idx.len() { out.idx[i] = i.to_u32() }
+    for t in 0..g.idx.len() / 3 {
+        let a = out.at(t * 3)
+        let n = out.at(t * 3 + 1).sub(a).cross(out.at(t * 3 + 2).sub(a)).normalize_or_zero()
+        for v in 0..3u64 {
+            out.nrm[(t * 3 + v) * 3] = n.x
+            out.nrm[(t * 3 + v) * 3 + 1] = n.y
+            out.nrm[(t * 3 + v) * 3 + 2] = n.z
+        }
+    }
+    out
+}
+priv fn pick(v: [f32], idx: [u32], width: u64) -> Vec<f32> {
+    if v.len() == 0 { return [] }
+    let out: Vec<f32> = Vec.filled(idx.len() * width, 0.0f32)
+    for i in 0..idx.len() { for c in 0..width { out[i * width + c] = v[idx[i].to_u64() * width + c] } }
+    out
+}

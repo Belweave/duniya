@@ -1,0 +1,283 @@
+namespace glb
+
+/// How a node stands: its three parts, or a matrix that says all of it.
+priv fn stand(mut node: Node, j: std.json.Value, at: At) fails { Refusal } {
+    if j.get_view("matrix") is .Some(_) {
+        let m = numbers(j, "matrix", [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], at)?
+        node.place = Transform { x: Vec3.new(m[0], m[1], m[2]), y: Vec3.new(m[4], m[5], m[6]), z: Vec3.new(m[8], m[9], m[10]), at: Vec3.new(m[12], m[13], m[14]) }
+        if m[3].abs() > 0.001 || m[7].abs() > 0.001 || m[11].abs() > 0.001 || (m[15] - 1.0).abs() > 0.001 { fail no("bad_value", under(at, "matrix"), "its last row must be 0 0 0 1", AGAIN) }
+        node.by_matrix = true
+    } else {
+        let (t, q, s) = (numbers(j, "translation", [0.0, 0.0, 0.0], at)?, numbers(j, "rotation", [0.0, 0.0, 0.0, 1.0], at)?, numbers(j, "scale", [1.0, 1.0, 1.0], at)?)
+        node.translation = Vec3.new(t[0], t[1], t[2])
+        node.rotation = Quat { x: q[0], y: q[1], z: q[2], w: q[3] }.normalize_or_identity()
+        node.scale = Vec3.new(s[0], s[1], s[2])
+        node.place = Transform.of(node.translation, node.rotation, node.scale)
+    }
+    if !node.place.is_finite() { fail no("bad_value", path_of(at), "it stands at no finite place", AGAIN) }
+}
+/// A `Node` without its lists and the numbers kept while the tree is sorted, with room for a list that grows by doubling.
+priv const NODE_BYTES: u64 = 1024
+
+/// The nodes, parents first. Gives back where each of the file's nodes went.
+priv fn read_nodes(mut r: Reader, mut m: Model, prims: [Prims]) -> Vec<u32> fails { Refusal } {
+    let n = count(r.root, "nodes")
+    charge(mut r, n * NODE_BYTES, At {})?
+    let parent: Vec<i64> = Vec.filled(n, -1i64)
+    for i in 0..n {
+        let .Some(j) = item(r.root, "nodes", i) else { continue }
+        for k in 0..count(j, "children") {
+            let c = if item(j, "children", k) is .Some(x) { whole_of(x) ?? n } else { n }
+            if c >= n { fail no("missing", "${path_of(at_of(.Nodes, i))}/children/$k", "it names a node that is not there", AGAIN) }
+            if parent[c] >= 0 { fail no("does_not_fit", path_of(at_of(.Nodes, c)), "it has two parents, and may have one", AGAIN) }
+            parent[c] = i.to_i64()
+        }
+    }
+    let map: Vec<u32> = Vec.filled(n, 0xFFFFFFFFu32)
+    // Those without a parent first, then whatever hangs on one that has its place.
+    let queue: Vec<u64> = [i for i in 0..n if parent[i] < 0]
+    let next: u64 = 0
+    while next < queue.len() {
+        let i = queue[next]
+        next += 1
+        let at = at_of(.Nodes, i)
+        map[i] = m.nodes.len().to_u32()
+        let node = Node { parent: if parent[i] < 0 { -1 } else { map[parent[i].to_u64()].to_i32() }, place: Transform.IDENTITY }
+        let (named, parts): (u64, u64) = (0, 0)
+        if item(r.root, "nodes", i) is .Some(j) {
+            node.name = text(j, "name")
+            named = node.name.len()
+            stand(mut node, j, at)?
+            if index(j, "skin", at)? is .Some(s) { if s >= count(r.root, "skins") { fail no("missing", under(at, "skin"), "it names skin $s, which is not there", AGAIN) }; node.skin = s.to_i32() }
+            if index(j, "mesh", at)? is .Some(g) {
+                if g >= prims.len() { fail no("missing", under(at, "mesh"), "it names mesh $g, which is not there", AGAIN) }
+                node.first = prims[g].first.to_u32()
+                node.shows = prims[g].count.to_u32()
+                parts = prims[g].count
+            }
+            for k in 0..count(j, "children") { if item(j, "children", k) is .Some(x) { queue.push(whole_of(x) ?? 0) } }
+        }
+        // The parts take no memory here. They are looked at once more for each node, and so must not come for nothing.
+        charge(mut r, named + parts * 8, at)?
+        let w = if item(r.root, "nodes", i) is .Some(j) { count(j, "weights") } else { 0 }
+        if w > 0 && node.shows > 0 {
+            if w != m.meshes[node.first.to_u64()].morphs.len() { fail no("does_not_fit", under(at, "weights"), "it has $w weights for ${m.meshes[node.first.to_u64()].morphs.len()} morphs", AGAIN) }
+            charge(mut r, w * 4, at)?
+            if item(r.root, "nodes", i) is .Some(j) { node.weights = numbers(j, "weights", Vec.filled(w, 0.0f32), at)? }
+        }
+        m.nodes.push(node)
+    }
+    if queue.len() != n { fail no("does_not_fit", "/nodes", "some nodes hang on themselves; they must make a tree", AGAIN) }
+    hide_unused(mut r, mut m, map)
+    map
+}
+/// Takes the meshes off nodes that are not in the scene the file wants shown.
+priv fn hide_unused(mut r: Reader, mut m: Model, map: [u32]) {
+    if count(r.root, "scenes") == 0 { return }
+    let shown: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    let which = if r.root.get_view("scene") is .Some(s) { whole_of(s) ?? 0 } else { 0 }
+    if item(r.root, "scenes", which) is .Some(s) {
+        for k in 0..count(s, "nodes") {
+            let i = if item(s, "nodes", k) is .Some(x) { whole_of(x) ?? map.len() } else { map.len() }
+            if i < map.len() { shown[map[i].to_u64()] = true }
+        }
+    }
+    let hidden: u64 = 0
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].parent >= 0 && shown[m.nodes[i].parent.to_u64()] { shown[i] = true }
+        if !shown[i] && m.nodes[i].shows > 0 { m.nodes[i].shows = 0; hidden += 1 }
+    }
+    if hidden > 0 { warn(mut r, "/scenes/$which", "$hidden nodes with meshes are not in the scene that is shown; they show nothing now") }
+}
+
+priv fn read_skins(mut r: Reader, mut m: Model, map: [u32]) fails { Refusal } {
+    for i in 0..count(r.root, "skins") {
+        let at = at_of(.Skins, i)
+        let s = Skeleton {}
+        let (binds, joints, named): (Option<u64>, u64, u64) = (.None, 0, 0)
+        if item(r.root, "skins", i) is .Some(j) { joints = count(j, "joints"); binds = index(j, "inverseBindMatrices", at)?; named = text_len(j, "name") }
+        charge(mut r, 256 + named + joints * 68, at)?
+        s.joints = Vec.with_capacity(joints)
+        s.inverse_bind = Vec.with_capacity(joints)
+        if item(r.root, "skins", i) is .Some(j) {
+            s.name = text(j, "name")
+            for k in 0..joints {
+                let n = if item(j, "joints", k) is .Some(x) { whole_of(x) ?? map.len() } else { map.len() }
+                if n >= map.len() { fail no("missing", "${path_of(at)}/joints/$k", "it names a node that is not there", AGAIN) }
+                s.joints.push(map[n])
+            }
+        }
+        if binds is .Some(a) {
+            let f = floats(mut r, a, 16, at)?
+            if f.len() < joints * 16 { fail no("does_not_fit", under(at, "inverseBindMatrices"), "there are ${f.len() / 16} matrices for $joints joints", AGAIN) }
+            for k in 0..joints {
+                let c = k * 16
+                let v = Mat4 { m: [f[c], f[c + 1], f[c + 2], f[c + 3], f[c + 4], f[c + 5], f[c + 6], f[c + 7], f[c + 8], f[c + 9], f[c + 10], f[c + 11], f[c + 12], f[c + 13], f[c + 14], f[c + 15]] }
+                if !finite(v.m) { fail no("bad_value", under(at, "inverseBindMatrices"), "matrix $k holds a number that is not finite", AGAIN) }
+                s.inverse_bind.push(v)
+            }
+        } else { for _k in 0..joints { s.inverse_bind.push(Mat4.IDENTITY) } }
+        m.skeletons.push(s)
+    }
+    fit_skins(mut r, mut m)?
+}
+/// Each skinned mesh must find its joints in the skin of every node that shows it. One that no skin moves stays as it is.
+priv fn fit_skins(mut r: Reader, mut m: Model) fails { Refusal } {
+    // The highest joint of a mesh is looked for once, however many nodes show it.
+    let top: Vec<u32> = Vec.with_capacity(m.meshes.len())
+    let (rigid, moved): (Vec<bool>, Vec<bool>) = (Vec.filled(m.meshes.len(), false), Vec.filled(m.meshes.len(), false))
+    for g in m.meshes {
+        let t: u32 = 0
+        for i in 0..g.joints.len() { if g.weights[i] > 0.0 { t = std.num.max(t, g.joints[i]) } }
+        top.push(t)
+    }
+    for n in m.nodes {
+        for k in n.first.to_u64()..n.first.to_u64() + n.shows.to_u64() {
+            if m.meshes[k].joints.len() == 0 { continue }
+            if n.skin < 0 { rigid[k] = true; continue }
+            moved[k] = true
+            let have = m.skeletons[n.skin.to_u64()].joints.len()
+            if top[k].to_u64() >= have { fail no("past_end", path_of(at_of(.Skins, n.skin.to_u64())), "mesh \"${short(m.meshes[k].name)}\" hangs on joint ${top[k]} of a skin with $have", AGAIN) }
+        }
+    }
+    for k in 0..m.meshes.len() {
+        if !rigid[k] { continue }
+        if moved[k] { warn(mut r, "/meshes", "mesh \"${short(m.meshes[k].name)}\" is shown both with a skin and without; where there is none its joints say nothing"); continue }
+        m.meshes[k].joints = []
+        m.meshes[k].weights = []
+        warn(mut r, "/meshes", "mesh \"${short(m.meshes[k].name)}\" has weights for joints and no skin; it stays rigid")
+    }
+}
+
+/// One channel, taken out of the JSON before any number is read.
+priv struct Channel { node: Option<u64>, path: str, input: u64, output: u64, mode: str }
+priv fn channel(root: std.json.Value, at: At) -> Channel fails { Refusal } {
+    let .Some(a) = item(root, "animations", at.i) else { fail no("missing", path_of(at), "it is not there", AGAIN) }
+    let .Some(c) = item(a, "channels", at.sub) else { fail no("missing", path_of(at), "it is not there", AGAIN) }
+    let .Some(q) = item(a, "samplers", uint(c, "sampler", NONE, at)?) else { fail no("missing", under(at, "sampler"), "it names a sampler that is not there", AGAIN) }
+    let out = Channel { node: .None, path: "", input: uint(q, "input", NONE, at)?, output: uint(q, "output", NONE, at)?, mode: text(q, "interpolation") }
+    if c.get_view("target") is .Some(t) { out.node = index(t, "node", at)?; out.path = text(t, "path") }
+    out
+}
+priv fn read_clips(mut r: Reader, mut m: Model, map: [u32], rate: f32) fails { Refusal } {
+    for i in 0..count(r.root, "animations") {
+        let (name, n) = if item(r.root, "animations", i) is .Some(a) { (text(a, "name"), count(a, "channels")) } else { ("", 0u64) }
+        charge(mut r, 256 + name.len(), at_of(.Animations, i))?
+        let clip = Clip { name: if name.is_empty() { "clip $i" } else { name } }
+        for k in 0..n {
+            let at = At { list: .Animations, i, sub: k }
+            charge(mut r, 256, at)?
+            let c = channel(r.root, at)?
+            let .Some(target) = c.node else { warn(mut r, path_of(at), "it moves no node; it was left out"); continue }
+            if target >= map.len() { fail no("missing", under(at, "target/node"), "it moves node $target, which is not there", AGAIN) }
+            let times = floats(mut r, c.input, 1, at)?
+            if times.len() == 0 { warn(mut r, path_of(at), "it has no keys; it was left out"); continue }
+            for t in 0..times.len() {
+                if !(times[t] >= 0.0) || !times[t].is_finite() || (t > 0 && times[t] < times[t - 1]) { fail no("bad_value", under(at, "sampler"), "the times of its keys must rise from zero", AGAIN) }
+            }
+            // Some programs write a jump as two keys at one time. The second moves by the least step there is.
+            for t in 1..times.len() { if times[t] <= times[t - 1] { times[t] = std.f32.from_bits((times[t - 1] + 0.0).to_bits() + 1) } }
+            let (cubic, step) = (c.mode == "CUBICSPLINE", c.mode == "STEP")
+            let morphs = c.path == "weights"
+            let node = map[target]
+            let path = match c.path { "translation" => Path.Translation, "rotation" => Path.Rotation, "scale" => Path.Scale, _ => Path.Translation }
+            if !morphs && !(c.path is "translation" | "rotation" | "scale") { warn(mut r, path_of(at), "it moves \"${short(c.path)}\", which is not read"); continue }
+            if !morphs && m.nodes[node.to_u64()].by_matrix { warn(mut r, path_of(at), "it moves a node that stands by a matrix, which glTF does not allow; the clip replaces the matrix") }
+            let w: u64 = if morphs {
+                let g = m.nodes[node.to_u64()]
+                if g.shows == 0 { warn(mut r, path_of(at), "it moves morphs of a node that shows no mesh; it was left out"); continue }
+                m.meshes[g.first.to_u64()].morphs.len()
+            } else if path is .Rotation { 4 } else { 3 }
+            let v = floats(mut r, c.output, if morphs { 1 } else { w }, at)?
+            if w == 0 || v.len() != times.len() * w * (if cubic { 3 } else { 1 }) { fail no("does_not_fit", under(at, "sampler"), "it has ${v.len()} numbers for ${times.len()} keys of $w", AGAIN) }
+            mend(mut r, mut v, 0.0, "keys", at)
+            let turn = !morphs && path is .Rotation
+            clip.duration = std.f32.max(clip.duration, times[times.len() - 1])
+            let keys = if cubic { resample(mut r, times, v, w, rate, turn, at)? } else { (move times, move v) }
+            if turn { unit(mut keys.1) }
+            if morphs { clip.morphs.push(MorphTrack { node, times: move keys.0, values: move keys.1, step }) } else { clip.tracks.push(Track { node, path, times: move keys.0, values: move keys.1, step }) }
+        }
+        m.clips.push(clip)
+    }
+}
+/// Makes each four numbers a turn.
+priv fn unit(mut v: Vec<f32>) {
+    for i in 0..v.len() / 4 {
+        let q = Quat { x: v[i * 4], y: v[i * 4 + 1], z: v[i * 4 + 2], w: v[i * 4 + 3] }.normalize_or_identity()
+        v[i * 4] = q.x
+        v[i * 4 + 1] = q.y
+        v[i * 4 + 2] = q.z
+        v[i * 4 + 3] = q.w
+    }
+}
+/// How many straight pieces go into the stretch from key `k` to the next.
+priv fn pieces(times: [f32], k: u64, rate: f32) -> u64 {
+    if k + 1 >= times.len() { return 1 }
+    std.f32.clamp(((times[k + 1] - times[k]) * rate).ceil(), 1.0, 100000.0).to_u64()
+}
+/// A cubic Hermite curve (the way in, the value and the way out of each key) as straight lines, `rate` keys a second.
+priv fn resample(mut r: Reader, times: [f32], v: [f32], width: u64, rate: f32, turn: bool, at: At) -> (Vec<f32>, Vec<f32>) fails { Refusal } {
+    let all: u64 = 0
+    for k in 0..times.len() { all += pieces(times, k, rate) }
+    charge(mut r, all * (width + 1) * 4, at)?
+    let (ts, out): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(all), Vec.with_capacity(all * width))
+    for k in 0..times.len() {
+        let dt = if k + 1 < times.len() { times[k + 1] - times[k] } else { 0.0 }
+        let n = pieces(times, k, rate)
+        for s in 0..n {
+            let u = s.to_f32() / n.to_f32()
+            let (u2, u3) = (u * u, u * u * u)
+            ts.push(times[k] + dt * u)
+            let from = out.len()
+            for c in 0..width {
+                let p0 = v[(k * 3 + 1) * width + c]
+                if s == 0 { out.push(p0); continue }
+                let leave = v[(k * 3 + 2) * width + c] * dt
+                let (p1, enter) = (v[(k * 3 + 4) * width + c], v[(k * 3 + 3) * width + c] * dt)
+                let x = p0 * (2.0 * u3 - 3.0 * u2 + 1.0) + leave * (u3 - 2.0 * u2 + u) + p1 * (3.0 * u2 - 2.0 * u3) + enter * (u3 - u2)
+                // Keys near the end of what a float holds can leave it in between.
+                out.push(if x.is_finite() { x } else { p0 })
+            }
+            // Two turns next to each other must take the short way round, or a straight line between them would spin.
+            if turn && from >= 4 {
+                let d: f32 = 0.0
+                for c in 0..4u64 { d += out[from + c] * out[from + c - 4] }
+                if d < 0.0 { for c in 0..4u64 { out[from + c] = -out[from + c] } }
+            }
+        }
+    }
+    (ts, out)
+}
+
+priv const LAMPS: str = "KHR_lights_punctual"
+/// The lights, each where its node stands at rest.
+priv fn read_lights(mut r: Reader, m: Model, map: [u32]) -> Vec<Light> fails { Refusal } {
+    let out: Vec<Light> = []
+    if extension(r.root, LAMPS) is .None { return out }
+    charge(mut r, m.nodes.len() * 64, At {})?
+    let world: Vec<Transform> = Vec.with_capacity(m.nodes.len())
+    for n in m.nodes {
+        world.push(if n.parent < 0 { n.place } else { world[n.parent.to_u64()].then(n.place) })
+    }
+    for i in 0..count(r.root, "nodes") {
+        let at = at_of(.Nodes, i)
+        if item(r.root, "nodes", i) is .Some(j) && extension(j, LAMPS) is .Some(x) && index(x, "light", at)? is .Some(k) {
+            let l = one_light(r.root, i, k, world[map[i].to_u64()], map[i])?
+            charge(mut r, 256 + l.name.len(), at)?
+            out.push(l)
+        }
+    }
+    out
+}
+priv fn one_light(root: std.json.Value, node: u64, k: u64, w: Transform, to: u32) -> Light fails { Refusal } {
+    let at = at_of(.Nodes, node)
+    let .Some(all) = extension(root, LAMPS) else { fail no("missing", path_of(at), "it has a light, and the file lists none", AGAIN) }
+    let .Some(l) = item(all, "lights", k) else { fail no("missing", path_of(at), "it names light $k, which is not there", AGAIN) }
+    let c = numbers(l, "color", [1.0, 1.0, 1.0], at)?
+    let kind: LightKind = match text(l, "type") { "directional" => .Sun, "spot" => .Spot, "point" => .Point, _ => { fail no("bad_value", "/extensions/$LAMPS/lights/$k/type", "it must be directional, point or spot", AGAIN) } }
+    let (inner, outer) = if kind is .Spot && l.get_view("spot") is .Some(s) { (number(s, "innerConeAngle", 0.0, at)?, number(s, "outerConeAngle", 0.7853982, at)?) } else if kind is .Spot { (0.0f32, 0.7853982f32) } else { (0.0f32, 0.0f32) }
+    let name = text(l, "name")
+    let (pos, way) = (w.at, w.z.neg().normalize_or_zero())
+    if !pos.is_finite() || !way.is_finite() { fail no("bad_value", path_of(at), "its light stands at no finite place", AGAIN) }
+    Light { name, node: to, kind, at: pos, way, color: Vec3.new(c[0], c[1], c[2]), power: number(l, "intensity", 1.0, at)?, inner, outer, range: number(l, "range", 0.0, at)? }
+}

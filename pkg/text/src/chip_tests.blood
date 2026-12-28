@@ -1,0 +1,143 @@
+/// The words on a real chip, off screen: `Brush` is what `gfx` needs of bgpu to draw them, written so that it can be copied there.
+/// On a machine with no adapter these tests fail and name what is missing; none is skipped.
+namespace text
+
+/// The most items of a frame: a subtitle of three long lines and a menu come to about 250.
+const MOST_ITEMS: u64 = 2048
+
+/// What is made once: the pipeline for a target's format, and the buffers and the atlas that a frame is copied into.
+@derive(Copy)
+struct Brush {
+    pipeline: bgpu.RenderPipeline
+    group: bgpu.BindGroup
+    items: bgpu.Buffer
+    picture: bgpu.Buffer
+    atlas: bgpu.Texture
+}
+/// `format` is the target's, and sRGB.
+fn Brush.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Brush needs { bgpu.Gpu, std.Log } {
+    let both = bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT
+    let layout = d.create_bind_group_layout(label: "words", entries: [
+        .{ binding: 0, visibility: both, ty: .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: .None } },
+        .{ binding: 1, visibility: both, ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None } },
+        .{ binding: 2, visibility: both, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } },
+    ])
+    let module = d.create_shader_module(label: "words", source: .Wgsl(WORDS_WGSL))
+    let over = bgpu_types.BlendComponent { src_factor: .One, dst_factor: .OneMinusSrcAlpha, operation: .Add }
+    let pipeline = d.create_render_pipeline(
+        label: "words", layout: .Some(d.create_pipeline_layout(label: "words", bind_group_layouts: [.Some(layout)])),
+        vertex: .{ module: module, entry_point: "vs_words" },
+        fragment: .Some(.{ module: module, entry_point: "fs_words", targets: [.Some(.{ format: format, blend: .Some(.{ color: over, alpha: over }) })] }),
+    )
+    let items = d.create_buffer(label: "words", size: MOST_ITEMS * ITEM_BYTES, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    let picture = d.create_buffer(label: "words' picture", size: 16, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let atlas = d.create_texture(label: "letters", size: .{ width: ATLAS, height: ATLAS, depth_or_array_layers: 1 }, format: .R8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    let group = d.create_bind_group(label: "words", layout: layout, entries: [
+        .{ binding: 0, resource: items.as_entire_binding() }, .{ binding: 1, resource: picture.as_entire_binding() },
+        .{ binding: 2, resource: .TextureView(d.create_view(atlas)) },
+    ])
+    Brush { pipeline, group, items, picture, atlas }
+}
+/// Before the pass: copies the frame's items, and the rows of the atlas that are new. `bytes` is kept from frame to frame.
+/// Gives back how many items to draw.
+fn Brush.fill(b: Brush, d: bgpu.Device, mut c: Canvas, mut bytes: Vec<u8>) -> u64 needs { bgpu.Gpu, std.Log } {
+    if c.items.is_empty() { return 0 }
+    c.bytes(mut bytes)
+    let n = std.num.min(c.items.len(), MOST_ITEMS)
+    d.write_buffer(b.items, 0, bytes[0..n * ITEM_BYTES])
+    let size: Vec<u8> = Vec.with_capacity(16)
+    for x in [c.w, c.h, 0.0, 0.0] { size.push_u32_le(x.to_bits()) }
+    d.write_buffer(b.picture, 0, size)
+    if c.atlas.changed() is .Some(rows) {
+        let (from, to) = rows
+        d.write_texture(.{ texture: b.atlas, origin: .{ y: from } }, c.atlas.texels[(from * ATLAS).to_u64()..(to * ATLAS).to_u64()], .{ bytes_per_row: .Some(ATLAS), rows_per_image: .Some(to - from) }, .{ width: ATLAS, height: to - from, depth_or_array_layers: 1 })
+        c.atlas.taken()
+    }
+    n
+}
+/// In the pass, last: over whatever it has drawn.
+fn Brush.draw(b: Brush, mut pass: bgpu.RenderPass, n: u64) {
+    if n == 0 { return }
+    pass.set_pipeline(b.pipeline)
+    pass.set_bind_group(0, b.group)
+    pass.draw(0..6, 0..n)
+}
+
+/// The words of a canvas over a picture, drawn by the chip. Everything is opened and closed here.
+fn on_chip(mut c: Canvas, under: Picture) -> Picture needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor {})
+    let adapter = match try { instance.request_adapter()? } { .Ok(a) => move a, .Err(e) => { instance.close(); fail e } }
+    let d = match try { adapter.request_device()? } { .Ok(x) => move x, .Err(e) => { adapter.close(); instance.close(); fail e } }
+    d.keep_errors()
+    let size = bgpu_types.Extent3d { width: under.w, height: under.h, depth_or_array_layers: 1 }
+    let shown = d.create_texture(label: "shown", size: size, format: .Rgba8UnormSrgb, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC | bgpu_types.TextureUsages.COPY_DST)
+    d.write_texture(.{ texture: shown }, under.rgba(), .{ bytes_per_row: .Some(under.w * 4), rows_per_image: .Some(under.h) }, size)
+    let brush = Brush.new(d, .Rgba8UnormSrgb)
+    let bytes: Vec<u8> = []
+    let n = brush.fill(d, mut c, mut bytes)
+    let e = d.create_command_encoder()
+    let pass = e.begin_render_pass(label: "last", color_attachments: [.Some(.{ view: d.create_view(shown), ops: .{ load: .Load } })])
+    brush.draw(mut pass, n)
+    pass.end(mut e)
+    let row = (under.w.to_u64() * 4 + 255) / 256 * 256
+    let pixels = d.create_buffer(label: "pixels", size: row * under.h.to_u64(), usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    e.copy_texture_to_buffer(.{ texture: shown }, .{ buffer: pixels, layout: .{ bytes_per_row: .Some(row.to_u32()) } }, size)
+    let _ = d.submit([e.finish()])
+    let read = try { d.read_buffer(pixels)? }
+    let wrong = d.take_errors()
+    d.close()
+    adapter.close()
+    instance.close()
+    if !wrong.is_empty() { fail wrong[0].clone() }
+    let all = match move read { .Ok(b) => move b, .Err(e) => fail e }
+    let rgb: Vec<u8> = Vec.with_capacity(under.rgb.len())
+    for y in 0..under.h.to_u64() { for x in 0..under.w.to_u64() { rgb.push_bytes(all[y * row + x * 4..y * row + x * 4 + 3]) } }
+    Picture { w: under.w, h: under.h, rgb }
+}
+
+/// A ground with every brightness in it, so that the blend is tried on all of them.
+fn ramp(w: u32, h: u32) -> Picture {
+    let p = Picture.of(w, h, rgb(0))
+    for y in 0..h.to_u64() { for x in 0..w.to_u64() { for k in 0..3u64 { p.rgb[(y * w.to_u64() + x) * 3 + k] = ((x + y * (k + 1)) % 256).to_u8() } } }
+    p
+}
+/// How two pictures differ: the largest difference of a byte, and how many bytes differ by more than one.
+fn apart(a: Picture, b: Picture) -> (u64, u64) {
+    let (most, many): (u64, u64) = (0, 0)
+    for i in 0..a.rgb.len() {
+        let (x, y) = (a.rgb[i].to_u64(), b.rgb[i].to_u64())
+        let far = if x > y { x - y } else { y - x }
+        most = std.num.max(most, far)
+        if far > 1 { many += 1 }
+    }
+    (most, many)
+}
+/// The bound: no byte of the chip's picture is further than this from the software's, and no more than one in a hundred thousand
+/// is further than 1. Seen with Metal on an Apple M3 and with Vulkan's software driver on Linux: 2, and 2 bytes of a picture.
+const FURTHEST: u64 = 3
+
+fn alike(w: u32, h: u32) needs { bgpu.Gpu, std.Log, std.test.Asserts } fails { bgpu.Error } {
+    for paused in [false, true] {
+        let c = Canvas.new()
+        c.begin(w, h)
+        let _ = c.subtitle(french(), 200)
+        c.prompt(ouvrir())
+        let _ = c.pause(pause_fr(), Pause { on: paused, at: 1 })
+        let under = ramp(w, h)
+        let soft = Picture { w, h, rgb: under.rgb.clone() }
+        soft.draw(c.items, c.atlas)
+        let (most, many) = apart(soft, on_chip(mut c, under)?)
+        if most > FURTHEST || many * 100_000 > soft.rgb.len() { std.test.fail_msg("$w by $h, paused $paused: the furthest byte is $most off, and $many of ${soft.rgb.len()} are more than one off") }
+        // Something was drawn that could have differed.
+        assert apart(soft, under).1 > 50_000
+    }
+}
+test "the chip draws what the software painter draws, at 2560 by 1664" {
+    try { provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { alike(2560, 1664)? } } } catch { bgpu.Error { message, .. } => std.test.fail_msg(message) }
+}
+test "the chip draws what the software painter draws, at 1280 by 720" {
+    try { provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { alike(1280, 720)? } } } catch { bgpu.Error { message, .. } => std.test.fail_msg(message) }
+}
+test "the chip draws what the software painter draws, in a narrow window" {
+    try { provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null } { alike(600, 1000)? } } } catch { bgpu.Error { message, .. } => std.test.fail_msg(message) }
+}

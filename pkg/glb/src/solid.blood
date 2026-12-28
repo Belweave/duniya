@@ -1,0 +1,271 @@
+/// Triangles joined by where they are and not by index: what is one body, and where a body is open. A file splits its points at
+/// every seam of a picture and at every hard edge, so by index nearly everything looks open.
+namespace glb
+
+const NO_INDEX: u32 = 0xffffffff
+
+/// `of` says for each triangle which row it belongs to; what a row is, its maker knows.
+struct Solid { p: Vec<Vec3> = [], tri: Vec<u32> = [], of: Vec<u32> = [] }
+
+fn Solid.faces(s: Solid) -> u64 { s.tri.len() / 3 }
+@inline(always) fn Solid.corner(s: Solid, f: u64, k: u64) -> Vec3 { s.p[s.tri[f * 3 + k].to_u64()] }
+fn Solid.add(mut s: Solid, a: u32, b: u32, c: u32, of: u32) {
+    for i in [a, b, c] { s.tri.push(i) }
+    s.of.push(of)
+}
+/// As long as the triangle is large, twice over.
+fn Solid.across(s: Solid, f: u64) -> Vec3 { s.corner(f, 1).sub(s.corner(f, 0)).cross(s.corner(f, 2).sub(s.corner(f, 0))) }
+fn Solid.normal(s: Solid, f: u64) -> Vec3 { s.across(f).normalize_or_zero() }
+fn Solid.centre(s: Solid, f: u64) -> Vec3 { s.corner(f, 0).add(s.corner(f, 1)).add(s.corner(f, 2)).scale(1.0 / 3.0) }
+fn bounds_of(p: [Vec3]) -> Aabb {
+    if p.len() == 0 { return Aabb { min: Vec3.ZERO, max: Vec3.ZERO } }
+    let (lo, hi) = (p[0], p[0])
+    for q in p {
+        lo = lo.min(q)
+        hi = hi.max(q)
+    }
+    Aabb { min: lo, max: hi }
+}
+/// These triangles by themselves, with only the points they use.
+fn Solid.part(s: Solid, faces: [u32]) -> Solid {
+    let o = Solid {}
+    let row = Keys.new(faces.len() * 3)
+    for f in faces {
+        for k in 0..3u64 {
+            let i = s.tri[f.to_u64() * 3 + k]
+            let j = row.entry(i.to_u64(), o.p.len().to_u32())
+            if j.to_u64() == o.p.len() { o.p.push(s.p[i.to_u64()]) }
+            o.tri.push(j)
+        }
+        o.of.push(s.of[f.to_u64()])
+    }
+    o
+}
+
+/// From one number to another, in one flat list. It must be made for as many as it will hold.
+struct Keys { keys: Vec<u64>, vals: Vec<u32>, mask: u64 }
+const FREE: u64 = 0xffffffffffffffff
+fn Keys.new(n: u64) -> Keys {
+    let room: u64 = 16
+    while room < n * 2 { room *= 2 }
+    Keys { keys: Vec.filled(room, FREE), vals: Vec.filled(room, 0u32), mask: room - 1 }
+}
+@overflow(wrap) priv fn spread(k: u64) -> u64 {
+    let h = (k ^ (k >> 31)) * 0x9e3779b97f4a7c15
+    let g = (h ^ (h >> 29)) * 0xbf58476d1ce4e5b9
+    g ^ (g >> 32)
+}
+fn Keys.slot(m: Keys, k: u64) -> u64 {
+    let i = spread(k) & m.mask
+    while m.keys[i] != k && m.keys[i] != FREE { i = (i + 1) & m.mask }
+    i
+}
+/// What `k` stands for: what was there, or `v`, which is there from now on.
+fn Keys.entry(mut m: Keys, k: u64, v: u32) -> u32 {
+    let i = m.slot(k)
+    if m.keys[i] == FREE {
+        m.keys[i] = k
+        m.vals[i] = v
+    }
+    m.vals[i]
+}
+fn Keys.put(mut m: Keys, k: u64, v: u32) {
+    let i = m.slot(k)
+    m.keys[i] = k
+    m.vals[i] = v
+}
+fn Keys.find(m: Keys, k: u64) -> u32 {
+    let i = m.slot(k)
+    if m.keys[i] == FREE { NO_INDEX } else { m.vals[i] }
+}
+priv fn pair(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+/// The next corner of the same triangle.
+@inline(always) fn after(c: u64) -> u64 { c - c % 3 + (c % 3 + 1) % 3 }
+
+/// For each edge the same edge of the neighbour, or `NO_INDEX`. Edge c runs from corner c to the next. Where three or more
+/// triangles meet in one edge, two of them are neighbours at most.
+fn Solid.twins(s: Solid) -> Vec<u32> {
+    let n = s.tri.len()
+    let twin: Vec<u32> = Vec.filled(n, NO_INDEX)
+    let m = Keys.new(n)
+    for c in 0..n { let _ = m.entry(pair(s.tri[c], s.tri[after(c)]), c.to_u32()) }
+    for c in 0..n {
+        let (a, b) = (s.tri[c], s.tri[after(c)])
+        let t = m.find(pair(b, a))
+        if t != NO_INDEX && m.find(pair(a, b)) == c.to_u32() { twin[c] = t }
+    }
+    for c in 0..n { if twin[c] != NO_INDEX && twin[twin[c].to_u64()] != c.to_u32() { twin[c] = NO_INDEX } }
+    twin
+}
+/// For each triangle the surface it belongs to, and how many there are.
+fn Solid.shells(s: Solid) -> (Vec<u32>, u32) {
+    let twin = s.twins()
+    let id: Vec<u32> = Vec.filled(s.faces(), NO_INDEX)
+    let n: u32 = 0
+    let todo: Vec<u32> = []
+    for f in 0..s.faces() {
+        if id[f] != NO_INDEX { continue }
+        id[f] = n
+        todo.push(f.to_u32())
+        while todo.try_pop() is .Some(g) { for k in 0..3u64 {
+            let t = twin[g.to_u64() * 3 + k]
+            if t == NO_INDEX || id[(t / 3).to_u64()] != NO_INDEX { continue }
+            id[(t / 3).to_u64()] = n
+            todo.push(t / 3)
+        } }
+        n += 1
+    }
+    (move id, n)
+}
+/// The edges that more triangles go along one way than the other: from, to, and a triangle that has it.
+fn Solid.rims(s: Solid) -> Vec<(u32, u32, u32)> {
+    let m = Keys.new(s.tri.len())
+    for c in 0..s.tri.len() {
+        let k = pair(s.tri[c], s.tri[after(c)])
+        let n = m.find(k)
+        m.put(k, if n == NO_INDEX { 1 } else { n + 1 })
+    }
+    let open: Vec<(u32, u32, u32)> = []
+    let seen = Keys.new(s.tri.len())
+    for c in 0..s.tri.len() {
+        let (a, b) = (s.tri[c], s.tri[after(c)])
+        let (there, back) = (m.find(pair(a, b)), m.find(pair(b, a)))
+        let less = if back == NO_INDEX { 0 } else { back }
+        if less < there && seen.find(pair(a, b)) == NO_INDEX {
+            for _i in 0..there - less { open.push((a, b, (c / 3).to_u32())) }
+            seen.put(pair(a, b), 1)
+        }
+    }
+    open
+}
+
+/// Makes one point of those nearer to each other than `eps`, and drops the triangles that are none after that. A triangle that is
+/// there once more, facing the same way, is dropped too: for each of those, its row and its middle.
+fn Solid.weld(mut s: Solid, eps: f32) -> Vec<(u32, Vec3)> {
+    let n = s.p.len()
+    let to: Vec<u32> = Vec.filled(n, NO_INDEX)
+    let cell = std.f32.max(eps * 2.0, 1.0e-12)
+    let head = Keys.new(n)
+    let next: Vec<u32> = Vec.filled(n, NO_INDEX)
+    for i in 0..n {
+        let q = s.p[i]
+        let (x, y, z) = (std.f32.floor(q.x / cell), std.f32.floor(q.y / cell), std.f32.floor(q.z / cell))
+        // The eight cells nearest to the point: what is within `eps` lies in one of them.
+        let (sx, sy, sz) = (beside(q.x / cell - x), beside(q.y / cell - y), beside(q.z / cell - z))
+        let best = NO_INDEX
+        for k in 0..8u32 {
+            let j = head.find(cell_key(x + if k & 1 != 0 { sx } else { 0.0 }, y + if k & 2 != 0 { sy } else { 0.0 }, z + if k & 4 != 0 { sz } else { 0.0 }))
+            while j != NO_INDEX {
+                if s.p[j.to_u64()].sub(q).length_sq() <= eps * eps && j < best { best = j }
+                j = next[j.to_u64()]
+            }
+        }
+        if best != NO_INDEX { to[i] = best } else {
+            to[i] = i.to_u32()
+            let key = cell_key(x, y, z)
+            next[i] = head.find(key)
+            head.put(key, i.to_u32())
+        }
+    }
+    let o = Solid {}
+    let twice: Vec<(u32, Vec3)> = []
+    // The triangles that begin with an edge, one after the other, each from its lowest corner on.
+    let begun = Keys.new(s.faces())
+    let later: Vec<u32> = []
+    for f in 0..s.faces() {
+        let v = [to[s.tri[f * 3 + k].to_u64()] for k in 0..3u64]
+        if v[0] == v[1] || v[1] == v[2] || v[2] == v[0] { continue }
+        let low: u64 = if v[1] < v[0] && v[1] < v[2] { 1 } else if v[2] < v[0] && v[2] < v[1] { 2 } else { 0 }
+        let (a, b, c) = (v[low], v[(low + 1) % 3], v[(low + 2) % 3])
+        let head = begun.find(pair(a, b))
+        let j = head
+        while j != NO_INDEX && o.tri[j.to_u64() * 3 + 2] != c { j = later[j.to_u64()] }
+        if j != NO_INDEX {
+            twice.push((s.of[f], s.centre(f)))
+            continue
+        }
+        begun.put(pair(a, b), o.faces().to_u32())
+        later.push(head)
+        o.add(a, b, c, s.of[f])
+    }
+    s.tri = move o.tri
+    s.of = move o.of
+    twice
+}
+priv fn beside(part: f32) -> f32 { if part > 0.5 { 1.0 } else { -1.0 } }
+/// Cells far from each other may share a key, which costs time and nothing else.
+priv fn cell_key(x: f32, y: f32, z: f32) -> u64 { (cell_part(x) << 42) | (cell_part(y) << 21) | cell_part(z) }
+priv fn cell_part(v: f32) -> u64 { ((std.f32.clamp(v, -1.0e15, 1.0e15).to_i64() + 0x100000) & 0x1fffff).to_u64() }
+
+/// Cuts triangles at the points of others that lie on their open edges, so that a coarse neighbour and a fine one share every
+/// corner. Its time grows with the square of the open edges.
+fn Solid.stitch(mut s: Solid, eps: f32) {
+    for _round in 0..6 {
+        let twin = s.twins()
+        let open: Vec<u64> = []
+        let rim: Vec<u32> = []
+        let seen: Vec<bool> = Vec.filled(s.p.len(), false)
+        for c in 0..s.tri.len() {
+            if twin[c] != NO_INDEX { continue }
+            open.push(c)
+            for i in [s.tri[c], s.tri[after(c)]] { if !seen[i.to_u64()] {
+                seen[i.to_u64()] = true
+                rim.push(i)
+            } }
+        }
+        // The edge, how far along it, and the point.
+        let extra: Vec<(u64, f32, u32)> = []
+        for c in open {
+            let (ia, ib) = (s.tri[c], s.tri[after(c)])
+            let (a, b) = (s.p[ia.to_u64()], s.p[ib.to_u64()])
+            let d = b.sub(a)
+            let len = d.length()
+            if len < eps * 0.5 { continue }
+            let (lo, hi) = (a.min(b).sub(Vec3.splat(eps)), a.max(b).add(Vec3.splat(eps)))
+            for i in rim {
+                let q = s.p[i.to_u64()]
+                if i == ia || i == ib || !within(q, lo, hi) { continue }
+                let t = q.sub(a).dot(d) / len
+                if t > eps * 0.25 && t < len - eps * 0.25 && a.add(d.scale(t / len)).sub(q).length_sq() < eps * eps { extra.push((c, t, i)) }
+            }
+        }
+        if extra.len() == 0 { return }
+        extra.sort_by { (a: (u64, f32, u32), b: (u64, f32, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater } else { a.2.cmp(b.2) } }
+        let o = Solid {}
+        let k: u64 = 0
+        for f in 0..s.faces() {
+            let ring: Vec<u32> = []
+            for c in f * 3..f * 3 + 3 {
+                ring.push(s.tri[c])
+                while k < extra.len() && extra[k].0 == c {
+                    ring.push(extra[k].2)
+                    k += 1
+                }
+            }
+            s.cut(ring, s.normal(f), s.of[f], mut o)
+        }
+        s.tri = move o.tri
+        s.of = move o.of
+    }
+}
+fn within(q: Vec3, lo: Vec3, hi: Vec3) -> bool { q.x >= lo.x && q.y >= lo.y && q.z >= lo.z && q.x <= hi.x && q.y <= hi.y && q.z <= hi.z }
+/// A triangle with more points on its edges, as triangles: always the corner next that is least of a sliver. Bones' `creases`,
+/// without its look at points in the way: nothing is, in a ring that bulges nowhere inwards.
+fn Solid.cut(s: Solid, ring: [u32], n: Vec3, of: u32, mut o: Solid) {
+    let v = ring.to_vec()
+    while v.len() > 3 {
+        let (best, most) = (0u64, -std.f32.INFINITY)
+        for i in 0..v.len() {
+            let (a, b, c) = (s.p[v[(i + v.len() - 1) % v.len()].to_u64()], s.p[v[i].to_u64()], s.p[v[(i + 1) % v.len()].to_u64()])
+            let (x, y, z) = (a.sub(b).length(), b.sub(c).length(), c.sub(a).length())
+            let good = b.sub(a).cross(c.sub(a)).dot(n) / std.f32.max(x * y, std.f32.max(std.f32.max(y * z, z * x), 1.0e-30))
+            if good > most {
+                most = good
+                best = i
+            }
+        }
+        o.add(v[(best + v.len() - 1) % v.len()], v[best], v[(best + 1) % v.len()], of)
+        let _ = v.try_remove(best)
+    }
+    o.add(v[0], v[1], v[2], of)
+}

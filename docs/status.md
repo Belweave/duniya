@@ -29,35 +29,56 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 | A game can make boxes, balls and capsules while it runs, 128 at once | `pkg/cli/tools/made.sh` |
 | Scripts written as one table, checked by the compiler, saved with the world, and edited while they run | `blood test pkg/script`, [its page](../pkg/script/README.md) |
 | Walkers with steps, slopes, moving ground and water; water that rises and falls; contacts and sensors told as events | `blood test pkg/sim pkg/phys` |
+| A mesh of where a walker can stand, with ways, rays and steering; and one hunter that sees or hears a player, goes after them, searches, gives up and goes home. It hunts in a test of the grey gym only: the room to walk in has nobody in it yet, and nobody has met it with a pad in the hand. Run on an Apple M4 only | `blood test pkg/nav pkg/mind`, `pkg/mind/tools/picture.py OUT.png` |
 
 **A room to walk in** (macOS)
 
 | What | Shown by |
 |---|---|
 | A grey test room in a window, with keys and mouse or a gamepad, and a camera that stays out of the walls. A real gamepad and its rumble were not tried | `pkg/walk/tools/walk.sh` |
+| That room by the deferred frame: five lamps with shadows, a torch in the hand, shade where things touch. With no window, 5 of 3,597 frames came late over a minute on a quiet M3. It was played in the window before its last parts came: shade, soft shadows and occlusion are seen only in pictures and a film taken off screen | `pkg/walk/tools/walk.sh`; with no window, `--script FILE --shots T,T` and `--pace` |
 | Every session is a tape, and plays again tick for tick | `pkg/walk/tools/walk.sh --replay` |
-| A figure that walks by motion matching over open motion data, its feet held to the ground. In a turn right about at a run both feet leave the ground for a quarter of a second | `pkg/walk/tools/clips.sh` once, then `walk.sh` |
+| A figure that walks by motion matching over open motion data, its feet held to the ground: a walk at a person's pace, a run, a turn right about that plants a foot, and a head that turns to what is looked at | `pkg/walk/tools/clips.sh` once, then `walk.sh` |
 | One grey scene that takes the picture and the figure from the player and gives them back with no cut. Whoever skips it has the world of whoever watched, held by hashes on both machines. Nobody has yet judged it with a pad in the hand | `pkg/walk/tools/scene.sh`, after `clips.sh` |
-| The room as an app that needs no Duniya: 9.6 MB, 5.1 as a zip. It plays tapes with no window to the same hashes. Its window was never opened by hand. Command-Q and the Dock's Quit are tested without a window only, and it is not signed for other Macs | `pkg/walk/tools/ship.sh` |
+| The room as an app that needs no Duniya: 9.9 MB, 5.2 as a zip. It plays tapes with no window to the same hashes. Its window was never opened by hand. Command-Q and the Dock's Quit are tested without a window only, and it is not signed for other Macs | `pkg/walk/tools/ship.sh` |
+
+**Things that somebody brings**
+
+| What | Shown by |
+|---|---|
+| A GLB file is read as plain data: meshes, materials, pictures, skeleton, clips, morphs, with a warning for all that is left behind. Tried on 14 files; 400 damaged ones a seed do no harm. No level can use one yet | `blood test pkg/glb`, [its page](../pkg/glb/README.md) |
+| A judge says what is wrong with its shape: a wrong unit, bodies inside out, holes, flicker. A picture of it from the front and the back, on macOS | `pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png` |
 
 **Pictures**
 
 | What | Shown by |
 |---|---|
 | A small renderer that draws the same scene to the same bytes, with a depth and an id for every dot | `pkg/gfx/tools/look.sh` |
-| A deferred frame, off screen: many lamps, shadowed spots, fog, a wet mirror, rain, glass, and MetalFX's upscale. 8.12 ms a frame of its 12.7 on a quiet machine, over a short run. No window uses it | `pkg/gfx/tools/frame.sh` |
+| A deferred frame: many lamps, shadowed spots, fog, a wet mirror, rain, glass, contact shade, soft shadows, occlusion, and MetalFX's upscale. 9.72 ms a frame of its 13.5 on a quiet machine, over a short run. The grey room's window uses it | `pkg/gfx/tools/frame.sh` |
+| Subtitles timed by the tick, a prompt and a pause menu, in Latin, Greek and Cyrillic letters, and a judge that finds what a player could not read. Drawn off screen on an Apple M4; no window and no game shows them yet | `blood test pkg/text`, `pkg/text/tools/look.py` |
+
+**Sound**
+
+| What | Shown by |
+|---|---|
+| A mixer: up to 512 voices with places, 64 of them mixed, buses, ducking, rooms that ring, walls that muffle. The same samples to the bit however time is cut, and never a click or a clipped top in the tests | `blood test pkg/sound`, [its page](../pkg/sound/README.md) |
+| What is wrong with a sound, said without hearing it: loudness, peaks, clicks, clipping, silences, and a picture of it | `pkg/sound/tools/listen.sh FILE.wav` |
+| A way to a Mac's loudspeaker that never waits. It was opened with silence only | `blood test pkg/host` |
+
+Nobody has listened to any of it, and no game uses it yet.
 
 `tools/check.sh` runs most of this, with the tests, and says what it left out. The window is never in it.
 
 ## What does not
 
 - **There is no playable game**, and no finished picture. The rooms are grey test boxes.
-- **No sound** of any kind.
+- **No sound in a game.** The room is silent, there are no recorded sounds and no music, nothing is streamed, and no enemy hears. Sound comes out on macOS only.
 - **No story**, and no scene but the grey one: no acting, no faces, no cutscene editor. A script cannot yet do more than the game's own actions.
-- **No aiming, no cover, no other people**, and nothing that thinks.
+- **No aiming, no cover, no other people** where you can meet them: the one hunter lives in a test.
 - **No faces, skin, hair or cloth.** The figure is one body in one set of clothes.
 - **No baked light, no sun in the deferred frame**, and no light that bounces.
-- **No assets of your own.** Levels are functions in Blood, and there is no importer for models, motion, pictures or sound.
+- **No assets of your own in a level.** Levels are functions in Blood. A GLB model can be read, judged and drawn by itself, and nothing puts it into a world. There is
+  no `bring` command, and no importer for FBX or single pictures. A WAV file can be read, by code.
 - **No saves** but tapes.
 - **No Windows and no console.** On Linux there is no window.
 - **`--host`**, to drive a daemon on another machine, is refused.
