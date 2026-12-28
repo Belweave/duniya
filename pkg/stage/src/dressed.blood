@@ -1,0 +1,164 @@
+/// How a piece of a level is drawn: its mesh, by the shapes of `scenery`, and its material. The same shape twice is one mesh on the chip and the same
+/// stuff twice one material, so a hundred bowls cost one. What swings on a lamp's wire is placed here too. Nothing of it is in the world.
+namespace stage
+
+/// What was made for a stage so far, by what it was made of.
+struct Made { solids: Vec<(u64, u32)> = [], materials: Vec<(u64, u32)> = [], means: Vec<gfx.Colour> = [], album: Album = Album {} }
+fn found(list: Vec<(u64, u32)>, key: u64) -> Option<u32> { for (k, at) in list { if k == key { return .Some(at) } }; .None }
+fn key_from(said: str) -> u64 { std.hash.xxh64(std.bytes.of_str(said).view_of(), 0) }
+
+/// The mesh and the material of a piece, each put into the stage if there is none like it yet. `level` says that it stands still and straight, and nobody can
+/// move it: then its pattern runs on from piece to piece.
+fn Stage.dress(mut s: Stage, mut m: Made, p: kit.Piece, place: u64, level: bool, lamp: Option<u32>) -> (u32, u32) {
+    let whole = !(p.shows is .Nothing)
+    let grain = has_grain(p.stuff.pattern) && !whole
+    let laid_on = level && !grain && !whole && p.shape is .Box
+    // Boards of one size are not cut from one place of the tree.
+    let part = if grain { place % 5 } else { 0u64 }
+    let key = key_from("${p.shape} ${p.half} $whole $grain $part ${if laid_on { "${p.at}" } else { "" }}")
+    let solid = found(m.solids, key) ?? {
+        let made = s.solid(if laid_on { laid(k3(p.half), k3(p.at)) } else { solid_of(p, whole, grain, part) })
+        m.solids.push((key, made))
+        made
+    }
+    let what = key_from("${p.stuff} ${key_of(p)} ${lamp ?? 9999}")
+    let material = found(m.materials, what) ?? {
+        let made = s.material(material_of(p, m))
+        m.materials.push((what, made))
+        // Its light goes with the lamp's.
+        if lamp is .Some(l) { s.burns.push((made, l)) }
+        made
+    }
+    (solid, material)
+}
+
+/// A piece's mesh about its middle. `whole`: one picture lies on it, or on each of a box's sides; else its uvs are metres.
+fn solid_of(p: kit.Piece, whole: bool, grain: bool, part: u64) -> gfx.Solid {
+    let half = k3(p.half)
+    let out = match p.shape {
+        .Box => if grain { scenery.rounded(half, std.f32.min(0.005, std.f32.min(half.x, std.f32.min(half.y, half.z)) * 0.3)) } else { gfx.Solid.box(half) },
+        .Rounded { by } => scenery.rounded(half, by),
+        .Ball => gfx.Solid.ball(half.x, 28, 14),
+        .Pillar => pillar(half.x, half.y),
+        .Face => scenery.standing(half.x, half.y),
+        .Turned { rim } => scenery.lathe([[x, y] for (x, y) in rim], std.num.clamp((half.x * 60.0).to_u32() + 14, 14, 40)),
+        .Pipe { path, thick, bend } => {
+            let way = [k3(x) for x in path]
+            let round: u32 = if thick < 0.02 { 7 } else if thick < 0.1 { 12 } else { 20 }
+            scenery.pipe(if bend > 0.0 && way.len() > 2 { scenery.bent(way, bend) } else { way }, thick, round, false)
+        },
+        .Cloth { corners, sag, folds } => cloth_of([k3(corners[0]), k3(corners[1]), k3(corners[2]), k3(corners[3])], sag, folds),
+        .Mesh { mesh } => solid_from(mesh),
+    }
+    if whole { one_picture(mut out, p) }
+    for i in 0..out.uvs.len() { out.uvs[i] = [out.uvs[i][0] + 0.37 * part.to_f32(), out.uvs[i][1] + 0.23 * part.to_f32()] }
+    out
+}
+
+/// Lays one whole picture where metres were.
+fn one_picture(mut s: gfx.Solid, p: kit.Piece) {
+    match p.shape {
+        .Face => {},
+        .Turned { .. } => {
+            let row = (std.num.clamp((p.half.x * 60.0).to_u32() + 14, 14, 40) + 1).to_u64()
+            for i in 0..s.uvs.len() { s.uvs[i] = [(i % row).to_f32() / (row - 1).to_f32(), 0.5 + 0.5 * s.points[i].y / p.half.y] }
+        },
+        .Box | .Rounded { .. } => for i in 0..s.uvs.len() {
+            let (q, n) = (s.points[i], s.normals[i])
+            let (x, y, z) = (0.5 + 0.5 * q.x / p.half.x, 0.5 + 0.5 * q.y / p.half.y, 0.5 + 0.5 * q.z / p.half.z)
+            s.uvs[i] = if std.f32.abs(n.z) > 0.7 { [if n.z > 0.0 { x } else { 1.0 - x }, y] } else if std.f32.abs(n.x) > 0.7 { [if n.x > 0.0 { 1.0 - z } else { z }, y] } else { [x, 1.0 - z] }
+        },
+        _ => {
+            let (u, v): (f32, f32) = (0.0001, 0.0001)
+            for w in s.uvs { u = std.f32.max(u, w[0]); v = std.f32.max(v, w[1]) }
+            // A strip of striped cloth has as much of the stripes' weave as it is high: the whole of it pressed together would be a blur.
+            if p.shows is .Stripes { .. } { v = u }
+            for i in 0..s.uvs.len() { s.uvs[i] = [s.uvs[i][0] / u, s.uvs[i][1] / v] }
+        },
+    }
+}
+
+/// Cloth between four corners: straight along its edges, hanging in the middle, its folds deeper towards the foot.
+fn cloth_of(c: [gfx.V3; 4], sag: f32, folds: f32) -> gfx.Solid {
+    let (across, down) = (c[1].sub(c[0]), c[0].sub(c[3]))
+    let out = across.cross(down).unit()
+    let (wide, high) = (across.length(), down.length())
+    let n = std.f32.max(std.f32.floor(wide / 0.24 + 0.5), 1.0)
+    let cells = if folds > 0.0 { std.num.min((n * 8.0).to_u32(), 96) } else { 14 }
+    scenery.cloth(cells, 10, [wide, high], { (u: f32, v: f32) -> gfx.V3 =>
+        let p = scenery.mixed(scenery.mixed(c[3], c[2], u), scenery.mixed(c[0], c[1], u), v)
+        let deep = folds * (1.0 - 0.6 * v) * scenery.sin(u * n * core.maths.TAU + 0.7 * scenery.sin(u * 9.0))
+        p.add(out.scale(deep)).sub(gfx.v3(0.0, sag * scenery.sin(u * core.maths.PI) * scenery.sin(v * core.maths.PI), 0.0))
+    })
+}
+
+/// A mesh from a game's own code.
+fn solid_from(m: kit.Mesh) -> gfx.Solid {
+    let s = scenery.empty()
+    let normals = Vec.filled(m.points.len(), gfx.v3(0.0, 0.0, 0.0))
+    for t in 0..m.corners.len() / 3 {
+        let at = [m.corners[t * 3].to_u64(), m.corners[t * 3 + 1].to_u64(), m.corners[t * 3 + 2].to_u64()]
+        let n = k3(m.points[at[1]]).sub(k3(m.points[at[0]])).cross(k3(m.points[at[2]]).sub(k3(m.points[at[0]])))
+        for i in at { normals[i] = normals[i].add(n) }
+        let flat = if n.length() > 0.0000001 { n.unit() } else { UPRIGHT }
+        for i in at {
+            let p = k3(m.points[i])
+            let (x, y, z) = (std.f32.abs(flat.x), std.f32.abs(flat.y), std.f32.abs(flat.z))
+            s.corners.push(s.points.len().to_u32())
+            s.points.push(p)
+            // Which point it was of, until every triangle has been met.
+            s.normals.push(if m.smooth { gfx.v3(i.to_f32(), 0.0, 0.0) } else { flat })
+            s.tangents.push(if x > y && x > z { gfx.v3(0.0, 0.0, 1.0) } else { gfx.v3(1.0, 0.0, 0.0) })
+            s.uvs.push(if !m.uvs.is_empty() { [m.uvs[i].0, m.uvs[i].1] } else if y >= x && y >= z { [p.x, p.z] } else if x > z { [p.z, p.y] } else { [p.x, p.y] })
+        }
+    }
+    if m.smooth { for i in 0..s.normals.len() { let n = normals[s.normals[i].x.to_u64()]; s.normals[i] = if n.length() > 0.0000001 { n.unit() } else { UPRIGHT } } }
+    s
+}
+
+fn image(at: u32) -> Option<gfx.ImageId> { .Some(gfx.ImageId { index: at }) }
+/// The part of a colour that lies on a picture with such a mean. A picture cannot be made brighter without end.
+fn over_mean(c: gfx.Colour, mean: gfx.Colour) -> gfx.Colour { gfx.rgb(std.f32.min(c.r / mean.r, 6.0), std.f32.min(c.g / mean.g, 6.0), std.f32.min(c.b / mean.b, 6.0)) }
+
+fn material_of(p: kit.Piece, m: Made) -> gfx.Material {
+    let s: view kit.Stuff = p.stuff
+    let glow = c_of(s.glow)
+    let plain = gfx.Material { base: c_of(s.colour), rough: s.rough, metal: s.metal, glow, wet: s.wet, water_size: s.puddles, porosity: if s.metal > 0.5 || s.clear > 0.0 { 0.0 } else { 0.6 }, thin: s.thin, clear: s.clear }
+    // What one sees through has no pattern: it would be dirt.
+    if s.clear > 0.0 && p.shows is .Nothing { return plain }
+    if m.album.place(key_of(p)) is .Some(at) {
+        return match p.shows {
+            .Words { ink, board, .. } => { let k = std.f32.max(brightest(ink), brightest(board)); gfx.Material { glow: gfx.rgb(k, k, k), glow_picture: image(at), picture: image(at), ..plain } },
+            .Painted { dots, lit, .. } => {
+                let k: f32 = 0.0001
+                for d in dots { k = std.f32.max(k, brightest(d)) }
+                if lit { gfx.Material { glow: gfx.rgb(k, k, k), glow_picture: image(at), picture: image(at), ..plain } } else { gfx.Material { base: gfx.rgb(k, k, k), picture: image(at), ..plain } }
+            },
+            .Stripes { other, .. } => { let k = std.f32.max(brightest(s.colour), brightest(other)); gfx.Material { base: gfx.rgb(k, k, k), picture: image(at), detail: image(at + 1), ..plain } },
+            _ => gfx.Material { glow_picture: image(at), ..plain },
+        }
+    }
+    let k = m.album.pattern(s.pattern)
+    gfx.Material { base: over_mean(plain.base, m.means[k.to_u64()]), picture: image(k), detail: image(k + 1), bump: 0.8, repeats: 1.0 / s.size, ..plain }
+}
+
+/// How a lamp has swung on its wire at a moment: about which place, and how it is turned. Two slow waves, one along x and one along z, as long as its wire
+/// has it, so no two of different lengths swing together. From the tick alone: a tape shows the same.
+fn swung(l: Hung, place: u64, seconds: f32) -> Option<(gfx.V3, gfx.Quat)> {
+    if l.sway <= 0.0 { return .None }
+    let pace = core.maths.sqrt(9.81 / std.f32.max(l.wire, 0.1))
+    let t = seconds * pace + 1.7 * place.to_f32()
+    let most = l.sway * kit.TO_RADIANS
+    let q = gfx.Quat.about(gfx.v3(0.0, 0.0, 1.0), most * scenery.sin(t) * (0.75 + 0.25 * scenery.sin(t * 0.13))).then(gfx.Quat.about(gfx.v3(1.0, 0.0, 0.0), most * 0.45 * scenery.sin(t * 0.91 + 1.3)))
+    .Some((l.at.add(gfx.v3(0.0, l.wire, 0.0)), q))
+}
+fn swings(p: gfx.Place, by: Option<(gfx.V3, gfx.Quat)>) -> gfx.Place {
+    let .Some((from, q)) = by else { return p }
+    gfx.Place { position: from.add(q.turn(p.position.sub(from))), rotation: p.rotation.then(q), scale: p.scale }
+}
+
+/// The room on the chip that a new game's level can fill, one for the window, the looks and the page: as many pieces, pictures, lamps and effects as `kit`
+/// lets a level and its light have, so that what `kit` takes a frame takes.
+pub fn room_sizes() -> gfx.Sizes { gfx.Sizes { shadows: SHADOWS, lamps: 128, solids: 1024, materials: 1024, images: PICTURES.to_u32(), pools: 128 } }
+/// How many cones have a shadow at once.
+pub const SHADOWS: u32 = 6

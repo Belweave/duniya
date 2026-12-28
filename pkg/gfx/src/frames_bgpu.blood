@@ -13,8 +13,10 @@ pub bundle FramesBelow = { bgpu.Gpu, std.Log.Null, Fx }
 pub struct How {
     /// Every frame is waited for and each part of it is timed.
     pub timed: bool = false
-    /// The picture is enlarged by a plain filter even where MetalFX is there, and is not jittered.
+    /// The picture is enlarged by a plain filter and nothing is kept from the frame before: no MetalFX, no upscale of our own, no jitter.
     pub plain: bool = false
+    /// Our own upscale over time, as where there is no MetalFX, even where there is.
+    pub own: bool = false
     /// Where `Frames.present` shows. `host.Window.target` gives a window's.
     pub to: Target = .OffScreen
 }
@@ -46,6 +48,7 @@ struct Works {
     lamps: bgpu.Buffer
     boxes: bgpu.Buffer
     pools: bgpu.Buffer
+    roofs: bgpu.Buffer
     pictures: bgpu.Texture
 
     clusters: bgpu.ComputePipeline
@@ -55,11 +58,16 @@ struct Works {
     fog_fill: bgpu.ComputePipeline
     fog_sum: bgpu.ComputePipeline
     mirror: bgpu.RenderPipeline
+    settle: bgpu.RenderPipeline
     lighting: bgpu.RenderPipeline
     clear: bgpu.RenderPipeline
     particles: bgpu.RenderPipeline
     occlude: bgpu.RenderPipeline
     soften: bgpu.RenderPipeline
+    upscale: bgpu.RenderPipeline
+    bloom_first: bgpu.RenderPipeline
+    bloom_down: bgpu.RenderPipeline
+    bloom_up: bgpu.RenderPipeline
     tonemap: bgpu.RenderPipeline
     /// The same, for the format of the window's frames.
     tonemap_window: Option<bgpu.RenderPipeline>
@@ -70,9 +78,12 @@ struct Works {
     lit_layout: bgpu.BindGroupLayout
     kept_layout: bgpu.BindGroupLayout
     mirror_layout: bgpu.BindGroupLayout
+    settle_layout: bgpu.BindGroupLayout
     over_layout: bgpu.BindGroupLayout
     occlude_layout: bgpu.BindGroupLayout
     soften_layout: bgpu.BindGroupLayout
+    upscale_layout: bgpu.BindGroupLayout
+    bloom_layout: bgpu.BindGroupLayout
     shown_layout: bgpu.BindGroupLayout
     smooth: bgpu.Sampler
     nearer_or_same: bgpu.Sampler
@@ -94,6 +105,10 @@ struct Works {
     numbers_read: bgpu.Buffer
 }
 
+/// Our own upscale's two pictures by turns: one is written and the other is what was kept.
+@derive(Copy)
+struct Own { views: [bgpu.TextureView; 2], groups: [bgpu.BindGroup; 2] }
+
 /// What is as large as the picture, and what names it.
 struct Sheets {
     sizes: Sizes
@@ -101,10 +116,18 @@ struct Sheets {
     lit_group: bgpu.BindGroup
     kept_group: bgpu.BindGroup
     mirror_group: bgpu.BindGroup
+    settle_group: bgpu.BindGroup
     over_group: bgpu.BindGroup
     occlude_group: bgpu.BindGroup
     soften_group: bgpu.BindGroup
-    shown_group: bgpu.BindGroup
+    /// By turns: what our own upscale wrote this frame. Both are the same without it.
+    shown_groups: [bgpu.BindGroup; 2]
+    own: Option<Own>
+    /// What the glare is made from first, by turns as above; then what each of its pictures is made from on the way down (its first is the turn 0 one), and what is laid on it on the way up.
+    bloom_first_groups: [bgpu.BindGroup; 2]
+    bloom_down_groups: Vec<bgpu.BindGroup>
+    bloom_up_groups: Vec<bgpu.BindGroup>
+    bloom_views: Vec<bgpu.TextureView>
 
     base_view: bgpu.TextureView
     normal_view: bgpu.TextureView
@@ -118,7 +141,14 @@ struct Sheets {
     light_view: bgpu.TextureView
     light_copy: bgpu.Texture
     loose_view: bgpu.TextureView
+    /// What is mirrored, as the lighting reads it; what the rays found, and how far they went; and both of the frame before.
+    mirror: bgpu.Texture
     mirror_view: bgpu.TextureView
+    traced_view: bgpu.TextureView
+    rays: bgpu.Texture
+    rays_view: bgpu.TextureView
+    mirror_before: bgpu.Texture
+    rays_before: bgpu.Texture
     ragged_view: bgpu.TextureView
     open_view: bgpu.TextureView
     shown: bgpu.Texture
@@ -191,6 +221,7 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
     let lamps = d.create_buffer(label: "lamps", size: LAMPS_AT_ONCE.to_u64() * LAMP_BYTES, usage: storage)
     let boxes = d.create_buffer(label: "fog boxes", size: std.num.max(s.fog_boxes, 1).to_u64() * FOG_BOX_BYTES, usage: storage)
     let pools = d.create_buffer(label: "pools", size: std.num.max(s.pools, 1).to_u64() * POOL_BYTES, usage: storage)
+    let roofs = d.create_buffer(label: "roofs", size: ROOFS_BYTES, usage: storage)
 
     let read = bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST
     let pictures = d.create_texture(label: "pictures", size: .{ width: s.image_dots, height: s.image_dots, depth_or_array_layers: std.num.max(s.images, 1) }, mip_level_count: levels_of(s.image_dots), format: .Rgba8Unorm, usage: read, view_formats: [.Rgba8UnormSrgb])
@@ -229,6 +260,10 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
         .{ binding: 4, visibility: fragment, ty: flat() },
     ])
     let occlude_layout = d.create_bind_group_layout(label: "occlusion", entries: [.{ binding: 0, visibility: fragment, ty: depths() }, .{ binding: 1, visibility: fragment, ty: flat() }])
+    let upscale_layout = d.create_bind_group_layout(label: "upscale", entries: [
+        .{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: depths() }, .{ binding: 2, visibility: fragment, ty: flat() },
+        .{ binding: 3, visibility: fragment, ty: flat() }, .{ binding: 4, visibility: fragment, ty: flat() }, .{ binding: 5, visibility: fragment, ty: .Sampler(.Filtering) },
+    ])
     let soften_layout = d.create_bind_group_layout(label: "soften", entries: [.{ binding: 0, visibility: fragment, ty: flat() }])
     let fill_layout = d.create_bind_group_layout(label: "fog fill", entries: [.{ binding: 0, visibility: compute, ty: deep() }, .{ binding: 1, visibility: compute, ty: fog_write }, .{ binding: 2, visibility: compute, ty: list }])
     let sum_layout = d.create_bind_group_layout(label: "fog sum", entries: [.{ binding: 0, visibility: compute, ty: deep() }, .{ binding: 1, visibility: compute, ty: fog_write }])
@@ -236,9 +271,14 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
         .{ binding: 0, visibility: fragment, ty: depths() }, .{ binding: 1, visibility: fragment, ty: flat() }, .{ binding: 2, visibility: fragment, ty: flat() },
         .{ binding: 3, visibility: fragment, ty: flat() }, .{ binding: 4, visibility: fragment, ty: .Sampler(.Filtering) },
     ])
-    let pools_layout = d.create_bind_group_layout(label: "pools", entries: [.{ binding: 0, visibility: vertex, ty: list }])
+    let settle_layout = d.create_bind_group_layout(label: "settle", entries: [
+        .{ binding: 0, visibility: fragment, ty: depths() }, .{ binding: 1, visibility: fragment, ty: flat() }, .{ binding: 2, visibility: fragment, ty: flat() }, .{ binding: 3, visibility: fragment, ty: flat() },
+        .{ binding: 4, visibility: fragment, ty: flat() }, .{ binding: 5, visibility: fragment, ty: flat() }, .{ binding: 6, visibility: fragment, ty: .Sampler(.Filtering) },
+    ])
+    let pools_layout = d.create_bind_group_layout(label: "pools", entries: [.{ binding: 0, visibility: vertex, ty: list }, .{ binding: 1, visibility: vertex, ty: list }])
     let over_layout = d.create_bind_group_layout(label: "behind", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: depths() }])
-    let shown_layout = d.create_bind_group_layout(label: "shown", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }])
+    let bloom_layout = d.create_bind_group_layout(label: "bloom", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }])
+    let shown_layout = d.create_bind_group_layout(label: "shown", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }, .{ binding: 2, visibility: fragment, ty: flat() }])
 
     let clusters_module = module_of(d, "clusters", [GLOBALS_WGSL, CLUSTERS_WGSL], mut faults)
     let cast_module = module_of(d, "cast", [MESH_WGSL, CAST_WGSL], mut faults)
@@ -247,11 +287,14 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
     let fill_module = module_of(d, "fog fill", [GLOBALS_WGSL, SHADE_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, FOG_FILL_WGSL], mut faults)
     let sum_module = module_of(d, "fog sum", [GLOBALS_WGSL, FOG_SUM_WGSL], mut faults)
     let mirror_module = module_of(d, "mirror", [GLOBALS_WGSL, FULL_WGSL, MIRROR_WGSL], mut faults)
+    let settle_module = module_of(d, "settle", [GLOBALS_WGSL, FULL_WGSL, SETTLE_WGSL], mut faults)
     let clear_module = module_of(d, "clear", [GLOBALS_WGSL, MESH_WGSL, SURFACE_WGSL, SHADE_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, OVER_WGSL, CLEAR_WGSL], mut faults)
     let particles_module = module_of(d, "particles", [GLOBALS_WGSL, SHADE_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, OVER_WGSL, PARTICLES_WGSL], mut faults)
     let occlude_module = module_of(d, "occlusion", [GLOBALS_WGSL, FULL_WGSL, OCCLUDE_WGSL], mut faults)
     let soften_module = module_of(d, "soften", [GLOBALS_WGSL, FULL_WGSL, SOFTEN_WGSL], mut faults)
-    let tonemap_module = module_of(d, "tonemap", [GLOBALS_WGSL, FRAME_TONEMAP_WGSL], mut faults)
+    let upscale_module = module_of(d, "upscale", [GLOBALS_WGSL, FULL_WGSL, UPSCALE_WGSL], mut faults)
+    let bloom_module = module_of(d, "bloom", [GLOBALS_WGSL, BLOOM_WGSL], mut faults)
+    let tonemap_module = module_of(d, "tonemap", [GLOBALS_WGSL, GRADE_WGSL, FRAME_TONEMAP_WGSL], mut faults)
 
     let solid = bgpu_types.PrimitiveState { cull_mode: .Some(.Back) }
     let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) }
@@ -282,12 +325,22 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
     let mirror = d.create_render_pipeline(
         label: "mirror", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(mirror_layout)])),
         vertex: .{ module: mirror_module, entry_point: "vs_full" },
-        fragment: .Some(.{ module: mirror_module, entry_point: "fs_mirror", targets: [.Some(.{ format: LIGHT })] }),
+        fragment: .Some(.{ module: mirror_module, entry_point: "fs_mirror", targets: [.Some(.{ format: LIGHT }), .Some(.{ format: LIGHT })] }),
+    )
+    let settle = d.create_render_pipeline(
+        label: "settle", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(settle_layout)])),
+        vertex: .{ module: settle_module, entry_point: "vs_full" },
+        fragment: .Some(.{ module: settle_module, entry_point: "fs_settle", targets: [.Some(.{ format: LIGHT })] }),
     )
     let occlude = d.create_render_pipeline(
         label: "occlusion", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(occlude_layout)])),
         vertex: .{ module: occlude_module, entry_point: "vs_full" },
         fragment: .Some(.{ module: occlude_module, entry_point: "fs_occlude", targets: [.Some(.{ format: OPEN })] }),
+    )
+    let upscale = d.create_render_pipeline(
+        label: "upscale", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(upscale_layout)])),
+        vertex: .{ module: upscale_module, entry_point: "vs_full" },
+        fragment: .Some(.{ module: upscale_module, entry_point: "fs_upscale", targets: [.Some(.{ format: LIGHT })] }),
     )
     let soften = d.create_render_pipeline(
         label: "soften", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(soften_layout)])),
@@ -312,6 +365,9 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
         fragment: .Some(.{ module: particles_module, entry_point: "fs_particle", targets: [.Some(.{ format: LIGHT, blend: laid }), .Some(.{ format: LOOSE, blend: laid })] }),
         depth_stencil: .Some(tested),
     )
+    let bloom_passes = d.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(bloom_layout)])
+    let one_more = bgpu_types.BlendComponent { src_factor: .One, dst_factor: .One, operation: .Add }
+    let (bloom_first, bloom_down, bloom_up) = (bloom_of(d, bloom_passes, bloom_module, "bloom, first", "fs_first", .None), bloom_of(d, bloom_passes, bloom_module, "bloom, down", "fs_down", .None), bloom_of(d, bloom_passes, bloom_module, "bloom, up", "fs_up", .Some(bgpu_types.BlendState { color: one_more, alpha: one_more })))
     let tonemap_layout = d.create_pipeline_layout(bind_group_layouts: [.Some(globals_layout), .Some(shown_layout)])
     let tonemap = d.create_render_pipeline(
         label: "tonemap", layout: .Some(tonemap_layout),
@@ -336,10 +392,10 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
     let fills: Vec<bgpu.BindGroup> = [d.create_bind_group(label: "fog fill", layout: fill_layout, entries: [.{ binding: 0, resource: .TextureView(fog[i]) }, .{ binding: 1, resource: .TextureView(fog[1 - i]) }, .{ binding: 2, resource: boxes.as_entire_binding() }]) for i in 0u64..2]
     let sums: Vec<bgpu.BindGroup> = [d.create_bind_group(label: "fog sum", layout: sum_layout, entries: [.{ binding: 0, resource: .TextureView(fog[1 - i]) }, .{ binding: 1, resource: .TextureView(fog[2]) }]) for i in 0u64..2]
     Works {
-        points, corners, globals, casts, things, lists, materials, lamps, boxes, pools, pictures
-        clusters, cast, gbuffer, nothing, fog_fill, fog_sum, mirror, lighting, clear, particles, occlude, soften, tonemap, tonemap_window
+        points, corners, globals, casts, things, lists, materials, lamps, boxes, pools, roofs, pictures
+        clusters, cast, gbuffer, nothing, fog_fill, fog_sum, mirror, settle, lighting, clear, particles, occlude, soften, upscale, bloom_first, bloom_down, bloom_up, tonemap, tonemap_window
         window_format: window_format ?? SHOWN, brush: Brush.new(d, window_format)
-        clusters_layout, lit_layout, kept_layout, mirror_layout, over_layout, occlude_layout, soften_layout, shown_layout, smooth, nearer_or_same
+        clusters_layout, lit_layout, kept_layout, mirror_layout, settle_layout, over_layout, occlude_layout, soften_layout, upscale_layout, bloom_layout, shown_layout, smooth, nearer_or_same
         fog_view: fog[2], casts_view: d.create_view(cast_maps, dimension: .Some(.D2Array))
         globals_group: d.create_bind_group(label: "globals", layout: globals_layout, entries: [.{ binding: 0, resource: globals.as_entire_binding() }])
         cast_groups: [cast_groups[0], cast_groups[1], cast_groups[2], cast_groups[3], cast_groups[4], cast_groups[5], cast_groups[6], cast_groups[7]]
@@ -350,7 +406,7 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
             .{ binding: 6, resource: .Sampler(wrap) }, .{ binding: 7, resource: .TextureView(d.create_view(water, dimension: .Some(.D2Array))) },
         ])
         fill_groups: [fills[0], fills[1]], sum_groups: [sums[0], sums[1]]
-        pools_group: d.create_bind_group(label: "pools", layout: pools_layout, entries: [.{ binding: 0, resource: pools.as_entire_binding() }])
+        pools_group: d.create_bind_group(label: "pools", layout: pools_layout, entries: [.{ binding: 0, resource: pools.as_entire_binding() }, .{ binding: 1, resource: roofs.as_entire_binding() }])
         cast_views: [cast_views[0], cast_views[1], cast_views[2], cast_views[3], cast_views[4], cast_views[5], cast_views[6], cast_views[7]]
         marks: if timed { .Some(d.create_query_set(label: "marks", ty: .Timestamp, count: (PASSES.len() * 2).to_u32())) } else { .None }
         numbers: d.create_buffer(label: "marks", size: MARK_BYTES, usage: bgpu_types.BufferUsages.QUERY_RESOLVE | bgpu_types.BufferUsages.COPY_SRC)
@@ -358,7 +414,29 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
     }
 }
 
+fn bloom_of(d: bgpu.Device, layout: bgpu.PipelineLayout, module: bgpu.ShaderModule, label: str, entry: str, blend: Option<bgpu_types.BlendState>) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
+    d.create_render_pipeline(
+        label: label.clone(), layout: .Some(layout),
+        vertex: .{ module: module, entry_point: "vs_bloom" },
+        fragment: .Some(.{ module: module, entry_point: entry.clone(), targets: [.Some(.{ format: LIGHT, blend: blend })] }),
+    )
+}
+fn bloom_from(d: bgpu.Device, w: Works, from: bgpu.TextureView) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    d.create_bind_group(label: "bloom", layout: w.bloom_layout, entries: [.{ binding: 0, resource: .TextureView(from) }, .{ binding: 1, resource: .Sampler(w.smooth) }])
+}
+
 /// What is as large as the picture. A size that cannot be drawn shows as an error of the device.
+fn shown_of(d: bgpu.Device, w: Works, light: bgpu.TextureView, glare: bgpu.TextureView) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    d.create_bind_group(label: "shown", layout: w.shown_layout, entries: [.{ binding: 0, resource: .TextureView(light) }, .{ binding: 1, resource: .Sampler(w.smooth) }, .{ binding: 2, resource: .TextureView(glare) }])
+}
+/// `four` is this frame's light, depth, motion and where it is loose; `kept` what the upscale wrote before.
+fn upscale_from(d: bgpu.Device, w: Works, four: [bgpu.TextureView; 4], kept: bgpu.TextureView) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    d.create_bind_group(label: "upscale", layout: w.upscale_layout, entries: [
+        .{ binding: 0, resource: .TextureView(four[0]) }, .{ binding: 1, resource: .TextureView(four[1]) }, .{ binding: 2, resource: .TextureView(four[2]) },
+        .{ binding: 3, resource: .TextureView(four[3]) }, .{ binding: 4, resource: .TextureView(kept) }, .{ binding: 5, resource: .Sampler(w.smooth) },
+    ])
+}
+
 fn Sheets.new(d: bgpu.Device, w: Works, s: Sizes, how: How, metal: bool) -> Sheets needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } {
     let grid = s.grid()
     let clusters = d.create_buffer(label: "clusters", size: (grid[0] * grid[1] * grid[2]).to_u64() * 16, usage: bgpu_types.BufferUsages.STORAGE)
@@ -375,16 +453,20 @@ fn Sheets.new(d: bgpu.Device, w: Works, s: Sizes, how: How, metal: bool) -> Shee
     let light_copy = d.create_texture(label: "light, copied", size: inner, format: LIGHT, usage: read)
     let loose = d.create_texture(label: "loose", size: inner, format: LOOSE, usage: seen)
     let half = bgpu_types.Extent3d { width: std.num.max(s.inner.width / 2, 1), height: std.num.max(s.inner.height / 2, 1), depth_or_array_layers: 1 }
-    let mirror = d.create_texture(label: "mirror", size: half, format: LIGHT, usage: seen)
+    let mirror = d.create_texture(label: "mirror", size: half, format: LIGHT, usage: seen | written)
+    let traced = d.create_texture(label: "traced", size: half, format: LIGHT, usage: seen)
+    let rays = d.create_texture(label: "rays", size: half, format: LIGHT, usage: seen | written)
+    let mirror_before = d.create_texture(label: "mirror, before", size: half, format: LIGHT, usage: read)
+    let rays_before = d.create_texture(label: "rays, before", size: half, format: LIGHT, usage: read)
     let ragged = d.create_texture(label: "occlusion, ragged", size: half, format: OPEN, usage: seen)
     let open = d.create_texture(label: "occlusion", size: half, format: OPEN, usage: seen)
     let shown = d.create_texture(label: "shown", size: outer, format: SHOWN, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | written)
 
-    // The upscale: MetalFX if it can be had, and if not the light itself is what the tone map reads.
+    // The upscale: MetalFX if it can be had, and if not our own; when asked for none, the light itself is what the tone map reads.
     let enlarged: Option<bgpu.Texture> = .None
     let scaler: Option<Scaler> = .None
     let said = "metalfx"
-    if how.plain { said = "plain: asked for" } else if !metal { said = "plain: MetalFX is only on Metal" } else {
+    if how.plain { said = "plain: asked for" } else if how.own { said = "own: asked for" } else if !metal { said = "own: MetalFX is only on Metal" } else {
         // What MetalFX writes must also be something a shader may write.
         let large = d.create_texture(label: "light, enlarged", size: outer, format: LIGHT, usage: seen | bgpu_types.TextureUsages.STORAGE_BINDING)
         match try { Scaler.new(d, metal, s.inner, s.output, Upscaled { colour: light, depth, motion, loose, output: large })? } {
@@ -394,13 +476,14 @@ fn Sheets.new(d: bgpu.Device, w: Works, s: Sizes, how: How, metal: bool) -> Shee
             },
             .Err(e) => {
                 d.drop(large)
-                said = "plain: ${e.why}"
+                said = "own: ${e.why}"
             },
         }
     }
 
     let (base_view, normal_view, kind_view, motion_view, depth_view) = (d.create_view(base), d.create_view(normal), d.create_view(kind), d.create_view(motion), d.create_view(depth))
     let (light_view, light_copy_view, depth_copy_view, loose_view, mirror_view, shown_view) = (d.create_view(light), d.create_view(light_copy), d.create_view(depth_copy), d.create_view(loose), d.create_view(mirror), d.create_view(shown))
+    let (traced_view, rays_view, mirror_before_view, rays_before_view) = (d.create_view(traced), d.create_view(rays), d.create_view(mirror_before), d.create_view(rays_before))
     let (ragged_view, open_view) = (d.create_view(ragged), d.create_view(open))
     let large_view: Option<bgpu.TextureView> = if enlarged is .Some(large) { .Some(d.create_view(large)) } else { .None }
     let clusters_group = d.create_bind_group(label: "clusters", layout: w.clusters_layout, entries: [
@@ -423,18 +506,51 @@ fn Sheets.new(d: bgpu.Device, w: Works, s: Sizes, how: How, metal: bool) -> Shee
         .{ binding: 0, resource: .TextureView(depth_view) }, .{ binding: 1, resource: .TextureView(normal_view) }, .{ binding: 2, resource: .TextureView(kind_view) },
         .{ binding: 3, resource: .TextureView(light_copy_view) }, .{ binding: 4, resource: .Sampler(w.smooth) },
     ])
+    let settle_group = d.create_bind_group(label: "settle", layout: w.settle_layout, entries: [
+        .{ binding: 0, resource: .TextureView(depth_view) }, .{ binding: 1, resource: .TextureView(normal_view) }, .{ binding: 2, resource: .TextureView(traced_view) }, .{ binding: 3, resource: .TextureView(rays_view) },
+        .{ binding: 4, resource: .TextureView(mirror_before_view) }, .{ binding: 5, resource: .TextureView(rays_before_view) }, .{ binding: 6, resource: .Sampler(w.smooth) },
+    ])
     let over_group = d.create_bind_group(label: "behind", layout: w.over_layout, entries: [.{ binding: 0, resource: .TextureView(light_copy_view) }, .{ binding: 1, resource: .TextureView(depth_copy_view) }])
-    let shown_group = d.create_bind_group(label: "shown", layout: w.shown_layout, entries: [.{ binding: 0, resource: .TextureView(large_view ?? light_view) }, .{ binding: 1, resource: .Sampler(w.smooth) }])
-    let made: Vec<bgpu.AnyResource> = []
-    for x in [clusters_group, lit_group, kept_group, mirror_group, over_group, occlude_group, soften_group, shown_group] { made.push(.BindGroup(x)) }
-    for x in [base_view, normal_view, kind_view, motion_view, depth_view, light_view, light_copy_view, depth_copy_view, loose_view, mirror_view, ragged_view, open_view, shown_view] { made.push(.TextureView(x)) }
+    let glares: Vec<bgpu.Texture> = []
+    let bloom_views: Vec<bgpu.TextureView> = []
+    for i in 0..BLOOM_LEVELS {
+        let its = bloom_size(s.output, i)
+        glares.push(d.create_texture(label: "bloom", size: .{ width: its.width, height: its.height, depth_or_array_layers: 1 }, format: LIGHT, usage: seen))
+        bloom_views.push(d.create_view(glares[i]))
+    }
+    let (large, glare) = (large_view ?? light_view, bloom_views[0])
+    let bloom_down_groups = [bloom_from(d, w, if i == 0 { large } else { bloom_views[i - 1] }) for i in 0..BLOOM_LEVELS]
+    let bloom_up_groups = [bloom_from(d, w, bloom_views[i + 1]) for i in 0..BLOOM_LEVELS - 1]
+    let shown_group = shown_of(d, w, large, glare)
+    let (made, shown_groups, bloom_first_groups, own): (Vec<bgpu.AnyResource>, [bgpu.BindGroup; 2], [bgpu.BindGroup; 2], Option<Own>) = ([], [shown_group; 2], [bloom_down_groups[0]; 2], .None)
+    let turns: Vec<bgpu.Texture> = []
+    if !how.plain && scaler is .None {
+        for _ in 0..2 { turns.push(d.create_texture(label: "light, over time", size: outer, format: LIGHT, usage: seen)) }
+        let views = [d.create_view(turns[0]), d.create_view(turns[1])]
+        let four = [light_view, depth_view, motion_view, loose_view]
+        let groups = [upscale_from(d, w, four, views[1]), upscale_from(d, w, four, views[0])]
+        shown_groups = [shown_of(d, w, views[0], glare), shown_of(d, w, views[1], glare)]
+        bloom_first_groups = [bloom_from(d, w, views[0]), bloom_from(d, w, views[1])]
+        own = .Some(Own { views, groups })
+        for x in groups { made.push(.BindGroup(x)) }
+        for x in shown_groups { made.push(.BindGroup(x)) }
+        for x in bloom_first_groups { made.push(.BindGroup(x)) }
+        for x in views { made.push(.TextureView(x)) }
+    }
+    for x in bloom_down_groups { made.push(.BindGroup(x)) }
+    for x in bloom_up_groups { made.push(.BindGroup(x)) }
+    for x in bloom_views { made.push(.TextureView(x)) }
+    for x in glares { made.push(.Texture(x)) }
+    for x in [clusters_group, lit_group, kept_group, mirror_group, settle_group, over_group, occlude_group, soften_group, shown_group] { made.push(.BindGroup(x)) }
+    for x in [base_view, normal_view, kind_view, motion_view, depth_view, light_view, light_copy_view, depth_copy_view, loose_view, mirror_view, traced_view, rays_view, mirror_before_view, rays_before_view, ragged_view, open_view, shown_view] { made.push(.TextureView(x)) }
     if large_view is .Some(x) { made.push(.TextureView(x)) }
-    for x in [base, normal, kind, motion, depth, depth_copy, light, light_copy, loose, mirror, ragged, open, shown] { made.push(.Texture(x)) }
+    for x in [base, normal, kind, motion, depth, depth_copy, light, light_copy, loose, mirror, traced, rays, mirror_before, rays_before, ragged, open, shown] { made.push(.Texture(x)) }
     if enlarged is .Some(x) { made.push(.Texture(x)) }
+    for x in turns { made.push(.Texture(x)) }
     made.push(.Buffer(clusters))
     Sheets {
-        sizes: s, clusters_group, lit_group, kept_group, mirror_group, over_group, occlude_group, soften_group, shown_group
-        base_view, normal_view, kind_view, motion, motion_view, depth, depth_view, depth_copy, light, light_view, light_copy, loose_view, mirror_view, ragged_view, open_view, shown, shown_view
+        sizes: s, clusters_group, lit_group, kept_group, mirror_group, settle_group, over_group, occlude_group, soften_group, bloom_down_groups, bloom_up_groups, bloom_views, bloom_first_groups, shown_groups, own
+        base_view, normal_view, kind_view, motion, motion_view, depth, depth_view, depth_copy, light, light_view, light_copy, loose_view, mirror, mirror_view, traced_view, rays, rays_view, mirror_before, rays_before, ragged_view, open_view, shown, shown_view
         scaler, enlarged_by: said, made
     }
 }
@@ -470,7 +586,7 @@ fn Studio.open(sizes: Sizes, how: How) -> Studio needs { bgpu.Gpu, std.Log } fai
     let works = Works.new(device, sizes, window_format, timed, mut faults)
     let period = device.get_timestamp_period()
     let Door { instance, adapter, surface } = move door
-    let studio = Studio { instance: move instance, adapter: move adapter, device: move device, surface: move surface, works, how: How { timed, plain: how.plain, to: how.to }, name, metal: api == "Metal", period }
+    let studio = Studio { instance: move instance, adapter: move adapter, device: move device, surface: move surface, works, how: How { timed, ..how }, name, metal: api == "Metal", period }
     let wrongs: Option<str> = if !faults.is_empty() { .Some(faults[0].clone()) } else { match try { wrong(studio.device, "making the deferred path")? } { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) } }
     if wrongs is .Some(why) {
         studio.close()
@@ -545,6 +661,7 @@ fn Studio.fill(s: Studio, k: FramePack) needs { bgpu.Gpu, std.Log } {
     s.put(w.lamps, k.lamps)
     s.put(w.boxes, k.boxes)
     s.put(w.pools, k.pools)
+    s.put(w.roofs, k.roofs)
     s.put(w.casts, k.casts)
 }
 
@@ -618,12 +735,31 @@ fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, t: Sheets,
         drawn = drawn | 8 | 16
     }
     if parts.reflections {
-        let mirror = e.begin_render_pass(label: "mirror", color_attachments: [.Some(.{ view: t.mirror_view, ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark(5))
+        // With the second pass the two are under one pair of marks, as the shadow maps are.
+        let (begins, ends): (Option<bgpu.PassTimestampWrites>, Option<bgpu.PassTimestampWrites>) = match w.marks {
+            .Some(set) if parts.settle => (.Some(.{ query_set: set, beginning_of_pass_write_index: .Some(10), end_of_pass_write_index: .None }), .Some(.{ query_set: set, beginning_of_pass_write_index: .None, end_of_pass_write_index: .Some(11) })),
+            _ => (s.mark(5), .None),
+        }
+        let mirror = e.begin_render_pass(
+            label: "mirror", color_attachments: [.Some(.{ view: if parts.settle { t.traced_view } else { t.mirror_view }, ops: .{ load: .Clear(DARK) } }), .Some(.{ view: t.rays_view, ops: .{ load: .Clear(DARK) } })],
+            timestamp_writes: begins,
+        )
         mirror.set_pipeline(w.mirror)
         mirror.set_bind_group(0, w.globals_group)
         mirror.set_bind_group(1, t.mirror_group)
         mirror.draw(0..3)
         mirror.end(mut e)
+        if parts.settle {
+            let settle = e.begin_render_pass(label: "settle", color_attachments: [.Some(.{ view: t.mirror_view, ops: .{ load: .Clear(DARK) } })], timestamp_writes: ends)
+            settle.set_pipeline(w.settle)
+            settle.set_bind_group(0, w.globals_group)
+            settle.set_bind_group(1, t.settle_group)
+            settle.draw(0..3)
+            settle.end(mut e)
+            let half = bgpu_types.Extent3d { width: std.num.max(t.sizes.inner.width / 2, 1), height: std.num.max(t.sizes.inner.height / 2, 1), depth_or_array_layers: 1 }
+            e.copy_texture_to_texture(.{ texture: t.mirror }, .{ texture: t.mirror_before }, half)
+            e.copy_texture_to_texture(.{ texture: t.rays }, .{ texture: t.rays_before }, half)
+        }
         drawn = drawn | 32
     }
     if hides {
@@ -685,7 +821,7 @@ fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, t: Sheets,
         }
         over.end(mut e)
         drawn = drawn | 128
-    } else if t.scaler is .Some(_) {
+    } else if t.scaler is .Some(_) || t.own is .Some(_) {
         // The picture of where the history is not to be trusted has to be empty when nothing is drawn on it.
         let empty = e.begin_render_pass(label: "loose", color_attachments: [.Some(.{ view: t.loose_view, ops: .{ load: .Clear(DARK) } })])
         empty.end(mut e)
@@ -693,16 +829,53 @@ fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, t: Sheets,
     drawn
 }
 
+/// Our own upscale, if it is this one's. After a cut what was kept is emptied first, and so counts for nothing.
+fn Studio.record_own(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, turn: u64, cut: bool) -> bool needs { bgpu.Gpu, std.Log } {
+    let .Some(own) = t.own else { return false }
+    if cut {
+        let empty = e.begin_render_pass(label: "forget", color_attachments: [.Some(.{ view: own.views[1 - turn], ops: .{ load: .Clear(DARK) } })])
+        empty.end(mut e)
+    }
+    let pass = e.begin_render_pass(label: "upscale", color_attachments: [.Some(.{ view: own.views[turn], ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark(8))
+    pass.set_pipeline(s.works.upscale)
+    pass.set_bind_group(0, s.works.globals_group)
+    pass.set_bind_group(1, own.groups[turn])
+    pass.draw(0..3)
+    pass.end(mut e)
+    true
+}
+
+/// The glare: down to its smallest picture and up again to its largest, each step laid on what is there.
+fn Studio.record_bloom(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, turn: u64) needs { bgpu.Gpu, std.Log } {
+    let w = s.works
+    let last = BLOOM_LEVELS * 2 - 2
+    for i in 0..last + 1 {
+        let down = i < BLOOM_LEVELS
+        let to = if down { i } else { last - i }
+        // Many passes under one pair of marks, as the shadow maps are.
+        let marks: Option<bgpu.PassTimestampWrites> = match w.marks {
+            .Some(set) if i == 0 || i == last => .Some(bgpu.PassTimestampWrites { query_set: set, beginning_of_pass_write_index: if i == 0 { .Some(22) } else { .None }, end_of_pass_write_index: if i == last { .Some(23) } else { .None } }),
+            _ => .None,
+        }
+        let pass = e.begin_render_pass(label: "bloom", color_attachments: [.Some(.{ view: t.bloom_views[to], ops: .{ load: if down { .Clear(DARK) } else { .Load } } })], timestamp_writes: marks)
+        pass.set_pipeline(if i == 0 { w.bloom_first } else if down { w.bloom_down } else { w.bloom_up })
+        pass.set_bind_group(0, w.globals_group)
+        pass.set_bind_group(1, if i == 0 { t.bloom_first_groups[turn] } else if down { t.bloom_down_groups[to] } else { t.bloom_up_groups[to] })
+        pass.draw(0..3)
+        pass.end(mut e)
+    }
+}
+
 /// How the last pass reaches what it draws on, a picture or a window's frame: the two pipelines for its format.
 @derive(Copy)
 struct Glass { view: bgpu.TextureView, tonemap: bgpu.RenderPipeline, words: bgpu.RenderPipeline }
 
 /// The last pass, with `words` items over all else.
-fn Studio.record_shown(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, to: Glass, words: u64) needs { bgpu.Gpu, std.Log } {
+fn Studio.record_shown(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, turn: u64, to: Glass, words: u64) needs { bgpu.Gpu, std.Log } {
     let show = e.begin_render_pass(label: "tonemap", color_attachments: [.Some(.{ view: to.view, ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark(9))
     show.set_pipeline(to.tonemap)
     show.set_bind_group(0, s.works.globals_group)
-    show.set_bind_group(1, t.shown_group)
+    show.set_bind_group(1, t.shown_groups[turn])
     show.draw(0..3)
     s.works.brush.draw(mut show, to.words, words)
     show.end(mut e)
@@ -713,7 +886,15 @@ fn Studio.pipelines(s: Studio) -> u32 {
     (c.render_pipelines.read() + c.compute_pipelines.read()).to_u32()
 }
 
+/// Waits until the chip is done with the frame before the last. Before a window's texture is taken and never after: on a page a wait
+/// gives the turn back to the browser, which takes the canvas's texture away then.
+fn Studio.wait_for_room(s: Studio, g: Going) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if s.how.timed { return }
+    if g.sent[0] is .Some(old) { let _ = try { s.device.poll(.Wait { submission_index: .Some(old), timeout: .None })? } catch { _ => fail GpuError { why: "the chip stopped answering" } } }
+}
+
 fn Studio.draw(s: Studio, mut g: Going, f: Frame) -> Drew needs { bgpu.Gpu, std.Log, Fx } fails { GpuError } {
+    s.wait_for_room(g)?
     let to = Glass { view: g.laid()?.shown_view, tonemap: s.works.tonemap, words: s.works.brush.pipeline }
     s.draw_to(mut g, f, to)?
 }
@@ -724,11 +905,10 @@ fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: Glass) -> Drew needs { 
     let words = g.words.spend(g.pack.sizes.output)?
     // A frame that was refused leaves nothing behind.
     let cut = f.cut || g.pack.number == 0
-    let jitter: [f32; 2] = if scaler_there is .Some(_) { jitter_of(if cut { 0 } else { g.pack.number }) } else { [0.0, 0.0] }
+    let number = if cut { 0 } else { g.pack.number }
+    let turn = (number % 2).to_u64()
+    let jitter: [f32; 2] = if s.how.plain { [0.0, 0.0] } else { jitter_of(number) }
     g.pack.pack(f, g.spans, g.images, jitter)?
-    if !s.how.timed && g.sent[0] is .Some(old) {
-        let _ = try { s.device.poll(.Wait { submission_index: .Some(old), timeout: .None })? } catch { _ => fail GpuError { why: "the chip stopped answering" } }
-    }
     s.fill(g.pack)
     let t = g.laid()?
     let e = s.device.create_command_encoder()
@@ -742,14 +922,19 @@ fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: Glass) -> Drew needs { 
         e = s.device.create_command_encoder()
         drawn = drawn | 256
     }
-    s.record_shown(mut e, t, to, words)
+    if s.record_own(mut e, t, turn, cut) { drawn = drawn | 256 }
+    if f.glares() {
+        s.record_bloom(mut e, t, turn)
+        drawn = drawn | 2048
+    }
+    s.record_shown(mut e, t, turn, to, words)
     sent = s.device.submit([e.finish()])
     wrong(s.device, "drawing a frame")?
     g.sent = [g.sent[1], sent]
     if s.how.timed {
         let _ = try { s.device.poll()? } catch { _ => fail GpuError { why: "the chip stopped answering" } }
-        g.times = s.read_marks(drawn | 512)?
-        g.times.passes[8] = upscale
+        g.times = s.read_marks(drawn | 512, scaler_there is .Some(_))?
+        if scaler_there is .Some(_) { g.times.passes[8] = upscale }
     }
     let particles: u32 = 0
     for n in g.pack.pool_counts { particles += n }
@@ -768,6 +953,7 @@ fn Studio.present(s: Studio, mut g: Going, f: Frame, size: Size, read: bool) -> 
         g.readable = g.readable || read
         configure(surface, s.adapter, s.device, s.name, s.works.window_format, size, g.readable)?
     }
+    s.wait_for_room(g)?
     let shot = try { surface.get_current_texture(s.device)? } catch { why => {
         if why is .Lost | .Validation { fail GpuError { why: "the window gave no frame: $why" } }
         if why is .Outdated { configure(surface, s.adapter, s.device, s.name, s.works.window_format, size, g.readable)? }
@@ -790,7 +976,7 @@ fn Studio.present(s: Studio, mut g: Going, f: Frame, size: Size, read: bool) -> 
 
 /// The last frame's marks, in milliseconds. They are copied out only after the wait and in a submission of their own:
 /// in the frame's own they are sometimes the frame before's (bgpu#9).
-fn Studio.read_marks(s: Studio, drawn: u32) -> Times needs { bgpu.Gpu, std.Log } fails { GpuError } {
+fn Studio.read_marks(s: Studio, drawn: u32, metalfx: bool) -> Times needs { bgpu.Gpu, std.Log } fails { GpuError } {
     let out = Times {}
     let .Some(set) = s.works.marks else { return out }
     let e = s.device.create_command_encoder()
@@ -800,7 +986,7 @@ fn Studio.read_marks(s: Studio, drawn: u32) -> Times needs { bgpu.Gpu, std.Log }
     let bytes = try { s.device.read_buffer(s.works.numbers_read)? } catch { bgpu.Error { message, .. } => fail GpuError { why: "the marks could not be read: $message" } }
     let (first, last): (u64, u64) = (std.u64.MAX, 0)
     for p in 0..PASSES.len() {
-        if drawn & (1u32 << p.to_u32()) == 0 || p == 8 { continue }
+        if drawn & (1u32 << p.to_u32()) == 0 || (p == 8 && metalfx) { continue }
         let (from, to) = (long(bytes, p * 16), long(bytes, p * 16 + 8))
         if to < from { continue }
         out.passes[p] = (to - from).to_f32() * s.period / 1000000.0
@@ -879,6 +1065,7 @@ pub layer Frames.Bgpu(room: Sizes, how: How): Frames needs { bgpu.Gpu, std.Log, 
     fn sizes() -> Sizes { std.sync.Shared.with_mutex<Going, Sizes>(kept, { (mut g: Going) -> Sizes => g.pack.sizes }) }
     fn add_solid(s: Solid) -> SolidId fails { GpuError } { std.sync.Shared.with_mutex<Going, SolidId>(kept, { (mut g: Going) -> SolidId => open.add_solid(mut g, s)? }) }
     fn add_image(i: Image) -> ImageId fails { GpuError } { std.sync.Shared.with_mutex<Going, ImageId>(kept, { (mut g: Going) -> ImageId => open.add_image(mut g, i)? }) }
+    fn clear() { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => g.spans.clear(); g.images = 0 }) }
     fn write(mut words: text.Canvas) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.works.brush.take(open.device, mut g.words, mut words)? }) }
     fn draw(f: Frame) -> Drew fails { GpuError } { std.sync.Shared.with_mutex<Going, Drew>(kept, { (mut g: Going) -> Drew => open.draw(mut g, f)? }) }
     fn present(f: Frame, size: Size) -> Shown fails { GpuError } { std.sync.Shared.with_mutex<Going, Shown>(kept, { (mut g: Going) -> Shown => if open.present(mut g, f, size, false)? is .Some(_) { Shown.Presented } else { Shown.Skipped } }) }

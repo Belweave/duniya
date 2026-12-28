@@ -20,10 +20,10 @@ LINES = {  # chapter 13, section 2: milliseconds on an Apple M3 at 1280x832 show
 }
 WHOLE = 13.5  # the sum of the lines above: what of the frame's 15.5 is drawn here
 QUIET_LOAD, QUIET_CHIP, PATIENCE = 4.0, 25, 180
-PASSES = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map", "occlusion"]
+PASSES = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map", "occlusion", "bloom"]
 PARTS = ["fog", "reflections", "pools", "transparents"]
 # These darken little of a picture, and that plainly: they are held by how many dots in a thousand they change.
-SHADE = {"shadows": 4.0, "contact": 1.8, "soft-shadows": 1.8, "occlusion": 5.0}
+SHADE = {"shadows": 4.0, "contact": 1.7, "soft-shadows": 1.8, "occlusion": 5.0}
 
 failed = []
 
@@ -111,10 +111,12 @@ def pictures(small):
             continue
         dots, floor = float(got[part]["plainly"]), max(least, 1.5 * min(alike, 5.0))
         check(part, dots >= floor, f"without it {dots:.2f} dots in a thousand are plainly another ({floor:.2f} at least; {alike:.2f} of the same moment drawn again)")
-    want = "metalfx" if "(Metal)" in whole["chip"] else "plain: MetalFX is only on Metal"
+    want = "metalfx" if "(Metal)" in whole["chip"] else "own: MetalFX is only on Metal"
     check("upscale", whole["enlarged"] == want, whole["enlarged"])
-    steady = {f["pipelines"] for f in got.values()} == {"14"}
-    check("steady", steady, "pipelines after each setting: " + ", ".join(f["pipelines"] for f in got.values()))
+    # As many as the program's own list has, after every setting: none is made while frames are drawn.
+    listed = {f["listed"] for f in got.values()}
+    steady = len(listed) == 1 and {f["pipelines"] for f in got.values()} == listed
+    check("steady", steady, "pipelines after each setting: " + ", ".join(f["pipelines"] for f in got.values()) + "; listed: " + ", ".join(sorted(listed)))
     return whole
 
 

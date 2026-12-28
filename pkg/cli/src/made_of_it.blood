@@ -1,0 +1,281 @@
+/// What is made of a game's own place besides a picture: a film, what it sounds like, and the app. The first two go over the last ticks of the
+/// session once more; the app is built from the project's folder by `pkg/ship`.
+namespace duniya
+
+/// How many ticks a film or a listening goes over: at most ten seconds, so that an answer comes while one waits.
+pub type Stretch = u64 where self >= 30 && self <= 600
+
+/// Make a short silent film of the last ticks of a game's own place, as the player saw them.
+@derive(cmd.Command)
+@cmd.Command(area: .Look,
+    when: "how something moves is in question: a door on its way, a lamp that flickers, the figure's walk",
+    when_not: "one moment is enough: look is quicker, and costs you less to read",
+    next: "look listen",
+    example: "film out/walk.mp4 --ticks 120",
+    errors: "no_world: the session holds no world, so load first; no_light: the level has no light of its own; no_such_tick: the session has not that many ticks yet; no_chip: there is no deferred frame on this machine; look_failed: a picture could not be made; no_program: ffmpeg is not installed, and the pictures of the film are kept; outside_project: the file is not inside the project; file_failed: a file could not be written; hash_differs: going over the ticks again came to another world, a fault in the engine; sim_stopped: the ticks could not be made again, a fault in the engine; image_missing: the tape names an image of the game that is not kept here; game_refused: the game could not be started again; no_engine: this process reaches nothing outside its project; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct Film {
+    /// Where to write it, from the project's folder: an .mp4.
+    @cmd.Command(positional: true)
+    file: str = "out/film.mp4",
+    /// How many of the last ticks.
+    @cmd.Command(unit: "ticks, 60 to a second")
+    ticks: Stretch = 180,
+}
+
+/// The film.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Filmed {
+    /// The whole path of the film, thirty pictures a second, 960 by 600.
+    pub path: str,
+    /// Twelve of its pictures on one sheet, in order from the upper left. Over MCP it is sent with the answer.
+    pub sheet: str,
+    /// The first tick that is in it, and the last.
+    pub from_tick: u64,
+    pub to_tick: u64,
+    /// How many pictures it has.
+    pub pictures: u64,
+    /// What one frame of these ticks takes the graphics chip at the window's size, 1920 by 1200, in milliseconds: the middle one, and the slowest but
+    /// for one in a hundred. A frame at 60 a second has 13.5. -1 when this chip keeps no time.
+    pub frame_ms: f32,
+    pub frame_ms_worst: f32,
+    /// The same in words, and what to do when it is too much.
+    pub cost: str,
+}
+
+/// The chip's time for one frame at sixty a second, less what a window's own drawing and the system take (chapter 13).
+pub const FRAME_MS: f32 = 13.5
+
+priv fn tenths(x: f32) -> str { let n = (x * 10.0 + 0.5).to_u32(); "${n / 10}.${n % 10}" }
+
+/// The middle, the slowest but for one in a hundred, and what is said of them.
+pub fn cost_of(move took: Vec<f32>) -> (f32, f32, str) {
+    if took.is_empty() { return (-1.0, -1.0, "this chip keeps no time of its frames") }
+    took.sort_by { x, y => x.cmp(y) }
+    let (middle, worst) = (took[took.len() / 2], took[(took.len() - 1) * 99 / 100])
+    let words = "a frame takes the chip ${tenths(middle)} ms, the slowest of a hundred ${tenths(worst)}; there are ${tenths(FRAME_MS)} at 60 a second, and other work on this machine counts in"
+    let more = if middle > FRAME_MS { "TOO MUCH: $words. Take away lamps that throw shadows, rain or steam, or give the light `quality: 2`" } else if worst > FRAME_MS { "$words. Some come late: film once more when the machine is quiet, and if it stays so, take a lamp's shadow away" } else { words }
+    (middle, worst, more)
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn film(a: Film) -> cmd.Did<duniya.Filmed> needs { duniya.Shop, daemon.Worlds, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
+    let n: u64 = a.ticks
+    if !a.file.ends_with(".mp4") { fail cannot("file_failed", "a film is an .mp4, and `${a.file}` is none", "`film out/film.mp4`") }
+    let reel = daemon.Worlds.reel(n, daemon.Eyes.on_chip())?
+    let shot = daemon.Eyes.shoot(reel)?
+    let folder = ".duniya/film"
+    let size = gfx.Size { width: daemon.LIT.width / 2, height: daemon.LIT.height / 2 }
+    let last = ""
+    for i in 0..shot.pictures.len() {
+        let number = "0000$i"
+        last = daemon.Files.write("$folder/${number[(number.len() - 5)..number.len()]}.png", gfx.png(shot.pictures[i], size), false)?
+    }
+    let sheet = daemon.Files.write("${daemon.LOOKS_FOLDER}/film-t${reel.to_tick}-sheet.png", daemon.sheet_of(shot.pictures, size), false)?
+    let sheet_hash = daemon.file_hash(daemon.Files.read(sheet, false)?.bytes.view_of())
+    // Room is made for the file by writing nothing into it, and that it lies in the project is held there.
+    let path = daemon.Files.write(a.file, [], false)?
+    let from = "${last[0..last.len() - 9]}%05d.png"
+    let (code, said) = Shop.runs(["ffmpeg", "-loglevel", "error", "-y", "-framerate", "30", "-i", from.clone(), "-frames:v", "${shot.pictures.len()}", "-an", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path.clone()], "")?
+    if code != 0 { fail cannot("no_program", "ffmpeg ended with $code: ${live.one_line(said)}. The pictures are at $from", "make the film from them by hand") }
+    let n = shot.pictures.len()
+    let (frame_ms, frame_ms_worst, cost) = cost_of(move shot.chip_ms)
+    cmd.Done.new(cmd.Unchecked.of("nobody has watched it, and it has no sound: listen says what these ticks sound like"))
+        .with_proof("picture", sheet, sheet_hash)
+        .answer(duniya.Filmed { path, sheet, from_tick: reel.from_tick, to_tick: reel.to_tick, pictures: n, frame_ms, frame_ms_worst, cost })
+}
+
+/// Say what the last ticks of a game's own place sound like, with no loudspeaker: loudness, clicks, silences, every sound that began, and a picture of it.
+@derive(cmd.Command)
+@cmd.Command(area: .Look,
+    when: "you gave something a sound, or want to know what a player hears; nobody at the machine hears it",
+    when_not: "you want to know whether it sounds good: no command can tell",
+    next: "step look film",
+    example: "listen --ticks 240",
+    errors: "no_world: the session holds no world, so load first; no_light: the level has no light and no sounds of its own; no_such_tick: the session has not that many ticks yet; outside_project: a file is not inside the project; file_failed: a file could not be written; hash_differs: going over the ticks again came to another world, a fault in the engine; sim_stopped: the ticks could not be made again, a fault in the engine; image_missing: the tape names an image of the game that is not kept here; game_refused: the game could not be started again; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct Listen {
+    /// How many of the last ticks.
+    @cmd.Command(unit: "ticks, 60 to a second")
+    ticks: Stretch = 240,
+}
+
+/// What was heard.
+@derive(std.Json, std.JsonSchema)
+pub struct Heard {
+    /// The first tick that was listened to, and the last.
+    pub from_tick: u64,
+    pub to_tick: u64,
+    /// The sound as a WAV file.
+    pub wav: str,
+    /// Its wave, and below it which pitches when. Over MCP it is sent with the answer.
+    pub picture: str,
+    /// How loud the whole is, and its loudest 400 ms, by ITU-R BS.1770, in LUFS. A game at night is about -40 to -25 as a whole.
+    pub lufs: f32,
+    pub loudest_lufs: f32,
+    /// The highest peak, in decibels under full scale. Over -1 it may crackle.
+    pub true_peak_db: f32,
+    /// What is wrong with it, in words: clicks, clipped tops, a sound that began and could not be heard. Empty is a pass.
+    pub findings: Vec<str>,
+    /// Every sound that began, as `tick N at S s: NAME, L dB at the ears`: 24 at most.
+    pub sounds: Vec<str>,
+    /// How many more there were.
+    pub left_out: u64,
+}
+
+priv fn tenth(x: f32) -> str { let n = (x.abs() * 10.0 + 0.5).to_u64(); "${if x < 0.0 && n > 0 { "-" } else { "" }}${n / 10}.${n % 10}" }
+
+@derive(cmd.Run, cmd.List)
+pub fn listen(a: Listen) -> cmd.Did<duniya.Heard> needs { daemon.Worlds, daemon.Files } fails { cmd.Refusal } {
+    let n: u64 = a.ticks
+    let got = daemon.Worlds.hear(n)?
+    let stem = "${daemon.LOOKS_FOLDER}/listen-t${got.to_tick}"
+    let wav = daemon.Files.write("$stem.wav", got.wav, false)?
+    let picture = daemon.Files.write("$stem.png", got.picture, false)?
+    let sounds: Vec<str> = []
+    for s in got.heard.sounds { if sounds.len() < 24 { sounds.push("tick ${s.tick} at ${tenth(s.seconds)} s: ${s.what}, ${tenth(s.level_db)} dB at the ears") } }
+    cmd.Done.new(cmd.Unchecked.of("nobody has listened: faults that can be counted were looked for, and whether it sounds right is not known")
+            .and("lamps hum and are not in the list of what began"))
+        .with_proof("picture", picture, daemon.file_hash(got.picture.view_of()))
+        .with_proof("sound", wav, daemon.file_hash(got.wav.view_of()))
+        .answer(duniya.Heard {
+            from_tick: got.from_tick, to_tick: got.to_tick, wav, picture, lufs: got.heard.lufs, loudest_lufs: got.heard.loudest_lufs, true_peak_db: got.heard.true_peak_db
+            findings: got.heard.findings.clone(), left_out: got.heard.sounds.len() - sounds.len(), sounds
+        })
+}
+
+/// Make the project's game into one macOS app that needs nothing of ours, and try it: it draws its first picture, and with a tape it plays that to the same hash.
+@derive(cmd.Command)
+@cmd.Command(area: .Keep,
+    when: "you want to give the game to somebody, or to see that it stands alone",
+    when_not: "you only want to play it: play is there at once, and takes your edits",
+    next: "play",
+    example: "app",
+    errors: "no_game: the project has no app.json or no game; no_mac: an app is made on macOS only; not_shipped: the app could not be made, and the refusal says what was said; not_alone: the app was made and did not hold when it was tried; no_engine: this process reaches nothing outside its project, or a part of the engine is missing; no_program: python3 or another program is not there; outside_project: a file is not inside the project; file_failed: a file could not be read or written")
+pub struct App {
+    /// Also play this tape of the project in the app, and hold it to the hash that was saved with it: tape-save writes one.
+    tape: Option<str> = .None,
+}
+
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct AppMade {
+    /// The whole path of the app. A double click plays it.
+    pub app: str,
+    /// Its size in bytes.
+    pub bytes: u64,
+    /// The first picture it draws, by itself, in an empty home.
+    pub picture: str,
+    /// What came of the tape: `the same hash at tick N`; empty when none was given.
+    pub tape: str,
+    /// The rules it was held to.
+    pub held: str,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn make_app(a: App) -> cmd.Did<duniya.AppMade> needs { duniya.Shop, daemon.Files } fails { cmd.Refusal } {
+    if !(std.os.target() is std.os.Os.MacOs) { fail cannot("no_mac", "an .app is made on macOS only, and this is another system", "run it on a Mac with Apple silicon; load, step, look and tapes work here") }
+    let (root, engine) = (Shop.project()?, Shop.engine()?)
+    let (manifest, there) = Shop.at(std.path.join(root, "app.json"))?
+    if there != .AFile { fail cannot("no_game", "the project $root has no app.json, which says what the app is called", "`new ../my-game` makes a game that has one: copy it from there") }
+    let (code, said) = Shop.runs(["python3", std.path.join(engine, "pkg/ship/tools/ship.py"), manifest, "--out", std.path.join(root, "out")], root)?
+    let (app, bytes, held) = ("", 0u64, "")
+    for line in said.lines() {
+        if line.starts_with("shipped ") { app = line[8..line.len()].clone() }
+        if line.ends_with(" bytes  all") { bytes = std.num.parse_u64(line.trim().replace(",", "").replace(" bytes  all", "")) ?? 0 }
+        if line.contains("  held: ") || line.starts_with("  held: ") { held = line.trim().clone() }
+    }
+    if code != 0 || app.is_empty() { fail cannot("not_shipped", "the app was not made: ${live.one_line(said)}", "mend what it names, then `app` again") }
+    // Tried as on another person's Mac: a home of its own with nothing in it, and no path but the system's.
+    let slug = slug_of(std.path.file_name(root) ?? "")
+    let (_, info) = Shop.runs(["plutil", "-extract", "CFBundleExecutable", "raw", "$app/Contents/Info.plist"], "")?
+    let (_, id) = Shop.runs(["plutil", "-extract", "CFBundleIdentifier", "raw", "$app/Contents/Info.plist"], "")?
+    let program = "$app/Contents/MacOS/${if info.trim().is_empty() { slug } else { info.trim().clone() }}"
+    let home = std.path.join(root, ".duniya/app-home")
+    let alone: Vec<str> = ["/usr/bin/env", "-i", "HOME=$home", "PATH=/usr/bin:/bin", program]
+    let _ = Shop.runs(["mkdir", "-p", home.clone()], "")?
+    let first = alone.clone()
+    first.push("first")
+    let (drew, what) = Shop.runs(first, "/")?
+    if drew != 0 { fail cannot("not_alone", "the app at $app was made and drew no first picture: ${live.one_line(what)}", "look at what it says; report it if the game itself plays") }
+    let picture = daemon.Files.read(".duniya/app-home/Library/Application Support/${id.trim()}/first.png", false)?
+    let full = daemon.Files.write("${daemon.LOOKS_FOLDER}/app-first.png", picture.bytes, false)?
+    let tape = ""
+    if a.tape is .Some(t) {
+        let file = daemon.Files.read(t, false)?
+        let play = alone.clone()
+        play.push("replay=${file.path}")
+        let (ended, told) = Shop.runs(play, "/")?
+        if ended != 0 { fail cannot("not_alone", "the app at $app does not play the tape as it was saved: ${live.one_line(told)}", "make the tape again on the game as it is now: a swap in it, or another level, is not in the app") }
+        for line in told.lines() { if line.contains("same_as_saved=true") { tape = "the same hash at ${line.replace("replay ", "").replace(" same_as_saved=true", "")}" } }
+        if tape.is_empty() { tape = "played to its end; the tape names no hash to hold it against" }
+    }
+    cmd.Done.new(cmd.Unchecked.of("its window was not opened: that it plays by hand, and is heard, nobody has seen")
+            .and("it is sealed for this Mac and not signed for others: a copy that comes to another Mac by the web is refused there until its owner allows it (pkg/ship/README.md)"))
+        .with_change("app/bytes", 0, bytes)
+        .with_proof("picture-app", full, daemon.file_hash(picture.bytes.view_of()))
+        .answer(duniya.AppMade { app, bytes, picture: full, tape, held })
+}
+
+/// Make the project's game into a folder that any web server can show: the same game in a browser, with nothing to install.
+@derive(cmd.Command)
+@cmd.Command(name: "page", area: .Keep,
+    when: "you want to put the game on a website, or show it to somebody who has no Mac",
+    when_not: "you only want to play it: play is there at once, and takes your edits",
+    next: "app",
+    example: "page",
+    errors: "no_game: the project has no app.json or no game; not_shipped: the page could not be made, and the refusal says what was said; not_alone: the page was made and did not play when it was tried in a browser; no_engine: this process reaches nothing outside its project, or a part of the engine is missing; no_program: python3 or another program is not there; outside_project: a file is not inside the project; file_failed: a file could not be read or written")
+pub struct WebPage {
+    /// Do not try it in a browser. Without this it is opened in one that is installed here, with no window and no sound.
+    untried: bool = false,
+}
+
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct PageMade {
+    /// The whole path of the folder. Put all of it on a server, under any name: `https://.../demos/one/`.
+    pub page: str,
+    /// Its size in bytes, and what comes over the line when the server packs what it sends (gzip), as most do.
+    pub bytes: u64,
+    pub packed: u64,
+    /// The browser it was tried in just now, and how long after it was opened it asked for its first picture; empty when none was.
+    pub tried: str,
+    /// The first picture that browser drew, as a PNG.
+    pub picture: str,
+    /// Which browsers can play it.
+    pub browsers: str,
+    /// A line for a shell that serves it on this machine alone, and the address to open then. A page cannot be opened as a file.
+    pub serve: str,
+    pub open: str,
+    /// The rules it was held to.
+    pub held: str,
+}
+
+const BROWSERS: str = "tried by the engine's makers: a Chromium of version 159 on a Mac. By their own makers' word also Chrome and Edge from 137, Safari from 27, Firefox from 153, on a computer. Another one is told in a sentence what it lacks"
+const PAGE_PORT: u32 = 8460
+
+@derive(cmd.Run, cmd.List)
+pub fn make_page(a: WebPage) -> cmd.Did<duniya.PageMade> needs { duniya.Shop, daemon.Files } fails { cmd.Refusal } {
+    let (root, engine) = (Shop.project()?, Shop.engine()?)
+    let (manifest, there) = Shop.at(std.path.join(root, "app.json"))?
+    if there != .AFile { fail cannot("no_game", "the project $root has no app.json, which says what the game is called", "`new ../my-game` makes a game that has one: copy it from there") }
+    let (code, said) = Shop.runs(["python3", std.path.join(engine, "pkg/page/tools/page.py"), manifest, "--out", std.path.join(root, "out")], root)?
+    let (page, bytes, packed, held) = ("", 0u64, 0u64, "")
+    for line in said.lines() {
+        if line.starts_with("made ") { page = line[5..line.len()].clone() }
+        if line.ends_with(" gzipped  all") {
+            let numbers = [(std.num.parse_u64(w.replace(",", "")) ?? 0) for w in line.split(" ") if !w.is_empty() && w.byte(0) >= 48 && w.byte(0) <= 57]
+            if numbers.len() == 2 { bytes = numbers[0]; packed = numbers[1] }
+        }
+        if line.starts_with("  held: ") { held = line.trim().clone() }
+    }
+    if code != 0 || page.is_empty() { fail cannot("not_shipped", "the page was not made: ${live.one_line(said)}", "mend what it names, then `page` again") }
+    let (tried, picture) = ("", "")
+    let left = cmd.Unchecked.of("it has no sound in a browser yet, no touch, and keeps nothing: a visit begins anew")
+    if !a.untried {
+        let to = daemon.Files.write("${daemon.LOOKS_FOLDER}/page-first.png", [], false)?
+        let (ended, told) = Shop.runs(["python3", std.path.join(engine, "pkg/page/tools/trying.py"), page.clone(), "--picture", to.clone()], root)?
+        if ended == 1 { fail cannot("not_alone", "the page at $page was made and did not play: ${live.one_line(told)}", "look at what it says; `page --untried` keeps it as it is; report it if `play --unseen` holds") }
+        for line in told.lines() { if line.starts_with("tried ") { tried = line[6..line.len()].clone(); picture = to.clone() } }
+    }
+    if tried.is_empty() { left = left.and("it was opened in no browser: that it plays, nobody has seen") } else { left = left.and("it was tried in one browser with no window: by hand, and in the others, nobody has played it") }
+    let done = cmd.Done.new(left).with_change("page/bytes", 0, bytes)
+    if !picture.is_empty() { done = done.with_proof("picture-page", picture, daemon.file_hash(daemon.Files.read(picture, false)?.bytes.view_of())) }
+    done.answer(duniya.PageMade { page, bytes, packed, tried, picture, browsers: BROWSERS, serve: "python3 -m http.server -b 127.0.0.1 -d ${quoted_for_shell(page)} $PAGE_PORT", open: "http://127.0.0.1:$PAGE_PORT/", held })
+}

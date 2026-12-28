@@ -1,7 +1,7 @@
 # 18 — Light
 
 What light in Duniya has to do, said so that it can fail. Chapter 13 has the frame, the bake (its sections 3
-and 6) and the lamps that move (section 11). **Nothing in this chapter is in the engine.** A trial in December 2026
+and 6) and the lamps that move (section 11). **Nothing in this chapter is in the engine** but two small things of section 5: a flicker (`scenery.flicker`), and a lamp's light through cloth and paper (`Material.thin`). A trial in December 2026
 built the reference, the bake, the preview and the torch for two small rooms, one bright and one dark, with a doorway
 between them, on a MacBook Air M3 through bgpu. Where this chapter says "in the trial", it was measured there. Other numbers are estimates.
 
@@ -73,7 +73,7 @@ Then `judge` works for lamps, spots and torches, and later for fog, without wait
 |---|---|
 | Torch, searchlight, beacon | A clustered spot with a shadow (chapter 13, section 11) |
 | **Its bounce (D-151)** | The spot's own shadow map also keeps the colour and normal of what it hits. 64 points of it act as small lamps, summed each frame into the probes near by and eased. So a red wall reddens the face beside it. 0.06 ms in the trial, against a line of 0.4. It is one bounce, and in the trial's dark room that was under a third of the light from around |
-| Flicker | As chapter 13: a small lamp and a glow on one curve; or the weight of its part |
+| Flicker | As chapter 13: a small lamp and a glow on one curve; or the weight of its part. Each lamp has a pace of its own, or two waver together |
 | People in the room | *The shade on the room:* the bake keeps, for each texel, eight directions that bring an eighth of its light each, and the figure's capsules are laid over them, with no ray and no grain. *The light on the figure:* each limb has a light map of 12 by 8 texels, made anew each frame by rays that read the bake where they land, since what was missing is the shade a body throws on itself. In the trial the figure was then within 6 to 14% of the reference at twelve steps from the lamp into the dark, where one ray and plain probes gave 16 to 51%. 0.49 ms for one figure, about 0.43 for each one more, and 11 MB of bake for the two rooms. **Still open:** near a lamp the hard shade under a foot is far too faint; shadows are softer and greyer than they should be. Tried on capsules only, not on a skinned body |
 | A key light on a face | A lamp that belongs to a scene or a camera and lights only whom it names: film does it, and every engine of this kind does. It is told in the receipt, so that nobody takes it for the room's |
 | Sun and sky | Cached cascades, and a sky as a lamp in the bake |

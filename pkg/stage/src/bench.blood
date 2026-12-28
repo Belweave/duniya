@@ -1,0 +1,218 @@
+/// A room played by hand while its game is being made: the loop of `Hand`, with every edit of the game's sources taken as it comes. The window's
+/// loop turns it, and `unseen` does with no window. What is said over the picture, and where a session is kept, are the caller's.
+namespace stage
+
+fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () }
+fn hundredths(x: f32) -> str { "${(x * 100.0).to_i64().to_f64() / 100.0}" }
+
+/// Every so many pictures the game's sources are looked at.
+const LOOK_AT_SOURCES: u64 = 20
+
+/// One number for the game's sources as they are on the disk.
+pub fn sources_now(folder: str) -> u64 needs { std.sys.Fs } {
+    let h = std.hash.Xxh64.new(0)
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.ends_with(".blood") { continue }
+        h.update(std.bytes.of_str(e.name))
+        h.update(std.sys.Fs.read(std.path.join(folder, e.name)) ?? [])
+    }
+    h.finish()
+}
+
+/// The hand of `walk`, which plays, and the game's sources as they were when last looked at.
+pub struct Bench { hand: Hand, folder: str, on_disk: u64, aloud: Aloud = Aloud {}, log: Log
+    /// The level and the light of a game's own place, if this is one. A change of the light is taken as it comes; for one of the level the loop ends
+    /// and `anew` is the image to begin again with, for no world can be given other walls while it runs.
+    place: Option<Said> = .None
+    anew: str = ""
+    priv relit: bool = false
+    /// What came of the last edit, for whoever asks from outside; and the file it is written to, with what the window is doing, once a second. Empty for none.
+    came: str = ""
+    state: str = ""
+}
+
+pub fn Bench.new(s: play.Session, move log: Log) -> Bench needs { std.sys.Fs } {
+    let folder = s.plan.sources.game.clone()
+    Bench { hand: Hand.new(), folder: folder.clone(), on_disk: sources_now(folder), log: move log }
+}
+
+/// The look for one picture of a run by hand (`walk.Hand.turn`), with edits of the game taken as they come. The window's loop calls it, and `live=` with no window.
+pub fn Bench.turn(mut b: Bench, mut reload: live.Reload, mut r: Run, mut s: play.Session, mut frame: host.Frame, mixer: std.sync.Mutex<sound.Mixer>) -> Option<Looked> needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    // ---- an edit of the game, on its way without a wait ----
+    if frame.number % LOOK_AT_SOURCES == 0 {
+        let is_now = sources_now(b.folder)
+        if is_now != b.on_disk {
+            b.on_disk = is_now
+            tell("edit seen at tick ${r.room.world.tick}: building")
+            b.came = ""
+            let t = std.sys.Clock.now()
+            if reload.edited(s.live, t, t) is .Some(refused) { b.came = "not taken: ${refused.line()}"; tell("NOT TAKEN, the old code goes on: ${refused.line()}") }
+        }
+    }
+    if reload.busy() {
+        let ended = reload.poll(s.live, std.sys.Clock.now()) { => play.host_half(mut r.room.world) ?? [] }
+        if ended is .Some(refused) {
+            // Another level does not fit the world that runs, so its rehearsal there is refused: it is begun anew, if a fresh world of it holds.
+            if b.is_other_level(refused.image) {
+                let why = tried(s.plan.rehearser, refused.image, s.plan.sources.scratch)
+                if why.is_empty() {
+                    b.anew = live.id_of(refused.image) ?? ""
+                    b.came = "the level changed: the place was built anew, with the player where they stood"
+                    tell("tick ${r.room.world.tick} ${b.came}")
+                    return .None
+                }
+                b.came = "not taken: $why"
+                tell("NOT TAKEN, the old level stays: $why")
+            } else {
+                b.came = "not taken: ${refused.line()}"
+                tell("NOT TAKEN, the old code goes on: ${refused.line()}")
+            }
+        }
+    }
+    if frame.pad_change != .Same { tell("gamepad ${if frame.pad.there { "there" } else { "gone: keyboard and mouse" }}") }
+    let taken: Vec<Taken> = []
+    let came = ""
+    // Out of `b` while its hand makes the ticks.
+    let (aloud, now) = (std.mem.replace(mut b.aloud, Aloud {}), std.sys.Clock.now())
+    let next = b.hand.turn(mut r, mut frame, now) { mut run, input =>
+        if reload.ready() {
+            let receipt = reload.swap(mut s.live, std.sys.Clock.now()) { => std.sys.Clock.now() }
+            if receipt.taken() { taken.push(Taken { at: run.room.world.tick + 1, id: s.id() }) }
+            receipt.live(std.sys.Clock.now())
+            tell("tick ${run.room.world.tick + 1} ${receipt.line()}")
+            came = if receipt.taken() { "taken at tick ${run.room.world.tick + 1}" } else { "not taken: ${receipt.line()}" }
+        }
+        let made = try run.tick(input, s)
+        aloud.tick(mixer, run)
+        if made is .Err(e) { .Some(e) } else { .None }
+    }
+    if next is .Some(l) { aloud.look(mixer, r, l, b.hand.pause.on, now) }
+    b.aloud = move aloud
+    for t in move taken { b.log.taken.push(t) }
+    let is_new = !came.is_empty()
+    if is_new { b.came = came; b.light_taken(mut r, s) }
+    if !b.state.is_empty() && (frame.number % 60 == 1 || is_new) {
+        // The second time a loop asks, its first picture has been shown.
+        let now = WindowNow { pid: std.sys.Process.pid().to_u64(), shows: frame.number > 0, tick: r.room.world.tick, image: s.id(), came: b.came.clone() }
+        let _ = try std.sys.Fs.write_atomic(b.state, std.bytes.of_str(std.json.encode(now)))
+    }
+    next
+}
+
+/// Whether an image says another level than the one that is played.
+fn Bench.is_other_level(b: Bench, path: str) -> bool needs { live.Loader, api.Ask, play.Line } {
+    let .Some(here) = b.place else { return false }
+    if path.is_empty() { return false }
+    let opened = try live.open(path)
+    let .Ok(image) = move opened else { return false }
+    let said = try { asked_of(image)? } catch { _ => return false }
+    match said { .Some(p) => p.level != here.level, .None => false }
+}
+
+/// Tries a fresh world of an image in a second process: `play.Setup.rehearser` is this very program, and hands such words to `stage.try_image`. Why
+/// it did not hold, or nothing.
+fn tried(program: Vec<str>, image: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if program.is_empty() { return "" }
+    let job = try live.Job.start([program[0].clone(), "$TRY_IMAGE$image"], "", std.path.join(scratch, "try.log"))
+    match move job {
+        .Ok(j) => { let ended = j.end(); if ended.code == 0 { "" } else { live.verdict_why(ended) } },
+        .Err(live.Failed { why }) => why.clone(),
+    }
+}
+
+/// The light of the image that runs now, when it has another.
+fn Bench.light_taken(mut b: Bench, mut r: Run, s: play.Session) needs { api.Ask, play.Line, std.sys.Stdio } {
+    let .Some(here) = b.place else { return }
+    let said = try { asked_of(s.live.image)? } catch { _ => return }
+    let .Some(now) = said else { return }
+    if now.light == here.light { return }
+    if now.light.fault() is .Some(why) { b.came = "the light was not taken: $why"; tell(b.came); return }
+    r.room.light = light_of(now.light)
+    b.place = .Some(now.clone())
+    b.relit = true
+}
+
+/// Where a window of a game says it, from the project's folder.
+pub const WINDOW_FILE: str = ".duniya/play/window.json"
+/// What a window of a game says of itself, in that file.
+@derive(std.Json, Eq, Show) pub struct WindowNow { pub pid: u64, pub shows: bool, pub tick: u64, pub image: str, pub came: str }
+
+/// Has the session written as it is now. What `keep` answers is why it could not be, and is said; empty is that it was.
+pub fn Bench.kept(mut b: Bench, r: Run, keep: (Run, Log) -> str) -> bool needs { std.sys.Stdio } {
+    b.log.hashes = r.hashes.clone()
+    b.log.figure = r.figure_hashes()
+    let why = keep(r, b.log)
+    if !why.is_empty() { tell(why) }
+    why.is_empty()
+}
+
+/// The same when it is due: once in so many ticks. A step of its own, and no part of `turn`, for a function handed on through there is refused
+/// (https://github.com/anomalyco/blood/issues/3750).
+fn Bench.kept_if_due(mut b: Bench, r: Run, keep: (Run, Log) -> str) needs { std.sys.Stdio } { if b.hand.is_due(r) { let _ = b.kept(r, keep) } }
+
+/// Plays in the window through the small renderer until the player leaves. `over` puts words over the next picture, and answers why it could not.
+pub fn Bench.in_window(mut b: Bench, mut window: host.Window, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, keep: (Run, Log) -> str, over: (Run, Hand, gfx.Size) -> str) -> host.Ran needs { gfx.Gpu, host.System, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
+    let reload = live.Reload.new(s.plan.clone())
+    let ran = try host.run(mut window, .None) { (mut frame: host.Frame) -> host.Next =>
+        match b.turn(mut reload, mut r, mut s, mut frame, mixer) { .Some(l) => {
+                b.kept_if_due(r, keep)
+                let why = over(r, b.hand, frame.size)
+                if !why.is_empty() { b.hand.broke = why.clone(); return host.Next.Quit }
+                host.Next.Show(r.shown(l.seen, l.t, b.hand.capsule))
+            },
+            .None => host.Next.Quit,
+        }
+    }
+    reload.close()
+    if !b.hand.broke.is_empty() { tell("STOPPED ${b.hand.broke}") }
+    ran?
+}
+
+/// The same through the deferred frame, with the room's lamps.
+pub fn Bench.in_window_lit(mut b: Bench, mut window: host.Window, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, keep: (Run, Log) -> str, over: (Run, Hand, gfx.Size) -> str) -> host.Ran needs { gfx.Frames, host.System, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
+    let lit = Stage.new(r)
+    lit.put()?
+    tell("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
+    let reload = live.Reload.new(s.plan.clone())
+    let ran = try host.run_frames(mut window, .None) { (mut frame: host.Frame) -> host.NextFrame =>
+        match b.turn(mut reload, mut r, mut s, mut frame, mixer) { .Some(l) => {
+                b.kept_if_due(r, keep)
+                // Its lamps are materials of the stage; what things are made of stays on the chip.
+                if b.relit { lit = Stage.with(r, lit.images.clone()); b.relit = false }
+                let why = over(r, b.hand, frame.size)
+                if !why.is_empty() { b.hand.broke = why.clone(); return host.NextFrame.Quit }
+                host.NextFrame.Show(lit.frame(r, l.seen, b.hand.look, l.t, b.hand.capsule, Corner { text: r.room.label.clone() }))
+            },
+            .None => host.NextFrame.Quit,
+        }
+    }
+    reload.close()
+    if !b.hand.broke.is_empty() { tell("STOPPED ${b.hand.broke}") }
+    ran?
+}
+
+/// The same frames with no window, about sixty a second by the clock, the pad doing what the script says at that second.
+/// What it takes to go through a swap while playing without anybody at the screen.
+pub fn Bench.unseen(mut b: Bench, script: host.PadScript, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, keep: (Run, Log) -> str) needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let reload = live.Reload.new(s.plan.clone())
+    let frame = host.Frame { number: 0, size: gfx.Size { width: 960, height: 600 }, input: host.Input.new(), seen: .None }
+    let (frames, longest, said): (u64, u64, u64) = (0, 0, 0)
+    while r.room.world.tick < script.len() && b.hand.broke.is_empty() && b.anew.is_empty() {
+        let began = std.sys.Clock.now()
+        frame.number = frames
+        frame.pad = script.at(r.room.world.tick)
+        let _ = b.turn(mut reload, mut r, mut s, mut frame, mixer)
+        b.kept_if_due(r, keep)
+        let took = std.sys.Clock.now() - began
+        longest = std.num.max(longest, took)
+        if r.room.world.tick / 60 != said {
+            said = r.room.world.tick / 60
+            let (p, q) = (r.before.walker.position, r.now.walker.position)
+            tell("tick ${r.room.world.tick} speed=${hundredths(camera.v3(q.x - p.x, q.y - p.y, q.z - p.z).length() / sim.DT)}")
+        }
+        frames += 1
+        if took < 16_000_000 { std.sys.Clock.sleep(std.time.nanos(16_000_000 - took)) }
+    }
+    reload.close()
+    tell("no window: frames=$frames ticks=${r.room.world.tick} longest_frame_us=${longest / 1000}")
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plant one fault at a time in pkg/walk and show that the named test catches it: only for the things that matter here,
+"""Plant one fault at a time in pkg/stage, by which the grey room is played, and in pkg/walk, and show that the named test catches it: only for the things that matter here,
 the same tape giving the same world, the tape holding what the simulation got, the camera staying out of walls, the loop by hand
 making the ticks that are due and no other, the pause menu leaving no mark on the tape, what is heard following what the figure and the room do, and the deferred frame being told where things were, when to forget, and where the torch is.
 
@@ -9,7 +9,7 @@ fired holds the words given for it. Exit 1 if one survives. Each file is put bac
 """
 import os, re, subprocess, sys
 
-SRC, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN = "pkg/walk/src/run.blood", "pkg/walk/src/hand.blood", "pkg/walk/src/lit.blood", "pkg/walk/src/lamps.blood", "pkg/walk/src/words.blood", "pkg/walk/src/heard.blood", "pkg/walk/src/made.blood", "pkg/walk/src/listen.blood"
+SRC, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN = "pkg/stage/src/run.blood", "pkg/stage/src/hand.blood", "pkg/stage/src/lit.blood", "pkg/stage/src/lamps.blood", "pkg/walk/src/words.blood", "pkg/stage/src/heard.blood", "pkg/stage/src/made.blood", "pkg/stage/src/listen.blood"
 ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 SAME = "the same hands give the same tape and the same hash at every tick, and the tape read back gives them again"
 TAPE = "what is on the tape is what the simulation got, bit for bit"
@@ -42,6 +42,7 @@ LOOP = [
     ("the loop goes on after a tick that could not be made",
      "            return .None\n", "", ENDS, "next is .Quit"),
 ]
+ONCE = "one press of a key counts once, however many pictures come before the next tick"
 TOLD = "the deferred frame takes the whole room, tick after tick, and says of each thing where it was in the frame before"
 CUT = "a picture taken from elsewhere is a cut, and one from beside the last is not"
 PRESS = "the torch goes on with one press and off with the next, is as long about it as its shadow, and the world does not know of it"
@@ -68,6 +69,8 @@ CLOSED = "a button that closed the menu is heard once it was let go and goes dow
 READ = "all that the room says can be read over any picture, at every size, and its line stands long enough"
 SAYS = "before the shut gate a prompt says how it opens, in the words of the device that was used last, and nowhere else"
 MENU = [
+    ("one press of C counts in every picture until a tick is made",
+     "frame.input.take_press(.Char(67))", "frame.input.was_pressed(.Char(67))", ONCE, "h.capsule"),
     ("ticks are made behind the open menu",
      "        return .Some(Looked { seen: r.look(h.look, t, 0.0), t })\n", "", PAUSED, "r.room.world.tick == ticks"),
     ("the clock runs on behind the menu, and the time is made up for",
@@ -81,7 +84,7 @@ MENU = [
 ]
 SAID = [
     ("the prompt at the gate stays when it is open",
-     "gate.y < GATE_DOWN + 0.01 && ", "", SAYS, "said_is(r.said(.Keys, text.Pause {}), .None)"),
+     "gate.y < GATE_DOWN + 0.01 && ", "", SAYS, "said_is(said_of(r, .Keys, text.Pause {}), .None)"),
     ("the line of the scene is gone before it can be read",
      "from: 60, until: 270", "from: 60, until: 120", READ, "p.text"),
 ]
@@ -104,15 +107,15 @@ SOUNDS = [
     ("a run is no louder than a walk",
      "loudness_at(speed) *", "loudness_at(1.5) *", LOUDER, "still ${still.0}"),
     ("the low room rings as the hall does",
-     "    rooms(mut m)\n", "    rooms(mut m)\n    m.zones = []\n", LOW, "a quarter of a second after"),
+     "    m.zones = room.zones.clone()\n", "", LOW, "a quarter of a second after"),
     ("a crate is stone to a foot",
-     "else { .Wood }", "else { .Stone }", KINDS, "== .Wood"),
+     "return p.ground", "return if p.ground == .Wood { .Stone } else { p.ground }", KINDS, "== .Wood"),
     ("no wall is ever asked about",
      "    m.occlude { ears, at => wall_between(r.room.world.physics, ears, at) }\n", "", BETWEEN, "the lamp in the closet"),
     ("the floor is in the way of the foot on it",
      "(1.0 - hit.fraction) * long > ITS_OWN", "hit.fraction < 1.0", BETWEEN, "== 0.0"),
     ("the gate groans on when it stands",
-     "if h.rest == 6 { m.stop(h.gate, 0.2) }", "", GROANS, "before $before"),
+     "if g.rest == 6 { m.stop(g.voice, 0.2) }", "", GROANS, "before $before"),
     ("a pause cuts the sound off",
      "h.level + if held { 0.0 - by } else { by }", "if held { 0.0f32 } else { 1.0 }", HOLDS, "a pause: before"),
     ("what sounds runs on behind a pause",

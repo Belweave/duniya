@@ -9,6 +9,14 @@ examples/ramen/draw.sh           # out/ramen.png and out/ramen.mp4; the film nee
 examples/ramen/draw.sh --still   # only the picture
 ```
 
+```sh
+tools/quiet.sh run out/ramen pace      # what its frames cost at 1920x1200 from 1280x800, and what each part adds
+out/ramen look --quality 1             # any command, with looks traded for time: 3 (all) to 0
+```
+
+At full quality the ten seconds take 10.1 ms a frame of the chip at the median and 10.3 for the 99th of 100 (MacBook Air M3, macOS 27.0.1, a quiet
+machine); a frame at 60 a second has 13.5. The first start paints the surfaces, some seconds long, and keeps them in `kept` beside the pictures.
+
 It draws off screen, on a Mac with Apple silicon. On other systems it has not been tried.
 
 ## Begin a scene of your own
@@ -18,8 +26,8 @@ Copy this folder to `examples/yours`, and change `ramen` to your name in `packag
 | File | What is in it |
 |---|---|
 | `src/ramen.blood` | **Begin here.** Materials, lamps, rain and steam, the camera's way round. `Stall.frame` makes one frame, as plain data |
-| `src/shapes.blood` | Rounded boxes, pipes along a path, turned things, cloth. `Kit` gathers them into one mesh for each material |
-| `src/pictures.blood` | Textures by rule: brick, asphalt, wood, paper |
+| [`pkg/scenery`](../../pkg/scenery/README.md) | Not here but the engine's: rounded boxes, pipes, turned things, cloth; brick, asphalt, wood; steam, smoke, fire, rain |
+| `src/pictures.blood` | What only this stall has: its awning, signs, paper, window and poster, by rule |
 | `src/stall.blood`, `src/street.blood` | What stands there |
 | `src/main.blood` | The program. A package of its own, because only a package's named `entry` may open the graphics chip |
 
@@ -34,8 +42,8 @@ out/ramen look --at 6.4 --near '0,1.2,0.6,4;1.5,0.6,-1.5,4'
 
 ## What is still weak
 
-- The reflections in the street shimmer in the film's last two seconds, and break into dots at their edges. That is the engine's, not the scene's.
-- Lantern light does not come through the awning's cloth. The engine cannot do that yet.
-- The lanterns and signs are a glowing core behind a clear painted film, and the dark corners are painted: the engine has no picture for glow and no shade where things meet.
-- Puddles are painted into the street's texture. The engine's own `wet` has ripples for a street of full size.
+- The picture at the top is from before the engine had bloom, glow by a picture, light through cloth and mirrors that hold still. `draw.sh` makes the present one.
+- Reflections shimmer about a third less than they did, and most at the rims of puddles. What is not in the picture is not in them.
+- Shade where things touch is from the lamp inside, the street lamp and the moon. The small lamps have none, so the stools stand a little lightly.
+- The fog lies before the window too, so its darkest parts are not as dark as they are painted.
 - `check=ok` means that the picture is not black or blank, and no more. Open it.

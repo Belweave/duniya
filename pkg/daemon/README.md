@@ -94,14 +94,14 @@ always had.
 
 | command | what it does |
 |---|---|
-| `load LEVEL [--replace] [--without-game]` | builds the level at tick 0 in the call's session, with the project's game or with it left out |
+| `load [LEVEL] [--replace] [--without-game]` | builds the level at tick 0 in the call's session, with the project's game or with it left out. With no name: the game's own place, or `gym` |
 | `list` | every thing by name, the level's and then those the game made, with kind, position, awake |
 | `show THING` | one thing: position, rotation, velocity, revision, edits waiting, what the game did to it in the last step |
 | `move THING --to X,Y,Z` | puts a body or a walker somewhere |
 | `push THING --by X,Y,Z` | an impulse on a moving body |
 | `step [N] [--walk W] [--turn T] [--jump] [--fresh]` | N ticks, with the player's input held |
 | `rewind N` or `rewind --to TICK` | back by N ticks, or to a tick; the tape is kept |
-| `look [--view VIEW] [--width N] [--height N]` | a picture of what can move as it stands, or from the view asked for, and a report counted from its dots |
+| `look [--view VIEW] [--cut NAME] [--plain] ..` | in a game's own place what the player sees, lit, small, with full-size cuts; else a picture of what can move. And a report counted from its dots |
 | `swap` | the game's sources as they are now, from the next tick on |
 | `tape-save FILE [--outside]` | the tape as a file |
 | `tape-run FILE [--until TICK] [--every N] [--replace] [--outside]` | a tape replayed in this session |
@@ -110,9 +110,15 @@ always had.
 
 Each is one struct and one function in `src/world_commands.blood`, over the services of
 `src/engine.blood`: `WorldRead` (reads), `Worlds` (writes) and `Eyes` (draws). What happens
-to the world is in `src/scene.blood`, and that file is the only one that spells `phys.Vec3`
+to the world is in `src/scene.blood`, what a game's own place adds in `src/place.blood`, `light.blood` (the lit look) and `again.blood` (film and sound), and that file is the only one that spells `phys.Vec3`
 and `phys.Quat`. `run`, which runs several of them as one step, is in `pkg/cli`, because it
 needs the whole registry.
+
+**A game's own place** ([D-168](../../docs/decisions.md)). When `game/package.blood` names the package `kit`, the level and the light are asked of the game's image, and
+`stage` makes a world of them. Beside the world a `stage.Run` follows it, tick by tick, for all that is only seen: the figure, the torch, the words, how bright the
+lamps are. It is lent the world for that and gives it back; none of it is in a hash or on a tape. After a rewind the figure stands where the walker is and walks on
+from there. `swap` asks the new image for its place first: with another light the world goes on under it; with another level the place is begun anew, after a fresh
+world of it has run 30 ticks in a second process, and the old tape is kept under `.duniya/tapes/`. The deferred frame has a device of its own, made at the first lit look.
 
 **What a receipt's numbers are called.** `step` answers `moved` (the things that ended more
 than a centimetre from where they began, each with `distance_m`), `awake` (the bodies the

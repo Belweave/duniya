@@ -1,0 +1,103 @@
+/// Looks for time, in fixed steps, and what a frame's parts cost. One number, `step`, takes away the same things in the same order
+/// for every game: a machine that is slower gets a lower one. Nothing here is decided by the engine by itself.
+namespace gfx
+
+/// The step with everything in it, and the lowest.
+pub const FULL_QUALITY: u32 = 3
+pub const LEAST_QUALITY: u32 = 0
+
+/// These sizes at a step of quality, for `Frames.Bgpu`. The step is chosen when the layer is made: another one is another layer.
+///
+///     3  as they are
+///     2  the fog has 3/4 of its cells each way
+///     1  4/5 of the dots each way are reckoned, the fog has half its cells each way, a shadow map half its dots each way
+///     0  3/5 of the dots each way, and the same fog and maps as 1
+pub fn Sizes.at_quality(s: Sizes, step: u32) -> Sizes {
+    if step >= FULL_QUALITY { return s }
+    let k: f32 = match step { 2 => 1.0, 1 => 0.8, _ => 0.6 }
+    let cells: f32 = if step == 2 { 0.75 } else { 0.5 }
+    let out = Sizes { reckoned: (s.reckoned.to_f32() * k * k).to_u64(), shadow_dots: if step == 2 { s.shadow_dots } else { std.num.max(s.shadow_dots / 2, 1) }, ..s }
+    for i in 0u64..3 { out.fog[i] = std.num.max((s.fog[i].to_f32() * cells).to_u32(), 1) }
+    // What is reckoned may not be a third of what is shown or less.
+    out.inner = Size { width: std.num.max(side_at(s.inner.width, k), side_at(s.output.width, 1.0 / ENLARGED_AT_MOST)), height: std.num.max(side_at(s.inner.height, k), side_at(s.output.height, 1.0 / ENLARGED_AT_MOST)) }
+    out
+}
+
+/// A frame's parts at a step of quality. It only takes away: what the frame had off stays off. It may change from frame to frame.
+///
+///     3  as they are
+///     2  half as many looks into soft shadows and into what is mirrored
+///     1  and what stands before the light from all around hides none of it (`occlusion`)
+///     0  and shadows are as sharp as their maps, no march finds what touches, and nothing is mirrored
+pub fn Parts.at_quality(p: Parts, step: u32) -> Parts {
+    let out = p
+    if step < 3 { out.fewer_looks = true }
+    if step < 2 { out.occlusion = false }
+    if step < 1 {
+        out.soft_shadows = false
+        out.contact = false
+        out.reflections = false
+    }
+    out
+}
+
+/// What one part adds to a frame, in milliseconds of the chip. The first of a list is the whole frame, by the name `all`.
+@derive(Show)
+pub struct Cost { pub part: str, pub ms: f32 }
+
+/// How often each setting has its turn, and how many of its frames then settle and are not counted.
+const TURNS: u32 = 4
+const UNCOUNTED: u32 = 4
+
+const COSTED: [str; 10] = ["all", "shadows", "soft shadows", "contact", "occlusion", "fog", "reflections", "settle", "transparents", "bloom and grade"]
+
+/// The frame without the part that `COSTED` names at `n`; with 0 it is as it was.
+fn Frame.without(f: Frame, n: u64) -> Frame {
+    let out = f.clone()
+    match n {
+        1 => out.parts.shadows = false,
+        2 => out.parts.soft_shadows = false,
+        3 => out.parts.contact = false,
+        4 => out.parts.occlusion = false,
+        5 => out.parts.fog = false,
+        6 => out.parts.reflections = false,
+        7 => out.parts.settle = false,
+        8 => out.parts.transparents = false,
+        9 => {
+            out.parts.bloom = false
+            out.grade = Grade {}
+        }
+        _ => {}
+    }
+    out
+}
+
+/// What the parts of a game's own frames cost: the whole, and by how much it is quicker without each of them. `at` is given 0, 1, 2 and
+/// so on and gives the frames, which should be a few seconds of the game at its fullest. Each setting draws the same `frames` of them,
+/// in turns, so that a machine that warms up wrongs none. The passes run over each other, so the parts do not add up to the whole. The
+/// layer must be made with `How { timed: true }`; it waits for each frame, so this is for a tool and not for a game that runs. A laptop's
+/// chip slows its clock when it has little to do, and then a part seems to cost nothing: measure what fills the frame, on a still machine.
+pub fn costs(frames: u32, at: (u32) -> Frame) -> Vec<Cost> needs { Frames } fails { GpuError } {
+    let names = COSTED
+    let took: Vec<Vec<f32>> = []
+    for _ in names { took.push([]) }
+    let each = std.num.max(frames / TURNS, 1)
+    // Until the chip runs at its full speed.
+    for i in 0u32..60 { let _ = Frames.draw(at(i % (each * TURNS)))? }
+    for turn in 0..TURNS { for n in 0..names.len() { for i in 0..each + UNCOUNTED {
+        let _ = Frames.draw(at(turn * each + std.num.max(i, UNCOUNTED) - UNCOUNTED).without(n))?
+        let ms = Frames.times().chip
+        if ms < 0.0 { fail GpuError { why: "nothing was timed: make the layer with gfx.How { timed: true }" } }
+        if i >= UNCOUNTED { took[n].push(ms) }
+    } } }
+    let whole = middle_of(took[0])
+    let out: Vec<Cost> = [Cost { part: "all", ms: whole }]
+    for n in 1..names.len() { out.push(Cost { part: names[n].clone(), ms: whole - middle_of(took[n]) }) }
+    out
+}
+
+fn middle_of(all: [f32]) -> f32 {
+    let s = all.to_vec()
+    s.sort_by { a, b => a.cmp(b) }
+    s[s.len() / 2]
+}

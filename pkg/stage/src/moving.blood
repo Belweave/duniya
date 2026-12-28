@@ -1,0 +1,197 @@
+/// The figure in the room: what of the simulated walker it is told, and what is kept of it to be drawn and to be measured.
+///
+/// **It is not part of the world.** The world's walker, a capsule with a place, a speed, a facing and its ground, is what the game
+/// reads and what is hashed; the figure is worked out from it once a tick and nothing reads it back. So no edit of a clip
+/// or of a number here can change what a tape does. It is still the same on every machine and in every replay, and it has
+/// a hash of its own to show that.
+namespace stage
+
+/// Every joint after one tick.
+pub struct Shown { places: Vec<anim.V3> = [], turns: Vec<anim.Quat> = [] }
+
+pub struct Moving {
+    skeleton: anim.Skeleton
+    library: anim.Library
+    matrix: anim.Matrix
+    tuning: anim.Tuning = anim.Tuning {}
+    /// How fast the game turns the walker, in radians a second.
+    turn: f32 = 11.0
+    /// Faster than this is a run.
+    brisk: f32 = 2.6
+    figure: anim.Figure
+    before: Shown = Shown {}
+    now: Shown = Shown {}
+    pieces: Vec<Piece>
+    hashes: Vec<u64> = []
+    /// A line for each tick, for `tools/measure.py`.
+    diary: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether that and the hashes are kept: they grow with every tick.
+    keeps: bool = true
+    priv facing: f32 = 0.0
+    priv runs: bool = false
+    /// Ticks in which something kept the walker from going as fast as it wants.
+    priv held: u64 = 0
+    priv image: str = ""
+    priv upper: anim.Upper = anim.Upper {}
+}
+
+/// The tags of the clips: what may be shown at any time, and what only one who runs shows.
+pub const EVERYDAY: u32 = 1
+pub const RUNS: u32 = 2
+/// And what only one shows who walks, or who runs, and is sent back where it came from.
+pub const WALK_TURNS: u32 = 4
+pub const RUN_TURNS: u32 = 8
+
+fn a3(p: phys.Vec3) -> anim.V3 { anim.V3.new(p.x, p.y, p.z) }
+
+/// What the figure is told of the walker as the last tick left it.
+fn told(w: sim.World, turned: f32, turn: f32, landed: f32, tags: u32) -> anim.Asked {
+    let me = w.walkers[0]
+    let m = me.mover
+    let wet = me.def.depths.at(me.depth_state)
+    let wish = a3(me.wish).scale(me.wish_speed * wet.speed)
+    // Which way it will face: one that turns goes on turning for a little, but not past where it goes. One that goes sideways
+    // or backwards does not turn, and will not.
+    let ahead = me.facing
+    if turned != 0.0 {
+        ahead = me.facing + 0.3 * turned * 60.0
+        if me.wish_speed > 0.0 {
+            let to = anim.angle_between(core.maths.atan2(me.wish.x, me.wish.z), me.facing)
+            if to * turned > 0.0 { ahead = me.facing + (if to > 0.0 { std.f32.min(to, 0.3 * turned * 60.0) } else { std.f32.max(to, 0.3 * turned * 60.0) }) }
+        }
+    }
+    let ground = try { m.ground_velocity(w.physics)? } catch { _ => phys.Vec3 {} }
+    anim.Asked {
+        model: anim.Model { at: anim.V3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z), velocity: anim.V3.new(m.vel.x, 0.0, m.vel.z), facing: me.facing }
+        drive: anim.Drive { velocity: wish, facing: ahead }
+        law: anim.Law { start: me.def.ground_accel * wet.accel, stop: me.def.friction, stop_speed: me.def.stop_speed, turn }
+        footing: anim.Footing { grounded: m.on_ground, carried: if m.on_ground { a3(ground).scale(sim.DT) } else { anim.V3 {} }, landed, water: me.water }
+        tags
+    }
+}
+
+/// Longer than a start takes, in ticks.
+const PUSHES: u64 = 14
+/// What a body wants before it, with its lean: as much as the walker is wide.
+const BODY: f32 = 0.32
+
+/// How far from the walker the figure's root may be on its side of it, so that its body is not in a wall.
+fn room(p: phys.World, at: anim.V3, root: anim.V3) -> f32 {
+    let (x, z) = (root.x - at.x, root.z - at.z)
+    let far = core.maths.sqrt(x * x + z * z)
+    if far < 0.01 { return 1000.0 }
+    let reach = far + BODY
+    match try p.ray_to(v(at.x, at.y + 0.9, at.z), v(x / far * reach, 0.0, z / far * reach), phys.Asking {}) {
+        .Ok(.Some(h)) => std.f32.max(reach * h.fraction - BODY, 0.0),
+        _ => 1000.0,
+    }
+}
+
+/// How high the ground is under a place of the world.
+fn under(p: phys.World, at: anim.V3, reach: f32) -> Option<f32> {
+    match try p.ray_to(v(at.x, at.y + reach, at.z), v(0.0, -2.0 * reach, 0.0), phys.Asking {}) {
+        .Ok(.Some(h)) => .Some(at.y + reach - 2.0 * reach * h.fraction),
+        _ => .None,
+    }
+}
+
+pub fn Moving.new(w: sim.World, move library: anim.Library) -> Moving { Moving.of(w, skeleton(), move library) }
+
+/// The figure with the clips that are made by rule: no file is wanted. They hold the head level, which the ones of real people do not.
+pub fn Moving.made(w: sim.World) -> Moving {
+    let s = skeleton()
+    s.nod = 0.0
+    let l = made_clips(s)
+    let m = Moving.of(w, move s, move l)
+    m.pieces = coat()
+    move m
+}
+
+/// The figure of a game: by the clips of a library that was brought (its bytes), or, with none, by those that are made.
+pub fn figure_for(w: sim.World, clips: [u8]) -> Moving fails { NoPlace } {
+    let m = if clips.is_empty() { Moving.made(w) } else {
+        let s = skeleton()
+        let l = try { anim.Library.decode(clips, s)? } catch { anim.BadLibrary { why } => fail NoPlace { why: "the clips of the figure: $why" } }
+        l.mirror(s)
+        Moving.of(w, move s, move l)
+    }
+    move m
+}
+
+fn Moving.of(w: sim.World, move s: anim.Skeleton, move library: anim.Library) -> Moving {
+    let matrix = anim.Matrix.build(library)
+    let t = anim.Tuning {}
+    let figure = anim.Figure.new(library, matrix, s, t, told(w, 0.0, 11.0, 0.0, EVERYDAY))
+    Moving { before: Shown.of(figure), now: Shown.of(figure), skeleton: move s, library: move library, matrix: move matrix, tuning: t, figure: move figure, pieces: pieces(), facing: w.walkers[0].facing }
+}
+
+/// It stands where the walker is, as if it had always stood there: after the world was put to another tick.
+pub fn Moving.settle(mut m: Moving, w: sim.World) {
+    m.figure = anim.Figure.new(m.library, m.matrix, m.skeleton, m.tuning, told(w, 0.0, m.turn, 0.0, EVERYDAY))
+    m.before = Shown.of(m.figure)
+    m.now = Shown.of(m.figure)
+    m.facing = w.walkers[0].facing
+    m.runs = false
+    m.held = 0
+    m.hashes.clear()
+    m.diary.clear()
+}
+
+fn Shown.of(f: anim.Figure) -> Shown { Shown { places: f.places.clone(), turns: f.turns.clone() } }
+
+/// After each tick of the world.
+pub fn Moving.tick(mut m: Moving, w: sim.World, landed: f32) {
+    let facing = w.walkers[0].facing
+    // Runs are for one who wants to go faster than `brisk`, and until that one stands or walks again: a stop from a run is one.
+    let me = w.walkers[0]
+    let speed = core.maths.sqrt(me.mover.vel.x * me.mover.vel.x + me.mover.vel.z * me.mover.vel.z)
+    if me.wish_speed > m.brisk { m.runs = true } else if speed < 0.4 || (me.wish_speed > 0.0 && speed < m.brisk) { m.runs = false }
+    // One who has pushed at a wall for longer than a start takes is told that it goes no faster than it does: it stands there.
+    let gets = me.mover.vel.x * me.wish.x + me.mover.vel.z * me.wish.z
+    m.held = if me.wish_speed > 0.5 && gets < 0.4 * me.wish_speed { m.held + 1 } else { 0 }
+    let asked = told(w, anim.angle_between(facing, m.facing), m.turn, landed, if m.runs { EVERYDAY | RUNS } else { EVERYDAY })
+    asked.about = if m.runs { RUN_TURNS } else { WALK_TURNS }
+    if m.held > PUSHES { asked.drive.velocity = asked.model.velocity }
+    asked.upper = m.upper
+    asked.room = room(w.physics, asked.model.at, m.figure.root)
+    m.facing = facing
+    m.figure.tick(m.library, m.matrix, m.skeleton, m.tuning, asked) { at, reach => under(w.physics, at, reach) }
+    m.before = std.mem.replace(mut m.now, Shown.of(m.figure))
+    if !m.keeps { return }
+    m.hashes.push(m.figure.hash())
+    m.write_down(w, asked)
+}
+
+/// One line: the tick; the walker's place, speed, facing and what is wanted of it; the figure's root and facing; the clip and its
+/// frame, how fast it plays, whether it changed; for each foot heel, ball, and which of them the clip has down; and the way the hips face.
+fn Moving.write_down(mut m: Moving, w: sim.World, a: anim.Asked) {
+    let f = m.figure
+    let c = m.library.clip_of[f.row].to_u64()
+    m.diary.push_str("${w.tick} ${a.model.at.x} ${a.model.at.y} ${a.model.at.z} ${a.model.velocity.x} ${a.model.velocity.z} ${a.model.facing} ${a.drive.velocity.x} ${a.drive.velocity.z} ${f.root.x} ${f.root.y} ${f.root.z} ${f.facing} ${m.library.clips[c].name.replace(" ", "")} ${f.row - m.library.clips[c].first} ${f.rate} ${if f.jumped { 1u64 } else { 0 }} ${f.slips} ${f.places[anim.PELVIS].x} ${f.places[anim.PELVIS].y} ${f.places[anim.PELVIS].z}")
+    for side in 0..2u64 {
+        let (at, _heel, _ball) = f.sole(side)
+        m.diary.push_str(" ${at[0].x} ${at[0].y} ${at[0].z} ${at[1].x} ${at[1].y} ${at[1].z} ${f.down[side]}")
+    }
+    let across = f.places[m.skeleton.legs[anim.LEFT].thigh].sub(f.places[m.skeleton.legs[anim.RIGHT].thigh])
+    m.diary.push_str(" ${core.maths.atan2(0.0 - across.z, across.x)}\n")
+}
+
+/// Takes the figure's numbers from the game half, when it is a new one: the entry `motion` answers for the hash of a name with
+/// the bits of a number, or with `api.NONE`. What it does not answer for stays as `anim` has it.
+pub fn Moving.numbers(mut m: Moving, mut w: sim.World, s: play.Session) needs { api.Ask } {
+    m.upper = upper_of(s, mut w)
+    if s.id() == m.image { return }
+    m.image = s.id()
+    m.tuning = anim.Tuning {}
+    for i in 0..anim.NUMBERS.len {
+        if number_of(s, mut w, anim.NUMBERS[i]) is .Some(x) { let _ = m.tuning.set(i, x) }
+    }
+    if number_of(s, mut w, "turn") is .Some(x) { m.turn = x }
+    if number_of(s, mut w, "brisk") is .Some(x) { m.brisk = x }
+}
+
+fn number_of(s: play.Session, mut w: sim.World, name: str) -> Option<f32> needs { api.Ask } {
+    let got = s.ask(mut w, "motion", api.name_hash(name)) ?? api.NONE
+    if got > 0xFFFF_FFFF { return .None }
+    .Some(std.f32.from_bits(got.to_u32()))
+}

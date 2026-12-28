@@ -1,7 +1,7 @@
 # walk
 
-TEST BOX: a grey room to walk about in, and the host loop that plays it. The engine's packages are joined here for the first
-time where a person can play them: `host` (window, gamepad), `sim` and `phys` (the world), `play` (the game half as a hot
+TEST BOX: a grey room to walk about in. What is general of it, the loop that plays it, the figure, the frame and the sounds, is the package
+[`stage`](../stage/README.md); here are the room, its lamps, its words and the program. The engine's packages are joined here: `host` (window, gamepad), `sim` and `phys` (the world), `play` (the game half as a hot
 image), `camera`, `anim` (the figure) and `gfx`. The room, the figure, its clips and every number are test content; none of it is engine.
 
 ```sh
@@ -13,6 +13,7 @@ pkg/walk/tools/try.sh                           # all that can be shown with no 
 pkg/walk/tools/scene.sh                         # the grey scene with no window: both hand-overs, skips, hashes; --plants for its faults
 pkg/walk/tools/walk.sh --pace FILE.tape         # no window: a tape's frames at sixty a second, what each part took, how many came late
 pkg/walk/tools/film.sh                          # twenty seconds from the player's camera: out/film.mp4
+pkg/walk/tools/page.sh                          # the room as a page for a browser: out/page, proved with no window; --look serves it here
 blood test pkg/walk                             # and python3 pkg/walk/tools/plant.py for the planted faults
 ```
 
@@ -50,11 +51,11 @@ and softer further off (`GLASS`), and corners get less of the fill. Each of the 
 The torch is held before the chest and lights what the middle of the picture shows, but no further round than an arm goes. It is no
 part of the world: the tape has the button, so a replay shows it as it was, and no hash moves.
 
-The window is drawn by the deferred frame of [`gfx`](../gfx/README.md) (`Frames`), which wants a chip with Metal. Where it cannot be
+The window is drawn by the deferred frame of [`gfx`](../gfx/README.md) (`Frames`), which wants a chip with Metal, or a browser. Where it cannot be
 had, or stops, the terminal says why and the small renderer goes on in the same window from the same tick. `--frame small` asks for that one.
 It has none of these lamps; the tools whose pictures are held byte by byte use it.
 
-`src/lit.blood` makes the frame out of a `Run` and changes nothing in it: `Stage.new` makes every mesh, picture and material once,
+`pkg/stage/src/lit.blood` makes the frame out of a `Run` and changes nothing in it: `Stage.new` makes every mesh, picture and material once,
 `Stage.frame` says where each thing is and where it was in the picture before. A jump of the eye is a cut, and then nothing is kept of the
 pictures before. `tapes/look/light.pad` goes past every lamp, and into the low room with the torch.
 
@@ -70,7 +71,7 @@ because it is the same ticks that made it. `tools/scene.sh` holds that hash by h
 taken out (`skip=no`), and from the tick on at which the scene has given everything back no tick differs. In between three things do: the
 wish to skip, how much of the picture the scene has, and the buttons of the tick before.
 
-How smooth the hand-overs are is measured from what is shown (`src/handover.blood`): by how much a step from one tick to the next differs from
+How smooth the hand-overs are is measured from what is shown (`pkg/stage/src/handover.blood`): by how much a step from one tick to the next differs from
 the step before it. The bound was written down first; `scene.sh` holds it from five starts, standing, walking and running, with the
 sticks held over both. A session recorded before the room had its gate answers "another room" and is not played.
 
@@ -90,7 +91,7 @@ pkg/walk/tools/walk.sh --script pkg/walk/tapes/scene/walk.pad --name words --fro
 
 ## What is heard
 
-TEST BOX, and **nobody has listened to it**: every sound is a stand-in made in code (`src/made.blood`), from a seed, and what is said of them here is numbers.
+TEST BOX, and **nobody has listened to it**: every sound is a stand-in made in code (`pkg/stage/src/made.blood`), from a seed, and what is said of them here is numbers.
 
 | Sound | When |
 |---|---|
@@ -99,7 +100,7 @@ TEST BOX, and **nobody has listened to it**: every sound is a stand-in made in c
 | The gate | It moves: louder and higher the faster it goes |
 | A hum | At each lamp, always |
 
-`src/heard.blood` looks at the `Run` after each tick and changes a `sound.Mixer`; it is given the run to read and cannot write to it, so a tape has the same hashes heard or not.
+`pkg/stage/src/heard.blood` looks at the `Run` after each tick and changes a `sound.Mixer`; it is given the run to read and cannot write to it, so a tape has the same hashes heard or not.
 The ears are on the walker's head and turned as the camera is; while a scene has the picture they go with it. A ray from them to each sound finds a wall between. The low room and
 the closet ring, the hall has no roof and hardly does. A pause fades all of it out in a quarter of a second and holds it. What the player skips of a scene is not heard.
 
@@ -113,7 +114,7 @@ not heard. **Not here:** crates that fall or are pushed make no sound, nor does 
 ## The figure
 
 The world has a capsule: it has the place, the speed, the facing and the ground, and it is all that the game reads and all that is
-hashed. The figure follows it (`src/moving.blood`, package `anim`) and nothing reads it back, so the same tape gives the same
+hashed. The figure follows it (`pkg/stage/src/moving.blood`, package `anim`) and nothing reads it back, so the same tape gives the same
 world with the figure, without it (`--body capsule`), and without clips. It has a hash of its own a tick, the third word of a line
 of the log, and a replay holds that too.
 
@@ -134,11 +135,11 @@ the player's camera. What each motion is made of and how it looks is in [chapter
 
 ## How a picture is made
 
-`src/hand.blood`, `Hand.frame`, once a refresh of the display. There is one such loop: `src/main.blood` takes edits of the game before a
-tick of it, and the app of `app/` does not.
+`pkg/stage/src/hand.blood`, `Hand.frame`, once a refresh of the display. There is one such loop: `src/main.blood` takes edits of the game before a
+tick of it, and the app of `app/` does not, nor does the page of `app/page`.
 
 1. The pad, the keys and the mouse are read. The look turns by them at once, and this very picture shows it.
-2. The ticks that are due are made, 60 a second. One record a tick goes on the tape (`src/hands.blood`): the stick after its dead
+2. The ticks that are due are made, 60 a second. One record a tick goes on the tape (`pkg/stage/src/hands.blood`): the stick after its dead
    zone and curve, the triggers, the buttons and where the camera looks, all rounded once. The world is given what is read back
    from the tape, so there is nothing it got that the tape does not hold.
 3. Everything is drawn between the last two ticks. The camera asks the real physics how far a ball gets. `Hand.frame_lit` answers a
@@ -164,4 +165,4 @@ A tour (`tapes/*.pad`) is what a pad does, as text: see `host.PadScript`.
 
 `Scheduler`: `phys`. `Fs`: the tape, the log, the pictures, the game's sources. `Process`: the compiler, and the rehearsal, which is
 this program again. `Scheduler` also: the thread that feeds the loudspeaker. `Clock`: the pace of a run by hand; a script and a tape read it only to say how long a build took. `Stdio`: what
-it says. `Env`: `gfx` finding its chip. `src/run.blood`, `level.blood`, `hands.blood` and `draw.blood`, `lit.blood` and `lamps.blood` need none of them.
+it says. `Env`: `gfx` finding its chip. `level.blood`, `lamps.blood`, and `run.blood`, `hands.blood`, `draw.blood` and `lit.blood` of `stage` need none of them.

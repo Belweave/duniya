@@ -2,6 +2,9 @@
 
 The first half is in a terminal, the second from an agent. Nothing here opens a window or makes a sound; pictures are files.
 
+This is the engine's plain test room, where every command can be tried. **To make a game of your own**, lit and walkable, run `bin/duniya new ../my-game`
+and go on in that folder: its `AGENTS.md` has the way from there, step by step.
+
 ## Once
 
 [Set it up](../skills/duniya/references/setup.md). Then, in the repository's folder:

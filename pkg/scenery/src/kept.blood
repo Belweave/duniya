@@ -1,0 +1,58 @@
+/// Painting a surface dot by dot takes a while, so what was painted is kept in a folder and read from there the next time.
+/// A kept picture is taken only if it is whole and its rule still paints the same dots: a rule that was changed is painted anew,
+/// and nobody has to remember to throw the old one away.
+namespace scenery
+
+const KEPT_MARK: u32 = 0x3154494B
+const KEPT_HEAD: u64 = 24
+/// So many dots, strewn over the picture, are painted again and held against what was kept.
+const PROBES: u32 = 256
+
+/// A surface by a rule, its colour and its detail, from `folder` if it was painted before and else painted now and kept there.
+/// `name` is the file's name. If the folder cannot be written the pictures are there all the same, and are painted again next time.
+pub fn surface(folder: str, name: str, dots: u32, steep: f32, rule: (f32, f32) -> Dot) -> (gfx.Image, gfx.Image) needs { std.sys.Fs } {
+    let file = "$folder/$name-$dots.kept"
+    if taken(file, dots, steep, rule) is .Some(both) { return both }
+    let (colour, detail) = painted(dots, steep, rule)
+    let bytes: Vec<u8> = Vec.with_capacity(KEPT_HEAD + colour.rgba.len() * 2)
+    let sum = sum_of(detail.rgba, sum_of(colour.rgba, 0xCBF29CE484222325))
+    for w in [KEPT_MARK, dots, steep.to_bits(), 0u32, (sum & 0xFFFFFFFF).to_u32(), (sum >> 32).to_u32()] { bytes.push_u32_le(w) }
+    bytes.push_bytes(colour.rgba)
+    bytes.push_bytes(detail.rgba)
+    let _ = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, bytes)?
+    }
+    (colour, detail)
+}
+
+/// Eight bytes at a time, so that a large picture is summed in a few milliseconds.
+@overflow(wrap)
+fn sum_of(bytes: [u8], from: u64) -> u64 {
+    let h = from
+    for i in 0..bytes.len() / 8 {
+        h = (h ^ (word_at(bytes, i * 8).to_u64() | word_at(bytes, i * 8 + 4).to_u64() << 32)) * 0x100000001B3
+        h = h ^ (h >> 29)
+    }
+    h
+}
+fn word_at(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24 }
+
+/// What was kept in a file, or nothing if it is not there, not whole, or not what the rule paints.
+fn taken(file: str, dots: u32, steep: f32, rule: (f32, f32) -> Dot) -> Option<(gfx.Image, gfx.Image)> needs { std.sys.Fs } {
+    let .Ok(bytes) = try { std.sys.Fs.read(file)? } else { return .None }
+    let one = dots.to_u64() * dots.to_u64() * 4
+    if bytes.len() != KEPT_HEAD + one * 2 || word_at(bytes, 0) != KEPT_MARK || word_at(bytes, 4) != dots || word_at(bytes, 8) != steep.to_bits() { return .None }
+    let (colour, detail) = (bytes[KEPT_HEAD..KEPT_HEAD + one].to_vec(), bytes[KEPT_HEAD + one..KEPT_HEAD + one * 2].to_vec())
+    let sum = sum_of(detail, sum_of(colour, 0xCBF29CE484222325))
+    if word_at(bytes, 16).to_u64() | word_at(bytes, 20).to_u64() << 32 != sum { return .None }
+    for i in 0..PROBES {
+        // Spread as the golden ratio's multiples spread: no two near each other, and in no row.
+        let x = (std.f32.rem_euclid(i.to_f32() * 0.754877666, 1.0) * dots.to_f32()).to_u32() % dots
+        let y = (std.f32.rem_euclid(i.to_f32() * 0.569840291, 1.0) * dots.to_f32()).to_u32() % dots
+        let d = rule((x.to_f32() + 0.5) / dots.to_f32(), (y.to_f32() + 0.5) / dots.to_f32())
+        let at = (y.to_u64() * dots.to_u64() + x.to_u64()) * 4
+        if colour[at] != byte(d.r) || colour[at + 1] != byte(d.g) || colour[at + 2] != byte(d.b) || detail[at + 2] != both_ways(d.rough) || detail[at + 3] != byte(d.high) { return .None }
+    }
+    .Some((gfx.Image { rgba: colour }, gfx.Image { rgba: detail }))
+}

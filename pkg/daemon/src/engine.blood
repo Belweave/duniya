@@ -228,6 +228,9 @@ pub fn State.with_game(move s: daemon.State, move plan: daemon.GamePlan) -> daem
     s
 }
 
+/// Whether the project's game has a place of its own.
+pub fn State.has_place(s: daemon.State) -> bool { s.game.has_place() }
+
 /// What was said about the call just answered; the list is empty afterwards.
 pub fn State.take_notes(mut s: daemon.State) -> Vec<str> { std.mem.take(mut s.notes) }
 
@@ -345,6 +348,8 @@ pub service WorldRead {
     fn tape() -> daemon.Taped fails { cmd.Refusal };
     /// The world as a picture is drawn from it.
     fn sight() -> daemon.Sight fails { cmd.Refusal };
+    /// A game's own place as a lit picture is drawn from it, `view` empty for what the player sees and `on_chip` the mark of what the chip holds; `.None` in a level that has no light of its own.
+    fn lit(view: str, on_chip: u64) -> Option<daemon.LitSight> fails { cmd.Refusal };
 }
 
 /// Changes the world of the session a call is for. Only a daemon holds one. Nothing behind
@@ -353,7 +358,7 @@ pub service Worlds {
     fn load(level: str, replace: bool, without_game: bool) -> daemon.Loaded fails { cmd.Refusal };
     /// The revision of a thing before the edit, and what the edit did.
     fn edit(name: str, how: daemon.EditKind, by: daemon.Triple) -> (u64, daemon.Edited) fails { cmd.Refusal };
-    fn step(n: u64, input: sim.Input, steer: bool, fresh: bool) -> daemon.Stepped fails { cmd.Refusal };
+    fn step(n: u64, hold: daemon.Steer, fresh: bool) -> daemon.Stepped fails { cmd.Refusal };
     /// Back by `back` ticks, or to the tick `to`; one of the two.
     fn rewind(back: Option<u64>, to: Option<u64>) -> daemon.Rewound fails { cmd.Refusal };
     /// A world from a tape file's bytes, in place of the session's. The tick the world it
@@ -365,7 +370,11 @@ pub service Worlds {
     fn trial_run(n: u64) fails { cmd.Refusal };
     fn trial_end() -> daemon.Sizes fails { cmd.Refusal };
     /// Takes the game's sources as they are now. The revision of the game half before, and what happened.
-    fn swap() -> (u64, daemon.Swapped) fails { cmd.Refusal };
+    /// The third is the tape of a world that was begun anew because its level changed, as a file's bytes; empty otherwise.
+    fn swap() -> (u64, daemon.Swapped, Vec<u8>) fails { cmd.Refusal };
+    /// The last `n` ticks of a game's own place gone over again: as the frames of a film, and as what is heard.
+    fn reel(n: u64, on_chip: u64) -> daemon.Reel fails { cmd.Refusal };
+    fn hear(n: u64) -> daemon.Hearing fails { cmd.Refusal };
     /// Holds the world as it is, so that `put_back` can make it this again whatever is done
     /// to it in between; `let_stand` lets the hold go.
     fn hold() -> daemon.Sizes fails { cmd.Refusal };
@@ -415,10 +424,10 @@ pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Wa
             (before, daemon.Scene.edit(mut st.sessions[i].seat.scenes[0], name, how, by)?)
         }
     }
-    fn step(n: u64, input: sim.Input, steer: bool, fresh: bool) -> daemon.Stepped fails { cmd.Refusal } {
+    fn step(n: u64, hold: daemon.Steer, fresh: bool) -> daemon.Stepped fails { cmd.Refusal } {
         std.sync.Shared.with_mutex(s) { mut st =>
             let i = scene_at(mut st)?
-            daemon.Scene.step(mut st.sessions[i].seat.scenes[0], n, input, steer, fresh)?
+            daemon.Scene.step(mut st.sessions[i].seat.scenes[0], n, hold, fresh)?
         }
     }
     fn rewind(back: Option<u64>, to: Option<u64>) -> daemon.Rewound fails { cmd.Refusal } {
@@ -451,6 +460,13 @@ pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Wa
             st.sessions[i].seat.scenes[0].sight(st.current)?
         }
     }
+    fn lit(view: str, on_chip: u64) -> Option<daemon.LitSight> fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            let session = st.current.clone()
+            if !st.sessions[i].seat.scenes[0].is_place() { Option.None } else { Option.Some(daemon.Scene.lit_sight(mut st.sessions[i].seat.scenes[0], session, view, on_chip)?) }
+        }
+    }
     fn play(data: Vec<u8>, until: Option<u64>, every: u64, replace: bool) -> (u64, daemon.Played) fails { cmd.Refusal } {
         std.sync.Shared.with_mutex(s) { mut st => world_play(mut st, data, until, every, replace)? }
     }
@@ -472,11 +488,26 @@ pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Wa
             daemon.Scene.trial_end(mut st.sessions[i].seat.scenes[0])?
         }
     }
-    fn swap() -> (u64, daemon.Swapped) fails { cmd.Refusal } {
+    fn swap() -> (u64, daemon.Swapped, Vec<u8>) fails { cmd.Refusal } {
         std.sync.Shared.with_mutex(s) { mut st =>
             let i = scene_at(mut st)?
             let before = st.sessions[i].seat.scenes[0].swaps()
-            (before, daemon.Scene.swap(mut st.sessions[i].seat.scenes[0])?)
+            let tape = st.sessions[i].seat.scenes[0].tape_bytes()
+            let did = daemon.Scene.swap(mut st.sessions[i].seat.scenes[0])?
+            let anew = did.how == "restarted"
+            (before, did, if anew { tape } else { [] })
+        }
+    }
+    fn reel(n: u64, on_chip: u64) -> daemon.Reel fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.reel(mut st.sessions[i].seat.scenes[0], n, on_chip)?
+        }
+    }
+    fn hear(n: u64) -> daemon.Hearing fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.hear(mut st.sessions[i].seat.scenes[0], n)?
         }
     }
     fn hold() -> daemon.Sizes fails { cmd.Refusal } {
@@ -530,16 +561,22 @@ pub layer Engine.Absent(move p: daemon.Paths): Watch, Helm, Sessions, WorldRead,
     fn things() -> daemon.Listing fails { cmd.Refusal } { fail elsewhere("list") }
     fn thing(_name: str) -> daemon.Shown fails { cmd.Refusal } { fail elsewhere("show") }
     fn edit(_name: str, _how: daemon.EditKind, _by: daemon.Triple) -> (u64, daemon.Edited) fails { cmd.Refusal } { fail elsewhere("an edit") }
-    fn step(_n: u64, _input: sim.Input, _steer: bool, _fresh: bool) -> daemon.Stepped fails { cmd.Refusal } { fail elsewhere("step") }
+    fn step(_n: u64, _hold: daemon.Steer, _fresh: bool) -> daemon.Stepped fails { cmd.Refusal } { fail elsewhere("step") }
     fn rewind(_back: Option<u64>, _to: Option<u64>) -> daemon.Rewound fails { cmd.Refusal } { fail elsewhere("rewind") }
     fn tape() -> daemon.Taped fails { cmd.Refusal } { fail elsewhere("tape-save") }
     fn sight() -> daemon.Sight fails { cmd.Refusal } { fail elsewhere("look") }
+    fn lit(_view: str, _on_chip: u64) -> Option<daemon.LitSight> fails { cmd.Refusal } { fail elsewhere("look") }
     fn see(_ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } { fail elsewhere("look") }
+    fn on_chip() -> u64 { 0 }
+    fn light(_p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { fail elsewhere("look") }
+    fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail elsewhere("film") }
     fn play(_data: Vec<u8>, _until: Option<u64>, _every: u64, _replace: bool) -> (u64, daemon.Played) fails { cmd.Refusal } { fail elsewhere("tape-run") }
     fn trial_begin() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("a trial") }
     fn trial_run(_n: u64) fails { cmd.Refusal } { fail elsewhere("a trial") }
     fn trial_end() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("a trial") }
-    fn swap() -> (u64, daemon.Swapped) fails { cmd.Refusal } { fail elsewhere("swap") }
+    fn swap() -> (u64, daemon.Swapped, Vec<u8>) fails { cmd.Refusal } { fail elsewhere("swap") }
+    fn reel(_n: u64, _on_chip: u64) -> daemon.Reel fails { cmd.Refusal } { fail elsewhere("film") }
+    fn hear(_n: u64) -> daemon.Hearing fails { cmd.Refusal } { fail elsewhere("listen") }
     fn hold() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("run") }
     fn put_back() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("run") }
     fn let_stand() {}

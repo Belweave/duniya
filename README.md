@@ -45,9 +45,23 @@ curl -fsSLO https://github.com/Belweave/duniya/raw/HEAD/tools/install/install.sh
 | Platform | What works |
 |---|---|
 | macOS on Apple silicon | Everything there is. Needs the Xcode Command Line Tools |
-| Linux x86-64 | The world, the daemon and the MCP server. No window |
+| Linux x86-64 | The world, a game's rules, the daemon and the MCP server. No window, no lit picture, no app |
 
 The installer fetches Blood 0.0.25 if you do not have it.
+
+## Make a game of your own
+
+```sh
+cd duniya
+bin/duniya new ../my-game            # a yard at night: a walker, three lamps, a gate that opens
+cd ../my-game
+./duniya load && ./duniya look       # what the player sees, as a picture
+./duniya play                        # and in a window, on a Mac: W A S D and the mouse, E at the gate
+```
+
+The game is four short files in `game/src/`: the level, the light, what happens, and a page of names. Change one, then `./duniya swap`: the engine is not
+built again, so a changed lamp is on a picture about a second later (0.9 s on an Apple M4). `./duniya app` makes an `.app` that needs none of this.
+The folder's own `AGENTS.md` leads an agent, or you, from there: a door that opens, a lamp that flickers, a line of words, a sound.
 
 ## Drive it
 
@@ -91,11 +105,11 @@ This is the engine's own picture of its test room, after the swap above.
 
 It is [`examples/ramen`](examples/ramen/). `examples/ramen/draw.sh` draws it again on a Mac, and a copy of the folder is a good start for a scene of your own.
 
-**To walk in a room yourself**, on a Mac: `pkg/walk/tools/walk.sh` opens a window with a grey room, for keys and mouse or a gamepad. [Its page](pkg/walk/README.md) has the controls. It is a test box too.
+**The engine's own test room to walk in**, on a Mac: `pkg/walk/tools/walk.sh` opens a window with a grey room, for keys and mouse or a gamepad. [Its page](pkg/walk/README.md) has the controls. It is a test box too.
 
 ## What is not there yet
 
-Sound in a game: the mixer is there and nothing plays through it yet. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Bringing in your own models and motion. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
+Recorded sound, music and speech: what a game has is made by rule. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Bringing in your own models and motion. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
 
 Duniya is made for third-person story games, and not for open worlds. Multiplayer is not built yet; the engine is being kept ready for it.
 
@@ -105,7 +119,7 @@ Duniya is made for third-person story games, and not for open worlds. Multiplaye
 |---|---|
 | [`pkg/`](pkg/) | The engine, one package for each job |
 | [`game/`](game/) | The sample game |
-| [`examples/`](examples/) | A scene of your own to begin from: the ramen stall |
+| [`examples/`](examples/) | A picture and a film with no game in them: the ramen stall |
 | [`docs/`](docs/) | [What works today](docs/status.md), [decisions](docs/decisions.md), [design](docs/design/), [lessons](docs/lessons.md) |
 | [`skills/duniya/`](skills/duniya/SKILL.md) | What an agent reads to set Duniya up and drive it |
 | [`tools/`](tools/) | The gate, the installer, and small programs that reproduce faults we reported |

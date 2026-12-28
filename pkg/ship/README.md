@@ -11,7 +11,10 @@ tools/quiet.sh run python3 pkg/ship/tools/start.py NAME.app     # cold and warm 
 python3 pkg/ship/tools/plant.py [--bundle NAME.app]  # planted faults: in the sources, or in copies of a finished bundle
 ```
 
-Its first user is the grey room: `pkg/walk/tools/ship.sh` runs all of it, and `pkg/walk/app/` is what a game has to bring.
+A game made by `duniya new` brings no program of its own: `duniya app` calls the tool on its `app.json`, and the engine's program for such games is built
+([`pkg/stage/app`](../stage/app/src/app.blood)). Then `replay=` takes a tape file as `duniya tape-save` writes it and holds it to the hash in it.
+
+The first user was the grey room: `pkg/walk/tools/ship.sh` runs all of it, and `pkg/walk/app/` is what a game has to bring.
 
 ## What a game brings
 

@@ -53,7 +53,7 @@ together measured 1.74 ms in the alley (980,000 triangles, seven lamps) and abou
 million triangles, 64 lights), so their two lines of 2.0 have room for real materials.
 
 **Built** (`pkg/gfx`, `Frames.draw`; its [README](../../pkg/gfx/README.md)): G-buffer, clusters and lighting, shadowed spots, fog, reflections, rain, splashes and
-glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); and the same frame in a window. Not built: the bake and its lookup, capsule shadows, skin, hair and eyes, post, UI, sun cascades.
+glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); bloom and a grade, a picture for glow, light through thin things, a mirror that settles, fire, smoke, snow and the like, and quality in steps (D-166); and the same frame in a window. Not built: the bake and its lookup, capsule shadows, skin, hair and eyes, depth of field, motion blur, UI, sun cascades.
 
 **Timed** (macOS 27.0.1, load 3.8 before and 4.0 after; 355,000 triangles, 51 lamps, 3 shadow maps, 9,960 particles): the whole frame
 **8.12 ms** of 12.7 (before D-159), the 99th of 100 frames 8.62. G-buffer and lighting 2.60 of 4.0, shadows 0.44 of 1.8, fog 0.55 of 0.9, reflections 0.33 of 0.9, transparents 0.66 of 0.7, the last pass 0.45 of 1.3, the upscale 2.94 of 3.1.
@@ -61,6 +61,37 @@ These were short runs on a cool machine; minute twenty is not measured.
 
 **With the shade of D-159 in the same scene** (load 3.8 before and 3.3 after): **9.72 ms** of 13.5, the 99th of 100 frames 10.30. Occlusion 0.57 of 0.8. Contact 0.40, which is part of the lighting's line, 2.60 of 4.0 with it.
 The wide lamps' shadows 0.78, more than the 0.6 that was guessed for them, and part of the shadows' line, 1.29 of 1.8 with them.
+
+**With D-166** (macOS 27.0.1, load 3.9 before and 3.4 after): the same scene, which sets none of the new numbers, **10.24 ms**, the 99th of 100 frames 10.78. Reflections 0.76 of 0.9, with the
+pass that makes them settle. The transparents 0.64 of 0.7.
+
+**A rich scene** (`examples/ramen`: 486,000 triangles, 24 lamps, 3 shadow maps, three of the lamps wide and with contact, 2,084 particles, fog, wet street, signs and lanterns lit by pictures, cloth that light comes through, bloom, grade), 1920×1200 from 1280×800, all 600
+frames of its film one after another by `tools/quiet.sh run out/ramen pace`, load 3.9 before and 3.1 after: **10.05 ms** at the median, **10.27** for the 99th of 100, 10.46 the longest, of 13.5. These are 26 seconds on a cool machine, not minute twenty.
+What each part adds, by the frame with it less the frame without:
+
+| Part | ms | | Part | ms |
+|---|---|---|---|---|
+| shadows, soft ones included | 1.93 | | occlusion | 0.54 |
+| the softness of them | 1.88 | | bloom and grade | 0.53 |
+| contact, for three lamps | 0.70 | | reflections, settled | 0.40 |
+| fog | 0.64 | | the settling alone | 0.21 |
+| | | | glass and particles | 0.31 |
+
+A picture for glow, the size of water and light through a thin thing are a few lines in passes that run anyway. **What each effect adds** on a small stage at the same size, its own lamp included (`pkg/scenery/tools/page.sh out/scenery cost`, load 3.9 before and 3.0 after, medians of 80 frames):
+thin cloth with a wide shadowed lamp behind it 0.73, rain 0.51 (6,142 particles), mist 0.49, steam 0.39, smoke 0.37, fire 0.32, dust 0.28 (2,500), snow 0.25 (7,600), glass 0.23, sparks 0.20, a sign lit by a picture 0.16, fireflies 0.13, a paper lantern 0.12, wet ground 0.07, the grade 0.02.
+What is large on the picture is dear, not what is many.
+
+**Quality in steps** (D-166). One number takes the same things away in the same order for every game: `Sizes.at_quality`, `Parts.at_quality`. The same film, the same way, milliseconds:
+
+| Step | What goes | median | 99th of 100 |
+|---|---|---|---|
+| 3 | nothing | 10.05 | 10.27 |
+| 2 | a quarter of the fog's cells each way; half the looks into soft shadows and mirrors | 8.73 | 9.64 |
+| 1 | a fifth of the dots each way, half the fog's cells and the shadow maps' dots each way, occlusion | 6.21 | 6.37 |
+| 0 | two fifths of the dots each way, soft shadows, contact, reflections | 4.17 | 5.26 |
+
+Steps 1 and 0 were timed a little before the scene's last changes, which cost 0.16 ms at step 3. `gfx.costs` says for a game's own frames what each part adds. A chip with little to do lowers its clock, so at step 0 the parts seem to cost nothing.
+A time taken beside another's work is worth nothing: the first run of the film said 15.49 for the 99th, while another build ran; seven runs on a quiet machine said 9.94 to 10.27.
 
 **The alley, with everything on at once**: the whole frame 9.4 ms cool and 10.2 ms at minute twenty (99th
 percentile 10.8). Shadows 1.29 to 1.76 of 1.8; fog 0.44 to 0.55 of 0.9; reflections 0.27 to 0.44 of 0.9;
@@ -290,6 +321,8 @@ Shaders are text in the repository.
 - An upscaler does not average noise on things that move.
 - A paced game hides its cost: at a steady 60 the chip slows its clock. Compare at full clock;
   judge smoothness by late frames.
+- Fog lies before what glows too. A sign drawn as a clear painted film had tinted the fog in front of it as well, and looked richer than it can;
+  lit by its picture it was milky, until the lamps beside it lit less of the air (`Lamp.in_fog`).
 - Set the triangle budget in the recipe, before the place is built.
 
 ## 10. What was measured first
@@ -344,6 +377,11 @@ One pass, the 0.9 ms line of section 2. The screen-space rays are built; the pro
   That threshold is the first thing to turn when the pass is over its line.
 - Forward surfaces that write the G-buffer (eyes, world type) are seen in reflections.
   Transparents drawn after this pass (rain, mist) are not.
+- **The mirror settles (D-166).** One ray a dot sparkles where the surface is a little rough. A second pass looks at twelve neighbours, spread as wide as the surface's roughness mirrors at the
+  distance the ray went, and leans on the frame before where that saw the same surface. A mirrored thing moves by where it is and not by where the surface is, so the history is looked up there.
+  In the wet street of `examples/ramen`, over two seconds of a slow turn, the light of a tile of 64 dots changed from frame to frame by 1.81 steps of a byte before and 1.24 after, the
+  worst tile by 12.4 and 6.2. That counts the camera's own movement, so none can be 0. It costs 0.21 ms.
+- **How large water's shapes are** is a number of the material (`water_size`): a street of full size with puddles metres wide, or a model on a table.
 
 ## 13. Water (D-128)
 
@@ -392,7 +430,7 @@ of depth). The alley did it through bgpu v0.1.3 with a copy. Left open: a camera
 
 ## 15. Transparents: rain, particles, glass, the surge (D-131, D-132)
 
-*Rain, splashes and glass are built in `pkg/gfx`. Mist, foam and the surge were measured with stand-ins, in
+*Rain, splashes, glass and, since D-166, fire, smoke, steam, sparks, dust, snow, fireflies and low mist are built in `pkg/gfx`, with their numbers in [`pkg/scenery`](../../pkg/scenery/README.md). Sheets of mist, foam and the surge were measured with stand-ins, in
 short runs, and are not built.*
 
 Order: water (section 13) and the surge with its foam, in a pass that writes depth, after a copy of
@@ -408,6 +446,8 @@ depth, mist and rain behind a wave showed through it.) Each applies fog by one l
   by the fog grid, so that rain flashes inside a beam. `pkg/gfx` has these and drops fixed in the world.
   Drops fixed in the world read as rain in stills of a fast turn, and sheets fixed to the camera read as
   scratches on a lens, so the world's drops are what is used. Nobody has yet watched them move.
+- **An effect is a function that puts pools, a lamp or fog into a frame** for a place and a second: `scenery.fire(mut f, at, seconds, lamp)`. Particles that are born in a place go their own way from there by formula, so nothing is
+  kept, a rewound second looks as it did, and `weight` takes an effect away with no jump. What sways must not sway by the numbers its place is made from, or it draws strands. Two fires need a pace each, or they waver together.
 - **Near rain.** Splash sprites from a pool on up-facing surfaces near the camera.
 - **Glass.** Forward, refracting, with the streaks of section 4.
 - **Mist and foam.** Soft sprites and scrolling layers. Four sheets of mist over 55 per cent

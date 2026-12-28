@@ -1,0 +1,270 @@
+/// A game's own place in a session: a world built from the level that the project's game says in the words of `kit`, and what can be seen of it.
+///
+/// The level and the light are asked of the game's image, so nothing of the engine is built when one of them changes. The world is `sim`'s, as
+/// the gym's is, and is all that a tape decides. What is seen beside it (the figure, the torch, the words, how bright the lamps are) is a
+/// `stage.Run`, which follows the world tick by tick. It is lent the world for that and gives it back; nothing of it is in a hash or on a tape.
+namespace daemon
+
+/// The one test level of the engine; every other place is a game's own.
+priv const GYM: str = "gym"
+
+/// Where the player of a game's place is after a step, what they are told, and what the game had heard.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct PlayerNow {
+    /// Where the player's feet are.
+    pub at: daemon.At,
+    /// Which way the camera looks, in degrees: 0 is along +z, 90 along +x.
+    pub looks: f64,
+    /// The prompt that is on the picture now, as `KEY: what it does`; empty for none. `step --use-it` presses E.
+    pub prompt: str,
+    /// The line of words that is on the picture now; empty for none.
+    pub line: str,
+    /// The lines that came up in these ticks, each as `tick N: WORDS`, also those that have gone again; six at most.
+    pub told: Vec<str>,
+    /// With `--to`: whether the player got there. Null without it.
+    pub arrived: Option<bool>,
+    /// The sounds the game started in these ticks, each as `tick N NAME`, eight at most. Steps and what groans are not among them: `listen` has all.
+    pub sounds: Vec<str>,
+}
+
+/// What the player's hands hold for the ticks of one `step`.
+pub struct Steer {
+    pub walk: Option<daemon.Walk> = .None
+    /// Steps of 0.006 radians a tick.
+    pub turn: i32 = 0
+    pub tilt: i32 = 0
+    pub jump: bool = false
+    pub run: bool = false
+    pub use_: bool = false
+    /// A place to walk to, straight: a thing's name, or X,Z.
+    pub to: str = ""
+}
+pub fn Steer.asks(s: daemon.Steer) -> bool { s.walk is .Some(_) || s.turn != 0 || s.tilt != 0 || s.jump || s.run || s.use_ || !s.to.is_empty() }
+
+/// How near `--to` comes, in metres over the ground.
+priv const THERE: f32 = 0.35
+
+/// Two numbers, or nothing.
+priv fn flat_place(text: str) -> Option<(f32, f32)> {
+    let parts = text.split(",")
+    if parts.len() != 2 { return .None }
+    let x = try { std.num.parse_f64(parts[0])? } catch { _ => return .None }
+    let z = try { std.num.parse_f64(parts[1])? } catch { _ => return .None }
+    if !(x > -10000.0 && x < 10000.0 && z > -10000.0 && z < 10000.0) { return .None }
+    .Some((x.to_f32(), z.to_f32()))
+}
+
+/// Where `--to` leads.
+priv fn goal_of(s: daemon.Scene, to: str) -> Option<(f32, f32)> fails { cmd.Refusal } {
+    if to.is_empty() { return .None }
+    if flat_place(to) is .Some(p) { return .Some(p) }
+    let at = pose_of(s, find(s, to)?)?.at
+    .Some((at.x, at.z))
+}
+
+priv fn way_to(s: daemon.Scene, goal: (f32, f32)) -> (f32, f32) {
+    let me = s.world.walkers[0].mover.pos
+    let (x, z) = (goal.0 - me.x, goal.1 - me.z)
+    (core.maths.sqrt(x * x + z * z), core.maths.atan2(x, z))
+}
+
+/// Where the player's camera looks: as the last tick of the tape has it, or as the walker faces.
+priv fn look_now(s: daemon.Scene) -> camera.Look {
+    if s.world.tick > 0 && s.world.tick <= s.tape.len() {
+        if s.tape.at(s.world.tick - 1).input(0).hands is .Some(h) { return camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } }
+    }
+    if s.turned is .Some(l) { return l }
+    camera.Look { yaw: if s.world.walkers.is_empty() { 0.0 } else { s.world.walkers[0].facing }, pitch: 0.0 }
+}
+
+/// The player's part of a step's answer.
+priv fn player_now(s: daemon.Scene, goal: Option<(f32, f32)>, sounds: Vec<str>, told: Vec<str>) -> Option<daemon.PlayerNow> {
+    if s.shown.is_empty() { return .None }
+    let m = s.world.walkers[0].mover
+    let say: view kit.Say = s.shown[0].say
+    let degrees = look_now(s).yaw * 57.29578
+    .Some(daemon.PlayerNow {
+        at: at_of(phys.Vec3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z)), looks: (degrees * 10.0).to_i64().to_f64() / 10.0
+        prompt: match say.prompt { .Some(p) => "${stage.key_word(p.key, .Keys)}: ${p.does}", .None => "" }
+        line: if say.left == 0 { "" } else if say.who.is_empty() { say.line.clone() } else { "${say.who}: ${say.line}" }
+        arrived: match goal { .Some(g) => .Some(way_to(s, g).0 <= THERE), .None => .None }, sounds: sounds.clone(), told: told.clone()
+    })
+}
+
+/// One tick's input from what is held. In a game's own place the stick is the player's, as the camera looks; in the gym it is as the walker faces.
+priv fn hands_of(s: daemon.Scene, a: daemon.Steer, mut look: camera.Look, goal: Option<(f32, f32)>) -> sim.Input {
+    let walks = a.walk
+    let turn = a.turn
+    if goal is .Some(g) && !s.world.walkers.is_empty() {
+        let (far, way) = way_to(s, g)
+        walks = if far > THERE { .Some(.Forward) } else { .None }
+        if far > THERE {
+            if s.place.is_empty() { turn = std.num.clamp((core.maths.wrap_angle(way - s.world.walkers[0].facing) / 0.006).to_i32(), -127, 127) } else { look.yaw = way }
+        }
+    }
+    let plain = daemon.input_of(walks, if s.place.is_empty() { turn } else { 0 }, if s.place.is_empty() { a.jump } else { false })
+    if s.place.is_empty() { return plain }
+    look = look.turned(0.0 - turn.to_f32() * 0.006, a.tilt.to_f32() * 0.006, -1.1, 0.75)
+    let buttons: u16 = (if a.jump { 1u16 } else { 0 }) | (if a.use_ { 4u16 } else { 0 })
+    sim.Input { hands: .Some(sim.Hands { right: if a.run { 255 } else { 0 }, buttons, yaw: sim.yaw_units(look.yaw), pitch: sim.pitch_units(look.pitch) }), ..plain }
+}
+
+/// A world that holds nothing, to stand where one was lent out.
+priv fn no_world() -> sim.World fails { cmd.Refusal } {
+    let made: Option<phys.World> = try phys.World.new(phys.WorldDef { fixed_bodies: 1, moving_bodies: 1 })
+    let .Some(p) = move made else { fail stopped("a spare world could not be made") }
+    sim.World.new(move p, 1, 1)
+}
+
+/// Lends the world to what follows it, for as long as `f` takes.
+priv fn beside<R>(mut s: daemon.Scene, f: (mut stage.Run) -> R) -> Option<R> {
+    if s.shown.is_empty() { return .None }
+    std.mem.swap(mut s.world, mut s.shown[0].room.world)
+    let out = f(mut s.shown[0])
+    std.mem.swap(mut s.world, mut s.shown[0].room.world)
+    .Some(out)
+}
+
+/// After a tick: what is seen takes up what came of it, and the game is asked what it says.
+priv fn took_up(mut s: daemon.Scene, input: sim.Input) needs { daemon.Stage } {
+    if s.shown.is_empty() || s.sessions.is_empty() { return }
+    Stage.asks(s.sessions[0], mut s.world, mut s.shown[0])
+    let _ = beside<()>(mut s) { mut r => r.took(input) }
+}
+
+/// After the world was put to another tick: everything is where it is now, and the figure stands there.
+priv fn put_there(mut s: daemon.Scene) needs { daemon.Stage } {
+    if s.shown.is_empty() || s.sessions.is_empty() { return }
+    let _ = beside<()>(mut s) { mut r => r.settle() }
+    Stage.asks(s.sessions[0], mut s.world, mut s.shown[0])
+}
+
+/// Whether a thing is a mark of a game's own level: a place the game asks about and nobody sees.
+priv fn is_mark(s: daemon.Scene, thing: world.Thing) -> bool {
+    if s.shown.is_empty() { return false }
+    let .Body { body } = thing else { return false }
+    for p in s.shown[0].room.props { if p.body == body { return !p.seen } }
+    false
+}
+
+/// The names of a place: the pieces that have one, `piece-N` for the others by their place in the level's list, and `player`.
+priv fn names_of(l: kit.Level, r: stage.Room) -> world.Names fails { cmd.Refusal } {
+    let names = world.Names.new()
+    for i in 0..l.pieces.len() {
+        let p: view kit.Piece = l.pieces[i]
+        let h = phys.Vec3.new(p.half.x, p.half.y, p.half.z)
+        let shape: world.Shape = match p.shape { .Box => .Box { half: h }, .Ball => .Sphere { radius: h.x }, .Pillar | .Turned { .. } => .Capsule { radius: h.x, half_height: std.f32.max(h.y - h.x, 0.01) }, _ => .Box { half: h } }
+        let c = p.stuff.colour
+        let g = p.stuff.glow
+        let name = "${l.name}/${if p.name.is_empty() { "piece-${i + 1}" } else { p.name }}"
+        try { names.add(name, .Body { body: r.props[i].body }, shape, world.tint(std.f32.min(c.r + g.r, 1.0), std.f32.min(c.g + g.g, 1.0), std.f32.min(c.b + g.b, 1.0)))? } catch { _ => fail refused_place("`$name` cannot be a name, or is one twice") }
+    }
+    let m = r.world.walkers[0].mover
+    try { names.add("${l.name}/player", .Walker { walker: sim.WalkerId { handle: core.Handle { index: 0, generation: 1 } } }, .Capsule { radius: m.radius, half_height: m.half_height }, world.tint(0.8, 0.36, 0.1))? } catch { _ => fail stopped("the player could not be named") }
+    names
+}
+
+priv fn refused_place(why: str) -> cmd.Refusal { not(.GameRefused, "the game's place could not be made: $why", "mend the game's `level.blood` or `light.blood`, then `load` again") }
+
+/// The world of a place at tick 0 and what follows it.
+priv fn stood_up(said: stage.Said, clips: Vec<u8>) -> (sim.World, world.Names, Vec<phys.Body>, stage.Run) fails { cmd.Refusal } {
+    let room = try { stage.placed(said.level, said.light)? } catch { stage.NoPlace { why } => fail refused_place(why) }
+    let names = names_of(said.level, room)?
+    let named = room.named.clone()
+    let began: Option<stage.Run> = try stage.Run.start(move room)
+    let .Some(got) = move began else { fail stopped("the place could not be begun") }
+    let run = got
+    run.figure = .Some(try { stage.figure_for(run.room.world, clips)? } catch { stage.NoPlace { why } => fail refused_place(why) })
+    let world = no_world()?
+    std.mem.swap(mut world, mut run.room.world)
+    (move world, move names, move named, move run)
+}
+
+/// A number for what a place is built of: two levels with the same number have the same world and the same meshes.
+priv fn level_mark(l: kit.Level) -> u64 { std.hash.xxh64(std.bytes.of_str("$l").view_of(), 0) }
+
+// ---- what a lit picture is drawn from ------------------------------------------------------
+
+/// The size the deferred frame is drawn at. A look gives it back smaller, and cuts out of it as it is.
+pub const LIT: gfx.Size = gfx.Size { width: 1920, height: 1200 }
+/// How many frames lead up to the one that is kept: its shadows have come then, and the light and the fog have settled.
+priv const LEAD: u64 = 28
+
+/// What a lit picture of a place is drawn from, as plain data. `put` is what must be on the chip first; `.None` when it is there already.
+pub struct LitSight {
+    /// The meshes and the pictures are those of the level with this mark.
+    pub mark: u64
+    pub put: Option<stage.Stage>
+    pub frames: Vec<gfx.Frame>
+    /// The same view for the small renderer: it says which dot is what, and is the picture itself where no deferred frame can be had.
+    pub small: gfx.Scene
+    pub say: kit.Say
+    /// The things as a report counts them, from the same camera.
+    pub ask: sense.Ask
+    pub player: u32
+    /// What is called what among the dots of `small`: the names of the props, by their place.
+    pub props: Vec<str>
+    pub lamps: Vec<str>
+    pub lamp_places: Vec<gfx.V3>
+    /// The words are on it: it is what the player sees, and not from somewhere else.
+    pub words: bool
+}
+
+pub fn Scene.is_place(s: daemon.Scene) -> bool { !s.place.is_empty() }
+
+/// The place as a picture is drawn from it. `view` is empty for what the player sees. `on_chip` is the mark of what the chip holds, 0 for nothing.
+pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on_chip: u64) -> daemon.LitSight fails { cmd.Refusal } {
+    let sight = s.sight(session)?
+    let ask = sense.Ask.of(move sight.things)
+    ask.size = gfx.Size { width: LIT.width / 2, height: LIT.height / 2 }
+    let look = look_now(s)
+    let asked: Option<gfx.Camera> = if view.is_empty() { .None } else {
+        let v = sense.View.from_text(view) ?? .Fit
+        .Some(try { sense.camera_for(ask.things, v, ask.size)? } catch { e => fail not_seen(e, ask.things.len()) })
+    }
+    let mark = s.mark
+    if s.lit.is_empty() {
+        let made = beside<stage.Stage>(mut s) { mut r => stage.Stage.new(r) }
+        if move made is .Some(x) { s.lit.push(move x) }
+    }
+    let kept: Option<stage.Stage> = try s.lit.pop()
+    let .Some(got) = move kept else { fail stopped("the place could not be made ready for a picture") }
+    let lit = got
+    lit.forget()
+    // An edit that no tick has taken yet is on the picture as well.
+    if !s.waiting.is_empty() { let _ = beside<()>(mut s) { mut r => r.settle() } }
+    let drawn = beside<(Vec<gfx.Frame>, gfx.Scene, gfx.Camera, kit.Say)>(mut s) { mut r =>
+        // The player's own camera, as if it had stood there for long: the same tick gives the same picture whatever was looked at before.
+        r.cam = camera.Follow {}
+        let seen = r.look(look, 1.0, sim.DT)
+        if asked is .Some(c) {
+            let d = c.target.sub(c.eye).unit()
+            seen.pose = camera.Pose { eye: camera.v3(c.eye.x, c.eye.y, c.eye.z), look: camera.Look { yaw: core.maths.atan2(d.x, d.z), pitch: std.f32.clamp(core.maths.atan2(d.y, core.maths.sqrt(d.x * d.x + d.z * d.z)), -1.5, 1.5) }, fov_y: c.fov_y }
+            seen.away = 100.0
+        }
+        let frames: Vec<gfx.Frame> = []
+        for i in 0..LEAD {
+            let f = lit.frame(r, seen, look, 1.0, false, stage.Corner {})
+            if asked is .Some(c) { f.camera = gfx.Camera { exposure: f.camera.exposure, far: std.f32.min(c.far, 400.0), ..c }; f.camera_before = f.camera }
+            // The rain falls on while the picture settles; everything else stands.
+            f.seconds += i.to_f32() * sim.DT
+            f.cut = i == 0
+            frames.push(move f)
+        }
+        let small = r.shown(seen, 1.0, false)
+        let eye = frames[0].camera
+        small.camera = eye
+        (move frames, move small, eye, r.say.clone())
+    }
+    let put: Option<stage.Stage> = if on_chip == mark { .None } else { .Some(lit.clone()) }
+    s.lit.push(move lit)
+    let .Some(all) = move drawn else { fail stopped("the place has nothing that follows it") }
+    let (frames, small, eye, say) = move all
+    ask.view = .Exact(eye)
+    let rows = s.names.rows()
+    let me: u32 = 0
+    for i in 0..rows.len() { if rows[i].thing is .Walker { .. } { me = (i + 1).to_u32() } }
+    let props = ["" for _ in 0..s.shown[0].room.props.len()]
+    for r in rows { if r.thing is .Body { body } { for i in 0..props.len() { if s.shown[0].room.props[i].body == body { props[i] = r.name.clone() } } } }
+    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, say: move say, ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: [l.at for l in s.shown[0].room.light.lamps], words: view.is_empty() }
+}

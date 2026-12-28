@@ -13,12 +13,12 @@ priv const OUTSIDE: str = "daemon_only: the command was run outside the daemon, 
     when: "the session holds no world yet, or you want to start a level again from tick 0",
     when_not: "you want to go back in the world you have: use rewind, which keeps the tape",
     next: "list show move step",
-    example: "load gym",
+    example: "load",
     errors: "game_refused: the project's game could not be built or loaded, and the refusal says why in the compiler's or the loader's words; no_level: no level has that name, and the refusal lists the levels there are; world_kept: the session holds a world that has ticks or edits and `--replace` was not said; sim_stopped: the level could not be built, a fault in the engine; daemon_only: the command was run outside the daemon, a fault in the front")
 pub struct Load {
-    /// The level's name. Today there is one, `gym`: a floor, four walls, a ramp, five crates, a ball and a walker.
+    /// The level's name. Left out, it is the place of the project's own game, or `gym` where the game has none: the engine's test room, with a floor, four walls, a ramp, five crates, a ball and a walker.
     @cmd.Command(positional: true)
-    level: str,
+    level: str = "",
     /// Drop the world the session holds, with its tape. That cannot be taken back; `tape-save tapes/kept.tape` first to keep it.
     replace: bool = false,
     /// Leave the project's game out: physics alone moves things, to compare with a world the game runs in. It stays out for this world, also after rewind, in its tape and in the next daemon.
@@ -30,7 +30,7 @@ pub fn load(a: Load) -> cmd.Did<daemon.Loaded> needs { daemon.Sessions, daemon.W
     let session = Sessions.current()?
     let made = Worlds.load(a.level, a.replace, a.without_game)?
     cmd.Done.new(cmd.Unchecked.of("the level was built and its state hashed; nobody has looked at it, and no tick has run")
-            .and("the gym is a stand-in built by code: levels as files under world/ come later"))
+            .and(if made.level == "gym" { "the gym is the engine's test room; a game of your own has a place of its own (`new`)" } else { "the light and the words were taken as they are: look shows them" }))
         .with_change("$session/level/loads", made.worlds - 1, made.worlds)
         .with_proof("state-hash", "$session/world@tick/0", made.hash)
         .answer(made)
@@ -165,13 +165,22 @@ pub struct Step {
     /// How many ticks.
     @cmd.Command(unit: "ticks, 60 to a second", positional: true)
     n: Ticks = 1,
-    /// Hold the player's stick this way for every one of these ticks. Forward is the way the walker faces; right is +x when it faces +z.
+    /// Hold the player's stick this way for every one of these ticks. In a game's own place it is as the camera looks, and the walker turns to go there; in the gym forward is the way the walker faces, and right is +x when it faces +z.
     walk: Option<daemon.Walk> = .None,
     /// Turn the player by this much in every one of these ticks.
     @cmd.Command(unit: "steps of 0.006 radians a tick; positive turns from +z towards +x")
     turn: TurnSteps = 0,
+    /// Turn the player's camera up or down by this much in every one of these ticks. In a game's own place only.
+    @cmd.Command(unit: "steps of 0.006 radians a tick; positive is up")
+    tilt: TurnSteps = 0,
     /// Hold the jump button for every one of these ticks.
     jump: bool = false,
+    /// Run instead of walking. In a game's own place only.
+    run: bool = false,
+    /// Hold the button for doing what the prompt says (E on a keyboard): it is pressed once, in the first of these ticks. In a game's own place only.
+    use_it: bool = false,
+    /// Walk to a place, straight, and stand there: a thing by its name (`gate`), or X,Z in metres. The ticks are all made, also those after it got there; `player.arrived` says whether it did.
+    to: Option<str> = .None,
     /// When the world stands behind the end of its tape (after rewind), forget the rest of the tape and step into a new future. Without it, and without an input or a waiting edit, the ticks are replayed from the tape.
     fresh: bool = false,
 }
@@ -179,8 +188,8 @@ pub struct Step {
 @derive(cmd.Run, cmd.List)
 pub fn step(a: Step) -> cmd.Did<daemon.Stepped> needs { daemon.Sessions, daemon.Worlds } fails { cmd.Refusal } {
     let session = Sessions.current()?
-    let steer = a.walk is .Some(_) || a.turn != 0 || a.jump
-    let did = Worlds.step(a.n, daemon.input_of(a.walk, a.turn, a.jump), steer, a.fresh)?
+    let to: str = match a.to { .Some(t) => t.clone(), .None => "" }
+    let did = Worlds.step(a.n, daemon.Steer { walk: a.walk, turn: a.turn, tilt: a.tilt, jump: a.jump, run: a.run, use_: a.use_it, to }, a.fresh)?
     let seen = cmd.Unchecked.of("nobody has looked at the world: only positions and the state hash were read")
     let game = untold(did.game)
     if !game.is_empty() { seen = seen.and(game) }
@@ -459,6 +468,22 @@ pub fn measure(a: Measure) -> cmd.Did<daemon.Measured> needs { daemon.Watch, dae
         })
 }
 
+/// What came of the same sources in the window that `play` opened, which takes edits by itself: it is given some seconds for it. `.None` when none is open.
+priv fn in_window(image: str, refused: bool) -> Option<str> needs { daemon.Files, std.sys.Clock } {
+    let last: Option<str> = .None
+    let began: u64 = 0
+    for i in 0u32..40 {
+        let read = try { daemon.Files.read(stage.WINDOW_FILE, false)? } catch { _ => return last }
+        let now = try { std.json.decode<stage.WindowNow>(std.text.from_utf8_lossy(read.bytes.view_of()))? } catch { _ => return last }
+        // One whose ticks stand is paused, or was ended with force and left its file.
+        if i == 0 { began = now.tick }
+        last = .Some(if now.image == image { "it runs the same code, at tick ${now.tick}${if now.came.is_empty() { "" } else { ": ${now.came}" }}" } else if now.came.starts_with("not taken") { now.came.clone() } else { "it has not taken this yet: it takes edits by itself while it is played, and its menu holds them up${if i > 20 && now.tick == began { " (its ticks stand now)" } else { "" }}" })
+        if now.image == image || refused || now.came.starts_with("not taken") { return last }
+        std.sys.Clock.sleep(std.time.millis(75))
+    }
+    last
+}
+
 /// Take the game's sources as they are now: build them, rehearse the new image on a copy of the world, and let it run from the next tick.
 @derive(cmd.Command)
 @cmd.Command(area: .Change, undo: .Undoable,
@@ -470,12 +495,17 @@ pub fn measure(a: Measure) -> cmd.Did<daemon.Measured> needs { daemon.Watch, dae
 pub struct Swap {}
 
 @derive(cmd.Run, cmd.List)
-pub fn swap(a: Swap) -> cmd.Did<daemon.Swapped> needs { daemon.Sessions, daemon.Worlds } fails { cmd.Refusal } {
+pub fn swap(a: Swap) -> cmd.Did<daemon.Swapped> needs { daemon.Sessions, daemon.Worlds, daemon.Files, std.sys.Clock } fails { cmd.Refusal } {
     let session = Sessions.current()?
-    let (before, did) = Worlds.swap()?
+    let (before, did, tape) = Worlds.swap()?
+    if !tape.is_empty() { did.kept_tape = .Some(Files.write(".duniya/tapes/$session-before-${did.image}.tape", tape, false)?) }
+    did.window = in_window(did.image, did.how == "refused")
     let unchecked = if did.how == "refused" {
         cmd.Unchecked.of("the swap was refused and nothing was changed: the image that ran still runs, on the state it had; mend the game's sources and swap again")
             .and("the times are this machine's, with whatever else it was doing")
+    } else if did.how == "restarted" {
+        cmd.Unchecked.of("the new place was tried for 30 ticks in a second process, begun from its start: code that traps later ends the daemon")
+            .and("no tick has run on it yet, and nobody has looked at it: look shows it")
     } else if did.image == did.image_before {
         cmd.Unchecked.of("the game's sources are the ones the running image was built from: nothing was built, and the same image runs on")
             .and("the times are this machine's, with whatever else it was doing")

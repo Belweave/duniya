@@ -201,6 +201,8 @@ fn everything(b: Bench) -> Frame {
     f.fog = Fog { density: 0.02 }
     f.pools = [Pool { look: .Drops, within: .AroundCamera { half: v3(5.0, 5.0, 5.0) }, count: 100, velocity: v3(0.0, -8.0, 0.0), size: 0.01 }]
     f.parts = Parts {}
+    f.bloom.strength = 0.3
+    f.grade.contrast = 1.1
     f
 }
 
@@ -217,9 +219,9 @@ test "every pipeline is made before the first frame and none after it, whatever 
     } catch { GpuError { why } => std.test.fail_msg(why) } }
 }
 
-/// What bgpu asks for by itself in a frame, on Metal with the upscale: about 90 times, and once in a while a few more (Apple M3,
+/// What bgpu asks for by itself in a frame, on Metal with the upscale: about 160 times with the glare's nine passes and 90 without, and once in a while a few more (Apple M3,
 /// bgpu v0.1.3, Blood 0.0.25); fewer on Vulkan. Our own part is none (frame_pure_tests.blood).
-@budget(max_heap_allocs: 130)
+@budget(max_heap_allocs: 200)
 priv fn drawn_warm(f: Frame) -> Drew needs { Frames } fails { GpuError } { Frames.draw(f)? }
 
 test "a warm frame asks for memory only as often as bgpu does by itself" {
@@ -286,7 +288,7 @@ test "a timed frame says what each part that ran took, and says of a part that d
 }
 
 test "no shader throws a dot away: it would cost the chip its early depth test" {
-    for text in [GLOBALS_WGSL, FULL_WGSL, CLUSTERS_WGSL, MESH_WGSL, CAST_WGSL, SURFACE_WGSL, GBUFFER_WGSL, LIGHT_WGSL, SHADE_WGSL, NEAR_WGSL, NO_NEAR_WGSL, OCCLUDE_WGSL, SOFTEN_WGSL, OPEN_WGSL, LIGHTING_WGSL, FOG_FILL_WGSL, FOG_SUM_WGSL, MIRROR_WGSL, OVER_WGSL, CLEAR_WGSL, PARTICLES_WGSL, FRAME_TONEMAP_WGSL] {
+    for text in [GLOBALS_WGSL, FULL_WGSL, CLUSTERS_WGSL, MESH_WGSL, CAST_WGSL, SURFACE_WGSL, GBUFFER_WGSL, LIGHT_WGSL, SHADE_WGSL, NEAR_WGSL, NO_NEAR_WGSL, OCCLUDE_WGSL, SOFTEN_WGSL, OPEN_WGSL, LIGHTING_WGSL, FOG_FILL_WGSL, FOG_SUM_WGSL, MIRROR_WGSL, SETTLE_WGSL, OVER_WGSL, CLEAR_WGSL, PARTICLES_WGSL, BLOOM_WGSL, GRADE_WGSL, FRAME_TONEMAP_WGSL] {
         assert !text.contains("discard")
     }
 }
@@ -685,27 +687,74 @@ fn off_by(shown: [u8], large: [u8], size: Size) -> f32 {
     sum.to_f32() / (size.dots() * 4).to_f32()
 }
 
-test "in motion the upscale over time is nearer to a picture of four times the dots than a plain filter is" {
+test "moving and still, an upscale over time is nearer to a picture of four times the dots than a plain filter is" {
     let large = Size { width: 1280, height: 832 }
-    let shown: Vec<Vec<u8>> = []
-    let said: Vec<str> = []
+    let off: Vec<f32> = []
     let metal = false
-    provide { std.Unsafe } { for (sizes, how) in [(Sizes { inner: large, output: large, ..small() }, How { plain: true }), (small(), How { plain: true }), (small(), How {})] { provide { FramesBelow, Frames.Bgpu(sizes, how) } {
-        let b = Bench.new()?
-        for i in 0u32..40 { let _ = Frames.draw(busy(b, i))? }
-        shown.push(Frames.read(.Shown)?)
-        said.push(Frames.enlarged_by())
-        metal = Frames.chip().contains("(Metal)")
-    } catch { GpuError { why } => std.test.fail_msg(why) } } }
-    let (plain, scaled) = (off_by(shown[1], shown[0], small().output), off_by(shown[2], shown[0], small().output))
-    assert said[1] == "plain: asked for"
-    if !metal {
-        // Anywhere else the plain filter does it, and says so.
-        assert said[2] == "plain: MetalFX is only on Metal" && shown[2] == shown[1]
-        return
+    for still in [false, true] {
+        let shown: Vec<Vec<u8>> = []
+        let said: Vec<str> = []
+        provide { std.Unsafe } { for (sizes, how) in [(Sizes { inner: large, output: large, ..small() }, How { plain: true }), (small(), How { plain: true }), (small(), How { own: true }), (small(), How {})] { provide { FramesBelow, Frames.Bgpu(sizes, how) } {
+            let b = Bench.new()?
+            for i in 0u32..40 {
+                let f = busy(b, if still { 7 } else { i })
+                if still {
+                    f.camera_before = f.camera
+                    for k in 0..f.things.len() { f.things[k].before = f.things[k].now }
+                }
+                let _ = Frames.draw(f)?
+            }
+            shown.push(Frames.read(.Shown)?)
+            said.push(Frames.enlarged_by())
+            metal = Frames.chip().contains("(Metal)")
+        } catch { GpuError { why } => std.test.fail_msg(why) } } }
+        assert said[1] == "plain: asked for" && said[2] == "own: asked for"
+        // Anywhere else our own does it unasked, and says so.
+        if metal { assert said[3] == "metalfx" } else { assert said[3] == "own: MetalFX is only on Metal" && shown[3] == shown[2] }
+        for k in 1u64..4 { off.push(off_by(shown[k], shown[0], small().output)) }
     }
-    assert said[2] == "metalfx"
-    // On an Apple M3: 3.20 against 4.08. With the jitter's x turned about it was 3.78, with its y 4.92, and with no motion
-    // up and down 7.34.
-    if scaled > plain * 0.85 { std.test.fail_msg("the upscale is off by $scaled and the plain filter by $plain") }
+    // On an Apple M3, moving: plain 4.08, our own 3.30, MetalFX 3.20; still: 4.33, 1.50, 1.63. MetalFX with the jitter's x turned about
+    // was off by 3.78, with its y 4.92, and with no motion up and down 7.34.
+    if off[1] > off[0] * 0.85 || off[4] > off[3] * 0.45 { std.test.fail_msg("our own upscale is off by ${off[1]} moving and ${off[4]} still, and the plain filter by ${off[0]} and ${off[3]}") }
+    if off[2] > off[0] * 0.85 { std.test.fail_msg("the upscale is off by ${off[2]} and the plain filter by ${off[0]}") }
+}
+
+test "our own upscale keeps nothing of what is gone, and nothing from before a cut" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { own: true }) } {
+        let b = Bench.new()?
+        let empty = bare(b)
+        empty.ambient = Ambient { from_above: rgb(0.5, 0.5, 0.5), from_below: rgb(0.2, 0.2, 0.2) }
+        let full = empty.clone()
+        full.things.push(Thing.still(b.ball, 2, Place { position: v3(0.0, 1.0, 3.0) }))
+        let clean = shown_after(empty, 32)?
+        // Two pictures of the same are apart too: each has other grain, and looked elsewhere in its dots.
+        let alike = off_by_mean(shown_after(empty, 4)?, clean)
+        let with = shown_after(full, 16)?
+        // The ball is taken away from one frame to the next, and nothing says so but the picture itself.
+        let after = shown_after(empty, 4)?
+        let (there, left) = (off_by_mean(with, clean), off_by_mean(after, clean))
+        if !(there > 1.0) || left > alike + there * 0.03 { std.test.fail_msg("the ball is $there of the picture, and $left of it is still there after four frames, where two of the empty place are $alike apart") }
+        // The same frames after a cut are the same bytes, whatever went before.
+        empty.cut = true
+        let _ = Frames.draw(empty)?
+        empty.cut = false
+        let once = shown_after(empty, 5)?
+        let _ = shown_after(full, 9)?
+        empty.cut = true
+        let _ = Frames.draw(empty)?
+        empty.cut = false
+        assert shown_after(empty, 5)? == once
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// How far two pictures of one size lie apart, in steps of a byte and as a mean.
+fn off_by_mean(a: [u8], b: [u8]) -> f32 {
+    let sum: u64 = 0
+    for i in 0..a.len() { sum += if a[i] > b[i] { (a[i] - b[i]).to_u64() } else { (b[i] - a[i]).to_u64() } }
+    sum.to_f32() / a.len().to_f32()
+}
+
+fn shown_after(f: Frame, frames: u32) -> Vec<u8> needs { Frames } fails { GpuError } {
+    for _ in 0..frames { let _ = Frames.draw(f)? }
+    Frames.read(.Shown)?
 }

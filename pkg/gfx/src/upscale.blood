@@ -1,0 +1,118 @@
+/// The engine's own upscale over time, for every chip that has no MetalFX: Linux, and a browser. One pass as large as the picture that is
+/// shown. Each frame looks at another place in its dots (the jitter), so over a few frames every dot of the larger picture is met, edges
+/// lose their steps, and what is kept from before is taken from where it was then. The numbers in it were chosen by the test that holds it
+/// against a picture of four times the dots, moving and still.
+namespace gfx
+
+/// `kept` holds the light so far, and in its fourth number how much was looked at for it: none after a cut, and then the picture is this frame's alone.
+const UPSCALE_WGSL: str = "
+@group(1) @binding(0) var light: texture_2d<f32>;
+@group(1) @binding(1) var depth: texture_depth_2d;
+@group(1) @binding(2) var motion: texture_2d<f32>;
+@group(1) @binding(3) var loose: texture_2d<f32>;
+@group(1) @binding(4) var kept: texture_2d<f32>;
+@group(1) @binding(5) var smooth_sampler: sampler;
+
+// A lamp is a hundred times as bright as a wall, and a mean of both would be the lamp. So means are taken of light pressed into 0 to 1.
+fn pressed(c: vec3<f32>) -> vec3<f32> { let x = max(c, vec3<f32>(0.0)) * g.jitter.z; return x / (1.0 + max(x.r, max(x.g, x.b))); }
+fn unpressed(c: vec3<f32>) -> vec3<f32> { return c / (max(1.0 - max(c.r, max(c.g, c.b)), 0.001) * max(g.jitter.z, 0.0001)); }
+
+// Brightness, and two numbers for the colour: a box round these holds what looks alike better than one round red, green and blue.
+fn apart(c: vec3<f32>) -> vec3<f32> { return vec3<f32>(dot(c, vec3<f32>(0.25, 0.5, 0.25)), 0.5 * (c.r - c.b), dot(c, vec3<f32>(-0.25, 0.5, -0.25))); }
+fn together(c: vec3<f32>) -> vec3<f32> { let t = c.x - c.z; return vec3<f32>(t + c.y, c.x + c.z, t - c.y); }
+
+// What was kept, at a place between its dots, by Catmull and Rom's curve: a straight line between dots would blur it a little more with every frame.
+fn before(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let p = uv * size;
+    let middle = floor(p - 0.5) + 0.5;
+    let f = p - middle;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let a = (middle - 1.0) / size;
+    let b = (middle + w2 / w12) / size;
+    let c = (middle + 2.0) / size;
+    // The four corners weigh next to nothing and are left out.
+    let sum = textureSampleLevel(kept, smooth_sampler, b, 0.0) * w12.x * w12.y
+        + textureSampleLevel(kept, smooth_sampler, vec2<f32>(a.x, b.y), 0.0) * w0.x * w12.y + textureSampleLevel(kept, smooth_sampler, vec2<f32>(c.x, b.y), 0.0) * w3.x * w12.y
+        + textureSampleLevel(kept, smooth_sampler, vec2<f32>(b.x, a.y), 0.0) * w12.x * w0.y + textureSampleLevel(kept, smooth_sampler, vec2<f32>(b.x, c.y), 0.0) * w12.x * w3.y;
+    return max(sum / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y)), vec4<f32>(0.0));
+}
+
+@fragment
+fn fs_upscale(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(kept));
+    let uv = pos.xy / size;
+    let q = uv * g.inner.xy;
+    // Where in its dot this frame looked, in dots, right and down.
+    let jitter = g.jitter.xy * g.inner.xy * vec2<f32>(-0.5, 0.5);
+    let most = vec2<i32>(g.inner.xy) - vec2<i32>(1);
+    let at = vec2<i32>(floor(q - jitter));
+    let larger = size.x * g.inner.z;
+
+    var sum = vec3<f32>(0.0);
+    var weights = 0.0;
+    var soft_sum = vec3<f32>(0.0);
+    var soft_weights = 0.0;
+    var least = vec3<f32>(1000.0);
+    var greatest = vec3<f32>(-1000.0);
+    var mean = vec3<f32>(0.0);
+    var squares = vec3<f32>(0.0);
+    var nearest = -1.0;
+    var nearest_at = at;
+    var off = 1000.0;
+    var unsure = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let i = clamp(at + vec2<i32>(x, y), vec2<i32>(0), most);
+            let c = apart(pressed(textureLoad(light, i, 0).rgb));
+            let d = q - (vec2<f32>(at + vec2<i32>(x, y)) + 0.5 + jitter);
+            let far = dot(d, d);
+            // Narrower than the dots looked at: a wide one would blur a little, and the blur would be kept and blurred again.
+            let w = exp(-5.2 * far * larger * larger) + 0.000001;
+            sum += c * w;
+            weights += w;
+            // For what moves, where less is kept that would smooth an edge.
+            let s = exp(-2.6 * far * larger * larger) + 0.000001;
+            soft_sum += c * s;
+            soft_weights += s;
+            off = min(off, far);
+            least = min(least, c);
+            greatest = max(greatest, c);
+            mean += c;
+            squares += c * c;
+            unsure = max(unsure, textureLoad(loose, i, 0).r);
+            // The motion of what is nearest: the edge of a thing goes with the thing and not with what is behind it.
+            let z = textureLoad(depth, i, 0);
+            if (z > nearest) { nearest = z; nearest_at = i; }
+        }
+    }
+
+    let there = uv + textureLoad(motion, nearest_at, 0).xy;
+    // Dots gone since then, of the larger picture. What moves is read between dots each time and blurs: it is kept for less long.
+    let gone = clamp(length((there - uv) * size), 0.0, 1.0);
+    let now = mix(sum / weights, soft_sum / soft_weights, gone);
+    // How well this frame saw this dot of the larger picture: a look in its middle counts whole. Of what stands still only near looks count.
+    let seen = max(exp(-off * larger * larger * mix(4.6, 0.57, gone)), 0.02);
+    var old = before(there, size);
+    if (any(there < vec2<f32>(0.0)) || any(there > vec2<f32>(1.0))) { old.a = 0.0; }
+    if (old.a <= 0.0) { return vec4<f32>(unpressed(together(now)), seen); }
+
+    // What was kept and is like nothing round here now is no longer there: it is brought to the edge of what is.
+    mean /= 9.0;
+    let spread = sqrt(max(squares / 9.0 - mean * mean, vec3<f32>(0.0))) * 1.25;
+    let low = max(least, mean - spread);
+    let high = min(greatest, mean + spread);
+    let was = apart(pressed(old.rgb));
+    let middle = 0.5 * (low + high);
+    let half = 0.5 * (high - low) * mix(1.5, 1.0, gone) + vec3<f32>(0.0005);
+    let away = abs(was - middle) / half;
+    let out_by = max(away.x, max(away.y, away.z));
+    let held = select(was, middle + (was - middle) / out_by, out_by > 1.0);
+    // What was seen of a thing that is gone counts for little, and so does what drifts.
+    let looks = min(old.a, mix(16.0, 3.0, gone)) * clamp(1.5 - 0.25 * out_by, 0.25, 1.0) * (1.0 - 0.8 * unsure);
+    return vec4<f32>(unpressed(together(mix(held, now, seen / (looks + seen)))), looks + seen);
+}
+"

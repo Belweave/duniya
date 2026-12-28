@@ -1,0 +1,181 @@
+/// A game of one's own by itself: its place, what happens in it, and the engine's loop, figure, frame and sounds. What only making it needs is not
+/// here: no compiler, no hot swap, no checkout. A double click plays. `ship.Asked` says what else it can be asked for; none of that opens a window.
+/// `main` is the program on a system. `page/` beside this is the same program on a page: the parts here are called by both.
+namespace stage_app
+
+/// The part of the window to draw in, in dots.
+pub const WINDOW: gfx.Size = gfx.Size { width: 1920, height: 1200 }
+
+pub fn sizes() -> gfx.Sizes { stage.room_sizes().shown_at(WINDOW) }
+
+pub struct Stop { why: str }
+
+fn hex(x: u64) -> str { stage.hex(x) }
+
+fn tick(mut r: stage.Run, input: sim.Input, s: play.Session) -> Option<stage.Stopped> needs { api.Ask } { if (try r.tick(input, s)) is .Err(e) { .Some(e) } else { .None } }
+
+/// The place with its game in it. A person's motion is used when the clips of it were shipped; else the figure is the one the engine makes.
+pub fn begin(j: ship.Journal) -> stage.Begun needs { ship.Linked, api.Ask, play.Line, std.sys.Fs } fails { Stop } {
+    let none = live.Sources { api: "", game: "", scratch: "", toolchain: "" }
+    let image = try { ship.half(built.APP)? } catch { api.Refused { why } => fail Stop { why: "the game half: $why" } }
+    let clips: Vec<u8> = j.place.pack("clips.anim") ?? []
+    try { stage.begun(move image, play.Setup { sources: none, rehearser: [] }, clips, .None)? } catch { stage.NoPlace { why } => fail Stop { why } }
+}
+
+/// The session as a tape file in the player's folder: whoever makes the game plays it again with `duniya tape-run FILE --outside`.
+pub fn kept(j: ship.Journal, level: str, start: u64, r: stage.Run) -> bool needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let n = r.hashes.len()
+    let saved: Option<world.Saved> = if n == 0 { .None } else { .Some(world.Saved { tick: n, hash: r.hashes[n - 1] }) }
+    world.TapeFile.encode(level, start, saved, [world.ImageAt { from_tick: 0, id: built.APP.half.clone() }], r.tape, mut out)
+    j.place.keep("session.tape", out.view_of().to_vec())
+}
+
+/// Plays a tape file and holds it to the hash it was saved with.
+fn replay(at: str, mut j: ship.Journal, mut r: stage.Run, s: play.Session, start: u64) needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let bytes = try { std.sys.Fs.read(at)? } catch { _ => fail Stop { why: "$at could not be read" } }
+    let file = try { world.TapeFile.parse(bytes)? } catch { e => fail Stop { why: "$at is not a tape file: ${e.words()}" } }
+    if file.start != start { fail Stop { why: "the tape began in state ${hex(file.start)} and this place begins in ${hex(start)}: it is of another level" } }
+    for i in 0..file.tape.len() {
+        let record = file.tape.at(i)
+        r.edits = record.edits.to_vec()
+        try { r.tick(record.input(0), s)? } catch { stage.Stopped { why } => fail Stop { why } }
+        if file.saved is .Some(k) && k.tick == i + 1 {
+            if r.hashes[i] != k.hash { fail Stop { why: "tick ${i + 1} is ${hex(r.hashes[i])}, and the tape was saved with ${hex(k.hash)}: it is not the same world" } }
+            j.say("replay tick=${i + 1} same_as_saved=true hash=${hex(k.hash)}")
+        }
+    }
+    j.say("replay ticks=${file.tape.len()} chain=${hex(stage.chain(r.hashes))}")
+}
+
+/// The window's frames with no window: three pictures in five ticks, so that they fall between ticks as they do on a screen.
+fn by_pad(at: str, mut j: ship.Journal, mut r: stage.Run, s: play.Session, level: str, start: u64) needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let script = try { host.PadScript.parse(std.sys.Fs.read_text(at)?)? } catch { _ => fail Stop { why: "$at is not a script" } }
+    let (h, now, frame): (stage.Hand, u64, host.Frame) = (stage.Hand.new(), 0, host.Frame { number: 0, size: WINDOW, input: host.Input.new(), seen: .None })
+    h.look = camera.Look { yaw: r.room.world.walkers[0].facing }
+    while r.room.world.tick < script.len() && h.broke.is_empty() {
+        frame.pad = script.at(r.room.world.tick)
+        let _ = h.turn(mut r, mut frame, now) { mut run, input => tick(mut run, input, s) }
+        now += 27_777_778
+        frame.number += 1
+    }
+    if !h.broke.is_empty() { fail Stop { why: h.broke.clone() } }
+    let there = kept(j, level, start, r)
+    j.say("session ticks=${r.tape.len()} last=${hex(r.hashes[r.hashes.len() - 1])} kept=$there")
+}
+
+/// What is asked for that needs no picture: hands from a script, or a tape. With `first` beside it, what is drawn then is what a player sees at its end.
+pub fn unseen(a: ship.Asked, mut j: ship.Journal, mut r: stage.Run, s: play.Session, level: str, start: u64) needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if !a.pad.is_empty() { by_pad(a.pad, mut j, mut r, s, level, start)? } else if !a.replay.is_empty() { replay(a.replay, mut j, mut r, s, start)? }
+}
+
+/// What the window shows first, through the window's own path but for the window: off screen, at the window's size, once the light has settled.
+pub fn first(mut j: ship.Journal, mut r: stage.Run) needs { gfx.Frames, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let lit = stage.Stage.new(r)
+    lit.put()?
+    // Where the player looked in the last tick that was made, if any was.
+    let look = camera.Look { yaw: r.room.world.walkers[0].facing }
+    let n = r.tape.len()
+    if n > 0 { if r.tape.at(n - 1).input(0).hands is .Some(h) { look = camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } } }
+    // The light settles over some frames, whose clock ends at the tick that is shown; before the first tick there is none to begin earlier.
+    let early: f32 = if n >= 28 { 27.0 } else { 0.0 }
+    for i in 0u32..28 {
+        let seen = r.look(look, 1.0, sim.DT)
+        let f = lit.frame(r, seen, look, 1.0, false, stage.Corner {})
+        f.seconds += (i.to_f32() - early) * sim.DT
+        let _ = gfx.Frames.draw(f)?
+    }
+    let dots = gfx.Frames.read(.Shown)?
+    let there = j.place.keep("first.png", gfx.png(dots, gfx.Frames.sizes().output))
+    j.say("picture first.png frame=deferred check=${gfx.check(dots).word()} kept=$there")
+}
+
+/// One turn of the window's loop.
+pub fn turn(mut j: ship.Journal, mut h: stage.Hand, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: stage.Run, s: play.Session, mut frame: host.Frame, began: u64) -> Option<stage.Looked> needs { api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    // The second time it is asked, the first picture has been shown.
+    if frame.number == 1 { j.say("first_picture_ms=${(now - began) / 1_000_000}") }
+    let looked = h.turn(mut r, mut frame, now) { mut run, input =>
+        let wrong = tick(mut run, input, s)
+        aloud.tick(mixer, run)
+        wrong
+    }
+    if looked is .Some(l) { aloud.look(mixer, r, l, h.pause.on, now) }
+    if !h.broke.is_empty() { j.say("STOPPED ${h.broke}") }
+    looked
+}
+
+fn in_window(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: stage.Run, s: play.Session, level: str, start: u64, began: u64) -> host.Ran needs { gfx.Frames, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let lit = stage.Stage.new(r)
+    lit.put()?
+    j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
+    let words = stage.Speech.new()
+    host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
+        match turn(mut j, mut h, mut aloud, mixer, mut r, s, mut frame, began) {
+            .Some(l) => {
+                if h.is_due(r) { let _ = kept(j, level, start, r) }
+                let why = words.over_lit(r, h.device, h.pause, frame.size)
+                if !why.is_empty() { j.say("STOPPED $why"); return host.NextFrame.Quit }
+                host.NextFrame.Show(lit.frame(r, l.seen, h.look, l.t, h.capsule, stage.Corner {}))
+            },
+            .None => host.NextFrame.Quit,
+        }
+    })?
+}
+
+pub fn stopped(mut j: ship.Journal, why: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } { j.say("STOPPED ${live.one_line(why)}"); 1 }
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, ship.Linked, api.Ask, play.Line, host.System } {
+        let began = std.sys.Clock.now()
+        let place = try { ship.here(built.APP)? } catch { ship.NotShipped { why } => { std.sys.Stdio.eprintln("${built.APP.name}: $why"); return 2 } }
+        let j = ship.Journal.new(move place)
+        j.say("${built.APP.name} ${built.APP.version} half=${built.APP.half}")
+        let a = try { ship.asked(std.os.args())? } catch { ship.NotUnderstood { word } => { j.say("STOPPED '$word' is not understood"); return 2 } }
+        let begun = try { begin(j)? } catch { Stop { why } => return stopped(mut j, why) }
+        let stage.Begun { run, session: s, said, start } = move begun
+        let (r, level) = (run, said.level.name.clone())
+        j.say("ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
+
+        if a.first {
+            if (try unseen(a, mut j, mut r, s, level, start)) is .Err(e) { s.close(); return stopped(mut j, e.why) }
+            let drawn = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(sizes(), gfx.How {}) } { first(mut j, mut r)? } }
+            s.close()
+            return if drawn is .Err(e) { stopped(mut j, "the frame is not drawn: ${e.why}") } else { 0 }
+        }
+        if !a.plays() {
+            let done = try unseen(a, mut j, mut r, s, level, start)
+            s.close()
+            return if done is .Err(e) { stopped(mut j, e.why) } else { 0 }
+        }
+
+        let window = try { host.Window.open(title: built.APP.name, width: WINDOW.width, height: WINDOW.height, takes_focus: true)? } catch { host.Error { why } => return stopped(mut j, why) }
+        let (mixer, done) = (std.sync.Mutex.new(sound.Mixer.new()), std.sync.Atomic.new(false))
+        // Before the device wants any sound: it would wait for the mixer meanwhile.
+        let aloud = stage.Aloud.new(mixer, r.room, true)
+        let ran: Option<Result<host.Ran, gfx.GpuError>> = .None
+        provide { std.tasks.PoolTasks, host.SoundSystem, host.RingMemory, host.Speakers.IfAny(host.AHEAD, .On) } { scope {
+            let feeder = fork { host.keep_fed(mixer, done) }
+            let silent = host.Speakers.silent()
+            if silent is .Some(why) { j.say("NOTE the game is silent: ${live.one_line(why)}") }
+            let h = stage.Hand.new()
+            h.look = camera.Look { yaw: r.room.world.walkers[0].facing }
+            aloud.on = silent is .None
+            ran = .Some(try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(sizes(), gfx.How { to: window.target() }) } { in_window(mut j, mut window, mut h, mut aloud, mixer, mut r, s, level, start, began)? } })
+            window.close()
+            aloud.ends(mixer)
+            if aloud.on { std.sys.Clock.sleep(std.time.nanos(stage.ENDS)) }
+            done.store(true, .Release)
+            std.tasks.Task.join_ok(move feeder)
+        } }
+        let _ = std.sync.Mutex.into_inner(move mixer)
+        s.close()
+        let there = kept(j, level, start, r)
+        j.say("session ticks=${r.tape.len()} kept=$there")
+        match ran {
+            .None => stopped(mut j, "the window's run never began"),
+            .Some(.Ok(n)) => { j.say("window frames=${n.frames} stopped=${n.stopped.word()}"); 0 },
+            .Some(.Err(e)) => stopped(mut j, "the window's run ended: ${e.why}"),
+        }
+    } }
+}

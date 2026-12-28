@@ -1,0 +1,161 @@
+/// The pictures of a place whose pieces say what they are made of. The rules are `scenery`'s, the one maker of pictures; here is which of them a level
+/// asks for, in which order they lie on the chip, and what a piece shows that is its own: words on a sign, a lit room, stripes, a painted picture.
+namespace stage
+
+/// The dots of a picture each way.
+const PICTURE_DOTS: u32 = 512
+/// How many pictures a place can have: a pattern is two of them, its colour and how it lies, and so are stripes; a sign or a window is one.
+pub const PICTURES: u64 = 32
+
+/// The rule of a pattern, and how strongly its heights lean.
+fn rule_of(p: kit.Pattern) -> (f32, fn(f32, f32) -> scenery.Dot) {
+    match p {
+        .Plain => (0.8, scenery.plain), .Concrete => (2.0, scenery.concrete), .Plaster => (1.6, scenery.plaster), .Brick => (3.2, scenery.brick), .Planks => (2.2, scenery.planks)
+        .Tiles => (3.0, scenery.slabs), .Earth => (2.8, scenery.earth), .Rust => (2.0, scenery.rust), .Asphalt => (0.9, scenery.asphalt), .Crossing => (0.9, scenery.crossing)
+        .Paving => (2.6, scenery.paving), .Wood => (1.6, scenery.wood), .Paint => (1.6, scenery.paint), .Steel => (0.8, scenery.metal), .Cloth => (1.2, scenery.cloth_weave)
+    }
+}
+/// Whether it runs one way, so that it must lie along a piece's longest side.
+fn has_grain(p: kit.Pattern) -> bool { p is .Wood || p is .Steel }
+
+/// What a room's pictures are of, each once, in the order they are met: first the patterns, then what single pieces show. The number beside a picture that
+/// is shown is its place among the images.
+struct Album { patterns: Vec<kit.Pattern> = [], shown: Vec<(str, u64, u32)> = [], images: u32 = 0 }
+
+/// What tells one shown picture from another: what it is of, and how wide it is for its height.
+fn key_of(p: kit.Piece) -> str {
+    match p.shows {
+        .Nothing => "", .Room => "room", .Paper => "paper",
+        .Stripes { .. } => "${p.shows} ${p.stuff.colour}",
+        .Painted { .. } => "${p.shows}",
+        .Words { .. } => "${p.shows} ${(aspect_of(p) * 32.0).to_u32()}",
+    }
+}
+fn aspect_of(p: kit.Piece) -> f32 { std.f32.clamp(p.half.x / std.f32.max(p.half.y, 0.001), 0.125, 8.0) }
+
+fn album_of(pieces: [kit.Piece]) -> Album {
+    let a = Album {}
+    for p in pieces { if !(p.kind is .Mark) && !(p.shows is .Stripes { .. }) && !a.patterns.contains(p.stuff.pattern) { a.patterns.push(p.stuff.pattern) } }
+    a.images = a.patterns.len().to_u32() * 2
+    for i in 0..pieces.len {
+        let key = key_of(pieces[i])
+        if key.is_empty() || a.place(key) is .Some(_) { continue }
+        a.shown.push((key, i, a.images))
+        a.images += if pieces[i].shows is .Stripes { .. } { 2 } else { 1 }
+    }
+    a
+}
+fn Album.place(a: Album, key: str) -> Option<u32> { for (k, _, at) in a.shown { if k == key { return .Some(at) } }; .None }
+fn Album.pattern(a: Album, p: kit.Pattern) -> u32 { for i in 0..a.patterns.len() { if a.patterns[i] == p { return (i * 2).to_u32() } }; 0 }
+
+/// All of an album's pictures, painted.
+fn Album.painted(a: Album, pieces: [kit.Piece]) -> Vec<gfx.Image> {
+    let out: Vec<gfx.Image> = []
+    for p in a.patterns {
+        let (steep, rule) = rule_of(p)
+        let (colour, detail) = scenery.painted(PICTURE_DOTS, steep, { (u: f32, v: f32) -> scenery.Dot => rule(u, v) })
+        out.push(move colour)
+        out.push(move detail)
+    }
+    let words = text.Canvas.new()
+    for (_, i, _) in a.shown {
+        let p: view kit.Piece = pieces[i]
+        match p.shows {
+            .Nothing => {},
+            .Room => { let (light, _) = scenery.painted(PICTURE_DOTS, 0.0, scenery.window); out.push(move light) },
+            .Paper => { let (light, _) = scenery.painted(PICTURE_DOTS, 0.0, scenery.paper); out.push(move light) },
+            .Words { text: said, ink, board } => out.push(board_of(mut words, said.clone(), ink, board, aspect_of(p))),
+            .Painted { wide, dots, .. } => out.push(smoothed(wide.to_u64(), dots.view_of())),
+            .Stripes { other, count } => {
+                let most = std.f32.max(brightest(p.stuff.colour), brightest(other))
+                let (one, two) = (shown_dot(p.stuff.colour, most), shown_dot(other, most))
+                let (colour, detail) = scenery.painted(PICTURE_DOTS, 1.2, { (u: f32, v: f32) -> scenery.Dot => striped(u, v, count.to_f32(), one, two) })
+                out.push(move colour)
+                out.push(move detail)
+            },
+        }
+    }
+    out
+}
+
+fn brightest(c: kit.Colour) -> f32 { std.f32.max(std.f32.max(c.r, std.f32.max(c.g, c.b)), 0.0001) }
+/// A colour of light as a dot of a picture whose brightest is `most`.
+fn shown_dot(c: kit.Colour, most: f32) -> scenery.Dot { scenery.Dot { r: as_shown(c.r, most), g: as_shown(c.g, most), b: as_shown(c.b, most) } }
+fn as_shown(x: f32, most: f32) -> f32 { text.shown_of(std.f32.clamp(x / most, 0.0, 1.0)) }
+
+/// Woven stripes that the sun has bleached and the rain has stained.
+fn striped(u: f32, v: f32, count: f32, one: scenery.Dot, two: scenery.Dot) -> scenery.Dot {
+    let x = std.f32.rem_euclid(u * count, 1.0)
+    let t = scenery.ease(0.0, 0.012, x) * scenery.ease(0.5, 0.488, x)
+    let weave = 0.5 + 0.25 * scenery.sin(u * 256.0 * core.maths.TAU) + 0.25 * scenery.sin(v * 256.0 * core.maths.TAU)
+    let stain = gfx.waves(u, v, 6, 4, 51) * 0.5 + gfx.waves(u, v, 29, 7, 52) * 0.3 + gfx.waves(u, v, 60, 70, 53) * 0.2
+    scenery.Dot { high: 0.35 + 0.15 * weave + 0.3 * gfx.waves(u, v, 9, 7, 54), rough: 0.1, ..scenery.blend(two, one, t).times(0.66 + 0.40 * stain + 0.06 * weave) }
+}
+
+/// A lit board with words on it, in as many lines as they were given, as large as they fit. The tubes behind it leave its rim a little darker.
+fn board_of(mut c: text.Canvas, said: str, ink: kit.Colour, board: kit.Colour, aspect: f32) -> gfx.Image {
+    let n = PICTURE_DOTS.to_f32()
+    let (w, h) = if aspect >= 1.0 { (std.f32.min(n * aspect, 2048.0), n) } else { (n, std.f32.min(n / aspect, 2048.0)) }
+    let most = std.f32.max(brightest(ink), brightest(board))
+    let (on, under) = (shown_dot(ink, most), shown_dot(board, most))
+    c.begin(w.to_u32(), h.to_u32())
+    let lines: f32 = 1.0
+    for i in 0..said.len() { if said.byte(i) == 10 { lines += 1.0 } }
+    let style = text.Style { size: 100.0, colour: text.Colour { r: on.r, g: on.g, b: on.b, a: 1.0 }, align: .Centre, stand: .Middle, line: 1.08 }
+    let (wide, high) = c.measure(said, style, 0.0)
+    style.size = std.f32.clamp(100.0 * std.f32.min(w * 0.88 / std.f32.max(wide, 1.0), h * 0.86 / std.f32.max(high, 1.0)), 12.0, h * 0.95 / lines)
+    let _ = c.words(said, text.rect(0.0, 0.0, w, h), style)
+    let p = text.Picture.of(c.w.to_u32(), c.h.to_u32(), text.Colour { r: under.r, g: under.g, b: under.b, a: 1.0 })
+    p.draw(c.items.view_of(), c.atlas)
+    // Down to the picture's dots, and its foot first, as every picture here lies.
+    let dots = PICTURE_DOTS.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(dots * dots * 4)
+    let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+    for y in 0..dots { for x in 0..dots {
+        let row = dots - 1 - y
+        let (x0, x1, y0, y1) = (x * pw / dots, std.num.max((x + 1) * pw / dots, x * pw / dots + 1), row * ph / dots, std.num.max((row + 1) * ph / dots, row * ph / dots + 1))
+        let sum: [u64; 3] = [0; 3]
+        for b in y0..y1 { for a in x0..x1 { for k in 0..3u64 { sum[k] += p.rgb[(b * pw + a) * 3 + k].to_u64() } } }
+        let (u, v) = ((x.to_f32() + 0.5) / n - 0.5, (y.to_f32() + 0.5) / n - 0.5)
+        let glow = (0.80 + 0.20 * scenery.ease(0.5, 0.2, std.f32.abs(v))) * (0.86 + 0.14 * scenery.ease(0.5, 0.36, std.f32.abs(u)))
+        for k in 0..3u64 { out.push((sum[k].to_f32() / ((x1 - x0) * (y1 - y0)).to_f32() * glow + 0.5).to_u8()) }
+        out.push(255)
+    } }
+    gfx.Image { rgba: out }
+}
+
+/// Between four, `x` of the way across and `y` of the way down.
+fn amid(a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) -> f32 { std.f32.lerp(std.f32.lerp(a, b, x), std.f32.lerp(c, d, x), y) }
+
+/// A small picture, by rows from the top, made large and smooth, its brightest white.
+fn smoothed(wide: u64, dots: [kit.Colour]) -> gfx.Image {
+    let high = dots.len / wide
+    let most: f32 = 0.0001
+    for d in dots { most = std.f32.max(most, brightest(d)) }
+    let n = PICTURE_DOTS.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * n * 4)
+    for y in 0..n { for x in 0..n {
+        let u = std.f32.clamp((x.to_f32() + 0.5) / n.to_f32() * wide.to_f32() - 0.5, 0.0, (wide - 1).to_f32())
+        let v = std.f32.clamp((1.0 - (y.to_f32() + 0.5) / n.to_f32()) * high.to_f32() - 0.5, 0.0, (high - 1).to_f32())
+        let (i, j) = (std.f32.floor(u).to_u64(), std.f32.floor(v).to_u64())
+        let (fx, fy) = (u - i.to_f32(), v - j.to_f32())
+        let (i1, j1) = (std.num.min(i + 1, wide - 1), std.num.min(j + 1, high - 1))
+        let (a, b, c, d) = (dots[j * wide + i], dots[j * wide + i1], dots[j1 * wide + i], dots[j1 * wide + i1])
+        for k in [amid(a.r, b.r, c.r, d.r, fx, fy), amid(a.g, b.g, c.g, d.g, fx, fy), amid(a.b, b.b, c.b, d.b, fx, fy)] { out.push((as_shown(k, most) * 255.0 + 0.5).to_u8()) }
+        out.push(255)
+    } }
+    gfx.Image { rgba: out }
+}
+
+/// The mean of a colour picture, in light: a stuff's colour is what it is on the whole, so its picture is laid on divided by this.
+fn mean_of(i: gfx.Image) -> gfx.Colour {
+    let (sum, n): ([f32; 3], f32) = ([0.0; 3], 0.0)
+    let at: u64 = 0
+    // Every so many dots, so many that no row's own rhythm is met.
+    while at * 4 + 3 < i.rgba.len() {
+        for k in 0..3u64 { sum[k] += text.light_of(i.rgba[at * 4 + k].to_f32() / 255.0) }
+        n += 1.0
+        at += 61
+    }
+    gfx.rgb(std.f32.max(sum[0] / n, 0.01), std.f32.max(sum[1] / n, 0.01), std.f32.max(sum[2] / n, 0.01))
+}

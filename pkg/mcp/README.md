@@ -14,7 +14,7 @@ The program names the tools, and this package holds the four every program has:
 `mcpd.curated()` is `guide`, `describe`, `status` and `call`. `duniya` adds the commands its
 guide's first page says to run first (`load`, `list`, `show`, `move`, `push`, `step`, `look`,
 `rewind`; `duniya.tools()` in `pkg/cli` reads them from that page's definition) and two that
-are tools for later (`session-new`, `swap`), so a client sees fourteen. Every other
+are tools for later (`session-new`, `swap`), so a client sees fifteen. Every other
 command is reached through `call`, and the guide says the rule in one line and lists both
 groups. A cold agent finds `load`, `step` and `look` in its tool list and not behind a second
 call; the price is the size of the list, to look at again when there are more commands.

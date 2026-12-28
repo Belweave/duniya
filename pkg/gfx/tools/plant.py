@@ -17,6 +17,10 @@ import os, re, shutil, subprocess, sys
 SRC = "pkg/gfx/src/"
 ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 
+F_STEPS = "each step of quality has no more than the one over it, the highest is what was asked for, and none is enlarged too far"
+F_FEWER = "with half the looks a wide lamp's shadow and a mirror are nearly what they are with all, and the other half is really left out"
+F_COSTED = "each cost is the frame without one part of its own, and only the first is the whole frame"
+F_COSTS = "a frame's costs name every part once, the whole first, and a layer that times nothing says so"
 SCENE = "the test scene is a picture: it passes the check and every instance is seen and lit"
 SAME = "the same scene gives the same bytes, picture after picture and device after device"
 IDS = "under the dot where a thing's middle lands is that thing's id, and no dot holds any other number"
@@ -73,21 +77,39 @@ F_GLASS = "glass tints what is behind it and nothing before it, and particles ar
 F_WEIGHT = "a pool brought down by its weight goes with no jump, and at none it is gone"
 F_DROP = "a drop stays where it is in the world when the camera moves, and moves by as much as its pool did"
 F_LEANS = "rain leans towards a camera that runs, and falls straight for one that stands or has just cut"
-F_SCALE = "in motion the upscale over time is nearer to a picture of four times the dots than a plain filter is"
+F_SCALE = "moving and still, an upscale over time is nearer to a picture of four times the dots than a plain filter is"
+F_GONE = "our own upscale keeps nothing of what is gone, and nothing from before a cut"
 F_SHOWN_AT = "for a window as many dots are reckoned as there is time for, in the window's shape, and it is never enlarged more than MetalFX can"
 F_FOLLOWS = "the pictures follow the window's size, and a window with no dots is shown nothing"
 F_WINDOW = "a window is given, byte for byte, the picture that is drawn off screen, at each size it takes, and nothing of the size before"
+F_ROUND = "what shines has a glare round it that is less further off and alike on every side, and what a picture can show has none"
+F_STILL = "the glare of a small light holds still while the light goes over the picture, and one very bright dot does not fill it"
+F_GRADE = "contrast, colour, the two tints and the corners' dark are what they are by hand, in the middle and at a corner"
+F_GRAIN = "grain wavers from dot to dot and from frame to frame about the picture without it, and is the same after a cut"
+F_NO_GLARE = "with no glare asked for, or with it left out, its passes do not run and the picture is the one without it"
 F_ITSELF = "a surface is no shade on itself: with contact asked for a bare floor has the light it had, to the last bit"
 F_FOOT = "what touches the ground darkens it there and no further than the march goes, in the frame in which it is there"
 F_WIDE = "a lamp that is wide has a shadow that is sharp beside what throws it and soft far from it, and a point's is sharp all along"
 F_CORNER = "light from all around reaches a corner less than open ground, and never none of it"
 F_NONE = "with the shade left out a frame is the frame of one that asks for none, and its passes do not run"
+F_BLUR = "what a floor mirrors is as blurred as the floor is rough"
+F_SETTLED = "what a worn floor mirrors holds still while nothing moves, and with the second pass left out it does not"
+F_AWAY = "a mirror keeps nothing of what has gone"
+F_GLOW_PICTURE = "what has a picture of its glow shines where the picture is bright, in its colour, and is lit as anything else where it is black"
+F_WATER = "water a quarter the size looks from a quarter of the way as the full size does from all of it"
+F_THIN = "a thin sheet gives on what light falls on its other side, by hand, with the shadow of what stands there, and a thick one gives nothing"
+F_BORN = "what is born in a place goes where its speed and its fall take it, and nowhere else"
+F_EVEN = "what sways lies as evenly in its box as what does not"
+F_ROOF = "no drop and no flake is seen under a roof, but beside it, above it, and where the wind blows in"
+F_RING = "a ring on the ground asks for a roof over the ground, not over where its drop was"
+F_BLINKS = "of what blinks about a quarter shines at any time, never all at once and never none"
+F_JUMP = "flames, sparks and smoke have no jump from frame to frame, and are the same again at the same time"
 F_LAYOUT = "every number of a frame lies where the shader's own structs say it does, and each struct is as long as it is packed"
 
 # (what the fault is, file, text to find, text to put, "test", "run" or "frame.sh", what must catch it, words its failure must hold)
 PLANTS = [
     ("words: they are drawn before the picture and not after it", "frames_bgpu.blood",
-     "    show.draw(0..3)\n    s.works.brush.draw(mut show, to.words, words)\n", "    s.works.brush.draw(mut show, to.words, words)\n    show.set_pipeline(to.tonemap)\n    show.set_bind_group(0, s.works.globals_group)\n    show.set_bind_group(1, t.shown_group)\n    show.draw(0..3)\n",
+     "    show.draw(0..3)\n    s.works.brush.draw(mut show, to.words, words)\n", "    s.works.brush.draw(mut show, to.words, words)\n    show.set_pipeline(to.tonemap)\n    show.set_bind_group(0, s.works.globals_group)\n    show.set_bind_group(1, t.shown_groups[turn])\n    show.draw(0..3)\n",
      "test", W_FRAME, "the furthest byte is"),
     ("words: a second chip is sent only the letters that are new to the canvas", "words.blood",
      "if w.has_letters { c.atlas.changed() } else { Option.Some((0u32, text.ATLAS)) }", "c.atlas.changed()",
@@ -248,7 +270,7 @@ PLANTS = [
      "    let a = rough * rough;\n    let a2", "    let a = rough;\n    let a2",
      "test", F_LIGHT, "by hand"),
     ("frame: a material's number loses its second byte", "frame_shaders.blood",
-     "materials[u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u)]", "materials[u32(s.z * 255.0 + 0.5)]",
+     "let m = u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u);", "let m = u32(s.z * 255.0 + 0.5);",
      "test", F_GLOW, "assert std.f32.abs(seen[i] - glow) < 0.002"),
     ("frame: the exposure is not looked at", "frame_shaders.blood",
      "vec3<f32>(0.0)) * g.jitter.z;", "vec3<f32>(0.0));",
@@ -260,9 +282,9 @@ PLANTS = [
      "    s.fill(g.pack)\n", "    for _ in 0u32..40 { s.fill(g.pack) }\n",
      "test", F_ASKED, "heap_budget_exceeded"),
     ("frame: a part that did not run is given the time it took when it last did", "frames_bgpu.blood",
-     "if drawn & (1u32 << p.to_u32()) == 0 || p == 8 { continue }", "if p == 8 || p == 7 { continue }",
+     "if drawn & (1u32 << p.to_u32()) == 0 || (p == 8 && metalfx) { continue }", "if (p == 8 && metalfx) || p == 7 { continue }",
      "test", F_TIMES, "t.chip < 60000.0"),
-    ("frame: a particle that is not seen is thrown away in its shader", "frame_shaders.blood",
+    ("frame: a particle that is not seen is thrown away in its shader", "particles.blood",
      "    out.loose = vec4<f32>(a, 0.0, 0.0, a);\n", "    out.loose = vec4<f32>(a, 0.0, 0.0, a);\n    if (a <= 0.0) { discard; }\n",
      "test", F_DISCARD, 'assert !text.contains("discard")'),
     ("frame: a surface throws a shadow on itself", "frame_shaders.blood",
@@ -289,10 +311,10 @@ PLANTS = [
     ("frame: the fog of the frame before is looked for where the camera is now", "frame_shaders.blood",
      'let old = g.view_proj_before * vec4<f32>(middle.xyz, 1.0);', 'let old = g.view_proj_still * vec4<f32>(middle.xyz, 1.0);',
      "test", F_STAYS, 'and stands at'),
-    ("frame: a mirror looks in the picture before where the camera is now", "frame_shaders.blood",
+    ("frame: a mirror looks in the picture before where the camera is now", "mirror.blood",
      'let old = g.view_proj_before * (g.inv_view * vec4<f32>(q, 1.0));', 'let old = g.view_proj_still * (g.inv_view * vec4<f32>(q, 1.0));',
      "test", F_MIRROR, 'under)?[0] > 1.6'),
-    ("frame: a rough floor mirrors like a smooth one", "frame_shaders.blood",
+    ("frame: a rough floor mirrors like a smooth one", "mirror.blood",
      'var strength = 1.0 - smoothstep(0.35, 0.6, rough);', 'var strength = 1.0;',
      "test", F_MIRROR, 'under)?[0] < 0.02'),
     ("frame: glass has no colour", "frame_shaders.blood",
@@ -301,7 +323,7 @@ PLANTS = [
     ("frame: glass writes no depth", "frames_bgpu.blood",
      '        primitive: solid, depth_stencil: .Some(nearer),\n    )\n    let laid', '        primitive: solid, depth_stencil: .Some(tested),\n    )\n    let laid',
      "test", F_GLASS, 'assert with == clean'),
-    ("frame: a pool's particles are switched off, not faded", "frame_shaders.blood",
+    ("frame: a pool's particles are switched off, not faded", "particles.blood",
      '(p.more.y - f32(i)) / p.more.z, 0.0, 1.0)', '(p.more.y - f32(i)) / 0.001, 0.0, 1.0)',
      "test", F_WEIGHT, 'the pool went from'),
     ("frame: rain goes with the camera", "frame_pack.blood",
@@ -319,6 +341,21 @@ PLANTS = [
     ("frame: the upscale is told that nothing moved across", "metalfx.blood",
      'c"setMotionVectorScaleX:"), inner.width.to_f32())', 'c"setMotionVectorScaleX:"), 0.0)',
      "test", F_SCALE, 'the upscale is off by'),
+    ("frame: our own upscale takes the jitter's x the wrong way", "upscale.blood",
+     "g.inner.xy * vec2<f32>(-0.5, 0.5)", "g.inner.xy * vec2<f32>(0.5, 0.5)",
+     "test", F_SCALE, "our own upscale is off by"),
+    ("frame: our own upscale takes the jitter's y the wrong way", "upscale.blood",
+     "g.inner.xy * vec2<f32>(-0.5, 0.5)", "g.inner.xy * vec2<f32>(-0.5, -0.5)",
+     "test", F_SCALE, "our own upscale is off by"),
+    ("frame: our own upscale looks for what was kept where the thing goes, not where it was", "upscale.blood",
+     "let there = uv + textureLoad(motion", "let there = uv - textureLoad(motion",
+     "test", F_SCALE, "our own upscale is off by"),
+    ("frame: our own upscale keeps what is like nothing round it", "upscale.blood",
+     "let held = select(was, middle + (was - middle) / out_by, out_by > 1.0);", "let held = was;",
+     "test", F_GONE, "of it is still there"),
+    ("frame: our own upscale goes on over a cut", "frames_bgpu.blood",
+     '    if cut {\n        let empty = e.begin_render_pass(label: "forget"', '    if false {\n        let empty = e.begin_render_pass(label: "forget"',
+     "test", F_GONE, "== once"),
     ("frame: a cut goes on counting frames, and the jitter with them", "frame_pack.blood",
      "    if f.cut { k.number = 0 }\n    let cut = k.number == 0\n", "    let cut = f.cut || k.number == 0\n",
      "test", F_AGAIN, "are not what they were"),
@@ -352,7 +389,7 @@ PLANTS = [
      "frame.sh", "upscale", "this system has no MetalFX.framework"),
     ("frame: a pipeline is made while the proof's frames are drawn", "frames_bgpu.blood",
      "    s.fill(g.pack)\n", "    s.fill(g.pack)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
-     "frame.sh", "steady", "15"),
+     "frame.sh", "steady", "20"),
     ("frame: the fog has four times the cells", "proof.blood",
      "} else { gfx.Sizes { images: 4 } }", "} else { gfx.Sizes { images: 4, fog: [256, 168, 100] } }",
      "frame.sh times", "time of fog", "of 0.9 ms"),
@@ -374,7 +411,7 @@ PLANTS = [
      "let part = max(sum / hit, 0.01);", "let part = 0.3;",
      "test", F_WIDE, "the edge is"),
     ("frame: one look that finds something in the way to a wide lamp is taken for all of them", "shade.blood",
-     "found == WIDE_LOOKS", "found >= 1u",
+     "found == looks", "found >= 1u",
      "test", F_WIDE, "the edge is"),
     ("frame: a wide lamp's shadow is that of a point", "shade.blood",
      "if (hit < 0.02) { return narrow; }", "if (hit < 100.0) { return narrow; }",
@@ -415,11 +452,111 @@ PLANTS = [
     ("frame: a window with no dots is shown a frame", "frames.blood",
      "    if size.dots() == 0 { return false }\n", "",
      "test", F_FOLLOWS, "has no dots"),
+    ("frame: the glare is made of all light and not of what shines", "finish.blood",
+     "c * (x4 / (1.0 + x4))", "c * (x4 / (0.000001 + x4))",
+     "test", F_ROUND, "what is dim has a glare"),
+    ("frame: the glare goes to one side", "finish.blood",
+     "look(in.uv + vec2<f32>(-2.0 * h.x, 0.0)) +", "look(in.uv + vec2<f32>(9.0 * h.x, 0.0)) +",
+     "test", F_ROUND, "to the right, left, down and up"),
+    ("frame: the glare is made from a quarter of the dots", "finish.blood",
+     "let uv = (in.clip.xy + o) * 4.0 * g.shown.zw;", "let uv = (in.clip.xy + o * 0.35) * 4.0 * g.shown.zw;",
+     "test", F_STILL, "dot by dot its glare"),
+    ("frame: a bright dot has as much glare as it has light", "finish.blood",
+     "/ (1.0 + max(c.r, max(c.g, c.b)) * g.jitter.z);", ";",
+     "test", F_STILL, "a hundred times the light"),
+    ("frame: contrast turns about white", "finish.blood",
+     "return 0.18 * pow(c / 0.18,", "return pow(c,",
+     "test", F_GRADE, "by hand"),
+    ("frame: the shadows' tint goes on the lights", "finish.blood",
+     "mix(g.shadows_tint.rgb, g.lights_tint.rgb, high)", "mix(g.lights_tint.rgb, g.shadows_tint.rgb, high)",
+     "test", F_GRADE, "by hand"),
+    ("frame: the vignette's middle is the picture's corner", "finish.blood",
+     "let q = uv - vec2<f32>(0.5);", "let q = uv;",
+     "test", F_GRADE, "by hand"),
+    ("frame: the grain is the same in every frame", "finish.blood",
+     "vec3<u32>(vec2<u32>(px), g.counts.z)", "vec3<u32>(vec2<u32>(px), 7u)",
+     "test", F_GRAIN, "off the next frame"),
+    ("frame: the glare's passes run with no glare asked for", "finish.blood",
+     "f.parts.bloom && f.bloom.strength > 0.0", "f.parts.bloom || f.bloom.strength > 0.0",
+     "test", F_NO_GLARE, "passes[11] == -1.0"),
+    # The mirror's second pass.
+    ("frame: what a rough floor mirrors is as sharp as on a smooth one", "mirror.blood",
+     "let wide = clamp(1.2 * ray.z", "let wide = clamp(0.0 * ray.z",
+     "test", F_BLUR, "rims are"),
+    ("frame: the mirror keeps nothing of the frame before", "mirror.blood",
+     "return mix(held, now, g.fog_low.w);", "return now;",
+     "test", F_SETTLED, "with single rays"),
+    ("frame: the mirror keeps what it showed, whatever is seen now", "mirror.blood",
+     "let held = clamp(textureSampleLevel(mirror_before, smooth_sampler, uv, 0.0), now - spread, now + spread);", "let held = textureSampleLevel(mirror_before, smooth_sampler, uv, 0.0) + spread * 0.0;",
+     "test", F_AWAY, "after the box has gone"),
+    # A picture for the glow, the water's size, thin things.
+    ("frame: a picture of the glow is not looked at", "frame_shaders.blood",
+     "if (m.pictures.z > 0u) { shine =", "if (m.pictures.z > 9999u) { shine =",
+     "test", F_GLOW_PICTURE, "where the picture says"),
+    ("frame: the water's size is not looked at", "frame_shaders.blood",
+     "let k = m.repeats.y;", "let k = 1.0;",
+     "test", F_WATER, "off the full size's picture"),
+    ("frame: a thin sheet stands in its own shadow", "frame_shaders.blood",
+     "let b = arrives(lamps[i], p, -n, 1.0);", "let b = arrives(lamps[i], p, n, 1.0);",
+     "test", F_THIN, "by hand"),
+    ("frame: a thin sheet gives on the light whatever way it falls", "frame_shaders.blood",
+     "max(dot(-n, b.towards), 0.0) / PI);", "1.0 / PI);",
+     "test", F_THIN, "by hand"),
+    # Pools that are born in a place, sway and blink.
+    ("frame: what is born falls twice as fast as it is told", "particles.blood",
+     "0.5 * p.own.y * age * age", "0.0 * p.own.y * age * age",
+     "test", F_BORN, "off its way"),
+    ("frame: what sways does so by the numbers its place is made from", "particles.blood",
+     "let turn = o * 6.2831853;", "let turn = h * 40.0;",
+     "test", F_EVEN, "the strips have"),
+    ("frame: all that blinks blinks together", "particles.blood",
+     "(0.7 + 0.6 * h.x) + h.y)), 4.0)", "1.0)), 4.0)",
+     "test", F_BLINKS, "when none blinks"),
+    ("frame: a flame is there at once when it is born", "particles.blood",
+     "there *= smoothstep(0.0, 0.12, gone) * smoothstep(0.2, 1.0 + size, length(to_eye));", "there *= smoothstep(0.2, 1.0 + size, length(to_eye));",
+     "test", F_JUMP, "of light and the one before"),
+    ("frame: rain falls through a roof", "particles.blood",
+     "&& under_roof(", "&& false && under_roof(",
+     "test", F_ROOF, "of the light it has with no roof"),
+    ("frame: a roof keeps the rain off what is over it", "particles.blood",
+     "if (up > 0.0 && abs(dot(q, across))", "if (abs(dot(q, across))",
+     "test", F_ROOF, "of the light it has with no roof"),
+    ("frame: the wind blows no rain in under a roof", "frame_pack.blood",
+     "leans(p.velocity.x, p.velocity.y)", "0.0 * leans(p.velocity.x, p.velocity.y)",
+     "test", F_ROOF, "of the light it has with no roof"),
+    ("frame: only the first roof is asked", "particles.blood",
+     "i < u32(roofs[0].x)", "i < min(u32(roofs[0].x), 1u)",
+     "test", F_ROOF, "of the light it has with no roof"),
+    ("frame: what is born under a roof is not seen", "particles.blood",
+     "(look > 4.5 && !born)) && under_roof", "(look > 4.5)) && under_roof",
+     "test", F_ROOF, "bare * 0.02"),
+    ("frame: a ring asks where its drop was", "particles.blood",
+     "select(place.y, p.shift.w, look > 0.5 && look < 1.5)", "select(p.corner.y, p.corner.y, look > 0.5)",
+     "test", F_RING, "under a roof"),
+    # The steps of quality, and what the parts cost.
+    ("quality: a lower step is enlarged past what the scaler takes", "quality.blood",
+     "side_at(s.output.width, 1.0 / ENLARGED_AT_MOST)", "1",
+     "test", F_STEPS, "s.output.width"),
+    ("quality: a low step puts on what the game has off", "quality.blood",
+     "let out = p\n    if step < 3", "let out = Parts {}\n    if step < 3",
+     "test", F_STEPS, "off.at_quality(step)"),
+    ("quality: a wide lamp's shadow takes all its looks", "shade.blood",
+     "select(WIDE_LOOKS, WIDE_LOOKS / 2u, on(PART_FEWER));\n    let taps = select(WIDE_TAPS, WIDE_TAPS / 2u, on(PART_FEWER))", "WIDE_LOOKS;\n    let taps = WIDE_TAPS",
+     "test", F_FEWER, "the shadow: 0 dots changed"),
+    ("quality: a mirror takes all its looks", "mirror.blood",
+     "select(MIRROR_LOOKS, MIRROR_LOOKS / 2u, on(PART_FEWER))", "MIRROR_LOOKS",
+     "test", F_FEWER, "the mirror: 0 dots changed"),
+    ("quality: the cost of the fog is taken with the fog on", "quality.blood",
+     "5 => out.parts.fog = false,", "5 => {}",
+     "test", F_COSTED, "fog costs what another part does"),
+    ("quality: a layer that times nothing tells costs", "quality.blood",
+     "if ms < 0.0 { fail", "if ms < -99.0 { fail",
+     "test", F_COSTS, "nobody took"),
 ]
 
-# The tests that draw on the chip: of the small path, of the deferred one, of the window, and of the shade. One door leads all of them to it
+# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality and of the words. One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 18 + 1 + 5 + 5
+ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5
 
 
 def run(args):

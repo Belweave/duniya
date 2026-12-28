@@ -147,15 +147,168 @@ Three things the caller must do every frame, or the picture smears:
 
 A stale frame does not show by itself. A caller that forgets `before` sees a sharp picture that ghosts only in motion.
 
+## Light a scene
+
+From nothing to a lit picture, for one who has never seen this engine. The shapes, surfaces and the fire come from
+[`pkg/scenery`](../scenery/README.md), and everything else on this page is `gfx`. Make `examples/yard/` with these two files:
+
+`examples/yard/package.blood`
+
+```blood
+Package {
+    name: "yard"
+    src: "src"
+    entry: "yard.main"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "gfx", allow_ffi: true, caps: [.Env, .Stdio, .Fs] }
+        Dep { name: "scenery", allow_ffi: true, caps: [.Env, .Stdio, .Fs] }
+    ]
+    caps: [.Env, .Stdio, .Fs]
+    ffi: Ffi {}
+}
+```
+
+`examples/yard/src/yard.blood`
+
+```blood
+/// A yard at night: a fire, a paper lantern, a lit sign, wet stones.
+namespace yard
+
+// A material's number is its place in `Frame.materials`.
+const STONES: u32 = 0
+const BRICKS: u32 = 1
+const PLANKS: u32 = 2
+const PAPER: u32 = 3
+const FACE: u32 = 4
+
+/// What a sign shows: a white moon on red. Black would give no light.
+fn face(u: f32, v: f32) -> scenery.Dot {
+    let far = core.maths.sqrt((u - 0.5) * (u - 0.5) * 4.0 + (v - 0.5) * (v - 0.5))
+    if far < 0.3 { scenery.Dot { r: 1.0, g: 0.95, b: 0.8 } } else { scenery.Dot { r: 0.5, g: 0.04, b: 0.02 } }
+}
+
+struct Yard { things: Vec<gfx.Thing>, materials: Vec<gfx.Material> }
+
+/// Once, before the first frame: shapes and pictures go to the chip.
+fn Yard.new() -> Yard needs { gfx.Frames, std.sys.Fs } fails { gfx.GpuError } {
+    let k = scenery.Kit.new(5)
+    k.lay(STONES, scenery.flat(9.0, 9.0), gfx.v3(0.0, 0.0, 0.0), scenery.upright())
+    k.put(BRICKS, scenery.rounded(gfx.v3(6.0, 2.2, 0.15), 0.02), gfx.v3(0.0, 2.2, -2.2))
+    for i in 0u32..5 {
+        let at = gfx.v3(0.65 + 0.6 * (i % 3).to_f32() + 0.3 * (i / 3).to_f32(), 0.25 + 0.5 * (i / 3).to_f32(), -1.3 + k.about(0.08))
+        k.put(PLANKS, scenery.rounded(gfx.v3(0.25, 0.25, 0.25), 0.02), at, scenery.about_y(k.about(0.2)))
+    }
+    k.put(PAPER, scenery.lathe([[0.06, -0.24], [0.13, -0.2], [0.17, -0.1], [0.18, 0.0], [0.17, 0.1], [0.13, 0.2], [0.06, 0.24]], 40), gfx.v3(-1.4, 2.02, -1.9))
+    k.put(PLANKS, scenery.pipe(scenery.hanging(gfx.v3(-3.2, 2.7, -1.9), gfx.v3(0.4, 2.7, -1.9), 0.45), 0.008, 6, false))
+    k.sign(PLANKS, FACE, gfx.v3(0.6, 0.3, 0.05), gfx.v3(1.2, 2.2, -1.98))
+
+    // Painted at the first start and read from out/kept at every other one.
+    let stones = scenery.surface("out/kept", "stones", 512, 1.0, scenery.paving)
+    let bricks = scenery.surface("out/kept", "bricks", 512, 1.0, scenery.brick)
+    let planks = scenery.surface("out/kept", "planks", 512, 1.0, scenery.wood)
+    let shown = scenery.surface("out/kept", "face", 512, 0.0, face)
+    let white = gfx.rgb(1.0, 1.0, 1.0)
+    Yard {
+        things: k.things([PAPER, FACE])?
+        materials: [
+            gfx.Material { base: white, rough: 0.8, wet: 0.55, water_size: 0.35, repeats: 9.0, picture: .Some(gfx.Frames.add_image(stones.0)?), detail: .Some(gfx.Frames.add_image(stones.1)?) }
+            gfx.Material { base: white, rough: 0.9, repeats: 0.7, picture: .Some(gfx.Frames.add_image(bricks.0)?), detail: .Some(gfx.Frames.add_image(bricks.1)?) }
+            gfx.Material { base: white, rough: 0.7, picture: .Some(gfx.Frames.add_image(planks.0)?), detail: .Some(gfx.Frames.add_image(planks.1)?) }
+            gfx.Material { base: gfx.rgb(0.9, 0.5, 0.25), rough: 0.9, thin: 0.6, glow: gfx.rgb(1.3, 0.36, 0.07) }
+            gfx.Material { base: gfx.rgb(0.02, 0.02, 0.02), glow: gfx.rgb(1.2, 1.2, 1.2), glow_picture: .Some(gfx.Frames.add_image(shown.0)?) }
+        ]
+    }
+}
+
+/// One frame, from the time alone.
+fn Yard.at(y: Yard, seconds: f32) -> gfx.Frame {
+    let camera = gfx.Camera { eye: gfx.v3(0.5, 1.6, 4.2), target: gfx.v3(0.0, 1.15, -1.0), fov_y: 0.72 }
+    let moon = gfx.v3(-5.0, 7.0, 4.0)
+    let f = gfx.Frame {
+        camera, camera_before: camera, seconds
+        things: y.things.clone()
+        materials: y.materials.clone()
+        lamps: [
+            // The main light has a shadow. A size (`source`) makes that soft, `contact` finishes it where things touch.
+            gfx.Lamp { id: 1, position: moon, colour: gfx.rgb(45.0, 72.0, 130.0), radius: 20.0, source: 0.12, contact: 0.15
+                kind: .Cone { towards: gfx.v3(0.0, 0.5, -1.0).sub(moon), inner: 0.4, outer: 0.65 }, shadow: .Wanted(1) }
+            // What glows lights nothing by itself: a small lamp goes with it.
+            gfx.Lamp { id: 2, position: gfx.v3(-1.4, 2.0, -1.6), colour: gfx.rgb(1.4, 0.6, 0.2), radius: 4.0 }
+            gfx.Lamp { id: 3, position: gfx.v3(1.2, 2.2, -1.6), colour: gfx.rgb(0.9, 0.35, 0.2), radius: 3.0, in_fog: 0.2 }
+        ]
+        ambient: gfx.Ambient { from_above: gfx.rgb(0.02, 0.03, 0.06), from_below: gfx.rgb(0.015, 0.012, 0.01), hidden_within: 0.5 }
+        sky: gfx.rgb(0.004, 0.007, 0.016)
+        fog: gfx.Fog { density: 0.012 }
+        bloom: gfx.Bloom { strength: 0.12 }
+        grade: gfx.Grade { contrast: 1.08, vignette: 0.25 }
+    }
+    scenery.fire(mut f, gfx.v3(-0.6, 0.0, -0.5), seconds, 4, scenery.Fire { wide: 0.35, light: gfx.rgb(5.0, 2.0, 0.55) })
+    f
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { std.Unsafe } { try {
+        provide { gfx.FramesBelow, gfx.Frames.Bgpu(gfx.Sizes {}, gfx.How {}) } {
+            let y = Yard.new()?
+            // Fog, soft shadows and the upscale gather over frames: lead up to a picture with a second of them.
+            for i in 0u32..60 {
+                let f = y.at(3.0 + i.to_f32() / 60.0)
+                f.cut = i == 0
+                let _ = gfx.Frames.draw(f)?
+            }
+            std.sys.Fs.write("out/yard.png", gfx.png(gfx.Frames.read(.Shown)?, gfx.Frames.sizes().output))?
+            0
+        }
+    } catch {
+        gfx.GpuError { why } => {
+            std.sys.Stdio.eprintln("yard STOPPED: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("yard STOPPED: cannot write $path")
+            1
+        }
+    } }
+}
+```
+
+```sh
+blood build yard.main --release -o out/yard && out/yard      # out/yard.png, off screen; no window
+```
+
+**Then change it, in this order.** Each step is judged by eye, so open the picture after each one.
+
+1. **One main light**, a cone with a shadow, from the side and above. `colour` is its light at one metre: five metres away a
+   twenty-fifth of it is left, so numbers of 40 to 150 are usual for a moon or a street lamp. Give it `source` 0.05 to 0.15 and `contact` 0.15.
+2. **Little ambient.** Where it is over a tenth of the main light the picture goes flat. `hidden_within: 0.5` makes corners dark.
+3. **Warm against cold.** A small warm lamp stands with each thing that glows: glow is only what the eye sees, and lights nothing.
+4. **Glow between 1 and 2.** Over that a colour goes white. Let `bloom` say that it is bright (0.08 to 0.2).
+5. **Water.** `wet` 0.5 has puddles, 1 is a flood. `water_size` 1 is a street, 0.3 a yard, 0.1 a model on a table.
+6. **Air.** Fog of 0.005 to 0.02. It lies before signs and windows too and takes their colour: give the lamps beside those `in_fog: 0.2`.
+7. **The grade last**, and little of it: `contrast` 1.05 to 1.1, `vignette` 0.2.
+
+| It looks | Because |
+|---|---|
+| like giants' stones, or like sand | `repeats`. `scenery.flat` and `scenery.standing` have one picture over all of them; a shape of `scenery` that is put down with `put` has one a metre |
+| smeared when it moves | `before` or `camera_before` is not the frame before's |
+| as if things floated | the main lamp has no `contact`, or `hidden_within` is 0 |
+| spotted, or noisy at its first picture | fog, shadows and the upscale gather over frames: draw a second of them first |
+| milky before a sign | see 6 |
+
+**What it costs**: make the layer with `gfx.How { timed: true }` and ask `gfx.costs(160, { (i: u32) -> gfx.Frame => .. })`.
+**On a slower machine**: `sizes.at_quality(step)` and `frame.parts.at_quality(step)`, 3 (all of it) to 0. A whole example, with a film and
+a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
+
 ### What a frame is made of
 
 | Name | What it is | Example |
 |---|---|---|
-| `Frame` | Everything one frame is drawn from: `camera`, `camera_before`, `things`, `materials`, `lamps`, `ambient`, `sky`, `fog`, `pools`, `seconds`, `cut`, `parts`. Exposure is `camera.exposure`. | above |
+| `Frame` | Everything one frame is drawn from: `camera`, `camera_before`, `things`, `materials`, `lamps`, `ambient`, `sky`, `fog`, `pools`, `seconds`, `cut`, `parts`, `bloom`, `grade`. Exposure is `camera.exposure`. | above |
 | `Thing` | One drawn thing: `solid`, `material` (its place in `Frame.materials`), `now`, `before`, `casts` (throws a shadow, default true). | above |
 | `Thing.still(solid, material, at)` | A thing that did not move. | above |
 | `Place` | `position`, `rotation`, `scale`. | `gfx.Place { position: gfx.v3(0.0, 1.0, 0.0), scale: gfx.v3(2.0, 1.0, 1.0) }` |
-| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `wet` 0, `porosity` 0.5, `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1. | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
+| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `glow_picture` (where and in what colour it glows), `wet` 0, `water_size` 1 (0.1 for a model on a table), `porosity` 0.5, `thin` 0 (light on its back comes through: cloth, paper), `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1. | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
 | `Lamp` | `id` (the same from frame to frame), `position`, `colour` (at one metre), `radius`, `kind`, `shadow`, `reach`, `in_fog` 1, `fast`, `contact` 0, `source` 0. | above |
 | `LampKind` | `.Round`, or `.Cone { towards, inner, outer }` in radians from its middle. | above |
 | `Shadow` | `.Never`, or `.Wanted(priority)`: a map if one is free, by priority and then by size on the picture. | `shadow: .Wanted(2)` |
@@ -166,10 +319,15 @@ A stale frame does not show by itself. A caller that forgets `before` sees a sha
 | `Ambient` | Light that is there without a lamp, from above and from below. **Baked light and probes plug in here**: `ambient_at` in `frame_shaders.blood` is the only shader function that reads it. | above |
 | `Fog` | `density` (light lost a metre), `low_density` / `low_from` / `low_height` near the ground, `colour`, `boxes`, `near`, `far`, `fresh`. | `gfx.Fog { density: 0.012, low_density: 0.045 }` |
 | `FogBox` | More or less fog in a box: `centre`, `half`, `density` (may be below 0), `edge`. | `gfx.FogBox { centre: c, half: h, density: -0.02 }` |
-| `Pool` | A fixed number of particles, drawn from numbers alone: `look`, `within`, `count`, `weight`, `velocity`, `travelled`, `size`, `life`, `shutter`, `ground`, `colour`, `opacity`, `seed`. Add `velocity * dt` to `travelled` each frame. | see `proof_place.blood` |
-| `PoolLook` | `.Drops` (streaks), `.Rings` (on the ground), `.Puffs` (soft and round). | `look: .Drops` |
-| `PoolWhere` | `.AroundCamera { half }`: the box goes with the camera and the drops do not. `.In { centre, half }`. | `within: .AroundCamera { half: gfx.v3(7.0, 5.0, 7.0) }` |
-| `Parts` | `shadows`, `fog`, `reflections`, `transparents`, `contact`, `soft_shadows`, `occlusion`: leave one out, for a quality setting or to time it. | `parts: gfx.Parts { fog: false }` |
+| `Pool` | A fixed number of particles, drawn from numbers alone: `look`, `within`, `count`, `weight`, `velocity`, `travelled`, `size`, `life`, `shutter`, `ground`, `colour`, `opacity`, `seed`, `glow`, `grows`, `spread`, `falls`, `sway`, `ragged`, `blinks`. Add `velocity * dt` to `travelled` each frame. | see `proof_place.blood` |
+| `PoolLook` | `.Drops` (streaks), `.Rings` (on the ground), `.Puffs` (soft and round), `.Flames`, `.Sparks`, `.Flakes` (snow, dust, fireflies). `pkg/scenery` has them ready as fire, smoke and so on. | `look: .Drops` |
+| `PoolWhere` | `.AroundCamera { half }`: the box goes with the camera and the drops do not. `.In { centre, half }`. `.From { centre, half }`: each is born there and goes its own way. | `within: .AroundCamera { half: gfx.v3(7.0, 5.0, 7.0) }` |
+| `Roof` | A flat piece that no drop, flake or ring is seen under: `centre`, and `across` and `along` from there to the middles of two sides. Held against the way each one fell, so wind drives rain in at the side. At most `ROOFS`, 48, in `Frame.roofs`. | `gfx.Roof { centre: c, across: gfx.v3(2.0, 0.0, 0.0), along: gfx.v3(0.0, 0.0, 1.5) }` |
+| `Bloom` | The glare round what is brighter than a picture can show: `strength` 0 (none), `from` 1, `wide` 0.65. | `gfx.Bloom { strength: 0.12 }` |
+| `Grade` | The last word on colour, before the tone curve: `contrast` 1, `saturation` 1, `shadows` and `lights` (tints), `vignette` 0, `grain` 0. | `gfx.Grade { contrast: 1.08, vignette: 0.25 }` |
+| `Parts` | `shadows`, `fog`, `reflections`, `settle`, `transparents`, `contact`, `soft_shadows`, `occlusion`, `bloom`: leave one out, for a quality setting or to time it. `fewer_looks` halves the looks into soft shadows and mirrors. | `parts: gfx.Parts { fog: false }` |
+| `Sizes.at_quality(step)`, `Parts.at_quality(step)` | Looks for time in fixed steps, `FULL_QUALITY` 3 to `LEAST_QUALITY` 0. What each step takes is in `src/quality.blood`. The sizes are for a new layer; the parts may change from frame to frame. | `gfx.Sizes {}.at_quality(1)` |
+| `costs(frames, at)`, `Cost` | What each part adds to a game's own frames, in ms of the chip. For a tool: it waits for every frame, and a chip with little to do slows its clock and then says too little. | `gfx.costs(160, { (i: u32) -> gfx.Frame => .. })?` |
 | `SHADOW_FADE` | Frames a shadow takes to come or go: 10. | |
 
 ### Meshes and pictures
@@ -199,11 +357,11 @@ A stale frame does not show by itself. A caller that forgets `before` sees a sha
 | `s.grid()`, `s.fault()` | The clusters across, down and deep; why these sizes cannot be. | `gfx.Sizes {}.fault() is .None` |
 | `MAPS_AT_MOST`, `LAMPS_AT_ONCE` | 8 shadow maps; 128 lamps lit in one picture, the largest first (`Packs.lamps_left_out` counts the rest). | |
 | `s.shown_at(size)` | These sizes for a window: all of its dots reckoned up to 1280 by 832 of them (`RECKONED_AT_MOST`), and from there on enlarged, three times each way at most. | `gfx.Sizes {}.shown_at(size).inner` |
-| `How` | `to`: `.OffScreen`, or a window (`host.Window.target()`). `timed`: each frame is waited for and timed. `plain`: no MetalFX and no jitter. | `gfx.How { timed: true }` |
-| `Drew` | What `draw` did: `packs`, `particles`, `words`, `metalfx`, `pipelines`. | `gfx.Frames.draw(frame)?.pipelines == 14`; two more with a window: the tone map and the words in its format |
+| `How` | `to`: `.OffScreen`, or a window (`host.Window.target()`). `timed`: each frame is waited for and timed. `plain`: no upscale over time and no jitter. `own`: our own upscale even where there is MetalFX. | `gfx.How { timed: true }` |
+| `Drew` | What `draw` did: `packs`, `particles`, `words`, `metalfx`, `pipelines`. | `gfx.Frames.draw(frame)?.pipelines == 19`; two more with a window: the tone map and the words in its format |
 | `Packs` | Counts: `things`, `seen`, `triangles`, `lamps`, `lamps_left_out`, `asked`, `held`, `redrawn`, `cast_triangles`. | `drew.packs.held` |
-| `Frames.enlarged_by()` | `metalfx`, or `plain: ` and why. | `plain: MetalFX is only on Metal` |
-| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the 11 passes and the 14 pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
+| `Frames.enlarged_by()` | `metalfx`; or `own: ` or `plain: ` and why. | `own: MetalFX is only on Metal` |
+| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the 12 passes and the 19 pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
 | `Which` | What can be read back: `.Shown`, `.Motion`, `.Depth`, `.Light`. Slow: the frame is waited for. | `gfx.Frames.read(.Shown)?` |
 
 A frame over a budget, or one that names a mesh, material or picture that is not there, is refused with the number.
@@ -219,8 +377,13 @@ does so on a view of AppKit's that is in no window, so what no test sees is the 
 **The same bytes again.** With `plain` the same frames after a cut give the same bytes. MetalFX keeps a little of its
 own over its reset: in the proof place a repeat differs by 0.07 steps of a byte a dot.
 
-**Off Metal** the picture is enlarged by a plain filter, and `enlarged_by()` says so. llvmpipe draws the proof place,
-slowly: `frame.sh --small` on Linux.
+**Off Metal**, on Linux and in a browser, the picture is enlarged by our own upscale over time (`src/upscale.blood`, one pass of
+WGSL, D-164), and `enlarged_by()` says so. It builds the larger picture from frames that each look elsewhere in their dots, as MetalFX
+does. Against a picture of four times the dots, in the tests' scene on an Apple M3, in steps of a byte a dot: moving, a plain filter is
+off by 4.08, ours by 3.30 and MetalFX by 3.20; standing still 4.33, 1.50 and 1.63. To the eye the edge of what moves is a little more
+ragged than MetalFX's. It is no dearer: the proof place at 2560×1664 took the chip 7.5 to 8.0 ms a frame with ours and
+8.9 to 9.0 with MetalFX (six frames each, on a busy M3: not a judged time). `How { own: true }` asks for it on a Mac too, so that one machine can hold the two against each other. llvmpipe
+draws the proof place, slowly: `frame.sh --small` on Linux; since D-164 that was not run there.
 
 ### Shade where things touch
 
@@ -235,6 +398,14 @@ from Bones, an engine in Blood under the MIT licence: [COPIED.md](COPIED.md) say
   the plain four looks only where the lamp's cone falls.
 - **Occlusion** is at half the size, and darkens only `ambient`. It has no part in a lamp's light.
 
+### Glare, grade and a mirror that holds still
+
+- **Bloom** (`src/finish.blood`) is laid round the light before the tone curve, on what the upscale made, so a light keeps its glare when it moves. With
+  `strength` 0 its pass does not run. The grade is inside the last pass. Words are drawn after both.
+- **A mirror settles** (`src/mirror.blood`): each dot of the half-sized reflection looks at its neighbours by how rough the surface is, and leans on
+  the frame before where that showed the same thing. `Parts.settle: false` is the single ray of before.
+- **A thin thing** is lit on this side by a part of what falls on its other side, with the shadows that lie there. It has no thickness and one sees no thing through it.
+
 ### For a new layer, or a test of the packing
 
 `FramePack.pack(frame, spans, images, jitter)` turns a frame into the bytes the shaders read; it needs no chip.
@@ -246,7 +417,7 @@ from Bones, an engine in Blood under the MIT licence: [COPIED.md](COPIED.md) say
 | `halton`, `jitter_of`, `JITTERS` | Where in its dot each of 32 frames looks. |
 | `Held`, `Asks`, `deal_maps` | Which cone has which shadow map, and how a shadow comes and goes. |
 | `frame_text`, `FRAME_LAYOUT_WGSL` | A shader's whole text; the structs they share. |
-| `PART_SHADOWS`, `PART_FOG`, `PART_REFLECTIONS`, `PART_CONTACT`, `PART_SOFT_SHADOWS`, `PART_OCCLUSION`, `PART_BEFORE`, `POOL_SHIFT` | Bits the shaders and the packing agree on. |
+| `PART_SHADOWS`, `PART_FOG`, `PART_REFLECTIONS`, `PART_CONTACT`, `PART_SOFT_SHADOWS`, `PART_OCCLUSION`, `PART_BLOOM`, `PART_GRADE`, `PART_SETTLE`, `PART_MIRRORED`, `PART_FEWER`, `PART_BEFORE`, `POOL_SHIFT` | Bits the shaders and the packing agree on. |
 | `FRAME_GLOBALS_BYTES`, `LAMP_BYTES`, `THING_BYTES`, `MATERIAL_BYTES`, `SOLID_POINT_BYTES`, `FOG_BOX_BYTES`, `POOL_BYTES`, `CAST_BYTES` | Struct sizes. A test reads the shaders' own structs and holds every member to its place. |
 | `Fx` | The few foreign calls behind MetalFX. It is in `FramesBelow`; nobody else needs it. |
 

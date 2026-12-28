@@ -1,11 +1,11 @@
 ---
 name: duniya
-description: Set up and drive Duniya, a game engine written in Blood that agents work through one `duniya` program (command line, daemon and MCP server). Use when a task mentions Duniya or the `duniya` command, touches a folder holding a `duniya.project` file, or asks to load a level, step or rewind a game world, look at it, push or move things in it, or change game code while it runs.
+description: Set up and drive Duniya, a game engine written in Blood that agents work through one `duniya` program (command line, daemon and MCP server), and make a game of one's own with it. Use when a task mentions Duniya or the `duniya` command, touches a folder holding a `duniya.project` file, or asks to begin a game, build a level, light it, step or rewind a game world, look at it, or change game code while it runs.
 ---
 
 # Duniya
 
-A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** there is a grey test room (`gym`), which is silent, and no playable game. A person can walk about in another, lit room that is heard, on a Mac: `pkg/walk/tools/walk.sh` opens a window.
+A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** one command makes a small game of your own, lit, walkable and heard, and you go on from there. There is no finished game, no way to bring a model into a level, no other people in one. The lit picture, the window and the app want a Mac with Apple silicon.
 
 ## Set up
 
@@ -16,7 +16,35 @@ If you have MCP tools named `duniya`, use them. If not, use the command line in 
 claude mcp add duniya -- "$PWD/bin/duniya" mcp     # once, in the project's folder
 ```
 
-## The loop
+## Make a game of your own
+
+In the engine's folder, once, and then in the new one:
+
+```sh
+bin/duniya new ../my-game            # a yard at night in the rain: somebody who walks, lamps, a lit window, a gate that opens
+cd ../my-game
+./duniya load                        # builds the game (a few seconds the first time)
+./duniya look                        # what the player sees. OPEN the picture
+```
+
+**Then read that folder's `AGENTS.md` and work by it**: it has the files, the round, and six things step by step (a thing in the level, a lamp that
+flickers, a door that opens when somebody steps before it, a line of words, a sound, a picture looked at and an app). It is short, and a test of the engine
+runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./duniya look`. Nothing of the engine is built for it, so it takes a second or two.
+
+**To make it rich, read that folder's `RECIPES.md`** ([references/recipes.md](references/recipes.md) here): a lit sign and its puddle, lanterns that sway, steam,
+an awning, a tube of light, fire, a power cut, a picture and a shape of your own. A new yard and a street at night are the same words.
+
+- `./duniya words` lists every shape, stuff, lamp and effect; `./duniya words Look` says every number of one. Ask it before you guess a name.
+- `look` gives a small picture, and `--cut NAME` a part of it at full size. Ask for cuts, not for whole large pictures: they fill your memory.
+- It counts how dark it is, what is burnt out and whether the player can be made out. **It does not say that it is good.** Only looking does.
+- `film` for how something moves, `listen` for what it sounds like: you cannot hear, and nobody at the machine is disturbed by either.
+- **`TOO MUCH`** in a look: the place asks for more than a frame can bear. It says what of, and what to do.
+- `./duniya page` makes a folder that any web server can show: the game in a browser with WebGPU, tried in one before it says so. Publishing it is the person's to decide.
+- `play` opens a window with sound on somebody's screen: only when they ask for it. `play --unseen FILE` is the same loop with neither.
+
+Start your agent's client in the new folder and it finds the MCP server there by itself (`.mcp.json`).
+
+## The loop, in the engine's test room
 
 ```sh
 duniya load gym                      # a floor, walls, a ramp, five crates, a ball, a walker
@@ -53,9 +81,9 @@ duniya session-drop try-1            # cannot be taken back: only drop what you 
 
 `load` over a world you have already changed is refused. Make a session, or pass `--replace` if you are sure nobody needs it.
 
-## Change the game while it runs
+## Change the sample game while it runs
 
-The sample game is `game/src/game.blood`. Edit it, then:
+The engine's own folder is a project too, with a sample game for the test room: `game/src/game.blood`. Edit it, then:
 
 ```sh
 duniya swap                          # builds it, tries it on a copy of the world, puts it in

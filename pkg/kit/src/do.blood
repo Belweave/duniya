@@ -1,0 +1,208 @@
+/// The few things a game does in every tick: walk by the player's hands, send a gate on its way, ask who stands where. Each reaches the world through
+/// `api.World`, and all they keep lies in your state, so a rewind takes it back.
+namespace kit
+
+const DT: f32 = 0.016666668
+
+// ---- the walker ----------------------------------------------------------------------------
+
+/// How the player walks. Metres and seconds.
+@derive(Copy, Eq, Show, std.Json) pub struct Pace {
+    walk: f32 = 1.5
+    run: f32 = 4.0
+    /// While it keeps facing where the camera looks (Q, or the left trigger).
+    aside: f32 = 1.1
+    /// How fast it turns to where it goes, in radians a second.
+    turn: f32 = 8.0
+    jump: f32 = 4.2
+    /// How fast it gets to its speed and loses it, and how hard its legs can push for that.
+    start: f32 = 11.0
+    stop: f32 = 9.0
+    push: f32 = 3.0
+    push_more: f32 = 1.5
+    /// The highest edge it steps up.
+    step: f32 = 0.32
+}
+
+/// What the walker remembers from tick to tick.
+@derive(Copy, Eq, Show, std.Json) pub struct Me { buttons: u32 = 0, was: u32 = 0, running: bool = false }
+
+const LEFT_STICK: u32 = 64
+const STILL: f32 = 1.0
+
+fn wrapped(a: f32) -> f32 { if a > 3.1415927 { a - 6.2831855 } else if a < -3.1415927 { a + 6.2831855 } else { a } }
+
+fn go(me: api.Walker, way: V3, speed: f32, top: f32, jump: bool, p: Pace) needs { api.World } {
+    let has = (me.velocity.x * me.velocity.x + me.velocity.z * me.velocity.z).sqrt()
+    // Pushed no harder than legs can: a start and a stop are soft, and a turn right about at a run is a real one.
+    let felt = if speed > 0.0 || has >= STILL || has == 0.0 { 1.0f32 } else { STILL / has }
+    let x = p.start * speed * way.x - p.stop * felt * me.velocity.x
+    let z = p.start * speed * way.z - p.stop * felt * me.velocity.z
+    let (hard, most) = ((x * x + z * z).sqrt(), p.push + p.push_more * std.f32.max(has, speed))
+    let part = if hard > most { most / hard } else { 1.0f32 }
+    let _ = api.World.set_pace(0, api.Pace { speed: top, ground_accel: p.start * part, air_accel: 2.0, friction: p.stop * part, stop_speed: STILL, jump_speed: p.jump })
+    let _ = api.World.steer(0, way.raw(), speed / top, jump)
+}
+
+/// Walks the player by their hands: where the stick says as the camera looks, turned to face that way. Call it once in every tick, before physics.
+pub fn walk(mut m: Me, p: Pace) needs { api.World } {
+    let c = api.World.controls()
+    let me = api.World.walker(0)
+    m.was = m.buttons
+    m.buttons = c.buttons
+    if c.buttons & LEFT_STICK != 0 { m.running = true }
+    if c.move_x == 0.0 && c.move_y == 0.0 { m.running = false }
+    let _ = api.World.set_gait(0, api.Gait { step_up: p.step, step_down: p.step + 0.05, slope: 0.75 })
+    let _ = api.World.set_depth(0, 0, api.Depth { name: api.name_of("ankles"), from: 0.1, back: 0.04, speed: 0.6 })
+    let looks = if c.known { c.yaw } else { me.facing }
+    let part = std.f32.min((c.move_x * c.move_x + c.move_y * c.move_y).sqrt(), 1.0)
+    let top = if c.left > 0.3 { p.aside } else if m.running || c.right > 0.3 { p.run } else { p.walk }
+    let to = wrapped(looks - std.f32.atan2(c.move_x, c.move_y))
+    let speed = (me.velocity.x * me.velocity.x + me.velocity.z * me.velocity.z).sqrt()
+    let most = p.turn * DT / (1.0 + 0.35 * speed)
+    let off = wrapped((if c.left > 0.3 { looks } else { to }) - me.facing)
+    let turn = std.f32.clamp(off, 0.0 - most, most)
+    let jump = pressed(m, .Jump) && me.ground != api.NO_BODY
+    if part > 0.0 {
+        go(me, at(std.f32.sin(to), 0.0, std.f32.cos(to)), part * top, top, jump, p)
+        let _ = api.World.face(0, me.facing + turn)
+    } else { go(me, V3 {}, 0.0, top, jump, p) }
+}
+
+/// Whether the button went down in this tick. A button that is held is pressed once.
+pub fn pressed(m: Me, key: Key) -> bool { m.buttons & key.bit() != 0 && m.was & key.bit() == 0 }
+
+/// Where the player's middle is.
+pub fn player() -> V3 needs { api.World } { from_raw(api.World.walker(0).at) }
+
+// ---- the level's pieces --------------------------------------------------------------------
+
+/// The number of a named piece, for `api.World`; `api.NO_BODY` for a name the level does not have.
+pub fn body(l: Level, name: str) -> u64 needs { api.World } {
+    let place: u32 = 0
+    for p in l.pieces {
+        if p.name.is_empty() { continue }
+        if p.name == name { return api.World.body(place) }
+        place += 1
+    }
+    api.NO_BODY
+}
+
+fn piece(l: Level, name: str) -> Option<u64> {
+    for i in 0..l.pieces.len() { if l.pieces[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// How far the player is from the middle of a piece, over the ground. A name the level does not have is very far.
+pub fn away(l: Level, name: str) -> f32 needs { api.World } {
+    let r = api.World.position(body(l, name))
+    if !r.known { return 1000000.0 }
+    let me = api.World.walker(0).at
+    let (x, z) = (r.v.x - me.x, r.v.z - me.z)
+    (x * x + z * z).sqrt()
+}
+
+/// Whether the player stands in a mark. Ask it in a system AFTER physics: before, nobody has been told yet.
+pub fn stands_in(l: Level, name: str) -> bool needs { api.World } {
+    let mark = body(l, name)
+    if mark == api.NO_BODY { return false }
+    for i in 0..api.World.events() {
+        let e = api.World.event(i)
+        if e.kind == api.IS_IN && e.a == mark && e.walker == 0 { return true }
+    }
+    false
+}
+
+/// Slow at both ends.
+pub fn eased(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+fn on_its_way(mut part: f32, open: bool, seconds: f32) {
+    let by = DT / std.f32.max(seconds, DT)
+    part = std.f32.clamp(part + if open { by } else { 0.0 - by }, 0.0, 1.0)
+}
+
+/// Moves a number of your state towards 1 while `on`, and back to 0, in so many seconds each way: smoke that comes and thins out, light that comes back.
+pub fn fade(mut part: f32, on: bool, up: f32, down: f32) { on_its_way(mut part, on, if on { up } else { down }) }
+/// 0 while a slide or a swing stands at either end and 1 when it is half way: `g.say.dims(LIGHT, "dust", kit.midway(g.gate))` is a gate that blows dust.
+pub fn midway(part: f32) -> f32 { 4.0 * part * (1.0 - part) }
+
+/// Slides a piece that `goes` from its place in the level by `by` metres, in so many seconds, and back when `open` is false. `part` is a number
+/// of your state: 0 shut, 1 open. Call it in every tick.
+pub fn slide(mut part: f32, l: Level, name: str, open: bool, by: V3, seconds: f32) needs { api.World } {
+    on_its_way(mut part, open, seconds)
+    if piece(l, name) is .Some(i) {
+        let p: view Piece = l.pieces[i]
+        let _ = api.World.set_target(body(l, name), p.at.add(by.scale(eased(part))).raw(), turn_of(p.turn))
+    }
+}
+
+/// The same for a door on hinges: it turns by `degrees` about an upright line through `hinge`.
+pub fn swing(mut part: f32, l: Level, name: str, open: bool, hinge: V3, degrees: f32, seconds: f32) needs { api.World } {
+    on_its_way(mut part, open, seconds)
+    if piece(l, name) is .Some(i) {
+        let p: view Piece = l.pieces[i]
+        let a = degrees * eased(part)
+        let (s, c) = (std.f32.sin(a * TO_RADIANS), std.f32.cos(a * TO_RADIANS))
+        let d = p.at.sub(hinge)
+        let _ = api.World.set_target(body(l, name), hinge.add(at(d.x * c + d.z * s, d.y, d.z * c - d.x * s)).raw(), turn_of(at(p.turn.x, p.turn.y + a, p.turn.z)))
+    }
+}
+
+pub const TO_RADIANS: f32 = 0.017453292
+
+fn times(a: api.Q4, b: api.Q4) -> api.Q4 {
+    api.Q4 { x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z }
+}
+/// Degrees about x, then y, then z, as a rotation: the engine builds a level with this one too.
+pub fn turn_of(degrees: V3) -> api.Q4 {
+    if degrees.x == 0.0 && degrees.y == 0.0 && degrees.z == 0.0 { return api.UPRIGHT }
+    let h = degrees.scale(0.5 * TO_RADIANS)
+    let x = api.Q4 { x: std.f32.sin(h.x), y: 0.0, z: 0.0, w: std.f32.cos(h.x) }
+    let y = api.Q4 { x: 0.0, y: std.f32.sin(h.y), z: 0.0, w: std.f32.cos(h.y) }
+    let z = api.Q4 { x: 0.0, y: 0.0, z: std.f32.sin(h.z), w: std.f32.cos(h.z) }
+    times(z, times(y, x))
+}
+
+// ---- the door of the image -----------------------------------------------------------------
+
+/// What the engine asks a game's image for, beside what every image answers (`api.half`).
+pub const ASKS_LEVEL: str = "kit.level"
+pub const ASKS_LIGHT: str = "kit.light"
+pub const ASKS_SAY: str = "kit.say"
+/// The words that the engine and a game's image have in common: another number is another form of them.
+pub const FORM: u64 = 2
+pub const ASKS_FORM: str = "kit.form"
+
+/// Everything of the table that is the same in every game: the state, the level, the light, what is said, how the figure moves and where it looks.
+/// `door.blood` calls it once.
+pub fn game<G: api.Half + std.Json + std.Storable>(mut t: api.Turn, level: Level, light: Light, pace: Pace, say: (G) -> Say) needs { api.World } {
+    api.half<G>(mut t)
+    api.entry(mut t, ASKS_FORM) { _state, _arg => FORM }
+    api.entry(mut t, ASKS_LEVEL) { _state, _arg => std.hot.box_new(level.clone()) }
+    api.entry(mut t, ASKS_LIGHT) { _state, _arg => std.hot.box_new(light.clone()) }
+    api.entry(mut t, ASKS_SAY) { state, _arg =>
+        let now = std.hot.try_with_box<G, Say>(state) { g => say(g) }
+        match now { .Some(s) => std.hot.box_new(s), .None => api.NONE }
+    }
+    api.entry(mut t, "motion") { _state, name =>
+        if name == api.name_hash("turn") { pace.turn.to_bits().to_u64() } else if name == api.name_hash("brisk") { (0.5 * (pace.walk + pace.run)).to_bits().to_u64() } else { api.NONE }
+    }
+    api.entry(mut t, "look") { _state, word => head(word) }
+}
+
+/// One who stands looks where the camera looks. Word 0 is whether there is such a place, then its three numbers.
+fn head(word: u64) -> u64 needs { api.World } {
+    let (c, me) = (api.World.controls(), api.World.walker(0))
+    let still = c.move_x == 0.0 && c.move_y == 0.0 && me.velocity.x * me.velocity.x + me.velocity.z * me.velocity.z < 0.09
+    if !c.known || !still { return 0 }
+    let level = 10.0 * std.f32.cos(c.pitch)
+    match word {
+        0 => 1,
+        1 => (me.at.x + level * std.f32.sin(c.yaw)).to_bits().to_u64(),
+        2 => (me.at.y + 0.7 + 10.0 * std.f32.sin(c.pitch)).to_bits().to_u64(),
+        _ => (me.at.z + level * std.f32.cos(c.yaw)).to_bits().to_u64(),
+    }
+}
+
+/// One number for all of a state, for `api.Half.hash`: made of its text, so a field you add is in it.
+pub fn hash<G: std.Json>(g: G) -> u64 { api.mix_text(api.HASH_START, std.json.encode(g)) }

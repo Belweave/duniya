@@ -12,6 +12,14 @@ wrong with the port is ours.
 | `fs_occlude` | `occlude`, `engine/gfx/post.blood` | The normal is the one that was drawn; theirs is made from neighbouring depths. 2 slices of 4 steps on each side at half the size. No last frame is mixed in: the upscale over time does that |
 | `fs_soften`, `open_at` | `soften`, `engine/gfx/post.blood`; `bones_ao_seen`, `engine/gfx/prelude.blood` | The weights by distance are in metres |
 
+`src/finish.blood` has three small things from the same commit:
+
+| Here | There | What was changed |
+|---|---|---|
+| `fs_up`, the glare's way up | `grow_at`, `engine/gfx/post.blood` | The eight looks and their weights are the same (they are Bjorge's, 2015). The way down is ours: the first picture's dot is exactly four of the output's, so that a light that moves keeps its glare |
+| `graded` | the grade of the same file | Contrast about a middle grey, a vignette and a tint for dark and for bright parts are its idea; the curves are ours |
+| the weights in `fs_first` | `first_at`, the same file | A look weighs less the brighter it is, so that one bright dot does not flash |
+
 The methods themselves are older: horizons (Jimenez and others, 2016), a shadow whose width follows the distance to what
 throws it (Fernando, 2005), points spread over a disc (Vogel, 1979).
 

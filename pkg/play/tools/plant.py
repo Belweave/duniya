@@ -105,7 +105,7 @@ PLANTS = [
      "{ mut out => out.push_bytes(was) }) { data => data.len == data.len }?\n",
      T_REWIND, "rewind"),
     ("kept-elsewhere", "a kept image is looked for in the scratch folder", SESSION,
-     "    let image = try { live.open(live.kept_file(setup.sources.kept, id))? }", "    let image = try { live.open(live.kept_file(setup.sources.scratch, id))? }",
+     "    try { live.open(live.kept_file(sources.kept, id))? }", "    try { live.open(live.kept_file(sources.scratch, id))? }",
      None, "kept"),
     ("names-copied", "the game phase copies the systems' names on every tick", SESSION,
      "    let code = s.live.run_telling(when == .After) { place => runs(s.stage, when, .Some(place)) }\n", "    let code = if s.live.systems().is_empty() { api.GO } else { s.live.run_telling(when == .After) { place => runs(s.stage, when, .Some(place)) } }\n",

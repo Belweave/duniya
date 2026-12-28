@@ -1,0 +1,106 @@
+/// Tests of the mirror's second pass (mirror.blood), on a real chip and off screen: as blurred as the surface is rough, still from frame to frame,
+/// and nothing left of what has gone.
+namespace gfx
+
+/// A dark floor that mirrors, and over it an upright box that shines, some way behind the picture's middle. Seen flat, from a metre and a half up.
+fn over_a_mirror(b: Bench, rough: f32) -> Frame {
+    let f = bare(b)
+    let camera = Camera { eye: v3(0.0, 1.5, 6.0), target: v3(0.0, 0.4, 0.0), near: 0.1, far: 60.0 }
+    f.camera = camera
+    f.camera_before = camera
+    f.ambient = dark()
+    f.lamps.clear()
+    f.sky = rgb(0.0, 0.0, 0.0)
+    f.materials = [Material { base: rgb(0.9, 0.9, 0.9), rough, metal: 1.0 }, Material { base: rgb(0.0, 0.0, 0.0), glow: rgb(1.0, 1.0, 1.0) }]
+    f.things = [Thing.still(b.ground, 0, Place { position: v3(0.0, 0.0, 0.0) }), Thing.still(b.box, 1, Place { position: v3(0.0, 1.6, -2.0), scale: v3(0.6, 0.9, 0.1) })]
+    f.parts = Parts { shadows: false, fog: false, transparents: false }
+    f
+}
+
+/// So many frames of one picture after a cut, and the light of the last.
+fn after(mut f: Frame, frames: u32) -> Vec<u8> needs { Frames } fails { GpuError } {
+    for i in 0..frames {
+        f.cut = i == 0
+        let _ = Frames.draw(f)?
+    }
+    f.cut = false
+    Frames.read(.Light)?
+}
+
+/// Where the floor shows the box: the dot under the mirrored middle of it.
+fn mirrored_dot(f: Frame, size: Size, x: f32) -> (u32, u32) {
+    let .Some(at) = f.camera.project(size, v3(x, -1.6, -2.0)) else { return (0, 0) }
+    (at.x.to_u32(), at.y.to_u32())
+}
+
+test "what a floor mirrors is as blurred as the floor is rough" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let last: u32 = 0
+        for rough in [0.05f32, 0.25, 0.34] {
+            let f = over_a_mirror(b, rough)
+            let light = after(mut f, 24)?
+            let (x, y) = mirrored_dot(f, sizes.inner, 0.0)
+            let middle = light_at(light, sizes.inner, x, y)[0]
+            if middle < 0.3 { std.test.fail_msg("rough $rough: the floor shows $middle of the box") }
+            // Dots of the column that are neither the box nor clear of it: up and down is where a floor seen flat smears.
+            let between: u32 = 0
+            for i in 0..sizes.inner.height {
+                let k = light_at(light, sizes.inner, x, i)[0] / middle
+                if k > 0.1 && k < 0.8 { between += 1 }
+            }
+            if last > 0 && between < last + 2 { std.test.fail_msg("rough $rough: the box's upper and lower rims are $between dots high, and $last where the floor was smoother") }
+            last = std.num.max(between, 1)
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+/// A detail picture that leans every way: worn ground.
+fn worn() -> Image {
+    let rgba: Vec<u8> = []
+    for y in 0u32..64 { for x in 0u32..64 { for c in [(scattered(x, y, 1) * 60.0 + 98.0).to_u8(), (scattered(x, y, 2) * 60.0 + 98.0).to_u8(), 128, 128] { rgba.push(c) } } }
+    Image { rgba }
+}
+
+test "what a worn floor mirrors holds still while nothing moves, and with the second pass left out it does not" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        let detail = Frames.add_image(worn())?
+        let f = over_a_mirror(b, 0.15)
+        f.materials[0].detail = .Some(detail)
+        f.materials[0].repeats = 2.0
+        let moved: [f32; 2] = [0.0, 0.0]
+        for off in 0u64..2 {
+            f.parts.settle = off == 0
+            let last = after(mut f, 24)?
+            for _ in 0u32..8 {
+                let _ = Frames.draw(f)?
+                let now = Frames.read(.Light)?
+                for i in 0..small().inner.dots() { moved[off] += std.f32.abs(half(now, i * 8) - half(last, i * 8)) }
+                last = now
+            }
+        }
+        // Metal: 393 and 1493; llvmpipe: 403 and 881, for its single rays fall otherwise.
+        if moved[0] > 480.0 || moved[0] * 2.0 > moved[1] { std.test.fail_msg("over eight frames the light moves by ${moved[0]} in all, and by ${moved[1]} with single rays") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a mirror keeps nothing of what has gone" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = over_a_mirror(b, 0.2)
+        let size = small().inner
+        let (x, y) = mirrored_dot(f, size, 0.0)
+        assert light_at(after(mut f, 20)?, size, x, y)[0] > 0.3
+        // It is somewhere else at once, and nobody says so.
+        f.things[1].now.position = v3(2.5, 1.6, -2.0)
+        f.things[1].before = f.things[1].now
+        // One frame in which the ray still finds the last frame's light, and two more.
+        for _ in 0u32..3 { let _ = Frames.draw(f)? }
+        let left = light_at(Frames.read(.Light)?, size, x, y)[0]
+        if left > 0.02 { std.test.fail_msg("three frames after the box has gone the floor still shows $left of it") }
+        let (nx, ny) = mirrored_dot(f, size, 2.5)
+        for _ in 0u32..20 { let _ = Frames.draw(f)? }
+        assert light_at(Frames.read(.Light)?, size, nx, ny)[0] > 0.3
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

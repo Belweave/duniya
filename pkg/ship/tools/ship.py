@@ -11,6 +11,8 @@ APP.json lies in the folder of the game's program, a Blood package that provides
   half                        the folder of the game half's sources, the one the hot image is made of
   icon                        a square PNG of 1024 dots, eight bits, red green blue alpha
   icon_small                  another of the same kind, for 32 dots and 16: fewer things, larger. Without it those are the first made small
+  A manifest with no package.blood beside it brings no program: the engine's own for a game of one's own is built (`pkg/stage/app`), and
+  `half` is the folder `game/src` unless it says another.
   packs                       [{file, credits: [files], made_by}]: each goes into Resources, its credits into Notices.txt
 `--half` takes the game half from another folder, for planted faults.
 
@@ -80,9 +82,9 @@ def beside(app):
 def assemble(app, half, half_id):
     ws = SCRATCH / "workspace"
     shutil.rmtree(ws, ignore_errors=True)
-    used = closure([n for n in needs(app["folder"] / "package.blood") if n != "game"] + ["api"] + beside(app))
+    used = closure([n for n in needs(app["program"] / "package.blood") if n != "game"] + ["api"] + beside(app))
     for n, folder in used.items(): copy_sources(folder, ws / folder.relative_to(ROOT))
-    copy_sources(app["folder"], ws / "app"); copy_sources(half, ws / "half/src")
+    copy_sources(app["program"], ws / "app"); copy_sources(half, ws / "half/src")
     more = "".join(f', Dep {{ name: "{n}" }}' for n in beside(app))
     (ws / "half/package.blood").write_text(f'Package {{\n    name: "game"\n    deps: [Dep {{ name: "api", allow_ffi: true }}{more}]\n' + '    caps: []\n    ffi: Ffi { symbols: ["duniya_image", "@indirect"] }\n}\n')
     text = lambda s: json.dumps(s, ensure_ascii=False).replace("$", "\\$")
@@ -257,12 +259,21 @@ def parts(app, program, packs):
     return [("program", whole), ("of it code", code), ("of it tables", tables), *((f"pack {p}", n) for p, n in in_folder.items()), ("icon", icon), ("notices", notices), ("seal and Info.plist", rest), ("all", size(app))]
 
 
+def app_of(manifest):
+    """What an app.json says, and where its program is: beside it, or the engine's own for a game that brings none. `pkg/page` reads it here too."""
+    app = json.loads(manifest.read_text()); app["folder"] = manifest.parent
+    own = (manifest.parent / "package.blood").exists()
+    app["program"] = manifest.parent if own else ROOT / "pkg/stage/app"
+    if not own: app.setdefault("entry", "stage_app.main"); app.setdefault("half", "game/src"); app.setdefault("packs", [])
+    if not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", app["identifier"]): raise Refused(f"{app['identifier']!r} is not a bundle identifier")
+    if "/" in app["name"]: raise Refused("a name has no / in it")
+    return app
+
+
 def make(manifest, out, half=None):
     began = time.time()
     manifest = Path(manifest).resolve()
-    app = json.loads(manifest.read_text()); app["folder"] = manifest.parent
-    if not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", app["identifier"]): raise Refused(f"{app['identifier']!r} is not a bundle identifier")
-    if "/" in app["name"]: raise Refused("a name has no / in it")
+    app = app_of(manifest)
     half = Path(half).resolve() if half else (app["folder"] / app["half"]).resolve()
     for p in app["packs"]:
         if not (app["folder"] / p["file"]).is_file(): raise Refused(f"the pack {p['file']} is not there: {p.get('made_by', 'nobody says what')} makes it")

@@ -1,0 +1,202 @@
+/// The lit look: a game's own place as a player sees it, by the deferred frame, and what can be counted of that picture. A picture is given small,
+/// with full-size cuts of the places asked for: a whole one fills a reader's memory and shows no more.
+namespace daemon
+
+/// A lit picture as `Eyes` made it.
+pub struct LitSeen {
+    /// Red, green, blue, 255 by rows from the top, of `size`: what a player sees.
+    pub shown: Vec<u8>
+    pub size: gfx.Size
+    /// The same view by the small renderer: which dot is what.
+    pub small: gfx.Picture
+    pub report: sense.Report
+    /// `deferred`, `chip` or `rays`.
+    pub drawn_by: str
+    pub chip: str
+    pub note: str
+    /// What the place asks beyond what a frame can bear, in words.
+    pub asks: Vec<str> = []
+}
+
+/// What is on the chip, and the words' canvas, for a layer that keeps both from one look to the next.
+pub struct Shelf { priv mark: u64 = 0, priv speech: stage.Speech }
+pub fn Shelf.new() -> daemon.Shelf { daemon.Shelf { speech: stage.Speech.new() } }
+
+priv fn failed_look(why: str) -> cmd.Refusal { not(.LookFailed, "the lit picture could not be made: ${live.one_line(why)}", "look again; `look --plain` draws by the small renderer") }
+
+/// The two looks that every way of drawing needs: which dot is what, and what is seen of each thing.
+priv fn counted(p: daemon.LitSight) -> (gfx.Picture, sense.Report) needs { gfx.Gpu } fails { cmd.Refusal } {
+    let small = try { gfx.render(p.small, p.ask.size)? } catch { gfx.GpuError { why } => fail failed_look(why) }
+    let seen = try { sense.look(p.ask)? } catch { e => fail not_seen(e, p.ask.things.len()) }
+    (small, seen.report.clone())
+}
+
+/// By the small renderer alone: where there is no deferred frame, as on Linux. None of the place's lamps are in it.
+priv fn by_small(p: daemon.LitSight, why: str) -> daemon.LitSeen needs { gfx.Gpu } fails { cmd.Refusal } {
+    let (small, report) = counted(p)?
+    daemon.LitSeen { shown: small.colour.clone(), size: small.size, chip: report.chip.clone(), small, report, drawn_by: "chip", note: "the deferred frame is not to be had here (${live.one_line(why)}), so the small renderer drew this: the same things from the same place under one plain sun, with NONE of the game's lamps, air or words. How the light looks cannot be judged by it" }
+}
+
+/// A cut out of the picture at its full size.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Cut {
+    /// What was asked for: a thing's or a lamp's name, or the place in the picture.
+    pub of: str,
+    /// The whole path of the PNG.
+    pub path: str,
+    /// Where it lies in the full picture, in dots from its left and top, and how large it is.
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What was counted of a lit picture. Every brightness is from 0 to 255, as shown.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct LitFacts {
+    /// One line that says what a reader wants to know first. It judges no beauty.
+    pub says: str,
+    /// The mean brightness. A night that can be read is about 25 to 60.
+    pub mean: f64,
+    /// The part of the picture that is as good as black (under 8), and the part that is burnt out to white (over 250), from 0 to 1.
+    pub black: f64,
+    pub burnt: f64,
+    /// Where most of what is burnt lies: lamps and things by name, the most first, three at most.
+    pub burnt_at: Vec<str>,
+    /// `seen`, `partly-hidden`, `hidden` or `outside`, for the player's figure.
+    pub player: str,
+    /// The part of the picture the figure fills.
+    pub player_part: f64,
+    /// How bright the figure is, and what is just round it. When they are near each other it is hard to make out.
+    pub player_bright: f64,
+    pub player_ground: f64,
+    /// What this picture asks beyond what a frame can bear, each with what to do about it. Empty when all is well, and where it is not lit.
+    pub asks: Vec<str>,
+    /// The words that are on the picture: the prompt and the line. Empty for none.
+    pub words: Vec<str>,
+    /// The cuts that were asked for.
+    pub cuts: Vec<daemon.Cut>,
+    /// The whole picture at its full size, as a file only.
+    pub full: str,
+}
+
+priv fn luma(rgba: [u8], at: u64) -> u32 { (rgba[at].to_u32() * 54 + rgba[at + 1].to_u32() * 183 + rgba[at + 2].to_u32() * 19) / 256 }
+priv fn three(x: f64) -> f64 { (x * 1000.0 + 0.5).to_i64().to_f64() / 1000.0 }
+priv fn one(x: f64) -> f64 { (x * 10.0 + 0.5).to_i64().to_f64() / 10.0 }
+priv fn percent(x: f64) -> str { let n = (x * 1000.0 + 0.5).to_u64(); "${n / 10}.${n % 10}%" }
+
+/// Counts a picture. `props` and `lamps` are what `small`'s numbers mean and what may burn.
+pub fn facts_of(p: daemon.LitSight, seen: daemon.LitSeen) -> daemon.LitFacts {
+    let (size, ids, dots) = (seen.size, seen.small.ids.view_of(), seen.size.dots())
+    let small = seen.small.size
+    let camera = p.small.camera
+    let (sum, black, burnt): (u64, u64, u64) = (0, 0, 0)
+    // Where a lamp's glass lies on the picture: it is not among the things.
+    let spots: Vec<(f32, f32)> = []
+    for f in p.lamp_places { spots.push(match camera.project(size, f) { .Some(s) => (s.x, s.y), .None => (-10000.0, -10000.0) }) }
+    let (by_lamp, by_prop): (Vec<u64>, Vec<u64>) = (Vec.filled(spots.len(), 0u64), Vec.filled(p.props.len() + 1, 0u64))
+    let (mine, mine_sum): (u64, u64) = (0, 0)
+    let near = size.height.to_f32() * 0.03
+    for y in 0..size.height { for x in 0..size.width {
+        let at = (y.to_u64() * size.width.to_u64() + x.to_u64()) * 4
+        let l = luma(seen.shown.view_of(), at)
+        sum += l.to_u64()
+        if l < 8 { black += 1 }
+        let id = ids[(y.to_u64() * small.height.to_u64() / size.height.to_u64()) * small.width.to_u64() + x.to_u64() * small.width.to_u64() / size.width.to_u64()]
+        if id == stage.WALKER { mine += 1; mine_sum += l.to_u64() }
+        if l <= 250 { continue }
+        burnt += 1
+        let whose: Option<u64> = .None
+        for i in 0..spots.len() { let (a, b) = (spots[i].0 - x.to_f32(), spots[i].1 - y.to_f32()); if a * a + b * b < near * near { whose = .Some(i) } }
+        if whose is .Some(i) { by_lamp[i] += 1 } else if id >= stage.FIRST_PROP && (id - stage.FIRST_PROP).to_u64() < p.props.len() { by_prop[(id - stage.FIRST_PROP).to_u64()] += 1 }
+    } }
+    // What is round the figure: dots of the small picture that are not it and have it within four dots.
+    let (round, round_sum): (u64, u64) = (0, 0)
+    if mine > 0 { for y in 4..small.height - 4 { for x in 4..small.width - 4 {
+        let at = y.to_u64() * small.width.to_u64() + x.to_u64()
+        if ids[at] == stage.WALKER { continue }
+        let w = small.width.to_u64()
+        if ids[at - 4] != stage.WALKER && ids[at + 4] != stage.WALKER && ids[at - 4 * w] != stage.WALKER && ids[at + 4 * w] != stage.WALKER { continue }
+        round += 1
+        round_sum += luma(seen.shown.view_of(), (y.to_u64() * size.height.to_u64() / small.height.to_u64() * size.width.to_u64() + x.to_u64() * size.width.to_u64() / small.width.to_u64()) * 4).to_u64()
+    } } }
+    let all = std.num.max(dots, 1).to_f64()
+    let (mean, b, w) = (sum.to_f64() / all, black.to_f64() / all, burnt.to_f64() / all)
+    let (me, ground) = (mine_sum.to_f64() / std.num.max(mine, 1).to_f64(), round_sum.to_f64() / std.num.max(round, 1).to_f64())
+    let at: Vec<str> = []
+    for _ in 0..3u64 {
+        let (best, name): (u64, str) = (dots / 4000, "")
+        let (li, pi): (u64, u64) = (999999, 999999)
+        for i in 0..by_lamp.len() { if by_lamp[i] > best { best = by_lamp[i]; li = i; pi = 999999; name = "the lamp `${if i < p.lamps.len() && !p.lamps[i].is_empty() { p.lamps[i].clone() } else { "${i + 1}" }}`" } }
+        for i in 0..by_prop.len() { if by_prop[i] > best { best = by_prop[i]; pi = i; li = 999999; name = p.props[i].clone() } }
+        if li < by_lamp.len() { by_lamp[li] = 0 }
+        if pi < by_prop.len() { by_prop[pi] = 0 }
+        if !name.is_empty() { at.push("$name (${percent(best.to_f64() / all)})") }
+    }
+    let state = "outside"
+    for t in seen.report.things { if t.number == p.player { state = t.state.clone() } }
+    let part = mine.to_f64() / all
+    let apart = if me > ground { me - ground } else { ground - me }
+    let figure = if mine == 0 { "THE PLAYER IS NOT SEEN ($state)" } else if apart < 5.0 { "the player is $state and HARD TO MAKE OUT: ${one(me)} bright on ${one(ground)}" } else { "the player is $state, ${one(me)} bright on ${one(ground)}, ${percent(part)} of the picture" }
+    let light = if mean < 14.0 { "VERY DARK: ${one(mean)} of 255 in the mean" } else if mean > 150.0 { "very bright: ${one(mean)} of 255 in the mean" } else { "${one(mean)} of 255 bright in the mean" }
+    let words: Vec<str> = []
+    if p.words {
+        if p.say.prompt is .Some(x) { words.push("${stage.key_word(x.key, .Keys)}: ${x.does}") }
+        if p.say.left > 0 { words.push(p.say.line.clone()) }
+    }
+    daemon.LitFacts {
+        says: "$light, ${percent(b)} as good as black, ${percent(w)} burnt out${if at.is_empty() { "" } else { " (${at[0]})" }}; $figure"
+        mean: one(mean), black: three(b), burnt: three(w), burnt_at: at, player: state, player_part: three(part), player_bright: one(me), player_ground: one(ground), asks: seen.asks.clone(), words, cuts: [], full: ""
+    }
+}
+
+/// The picture made smaller, each dot the mean of those it stands for.
+pub fn smaller(rgba: [u8], size: gfx.Size, to: gfx.Size) -> Vec<u8> {
+    if to == size { return rgba.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(to.dots() * 4)
+    let (w, h) = (size.width.to_u64(), size.height.to_u64())
+    for y in 0..to.height.to_u64() {
+        let (y0, y1) = (y * h / to.height.to_u64(), std.num.max((y + 1) * h / to.height.to_u64(), y * h / to.height.to_u64() + 1))
+        for x in 0..to.width.to_u64() {
+            let (x0, x1) = (x * w / to.width.to_u64(), std.num.max((x + 1) * w / to.width.to_u64(), x * w / to.width.to_u64() + 1))
+            let sum: [u64; 3] = [0; 3]
+            for b in y0..y1 { for a in x0..x1 { let at = (b * w + a) * 4; for c in 0..3u64 { sum[c] += rgba[at + c].to_u64() } } }
+            let n = (y1 - y0) * (x1 - x0)
+            for c in 0..3u64 { out.push(((sum[c] + n / 2) / n).to_u8()) }
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// A part of the picture, dot for dot.
+pub fn cut_out(rgba: [u8], size: gfx.Size, left: u32, top: u32, width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    for y in top..top + height { for x in left..left + width { let at = (y.to_u64() * size.width.to_u64() + x.to_u64()) * 4; for c in 0..4u64 { out.push(rgba[at + c]) } } }
+    out
+}
+
+/// How large a cut is at most and at least, in dots of the full picture.
+priv const CUT_MOST: (u32, u32) = (720, 540)
+priv const CUT_LEAST: (u32, u32) = (320, 240)
+
+/// Where a cut lies: round what is asked for, by a thing's name, a lamp's, or `X,Y`, a place in the picture in parts of its width and height.
+priv fn cut_at(of: str, level: str, p: daemon.LitSight, seen: daemon.LitSeen) -> (u32, u32, u32, u32) fails { cmd.Refusal } {
+    let (w, h) = (seen.size.width.to_f32(), seen.size.height.to_f32())
+    let (x, y, wide, high): (f32, f32, f32, f32) = (-1.0, -1.0, 0.0, 0.0)
+    let k = w / seen.report.width.to_f32()
+    if flat_place(of) is .Some(q) { if q.0 >= 0.0 && q.0 <= 1.0 && q.1 >= 0.0 && q.1 <= 1.0 { x = q.0 * w; y = q.1 * h } } else {
+        let name = if of.contains("/") { of.clone() } else { "$level/$of" }
+        for t in seen.report.things { if t.name == name && t.dots > 0 { x = (t.left + t.right).to_f32() * 0.5 * k; y = (t.top + t.bottom).to_f32() * 0.5 * k; wide = (t.right - t.left).to_f32() * k * 1.25; high = (t.bottom - t.top).to_f32() * k * 1.25 } }
+        if x < 0.0 { for i in 0..p.lamps.len() { if p.lamps[i] == of && p.small.camera.project(seen.size, p.lamp_places[i]) is .Some(s) && s.is_on(seen.size) { x = s.x; y = s.y } } }
+    }
+    if x < 0.0 { fail not(.BadView, "`$of` is not on this picture: a cut is asked for by a thing or a lamp that is seen, or by a place in the picture as X,Y from 0,0 (the upper left corner) to 1,1", "look with no cut, whose answer lists what is seen") }
+    let width = std.num.min(std.num.clamp(wide.to_u32(), CUT_LEAST.0, CUT_MOST.0), seen.size.width)
+    let height = std.num.min(std.num.clamp(high.to_u32(), CUT_LEAST.1, CUT_MOST.1), seen.size.height)
+    let left = std.f32.clamp(x - width.to_f32() * 0.5, 0.0, w - width.to_f32()).to_u32()
+    let top = std.f32.clamp(y - height.to_f32() * 0.5, 0.0, h - height.to_f32()).to_u32()
+    (left, top, width, height)
+}
+
+/// What is asked too much, a line each, for a page.
+priv fn asked_in_lines(asks: Vec<str>) -> str { let out = ""; for a in asks { out.push("TOO MUCH: $a\n") }; out }

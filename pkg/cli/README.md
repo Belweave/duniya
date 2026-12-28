@@ -77,6 +77,10 @@ only package that provides the host, and besides tests `main` is the only place 
 | `status` | what runs for this project and why; starts nothing | by the daemon if one runs, else here |
 | `session-new NAME`, `session-list`, `session-drop NAME` | the named sessions; a name that does not fit its grammar is refused with `bad_text` | by the daemon (`session-list` starts none) |
 | `load`, `list`, `show`, `move`, `push`, `step`, `rewind`, `look`, `swap`, `tape-save`, `tape-run`, `probe`, `measure` | a session's world; each is described in `pkg/daemon/README.md` | by the daemon (`list` and `show` start one too: a session kept by an earlier daemon wakes on first use) |
+| `new FOLDER [--git]` | a folder with a small game of one's own, from [`pkg/kit/starter`](../kit/README.md); it writes over nothing | here |
+| `play [--quiet] [--unseen FILE]` | that game in a window, a process of its own that takes edits; or the same loop with no window and no sound | here |
+| `film [FILE] [--ticks N]`, `listen [--ticks N]` | the last ticks of a game's own place once more, as an .mp4 and as what they sound like | by the daemon |
+| `app [--tape FILE]` | the game as an `.app` ([`pkg/ship`](../ship/README.md)), tried in an empty home | here |
 | `run FILE [--rollback] [--outside]` | a file of command lines in one session, all of them or none | by the daemon |
 | `count [--by N]` | TEST BOX: a counter in the session, to show sessions are separate | by the daemon |
 | `lint` | the program held against its own rules | here |

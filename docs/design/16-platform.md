@@ -11,6 +11,8 @@ Engine code is Blood. Below it, in order of preference:
 Nothing else is linked into what ships. At build time, Baku, Bloodshot, Blood itself and the OS
 vendor's shader tools may run as separate programs (D-123).
 
+On a page the browser stands where the operating system does, and the only way to it is JavaScript: bgpu's file and one of ours (section 11).
+
 Each package that uses FFI is small, named for what it reaches, and holds no engine logic. Only
 those packages may `provide { std.Unsafe }`.
 
@@ -24,6 +26,7 @@ used every day; Vulkan has only drawn in software, on Linux; Direct3D 12 has not
 | macOS | Metal |
 | Linux | Vulkan |
 | Windows | Direct3D 12 |
+| A browser | WebGPU, through bgpu's own JavaScript |
 
 What we rely on, and how sure we are (bgpu v0.1.3, December 2026; "measured" is on a MacBook Air M3):
 
@@ -48,7 +51,7 @@ behind our own `Gpu` service so a second implementation remains possible.
 ## 3. The Metal side door
 
 A small part of `pkg/gfx`, in pure Blood, for what a wgpu-shaped API does not offer. Of the table below only
-MetalFX's temporal upscaling is built; game controllers are read in `pkg/host`. It reuses
+MetalFX's temporal upscaling is built (everywhere else our own upscale over time does it, `pkg/gfx/src/upscale.blood`, D-164); game controllers are read in `pkg/host`. It reuses
 bgpu's generated Metal bindings and bgpu's interop functions to wrap raw Metal objects as bgpu ones.
 
 | Feature | Why we want it |
@@ -72,7 +75,7 @@ Rules for the door:
 - Window, keyboard and mouse: `bgpu-window`. As built, `pkg/host` holds a copy of that package
   with one line changed, because Blood 0.0.24 refuses the vendored one ([bgpu#8](https://github.com/Joseluk/bgpu/issues/8));
   `pkg/host/src/bgpu_window/COPIED.md` says how to drop the copy.
-- Controllers: Apple's GameController framework on macOS. Nothing on Linux and Windows.
+- Controllers: Apple's GameController framework on macOS, the browser's own on a page. Nothing on Linux and Windows.
 - Input is sampled into the tape once per tick. Raw look deltas are also given to presentation for late latching.
 
 ## 5. Sound device
@@ -99,6 +102,7 @@ game runs and the machine is warm, and what happens when headphones are plugged 
 | macOS | CoreAudio's default output unit, found at run time | Built |
 | Linux | PipeWire, with ALSA as the fallback | Not built. `Speakers.System` fails with words, and a game goes on without sound |
 | Windows | WASAPI | Not built |
+| A browser | An `AudioContext` with a worklet that takes blocks of samples, begun by the first click | Not built: a page is silent |
 
 **`Speakers.IfAny`** is what a game asks for: the machine's sound if it can be had, and nothing if not, with the reason in words, for a game goes on without it. It can
 also open the device and give it zeros whatever is played, which is how the grey room was tried on a machine that has to stay silent: in 25
@@ -150,6 +154,7 @@ that keep the bits equal are in [chapter 12, section 1](12-simulation-and-script
 
 - **macOS on Apple silicon**: everything there is.
 - **x86-64 Linux**: the simulation, the daemon, the MCP server, and pictures drawn off screen. No window.
+- **A browser**: the grey room, played (section 11). Run in one kind of browser only, on the M3.
 - **Windows**: nothing yet.
 
 ## 10. A game that stands alone (`ship`)
@@ -173,3 +178,22 @@ weak places are in [its README](../../pkg/ship/README.md).
   ends of other systems, about a quarter of its code, which bgpu links because it picks one while the program runs; and the shader compiler, which prepared shaders would let stay out.
 - **Not here:** prepared shaders (D-110), a signature that names its maker and Apple's notarisation,
   Windows and Linux.
+
+## 11. A game in a browser (`page`)
+
+Built as `pkg/page` (D-164), with the grey room as its first user; its rules, its weak places and which browsers can are in
+[its README](../../pkg/page/README.md).
+
+- **The same program.** What a game, its loop, its simulation and its renderers are made of is not changed for a page. Below them lie other layers:
+  files in memory that were fetched, the page's clock, its console, and a canvas where `host` has a window. The game half is linked in, as in an app.
+- **The same result.** The six tapes of the grey room, 5,804 ticks, end in the page with the native hashes, tick for tick, also those of the figure. So
+  WebAssembly is a third kind of machine that gives the same bits. A session played in the page plays natively, too.
+- **The same picture**, nearly. At 1920×1200 the page's deferred frame and the native one with the same upscale differ in 0.5 of 100 dots, nearly all by one
+  of 255; 885 dots of 2.3 million by more than two at the worst of the two ticks that were compared.
+- **JavaScript** is two files: bgpu's, and 173 lines of ours. The browser is told to refuse every other server.
+- **A wait gives the turn back.** In a browser nothing can wait for the graphics chip and keep the turn. JSPI lets the program stand still meanwhile. A canvas's
+  texture is gone after any wait, so a frame waits first and takes the texture last. This was the one fault of the port that a picture showed.
+- **An error of the chip comes late**, some frames after what was wrong, and not to who asked. The page counts them, and the program looks at the count each frame.
+- **bgpu 0.1.3 lets go of no frame that was shown** on a page, so each left a small object behind; `page.js` lets go of it when the next one comes.
+- **Our own upscale** is what a page, and later Linux, has for MetalFX: one pass, history over time. [`gfx`](../../pkg/gfx/README.md) has its numbers.
+- **Not here**: sound, touch, phones, saving. A page was never seen by a person in a window: all of this was run with none.

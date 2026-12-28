@@ -1,0 +1,269 @@
+# Recipes: from the yard to a street at night
+
+Each is a few lines for a game that `duniya new` made, and says where each block goes. A test of the engine puts all of them into a new yard and draws
+them, so they build as they stand. Then `./duniya swap`, `./duniya look --view ..`, and **open the picture**: change one number, look again.
+
+A whole corner of a street, stall and all, is `pkg/kit/tools/corner/` in the engine's folder: 145 lines of the same words, to read or to begin from.
+
+Three rules make most of a scene:
+
+- **What glows lights nothing.** `glow`, a sign, a window, a tube are seen; the light on the wall beside them is a lamp's. Give both the same name (the
+  last argument of `kit.sign`, `kit.lantern`, `kit.tube`, or `.with("name")` on any piece) and they flicker, dim and swing together.
+- **Few lights, far apart in colour**: one warm and near, one cold and far, and wet ground (`wet: 0.8` and up) to show each twice.
+- **A light can be too bright.** `look` says what is burnt out. A `glow` of 0.5 to 2 has a colour, at 4 it is pale and at 20 white. The glare (`bloom`) starts at `bloom_from`.
+
+The words: `kit.Look` in `light.blood` is the air and the camera, and has every number with what it does. `./duniya words` lists all that the kit
+has, and `./duniya words awning` says one in full, with every field and its unit.
+
+## A lantern that sways
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.cable(kit.at(-7.0, 4.1, 2.6), kit.at(7.0, 4.1, 2.6), 0.5, 0.012, kit.PAINTED.tinted(kit.rgb(0.02, 0.02, 0.02)))
+```
+
+`level.blood`, above `kit.Level {`:
+
+```blood
+    kit.add(mut all, kit.lantern(kit.at(0.0, 3.0, 2.6), 0.24, 0.42, kit.rgb(1.8, 0.28, 0.10), "red"))
+```
+
+`light.blood`, into `lamps`:
+
+```blood
+        kit.Lamp { name: "red", at: kit.at(0.0, 3.0, 2.6), colour: kit.rgb(13.0, 3.2, 1.4), reach: 9.0, flicker: 0.15, glass: 0.0, wire: 0.6, sway: 6.0 }
+```
+
+The lamp and the lantern have one place and one name. `wire` is what it hangs on, drawn up from the lamp; `sway` is in degrees. A lamp with no `to` shines to
+all sides and throws no shadow. `step 20`, look, `step 20`, look: it has moved.
+
+```sh
+./duniya look --view from:-2.6,1.6,-1.2:at:0,2.4,2.6
+```
+
+## A lit sign with a puddle under it
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.slab(kit.at(-7.0, -0.1, -0.4), kit.at(-2.4, 0.004, 3.8), kit.Stuff { wet: 1.0, ..kit.ASPHALT })
+```
+
+`level.blood`, above `kit.Level {`:
+
+```blood
+    kit.add(mut all, kit.sign(kit.at(-6.93, 2.2, 1.6), 1.9, 0.7, 90.0, "OPEN\nALL NIGHT", kit.rgb(1.7, 0.16, 0.08), kit.rgb(0.05, 0.02, 0.03), "sign"))
+```
+
+`light.blood`, into `lamps`:
+
+```blood
+        kit.Lamp { name: "sign", at: kit.at(-6.5, 1.5, 1.6), colour: kit.rgb(9.0, 2.0, 1.2), reach: 7.0, glass: 0.0 }
+```
+
+`90.0` is where it looks: along +x, for it hangs on the west wall. `\n` ends a line. For a lit board with dark letters swap the two colours. Water lies where
+the ground is low; asphalt has more hollows than tiles, and `puddles` is how large they are. A mirror is seen from low and far, not from above.
+
+```sh
+./duniya look --view from:-1.6,1.0,0.6:at:-6.9,0.3,1.6
+```
+
+## A steaming pot
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.box(kit.at(4.9, 0.79, -2.3), kit.at(1.3, 0.06, 0.7), kit.WOOD).rounded(0.008)
+        kit.box(kit.at(4.9, 0.38, -2.3), kit.at(1.1, 0.76, 0.5), kit.PLANKS)
+        kit.pot(kit.at(4.75, 0.82, -2.3), 0.17, 0.2, kit.STEEL)
+        kit.bowl(kit.at(5.25, 0.82, -2.45), 0.09, kit.Stuff { colour: kit.rgb(0.5, 0.1, 0.06), rough: 0.25 })
+        kit.bowl(kit.at(5.32, 0.82, -2.18), 0.09, kit.Stuff { colour: kit.rgb(0.5, 0.1, 0.06), rough: 0.25 })
+```
+
+`light.blood`, into `lamps`:
+
+```blood
+        kit.Lamp { name: "bulb", at: kit.at(4.9, 2.05, -2.3), to: .Some(kit.at(4.9, 0.8, -2.3)), colour: kit.rgb(11.0, 6.4, 2.8), wide: 130.0, soft: 0.7, reach: 7.0, glass: 0.045, wire: 0.6, sway: 1.5 }
+```
+
+`light.blood`, into `effects`:
+
+```blood
+        kit.steam(kit.at(4.75, 1.0, -2.3), 0.22).much(0.5)
+```
+
+Steam is white by what lights it: put a lamp over it or behind it. `kit.lathe` turns any round thing from (radius, height) after (radius, height).
+
+```sh
+./duniya look --view from:3.5,1.5,-1.4:at:5.0,1.05,-2.4
+```
+
+## An awning in the rain
+
+`level.blood`, above `kit.Level {`:
+
+```blood
+    kit.add(mut all, kit.awning(kit.at(-3.0, 2.75, -8.0), 3.0, 1.4, 0.55, 0.0, kit.rgb(0.55, 0.05, 0.04), kit.rgb(0.75, 0.70, 0.58)))
+    kit.add(mut all, kit.window(kit.at(-3.0, 1.55, -8.0), 1.8, 1.0, 0.0, kit.rgb(2.2, 1.2, 0.5), kit.PAINTED.tinted(kit.rgb(0.03, 0.10, 0.09)), ""))
+```
+
+`light.blood`, into `lamps`:
+
+```blood
+        kit.Lamp { name: "under-awning", at: kit.at(-3.0, 2.2, -7.3), colour: kit.rgb(7.0, 3.8, 1.6), reach: 6.0, glass: 0.0 }
+```
+
+The cloth glows because a lamp hangs under it and cloth is `thin: 0.3`. How hard it rains is `rain` in `NIGHT`, 0 to 1.
+
+```sh
+./duniya look --view from:-0.6,1.6,-3.9:at:-3.0,1.8,-8.0
+```
+
+## A flickering tube
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.tube([kit.at(2.2, 2.9, -7.94), kit.at(2.2, 3.2, -7.94), kit.at(3.0, 3.2, -7.94), kit.at(3.0, 2.3, -7.94), kit.at(3.3, 2.3, -7.94), kit.at(2.6, 1.75, -7.94), kit.at(1.9, 2.3, -7.94), kit.at(2.2, 2.3, -7.94), kit.at(2.2, 2.9, -7.94)], 0.014, kit.rgb(0.25, 2.2, 1.9), "tube")
+```
+
+`light.blood`, into `lamps`:
+
+```blood
+        kit.Lamp { name: "tube", at: kit.at(2.6, 2.5, -7.4), colour: kit.rgb(1.4, 7.0, 6.2), reach: 6.0, flicker: 0.85, glass: 0.0 }
+```
+
+`flicker` 0.1 is a steady old tube, 0.85 one that is about to go. `step 6` between two looks to see it.
+
+```sh
+./duniya look --view from:1.6,1.6,-4.4:at:2.6,2.3,-8.0
+```
+
+## Dust in a cone of light
+
+`light.blood`, into `lamps`:
+
+```blood
+        kit.Lamp { name: "beam", at: kit.at(-1.6, 4.4, 15.4), to: .Some(kit.at(0.5, 0.0, 13.6)), colour: kit.rgb(120.0, 104.0, 78.0), wide: 30.0, soft: 0.25, reach: 14.0, glass: 0.0 }
+```
+
+`light.blood`, into `effects`:
+
+```blood
+        kit.dust(kit.at(-2.0, 0.1, 12.0), kit.at(2.0, 4.2, 16.4))
+```
+
+A beam is seen by `air` in `NIGHT`: 0.012 is a clear night, 0.03 a smoky room. A narrow cone with a hard edge (`soft: 0.25`) reads best.
+
+```sh
+./duniya look --view from:0.9,1.5,9.4:at:-0.4,2.0,15.0
+```
+
+## A lamp post, and a fire in a drum
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.lathe(kit.at(-4.6, 0.0, 4.4), [(0.0, 0.0), (0.27, 0.0), (0.28, 0.75), (0.25, 0.75), (0.24, 0.45), (0.0, 0.45)], kit.IRON)
+```
+
+`level.blood`, above `kit.Level {`:
+
+```blood
+    kit.add(mut all, kit.post(kit.at(5.6, 0.0, 3.0), 3.3, 0.8, 270.0, kit.PAINTED.tinted(kit.rgb(0.04, 0.09, 0.08))))
+```
+
+`light.blood`, into `lamps`:
+
+```blood
+        kit.Lamp { name: "post", at: kit.post_lamp(kit.at(5.6, 0.0, 3.0), 3.3, 0.8, 270.0), to: .Some(kit.at(4.6, 0.0, 3.0)), colour: kit.rgb(34.0, 25.0, 13.0), wide: 120.0, soft: 0.7, reach: 10.0, glass: 0.07 }
+```
+
+`light.blood`, into `effects`:
+
+```blood
+        kit.fire(kit.at(-4.6, 0.5, 4.4), 0.34)
+```
+
+A fire brings its own light. It, smoke and sparks can stand anywhere; nothing takes fire by them.
+
+```sh
+./duniya look --view from:0.4,1.8,-6.6:at:0.4,1.3,4.4
+```
+
+## A power cut, and a gate that throws up dust
+
+`light.blood`, into `effects`:
+
+```blood
+        kit.puff(kit.at(0.0, 0.1, 6.0), 2.2).named("gate-dust").waits()
+```
+
+`light.blood`, into `changes`:
+
+```blood
+        kit.Change { name: "dark", look: kit.Look { lamps: 0.0, exposure: 2.2, ..NIGHT } }
+        // The sky turns grey by itself, five minutes from the start and over two.
+        kit.Change { look: kit.Look { above: kit.rgb(0.20, 0.23, 0.30), below: kit.rgb(0.07, 0.07, 0.07), sky: kit.rgb(0.16, 0.19, 0.26), rain: 0.0, mist: 0.06, exposure: 1.1, ..NIGHT }, from: 300.0, over: 120.0 }
+```
+
+`game.blood`, into `State`:
+
+```blood
+    cut: f32 = 0.0,
+    dusty: f32 = 0.0,
+```
+
+`game.blood`, at the end of `happens`:
+
+```blood
+    let moves = g.gate > 0.0 && g.gate < 1.0
+    // As long as the gate moves there is dust, and it takes two seconds to settle.
+    kit.fade(mut g.dusty, moves, 0.3, 2.0)
+    g.say.dims(LIGHT, "gate-dust", g.dusty)
+    // The light goes in the moment the gate begins to open, and comes back when it is up.
+    kit.fade(mut g.cut, moves, 0.05, 0.6)
+    g.say.dims(LIGHT, "dark", g.cut)
+```
+
+`g.say.dims(LIGHT, NAME, 0 to 1)` reaches a lamp, an effect that has a name and a change, all three. Say it in every tick: what nobody speaks of is as the
+light file has it.
+
+```sh
+./duniya step 420 --to 0,4.6
+./duniya step 60 --use-it
+./duniya look
+./duniya step 260
+./duniya look
+```
+
+## A picture and a shape of your own
+
+`level.blood`, into `let all`:
+
+```blood
+        // A poster: its colour by its place, 0 to 1 from the left and from the top. `true` instead of `false` and it gives light.
+        kit.face(kit.at(-5.0, 1.7, 5.98), 0.8, 1.1, kit.PAPER).turned(kit.at(0.0, 180.0, 0.0)).shows(kit.painted(96, 128, false, { x, y => if (x - 0.5) * (x - 0.5) + (y - 0.4) * (y - 0.4) < 0.06 { kit.rgb(0.62, 0.08, 0.05) } else { kit.rgb(0.55, 0.48, 0.34).scale(0.5 + 0.5 * y) } }))
+        // A roof tile leaning at the wall: points, and three corners a triangle, counter-clockwise from outside.
+        kit.mesh(kit.at(-3.4, 0.0, 5.6), kit.Mesh { points: [kit.at(-0.3, 0.0, 0.0), kit.at(0.3, 0.0, 0.0), kit.at(0.0, 0.9, 0.3), kit.at(0.0, 0.0, 0.4)], corners: [0, 2, 1, 0, 3, 2, 3, 1, 2, 0, 1, 3] }, kit.STONE)
+```
+
+A thing that you place a hundred times costs its shape once. What one bumps into: a box, a ball, a pillar and a turned thing always, a pipe from 3 cm on, your
+own mesh as it is; cloth, cables, faces and whatever is `.air()` never.
+
+```sh
+./duniya look --view from:-3.6,1.6,2.6:at:-4.2,1.2,6.0
+```
+
+## A model from a file
+
+Not in this version: every shape here is made in code. See the engine's `docs/status.md`.
+
+## When it is too much
+
+`look` says `TOO MUCH`, with what to do: more than six cones that want shadows in one view, too many triangles, too much rain. A level holds 800 pieces, 64
+lamps, 24 effects and 32 pictures (a pattern counts two, a sign or a window one); more is refused by name. `quality` in `LIGHT` goes from 3 to 0 for a slower machine.
+
+`film` says what a frame takes: `./duniya film out/look.mp4 --ticks 120` and read `cost`. A frame at 60 a second has 13.5 ms; the corner takes 9.7 on an
+Apple M3. Other work on the machine makes it more.

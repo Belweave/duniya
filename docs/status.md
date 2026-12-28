@@ -3,6 +3,8 @@
 Duniya is early pre-alpha. This page has what can be run, each with the command that shows it, and what is not built. Run the
 commands from the repository's root, after [setting up](../skills/duniya/references/setup.md).
 
+**The shortest way in:** `bin/duniya new ../my-game`, and that folder's `AGENTS.md`.
+
 Two kinds of machine have run it: a MacBook Air M3 with macOS 27, and an Intel laptop (Haswell) with x86-64 Linux, which draws with a
 software renderer. Numbers are of the MacBook unless they say otherwise, and it was seldom quiet.
 
@@ -17,7 +19,7 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 | 2, 4 and 8 players over a pretend line of 200 ms that loses a fifth of all messages: every world ends as the one that had the true inputs from the start. What differs first is named (Apple M4) | `NET_FULL=1 blood test --release pkg/net -k "over a bad line" --show-output`, [its page](../pkg/net/README.md) |
 | The same through the program itself: a tape recorded by commands, with 11 edits in it, replayed by two daemons | `pkg/cli/tools/same.sh` |
 | Load, step, look at, change, save, rewind and replay a world from a command line, each session a world of its own | [the drive](drive.md), or `pkg/cli/tools/drive.sh` |
-| The same commands for an agent, over MCP: 14 tools, and `call` for the rest. Tried with Claude Code and with a plain client | `duniya mcp`, with [the skill](../skills/duniya/SKILL.md) |
+| The same commands for an agent, over MCP: 15 tools, and `call` for the rest. Tried with Claude Code and with a plain client | `duniya mcp`, with [the skill](../skills/duniya/SKILL.md) |
 | Every answer is a receipt: what changed, what proves it, what was not checked. An answer says what the game did apart from what physics did | `pkg/cli/tools/who-moved.sh` |
 | One definition a command. The help, the guide and the MCP schema are made from it | `duniya lint`, `pkg/cli/tools/one.sh` |
 | An agent's own eyes: a picture, and a report counted from its dots of what is seen, hidden, and behind what | `duniya look`, `pkg/sense/tools/try.sh` |
@@ -33,7 +35,18 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 | Walkers with steps, slopes, moving ground and water; water that rises and falls; contacts and sensors told as events | `blood test pkg/sim pkg/phys` |
 | A mesh of where a walker can stand, with ways, rays and steering; and one hunter that sees or hears a player, goes after them, searches, gives up and goes home. It hunts in a test of the grey gym only: the room to walk in has nobody in it yet, and nobody has met it with a pad in the hand. Run on an Apple M4 only | `blood test pkg/nav pkg/mind`, `pkg/mind/tools/picture.py OUT.png` |
 
-**A room to walk in** (macOS)
+**A game of your own**
+
+| What | Shown by |
+|---|---|
+| One command makes a folder with a small game that runs at once: a yard at night, somebody who walks in it by the engine's own mover, camera and figure, lamps and a lit window, rain, steam, a gate, a prompt, a line of words, steps that are heard, a pause menu. Its level, light and rules are three short files. It needs no clips of anybody's motion: the engine makes a figure that walks and runs by rule (Apple M4) | `duniya new ../my-game`; all of it, as a stranger would do it: `pkg/kit/tools/try.sh` |
+| `look` gives what the player sees, lit, small, with full-size cuts of the places asked for, and says how dark it is, what is burnt out and whether the player can be made out (macOS; elsewhere it says that it is not lit). From a changed lamp to a written picture took 0.9 s with the daemon warm, of it 0.5 the compiler and 0.3 the picture, and 2.5 s with no daemon, no image and an empty cache of the compiler (Apple M4, quiet; the program `duniya` itself was built) | `duniya look --cut gate` |
+| A changed level cannot be put into a running world, and `swap` says so: the place is begun anew with the player where they stood, and the tape of the old one is kept | `duniya swap` |
+| The game in a window that takes edits while one plays, and the same loop with no window and no sound. The window was never opened by hand | `duniya play`, `duniya play --unseen FILE` |
+| A short silent film of the last ticks, with `ffmpeg`; and what they sound like, by numbers and a picture | `duniya film`, `duniya listen` |
+| The game as an app of 9.4 MB in about half a minute, which draws its first picture in an empty home and plays a tape to the same hash. Its window was never opened by hand, and it is not signed for other Macs | `duniya app --tape FILE` |
+
+**The engine's test room to walk in** (macOS)
 
 | What | Shown by |
 |---|---|
@@ -43,6 +56,7 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 | A figure that walks by motion matching over open motion data, its feet held to the ground: a walk at a person's pace, a run, a turn right about that plants a foot, and a head that turns to what is looked at | `pkg/walk/tools/clips.sh` once, then `walk.sh` |
 | One grey scene that takes the picture and the figure from the player and gives them back with no cut. Whoever skips it has the world of whoever watched, held by hashes on both machines. Nobody has yet judged it with a pad in the hand | `pkg/walk/tools/scene.sh`, after `clips.sh` |
 | The room as an app that needs no Duniya: 9.9 MB, 5.2 as a zip. It plays tapes with no window to the same hashes. Its window was never opened by hand. Command-Q and the Dock's Quit are tested without a window only, and it is not signed for other Macs | `pkg/walk/tools/ship.sh` |
+| The room in a browser: a folder for any plain web server, 6.2 MB, 3.0 gzipped. It plays tapes to the native hashes, and keys, mouse and a pad were tried with made-up events. Run in Brave with no window only; Safari and Firefox were not tried. No sound | `pkg/walk/tools/page.sh`; `page.sh --look` to play it |
 
 **Things that somebody brings**
 
@@ -55,8 +69,12 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 
 | What | Shown by |
 |---|---|
+| A new game can be as rich as the stall, in plain values: 16 stuffs that are painted by rule, turned, bent and hanging shapes, signs with words, windows, lanterns that sway with their lamps, awnings, smoke, steam, fire, sparks, dust, rain, a grade, a glare, and looks that turn into one another. The corner of a street, 145 lines of the words that a new game's folder names, takes 9.6 ms a frame and 10.2 for the 99th of 100 (Apple M3, quiet, 1920×1200 from 1280×800). Rain and snow stop at what is large, still and overhead, 48 pieces at most; they fall through what moves. No model can be brought in | `pkg/kit/tools/corner.py`; nine recipes, `pkg/kit/tools/recipes.py`; `duniya words` |
+| A game of one's own as a page for a browser, by one command: 5.4 MB, 2.1 gzipped, from any folder of any web server. It plays a tape to the hash of the Mac, and its picture of the same tick is 1.9 of 255 apart in the mean. At 1920×1200 it kept the browser's 60 frames a second; with no rate one followed the other after 8.0 ms, 9.4 for the 99th of 100 (Chrome 159 with no window, Apple M3). Safari and Firefox were not tried. No sound, no touch | `duniya page`; `pkg/kit/tools/corner.py --page --times` |
 | A small renderer that draws the same scene to the same bytes, with a depth and an id for every dot | `pkg/gfx/tools/look.sh` |
-| A deferred frame: many lamps, shadowed spots, fog, a wet mirror, rain, glass, contact shade, soft shadows, occlusion, and MetalFX's upscale. 9.72 ms a frame of its 13.5 on a quiet machine, over a short run. The grey room's window uses it | `pkg/gfx/tools/frame.sh` |
+| A deferred frame: many lamps, shadowed spots, fog, a wet mirror that holds still, rain, glass, contact shade, soft shadows, occlusion, bloom, a grade, signs lit by a picture, light through cloth, and MetalFX's upscale, or our own where there is no Metal. 10.24 ms a frame of its 13.5 on a quiet machine, over a short run. The grey room's window uses it | `pkg/gfx/tools/frame.sh` |
+| Shapes, surfaces and effects by rule, with no artist: brick to cloth, and fire, smoke, steam, sparks, dust, snow, fireflies, mist, rain. Looked at in stills and on a Mac only | `pkg/scenery/tools/page.sh`, [its page](../pkg/scenery/README.md) |
+| A rich little scene at 60 frames a second: the ramen stall, 1920×1200 from 1280×800, 10.27 ms for the 99th of 100 frames, over ten seconds and with no window. Quality in four fixed steps | `tools/quiet.sh run out/ramen pace`, [its page](../examples/ramen/README.md) |
 | Subtitles timed by the tick, a prompt and a pause menu, in Latin, Greek and Cyrillic letters, and a judge that finds what a player could not read. Both renderers draw them, and the grey room uses them. Looked at off screen on an Apple M4; nobody has yet seen them in a window | `blood test pkg/text pkg/gfx`, `pkg/walk/tools/walk.sh --script FILE --shots T,T --menu 0` |
 
 **Sound**
@@ -74,16 +92,16 @@ Nobody has listened to any of it. The Mac's output was opened by the room with z
 
 ## What does not
 
-- **There is no playable game**, and no finished picture. The rooms are grey test boxes.
-- **No recorded sound, no music, no speech.** The grey room's few sounds are stand-ins made by rule. Nothing is streamed, and no enemy hears. Sound comes out on macOS only.
+- **There is no finished game.** What `duniya new` makes is a beginning, and its walker is made of capsules.
+- **No recorded sound, no music, no speech.** The few sounds are stand-ins made by rule, and nobody has listened to them. Nothing is streamed, and no enemy hears. Sound comes out on macOS only.
 - **No story**, and no scene but the grey one: no acting, no faces, no cutscene editor. A script cannot yet do more than the game's own actions.
 - **No aiming, no cover, no other people** where you can meet them: the one hunter lives in a test.
 - **No faces, skin, hair or cloth.** The figure is one body in one set of clothes.
 - **No baked light, no sun in the deferred frame**, and no light that bounces.
-- **No assets of your own in a level.** Levels are functions in Blood. A GLB model can be read, judged and drawn by itself, and nothing puts it into a world. There is
+- **No assets of your own in a level.** Levels are plain values in a game's own code. A GLB model can be read, judged and drawn by itself, and nothing puts it into a world. There is
   no `bring` command, and no importer for FBX or single pictures. A WAV file can be read, by code.
-- **No saves** but tapes.
-- **No Windows and no console.** On Linux there is no window.
+- **No saves** but tapes, and one place in a game: there is no way from one level to another.
+- **No Windows and no console.** On Linux there is no window, no lit picture and no app: a game's rules, its tapes and a plain `look` are to work there, and the new game was not yet tried there.
 - **`--host`**, to drive a daemon on another machine, is refused.
 - **No multiplayer yet.** A world can have many players, and a session for 2 to 8 of them is proved over a pretend line. There is no transport, nobody can
   leave or join a match that runs, and nobody has played one. The commands steer the first player only.

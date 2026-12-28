@@ -1,0 +1,235 @@
+/// Tests of the glare and the grade (finish.blood), on a real chip and off screen.
+namespace gfx
+
+/// Nothing but one ball that shines, straight ahead, in the dark. `wide` is its width in dots of the output.
+fn one_light(b: Bench, sizes: Sizes, wide: f32, glow: f32) -> Frame {
+    let f = bare(b)
+    let camera = Camera { eye: v3(0.0, 0.0, 10.0), target: v3(0.0, 0.0, 0.0), near: 0.1, far: 60.0 }
+    f.camera = camera
+    f.camera_before = camera
+    f.ambient = dark()
+    f.lamps.clear()
+    f.sky = rgb(0.0, 0.0, 0.0)
+    f.materials = [Material { base: rgb(0.0, 0.0, 0.0), glow: rgb(glow, glow, glow) }]
+    let metres = wide * dot_in_metres(camera, sizes)
+    f.things = [Thing.still(b.ball, 0, Place { position: v3(0.0, 0.0, 0.0), scale: v3(metres / 2.0, metres / 2.0, metres / 2.0) })]
+    // After a cut the noise is the same in every picture.
+    f.cut = true
+    f
+}
+/// How wide a dot of the output is, ten metres before the camera.
+fn dot_in_metres(c: Camera, sizes: Sizes) -> f32 { 20.0 / (c.lens(sizes.output).scale_y * sizes.output.height.to_f32()) }
+
+fn shown_picture(f: Frame) -> Vec<u8> needs { Frames } fails { GpuError } {
+    let _ = Frames.draw(f)?
+    Frames.read(.Shown)?
+}
+
+/// The green of a dot of what is shown, counted from the first dot right of the middle and below it: -1 is as far off it as 0.
+fn green(shown: [u8], size: Size, x: i32, y: i32) -> i32 {
+    let (px, py) = ((size.width / 2).to_i32() + x, (size.height / 2).to_i32() + y)
+    shown[(py.to_u64() * size.width.to_u64() + px.to_u64()) * 4 + 1].to_i32()
+}
+
+/// The sum of all greens.
+fn greens(shown: [u8]) -> f32 {
+    let n: u64 = 0
+    for i in 0..shown.len() / 4 { n += shown[i * 4 + 1].to_u64() }
+    n.to_f32()
+}
+
+test "what shines has a glare round it that is less further off and alike on every side, and what a picture can show has none" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let f = one_light(b, sizes, 16.0, 8.0)
+        let without = shown_picture(f)?
+        assert green(without, sizes.output, 0, 0) == 255 && green(without, sizes.output, 14, 0) <= 1
+        f.bloom.strength = 0.6
+        let with = shown_picture(f)?
+        let last = 256
+        for r in [12i32, 20, 32, 56] {
+            let round = [green(with, sizes.output, r, 0), green(with, sizes.output, -1 - r, 0), green(with, sizes.output, 0, r), green(with, sizes.output, 0, -1 - r)]
+            for g in round {
+                if (g - round[0]).abs() > 3 + round[0] / 20 { std.test.fail_msg("$r dots off the glare is ${round.to_vec()} to the right, left, down and up") }
+                if g >= last || g < 2 { std.test.fail_msg("$r dots off the glare is $g and nearer it was $last") }
+            }
+            last = round[0]
+        }
+        // A quarter of what is asked for.
+        f.materials[0].glow = rgb(0.25, 0.25, 0.25)
+        let dim = shown_picture(f)?
+        f.bloom.strength = 0.0
+        let apart = greens(dim) - greens(shown_picture(f)?)
+        if apart > 255.0 { std.test.fail_msg("what is dim has a glare of $apart in all") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "the glare of a small light holds still while the light goes over the picture, and one very bright dot does not fill it" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(other(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = one_light(b, other(), 2.0, 30.0)
+        let step = dot_in_metres(f.camera, other())
+        // The middle of the light is the corner of four dots, and it goes on by whole dots: the light's own dots do not change.
+        f.bloom = Bloom { strength: 1.0, from: 1.0, wide: 0.5 }
+        let (least, most): (f32, f32) = (1000000000.0, 0.0)
+        for i in 0u32..9 {
+            f.things[0].now.position = v3(i.to_f32() * step, i.to_f32() * step, 0.0)
+            f.things[0].before = f.things[0].now
+            let sum = greens(shown_picture(f)?)
+            least = std.f32.min(least, sum)
+            most = std.f32.max(most, sum)
+        }
+        // A hundred times the light.
+        f.materials[0].glow = rgb(3000.0, 3000.0, 3000.0)
+        let bright = greens(shown_picture(f)?)
+        if bright > most * 1.5 { std.test.fail_msg("a dot of a hundred times the light has a glare of $bright, and before it was $most") }
+        if least < 20000.0 || most > least * 1.06 { std.test.fail_msg("as the light goes on dot by dot its glare is from $least to $most") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// What a grade makes of light, reckoned here: `q` is how far from the middle, as parts of the picture's width and height.
+fn graded_by_hand(g: Grade, light: [f32; 3], q: [f32; 2]) -> [f32; 3] {
+    let far = 1.0 + 2.0 * g.vignette * (q[0] * q[0] + q[1] * q[1])
+    let c = [light[0] / far / far, light[1] / far / far, light[2] / far / far]
+    let bright = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    let high = bright / (0.18 + bright)
+    let (s, l) = ([g.shadows.r, g.shadows.g, g.shadows.b], [g.lights.r, g.lights.g, g.lights.b])
+    for i in 0u64..3 { c[i] = c[i] * (s[i] * (1.0 - high) + l[i] * high) }
+    let grey = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0u64..3 {
+        let x = 0.18 * std.f32.pow(std.f32.max(grey + (c[i] - grey) * g.saturation, 0.0) / 0.18, g.contrast)
+        let bent = std.f32.clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0)
+        out[i] = 255.0 * if bent <= 0.0031308 { bent * 12.92 } else { 1.055 * std.f32.pow(bent, 1.0 / 2.4) - 0.055 }
+    }
+    out
+}
+
+test "contrast, colour, the two tints and the corners' dark are what they are by hand, in the middle and at a corner" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let f = one_light(b, sizes, 4000.0, 0.0)
+        f.things = [Thing.still(b.box, 0, Place { position: v3(0.0, 0.0, -5.0), scale: v3(40.0, 40.0, 1.0) })]
+        let grades = [
+            Grade { contrast: 1.4 }, Grade { saturation: 0.0 }, Grade { saturation: 1.5 }, Grade { shadows: rgb(0.7, 0.9, 1.3) }, Grade { lights: rgb(1.2, 1.0, 0.7) }, Grade { vignette: 0.8 }
+            Grade { contrast: 0.8, saturation: 1.2, shadows: rgb(0.8, 1.0, 1.2), lights: rgb(1.1, 1.0, 0.9), vignette: 0.4 }
+        ]
+        for light in [[0.02f32, 0.05, 0.09], [0.5, 0.3, 0.2]] {
+            f.materials[0].glow = rgb(light[0], light[1], light[2])
+            for grade in grades {
+                f.grade = grade
+                let shown = shown_picture(f)?
+                let (w, h) = (sizes.output.width.to_u64(), sizes.output.height.to_u64())
+                for (x, y) in [(w / 2, h / 2), (3, 5), (w - 2, h / 3)] {
+                    let q = [(x.to_f32() + 0.5) / w.to_f32() - 0.5, (y.to_f32() + 0.5) / h.to_f32() - 0.5]
+                    let want = graded_by_hand(grade, light, q)
+                    for i in 0u64..3 {
+                        let got = shown[(y * w + x) * 4 + i].to_f32()
+                        if std.f32.abs(got - want[i]) > 2.2 { std.test.fail_msg("at $x,$y part $i of ${light.to_vec()} is $got and by hand ${want[i]}, with $grade") }
+                    }
+                }
+            }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "grain wavers from dot to dot and from frame to frame about the picture without it, and is the same after a cut" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(other(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = one_light(b, other(), 4000.0, 0.0)
+        f.things = [Thing.still(b.box, 0, Place { position: v3(0.0, 0.0, -5.0), scale: v3(40.0, 40.0, 1.0) })]
+        f.materials[0].glow = rgb(0.18, 0.18, 0.18)
+        let clean = shown_picture(f)?
+        f.grade.grain = 0.1
+        let first = shown_picture(f)?
+        f.cut = false
+        let second = shown_picture(f)?
+        f.cut = true
+        assert shown_picture(f)? == first
+        let dots = clean.len().to_f32() / 4.0
+        let (moved, off): (f32, f32) = (0.0, 0.0)
+        for i in 0..clean.len() / 4 {
+            off += std.f32.abs(first[i * 4 + 1].to_f32() - clean[i * 4 + 1].to_f32())
+            moved += std.f32.abs(first[i * 4 + 1].to_f32() - second[i * 4 + 1].to_f32())
+        }
+        if off / dots < 1.5 || off / dots > 15.0 || moved < off { std.test.fail_msg("a dot is ${off / dots} steps off the clean picture and ${moved / dots} off the next frame") }
+        assert std.f32.abs(greens(first) - greens(clean)) / dots < 0.5
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "with no glare asked for, or with it left out, its passes do not run and the picture is the one without it" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true, timed: true }) } {
+        let b = Bench.new()?
+        let f = one_light(b, small(), 16.0, 8.0)
+        let none = shown_picture(f)?
+        assert Frames.times().passes[11] == -1.0
+        f.bloom.strength = 0.5
+        assert shown_picture(f)? != none
+        assert Frames.times().passes[11] >= 0.0
+        f.parts.bloom = false
+        assert shown_picture(f)? == none
+        assert Frames.times().passes[11] == -1.0
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// A picture of 64 dots whose left half is one colour, and black in the right half.
+fn half_a_picture(r: u8, g: u8, b: u8) -> Image {
+    let rgba: Vec<u8> = []
+    for _ in 0u32..64 { for x in 0u32..64 { for c in if x < 32 { [r, g, b, 255u8] } else { [0u8, 0, 0, 255] } { rgba.push(c) } } }
+    Image { rgba }
+}
+
+test "what has a picture of its glow shines where the picture is bright, in its colour, and is lit as anything else where it is black" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let sheet = Frames.add_solid(Solid.sheet(1, 1, [1.0, 1.0], { (u: f32, v: f32) -> V3 => v3(u * 2.0 - 1.0, v * 2.0 - 1.0, 0.0) }))?
+        // sRGB bytes of 0.5, 0.216 and 0.05 of light.
+        let picture = Frames.add_image(half_a_picture(188, 128, 63))?
+        let f = one_light(b, sizes, 1.0, 0.0)
+        f.ambient = Ambient { from_above: rgb(0.2, 0.2, 0.2), from_below: rgb(0.2, 0.2, 0.2) }
+        f.things = [Thing.still(sheet, 0, Place { position: v3(0.0, 0.0, 0.0), scale: v3(5.0, 5.0, 5.0) })]
+        // Opaque, and a sheet that light passes: two shaders.
+        for clear in [0.0f32, 0.001] {
+            f.parts.transparents = true
+            f.materials = [Material { base: rgb(0.0, 0.0, 0.6), rough: 1.0, glow: rgb(4.0, 4.0, 2.0), glow_picture: .Some(picture), clear }]
+            let _ = Frames.draw(f)?
+            let light = Frames.read(.Light)?
+            let (w, h) = (sizes.inner.width, sizes.inner.height)
+            let (left, right) = (light_at(light, sizes.inner, w / 2 - w / 10, h / 2), light_at(light, sizes.inner, w / 2 + w / 10, h / 2))
+            for i in 0u64..3 {
+                let want = [2.0f32, 0.863, 0.1][i]
+                // The light that falls on it is added, by its own colour, which is blue: 0.2 of 0.6.
+                let more: f32 = if i == 2 { 0.12 } else { 0.0 }
+                if left[i] < want * 0.96 + more * 0.9 || left[i] > want * 1.04 + more * 1.1 + 0.012 { std.test.fail_msg("with clear at $clear part $i is ${left[i]} where the picture says $want") }
+            }
+            if right[0] > 0.03 || right[2] < 0.1 || right[2] > 0.16 { std.test.fail_msg("with clear at $clear the dark half has ${right.to_vec()}") }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "water a quarter the size looks from a quarter of the way as the full size does from all of it" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(other(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = one_light(b, other(), 1.0, 0.0)
+        f.ambient = Ambient { from_above: rgb(1.0, 1.0, 1.0), from_below: rgb(0.0, 0.0, 0.0) }
+        f.things = [Thing.still(b.ground, 0, Place { position: v3(0.0, 0.0, 0.0) })]
+        let seen: Vec<Vec<u8>> = []
+        // The full size from afar; a quarter of it from a quarter of the way; the full size from there.
+        for (far, size) in [(1.0f32, 1.0f32), (0.25, 0.25), (0.25, 1.0)] {
+            f.camera = Camera { eye: v3(0.0, 6.0 * far, 6.0 * far), target: v3(0.0, 0.0, 0.0), near: 0.1 * far, far: 60.0 * far }
+            f.camera_before = f.camera
+            f.materials = [Material { base: rgb(0.3, 0.3, 0.3), rough: 0.7, wet: 0.5, water_size: size }]
+            let _ = Frames.draw(f)?
+            seen.push(Frames.read(.Light)?)
+        }
+        let (same, other_one): (f32, f32) = (0.0, 0.0)
+        let dots = other().inner.dots()
+        for i in 0..dots {
+            let a = half(seen[0], i * 8)
+            same += std.f32.abs(half(seen[1], i * 8) - a)
+            other_one += std.f32.abs(half(seen[2], i * 8) - a)
+        }
+        let (s, o) = (same / dots.to_f32(), other_one / dots.to_f32())
+        if s > 0.0005 || o < s * 10.0 || o < 0.003 { std.test.fail_msg("a dot is $s off the full size's picture, and with the full size from near $o") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

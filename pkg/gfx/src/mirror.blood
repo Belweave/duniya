@@ -1,0 +1,170 @@
+/// The mirror: what a smooth surface shows of the picture itself (chapter 13, section 12), in two passes at half size. The first
+/// sends a ray, the second makes of single rays what a surface of its roughness shows and what holds still.
+namespace gfx
+
+/// The looks of the second pass, spread over what a rough surface mirrors at one dot.
+const MIRROR_LOOKS: u32 = 12
+
+/// The first pass: a ray on the screen at half size against
+/// this frame's depth, its colour from the frame before's lit picture. `a` is how much was found; the rest is `ambient_at`.
+const MIRROR_WGSL: str = "
+@group(1) @binding(0) var kept_depth: texture_depth_2d;
+@group(1) @binding(1) var kept_normal: texture_2d<f32>;
+@group(1) @binding(2) var kept_surface: texture_2d<f32>;
+@group(1) @binding(3) var lit_before: texture_2d<f32>;
+@group(1) @binding(4) var smooth_sampler: sampler;
+
+fn uv_of(p: vec3<f32>) -> vec2<f32> {
+    let c = vec2<f32>(p.x * g.lens.x, p.y * g.lens.y) / -p.z + g.jitter.xy;
+    return vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+}
+fn there(uv: vec2<f32>) -> f32 { return -ahead_of(textureLoad(kept_depth, vec2<i32>(uv * g.inner.xy), 0)); }
+
+// What the ray found, and of the ray itself: the metres to what it met (0 where the surface mirrors nothing), the metres ahead
+// of where it began, and how wide a cone the surface mirrors, as the tangent of half of it.
+struct Traced { @location(0) seen: vec4<f32>, @location(1) ray: vec4<f32> };
+
+@fragment
+fn fs_mirror(@builtin(position) pos: vec4<f32>) -> Traced {
+    var out: Traced;
+    if (!on(PART_BEFORE)) { return out; }
+    // Of the four dots under this one another each frame.
+    let corner = vec2<i32>(pos.xy) * 2;
+    let most = vec2<i32>(g.inner.xy) - vec2<i32>(1);
+    let at = min(corner + vec2<i32>(i32(g.counts.z & 1u), i32((g.counts.z >> 1u) & 1u)), most);
+    let depth = textureLoad(kept_depth, at, 0);
+    var rough = textureLoad(kept_surface, at, 0).x;
+    var up = normalize(textureLoad(kept_normal, at, 0).xyz * 2.0 - vec3<f32>(1.0));
+    if (on(PART_SETTLE) && depth > 0.0) {
+        // The four dots as one surface: it looks where they look by and large, and is rougher by as much as they differ.
+        // A dot that lies on another thing is not of it.
+        var sum = vec3<f32>(0.0);
+        var n4 = 0.0;
+        for (var i = 0; i < 4; i++) {
+            let one = min(corner + vec2<i32>(i & 1, i >> 1u), most);
+            if (abs(textureLoad(kept_depth, one, 0) - depth) > depth * 0.05) { continue; }
+            sum += normalize(textureLoad(kept_normal, one, 0).xyz * 2.0 - vec3<f32>(1.0));
+            n4 += 1.0;
+        }
+        let long = length(sum) / n4;
+        up = sum / (long * n4);
+        let a = rough * rough;
+        rough = sqrt(sqrt(min(a * a + 2.0 * (1.0 - long) / long, 1.0)));
+    }
+    // A rough surface has no picture in it: it fades to light from around.
+    var strength = 1.0 - smoothstep(0.35, 0.6, rough);
+    out.ray = vec4<f32>(0.0, ahead_of(depth), rough * rough, 0.0);
+    if (depth <= 0.0 || strength <= 0.0) { return out; }
+    // Nothing met yet: as if it were far off.
+    out.ray.x = 20.0;
+    let n = (g.view * vec4<f32>(up, 0.0)).xyz;
+    let start = view_at(vec2<f32>(at) + vec2<f32>(0.5), ahead_of(depth));
+    let way = reflect(normalize(start), n);
+    // Steps that grow. Where the first one ends differs from dot to dot, so that steps do not show as bands.
+    var step = 0.12 + 0.012 * -start.z;
+    var q = start + n * (0.02 + 0.004 * -start.z) + way * (step * grain(pos.xy));
+    var last = q;
+    var found = false;
+    for (var i = 0; i < 20; i++) {
+        last = q;
+        q += way * step;
+        if (q.z >= -g.lens.z) { break; }
+        let uv = uv_of(q);
+        if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
+        let z = there(uv);
+        if (z > q.z && z < q.z + step * 1.6 + 0.25) {
+            found = true;
+            break;
+        }
+        step *= 1.28;
+    }
+    if (!found) { return out; }
+    // Between the last two steps the place is halved in on.
+    for (var i = 0; i < 5; i++) {
+        let mid = (last + q) * 0.5;
+        if (there(uv_of(mid)) > mid.z) { q = mid; } else { last = mid; }
+    }
+    // The place that was met, as the frame before saw it.
+    let old = g.view_proj_before * (g.inv_view * vec4<f32>(q, 1.0));
+    let uv = vec2<f32>(old.x / old.w * 0.5 + 0.5, 0.5 - old.y / old.w * 0.5);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    strength *= smoothstep(0.0, 0.08, edge) * smoothstep(0.0, 0.25, -way.z + 0.5);
+    // One dot that is very bright would glitter in every wave; a lamp's own shine on the surface is reckoned by the light.
+    let seen = textureSampleLevel(lit_before, smooth_sampler, uv, 0.0).rgb;
+    out.seen = vec4<f32>(seen * (strength * min(1.0, 3.0 / max(max(seen.r, seen.g), max(seen.b, 0.001)))), strength);
+    out.ray.x = max(distance(q, start), 0.001);
+    return out;
+}
+"
+
+/// The second pass. A dot of a rough surface mirrors a cone, so what the rays round it found is put together over as much of the
+/// picture as that cone covers. And it is laid on what the same mirrored place showed in the frame before: the place seen in a
+/// mirror is as far behind it as the thing is before it, so that is where it is looked for when the camera has moved.
+const SETTLE_WGSL: str = "
+@group(1) @binding(0) var kept_depth: texture_depth_2d;
+@group(1) @binding(1) var kept_normal: texture_2d<f32>;
+@group(1) @binding(2) var traced: texture_2d<f32>;
+@group(1) @binding(3) var rays: texture_2d<f32>;
+@group(1) @binding(4) var mirror_before: texture_2d<f32>;
+@group(1) @binding(5) var rays_before: texture_2d<f32>;
+@group(1) @binding(6) var smooth_sampler: sampler;
+
+fn dot_under(at: vec2<i32>) -> vec2<i32> { return min(at * 2 + vec2<i32>(i32(g.counts.z & 1u), i32((g.counts.z >> 1u) & 1u)), vec2<i32>(g.inner.xy) - vec2<i32>(1)); }
+fn way_of(at: vec2<i32>) -> vec3<f32> { return normalize(textureLoad(kept_normal, at, 0).xyz * 2.0 - vec3<f32>(1.0)); }
+
+@fragment
+fn fs_settle(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(pos.xy);
+    let ray = textureLoad(rays, at, 0);
+    if (ray.x <= 0.0) { return vec4<f32>(0.0); }
+    let size = vec2<i32>(textureDimensions(traced));
+    let under = dot_under(at);
+    let p = view_at(vec2<f32>(under) + vec2<f32>(0.5), ray.y);
+    let n = way_of(under);
+    let flat_n = (g.view * vec4<f32>(n, 0.0)).xyz;
+    // How wide the cone is where it meets what is mirrored, as many dots as that is on the picture.
+    let wide = clamp(1.2 * ray.z * ray.x / (ray.y + ray.x) * g.lens.y * g.inner.y * 0.25, 0.8, 16.0);
+    // Seen flat the cone is a streak: a lean towards the eye moves what is mirrored by all of itself, and a lean to the side by
+    // so much less as the surface is seen flatter. The streak runs along the way the surface faces on the picture.
+    let slant = length(flat_n.xy);
+    let along = select(vec2<f32>(0.0, 1.0), vec2<f32>(flat_n.x, -flat_n.y) / slant, slant > 0.05);
+    let narrow = max(wide * clamp(dot(flat_n, -normalize(p)), 0.0, 1.0), 0.8);
+    let turn = grain(pos.xy) * 6.2831853;
+    var sum = vec4<f32>(0.0);
+    var sum2 = vec4<f32>(0.0);
+    var all = 0.0;
+    var far = 0.0;
+    let looks = select(MIRROR_LOOKS, MIRROR_LOOKS / 2u, on(PART_FEWER));
+    for (var i = 0u; i < looks; i++) {
+        let a = f32(i) * 2.3999632 + turn;
+        let k = vec2<f32>(cos(a) * wide, sin(a) * narrow) * sqrt(f32(i) / f32(looks));
+        let o = vec2<i32>(round(along * k.x + vec2<f32>(-along.y, along.x) * k.y));
+        let there = clamp(at + o, vec2<i32>(0), size - vec2<i32>(1));
+        let its = textureLoad(rays, there, 0);
+        if (its.x <= 0.0) { continue; }
+        let one = dot_under(there);
+        // Of the same surface only: what lies in its plane and looks about the same way.
+        let off = abs(dot(view_at(vec2<f32>(one) + vec2<f32>(0.5), its.y) - p, flat_n));
+        let w = clamp(1.0 - off / (0.02 + 0.015 * ray.y), 0.0, 1.0) * smoothstep(0.7, 0.95, dot(way_of(one), n)) + 0.0001;
+        let c = textureLoad(traced, there, 0);
+        sum += c * w;
+        sum2 += c * c * w;
+        far += its.x * w;
+        all += w;
+    }
+    let now = sum / all;
+    if (!on(PART_MIRRORED)) { return now; }
+    let world = (g.inv_view * vec4<f32>(p, 1.0)).xyz;
+    let behind = world + normalize(world - g.eye.xyz) * (far / all);
+    let old = g.view_proj_before * vec4<f32>(behind, 1.0);
+    let uv = vec2<f32>(old.x / old.w * 0.5 + 0.5, 0.5 - old.y / old.w * 0.5);
+    if (old.w <= 0.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return now; }
+    // Was that dot a mirror then, and about as far off?
+    let was = textureLoad(rays_before, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), 0);
+    if (was.x <= 0.0 || abs(was.y - ray.y) > 0.3 * ray.y) { return now; }
+    // What the frame before showed counts as far as it is something that is seen round here now.
+    let spread = sqrt(max(sum2 / all - now * now, vec4<f32>(0.0))) * 1.5 + vec4<f32>(0.004);
+    let held = clamp(textureSampleLevel(mirror_before, smooth_sampler, uv, 0.0), now - spread, now + spread);
+    return mix(held, now, g.fog_low.w);
+}
+"

@@ -12,7 +12,7 @@ namespace daemon
 pub const LOOKS_FOLDER: str = ".duniya/looks"
 
 /// How `--view` is written. The words are `sense`'s own.
-pub const VIEW_GRAMMAR: str = "one of moving, fit, above, front, side; behind:NAME for a thing's name as list gives it; from:X,Y,Z:at:X,Y,Z; or camera: and the twelve numbers an earlier look's report gives as camera.again"
+pub const VIEW_GRAMMAR: str = "player, for what the player of a game's own place sees; or one of moving, fit, above, front, side; behind:NAME for a thing's name as list gives it; from:X,Y,Z:at:X,Y,Z; or camera: and the twelve numbers an earlier look's report gives as camera.again"
 
 /// From where to look, as text. Only `from_text` makes one, so whoever holds one holds a
 /// view that `sense` reads.
@@ -23,12 +23,12 @@ pub struct ViewText {
 
 pub fn ViewText.from_text(text: str) -> Option<daemon.ViewText> {
     if text.is_empty() || text.len() > 400 { return .None }
-    if sense.View.from_text(text) is .None { return .None }
+    if text != PLAYERS && sense.View.from_text(text) is .None { return .None }
     .Some(daemon.ViewText { text: text.clone() })
 }
 
-/// The view a look takes when none is asked for.
-pub fn ViewText.moving() -> daemon.ViewText { daemon.ViewText { text: "moving" } }
+/// What the player sees.
+pub const PLAYERS: str = "player"
 
 pub fn ViewText.to_text(v: daemon.ViewText) -> str { v.text.clone() }
 
@@ -76,6 +76,8 @@ pub fn Scene.sight(s: daemon.Scene, session: str) -> daemon.Sight fails { cmd.Re
     let rows = all_things(s)
     for i in 0..rows.len() {
         let row = rows[i]
+        // A mark is there for the game alone: it is on no picture and hides nothing.
+        if is_mark(s, row.thing) { continue }
         let p = pose_of(s, row)?
         things.push(sense.Thing {
             number: (i + 1).to_u32(), name: row.name.clone(), shape: seen_shape(row.shape),
@@ -100,7 +102,20 @@ pub struct Sighted {
 /// Draws a look. Only a daemon holds one that draws.
 pub service Eyes {
     fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal };
+    /// The mark of the level whose meshes the chip holds; 0 for none.
+    fn on_chip() -> u64;
+    /// Draws a lit look of a game's own place.
+    fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal };
+    /// Draws a film's frames, one after another: each picture half as wide and high as `LIT`.
+    fn shoot(r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal };
 }
+
+/// A film's pictures, and what each of its frames took the chip by its own clock, the first few left out; none where the chip keeps no time.
+pub struct Shot { pub pictures: Vec<Vec<u8>>, pub chip_ms: Vec<f32> }
+/// Frames until the chip runs at its speed again after the pictures were read.
+priv const UNCOUNTED: u64 = 6
+
+priv fn no_frames(why: str) -> cmd.Refusal { cmd.Refusal { code: "no_chip", what: "a film is drawn by the deferred frame, and there is none here: ${live.one_line(why)}", next: "look, for single pictures" } }
 
 priv fn not_seen(e: sense.Error, things: u64) -> cmd.Refusal {
     match e.code {
@@ -112,10 +127,69 @@ priv fn not_seen(e: sense.Error, things: u64) -> cmd.Refusal {
 }
 
 /// The layer of a daemon whose machine has a graphics chip: the device `main` made.
-pub layer Eyes.Chip: Eyes needs { gfx.Gpu } {
+/// `why` says why there is no deferred frame beside it.
+pub layer Eyes.Chip(move why: str): Eyes needs { gfx.Gpu } {
     fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } {
         let seen = try { sense.look(ask)? } catch { e => fail not_seen(e, ask.things.len()) }
         daemon.Sighted { seen, drawn_by: "chip", note: "" }
+    }
+    fn on_chip() -> u64 { 0 }
+    fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { by_small(p, why)? }
+    fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames(why) }
+}
+
+/// The same with the deferred frame beside it, of the size `LIT`: the device that `main` made at the first lit look.
+pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): Eyes needs { gfx.Gpu, gfx.Frames } {
+    fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } {
+        let seen = try { sense.look(ask)? } catch { e => fail not_seen(e, ask.things.len()) }
+        daemon.Sighted { seen, drawn_by: "chip", note: "" }
+    }
+    fn on_chip() -> u64 { std.sync.Shared.with_mutex(shelf) { mut k => k.mark } }
+    fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } {
+        let (shown, asks) = std.sync.Shared.with_mutex(shelf) { mut k =>
+            let asks: Vec<str> = []
+            try {
+                if p.put is .Some(lit) {
+                    k.mark = 0
+                    lit.put()?
+                    k.mark = p.mark
+                }
+                for i in 0..p.frames.len() {
+                    if p.words && i + 1 == p.frames.len() && k.speech.put(p.say, .Keys, text.Pause {}, LIT) { gfx.Frames.write(mut k.speech.canvas)? }
+                    asks = stage.asks_of(gfx.Frames.draw(p.frames[i])?)
+                }
+                (gfx.Frames.read(.Shown)?, asks)
+            } catch { gfx.GpuError { why } => fail failed_look(why) }
+        }
+        let (small, report) = counted(p)?
+        daemon.LitSeen { shown, size: LIT, small, report, drawn_by: "deferred", chip: gfx.Frames.chip(), note: "", asks }
+    }
+    fn shoot(r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } {
+        let out = daemon.Shot { pictures: [], chip_ms: [] }
+        std.sync.Shared.with_mutex(shelf) { mut k =>
+            try {
+                if r.put is .Some(lit) {
+                    k.mark = 0
+                    lit.put()?
+                    k.mark = r.mark
+                }
+                for i in 0..r.frames.len() {
+                    // The first is drawn until its shadows are there and its light has settled.
+                    if i == 0 { for _ in 0..LEAD { let _ = gfx.Frames.draw(r.frames[0])? } }
+                    if k.speech.put(r.says[i], .Keys, text.Pause {}, LIT) { gfx.Frames.write(mut k.speech.canvas)? }
+                    let _ = gfx.Frames.draw(r.frames[i])?
+                    out.pictures.push(daemon.smaller(gfx.Frames.read(.Shown)?.view_of(), LIT, gfx.Size { width: LIT.width / 2, height: LIT.height / 2 }))
+                }
+                // Once more, one frame after another with nothing read back between them, for what they cost: a chip that waits runs slower.
+                for i in 0..r.frames.len() {
+                    if k.speech.put(r.says[i], .Keys, text.Pause {}, LIT) { gfx.Frames.write(mut k.speech.canvas)? }
+                    let _ = gfx.Frames.draw(r.frames[i])?
+                    let ms = gfx.Frames.times().chip
+                    if i >= UNCOUNTED && ms >= 0.0 { out.chip_ms.push(ms) }
+                }
+            } catch { gfx.GpuError { why } => fail failed_look(why) }
+        }
+        out
     }
 }
 
@@ -126,6 +200,15 @@ pub layer Eyes.Rays(move why: str): Eyes {
         let seen = try { sense.look_by_rays(ask)? } catch { e => fail not_seen(e, ask.things.len()) }
         daemon.Sighted { seen, drawn_by: "rays", note: "this machine gave no graphics device (${why.replace("\n", " ")}), so the picture was made by rays on the processor: the same things and camera, no chip's shading" }
     }
+    fn on_chip() -> u64 { 0 }
+    fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } {
+        let seen = try { sense.look_by_rays(p.ask)? } catch { e => fail not_seen(e, p.ask.things.len()) }
+        // The rays know no pieces of a figure: the player is a capsule here.
+        let small = seen.picture.clone()
+        for i in 0..small.ids.len() { small.ids[i] = if small.ids[i] == p.player { stage.WALKER } else { gfx.NOTHING } }
+        daemon.LitSeen { shown: small.colour.clone(), size: small.size, small, report: seen.report.clone(), drawn_by: "rays", chip: seen.report.chip.clone(), note: "this machine gave no graphics device (${why.replace("\n", " ")}), so the picture was made by rays on the processor, with NONE of the game's lamps, air or words. How the light looks cannot be judged by it" }
+    }
+    fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames(why) }
 }
 
 /// The layer of a daemon before its first look: the loop waits at a `look` and comes back
@@ -134,6 +217,9 @@ pub layer Eyes.Shut: Eyes {
     fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } {
         fail daemon.refusal(.DaemonOnly, "look needs the daemon's graphics device, and this process has none open", "report it; the front must send this command to the daemon")
     }
+    fn on_chip() -> u64 { 0 }
+    fn light(_p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { fail daemon.refusal(.DaemonOnly, "look needs the daemon's graphics device, and this process has none open", "report it; the front must send this command to the daemon") }
+    fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames("this process has no device open") }
 }
 
 /// A thing that can move and that a picture does not show, and a look that shows it.
@@ -168,10 +254,12 @@ pub struct Looked {
     pub hash: str,
     /// The chip that drew it and the API it was reached through, or `rays (no chip)`.
     pub chip: str,
-    /// `chip` when this machine's graphics chip drew the picture; `rays` when it gave no device and the picture was made on the processor.
+    /// `deferred` for a lit picture; `chip` when the small renderer drew it on this machine's graphics chip; `rays` when it gave no device and the picture was made on the processor.
     pub drawn_by: str,
     /// What was counted from the picture's dots: which things are seen, hidden or outside, how bright it is, and the camera to take the same look again.
     pub report: sense.Report,
+    /// For a game's own place, what was counted of the lit picture; null in the engine's test level and with `--plain`.
+    pub lit: Option<daemon.LitFacts>,
 }
 
 /// A view's text as part of a file's name: a-z, 0-9 and `-`, at most 40 bytes. A longer one
@@ -224,28 +312,38 @@ priv fn missed_line(m: Option<daemon.Missed>) -> str {
 /// Look at the session's world: a picture of it as it stands, and a report counted from the picture's dots.
 @derive(cmd.Command)
 @cmd.Command(area: .Look,
-    when: "you want to see the world, or to know by numbers which things a camera sees, which are hidden and by what",
+    when: "you want to see the world as a player does, lit, or from anywhere, or to know by numbers which things a camera sees, which are hidden and by what",
     when_not: "you want a thing's exact place or speed: show reads the simulation itself",
     next: "show step rewind",
     example: "look",
     errors: "no_world: the session holds no world, so load a level first; no_thing: the view names a thing the world does not hold, or more than one; bad_view: the camera looks at where it stands; look_failed: the picture could not be made, and the refusal says why; outside_project: the picture's file is not inside the project; file_failed: a picture could not be written; sim_stopped: the world could not be read, a fault in the engine; daemon_only: the command was run outside the daemon, a fault in the front")
 pub struct Look {
-    /// From where to look. `moving` is the things that can move, from above and from a side where no wall stands before them; all things when none can move. `fit` frames every thing, the walls too.
-    view: daemon.ViewText = ViewText.moving(),
+    /// From where to look. Left out, it is what the player sees in a game's own place, and `moving` in the engine's test level: the things that can move, from above and from a side where no wall stands before them. `fit` frames every thing, the walls too.
+    view: Option<daemon.ViewText> = .None,
     /// The picture's width.
     @cmd.Command(unit: "dots")
     width: Dots = 960,
-    /// The picture's height.
+    /// The picture's height. A lit picture is always 16 to 10, and its height follows from its width.
     @cmd.Command(unit: "dots")
     height: Dots = 600,
+    /// Also a part of the lit picture at its full size of 1920 by 1200: round a thing or a lamp by its name (`gate`), or round a place in the picture, as X,Y from 0,0 (its upper left corner) to 1,1.
+    @cmd.Command(most: 4)
+    cut: Vec<str>,
+    /// Draw a game's own place by the small renderer, in plain day: every thing can be told from the next, and none of its light is seen.
+    plain: bool = false,
 }
 
 @derive(cmd.Run, cmd.List)
 pub fn look(a: Look) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
+    if !a.plain {
+        let view = match a.view { .Some(v) => if v.to_text() == PLAYERS { "" } else { v.to_text() }, .None => "" }
+        if WorldRead.lit(view, Eyes.on_chip())? is .Some(p) { return look_lit(a, view, p)? }
+    }
+    if !a.cut.is_empty() { fail not(.BadView, "a cut is made of a lit picture, and this look has none: the level has no light of its own, or `--plain` was said", "look") }
     let sight = WorldRead.sight()?
     let daemon.Sight { session, level, tick, waiting_edits, things } = move sight
     let ask = sense.Ask.of(move things)
-    let view_text = a.view.to_text()
+    let view_text = match a.view { .Some(v) => if v.to_text() == PLAYERS { fail not(.BadView, "`player` is the player's own camera, and there is none in a plain look or in the engine's test level", "`look --view moving`") } else { v.to_text() }, .None => "moving" }
     ask.view = sense.View.from_text(view_text) ?? .Moving
     let width: u64 = a.width
     let height: u64 = a.height
@@ -272,6 +370,50 @@ pub fn look(a: Look) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.
         .with_proof("picture-plain", plain, plain_hash)
         .with_page(page)
         .answer(daemon.Looked {
-            level, tick, waiting_edits, missed, marked, plain, hash: report.hash.clone(), chip: report.chip.clone(), drawn_by, report,
+            level, tick, waiting_edits, missed, marked, plain, hash: report.hash.clone(), chip: report.chip.clone(), drawn_by, report, lit: .None,
         })
+}
+
+/// How many things of a lit look have a row: those with a name, the most seen first by their order.
+priv const LIT_ROWS: u64 = 16
+
+/// The lit look of a game's own place: a small whole and the cuts, which go with the answer over MCP, and the full picture as a file.
+priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
+    let sight = WorldRead.sight()?
+    let (session, level, tick, waiting_edits) = (sight.session.clone(), sight.level.clone(), sight.tick, sight.waiting_edits)
+    let seen = Eyes.light(p)?
+    let facts = daemon.facts_of(p, seen)
+    let wide: u64 = a.width
+    let width = std.num.min(wide.to_u32(), seen.size.width)
+    let size = gfx.Size { width, height: std.num.max(width * seen.size.height / seen.size.width, 1) }
+    let whole = gfx.png(daemon.smaller(seen.shown.view_of(), seen.size, size), size)
+    let full = gfx.png(seen.shown.view_of(), seen.size)
+    let (whole_hash, full_hash) = (daemon.file_hash(whole.view_of()), daemon.file_hash(full.view_of()))
+    let stem = "$LOOKS_FOLDER/$session-t$tick-${if view.is_empty() { "player" } else { file_word(view) }}-lit-${full_hash[3..11]}"
+    let plain = Files.write("$stem.png", whole, false)?
+    facts.full = Files.write("$stem-full.png", full, false)?
+    let done = cmd.Unchecked.of("nobody has looked at this picture: what is said of it was counted, and whether it is good, or shows what you meant, is for whoever opens it")
+    if !seen.note.is_empty() { done = done.and(seen.note) }
+    if p.words { done = done.and("prompts name the keys of a keyboard here; a player with a pad in the hand reads the pad's") }
+    let out = cmd.Done.new(move done).with_proof("picture", plain, whole_hash)
+    let page = "level $level at tick $tick${if waiting_edits > 0 { ", with $waiting_edits edits not yet stepped" } else { "" }}, ${if view.is_empty() { "as the player sees it" } else { "from $view" }}, drawn by ${seen.drawn_by}\nlight: ${facts.says}\n${asked_in_lines(facts.asks)}"
+    for w in facts.words { page.push("words on it: $w\n") }
+    page.push("picture (${size.width}x${size.height}): $plain\nfull size (${seen.size.width}x${seen.size.height}, a file only): ${facts.full}\n")
+    for of in a.cut {
+        let (left, top, w, h) = cut_at(of, level, p, seen)?
+        let bytes = gfx.png(daemon.cut_out(seen.shown.view_of(), seen.size, left, top, w, h), gfx.Size { width: w, height: h })
+        let hash = daemon.file_hash(bytes.view_of())
+        let path = Files.write("$stem-cut-${file_word(of)}.png", bytes, false)?
+        page.push("cut of $of (${w}x$h, full size): $path\n")
+        out = out.with_proof("picture", path, hash)
+        facts.cuts.push(daemon.Cut { of: of.clone(), path, left, top, width: w, height: h })
+    }
+    // The pieces without a name are many, and are counted in the sums above the list.
+    let report = seen.report.clone()
+    report.things.retain { t => !t.name.contains("/piece-") }
+    report.not_told.clear()
+    page.push(report.text(LIT_ROWS))
+    out.with_proof("picture-full", facts.full, full_hash).with_page(page).answer(daemon.Looked {
+        level, tick, waiting_edits, missed: .None, marked: "", plain, hash: report.hash.clone(), chip: seen.chip.clone(), drawn_by: seen.drawn_by.clone(), report, lit: .Some(facts),
+    })
 }

@@ -1,0 +1,113 @@
+/// What is done to the lit picture after the upscale and before it is shown: the glare round what is bright (`Bloom`) and
+/// the grade (`Grade`). Both are plain numbers in `Frame`; with none of them set neither is reckoned and the picture is,
+/// to the last bit, the one it was without them. The glare's way up is Bjorge's (SIGGRAPH 2015), as Bones has it.
+namespace gfx
+
+/// How many times the glare's picture is halved, from a quarter of the output's width on: the last is a sixty-fourth of it.
+pub const BLOOM_LEVELS: u64 = 5
+
+/// How wide and high the `i`th of the glare's pictures is. A dot of the first is four of the output's each way and no other
+/// number, for else a light that moves would weigh more in one place than in the next; each further one is halved without a rest.
+/// So they reach a little over the picture's right and lower sides, where nothing shines.
+fn bloom_size(output: Size, i: u64) -> Size { Size { width: ((output.width + 63) / 64 * 16) >> i.to_u32(), height: ((output.height + 63) / 64 * 16) >> i.to_u32() } }
+
+/// The glare's numbers as the shaders are given them: how strong, from what light on, how much each wider picture has of
+/// the one inside it, and one over the sum of all of them, so that a wider glare is not a stronger one.
+fn Bloom.packed(b: Bloom) -> [f32; 4] {
+    let (wide, sum, part): (f32, f32, f32) = (std.f32.clamp(b.wide, 0.0, 1.0), 0.0, 1.0)
+    for _ in 0..BLOOM_LEVELS {
+        sum += part
+        part = part * wide
+    }
+    [b.strength, std.f32.max(b.from, 0.0001), wide, 1.0 / sum]
+}
+
+fn Frame.glares(f: Frame) -> bool { f.parts.bloom && f.bloom.strength > 0.0 }
+fn Frame.graded(f: Frame) -> bool { f.grade != Grade {} }
+
+/// The first takes the bright part of the lit picture to a quarter of the output's width, the second halves, the third adds a
+/// wider picture to the one inside it.
+const BLOOM_WGSL: str = "
+@group(1) @binding(0) var from_light: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+
+struct Passed { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex
+fn vs_bloom(@builtin(vertex_index) i: u32) -> Passed {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return Passed(vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
+}
+
+fn look(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(from_light, smooth_sampler, uv, 0.0).rgb; }
+
+// Sixteen looks over twice the dot's own width, less at the rim: what goes over the picture leaves one dot as it comes into the
+// next. And each look weighs less the brighter it is, so that one bright dot is not a glare that comes and goes with it.
+@fragment
+fn fs_first(in: Passed) -> @location(0) vec4<f32> {
+    var sum = vec3<f32>(0.0);
+    var all = 0.0;
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            let o = vec2<f32>(f32(x), f32(y)) * 0.5 - vec2<f32>(0.75);
+            let uv = (in.clip.xy + o) * 4.0 * g.shown.zw;
+            let c = select(clamp(look(uv), vec3<f32>(0.0), vec3<f32>(60000.0)), vec3<f32>(0.0), any(uv > vec2<f32>(1.0)));
+            let w = (1.0 - abs(o.x)) * (1.0 - abs(o.y)) / (1.0 + max(c.r, max(c.g, c.b)) * g.jitter.z);
+            sum += c * w;
+            all += w;
+        }
+    }
+    let c = sum / all;
+    // Nothing much below `from`, half of it there, nearly all from twice as much on.
+    let x = max(c.r, max(c.g, c.b)) * g.jitter.z / g.bloom.y;
+    let x4 = x * x * x * x;
+    return vec4<f32>(c * (x4 / (1.0 + x4)), 1.0);
+}
+
+@fragment
+fn fs_down(in: Passed) -> @location(0) vec4<f32> {
+    // Three parts of the near dots and one of the next, each way: whatever lies between two dots of the smaller picture is
+    // shared out by how near it is to each, so the glare stays about its light wherever that stands.
+    let s = 0.75 / vec2<f32>(textureDimensions(from_light));
+    return vec4<f32>((look(in.uv - s) + look(in.uv + s) + look(in.uv + vec2<f32>(s.x, -s.y)) + look(in.uv + vec2<f32>(-s.x, s.y))) * 0.25, 1.0);
+}
+
+@fragment
+fn fs_up(in: Passed) -> @location(0) vec4<f32> {
+    let h = 0.5 / vec2<f32>(textureDimensions(from_light));
+    var c = look(in.uv + vec2<f32>(-2.0 * h.x, 0.0)) + look(in.uv + vec2<f32>(2.0 * h.x, 0.0)) + look(in.uv + vec2<f32>(0.0, -2.0 * h.y)) + look(in.uv + vec2<f32>(0.0, 2.0 * h.y));
+    c += 2.0 * (look(in.uv - h) + look(in.uv + h) + look(in.uv + vec2<f32>(h.x, -h.y)) + look(in.uv + vec2<f32>(-h.x, h.y)));
+    return vec4<f32>(c / 12.0 * g.bloom.z, 1.0);
+}
+"
+
+/// The grade, before the tone map's curve: on light that has its exposure. `graded` is called with the place on the picture.
+const GRADE_WGSL: str = "
+fn graded(light: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    // Darker to the corners, as a wide lens is; the middle keeps its light.
+    let q = uv - vec2<f32>(0.5);
+    let r = 1.0 + g.grade.z * 2.0 * dot(q, q);
+    var c = light / (r * r);
+    let bright = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // What is dark takes the one tint and what is bright the other; a middle grey lies halfway.
+    let high = bright / (bright + 0.18);
+    c *= mix(g.shadows_tint.rgb, g.lights_tint.rgb, high);
+    let grey = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = max(mix(vec3<f32>(grey), c, g.grade.y), vec3<f32>(0.0));
+    // Steeper or flatter about a middle grey, which stays.
+    return 0.18 * pow(c / 0.18, vec3<f32>(g.grade.x));
+}
+
+// The film's grain: other in every dot and every frame, the same after the same frames. It is laid on what is shown, most at the
+// middle greys, where film has it.
+fn film(shown: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
+    if (g.grade.w <= 0.0) { return shown; }
+    var v = vec3<u32>(vec2<u32>(px), g.counts.z) * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x += v.y * v.z; v.y += v.z * v.x;
+    let n = f32(v.x & 0xffffu) / 65535.0 + f32(v.y & 0xffffu) / 65535.0 - 1.0;
+    let k = sqrt(max(shown.g, 0.0));
+    return shown + vec3<f32>(n * g.grade.w * (0.25 + k) * k * (1.0 - 0.6 * k));
+}
+"

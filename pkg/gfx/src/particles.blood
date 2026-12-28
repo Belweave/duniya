@@ -1,0 +1,208 @@
+/// The particle pools (D-131). A particle is reckoned from its number, never kept: two triangles each, no buffer of its own.
+namespace gfx
+
+const PARTICLES_WGSL: str = "
+@group(1) @binding(0) var<storage, read> pools: array<Pool>;
+// How many roofs there are; then three for each: its middle, and two of its half sides over their length twice.
+@group(1) @binding(1) var<storage, read> roofs: array<vec4<f32>>;
+
+struct Mote {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) at: vec2<f32>,
+    // Its light, and how much it hides.
+    @location(1) @interpolate(flat) light: vec4<f32>,
+    // Metres ahead, how soft it is against what is behind it, its look.
+    @location(2) side: vec3<f32>,
+    // A number of its own, how much of its life has gone, how torn it is, how much of its light is its own.
+    @location(3) @interpolate(flat) own: vec4<f32>,
+};
+
+// Three numbers from 0 to 1 from three whole numbers, well mixed (PCG).
+fn three(a: vec3<u32>) -> vec3<f32> {
+    var v = a * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return vec3<f32>(v & vec3<u32>(0xffffffu)) / 16777216.0;
+}
+
+// Smooth unevenness from 0 to 1.
+fn uneven(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let a = three(vec3<u32>(bitcast<vec2<u32>>(i), 5u)).x;
+    let b = three(vec3<u32>(bitcast<vec2<u32>>(i + vec2<i32>(1, 0)), 5u)).x;
+    let c = three(vec3<u32>(bitcast<vec2<u32>>(i + vec2<i32>(0, 1)), 5u)).x;
+    let d = three(vec3<u32>(bitcast<vec2<u32>>(i + vec2<i32>(1, 1)), 5u)).x;
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+// Whether a roof lies on the way that something at `at` fell, `lean` metres to the side for each metre down.
+fn under_roof(at: vec3<f32>, lean: vec2<f32>) -> bool {
+    let back = vec3<f32>(-lean.x, 1.0, -lean.y);
+    for (var i = 0u; i < u32(roofs[0].x); i++) {
+        let off = at - roofs[1u + i * 3u].xyz;
+        let across = roofs[2u + i * 3u].xyz;
+        let along = roofs[3u + i * 3u].xyz;
+        let n = cross(across, along);
+        let d = dot(n, back);
+        if (abs(d) <= 0.0001 * length(n)) { continue; }
+        let up = -dot(n, off) / d;
+        let q = off + back * up;
+        if (up > 0.0 && abs(dot(q, across)) < 1.0 && abs(dot(q, along)) < 1.0) { return true; }
+    }
+    return false;
+}
+
+@vertex
+fn vs_particle(@builtin(vertex_index) corner: u32, @builtin(instance_index) slot: u32) -> Mote {
+    let k = slot >> POOL_SHIFT;
+    let i = slot & ((1u << POOL_SHIFT) - 1u);
+    let p = pools[k];
+    let look = p.corner.w;
+    let c = vec2<f32>(f32((0x32u >> corner) & 1u) * 2.0 - 1.0, f32((0x2cu >> corner) & 1u) * 2.0 - 1.0);
+    let seed = u32(p.more.w);
+    let born = p.ways.y > 0.5;
+    // Which of its lives this is, and how much of it has gone. A drop has one life without end, and so has a flake that is
+    // not born anywhere.
+    let endless = look < 0.5 || (look > 4.5 && !born);
+    let lives = g.eye.w / p.side.w + three(vec3<u32>(i, seed, 77u)).x;
+    let life = select(floor(lives), 0.0, endless);
+    let gone = select(fract(lives), 0.0, endless);
+    let h = three(vec3<u32>(i, seed, u32(life) + 1u));
+    // Its place in the box: it is moved along with the pool, and what leaves at one side comes in at the other.
+    var place = p.corner.xyz + fract(h + p.shift.xyz / p.side.xyz) * p.side.xyz;
+    // The last few of those that are there are fading: `weight` never takes one away at once.
+    var there = clamp((p.more.y - f32(i)) / p.more.z, 0.0, 1.0);
+    var way = p.velocity.xyz;
+    if (born) {
+        let age = gone * p.side.w;
+        let to = three(vec3<u32>(i, seed + 4099u, u32(life) + 1u)) * 2.0 - vec3<f32>(1.0);
+        way += to * p.own.x - vec3<f32>(0.0, p.own.y * age, 0.0);
+        place = p.corner.xyz + h * p.side.xyz + way * age + vec3<f32>(0.0, 0.5 * p.own.y * age * age, 0.0);
+    } else {
+        // At its box's sides a pool ends softly.
+        let from_middle = abs(place - p.corner.xyz - p.side.xyz * 0.5) / (p.side.xyz * 0.5);
+        there *= 1.0 - smoothstep(0.8, 1.0, max(from_middle.x, from_middle.z));
+    }
+    if (p.own.z > 0.0) {
+        // Numbers that its place was not made from: by those, neighbours would sway together and gather in sheets.
+        let o = three(vec3<u32>(i, seed + 8191u, u32(life) + 1u));
+        let t = g.eye.w * (0.6 + 0.5 * o.z);
+        let turn = o * 6.2831853;
+        place += p.own.z * vec3<f32>(sin(t + turn.x) + 0.4 * sin(t * 2.3 + turn.y), 0.6 * sin(t * 1.3 + turn.z), cos(t * 0.9 + turn.y) + 0.4 * sin(t * 1.9 + turn.x)) * select(1.0, min(gone * 3.0, 1.0), born);
+    }
+    if ((look < 1.5 || (look > 4.5 && !born)) && under_roof(vec3<f32>(place.x, select(place.y, p.shift.w, look > 0.5 && look < 1.5), place.z), p.ways.zw)) { there = 0.0; }
+    let to_eye = g.eye.xyz - place;
+    let one_dot = 2.0 * length(to_eye) / (g.lens.y * g.inner.y);
+    var world = place;
+    var size = p.more.x;
+    var soft = 0.02;
+    var shine = 1.0;
+    if (look < 0.5) {
+        // A drop, as a shutter that is open for a while sees it. No thinner than a dot: thinner, it gets fainter instead.
+        let streak = p.velocity.xyz * (p.velocity.w * (0.75 + 0.5 * h.x));
+        let wide = max(size, one_dot * 0.9);
+        there *= size / wide;
+        // Close to the eye a drop would be a bar across the picture.
+        there *= smoothstep(0.35, 1.2, length(to_eye));
+        world += normalize(cross(streak, to_eye) + vec3<f32>(0.0000001)) * (c.x * wide * 0.5) - streak * (c.y * 0.5 + 0.5);
+    } else if (look < 1.5) {
+        place.y = p.shift.w;
+        size *= 0.15 + 0.85 * sqrt(gone);
+        there *= (1.0 - gone) * (1.0 - gone);
+        world = place + vec3<f32>(c.x * size, 0.0, c.y * size);
+    } else if (look < 2.5) {
+        size *= p.glow.w + (1.0 - p.glow.w) * gone;
+        soft = size * 0.7;
+        there *= sin(gone * PI) * smoothstep(0.2, 1.0 + size, length(g.eye.xyz - place));
+        let side = vec3<f32>(g.view[0].x, g.view[1].x, g.view[2].x);
+        let up = vec3<f32>(g.view[0].y, g.view[1].y, g.view[2].y);
+        let turned = vec2<f32>(c.x * cos(h.y * 6.28) - c.y * sin(h.y * 6.28), c.x * sin(h.y * 6.28) + c.y * cos(h.y * 6.28));
+        world = place + (side * turned.x + up * turned.y) * size;
+    } else if (look < 3.5) {
+        // Upright whatever the camera does, but for one who looks straight down on it.
+        size *= 0.75 + 0.5 * h.x;
+        soft = size * 0.5;
+        there *= smoothstep(0.0, 0.12, gone) * smoothstep(0.2, 1.0 + size, length(to_eye));
+        let side = vec3<f32>(g.view[0].x, g.view[1].x, g.view[2].x);
+        let up = mix(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(g.view[0].y, g.view[1].y, g.view[2].y), smoothstep(0.75, 1.0, abs(normalize(to_eye).y)));
+        world = place + side * (c.x * size) + up * ((c.y + 0.75) * size * 1.7);
+    } else if (look < 4.5) {
+        let streak = way * p.velocity.w;
+        let wide = max(size, one_dot * 0.9);
+        there *= size / wide * (1.0 - gone * gone);
+        shine = (1.0 - gone) * (1.0 - gone) * (0.6 + 0.4 * sin(g.eye.w * (31.0 + 17.0 * h.x) + h.y * 40.0));
+        let ahead = normalize(streak + vec3<f32>(0.0, 0.0000001, 0.0));
+        world += normalize(cross(ahead, to_eye) + vec3<f32>(0.0000001)) * (c.x * wide * 0.5) + (ahead * (wide * 0.5) + streak * 0.5) * c.y;
+    } else {
+        // A flake stays a dot and a half wide at the least, and is as much fainter as it was made wider.
+        let wide = max(size, one_dot * 0.75);
+        there *= size * size / (wide * wide) * smoothstep(0.35, 1.2, length(to_eye));
+        if (born) { there *= sin(gone * PI); }
+        let side = vec3<f32>(g.view[0].x, g.view[1].x, g.view[2].x);
+        let up = vec3<f32>(g.view[0].y, g.view[1].y, g.view[2].y);
+        world = place + (side * c.x + up * c.y) * wide;
+    }
+    // One that blinks is dark for most of the time, and each has a time of its own.
+    if (p.ways.x > 0.0) { shine *= pow(0.5 + 0.5 * sin(6.2831853 * (g.eye.w * p.ways.x * (0.7 + 0.6 * h.x) + h.y)), 4.0); }
+    var out: Mote;
+    let middle = g.view_proj_still * vec4<f32>(place, 1.0);
+    let px = (vec2<f32>(middle.x, -middle.y) / max(middle.w, 0.01) * 0.5 + vec2<f32>(0.5)) * g.inner.xy;
+    // Light is reckoned once a particle, with the lamps' maps: rain is seen where a cone meets it.
+    let light = air_light(place, normalize(g.eye.xyz - place), cluster_of(px, max(middle.w, g.lens.z)));
+    let f = fog_before(clamp(px, vec2<f32>(0.0), g.inner.xy), max(middle.w, g.lens.z));
+    out.clip = g.view_proj * vec4<f32>(world, 1.0);
+    // Nothing of it is there: no triangle, so no dots are worked for it.
+    if (there <= 0.0 || middle.w <= 0.0) { out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0); }
+    out.at = c;
+    let hot = look > 2.5 && look < 3.5;
+    out.light = vec4<f32>(select(light.rgb * p.colour.rgb, vec3<f32>(0.0), hot) * f.w + p.glow.rgb * (shine * f.w), p.colour.w * there);
+    out.side = vec3<f32>(out.clip.w, soft, look);
+    out.own = vec4<f32>(h.y, gone, p.own.w, g.eye.w / p.side.w);
+    return out;
+}
+
+@fragment
+fn fs_particle(in: Mote) -> Over {
+    let there = ahead_of(textureLoad(behind_depth, vec2<i32>(in.clip.xy), 0));
+    var a = in.light.w * clamp((there - in.side.x) / in.side.y, 0.0, 1.0);
+    var light = in.light.rgb;
+    let d = length(in.at);
+    if (in.side.z < 0.5) {
+        a *= (1.0 - in.at.x * in.at.x) * (1.0 - in.at.y * in.at.y);
+    } else if (in.side.z < 1.5) {
+        a *= smoothstep(0.55, 0.8, d) * (1.0 - smoothstep(0.8, 1.0, d));
+    } else if (in.side.z < 2.5) {
+        let w = max(1.0 - d * d, 0.0);
+        a *= w * w;
+        if (in.own.z > 0.0) {
+            let q = in.at * 1.6 + vec2<f32>(in.own.x * 91.0, in.own.x * 37.0 - in.own.y * 0.8);
+            let n = uneven(q) * 0.65 + uneven(q * 2.7) * 0.35;
+            a *= mix(1.0, 1.7 * smoothstep(0.28, 0.72, n + 0.25 * (w - 0.5)), in.own.z);
+        }
+    } else if (in.side.z < 3.5) {
+        // Up from 0 at the foot to 1 at the tip. The air eats into the flame from its sides, further up more of it, and as it dies all.
+        let up = in.at.y * 0.5 + 0.5;
+        let q = vec2<f32>(in.at.x * 1.5 + in.own.x * 57.0, up * 2.6 - in.own.w * 1.1 + in.own.x * 23.0);
+        let n = uneven(q) * 0.6 + uneven(q * vec2<f32>(2.1, 1.7) + vec2<f32>(9.0, 0.0)) * 0.4;
+        let x = in.at.x + (n - 0.5) * 0.9 * up;
+        let wide = 0.62 * sqrt(smoothstep(0.0, 0.22, up)) * (1.0 - up * up);
+        let body = clamp(1.0 - abs(x) / max(wide, 0.001), 0.0, 1.0);
+        let heat = clamp(body * 1.7 - n * (0.35 + 0.9 * up) - in.own.y * 0.9, 0.0, 1.0);
+        a *= smoothstep(0.0, 0.25, heat);
+        // Red where it is coolest, then orange, then a yellow near to white.
+        light *= mix(vec3<f32>(0.55, 0.07, 0.01), vec3<f32>(1.0, 0.42, 0.09), smoothstep(0.05, 0.4, heat)) + vec3<f32>(0.35, 0.55, 0.32) * smoothstep(0.35, 0.95, heat);
+    } else if (in.side.z < 4.5) {
+        a *= (1.0 - in.at.x * in.at.x) * (1.0 - in.at.y * in.at.y);
+    } else {
+        let w = max(1.0 - d * d, 0.0);
+        a *= w;
+    }
+    var out: Over;
+    out.light = vec4<f32>(light * a, a);
+    out.loose = vec4<f32>(a, 0.0, 0.0, a);
+    return out;
+}
+"

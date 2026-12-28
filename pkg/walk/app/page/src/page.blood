@@ -1,0 +1,77 @@
+/// The grey room on a page. The program is `pkg/walk/app`'s, part for part; what differs is what lies under it: files that were fetched, the
+/// page's clock and its voice, one canvas for a window, and a chip that tells of its errors only later.
+namespace walk_page
+
+/// Called by `pkg/page/web/page.js`. Its words are the file `words`: those of `walk_app`, and `keep` to hand the session over at the end.
+@export("duniya_start") pub fn start() -> u32 {
+    provide { std.Unsafe } { provide { std.sys.MemFs, page.Browser, page.Clock, page.Stdio, std.sys.Env.Empty, ship.Linked, api.Ask, play.Line, host.System } {
+        let began = std.sys.Clock.now()
+        let words = try { page.unpack("/packs")?; std.sys.Fs.read_text("/packs/words")? } catch { _ => { std.sys.Stdio.eprintln("STOPPED the files could not be unpacked"); return 2 } }
+        let more = walk_app.more([w.clone() for w in words.split(" ") if !w.is_empty()])
+        // A visitor's session is kept nowhere, so it is not written either.
+        let keeps = more.rest.contains("keep")
+        let a = try { ship.asked([w.clone() for w in more.rest if w != "keep"])? } catch { ship.NotUnderstood { word } => { std.sys.Stdio.eprintln("STOPPED '$word' is not understood"); return 2 } }
+        let j = ship.Journal.new(ship.Place { packs: "/packs", saves: if keeps || !a.plays() { "/kept" } else { "" } })
+        j.say("${built.APP.name} ${built.APP.version} half=${built.APP.half}")
+        let (r, s) = try { walk_app.begin(mut j)? } catch { walk_app.Stop { why } => return walk_app.stopped(mut j, why).to_u32() }
+        j.say("ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
+
+        if !a.plays() {
+            let left = try walk_app.unseen(a, mut j, mut r, s, more.lit)
+            s.close()
+            let left = match move left { .Ok(x) => move x, .Err(e) => return walk_app.stopped(mut j, e.why).to_u32() }
+            if left.shots.len() > 0 {
+                try { if more.lit { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage.stage_sizes(), gfx.How {}) } { walk_app.drawn_lit(mut j, left)? } } else { provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } { walk_app.drawn(mut j, left.shots)? } } } catch {
+                    walk_app.Stop { why } => return walk_app.stopped(mut j, why).to_u32(),
+                    gfx.GpuError { why } => return walk_app.stopped(mut j, why).to_u32(),
+                }
+            }
+            page.hand_over("/kept")
+            return 0
+        }
+
+        let window = try { host.Window.open(title: walk_app.TITLE, width: walk_app.WINDOW.width, height: walk_app.WINDOW.height, takes_focus: true)? } catch { host.Error { why } => return walk_app.stopped(mut j, why).to_u32() }
+        let h = stage.Hand.new()
+        // A page has no loudspeaker yet: nothing is mixed and nothing is made for it.
+        let mixer = std.sync.Mutex.new(sound.Mixer.new())
+        let aloud = stage.Aloud.new(mixer, r.room, false)
+        let lit = try {
+            if more.small { fail gfx.GpuError { why: "it was not asked for" } }
+            let ran = provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage.stage_sizes(), gfx.How { to: window.target() }) } { in_canvas_lit(mut j, mut window, mut h, mut aloud, mixer, mut r, s, began)? }
+            if ran.stopped is .Asked && h.broke.is_empty() && !h.leaves { fail gfx.GpuError { why: "the browser refused a part of it" } }
+            ran
+        }
+        let ran = if lit is .Err(e) {
+            j.say(walk_app.small_instead(e))
+            try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { walk_app.in_window(mut j, mut window, mut h, mut aloud, mixer, mut r, s, began)? } }
+        } else { move lit }
+        window.close()
+        let _ = std.sync.Mutex.into_inner(move mixer)
+        s.close()
+        walk_app.session(mut j, r)
+        page.hand_over("/kept")
+        match ran {
+            .Ok(n) => { j.say("window frames=${n.frames} stopped=${n.stopped.word()}"); 0 },
+            .Err(e) => walk_app.stopped(mut j, "the picture could not be drawn: ${e.why}").to_u32(),
+        }
+    } }
+}
+
+/// `walk_app.in_window_lit`, which also ends when the browser says that a part of the frame was refused: a chip's error does not reach
+/// Blood there, and the picture would only stay black.
+fn in_canvas_lit(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: stage.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, page.Browser, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let lit = stage.Stage.new(r)
+    lit.put()?
+    j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
+    let words = walk.Words.new()
+    host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
+        if page.chip_errors() > 0 { return host.NextFrame.Quit }
+        match walk_app.turn(mut j, mut h, mut aloud, mixer, mut r, s, mut frame, began) {
+            .Some(l) => {
+                if (try words.over_lit(walk.said_of(r, h.device, h.pause), frame.size)) is .Err(e) { j.say("STOPPED ${e.why}"); return host.NextFrame.Quit }
+                host.NextFrame.Show(lit.frame(r, l.seen, h.look, l.t, h.capsule, stage.Corner { text: r.room.label.clone() }))
+            },
+            .None => host.NextFrame.Quit,
+        }
+    })?
+}

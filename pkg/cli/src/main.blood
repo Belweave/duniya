@@ -18,6 +18,20 @@ priv fn number_from_env(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     try { std.num.parse_u64(text)? } catch { _ => fallback }
 }
 
+/// How a daemon draws its looks.
+@derive(Copy, Eq) priv enum Drawing { Nothing, Small, Lit, Rays }
+
+/// What a daemon's loop comes back for, before it answers it.
+@derive(Copy, Eq) priv enum Waits { Look, LitLook, Nothing }
+
+/// Serves the port with the layers in reach until it ends or meets what it waits for. A function of its own: closures like these, handed on in a
+/// loop of `main`, are refused there (https://github.com/anomalyco/blood/issues/3750).
+priv fn served(mut serving: daemon.Serving, state: std.sync.Shared<std.sync.Mutex<daemon.State>>, waits: Waits) -> daemon.Went needs { duniya.Book, duniya.Shop, daemon.Watch, daemon.Helm, daemon.Sessions, daemon.Counter, daemon.WorldRead, daemon.Worlds, daemon.Eyes, daemon.Files, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    serving.run(state, { move req => duniya.ran(req.command, move req.input) }) { req =>
+        match waits { .Nothing => false, .Look => duniya.is_look(req.command, req.input), .LitLook => duniya.is_lit_look(req.command, req.input, state) }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -27,6 +41,64 @@ pub fn main() -> u8 {
             return provide { std.Unsafe } {
                 provide { live.Loader, api.Ask, play.Line } { daemon.rehearse(asked, args) }
             }
+        }
+        // Started by a daemon to try a new image on a fresh world of its place, before it takes it itself.
+        if stage.image_to_try(args) is .Some(path) {
+            return provide { std.Unsafe } {
+                provide { live.Loader, api.Ask, play.Line } { stage.try_image(path) }
+            }
+        }
+        // Started by `play` as the window of a project's game. All that opens a device is here, for only a program's own `main` may.
+        if duniya.window_asked(args) is .Some(asked) {
+            return provide { std.Unsafe } { provide { live.Loader, api.Ask, play.Line, host.System, host.SoundSystem, host.RingMemory } {
+                let ready = match move duniya.made_ready(asked) { .Ok(r) => r, .Err(code) => return code }
+                let duniya.WindowReady { image: first, setup, clips, script, title, state: at, tape } = move ready
+                if !asked.pad.is_empty() { return by_pad(move first, setup, clips, script, at, tape) }
+                let quiet = asked.quiet
+                let made = try host.Window.open(title: title.clone(), width: daemon.LIT.width, height: daemon.LIT.height, takes_focus: true)
+                let w = match move made { .Ok(w) => move w, .Err(e) => return over(e.why) }
+                // The game in its window until the player leaves, and again from its new level when that changed.
+                    let (mixer, done, status) = (std.sync.Mutex.new(sound.Mixer.new()), std.sync.Atomic.new(false), 0u8)
+                    let loud: host.Loud = if quiet { .Off } else { .On }
+                    let next: Option<live.Image> = .Some(move first)
+                    let back: Option<(phys.Vec3, f32)> = .None
+                    provide { std.tasks.PoolTasks, host.Speakers.IfAny(host.AHEAD, loud) } { scope {
+                        let feeder = fork { host.keep_fed(mixer, done) }
+                        let silent = host.Speakers.silent()
+                        if !quiet && silent is .Some(why) { tells("NOTE the game is silent: ${live.one_line(why)}") }
+                        while true {
+                            let had = std.mem.replace(mut next, .None)
+                            let .Some(image) = move had else { break }
+                            let made = try stage.begun(move image, setup, clips, back)
+                            let place = match move made { .Ok(p) => p, .Err(e) => { status = over(e.why); break } }
+                            let stage.Begun { run, session, said, start } = move place
+                            let (r, s, level) = (run, session, said.level.name.clone())
+                            let b = bench_of(s, r, said, start, at)
+                            // Its sounds are made before the device wants any of them.
+                            mixer.with { mut m => m = sound.Mixer.new() }
+                            b.aloud = stage.Aloud.new(mixer, r.room, !quiet && silent is .None)
+                            let words = stage.Speech.new()
+                        // What cannot be drawn ends the window and keeps the session. No small renderer goes on here, as in the grey room: it would show the
+                        // place with none of its light, and a second layer that draws is refused in this function (https://github.com/anomalyco/blood/issues/3750).
+                        let ran = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage.room_sizes().shown_at(daemon.LIT), gfx.How { to: w.target() }) } {
+                            b.in_window_lit(mut w, mut r, mut s, mixer, { run, log => session_kept(tape, level, start, run, log) }) { run, hand, size => words.over_lit(run, hand.device, hand.pause, size) }?
+                        } }
+                            if ran is .Err(e) { status = over("the window's run ended: ${e.why}") }
+                            if !b.hand.broke.is_empty() { status = 1 }
+                            back = .Some((r.room.world.walkers[0].mover.pos, r.room.world.walkers[0].facing))
+                            if b.anew.is_empty() { b.aloud.ends(mixer); if b.aloud.on { std.sys.Clock.sleep(std.time.nanos(stage.ENDS)) } }
+                            next = wound_up(mut b, r, s, tape, level, start, setup.sources)
+                            s.close()
+                            if status != 0 { break }
+                        }
+                        done.store(true, .Release)
+                        std.tasks.Task.join_ok(move feeder)
+                    } }
+                    let _ = std.sync.Mutex.into_inner(move mixer)
+                w.close()
+                let _ = try std.sys.Fs.remove(at)
+                status
+            } }
         }
         let machine = daemon.machine_name()
         let line = match duniya.read_line(args) {
@@ -44,10 +116,12 @@ pub fn main() -> u8 {
         let paths = try { daemon.paths()? } catch {
             e => return refuse(line.json, machine, line.verb, daemon.refusal(.DaemonFailed, "the current folder cannot be resolved: ${e.kind}", "run from the project's folder")),
         }
+        let program = try { std.sys.Process.self_path()? } catch { _ => PROGRAM }
+        let here = try { std.sys.Fs.resolve(".")? } catch { _ => paths.project.clone() }
         // The list that runs needs every service. Layers that answer nothing will do: a
         // listing calls no command. It is kept so that `lint` can hold the two lists equal.
         let blank = cmd.Turn.registry(cmd.Turn.listing(), PROGRAM)
-        let runs = provide { duniya.Book.Of(move blank, duniya.Surfaces.none(), paths.project.clone(), false), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()) } {
+        let runs = provide { duniya.Book.Of(move blank, duniya.Surfaces.none(), paths.project.clone(), false), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()), duniya.Shop.Here(program.clone(), here.clone(), paths.project.clone()) } {
             duniya.list()
         }
         let surfaces = try { duniya.surfaces(registry, move runs)? } catch {
@@ -69,7 +143,6 @@ pub fn main() -> u8 {
             let port = try { daemon.Port.open(paths, file)? } catch {
                 refusal => return refuse(line.json, machine, line.verb, move refusal),
             }
-            let program = try { std.sys.Process.self_path()? } catch { _ => PROGRAM }
             let game = daemon.find_game(paths.project, program)
             let game_said = if game.has() { "its game is ${game.game}" } else { game.why_none.clone() }
             let state = std.sync.Shared.new_mutex(daemon.State.new(paths.project, pid, machine, a.why, started, a.quiet_limit_s, paths.socket).found_by(paths.found_by).with_game(move game).announced())
@@ -85,48 +158,54 @@ pub fn main() -> u8 {
             if !found.is_empty() { std.sys.Stdio.eprintln("duniya daemon: found ${found.len()} kept session(s): ${std.text.join(found, ", ")}") }
             let limits = daemon.Limits { stall_ms: a.stall_ms }
             // The game half and the graphics device are reached through foreign code: only here.
-            let (ended, kept) = provide { std.Unsafe } { provide { live.Loader, api.Ask, play.Line, daemon.Stage.Play, duniya.Book.Of(move registry, move surfaces, paths.project.clone(), false), daemon.Engine.Live(state.share()), daemon.Files.In(paths.project.clone()) } {
+            let (ended, kept) = provide { std.Unsafe } { provide { live.Loader, api.Ask, play.Line, daemon.Stage.Play, duniya.Book.Of(move registry, move surfaces, paths.project.clone(), false), daemon.Engine.Live(state.share()), daemon.Files.In(paths.project.clone()), duniya.Shop.Here(program.clone(), here.clone(), paths.project.clone()) } {
                 match daemon.Serving.open(move port, state, limits) {
                     .Err(ended) => (ended, ""),
                     .Ok(opened) => {
                         let serving = opened
-                        // No graphics device yet: the loop comes back at the first `look`, which waits.
-                        let went = provide { daemon.Eyes.Shut } {
-                            serving.run(state, { move req => duniya.ran(req.command, move req.input) }, { req => duniya.is_look(req.command, req.input) })
-                        }
-                        let ended = match move went {
-                            .Ended { ended } => ended,
-                            .Paused => {
-                                // The device is made now and kept until the daemon ends.
-                                let no_device = ""
-                                let with_chip: Option<daemon.Went> = try {
+                        // How looks are drawn: by nothing until the first one, which waits while the device is made; by the small renderer; with the deferred
+                        // frame beside it from the first lit look on; and by rays where there is no device. The loop comes back when it wants the next way.
+                        let (way, why) = (Drawing.Nothing, "")
+                        let shelf = std.sync.Shared.new_mutex(daemon.Shelf.new())
+                        let last: Option<daemon.Ended> = .None
+                        while last is .None {
+                            let went: Option<daemon.Went> = match way {
+                                .Nothing => .Some(provide { daemon.Eyes.Shut } { served(mut serving, state, .Look) }),
+                                .Small => try {
                                     provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } {
                                         std.sys.Stdio.eprintln("duniya daemon: pid $pid made its graphics device for the first look: ${gfx.Gpu.chip()}")
-                                        provide { daemon.Eyes.Chip } {
-                                            .Some(serving.run(state, { move req => duniya.ran(req.command, move req.input) }, { _ => false }))
-                                        }
+                                        provide { daemon.Eyes.Chip(why.clone()) } { .Some(served(mut serving, state, if why.is_empty() { .LitLook } else { .Nothing })) }
                                     }
-                                } catch {
-                                    gfx.GpuError { why } => {
-                                        no_device = why.clone()
-                                        .None
+                                } catch { gfx.GpuError { why: no } => { why = no.clone(); way = .Rays; continue } },
+                                .Lit => try {
+                                    provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen) } { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage.room_sizes().shown_at(daemon.LIT), gfx.How { timed: true }) } {
+                                        std.sys.Stdio.eprintln("duniya daemon: pid $pid made its device for lit looks: ${gfx.Frames.chip()}, enlarged by ${gfx.Frames.enlarged_by()}")
+                                        provide { daemon.Eyes.Lit(shelf.share()) } { .Some(served(mut serving, state, .Nothing)) }
+                                    } }
+                                } catch { gfx.GpuError { why: no } => {
+                                    std.sys.Stdio.eprintln("duniya daemon: pid $pid has no deferred frame (${no.replace("\n", " ")}); lit looks are drawn by the small renderer")
+                                    why = no.clone()
+                                    way = .Small
+                                    continue
+                                } },
+                                .Rays => {
+                                    std.sys.Stdio.eprintln("duniya daemon: pid $pid has no graphics device (${why.replace("\n", " ")}); looks are made by rays")
+                                    .Some(provide { daemon.Eyes.Rays(why.clone()) } { served(mut serving, state, .Nothing) })
+                                },
+                            }
+                            if move went is .Some(w) {
+                                match move w {
+                                    .Ended { ended } => last = .Some(ended),
+                                    .Paused => {
+                                        way = if way == .Nothing { Drawing.Small } else { Drawing.Lit }
+                                        // Only Metal is held to the deferred frame's time, and only there is it drawn.
+                                        if way == .Small && !(std.os.target() is std.os.Os.MacOs) { why = "it wants Metal, and this is no Mac" }
                                     },
                                 }
-                                let rest = match move with_chip {
-                                    .Some(went) => went,
-                                    .None => {
-                                        std.sys.Stdio.eprintln("duniya daemon: pid $pid has no graphics device (${no_device.replace("\n", " ")}); looks are made by rays")
-                                        provide { daemon.Eyes.Rays(no_device.clone()) } {
-                                            serving.run(state, { move req => duniya.ran(req.command, move req.input) }, { _ => false })
-                                        }
-                                    },
-                                }
-                                match move rest {
-                                    .Ended { ended } => ended,
-                                    .Paused => daemon.Ended.Failed { what: "the loop paused with nothing to wait for" },
-                                }
-                            },
+                            }
                         }
+                        std.sync.Shared.release_mutex(move shelf)
+                        let ended = last ?? daemon.Ended.Failed { what: "the loop ended with nothing said" }
                         let kept = daemon.Serving.close(move serving, state)
                         (ended, kept)
                     },
@@ -136,13 +215,12 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("duniya daemon: pid $pid ${ended.words()}; $kept")
             return if ended is .Failed { .. } { 1 } else { 0 }
         }
-        let program = try { std.sys.Process.self_path()? } catch { _ => PROGRAM }
         let caller = duniya.Caller {
             session: line.session.clone(),
             from: if special is .BeMcp { "mcp" } else { "cli" },
             machine: machine.clone(),
             paths: paths.clone(),
-            program,
+            program: program.clone(),
             quiet_s: number_from_env("DUNIYA_QUIET_S", 900),
             wait_ms: 30000,
         }
@@ -157,7 +235,7 @@ pub fn main() -> u8 {
             }
             let instructions = duniya.greeting(surfaces.pages)
             let voice = duniya.over_mcp(registry)
-            return provide { duniya.Book.Of(move registry, move surfaces, paths.project.clone(), true), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()) } {
+            return provide { duniya.Book.Of(move registry, move surfaces, paths.project.clone(), true), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()), duniya.Shop.Here(program.clone(), here.clone(), paths.project.clone()) } {
                 mcpd.serve(move catalog, daemon.VERSION, instructions) { name, json =>
                     let a = duniya.answer_over_mcp(voice, duniya.deliver(caller, name, .Json { text: json.clone() }))
                     let pictures = duniya.pictures_of(caller.paths.project, a.json)
@@ -165,8 +243,100 @@ pub fn main() -> u8 {
                 }
             }
         }
-        provide { duniya.Book.Of(move registry, move surfaces, paths.project.clone(), false), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()) } {
+        provide { duniya.Book.Of(move registry, move surfaces, paths.project.clone(), false), daemon.Engine.Absent(paths.clone()), daemon.Files.In(paths.project.clone()), duniya.Shop.Here(program.clone(), here.clone(), paths.project.clone()) } {
             put(line.json, duniya.deliver(caller, line.verb, .Words { words: line.rest.clone() }))
         }
     }
+}
+
+// ---- the window of a game ------------------------------------------------------------------
+
+priv fn tells(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () }
+priv fn over(why: str) -> u8 needs { std.sys.Stdio } {
+    tells("STOPPED ${live.one_line(why)}")
+    1
+}
+
+/// Writes a file of the window's whole, or says that it could not.
+priv fn put_down(path: str, bytes: [u8]) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(std.path.parent(path)?)?; std.sys.Fs.write_atomic(path, bytes)?; "" } catch { _ => "$path could not be written" }
+}
+
+/// The session as a tape file: what `tape-run` plays, here and on another machine with the same images.
+priv fn session_kept(path: str, level: str, start: u64, r: stage.Run, log: stage.Log) -> str needs { std.sys.Fs } {
+    let images: Vec<world.ImageAt> = [world.ImageAt { from_tick: 0, id: log.first.clone() }]
+    for t in log.taken { images.push(world.ImageAt { from_tick: t.at - 1, id: t.id.clone() }) }
+    let out = std.bytes.Bytes.new()
+    let n = r.hashes.len()
+    let saved: Option<world.Saved> = if n == 0 { .None } else { .Some(world.Saved { tick: n, hash: r.hashes[n - 1] }) }
+    if !world.good_images(images, r.tape.len()) { return "the session names an image that is none" }
+    world.TapeFile.encode(level, start, saved, images, r.tape, mut out)
+    put_down(path, out.view_of())
+}
+
+/// A game that is built and may be played: its image, how it is set up, and where the window writes.
+pub struct WindowReady { image: live.Image, setup: play.Setup, clips: Vec<u8>, script: host.PadScript, title: str, state: str, tape: str }
+
+/// Builds the project's game and reads what it wants. The exit code when that cannot be; the reason has been said.
+pub fn made_ready(a: duniya.WindowAsked) -> Result<duniya.WindowReady, u8> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, live.Loader, api.Ask } {
+    let me = try { std.sys.Process.self_path()? } catch { _ => PROGRAM }
+    let plan = daemon.find_game(a.project, me)
+    if !plan.has_place() { return .Err(over(if plan.has() { "the game in ${plan.game} has no place of its own to play in" } else { plan.why_none })) }
+    let text = if a.pad.is_empty() { "1" } else { try { std.sys.Fs.read_text(a.pad)? } catch { _ => return .Err(over("${a.pad} could not be read")) } }
+    let script = try { host.PadScript.parse(text)? } catch { _ => return .Err(over("${a.pad} is not a script: one line is a number of ticks and what is held, as `120 left=0,1`")) }
+    // A scratch of its own: two that assemble a game in one folder break each other.
+    let sources = live.Sources { scratch: std.path.join(a.project, ".duniya/play/scratch"), ..plan.sources() }
+    tells("building the game (the first time takes some seconds)")
+    let first = try play.opened(sources) { => std.sys.Clock.now() }
+    let opened = match move first { .Ok(o) => o, .Err(live.Failed { why }) => return .Err(over("the game: $why")) }
+    let play.Opened { image, .. } = move opened
+    let clips: Vec<u8> = if std.sys.Fs.exists(plan.clips) ?? false { std.sys.Fs.read(plan.clips) ?? [] } else { [] }
+    .Ok(duniya.WindowReady {
+        image: move image, setup: play.Setup { sources, rehearser: [me, "${daemon.REHEARSE_LEVEL}own"] }, clips, script, title: std.path.file_name(a.project) ?? "Duniya"
+        state: std.path.join(a.project, stage.WINDOW_FILE), tape: std.path.join(a.project, WINDOW_TAPE)
+    })
+}
+
+/// The loop of the window with none: by the clock, the pad doing what the script says.
+priv fn by_pad(move first: live.Image, setup: play.Setup, clips: Vec<u8>, script: host.PadScript, state: str, tape: str) -> u8 needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let mixer = std.sync.Mutex.new(sound.Mixer.new())
+    let (image, back, status): (live.Image, Option<(phys.Vec3, f32)>, u8) = (move first, .None, 0)
+    while true {
+        let made = try stage.begun(move image, setup, clips, back)
+        let place = match move made { .Ok(p) => p, .Err(e) => { status = over(e.why); break } }
+        let stage.Begun { run, session, said, start } = move place
+        let (r, s, level) = (run, session, said.level.name.clone())
+        let b = bench_of(s, r, said, start, state)
+        b.unseen(script, mut r, mut s, mixer) { run, log => session_kept(tape, level, start, run, log) }
+        if !b.hand.broke.is_empty() { status = over(b.hand.broke) }
+        back = .Some((r.room.world.walkers[0].mover.pos, r.room.world.walkers[0].facing))
+        let (next, ticks) = (wound_up(mut b, r, s, tape, level, start, setup.sources), r.room.world.tick)
+        s.close()
+        if status == 0 && next is .None { tells("tape $tape ticks=$ticks") }
+        let .Some(i) = move next else { break }
+        if status != 0 { break }
+        image = move i
+    }
+    let _ = std.sync.Mutex.into_inner(move mixer)
+    let _ = try std.sys.Fs.remove(state)
+    status
+}
+
+/// A bench for a place, its look the way the player faces.
+priv fn bench_of(s: play.Session, r: stage.Run, said: stage.Said, start: u64, state: str) -> stage.Bench needs { std.sys.Fs } {
+    let b = stage.Bench.new(s, stage.Log { room: .Some(start), first: s.id() })
+    b.place = .Some(said.clone())
+    b.state = state.clone()
+    b.hand.look = camera.Look { yaw: r.room.world.walkers[0].facing }
+    b
+}
+
+/// After a loop has ended: the session is kept, and with another level the image to begin anew with is opened.
+priv fn wound_up(mut b: stage.Bench, r: stage.Run, s: play.Session, tape: str, level: str, start: u64, sources: live.Sources) -> Option<live.Image> needs { live.Loader, api.Ask, std.sys.Fs, std.sys.Stdio } {
+    let _ = s
+    let _ = b.kept(r, { run, log => session_kept(tape, level, start, run, log) })
+    if b.anew.is_empty() { return .None }
+    // What was played in the level before is kept beside it.
+    if std.sys.Fs.exists(tape) ?? false { let _ = try std.sys.Fs.rename(tape, "${tape.strip_suffix(".tape") ?? tape}-before.tape") }
+    match try play.opened_kept(sources, b.anew) { .Ok(i) => .Some(move i), .Err(e) => { tells("STOPPED ${e.why}"); .None } }
 }

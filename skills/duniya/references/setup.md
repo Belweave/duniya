@@ -1,6 +1,6 @@
 # Setting up Duniya
 
-**It needs** a Mac with Apple silicon, Apple's command line tools, `git` and `curl`. The world, the daemon and the MCP server also run on x86-64 Linux, without a window.
+**It needs** a Mac with Apple silicon, Apple's command line tools, `git` and `curl`. The world, the daemon and the MCP server also run on x86-64 Linux, without a window and without the lit picture.
 
 **Ask the person first.** This downloads a compiler into `~/.blood` (if the pinned one is missing) and builds for some minutes. Say where the source will go. Read the script before you run it:
 
@@ -29,6 +29,8 @@ cd ~/duniya && export PATH="$PWD/bin:$PATH"
 duniya status
 duniya load gym && duniya step 600 && duniya look
 ```
+
+**Then make a game**: `bin/duniya new ../my-game`, and go on in that folder by its `AGENTS.md`.
 
 **Give it to an agent.** Any MCP client can start it with the command `bin/duniya mcp`, run in the project's folder. In Claude Code:
 

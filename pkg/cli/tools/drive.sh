@@ -176,8 +176,8 @@ none_running "asking for help started a daemon"
 
 run guide
 status_is 0; want "ok guide"; want "Run these first:"; want "  count: TEST BOX."; want "example: duniya status"
-want "example: duniya load gym"; want "example: duniya step 600"; want "--session NAME"; want "example: duniya rewind --to 100"
-want "Over MCP each of these is a tool of its own: guide, describe, status, call, load, list, show, move, push, step, look, rewind, session-new, swap."
+want "example: duniya load"; want "example: duniya step 600"; want "--session NAME"; want "example: duniya rewind --to 100"
+want "Over MCP each of these is a tool of its own: guide, describe, status, call, load, list, show, move, push, step, look, rewind, new, session-new, swap."
 want '`duniya daemon-stop` ends it'; want "A state hash is the hash of the whole snapshot"
 none_running "guide started a daemon"
 
@@ -648,7 +648,7 @@ wantnot '{"name":"count","description"'
 want '"structuredContent":{"ok":true,"command":"status"'; want '"structuredContent":{"ok":true,"command":"describe"'
 want '"structuredContent":{"ok":true,"command":"count","given":{"session":"a","by":100}'; want '"result":{"test_box":true,"session":"a","count":117}'
 tools=$(printf '%s\n' "$mcp" | grep -o '"name":"[a-z-]*","description"' | wc -l | tr -d ' ')
-[ "$tools" = 14 ] || { echo "MISMATCH: the server offers $tools tools, wanted 14"; bad=$((bad + 1)); }
+[ "$tools" = 15 ] || { echo "MISMATCH: the server offers $tools tools, wanted 15"; bad=$((bad + 1)); }
 want '{"name":"look","description"'; want '{"name":"swap","description"'
 # call takes its arguments as the object or as its text, and the schema says both.
 want '"args":{"type":["object","string"]'

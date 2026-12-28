@@ -1,0 +1,39 @@
+# stage
+
+A place as it is played in, drawn and heard. What every game needs and nobody changes is here and is called: the loop of the window, the
+hand on the controls, the camera, the figure and its feet, the deferred frame, the torch, the sounds, the pause, the session that is kept.
+What the place is and what happens in it is not here: whoever builds a `stage.Room` says it, as plain values.
+
+```sh
+blood test pkg/stage pkg/walk       # a place made of a game's plain level; and the grey room of `walk`, by which most of it is held
+python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of this package
+```
+
+| File | What it is |
+|---|---|
+| `room.blood` | `Room`: the world, its boxes with their skins and what a foot on them sounds like, the bodies a game may name, the light, how it rings |
+| `run.blood` | `Run`: a room being played. A record a tick in, the hash of every tick, and a camera's look out. No window, no clock, no file |
+| `hands.blood`, `hand.blood` | From a pad, keys and a mouse to one record of the tape a tick; and THE loop, a picture at a time, with the pause menu |
+| `bench.blood` | The same loop while the game is being made: edits of its sources are taken as they come; in a window or with none |
+| `log.blood` | What a session leaves beside its tape |
+| `body.blood`, `moving.blood`, `look.blood` | The figure: its skeleton, what is drawn on it, what it is told of the walker, where it looks |
+| `lamps.blood`, `lit.blood` | How a lamp hangs, the torch, and the frame for the deferred renderer (`Stage`) |
+| `draw.blood` | The same room for the small renderer |
+| `made.blood`, `heard.blood`, `listen.blood` | Sounds made by rule; which of them is heard when; and what a run sounds like, judged with no device |
+| `place.blood` | From a game's own level and light (`kit`) to a `Room`; how unsteady a lamp is |
+| `asks.blood` | What a game's image is asked for: its place, and after each tick what it says. And a fresh world of an image, tried for some ticks in a second process |
+| `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
+| `roofs.blood` | Which pieces of a level keep rain and snow off: what is still, larger than a beam and over one's head |
+| `mood.blood` | The look of a light between what it is and what it turns into, and its smoke, rain and glare |
+| `bears.blood` | What a place asks of a frame beside what one bears, in words: `look`'s `TOO MUCH` |
+| `gait.blood` | The clips of the figure that needs no file: it stands, walks, goes back and runs |
+| `speech.blood` | The words of such a game over a picture, in the words of the device in the hand |
+| `app/` | The program that a game of one's own ships as (`duniya app`, `pkg/ship`); `app/page/` is the same on a page (`duniya page`, `pkg/page`) |
+| `handover.blood` | How smooth the way from play to a scene and back is |
+
+Nothing here reaches the world: it is handed a `Run` to read, so a tape has the same hashes drawn or not, heard or not.
+
+## Grants
+
+As in [`walk`](../walk/README.md#grants), whose code this was: `.Fs`, `.Process`, `.Clock` and `.Stdio` are for `bench.blood` alone, which watches
+sources, runs the compiler and says what came of it; `.Scheduler` is `phys`'s and the thread's that feeds the loudspeaker; `.Env` is `gfx`'s.

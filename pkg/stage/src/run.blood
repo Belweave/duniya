@@ -1,0 +1,215 @@
+/// The room being played: the world, its tape, the hash of every tick, and the camera. Neither the window nor the tape's file
+/// is known here. One who plays by hand, by a script or by a tape gives a record a tick to `Run.tick`, and gets a picture.
+namespace stage
+
+pub struct Run {
+    room: Room
+    tape: sim.Tape = sim.Tape.new()
+    /// The hash of both halves after each tick.
+    hashes: Vec<u64> = []
+    before: Still = Still {}
+    now: Still = Still {}
+    cam: camera.Follow = camera.Follow {}
+    /// How fast the walker came down in the last tick, if it did.
+    landed: f32 = 0.0
+    /// The figure that follows the walker, if there are clips for one.
+    figure: Option<Moving> = .None
+    /// What the scene, if one runs, has of the picture: after the tick before, and after the last.
+    was_seen: scene.View = scene.View {}
+    seen: scene.View = scene.View {}
+    /// Ticks since a scene began to take the picture; 0 while the player has all of it.
+    scene_ticks: u64 = 0
+    handing: camera.Handing = camera.Handing {}
+    /// Ticks made since the last picture while the player waits for a scene to be over.
+    hurried: u64 = 0
+    /// The torch, which is only drawn: no tick reads it.
+    torch: Torch = Torch {}
+    /// What the game says can be read and heard after the last tick, and how bright it has each lamp: after the tick before, and after the last.
+    say: kit.Say = kit.Say {}
+    say_before: kit.Say = kit.Say {}
+    dims: Vec<f32> = []
+    dims_before: Vec<f32> = []
+    /// Done to the world with the next tick, and written into its record: as where the player begins, when that is not the level's start.
+    edits: Vec<sim.Edit> = []
+    priv snap: sim.Snapshot = sim.Snapshot.new()
+}
+
+/// A tick that could not be made, and why.
+@derive(Eq, Show)
+pub struct Stopped { why: str }
+
+pub fn Run.start(move room: Room) -> Run fails { phys.Refusal } {
+    let r = Run { room }
+    r.tape.made_for(r.room.world.physics.shapes())
+    sim.phase_snapshot(mut r.room.world)?
+    r.settle()
+    r
+}
+
+/// One tick. The record goes on the tape first, and what the world is given is read back from there.
+pub fn Run.tick(mut r: Run, input: sim.Input, session: play.Session) needs { api.Ask } fails { Stopped } {
+    r.with_figure { mut m, mut w => m.numbers(mut w, session) }
+    let edits = std.mem.take(mut r.edits)
+    try {
+        r.tape.push(input, edits)?
+        session.step(mut r.room.world, r.tape.at(r.room.world.tick))?
+        session.snapshot(mut r.room.world, mut r.snap)?
+        r.was_seen = r.seen
+        r.seen = scene.View.of({ i => session.ask(mut r.room.world, "view", i) })
+        r.scene_ticks = if r.seen.eyes > 0.0 { r.scene_ticks + 1 } else { 0 }
+        if r.seen.hurry { r.hurried += 1 }
+        if r.room.speaks { r.heed(said_by(session, mut r.room.world)) }
+    } catch {
+        sim.GameStopped { tick, code } => fail Stopped { why: "the game stopped tick $tick with its code $code" },
+        sim.Nan { field, index } => fail Stopped { why: "tick ${r.room.world.tick}: $field of number $index is not a number" },
+        api.Refused { why } => fail Stopped { why: "tick ${r.room.world.tick}: the game's half could not be packed: $why" },
+        _ => fail Stopped { why: "tick ${r.room.world.tick}: the tape, the physics world or a walker refused" },
+    }
+    r.after_tick()
+}
+
+/// The hash of both halves as they are now: at tick 0 it is what a tape file of this place is held against.
+pub fn Run.hash_now(mut r: Run, session: play.Session) -> Option<u64> needs { api.Ask } {
+    let done: Option<()> = try session.snapshot(mut r.room.world, mut r.snap)
+    if done is .None { return .None }
+    .Some(r.snap.hash())
+}
+
+/// The same with no game half: for tests, which have no compiler.
+fn Run.tick_alone(mut r: Run, input: sim.Input) fails { Stopped } {
+    try {
+        r.tape.push(input, [])?
+        sim.step(mut r.room.world, sim.Game.none(), r.tape.at(r.room.world.tick))?
+        r.room.world.snapshot(sim.Game.none(), mut r.snap)?
+    } catch { _ => fail Stopped { why: "tick ${r.room.world.tick} was refused" } }
+    r.after_tick()
+}
+
+/// Lets the figure, if there is one, do something with the world beside it.
+fn Run.with_figure(mut r: Run, f: (mut Moving, mut sim.World) -> ()) {
+    let out = std.mem.replace(mut r.figure, .None)
+    if move out is .Some(m) {
+        f(mut m, mut r.room.world)
+        r.figure = .Some(move m)
+    }
+}
+
+fn Run.after_tick(mut r: Run) {
+    r.hashes.push(r.snap.hash())
+    if r.tape.len() > 0 && r.room.light.torch { r.torch.tick(r.tape.at(r.tape.len() - 1).input(0)) }
+    r.follow()
+}
+
+/// The same for a world that somebody else steps: what the player's hands did in the tick is told.
+pub fn Run.took(mut r: Run, input: sim.Input) {
+    if r.room.light.torch { r.torch.tick(input) }
+    r.follow()
+}
+
+/// What is seen takes up the world as the last tick left it: where everything was and is, and the figure.
+pub fn Run.follow(mut r: Run) {
+    let was = std.mem.replace(mut r.now, Still.of(r.room.world))
+    r.before = was
+    r.landed = 0.0
+    for h in r.room.world.frame.happened { if h.did == .Landed { r.landed = h.speed } }
+    let landed = r.landed
+    r.with_figure { mut m, mut w => m.tick(w, landed) }
+}
+
+/// The game's words, sounds and lamps after a tick.
+pub fn Run.heed(mut r: Run, move said: Option<kit.Say>) {
+    r.dims_before = std.mem.take(mut r.dims)
+    r.say_before = std.mem.replace(mut r.say, move said ?? kit.Say {})
+    for _ in 0..r.room.light.lamps.len() { r.dims.push(1.0) }
+    for d in r.say.dims { if d.lamp < r.dims.len() { r.dims[d.lamp] = std.f32.clamp(d.to, 0.0, 8.0) } }
+}
+
+/// How bright a lamp is, `t` of the way from the tick before to the last: as the game has it, and as unsteady as it is.
+pub fn Run.lamp_at(r: Run, place: u64, t: f32) -> f32 {
+    let now = if place < r.dims.len() { r.dims[place] } else { 1.0f32 }
+    let was = if place < r.dims_before.len() { r.dims_before[place] } else { now }
+    let l: view Hung = r.room.light.lamps[place]
+    let k = was + (now - was) * t
+    if l.flicker <= 0.0 { k } else { k * unsteady(l.flicker, place, ((r.room.world.tick % 36000).to_f32() + t) * sim.DT) }
+}
+
+/// What is seen is as the world is now, with nothing before it: at the start, and after the world was put to another tick.
+pub fn Run.settle(mut r: Run) {
+    // Where things are is read from the frame that a tick leaves, and one who was put elsewhere since is not there in it.
+    let _ = try sim.phase_snapshot(mut r.room.world)
+    r.now = Still.of(r.room.world)
+    r.before = Still.of(r.room.world)
+    r.landed = 0.0
+    r.with_figure { mut m, mut w => m.settle(w) }
+}
+
+/// How much of a way a ball gets in the world.
+pub fn free(p: phys.World, from: camera.V3, radius: f32, along: camera.V3) -> f32 {
+    match try p.cast_sphere(v(from.x, from.y, from.z), radius, v(along.x, along.y, along.z), phys.Asking {}) {
+        .Ok(.Some(h)) => h.fraction,
+        .Ok(.None) => 1.0,
+        .Err(_) => 0.0,
+    }
+}
+
+/// One number for the room as it is built, before anybody has moved in it: a log names the room it was made in by it.
+pub fn Room.mark(mut r: Room) -> u64 fails { sim.Nan, phys.Refusal } {
+    let snap = sim.Snapshot.new()
+    r.world.snapshot(sim.Game.none(), mut snap)?
+    snap.hash()
+}
+
+/// What to say before a session is played again in the room that has the mark `here`, if its log names the room `made`: whether it
+/// can be played at all, and why it may not go as written.
+pub fn same_room(made: Option<u64>, here: u64) -> (bool, str) {
+    match made {
+        .Some(m) => if m == here { (true, "") } else { (false, "this session was made in another room") },
+        .None => (true, "this session may have been made in another room: its log is of the time before logs said in which"),
+    }
+}
+
+/// The most ticks that are made for one picture while a scene is skipped. More than the longest scene takes, so that nothing of it is seen between:
+/// the skip of nine seconds is one picture that comes late, by a tenth of a second on an M3 and more on an older machine (`tools/scene.sh` measures it). A scene that never ends is stopped by its
+/// script's `limit`, and a picture is shown at the latest after this many.
+const HURRY: u64 = 2000
+
+/// Whether the next tick is to be made at once and shown to nobody, for the player skips what is going on (`scene.Control.skip`). A frame loop
+/// then owes itself one tick more: `if r.hurries() { h.owed += sim.DT }` after each.
+pub fn Run.hurries(r: Run) -> bool { r.seen.hurry && r.hurried < HURRY }
+
+/// The look after the player's hands have turned it from `was` to `now`: less of it while a scene has some of the picture, nothing of it while it has all.
+pub fn Run.turned(r: Run, was: camera.Look, now: camera.Look) -> camera.Look {
+    let k = camera.look_left(r.seen.eyes)
+    if k == 1.0 { return now }
+    camera.Look { yaw: core.maths.wrap_angle(was.yaw + core.maths.wrap_angle(now.yaw - was.yaw) * k), pitch: was.pitch + (now.pitch - was.pitch) * k }
+}
+
+/// The camera's next picture, `t` of the way from the tick before to the last, `seconds` after the picture before.
+pub fn Run.look(mut r: Run, look: camera.Look, t: f32, seconds: f32) -> camera.Seen {
+    let me = seen_at(r.before, r.now, t)
+    let m = r.room.world.walkers[0].mover
+    // As high in the walker as the ball still fits.
+    let inside = c3(me.position).add(camera.v3(0.0, m.half_height + m.radius - r.cam.rig.ball - 0.03, 0.0))
+    // Out of `r` while it asks `r`'s physics.
+    let cam = std.mem.replace(mut r.cam, camera.Follow {})
+    // After ticks that nobody saw the camera does not run after the walker: it is there.
+    let seen = cam.look(camera.Subject { inside, cut: r.hurried > 0 }, look, seconds) { from, radius, along => free(r.room.world.physics, from, radius, along) }
+    r.cam = move cam
+    // After a skip there is no way from the picture before to this one.
+    let v = if r.hurried > 0 { r.seen } else { scene.View.between(r.was_seen, r.seen, t) }
+    r.hurried = 0
+    if v.eyes == 0.0 && !r.handing.begun { return seen }
+    let (mine, ball) = (camera.Aim { pose: seen.pose, reach: seen.away }, r.cam.rig.ball)
+    let handing = r.handing
+    if v.eyes > 0.0 && v.eyes < 1.0 { v.choose(mut handing, mine, inside, ball) { from, radius, along => free(r.room.world.physics, from, radius, along) } }
+    let pose = v.picture(mut handing, mine)
+    r.handing = handing
+    if v.eyes < 1.0 {
+        pose.eye = camera.in_sight(pose.eye, inside, ball, camera.eased(v.eyes)) { from, radius, along => free(r.room.world.physics, from, radius, along) }
+    }
+    // What is said of the player's camera is said of the picture: how far it is from the walker, and nothing is in the way of a scene's.
+    camera.Seen { pose, away: pose.eye.sub(inside).length(), blocked: seen.blocked && v.eyes < 1.0, jumped: seen.jumped && v.eyes < 1.0 }
+}
+
+/// Whether the eye is nearer to anything than the camera's ball, less a centimetre and a half: THE check of the promise, asked of the world anew.
+pub fn Run.is_in_wall(r: Run, eye: camera.V3) -> bool { free(r.room.world.physics, eye, r.cam.rig.ball - 0.015, camera.v3(0.0, 0.001, 0.0)) < 1.0 }

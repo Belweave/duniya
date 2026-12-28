@@ -18,7 +18,8 @@ MIT, copyright José García (see `LICENSE` beside this file). Three things diff
    `src/menu_tests.blood`. The menu itself is not here: `src/app_menu.blood`.
 
 Nothing else was changed. `package.blood` is not copied (its `ffi`
-symbols are in `pkg/host/package.blood`), nor is `web.js`, so the browser part cannot run from this copy. See the whole difference with:
+symbols are in `pkg/host/package.blood`), nor is `web.js`: on a page `pkg/page/web/page.js` answers in its
+place, by the same names and numbers. See the whole difference with:
 
     diff -r vendor/bgpu/pkg/bgpu-window pkg/host/src/bgpu_window
 
@@ -28,5 +29,4 @@ of bgpu yet; without it Command-Q is Q again): delete this folder, add
 `Ffi {}`, drop the `bgpu_core` and `bgpu_types` deps, and write `bgpu_window` for `host.bgpu_window` in
 `src/window.blood` and `src/host_tests.blood`. Then run `pkg/host/tools/window.sh --seconds 3`.
 
-Only the macOS part has been run (on an Apple M3). The Windows, X11, Wayland and browser parts are carried and
-compiled but have never been run from here.
+The macOS part has been run (on an Apple M3), and the browser part (`pkg/walk/tools/page.sh`). The Windows, X11 and Wayland parts are carried and compiled but have never been run from here.

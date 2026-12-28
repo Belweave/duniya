@@ -66,6 +66,10 @@ refresh while the window is seen. The 60 Hz tick is not this package's: `each` d
 soon after `run`: a log-out waits for that. A key that goes down with Command held is the menu's and never in `Input`; one that comes up
 is always told, so none stays held. The code is `src/app_menu.blood`.
 
+**On a page.** Built for WebAssembly the same `Window`, `run` and `run_frames` work on a canvas, with keys, mouse, a held mouse and a pad, if
+the page gives what `package.blood` names: [`pkg/page`](../page/README.md) does. There is one window then, and its size is the page's.
+`Speakers` has no layer there yet.
+
 ## Gamepad
 
 ```blood
@@ -132,6 +136,7 @@ let tick = i.summary(host.Bindings.usual())      // move_y == 1; the changes are
 | `Input` | What is held (`held`, `buttons`, `pointer_x/y`) and what changed since the last settle (`pressed`, `released`, `buttons_pressed`, `buttons_released`, `look_dx/dy`, `scrolled`), `close_asked`, `events`. | above |
 | `Input.take(event)` | Folds one event in. The system's repeats of a held key are not changes. | above |
 | `Input.settle()` | Forgets the changes, keeps what is held. | `frame.input.settle()` |
+| `take_press` | Of one key: did it go down since the last settle? That press is then forgotten. For what a frame does by itself, as frames may come faster than ticks. | `if i.take_press(.Tab) { .. }` |
 | `is_held`, `was_pressed`, `was_released`, `is_active` | Of one key. `is_active`: held now, or pressed since the last settle. | `i.is_active(.Space)` |
 | `Bindings` | Which keys make which part of a summary: `left right forward back`, and up to `BOUND_KEYS` (13) `buttons`. Data: a game brings its own. | `host.Bindings.usual()` (W A S D, arrows) |
 | `Input.summary(bindings)` | Cuts one tick's `Summary` and settles. Call it once a tick. | above |

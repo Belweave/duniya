@@ -179,7 +179,7 @@ commands address moments by name, never by seconds, because the scene will grow.
 
 | Command | Returns |
 |---|---|
-| `look` | A picture. Colour, depth, normals, ids, overdraw, lightmap density, motion vectors. `--sheet` puts several moments on one sheet so motion is judged in motion. `--around THING` is a turntable: front, side, behind. Built: a plain picture, a marked one with a numbered box round each thing, and a report that needs no eyes (below). Not built: normals, overdraw, lightmap density, motion vectors, `--sheet`, `--around`. |
+| `look` | A picture. Colour, depth, normals, ids, overdraw, lightmap density, motion vectors. `--sheet` puts several moments on one sheet so motion is judged in motion. `--around THING` is a turntable: front, side, behind. Built: a game's own place as the player sees it, lit, small, with full-size cuts (`--cut`) and what was counted of its light; a plain picture, a marked one with a numbered box round each thing, and a report that needs no eyes (below). Not built: normals, overdraw, lightmap density, motion vectors, `--sheet`, `--around`. |
 | `pick X,Y` | The entity, mesh, material, triangle and texel under a pixel. Not built as a command. In `pkg/sense` a dot is answered with the thing's number and name, metres ahead and the colour (`seen.at(x, y)`), and no mesh, material, triangle or texel. |
 | `listen` | Loudness (LUFS), true peak, gaps, a spectrogram picture, and the list of sound events with time, place and level at the listener. |
 | `feel` | Input-to-picture latency, camera response to a stick step, foot slide, time spent in hit stop. |
@@ -250,18 +250,24 @@ made from the program itself. A command of two parts may be typed as two words (
 | `apply FILE`, `run FILE.blood` | `run FILE` | a file of command lines, all or nothing in one session. There is no form in Blood |
 | `undo`, `redo`, `snapshot`, `restore` | `rewind` | `rewind N` or `--to TICK` goes back, and `step` comes forward along the kept tape. The four are not built |
 | `sim --tape T --until MOMENT` | `tape-run FILE --until TICK --every N` | by tick, with state hashes. Moments are not built |
-| `step N`, `rewind N` | the same | `step` takes `--walk`, `--turn` and `--jump` as the player's input for those ticks, and `--fresh` to leave the tape's future. It says what the game did apart from what physics did: which systems, to which things, how much |
+| `step N`, `rewind N` | the same | `step` takes `--walk`, `--turn`, `--jump` and more as the player's input for those ticks, `--to` a place to walk to, and `--fresh` to leave the tape's future. It says what the game did apart from what physics did: which systems, to which things, how much |
 | `tape record`, `tape cut`, `tape splice` | `tape-save FILE` | a session always records; `tape-save` writes it. Cut and splice are not built |
 | `look` | `look` | above |
+| not in the tables | `new FOLDER` | a folder with a small game of one's own, from `pkg/kit/starter`: its level, its light and what happens, which the engine asks its image for. Nothing is written over, and nothing of the engine is copied |
+| `play` | `play` | the project's game in a window, in a process of its own; edits are taken while it is open. `--unseen FILE` goes through the same loop with no window and no sound |
+| `look --sheet` for motion | `film FILE` | the last ticks again as an .mp4 with ffmpeg, and twelve of its pictures on one sheet. It also says what a frame of them takes the chip, and `TOO MUCH` when that is more than 60 a second have |
+| `export` | `app` | an `.app` of the project's game, tried in an empty home; with `--tape` it must play it to the same hash. It is not signed for other Macs |
+| not in the tables | `page` | the project's game as a folder for any web server, tried in a browser with no window before the answer says it plays; `--untried` where there is none. The size, the browser, how to look at it here |
+| not in the tables | `words [NAME]` | what a game's own code can say (`pkg/kit`), read from its sources: all in a line each, or one with every field and its unit |
 | `pick` | in `sense`, no command | above |
 | `lint` | `lint` | holds the program against its own rules: every surface made from the registry, the two lists equal. No budgets |
 | `measure` | `measure` | how fast the world steps: one round to warm, 3 to 15 measured, median and worst, one line under `metrics/`. Not the frame, a throttled machine, or old against new |
-| `listen` | no command yet | what it is to answer is made by `pkg/walk/tools/walk.sh --listen FILE.tape` for the grey room: loudness, true peak, silences, a picture, and each sound with its tick, its place and its level at the ears, in this chapter's envelope |
-| `play`, `bot`, `feel`, `trace`, `why`, `check`, `test`, `judge`, `qa`, `cook`, `bake`, `pack`, `bring`, `mocap`, `scan`, `export`, `task`, `note` | not built | the gate is the script `tools/check.sh`; the window is `pkg/walk/tools/walk.sh`; an app is made by `pkg/walk/tools/ship.sh` |
+| `listen` | `listen --ticks N` | the last ticks of a game's own place again: loudness, true peak, what is wrong, a picture, and each sound that began with its tick and its level at the ears. The grey room has the same as `pkg/walk/tools/walk.sh --listen FILE.tape` |
+| `bot`, `feel`, `trace`, `why`, `check`, `test`, `judge`, `qa`, `cook`, `bake`, `pack`, `bring`, `mocap`, `scan`, `task`, `note` | not built | the gate is the script `tools/check.sh` |
 | sessions (section 6) | `session-new`, `session-list`, `session-drop`, `daemon-stop`, `daemon`, `mcp` | three commands, not one with sub-verbs |
-| not in the tables | `load LEVEL` | a level is a Blood function in `pkg/world` for now, standing in for placement text. One exists: `gym`. `--without-game` leaves the project's game out of that world |
+| not in the tables | `load [LEVEL]` | with no name the place of the project's own game, a plain value in its code (`pkg/kit`); `gym` is the engine's test room, a Blood function in `pkg/world`. `--without-game` leaves the project's game out of that world |
 | not in the tables | `call NAME ARGS` | any command by name, its arguments as one JSON object |
-| not in the tables | `swap` | new game code into the running world (chapter 10, section 9) |
+| not in the tables | `swap` | new game code into the running world (chapter 10, section 9). A changed light is taken with it. A changed level cannot be: the place is begun anew with the player where they stood, and the answer says so |
 | not in the tables | `count` | a test box, and its help says so |
 
 Every command reports `takes: guess`: no command's own duration has been measured.
@@ -352,9 +358,9 @@ The server is the same commands over MCP, shaped for a model's context.
 
 **As built** (`pkg/mcp`):
 
-- **Fourteen tools, and the rule for which.** Each command of the first loop is a tool of its own; the rest go
+- **Fifteen tools, and the rule for which.** Each command of the first loop is a tool of its own; the rest go
   through `call`. Today: `guide`, `describe`, `status`, `call`, `load`, `list`, `show`, `move`, `push`,
-  `step`, `look`, `rewind`, `session-new`, `swap`.
+  `step`, `look`, `rewind`, `new`, `session-new`, `swap`.
 - **No `outputSchema`.** Results are typed (`cmd.Did<R>`) and `describe --full` gives their
   schema, but offering a schema with each tool cost 2.5 times the tool list.
 - **On Blood's own `mcp`, `mcp.stdio` and `jsonrpc`**, over stdio. Local HTTP, resources,

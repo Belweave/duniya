@@ -29,22 +29,36 @@ pub struct GamePlan {
     pub program: str,
     /// The compiler.
     pub blood: str,
+    /// The engine's packages the game uses beside `api`, as `package.blood` beside its sources lists them.
+    pub beside: Vec<live.Beside>,
+    /// The clips of the figure, if the game brings a person's motion: `clips.anim` beside its sources. Empty for none.
+    pub clips: str,
     /// Why the project has no game half, in words; empty when it has one.
     pub why_none: str,
 }
 
 /// The plan of a process that has no game: a front that is no daemon, a test.
 pub fn GamePlan.none(why: str) -> daemon.GamePlan {
-    daemon.GamePlan { game: "", api: "", scratch: "", kept: "", program: "", blood: "blood", why_none: why.clone() }
+    daemon.GamePlan { game: "", api: "", scratch: "", kept: "", program: "", blood: "blood", beside: [], clips: "", why_none: why.clone() }
 }
 
 pub fn GamePlan.has(p: daemon.GamePlan) -> bool { !p.game.is_empty() }
+
+/// Whether the project's game has a place of its own, said in the words of `kit`. One without runs on the engine's test level.
+pub fn GamePlan.has_place(p: daemon.GamePlan) -> bool {
+    for b in p.beside { if b.name == "kit" { return true } }
+    false
+}
+
+pub fn GamePlan.sources(p: daemon.GamePlan) -> live.Sources {
+    live.Sources { api: p.api.clone(), game: p.game.clone(), scratch: p.scratch.clone(), toolchain: TOOLCHAIN, blood: p.blood.clone(), kept: p.kept.clone(), beside: p.beside.clone() }
+}
 
 /// What `play` is given for a level: the sources, this program as the rehearser with the
 /// level's name, and the bodies the game may act on.
 pub fn GamePlan.setup(p: daemon.GamePlan, level: str, move bodies: Vec<phys.Body>) -> play.Setup {
     play.Setup {
-        sources: live.Sources { api: p.api.clone(), game: p.game.clone(), scratch: p.scratch.clone(), toolchain: TOOLCHAIN, blood: p.blood.clone(), kept: p.kept.clone() },
+        sources: p.sources(),
         rehearser: [p.program.clone(), "$REHEARSE_LEVEL$level"],
         bodies,
     }
@@ -52,6 +66,16 @@ pub fn GamePlan.setup(p: daemon.GamePlan, level: str, move bodies: Vec<phys.Body
 
 priv fn stage_said(what: str) -> cmd.Refusal {
     not(.SimStopped, what, "status, then `load gym --replace` if the world is of no more use; report it")
+}
+
+/// An image of the game that is built and open, and what it says of its place: before there is a world.
+pub struct Placed {
+    pub id: str
+    /// `.None` for a game with no place of its own.
+    pub said: Option<stage.Said>
+    pub clips: Vec<u8>
+    /// How long the compiler took, in nanoseconds; 0 when these very sources were built before.
+    pub build_ns: u64
 }
 
 /// Runs the game half of a world. Nothing behind it reads a clock in a tick: only `open` and
@@ -79,10 +103,28 @@ pub service Stage {
     fn told(s: play.Session) -> play.Told;
     /// How many rows the game's state holds.
     fn rows(s: play.Session) -> u64 fails { cmd.Refusal };
+    /// The image of the sources as they are now (`id` empty) or a kept one, and its place. Building one is all that this can take long over.
+    fn place(plan: daemon.GamePlan, id: str) -> daemon.Placed fails { cmd.Refusal };
+    /// The place that the image which runs now says.
+    fn place_of(s: play.Session) -> Option<stage.Said>;
+    /// Asks the game what it says after a tick, for what follows the world.
+    fn asks(s: play.Session, mut w: sim.World, mut r: stage.Run);
+    /// Runs a fresh world of the kept image `id` for some ticks in a second process. Why it did not hold, or nothing.
+    fn tried(plan: daemon.GamePlan, id: str) -> str;
 }
 
 priv fn no_stage(what: str) -> cmd.Refusal {
     daemon.refusal(.DaemonOnly, "$what needs a game half, and this process runs none", "report it; only the daemon runs a game")
+}
+
+/// Why a game's image could not be opened, in words that lead on.
+priv fn not_started(game: str, said: str) -> cmd.Refusal {
+    // An image finds the runtime in the program that loads it, and only a program built to show it has one to find.
+    let no_runtime = said.contains("as a library")
+    let hint = if no_runtime { " (if the file is there and whole, this program was built without `--export-rt` and can load no image)" } else { "" }
+    // The sources are not at fault then, so the way on is another program, not another game.
+    let next = if no_runtime { "build the program again with `blood build --release --export-rt duniya.main -o bin/duniya`, run `duniya daemon-stop`, then load again; only if the image file named above is missing or cut short, mend the game's sources ($game)" } else { "mend the game's sources ($game), then load again" }
+    not(.GameRefused, "the game could not be started: $said$hint", next)
 }
 
 /// The layer of every process that runs no image.
@@ -99,6 +141,10 @@ pub layer Stage.None: Stage {
     fn forget(_s: play.Session) {}
     fn told(_s: play.Session) -> play.Told { nothing_told() }
     fn rows(_s: play.Session) -> u64 fails { cmd.Refusal } { fail no_stage("reading the game's state") }
+    fn place(_plan: daemon.GamePlan, _id: str) -> daemon.Placed fails { cmd.Refusal } { fail no_stage("a game's own place") }
+    fn place_of(_s: play.Session) -> Option<stage.Said> { .None }
+    fn asks(_s: play.Session, mut _w: sim.World, mut _r: stage.Run) {}
+    fn tried(_plan: daemon.GamePlan, _id: str) -> str { "this process runs no image" }
 }
 
 /// The daemon's layer: `play`, with the real loader and the real compiler under it.
@@ -122,15 +168,7 @@ pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, std.sys.Fs,
         let started = if build { try play.start(setup) { => std.sys.Clock.now() } } else { try play.start_kept(setup, id) }
         match move started {
             .Ok(s) => s,
-            .Err(live.Failed { why }) => {
-                let said = live.one_line(why)
-                // An image finds the runtime in the program that loads it, and only a program built to show it has one to find.
-                let no_runtime = said.contains("as a library")
-                let hint = if no_runtime { " (if the file is there and whole, this program was built without `--export-rt` and can load no image)" } else { "" }
-                // The sources are not at fault then, so the way on is another program, not another game.
-                let next = if no_runtime { "build the program again with `blood build --release --export-rt duniya.main -o bin/duniya`, run `duniya daemon-stop`, then load again; only if the image file named above is missing or cut short, mend the game's sources (${setup.sources.game})" } else { "mend the game's sources (${setup.sources.game}), then load again" }
-                fail not(.GameRefused, "the game could not be started: $said$hint", next)
-            },
+            .Err(live.Failed { why }) => fail not_started(setup.sources.game, live.one_line(why)),
         }
     }
     fn shut(move s: play.Session) { s.close() }
@@ -164,10 +202,50 @@ pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, std.sys.Fs,
     fn rows(s: play.Session) -> u64 fails { cmd.Refusal } {
         try { s.live.rows()? } catch { api.Refused { why } => fail stage_said("the game's state could not be counted: $why") }
     }
+    fn place(plan: daemon.GamePlan, id: str) -> daemon.Placed fails { cmd.Refusal } {
+        let sources = plan.sources()
+        let kept = !id.is_empty() && there(live.kept_file(sources.kept, id))
+        let got: Result<play.Opened, live.Failed> = if kept {
+            let image = try play.opened_kept(sources, id)
+            match move image { .Ok(i) => .Ok(play.Opened { image: move i, ns: 0 }), .Err(e) => .Err(e) }
+        } else { try play.opened(sources) { => std.sys.Clock.now() } }
+        let opened = match move got { .Ok(o) => o, .Err(live.Failed { why }) => fail not_started(plan.game, live.one_line(why)) }
+        let play.Opened { image, ns } = move opened
+        let now = live.id_of(image.path) ?? ""
+        if !id.is_empty() && now != id { fail not(.ImageMissing, "the game's image $id is not kept on this machine (${sources.kept}), and the game's sources here build $now, another image", "put the game's sources back as they were for $id; or load the level again for a new world") }
+        let said = try { stage.asked_of(image)? } catch { stage.NoPlace { why } => fail not(.GameRefused, why, "build the program again, `duniya daemon-stop`, then load again") }
+        let clips: Vec<u8> = if !plan.clips.is_empty() && there(plan.clips) { std.sys.Fs.read(plan.clips) ?? [] } else { [] }
+        daemon.Placed { id: now, said: move said, clips, build_ns: ns }
+    }
+    fn place_of(s: play.Session) -> Option<stage.Said> { try { stage.asked_of(s.live.image)? } catch { _ => .None } }
+    fn asks(s: play.Session, mut w: sim.World, mut r: stage.Run) { r.asks(mut w, s) }
+    fn tried(plan: daemon.GamePlan, id: str) -> str {
+        let job = try live.Job.start([plan.program.clone(), "${stage.TRY_IMAGE}${live.kept_file(plan.kept, id)}"], "", std.path.join(plan.scratch, "try.log"))
+        match move job {
+            .Ok(j) => { let ended = j.end(); if ended.code == 0 { "" } else { plan.sources().named(live.verdict_why(ended)) } },
+            .Err(live.Failed { why }) => why.clone(),
+        }
+    }
 }
 
 priv fn there(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+/// The packages that `package.blood` beside a game's sources lists, `api` left out: the word in quotes behind each `name:` of a `Dep`.
+priv fn listed_beside(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("//") || !l.contains("Dep {") { continue }
+        let at = l.find("name: \"") ?? continue
+        let rest = l[at + 7..l.len()].clone()
+        let end = rest.find("\"") ?? continue
+        let name = rest[0..end].clone()
+        if name != "api" && !out.contains(name) { out.push(name) }
+    }
+    out.sort()
+    out
 }
 
 /// Where the daemon of a project finds its game. The game's sources are the project's
@@ -187,6 +265,14 @@ pub fn find_game(project: str, program: str) -> daemon.GamePlan needs { std.sys.
     let api = if there(own) { own.clone() } else if !beside.is_empty() && there(beside) { beside.clone() } else {
         return daemon.GamePlan.none("the project has a game in $game, and the engine's api sources, which every image is built with, are neither at $own nor at $beside")
     }
+    // The other packages of the engine that the game names lie beside `api`'s.
+    let packages = try { std.path.parent(std.path.parent(api)?)? } catch { _ => "" }
+    let beside: Vec<live.Beside> = []
+    for name in listed_beside(std.sys.Fs.read_text(std.path.join(project, "game/package.blood")) ?? "") {
+        let from = std.path.join(packages, "$name/src")
+        if !there(from) { return daemon.GamePlan.none("the game in $game uses the package `$name` (game/package.blood says so), and the engine has none at $from") }
+        beside.push(live.Beside { name: name.clone(), from })
+    }
     // The compiler: the one on the path, or the one a toolchain installs in the home folder.
     let blood = "blood"
     let on_path = false
@@ -203,7 +289,7 @@ pub fn find_game(project: str, program: str) -> daemon.GamePlan needs { std.sys.
     }
     daemon.GamePlan {
         game, api, scratch: std.path.join(project, ".duniya/game/scratch"), kept: std.path.join(project, ".duniya/game/kept"),
-        program: program.clone(), blood, why_none: "",
+        program: program.clone(), blood, beside, clips: std.path.join(project, "game/clips.anim"), why_none: "",
     }
 }
 
@@ -221,6 +307,18 @@ pub fn rehearse(a: live.Asked, args: Vec<str>) -> u8 needs { live.Loader, api.As
         if word.starts_with(REHEARSE_LEVEL) { level = word[REHEARSE_LEVEL.len()..word.len()].clone() }
     }
     if !world.good_level(level) { return unfit("the rehearsal was not told which level to build") }
+    if level != GYM {
+        // A game's own place is what the new image says it is; one with another level is not swapped in but begun anew, so this one fits.
+        let opened = try live.open(a.image)
+        let image = match move opened { .Ok(i) => i, .Err(api.Refused { why }) => return unfit(why) }
+        let got = try stage.asked_of(image)
+        let said = match move got { .Ok(s) => s, .Err(stage.NoPlace { why }) => return unfit(why) }
+        let .Some(place) = move said else { return unfit("the image says no place") }
+        let laid = try stage.placed(place.level, place.light)
+        let room = match move laid { .Ok(r) => r, .Err(stage.NoPlace { why }) => return unfit(why) }
+        let stage.Room { world: fresh, named, .. } = move room
+        return play.rehearse(a, move fresh, named.view_of())
+    }
     let made = try world.build(level)
     let Result.Ok(built) = move made else { return unfit("the level `$level` could not be built for the rehearsal") }
     let moving = built.moving()

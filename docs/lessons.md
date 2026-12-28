@@ -16,6 +16,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **To move a linear value out of a field, use `std.mem.replace`.** `move r.step` is refused, and the first message does not say so.
 - **A closure given to a world query may not capture a field of the struct that holds the world.** Take the field out with `std.mem.take` first and put it back after.
 - **Native Blood has no fibers.** The deterministic task runtime suspends only in the test machine. In a built program a fork runs in place.
+- **Closures handed on in a loop of `main` can be refused as `UseUninit`**, in a place that has nothing to do with the last change ([blood#3750](https://github.com/anomalyco/blood/issues/3750)). Put the call with its closures into a function of its own.
+- **`f(clock())` asks the clock before `f` waits.** A build that took 1.7 s was reported as 2 ms. Hand the clock over, and ask it when the work is done.
 - **"First-party" does not mean pure Blood.** Blood's `ui` package carries C and Objective-C. Read what a package links.
 - **A newer compiler can close a gap that an older library leaned on.** Before you call it a compiler's fault, try the smallest form on both versions.
 
@@ -35,6 +37,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 ## Checks
 
+- **"It is seen" needs an amount.** A look said that the player was partly hidden and 0.0% of the picture, and the check on the first half passed: the camera stood where the player had been.
 - **A check that has never failed is a guess.** Plant a fault, see it caught, take it out.
 - **A planted fault can be caught by the wrong rule.** One went red because the shortened `PATH` had lost `grep`. Read why a check went red before you count it as proof.
 - **A table of planted faults must build the program it judges.** One used a program that was an hour old and lacked the rule under test, so a sound check looked blind.
@@ -100,3 +103,11 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **Look ahead by distance, not by time.** By time you miss thin things at speed.
 - **Measure play alone before you set a bound for a hand-over.** 40 mm a tick was written down for the hips, and the figure does 126 with no scene at all.
 - **Limit the camera's arm last**, after the smoothing, or the smoothing pushes it through the wall.
+
+## A browser
+
+- **Whatever waits gives the turn back, and the canvas's texture is gone after it.** "Destroyed texture used in a submit" came from a wait for the chip two lines after the texture was taken. Wait first, take it last.
+- **An error of WebGPU reaches nobody who asked.** It comes to the page some frames later. Count the errors there and look at the count, or the picture stays black and every call says all is well.
+- **On a Mac no browser says that a key went up that was held with Command.** Let go of all keys when Command goes up, and when the focus goes.
+- **A scale that the developer tools make up does not reach `devicePixelContentBox`.** Start the browser with `--force-device-scale-factor` to test the canvas's dots.
+- **The browser's own words for a key change while it is held**: `a` becomes `A` with Shift. Remember a key by `code`, not by `key`.

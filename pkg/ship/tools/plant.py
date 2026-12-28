@@ -17,7 +17,7 @@ HALF, PLACE, SESSION = (f"pkg/ship/src/{n}.blood" for n in ("half", "place", "se
 T_HALF = "the linked half is taken by the checks a hot image goes through, runs, and has the id of its sources"
 T_PLACE = "packs are in the bundle and saves under the player's Library, and nowhere else"
 T_WHOLE = "a file of the player's is written whole, a pack that is missing is a failure by its name"
-T_LOG = "a log is the image, then each tick with its hashes"
+T_LOG = "a log is the room, if it is known, the image, then each tick with its hashes"
 T_ASKED = "a double click asks nothing, and a word that is not known is refused"
 SOURCES = [
     ("the linked half has no id", HALF, '"${b.half}${live.image_suffix()}"', '""', T_HALF),

@@ -12,7 +12,7 @@
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
 #   tools/check.sh --only NAME  one step by its short name (clock, check, tests, bits, program,
-#                               lint, one, world, driven, picture, swap, play, sense, scene, ship, plants): for working on that step and for planting a
+#                               lint, one, world, driven, picture, stranger, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
@@ -194,6 +194,20 @@ picture() {
     echo "$out" | tail -1
 }
 
+# A game of one's own, as a stranger makes it (pkg/kit, D-168): the engine as it is published, `duniya new`, and every command and every
+# piece of code of the new folder's own page; the starter's world against the hash every machine gives. --full makes the film and the app too.
+# Planted faults: `python3 pkg/kit/tools/plant.py --trial`.
+stranger() {
+    how=--quick; [ "$level" != full ] || how=""
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" pkg/kit/tools/try.sh $how 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
+    # What a stranger is shown of dressing a place: each recipe put where its page says, and the corner of a street in 145 lines.
+    for one in recipes corner; do
+        out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B "pkg/kit/tools/$one.py" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+        case "$last" in "GREEN: "*|"NOT RUN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
+    done
+}
+
 # Hot swap end to end (D-126, pkg/live): the stand-in host and the game image are built, and
 # fourteen cases are held: a constant, a field, a column, a trap, a snapshot of both halves.
 # Planted fault: `--plant wrong-tick` given to the script.
@@ -219,13 +233,20 @@ ship() {
     case "$last" in "GREEN: "*" stands alone") ;; *) echo "$out" | tail -20; return 1 ;; esac
 }
 
+# The same game as a page (pkg/page, D-164): made, then played in a real browser with no window, to the development build's hashes, one
+# frame drawn natively, and what made-up hands did. Planted faults: its own `--plants`, and the rules' in pkg/page/tools/plant.py.
+page() {
+    out=$(pkg/walk/tools/page.sh 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E '^(NOT HELD|RED|REFUSED|NOT RUN)' | head -20; return 1 ;; esac
+}
+
 step clock   "the world has no hidden clock"           no_hidden_clock
 # A folder of the maintainers' own, not in a published copy, has a check of its own.
 [ ! -d private ] || step private "what stays in private/ stays there" private/tools/check.sh
 step check   "types and ownership"                     blood check pkg examples tools/motion
 step tests   "tests, by their counts"                  tests
 if [ "$level" = quick ]; then
-    left_out "bits program lint one world driven picture swap play sense" "--quick"
+    left_out "bits program lint one world driven picture stranger swap play sense" "--quick"
     echo "QUICK: $(tools/host.sh), $(blood --version). This is not the gate."
     exit 0
 fi
@@ -246,6 +267,7 @@ fi
 step world   "the same world through the program"      same_world
 step driven  "the program, driven and handled roughly" driven
 step picture "a picture off screen, and the same in the dark" picture
+step stranger "a game of one's own, as a stranger makes it" stranger
 step swap    "hot swap, end to end"                    swap
 step play    "the game image on the real world"        play
 step sense   "what an agent sees, by numbers"           sense
@@ -254,6 +276,9 @@ else left_out scene "it wants the figure's clips (pkg/walk/tools/clips.sh)"; fi
 if [ "$(uname)" != Darwin ]; then left_out ship "an .app is made on macOS only"
 elif [ "$level" = full ] || [ "$only" = ship ]; then step ship "the game as an app that needs nothing of ours" ship
 else left_out ship "--full: it wants the figure's clips (pkg/walk/tools/clips.sh)"; fi
+if [ "$(uname)" != Darwin ]; then left_out page "it is held against a program that is made on macOS only"
+elif [ "$level" = full ] || [ "$only" = page ]; then step page "the game in a browser, with no window" page
+else left_out page "--full: it wants the figure's clips and a browser (pkg/walk/tools/page.sh)"; fi
 [ "$level" = full ] || left_out "the judging of times" "a benchmark: --full, on a quiet machine"
 # Each package proves that its own checks can fail. A fault that survives is a failure here.
 planted() {

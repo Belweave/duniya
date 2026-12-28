@@ -1,0 +1,156 @@
+# {{NAME}}: how to work on it
+
+A game made with Duniya, an engine that is driven by commands. It is a yard at night in the rain, somebody who walks in it, lamps, a window with light behind it, and a gate that opens. All
+of it is yours to change. The engine lies elsewhere and is not part of this folder: do not copy it, and do not build it. When a level, a lamp or a rule
+changes, only this game's own code is built, in under a second or two.
+
+## The files
+
+| File | What it says |
+|---|---|
+| `game/src/level.blood` | what is there: shapes and what they are made of, in metres. x to the side, y up, z ahead of where the player begins |
+| `game/src/light.blood` | the lamps, how dark the dark is, mist, rain, steam and smoke, how the picture is graded, and what of it changes when something happens |
+| `game/src/game.blood` | what happens, in every tick, sixty times a second |
+| `game/src/door.blood` | the names of what the engine calls. Nothing to change until you add a system |
+| `RECIPES.md` | nine finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut. Nothing the game reads |
+| `app.json`, `app/icon.png` | the name and the icon of the finished app or page |
+
+## The round
+
+```sh
+./duniya load                      # builds the game and stands at tick 0. Once; from then on, swap
+./duniya look                      # what the player sees, as a picture. Open it
+./duniya step 120 --walk forward   # two seconds, the stick held
+./duniya look --cut gate           # and the gate at full size
+```
+
+Change a file, then:
+
+```sh
+./duniya swap                      # the new code runs from the next tick. Another level: the place is built anew, the player stays
+./duniya look
+```
+
+- **Open every picture.** `look` counts how dark it is, what is burnt out and whether the player can be made out. It cannot tell whether it is good.
+- **Nothing moves until you `step`.** The answer's `player` says where they are, which prompt is on the picture, which lines came up and what was heard.
+- **A refusal changes nothing** and says what to mend: the compiler's words, with the file and the line.
+- **Go somewhere:** `step 400 --to gate`, or `--to 2.5,-1`. It goes straight and does not walk round things. **Do what a prompt says:** `step 30 --use-it`.
+- **Go back:** `rewind --to 0`, then `step` makes the same ticks again. A `step` with an input starts another future.
+- **See it from elsewhere:** `look --view from:4,3,-6:at:0,1,2`, `--view above`. **See everything in plain day:** `look --plain`.
+- **What can be put in:** `./duniya words` lists every shape, stuff, lamp and effect with what it is for; `./duniya words Lamp` says every field of one, in its
+  unit. `RECIPES.md` shows the richest of them at work: read it before you dress a place.
+- **When a look says `TOO MUCH`,** the place asks for more than a frame can bear; it says what of, and what to do.
+- **Everything else:** `./duniya guide`, and `./duniya NAME --help` for one command. Over MCP the same commands are tools (`.mcp.json` is there).
+
+Blood is a new language: do not write it from memory. `blood guide` is two pages, and the files here show all that a small game needs.
+A list has one item a line, with no comma needed at a line's end; a number for a length is written `2.0`, not `2`; a count becomes a length with `.to_f32()`, for there is no `as`.
+
+## Six things, step by step
+
+Each can be put in as it stands. They are run by a test of the engine, in this order.
+
+**1. A thing in the level.** In `level.blood`, into the list under `let all`:
+
+```blood
+        kit.pillar(kit.at(-3.4, 0.0, 2.4), 0.3, 0.92, kit.IRON).named("barrel").loose(25.0)
+```
+
+`kit.slab` is a box from corner to corner, `kit.box` one by its middle and its size; then `kit.ball`, `kit.pillar`, `kit.stairs`, and shapes with a soft
+edge, a bend or a hole (`./duniya words`). What it is of: `kit.STONE`, `PLASTER`, `BRICK`, `TILES`, `EARTH`, `WOOD`, `IRON`, `ASPHALT`, `PLANKS` and
+more, or your own: `kit.Stuff { wet: 0.8, ..kit.STONE }`. `.loose(kg)` can be pushed,
+`.goes()` is sent by the game, `.air()` stops nobody, `.turned(kit.at(0.0, 45.0, 0.0))` turns it, in degrees.
+
+Stairs are many pieces, so they are put in one by one, under the list and just above `kit.Level {`. What a loop hands out is lent: `.clone()` makes it yours.
+
+```blood
+    for p in kit.stairs(kit.at(5.4, 0.0, 2.6), kit.at(0.0, 0.0, 0.34), 0.2, 1.8, 9, kit.STONE) { all.push(p.clone()) }
+```
+
+**2. A lamp that flickers.** In `light.blood`, into the list under `lamps`:
+
+```blood
+        kit.Lamp { name: "failing", at: kit.at(5.6, 2.5, -2.4), to: .Some(kit.at(5.4, 0.0, -2.2)), colour: kit.rgb(26.0, 24.0, 15.0), wide: 120.0, flicker: 0.9 }
+```
+
+`flicker` is from 0, steady, to 1, about to fail. A lamp with `to` is a cone and throws shadows. One without shines to all sides and throws none.
+
+**3. A door that opens when somebody steps before it.** In `level.blood`, into the same list: the door, and a mark that nobody sees.
+
+```blood
+        kit.box(kit.at(0.0, 1.27, 16.35), kit.at(1.3, 2.5, 0.08), kit.WOOD).named("back-door").goes()
+        kit.mark("step", kit.at(-1.2, 0.0, 13.6), kit.at(1.2, 2.0, 16.2))
+```
+
+In `game.blood`, two fields more in `State`:
+
+```blood
+    near_door: bool = false,
+    door: f32 = 0.0,
+```
+
+At the end of `happens`:
+
+```blood
+    kit.swing(mut g.door, LEVEL, "back-door", g.near_door, kit.at(-0.65, 0.0, 16.35), 100.0, 1.2)
+```
+
+And `after`, whole, in place of the one that is there:
+
+```blood
+fn after(mut g: State) needs { api.World } { g.near_door = kit.stands_in(LEVEL, "step") }
+```
+
+**4. A line of words, and 5. a sound**, the first time. One field more in `State`, and at the end of `happens`:
+
+```blood
+    greeted: bool = false,
+```
+
+```blood
+    if g.near_door && !g.greeted {
+        g.greeted = true
+        g.say.tells("There is a light on.", 3.0)
+        g.say.plays(.Creak, kit.at(0.0, 1.2, 16.3), 1.0)
+    }
+```
+
+Sounds are made by rule: `.Click`, `.Thud`, `.Chime`, `.Drip`, `.Creak`, `.Hiss`. Steps, landings, the hum of lamps and the groan of what goes are there by
+themselves. You cannot hear them: `./duniya listen` says what the last seconds sound like, by numbers and with a picture.
+
+**6. Look at it, and keep it.**
+
+```sh
+./duniya swap
+./duniya step 460 --to 0,4.6
+./duniya step 240 --use-it
+./duniya step 560 --to 0,14.8
+./duniya look --cut back-door
+./duniya listen --ticks 120
+./duniya film out/walk.mp4 --ticks 180
+./duniya tape-save tapes/first.tape
+./duniya app
+```
+
+`film` is silent and wants `ffmpeg`. `app` wants a Mac and makes `out/{{NAME}}.app`, which needs neither the engine nor this folder.
+
+**A page for a browser:** `./duniya page` makes a folder in `out/` that any web server can show, from any path. It says how large it is, in which browser it was
+tried and how to look at it here. It is silent, wants a keyboard and a mouse or a gamepad, and a browser with WebGPU; another browser is told so in words.
+
+## For a person
+
+`./duniya play` opens a window: W A S D and the mouse, Shift to run, Space to jump, E to do what the prompt says, F for the torch, Escape for the menu; or a
+gamepad. While it is open it takes every change of the files by itself. `./duniya play --unseen FILE` goes through the same loop with no window and no
+sound. **Do not open a window or make a sound on somebody's machine unasked.**
+
+What was played is kept as `.duniya/play/session.tape`: `./duniya session-new again`, then `./duniya tape-run .duniya/play/session.tape --session again`,
+and you stand where they stood and can `look` at what they saw.
+
+## A model of your own
+
+The round step called `stand` in the middle of the yard is left empty for one. Models from files cannot be put into a level by this version; see the
+engine's `docs/status.md` for what can.
+
+## What is not there
+
+Other people in the level, a scene with its own camera (the engine has it, in `pkg/scene` and `pkg/script`; `pkg/walk/game` shows it), music, speech, saves
+other than tapes. On Linux there is no window and no lit picture: `look` shows the place in plain day, and everything else but `app` works.

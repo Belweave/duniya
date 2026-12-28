@@ -41,6 +41,7 @@ pub struct FramePack {
     pub materials: Vec<u8> = []
     pub boxes: Vec<u8> = []
     pub pools: Vec<u8> = []
+    pub roofs: Vec<u8> = []
     /// Each shadow map's own matrix, `CAST_BYTES` apart.
     pub casts: Vec<u8> = []
     pub runs: Vec<DrawRun> = []
@@ -59,6 +60,7 @@ pub struct FramePack {
     pub number: u32 = 0
     /// Whether the frame before left its lit picture, and its fog, for this one to look at.
     priv lit_before: bool = false
+    priv mirror_before: bool = false
     priv fog_before: bool = false
     priv seconds_before: f32 = 0.0
     priv order: Vec<u32> = []
@@ -205,7 +207,7 @@ fn FramePack.triangles(k: FramePack, spans: [SolidSpan], r: Runs) -> u64 {
 /// Refuses what the sizes have no room for, and what names a mesh, a material or a picture that is not there.
 fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: u32) fails { GpuError } {
     let s = k.sizes
-    for (what, has, most) in [("things", f.things.len(), s.things), ("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools)] {
+    for (what, has, most) in [("things", f.things.len(), s.things), ("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools), ("roofs", f.roofs.len(), ROOFS)] {
         if has > most.to_u64() { fail GpuError { why: "$has $what is over the budget of $most" } }
     }
     for i in 0..f.things.len() {
@@ -214,7 +216,7 @@ fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: u32) fai
         if t.material.to_u64() >= f.materials.len() { fail GpuError { why: "thing $i names material ${t.material} and there are ${f.materials.len()}" } }
     }
     for i in 0..f.materials.len() {
-        for named in [f.materials[i].picture, f.materials[i].detail] {
+        for named in [f.materials[i].picture, f.materials[i].detail, f.materials[i].glow_picture] {
             if named is .Some(p) && p.index >= images { fail GpuError { why: "material $i names picture ${p.index} and there are $images" } }
         }
     }
@@ -287,9 +289,10 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, spans: [SolidSpan], images: u3
     for x in [lens.scale_x, lens.scale_y, lens.near, lens.far, lens.eye.x, lens.eye.y, lens.eye.z, f.seconds, w, h, 1.0 / w, 1.0 / h, 0.0 - jx, 0.0 - jy, f.camera.exposure, f.ambient.hidden_within] { put(mut k.globals, x) }
     let grid = s.grid()
     let bits = (if f.parts.shadows { PART_SHADOWS } else { 0 }) | (if f.parts.fog { PART_FOG } else { 0 }) | (if f.parts.reflections { PART_REFLECTIONS } else { 0 }) | (if k.lit_before && !cut { PART_BEFORE } else { 0 })
-        | (if f.parts.contact { PART_CONTACT } else { 0 }) | (if f.parts.soft_shadows { PART_SOFT_SHADOWS } else { 0 }) | (if f.hides() { PART_OCCLUSION } else { 0 })
+        | (if f.parts.contact { PART_CONTACT } else { 0 }) | (if f.parts.soft_shadows { PART_SOFT_SHADOWS } else { 0 }) | (if f.hides() { PART_OCCLUSION } else { 0 }) | (if f.glares() { PART_BLOOM } else { 0 }) | (if f.graded() { PART_GRADE } else { 0 })
+        | (if f.settles() { PART_SETTLE } else { 0 }) | (if k.mirror_before && !cut { PART_MIRRORED } else { 0 }) | (if f.parts.fewer_looks { PART_FEWER } else { 0 })
     for x in [grid[0], grid[1], grid[2], s.tile, k.packs.lamps, f.fog.boxes.len().to_u32(), k.number, bits, s.fog[0], s.fog[1], s.fog[2], s.shadow_dots] { k.globals.push_u32_le(x) }
-    for x in [f.fog.near, f.fog.far, if cut || !k.fog_before { 1.0 } else { f.fog.fresh }, f.fog.density, f.fog.low_density, f.fog.low_from, 1.0 / std.f32.max(f.fog.low_height, 0.01), 0.0] { put(mut k.globals, x) }
+    for x in [f.fog.near, f.fog.far, if cut || !k.fog_before { 1.0 } else { f.fog.fresh }, f.fog.density, f.fog.low_density, f.fog.low_from, 1.0 / std.f32.max(f.fog.low_height, 0.01), MIRROR_FRESH] { put(mut k.globals, x) }
     for c in [f.fog.colour, f.ambient.from_above, f.ambient.from_below, f.sky] { put_colour(mut k.globals, c, 0.0) }
     k.casts.clear()
     for m in 0u64..8 {
@@ -299,6 +302,13 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, spans: [SolidSpan], images: u3
         put_m4(mut k.casts, at)
         for _ in 0..CAST_BYTES / 4 - 16 { k.casts.push_u32_le(0) }
     }
+    for x in f.bloom.packed() { put(mut k.globals, x) }
+    for x in [f.grade.contrast, f.grade.saturation, f.grade.vignette, f.grade.grain] { put(mut k.globals, x) }
+    for c in [f.grade.shadows, f.grade.lights] { put_colour(mut k.globals, c, 0.0) }
+    let (ow, oh) = (s.output.width.to_f32(), s.output.height.to_f32())
+    for x in [ow, oh, 1.0 / ow, 1.0 / oh] { put(mut k.globals, x) }
+    // Its first frame after a cut has nothing in it yet: that one is not laid on.
+    k.mirror_before = f.settles() && bits & PART_BEFORE != 0
     k.lit_before = f.parts.reflections
     k.fog_before = f.parts.fog
     k.number = k.number.wrapping_add(1)
@@ -411,25 +421,39 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
 /// Whether the light from all around is kept from anything in this frame.
 fn Frame.hides(f: Frame) -> bool { f.parts.occlusion && f.ambient.hidden_within > 0.0 }
 
+fn Frame.settles(f: Frame) -> bool { f.parts.reflections && f.parts.settle }
+/// How much of each frame's mirror is new; the rest is the frame before's.
+const MIRROR_FRESH: f32 = 0.1
+
 fn has_lamp(lamps: [Lamp], id: u32) -> bool {
     for l in lamps { if l.id == id { return true } }
     false
 }
 
-/// Materials, fog boxes and particle pools.
+/// Metres that something goes to the side for each metre it falls; none for what does not fall.
+fn leans(side: f32, up: f32) -> f32 { if up < -0.05 { side / (0.0 - up) } else { 0.0 } }
+
+/// Materials, fog boxes, roofs and particle pools.
 fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
     k.materials.clear()
     for m in f.materials {
         put_colour(mut k.materials, m.base, m.rough)
         put_colour(mut k.materials, m.glow, m.metal)
-        for x in [m.wet, m.porosity, m.clear, m.bump, m.repeats, 0.0, 0.0, 0.0] { put(mut k.materials, x) }
-        for named in [m.picture, m.detail] { k.materials.push_u32_le(match named { .Some(p) => p.index + 1, .None => 0 }) }
-        for _ in 0..2 { k.materials.push_u32_le(0) }
+        for x in [m.wet, m.porosity, m.clear, m.bump, m.repeats, 1.0 / std.f32.max(m.water_size, 0.001), m.thin, 0.0] { put(mut k.materials, x) }
+        for named in [m.picture, m.detail, m.glow_picture] { k.materials.push_u32_le(match named { .Some(p) => p.index + 1, .None => 0 }) }
+        k.materials.push_u32_le(0)
     }
     k.boxes.clear()
     for b in f.fog.boxes {
         put3(mut k.boxes, b.centre, b.density)
         put3(mut k.boxes, b.half, std.f32.max(b.edge, 0.001))
+    }
+    k.roofs.clear()
+    for x in [f.roofs.len().to_f32(), 0.0, 0.0, 0.0] { put(mut k.roofs, x) }
+    for r in f.roofs {
+        put3(mut k.roofs, r.centre, 0.0)
+        put3(mut k.roofs, r.across.scale(1.0 / std.f32.max(r.across.dot(r.across), 0.000001)), 0.0)
+        put3(mut k.roofs, r.along.scale(1.0 / std.f32.max(r.along.dot(r.along), 0.000001)), 0.0)
     }
     k.pools.clear()
     k.pool_counts.clear()
@@ -441,16 +465,20 @@ fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
         k.pool_counts.push(std.num.min(drawn, p.count))
         k.pool_looks.push(p.look)
         let (corner, half, shift) = match p.within {
+            .AroundCamera { half } if half.y <= 0.0 => (v3(lens.eye.x - half.x, p.ground - 0.01, lens.eye.z - half.z), v3(half.x, 0.01, half.z), v3(p.travelled.x - lens.eye.x + half.x, 0.0, p.travelled.z - lens.eye.z + half.z)),
             .AroundCamera { half } => (lens.eye.sub(half), half, p.travelled.sub(lens.eye).add(half)),
             .In { centre, half } => (centre.sub(half), half, p.travelled),
+            .From { centre, half } => (centre.sub(half), half, v3(0.0, 0.0, 0.0)),
         }
         let side = half.scale(2.0)
-        put3(mut k.pools, corner, match p.look { .Drops => 0.0, .Rings => 1.0, .Puffs => 2.0 })
+        put3(mut k.pools, corner, match p.look { .Drops => 0.0, .Rings => 1.0, .Puffs => 2.0, .Flames => 3.0, .Sparks => 4.0, .Flakes => 5.0 })
         put3(mut k.pools, side, std.f32.max(p.life, 0.01))
         put3(mut k.pools, v3(wrapped(shift.x, side.x), wrapped(shift.y, side.y), wrapped(shift.z, side.z)), p.ground)
         // A drop's streak is what it moves across the picture while the shutter is open, and the camera moves too.
-        put3(mut k.pools, p.velocity.sub(goes), p.shutter)
+        put3(mut k.pools, if p.look is .Drops { p.velocity.sub(goes) } else { p.velocity }, p.shutter)
         put_colour(mut k.pools, p.colour, p.opacity)
         for x in [p.size, there, std.f32.max(p.count.to_f32() * 0.1, 1.0), p.seed.to_f32()] { put(mut k.pools, x) }
+        put_colour(mut k.pools, p.glow, 1.0 / std.f32.max(p.grows, 0.01))
+        for x in [p.spread, p.falls, p.sway, p.ragged, p.blinks, if p.within is .From { .. } { 1.0f32 } else { 0.0 }, leans(p.velocity.x, p.velocity.y), leans(p.velocity.z, p.velocity.y)] { put(mut k.pools, x) }
     }
 }
