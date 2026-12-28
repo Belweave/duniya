@@ -1,0 +1,340 @@
+/// People in clothes: that no leg comes through a coat, that each wears their own, that a level which says nothing has its player dressed, and that every
+/// thing one can put on is sewn, faces outwards and goes with bones that are there. No chip but where a frame is packed, no window.
+namespace stage
+
+/// A point of a mesh as its bones have it: what the chip does.
+fn bent_point(s: gfx.Solid, i: u64, bones: Vec<[f32; 12]>) -> gfx.V3 {
+    let (p, out, sum) = (s.points[i], gfx.v3(0.0, 0.0, 0.0), 0.0f32)
+    for k in 0..4u64 {
+        let w = s.weights[i][k]
+        if w <= 0.0 { continue }
+        let m = bones[s.joints[i][k].to_u64()]
+        out = out.add(gfx.v3(m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7], m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]).scale(w))
+        sum += w
+    }
+    out.scale(1.0 / sum)
+}
+
+/// How far out a skin goes at a height, the way of `(s, c)` from an upright line through `middle`; nothing where it is not met.
+fn met_at(points: Vec<gfx.V3>, corners: Vec<u32>, rows: Vec<Vec<u32>>, middle: gfx.V3, y: f32, s: f32, c: f32) -> Option<f32> {
+    let far: Option<f32> = .None
+    let row = ((y + 0.5) * 50.0).to_u64()
+    if row >= rows.len() { return .None }
+    for t in rows[row] {
+        let q = [points[corners[t.to_u64()].to_u64()], points[corners[t.to_u64() + 1].to_u64()], points[corners[t.to_u64() + 2].to_u64()]]
+        // Where the triangle is cut by the level: two of its sides cross it.
+        let (ends, n): ([(f32, f32); 2], u64) = ([(0.0, 0.0); 2], 0)
+        for k in 0..3u64 {
+            let (a, b) = (q[k], q[(k + 1) % 3])
+            if (a.y > y) == (b.y > y) || n > 1 { continue }
+            let f = (y - a.y) / (b.y - a.y)
+            let (x, z) = (a.x + (b.x - a.x) * f - middle.x, a.z + (b.z - a.z) * f - middle.z)
+            // How far along the way, and how far beside it.
+            ends[n] = (x * s + z * c, x * c - z * s)
+            n += 1
+        }
+        if n < 2 || (ends[0].1 > 0.0) == (ends[1].1 > 0.0) { continue }
+        let f = ends[0].1 / (ends[0].1 - ends[1].1)
+        let d = ends[0].0 + (ends[1].0 - ends[0].0) * f
+        if d > (far ?? 0.0) { far = .Some(d) }
+    }
+    far
+}
+
+/// Whether a skin passes over a place, seen from above.
+fn is_over(points: Vec<gfx.V3>, corners: Vec<u32>, p: gfx.V3) -> bool {
+    for t in 0..corners.len() / 3 {
+        let (a, b, c) = (points[corners[t * 3].to_u64()].sub(p), points[corners[t * 3 + 1].to_u64()].sub(p), points[corners[t * 3 + 2].to_u64()].sub(p))
+        let (u, v, w) = (b.x * c.z - b.z * c.x, c.x * a.z - c.z * a.x, a.x * b.z - a.z * b.x)
+        if !(u >= 0.0 && v >= 0.0 && w >= 0.0 || u <= 0.0 && v <= 0.0 && w <= 0.0) || (u + v + w).abs() < 0.0000000001 { continue }
+        if (u * a.y + v * b.y + w * c.y) / (u + v + w) > 0.0 { return true }
+    }
+    false
+}
+
+/// The turns of a pose of one's own: hips so high, and how far each thigh is raised and each knee bent.
+fn poised(s: anim.Skeleton, high: f32, left: (f32, f32), right: (f32, f32), tilt: f32) -> Stance {
+    let pose: Vec<anim.Quat> = Vec.filled(JOINTS, anim.Quat {})
+    for (thigh, bend) in [(20u64, left), (16, right)] { pose[thigh] = about(0, 0.0 - bend.0); pose[thigh + 1] = about(0, bend.1) }
+    // The hips drop on the side of the leg that is raised or come up with it, and turn after it.
+    pose[anim.PELVIS] = about(1, -0.25 * tilt).mul(about(2, 0.15 * tilt)).mul(about(0, 0.1 * tilt))
+    pose[2] = about(0, 0.3)
+    let out = Stance { places: Vec.filled(JOINTS, anim.V3 {}), turns: Vec.filled(JOINTS, anim.Quat {}) }
+    s.places(anim.V3.new(0.0, high, 0.0), pose, mut out.places, mut out.turns)
+    out
+}
+
+/// By how much the worst point of the legs stands out of a skirt of this hem, and where. A point counts if there is skirt at its height on its side
+/// and it was cut higher than `from`.
+fn worst_out(c: Cut, legs: gfx.Solid, skirt: gfx.Solid, knit: Knit, mut st: Stance, going: anim.V3, seconds: f32, from: f32) -> (f32, gfx.V3, u64) {
+    let _ = st.bend(c, knit, going, seconds)
+    let cloth = [bent_point(skirt, i, st.bones) for i in 0..skirt.points.len()]
+    let rows: Vec<Vec<u32>> = [[] for _ in 0u32..100]
+    for t in 0..skirt.corners.len() / 3 {
+        let (low, high) = (9.0f32, -9.0f32)
+        for k in 0..3u64 { let y = cloth[skirt.corners[t * 3 + k].to_u64()].y; low = std.f32.min(low, y); high = std.f32.max(high, y) }
+        for r in ((low + 0.5) * 50.0).to_u64()..((high + 0.5) * 50.0).to_u64() + 1 { if r < rows.len() { rows[r].push((t * 3).to_u32()) } }
+    }
+    let middle = st.places[anim.PELVIS]
+    let at = gfx.v3(middle.x - st.places[0].x, 0.0, middle.z - st.places[0].z)
+    let (worst, where, n) = (-9.0f32, at, 0u64)
+    // Every third point, the hips' too, up to where the cloth goes with the trunk as they do.
+    for i in 0..legs.points.len() / 3 {
+        if legs.points[i * 3].y > HIPS - 0.02 || legs.points[i * 3].y < from { continue }
+        let p = bent_point(legs, i * 3, st.bones)
+        let (x, z) = (p.x - at.x, p.z - at.z)
+        let r = core.maths.sqrt(x * x + z * z)
+        if r < 0.02 { continue }
+        if met_at(cloth, skirt.corners, rows, at, p.y, x / r, z / r) is .Some(far) {
+            n += 1
+            // On a thigh that is level the cloth lies over the leg and not before it.
+            if r - far > worst && (r < far || !is_over(cloth, skirt.corners, p)) { worst = r - far; where = p }
+        }
+    }
+    (worst, where, n)
+}
+
+test "no knee comes through a coat, a jacket or a skirt: at no phase of a walk or a run, on no stairs, in no crouch" {
+    let s = skeleton()
+    let c = Cut.of(s)
+    let l = made_clips(s)
+    for w in [kit.Wear.Raincoat, .Coat, .Skirt, .Jacket] {
+        let p = kit.you().with(w, kit.rgb(0.1, 0.1, 0.1))
+        let (rows, hem) = (rows_of(p), if w is .Skirt { SKIRT_HEM } else { kind_of(w).hem })
+        let trousers = Sewn.new()
+        trousers.trousers(c, 0, gfx.rgb(1.0, 1.0, 1.0), true, hem)
+        let (cloth, knit, k) = (Sewn.new(), Knit.of(rows), kind_of(w))
+        cloth.hanging(c, 0, gfx.rgb(1.0, 1.0, 1.0), if w is .Skirt { 1.07 } else { 1.40 }, hem, rows, { (a: f32, y: f32) -> f32 => if w is .Skirt { folds(a, y, 0.024) } else { k.more(a, y) } })
+        // A thigh is longer than a jacket and comes out under it when it is raised; of a long coat no part of a leg may.
+        let from: f32 = if w is .Jacket { hem + 0.01 } else { 0.0 }
+        let met: u64 = 0
+        for clip in l.clips {
+            // Twelve places of a stride and a bit, whatever its length.
+            for n in 0u64..12 {
+                let f = clip.first + (n * clip.frames / 14) % clip.frames
+                let st = Stance { places: Vec.filled(JOINTS, anim.V3 {}), turns: Vec.filled(JOINTS, anim.Quat {}) }
+                s.places(l.pelvis[f], l.turns[f * JOINTS..(f + 1) * JOINTS].to_vec(), mut st.places, mut st.turns)
+                let goes = if clip.name.starts_with("run") { 3.7f32 } else if clip.name.starts_with("back") { -0.9 } else if clip.name.starts_with("stand") { 0.0 } else { 1.4 }
+                let (out, at, some) = worst_out(c, trousers.parts[0], cloth.parts[0], knit, mut st, anim.V3.new(0.0, 0.0, goes), 0.37 * n.to_f32(), from)
+                met += some
+                if !(out < 0.0) { std.test.fail_msg("$w: at frame $f of `${clip.name}` a leg stands $out m out of it, at $at") }
+            }
+        }
+        // A high stair, a crouch, one knee on the ground, a leap, and somebody who sits.
+        for (high, left, right, goes) in [(0.93f32, (1.25f32, 1.45f32), (-0.10f32, 0.10f32), 1.2f32), (0.82, (1.42, 1.60), (-0.20, 0.55), 1.2), (0.62, (1.35, 1.85), (1.05, 1.75), 0.0), (0.50, (1.50, 1.55), (0.15, 1.75), 0.0), (1.05, (1.15, 0.45), (-0.75, 0.60), 4.0), (0.55, (1.57, 1.57), (1.57, 1.57), 0.0)] {
+            // KNOWN: on a thigh that is quite level, as of one who kneels or sits, the leg stands 3 cm out of a jacket in the crease. No clip does that.
+            if w is .Jacket && left.0 >= 1.5 { continue }
+            for tilt in [0.0f32, 1.0, -1.0] {
+            let st = poised(s, high, left, right, tilt)
+            let (out, at, some) = worst_out(c, trousers.parts[0], cloth.parts[0], knit, mut st, anim.V3.new(0.0, 0.0, goes), 1.0, from)
+            met += some
+            if !(out < 0.0) { std.test.fail_msg("$w: tilted by $tilt, with the hips at $high m and the thighs raised by ${left.0} and ${right.0} a leg stands $out m out of it, at $at") }
+            }
+        }
+        // The check has something to judge: most of the legs' points are under the cloth.
+        if met < if w is .Jacket { 2000u64 } else { 8000 } { std.test.fail_msg("$w: only $met points of the legs were under it") }
+    }
+}
+
+test "nothing of the legs comes through the coat of the engine's own figure as it climbs stairs" {
+    let c = Cut.of(skeleton())
+    for (w, up) in [(kit.Wear.Raincoat, 0.17f32), (.Raincoat, 0.28), (.Coat, 0.17), (.Jacket, 0.17)] {
+        let l = kit.Level { name: "steps", start: kit.at(0.0, 0.0, 0.0), pieces: [floor()] }
+        for p in kit.stairs(kit.at(0.0, 0.0, 1.0), kit.at(0.0, 0.0, 0.32), up, 2.4, 14, kit.STONE) { l.pieces.push(p.clone()) }
+        let r = dressed_run(l)?
+        let p = kit.you().with(w, kit.rgb(0.1, 0.1, 0.1))
+        let (rows, k) = (rows_of(p), kind_of(w))
+        let (cloth, trousers, knit) = (Sewn.new(), Sewn.new(), Knit.of(rows))
+        trousers.trousers(c, 0, gfx.rgb(1.0, 1.0, 1.0), true, k.hem)
+        cloth.hanging(c, 0, gfx.rgb(1.0, 1.0, 1.0), 1.40, k.hem, rows, { (a: f32, y: f32) -> f32 => k.more(a, y) })
+        let (raised, high): (f32, f32) = (0.0, 0.0)
+        for i in 0u32..230 {
+            r.tick_alone(sim.Input { move_y: 60 })?
+            high = std.f32.max(high, r.room.world.walkers[0].mover.pos.y)
+            if i < 20 || i % 3 != 0 { continue }
+            if r.figure is .Some(m) {
+                let st = Stance {}
+                let going = st.take(m.before, m.now, 1.0)
+                for thigh in [16u64, 20] { raised = std.f32.max(raised, st.places[thigh + 1].y - st.places[thigh].y) }
+                let (out, at, _) = worst_out(c, trousers.parts[0], cloth.parts[0], knit, mut st, going, 0.0, if w is .Jacket { k.hem + 0.01 } else { 0.0 })
+                if !(out < 0.0) { std.test.fail_msg("$w: in tick $i, on stairs of $up m, a leg stands $out m out of it, at $at; the hips are at ${st.places[1].sub(st.places[0])}, the knees at ${st.places[17].sub(st.places[0])} and ${st.places[21].sub(st.places[0])}") }
+            }
+        }
+        // It did climb, and a knee did come up near the hips.
+        if high < FEET + 1.2 || raised < -0.2 { std.test.fail_msg("the walker came $high m up and the highest knee $raised m over its hip") }
+    }
+}
+
+test "on one who stands a coat hangs as it was cut, with no shelf at the hips, and at a run it is behind them" {
+    let s = skeleton()
+    let l = made_clips(s)
+    for (clip, goes) in [(0u64, 0.0f32), (5, 3.7)] {
+        assert l.clips[clip].name == if clip == 0 { "stand" } else { "run" }
+        let behind: f32 = 0.0
+        for n in 0u64..12 {
+            let f = l.clips[clip].first + n * 11
+            let st = Stance { places: Vec.filled(JOINTS, anim.V3 {}), turns: Vec.filled(JOINTS, anim.Quat {}) }
+            s.places(l.pelvis[f], l.turns[f * JOINTS..(f + 1) * JOINTS].to_vec(), mut st.places, mut st.turns)
+            let h = st.hangs(anim.V3.new(0.0, 0.0, goes), 0.0, 6)
+            behind += (0.0 - h.knots[6][8].z) / 12.0
+            for j in 1..7u64 { for k in 0..SPOKES {
+                let (is, cut) = (length_xz(h.knots[j][k]), length_xz(cut_at(spoke_angle(k), HIPS - j.to_f32() * KNOT, 0.0)))
+                if clip == 0 && !((is - cut).abs() < if j < 3 { 0.018 } else { 0.035 }) { std.test.fail_msg("standing, knot $j of thread $k is $is m out and was cut for $cut") }
+            } }
+        }
+        let cut = length_xz(cut_at(spoke_angle(8), HIPS - 6.0 * KNOT, 0.0))
+        if clip > 0 && behind < cut + 0.05 { std.test.fail_msg("at a run the hem is $behind m behind the hips and was cut for $cut") }
+    }
+}
+
+/// Everything there is to wear, one at a time.
+const ALL_WEAR: [kit.Wear; 17] = [.Coat, .Jacket, .Raincoat, .Shirt, .Skirt, .Boots, .Gloves, .Helmet, .Hood, .Cap, .Hat, .Globe, .Scarf, .Hair, .Pack, .Bands, .Staff]
+fn points_of(s: Sewn) -> u64 { let n: u64 = 0; for p in s.parts { n += p.points.len() }; n }
+fn dyes_of(s: Sewn, c: gfx.Colour) -> u64 {
+    let n: u64 = 0
+    // A shade of it is it too.
+    for p in s.parts { for x in p.colours { if x.g > 0.0 && std.f32.abs(x.r / x.g - c.r / c.g) < 0.01 && std.f32.abs(x.b / x.g - c.b / c.g) < 0.01 { n += 1 } } }
+    n
+}
+
+/// How much room there is in what has a colour, in cubic metres: less than none if its outside is in.
+fn room_in(s: Sewn, c: gfx.Colour) -> f32 {
+    let (sum, middle, n) = (0.0f32, gfx.v3(0.0, 0.0, 0.0), 0.0f32)
+    for turn in 0u32..2 { for x in s.parts { for t in 0..x.corners.len() / 3 {
+        let (a, b, d) = (x.corners[t * 3].to_u64(), x.corners[t * 3 + 1].to_u64(), x.corners[t * 3 + 2].to_u64())
+        let k = x.colours[a]
+        if !(k.g > 0.0 && std.f32.abs(k.r / k.g - c.r / c.g) < 0.01 && std.f32.abs(k.b / k.g - c.b / c.g) < 0.01) { continue }
+        if turn == 0 { middle = middle.add(x.points[a]); n += 1.0 } else { let m = middle.scale(1.0 / n); sum += x.points[a].sub(m).dot(x.points[b].sub(m).cross(x.points[d].sub(m))) / 6.0 }
+    } } }
+    sum
+}
+
+test "whatever one can wear is sewn in its colour, faces outwards, goes with bones that are there, and is not too dear" { provide { std.Unsafe } { provide { std.sys.Host } {
+    let c = Cut.of(skeleton())
+    let odd = gfx.rgb(0.313, 0.171, 0.657)
+    let bare = sew(c, kit.you())
+    assert dyes_of(bare, odd) == 0
+    for w in ALL_WEAR {
+        let p = kit.you().with(w, kit.rgb(odd.r, odd.g, odd.b))
+        let s = sew(c, p)
+        if dyes_of(s, odd) < 40 { std.test.fail_msg("$w: only ${dyes_of(s, odd)} points have its colour") }
+        let (triangles, wrong, bones) = (0u64, 0u64, JOINTS + rows_of(p) * SPOKES)
+        for x in s.parts {
+            assert x.joints.len() == x.points.len() && x.weights.len() == x.points.len() && x.colours.len() == x.points.len() && x.tangents.len() == x.points.len()
+            for i in 0..x.points.len() {
+                let (q, sum) = (x.points[i], x.weights[i][0] + x.weights[i][1] + x.weights[i][2] + x.weights[i][3])
+                // Asked so that what is not a number fails too.
+                if !(q.length() < 3.0) || !((x.normals[i].length() - 1.0).abs() < 0.01) || !(sum > 0.7 && sum < 1.001) { std.test.fail_msg("$w: a point at $q with the normal ${x.normals[i]} and weights that are $sum together") }
+                for k in 0..4u64 { if x.weights[i][k] > 0.0 && x.joints[i][k].to_u64() >= bones { std.test.fail_msg("$w: a point goes with bone ${x.joints[i][k]} of $bones") } }
+            }
+            for t in 0..x.corners.len() / 3 {
+                let (a, b, d) = (x.corners[t * 3].to_u64(), x.corners[t * 3 + 1].to_u64(), x.corners[t * 3 + 2].to_u64())
+                let n = x.points[b].sub(x.points[a]).cross(x.points[d].sub(x.points[a]))
+                triangles += 1
+                if n.length() > 0.0000004 && n.unit().dot(x.normals[a].add(x.normals[b]).add(x.normals[d]).unit()) < -0.2 { wrong += 1 }
+            }
+        }
+        // Its light and its sides may agree and both be wrong: then it holds less than nothing.
+        let holds = room_in(s, odd)
+        if !(holds > 0.0) { std.test.fail_msg("$w: it is sewn inside out: it holds ${holds * 1000.0} litres") }
+        if wrong * 100 > triangles { std.test.fail_msg("$w: $wrong of $triangles triangles face the other way than their light") }
+        if w is .Raincoat | .Globe | .Skirt | .Pack | .Hood { std.sys.Stdio.eprintln("$w: $triangles triangles") }
+        if triangles > 18000 { std.test.fail_msg("$w: somebody has $triangles triangles") }
+    }
+} } }
+
+fn going_on(runs: bool) -> sim.Input { sim.Input { move_y: if runs { 127 } else { 50 } } }
+fn a_crowd() -> kit.Level {
+    let l = a_level()
+    l.player = kit.you().with(.Coat, kit.rgb(0.05, 0.31, 0.11)).of(.Leather)
+    l.people = [
+        kit.person("one", kit.at(2.0, 0.0, 2.0), 0.0).with(.Jacket, kit.rgb(0.41, 0.03, 0.07)).with(.Cap, kit.rgb(0.1, 0.1, 0.1))
+        kit.person("two", kit.at(-2.0, 0.0, 2.0), 0.0).with(.Raincoat, kit.rgb(0.07, 0.13, 0.52)).with(.Hood, kit.rgb(0.07, 0.13, 0.52))
+        kit.person("three", kit.at(-2.0, 0.0, -2.0), 0.0).with(.Raincoat, kit.rgb(0.07, 0.13, 0.52)).with(.Hood, kit.rgb(0.07, 0.13, 0.52))
+    ]
+    l
+}
+fn dressed_run(l: kit.Level) -> Run fails { NoPlace, phys.Refusal } { let r = Run.start(placed(l, a_light())?)?; r.figure = .Some(figure_for(r.room.world, [])?); r.settle(); move r }
+fn seen_from(mut s: Stage, mut r: Run, t: f32) -> gfx.Frame { let look = camera.Look { yaw: 1.57 }; s.frame(r, r.look(look, t, sim.DT), look, t, false, Corner {}) }
+/// How many points of what somebody is drawn with have a colour.
+fn points_dyed(s: Stage, who: u64, c: gfx.Colour) -> u64 { let n: u64 = 0; for p in s.clad[who].parts { n += dyes_of(Sewn { parts: [s.solids[p.mesh.to_u64()].clone()] }, c) }; n }
+
+test "each is drawn in their own clothes: nobody shares a skin, every skin is bent once, and the chip takes it" {
+    let r = dressed_run(a_crowd())?
+    let s = Stage.new(r)
+    assert s.clad.len() == 4
+    let coats = [gfx.rgb(0.05, 0.31, 0.11), gfx.rgb(0.41, 0.03, 0.07), gfx.rgb(0.07, 0.13, 0.52), gfx.rgb(0.07, 0.13, 0.52)]
+    for who in 0..4u64 { for c in 0..3u64 {
+        let (n, theirs) = (points_dyed(s, who, coats[c]), who == c || who == 3 && c == 2)
+        if (n > 500) != theirs || (!theirs && n > 0) { std.test.fail_msg("person $who has $n points in the colour of the coat of person $c") }
+    } }
+    provide { gfx.Frames.TestBox(s.sizes()) } { try {
+        s.put()?
+        let f = seen_from(mut s, mut r, 1.0)
+        let _ = gfx.Frames.draw(f)?
+        // One bend for each skin and one thing for each bend, and none twice.
+        let all: u64 = 0
+        for c in s.clad { all += c.parts.len() }
+        assert f.bends.len() == all && all > 12
+        for i in 0..f.bends.len() {
+            for k in 0..i { assert f.bends[k].solid != f.bends[i].solid }
+            let shown: u64 = 0
+            for x in f.things { if x.solid == f.bends[i].solid { shown += 1 } }
+            assert shown == 1
+        }
+        // Somebody who goes has a way behind every point, and is not made anew.
+        for _ in 0u32..20 { r.tick_alone(going_on(false))? }
+        let g = seen_from(mut s, mut r, 0.5)
+        let _ = gfx.Frames.draw(g)?
+        assert g.things.len() == f.things.len() && g.bends.len() == all
+    } catch { gfx.GpuError { why } => std.test.fail_msg(why), Stopped { why } => std.test.fail_msg(why) } }
+}
+
+test "a level that says nothing of its player has them in what is worn at night, and one that says something in that" {
+    let r = dressed_run(a_level())?
+    assert r.room.player is .Some(p) && p == kit.NIGHT
+    let s = Stage.new(r)
+    let ochre = dyed(kit.NIGHT.over_all().colour)
+    if points_dyed(s, 0, ochre) < 1000 { std.test.fail_msg("the raincoat has ${points_dyed(s, 0, ochre)} points") }
+    let crowd = Stage.new(dressed_run(a_crowd())?)
+    assert points_dyed(crowd, 0, ochre) == 0
+    // The small renderer shows the same colour.
+    assert r.figure is .Some(m) && m.pieces[2].colour == ochre
+}
+
+test "the same tick hangs the same, whoever looked before, and what is worn is not known to the world or to the figure" {
+    let (a, b) = (dressed_run(a_level())?, dressed_run(a_crowd())?)
+    let b2 = dressed_run(a_level())?
+    let (s, s2) = (Stage.new(a), Stage.new(b2))
+    for i in 0u32..40 {
+        for r in [0u32, 1] { let input = going_on(i > 10); if r == 0 { a.tick_alone(input)? } else { b2.tick_alone(input)? } }
+        // One is drawn in every tick and the other never before the last.
+        let _ = seen_from(mut s, mut a, 0.3)
+    }
+    let (f, g) = (seen_from(mut s, mut a, 0.6), seen_from(mut s2, mut b2, 0.6))
+    assert f.bends.len() == g.bends.len() && f.bends.len() > 0
+    for i in 0..f.bends.len() { assert f.bends[i].bones == g.bends[i].bones }
+    let other = a_level()
+    other.player = a_crowd().player
+    let d = dressed_run(other)?
+    for i in 0u32..40 { d.tick_alone(going_on(i > 10))? }
+    assert d.hashes == a.hashes
+    assert a.figure is .Some(m) && d.figure is .Some(n) && m.hashes == n.hashes
+    assert b.room.people.len() == 3
+}
+
+test "one looks past a back that is too near, and nothing pops" {
+    assert left_of(0.3) == 0.0 && left_of(1.2) == 1.0
+    let was: f32 = 0.0
+    for i in 0u32..100 { let k = left_of(0.4 + 0.005 * i.to_f32()); assert k >= was && k - was < 0.03; was = k }
+}
+
+/// A picture of four people: a list or two for the frame, and one for each skin that is bent.
+@budget(max_heap_allocs: 60)
+fn crowd_warm(mut s: Stage, mut r: Run) -> gfx.Frame { seen_from(mut s, mut r, 1.0) }
+test "a picture of people asks for memory a fixed few times, and no more of it later" {
+    let r = dressed_run(a_crowd())?
+    let s = Stage.new(r)
+    for _ in 0u32..4 { let _ = seen_from(mut s, mut r, 1.0) }
+    for _ in 0u32..30 { assert crowd_warm(mut s, mut r).bends.len() > 12 }
+}

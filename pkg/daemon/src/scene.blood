@@ -277,6 +277,22 @@ pub struct Listing {
     pub made: Option<daemon.MadeHere>,
 }
 
+/// What the game remembers at a tick.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct StateNow {
+    pub tick: u64,
+    /// The fields of its `State`, or of the one that was asked for, in the order of the source.
+    pub fields: Vec<daemon.StateField>,
+}
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct StateField {
+    pub name: str,
+    /// As JSON.
+    pub value: str,
+    /// How many bytes of it are not shown, for it is long: ask for the field by its name, and for one in it by `folk.souls.0`.
+    pub left_out: u64,
+}
+
 /// One thing of the world, in full.
 @derive(std.Json, std.JsonSchema, Eq)
 pub struct Shown {
@@ -835,6 +851,43 @@ priv fn find(s: daemon.Scene, asked: str) -> world.Named fails { cmd.Refusal } {
     fail not(.NoThing, "no thing is called `$name` in this world; it holds ${rows.len()}, among them ${std.text.join(some, ", ")}", "list")
 }
 
+/// What the game remembers, as text. `only` is a field, or a way to one: `me`, `folk.souls`.
+pub fn Scene.state(s: daemon.Scene, only: str) -> daemon.StateNow needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.sessions.is_empty() { fail not(.NoGame, "this world has no game half, and so nothing that a game remembers", "list says what is in the world") }
+    let text = Stage.text(s.sessions[0])?
+    let whole = try { std.json.Value.parse(text)? } catch { bad => fail stopped("the game's state could not be read back: ${bad.format()}") }
+    let at = whole.clone()
+    if !only.is_empty() {
+        for part in only.split(".") {
+            let next: Option<std.json.Value> = match at {
+                .Object { .. } => match at.get_view(part) { .Some(v) => .Some(v.to_owned()), .None => .None },
+                .List { items } => { let i = std.num.parse_u64(part) ?? items.len(); if i < items.len() { .Some(items[i].clone()) } else { .None } },
+                _ => .None,
+            }
+            let .Some(v) = move next else {
+                let there: str = match at { .Object { keys, .. } => std.text.join([keys[i].clone() for i in 0..keys.len()], ", "), .List { items } => "the numbers from 0 to under ${items.len()}", _ => "nothing further in" }
+                fail not(.NoThing, "the game's state has no `$only`: at `$part` there is $there. A field that still is what it began as, such as `false`, may be left out as the state is written down", "`game-state` for all of it")
+            }
+            at = v
+        }
+    }
+    let fields: Vec<daemon.StateField> = []
+    match at {
+        .Object { keys, values } => for i in 0..keys.len() { fields.push(field_of(keys[i], values[i])) },
+        .List { items } => for i in 0..items.len() { if fields.len() < 64 { fields.push(field_of("$i", items[i])) } },
+        _ => fields.push(field_of(only, at)),
+    }
+    daemon.StateNow { tick: s.world.tick, fields }
+}
+priv const FIELD_SHOWN: u64 = 300
+priv fn field_of(name: str, v: std.json.Value) -> daemon.StateField {
+    let text = v.encode()
+    if text.len() <= FIELD_SHOWN { return daemon.StateField { name: name.clone(), value: text, left_out: 0 } }
+    let end = FIELD_SHOWN
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    daemon.StateField { name: name.clone(), value: text[0..end].clone(), left_out: text.len() - end }
+}
+
 pub fn Scene.thing(s: daemon.Scene, name: str) -> daemon.Shown fails { cmd.Refusal } {
     let row = find(s, name)?
     let p = pose_of(s, row)?
@@ -923,6 +976,9 @@ pub fn Scene.edit(mut s: daemon.Scene, asked: str, how: daemon.EditKind, v: daem
         .Walker { walker } => match how {
             .Move => {
                 let w = try { s.world.walker(walker)? } catch { _ => fail gone(name) }
+                if sunk(s, w, v.vec()) is .Some(y) {
+                    fail not(.EditRefused, "`--to` is where the middle of `$name` goes, and the feet are ${shown(w.mover.half_height + w.mover.radius)} m lower: there they would be in the ground, which is at y = ${shown(y)}. Nothing was changed", "`move $name --to ${shown(v.vec().x)},${shown(y + w.mover.half_height + w.mover.radius + 0.01)},${shown(v.vec().z)}`")
+                }
                 .PlaceWalker { walker, position: v.vec(), facing: w.facing }
             },
             .Push => fail not(.CannotPush, "`$name` is a walker: it walks by input and takes no impulse", "`step --walk forward`, or `move $name --to 0,1,0`"),
@@ -947,6 +1003,15 @@ pub fn Scene.edit(mut s: daemon.Scene, asked: str, how: daemon.EditKind, v: daem
         from: at_of(if how is .Move { before.at } else { before.velocity }),
         to: at_of(if how is .Move { after.at } else { after.velocity }),
         tick: s.world.tick, waiting_edits: s.waiting.len(), was_asleep, dropped_ticks: dropped,
+    }
+}
+
+/// How high the ground is that somebody would stand IN with their middle at `at`; nothing when their feet are on it or over it.
+priv fn sunk(s: daemon.Scene, w: sim.Walker, at: phys.Vec3) -> Option<f32> {
+    let tall = w.mover.half_height + w.mover.radius
+    match try s.world.physics.ray_to(phys.Vec3.new(at.x, at.y + tall, at.z), phys.Vec3.new(0.0, 0.0 - 2.0 * tall, 0.0), phys.Asking {}) {
+        .Ok(.Some(h)) => { let y = at.y + tall - 2.0 * tall * h.fraction; if y > at.y - tall + 0.05 { .Some(y) } else { .None } },
+        _ => .None,
     }
 }
 
@@ -1003,8 +1068,10 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
     let replayed: u64 = 0
     s.last.clear()
     if !s.sessions.is_empty() { Stage.forget(s.sessions[0]) }
-    for _ in 0..n {
-        let input = hands_of(s, hold, mut look, goal)
+    let was = down_now(s)
+    if n == 1 && hold.presses() & was != 0 && !s.shown.is_empty() { told_lines.push("NOT PRESSED: the button was still down from the tick before, and one tick cannot let it go and press it. `step 2` can") }
+    for i in 0..n {
+        let input = hands_of(s, hold, hold.down(i, was), mut look, goal)
         if tick_once(mut s, input)? { replayed = replayed + 1 }
         if !s.shown.is_empty() { for c in s.shown[0].say.cues { if sounds.len() < 8 { sounds.push("tick ${s.world.tick} ${stage.noise_word(c.noise)}") } } }
         if !s.shown.is_empty() { for c in s.shown[0].say.own { if sounds.len() < 8 && c.sound < s.shown[0].room.sounds.len() { sounds.push("tick ${s.world.tick} ${s.shown[0].room.sounds[c.sound].name}") } } }

@@ -8,12 +8,12 @@ changes, only this game's own code is built, in under a second or two.
 
 | File | What it says |
 |---|---|
-| `game/src/level.blood` | what is there: shapes and what they are made of, in metres. x to the side, y up, z ahead of where the player begins |
+| `game/src/level.blood` | what is there: shapes and what they are made of, in metres. y is up, z ahead of where the player begins, and x to the side: who looks along +z has +x at the LEFT |
 | `game/src/light.blood` | the lamps, how dark the dark is, mist, rain, steam and smoke, how the picture is graded, and what of it changes when something happens |
 | `game/src/game.blood` | what happens, in every tick, sixty times a second |
 | `game/src/door.blood` | the names of what the engine calls. Nothing to change until you add a system |
 | `props/` | models of your own, if you bring any: see below |
-| `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move: each as code to put in |
+| `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
 | `app.json`, `app/icon.png` | the name and the icon of the finished app or page |
 
@@ -36,7 +36,8 @@ Change a file, then:
 - **Open every picture.** `look` counts how dark it is, what is burnt out and whether the player can be made out. It cannot tell whether it is good.
 - **Nothing moves until you `step`.** The answer's `player` says where they are, which prompt is on the picture, which lines came up and what was heard.
 - **A refusal changes nothing** and says what to mend: the compiler's words, with the file and the line.
-- **Go somewhere:** `step 400 --to gate`, or `--to 2.5,-1`. It goes straight and does not walk round things. **Do what a prompt says:** `step 30 --use-it`.
+- **What does the game think?** `game-state` says every field of `State` as it is now, `game-state NAME` one of them.
+- **Go somewhere:** `step 400 --to gate`, or `--to 2.5,-1`. It goes straight and does not walk round things, and the camera turns that way too. **Do what a prompt says:** `step 30 --use-it`.
 - **Go back:** `rewind --to 0`, then `step` makes the same ticks again. A `step` with an input starts another future.
 - **See it from elsewhere:** `look --view from:4,3,-6:at:0,1,2`, `--view above`. **See everything in plain day:** `look --plain`.
 - **What can be put in:** `./duniya words` lists every shape, stuff, lamp and effect with what it is for; `./duniya words Lamp` says every field of one, in its
@@ -60,7 +61,7 @@ Each can be put in as it stands. They are run by a test of the engine, in this o
 `kit.slab` is a box from corner to corner, `kit.box` one by its middle and its size; then `kit.ball`, `kit.pillar`, `kit.stairs`, and shapes with a soft
 edge, a bend or a hole (`./duniya words`). What it is of: `kit.STONE`, `PLASTER`, `BRICK`, `TILES`, `EARTH`, `WOOD`, `IRON`, `ASPHALT`, `PLANKS` and
 more, or your own: `kit.Stuff { wet: 0.8, ..kit.STONE }`. `.loose(kg)` can be pushed,
-`.goes()` is sent by the game, `.air()` stops nobody, `.turned(kit.at(0.0, 45.0, 0.0))` turns it, in degrees.
+`.goes()` is sent by the game (`kit.slide`, `kit.swing` for a door, `kit.turns` for a wheel or a hatch), `.air()` stops nobody, `.turned(kit.at(0.0, 45.0, 0.0))` turns it, in degrees.
 
 Stairs are many pieces, so they are put in one by one, under the list and just above `kit.Level {`. What a loop hands out is lent: `.clone()` makes it yours.
 
@@ -74,7 +75,8 @@ Stairs are many pieces, so they are put in one by one, under the list and just a
         kit.Lamp { name: "failing", at: kit.at(5.6, 2.5, -2.4), to: .Some(kit.at(5.4, 0.0, -2.2)), colour: kit.rgb(26.0, 24.0, 15.0), wide: 120.0, flicker: 0.9 }
 ```
 
-`flicker` is from 0, steady, to 1, about to fail. A lamp with `to` is a cone and throws shadows. One without shines to all sides and throws none.
+`flicker` is from 0, steady, to 1, about to fail. A lamp with `to` is a cone and throws shadows. One without shines to all sides, throws none and
+goes through walls. One that is to be dark at first has `waits: true`, and burns when the game says so: `g.say.dims(LIGHT, "failing", 1.0)`, in every tick.
 
 **3. A door that opens when somebody steps before it.** In `level.blood`, into the same list: the door, and a mark that nobody sees.
 
@@ -133,7 +135,7 @@ themselves. You cannot hear them: `./duniya listen` says what the last seconds s
 ./duniya app
 ```
 
-`film` is silent and wants `ffmpeg`. `app` wants a Mac and makes `out/{{NAME}}.app`, which needs neither the engine nor this folder.
+`film` is silent, ten seconds at most, and wants `ffmpeg`. `app` wants a Mac and makes `out/{{NAME}}.app`, which needs neither the engine nor this folder.
 
 **A page for a browser:** `./duniya page` makes a folder in `out/` that any web server can show, from any path. It says how large it is, in which browser it was
 tried and how to look at it here. It is silent, wants a keyboard and a mouse or a gamepad, and a browser with WebGPU; another browser is told so in words.
@@ -144,15 +146,20 @@ tried and how to look at it here. It is silent, wants a keyboard and a mouse or 
 
 - **Somebody else:** `people: [kit.person("guard", kit.at(..), 90.0)]` in the level; in `after`, `g.folk.begin(LEVEL, g.me)`, then `g.folk.goes(LEVEL, "guard", kit.at(..), 1.4)`.
   They find the way round walls, crates, shut gates and each other. `step` and `look` say where each is and what they do.
+- **Clothes:** `player: kit.you().with(.Coat, kit.rgb(..)).with(.Hat, kit.rgb(..))` in the level, and the same words behind a `kit.person(..)`: coats, a raincoat with its hood up or
+  down, a jacket, a skirt, hats, a scarf, a pack, boots. `./duniya words Wear` has them all.
 - **One who hunts:** `g.folk.hunts(LEVEL, "guard", GUARD)`, with a `kit.Hunter` of numbers: a round, how far and wide it sees, what it hears. It answers what he is doing and
   whether he has caught the player. What follows is yours: `kit.puts(LEVEL, "player", ..)` sets somebody elsewhere at once.
 - **Asking the world:** `kit.between`, `kit.is_seen`, `kit.torch_shines_on`, `kit.lamp_shines_at`, `kit.depth_of`, `kit.stands_on`.
-- **Water:** `pools: [kit.Pool { name: "pool", .. }]`, `kit.fills(LEVEL, "pool", height, seconds)`. What is light enough floats up with it.
+- **Water:** `pools: [kit.Pool { name: "pool", .. }]`, `kit.fills(LEVEL, "pool", height, seconds)`. What is light enough floats up with it. `look: kit.DARK_WATER` for a night.
+  Nobody swims.
 - **Lamps that move:** `wire` and `sway` hang one and swing it; `.turns(24.0)`, `.carried("guard")` behind a lamp, or `g.say.moves(..)`. What is `.with("NAME")` goes along.
 - **A scene:** a `kit.Scene` of acts by the second, played by `g.playing.plays(..)`. It gives the picture back with no cut, and Enter skips it.
 - **Sounds of your own:** WAV files in `sounds/`, named in the level: once at a place, or a loop at a place, on a thing, or everywhere.
 
-`step 60 --torch`, `--skip` and `--soft` press F, Enter and Q for you.
+`step 60 --torch`, `--skip` and `--soft` press F, Enter and Q for you: the first two once, Q as long as the step is.
+
+Every picture stays in `.duniya/looks`, some megabytes each. It is yours to empty.
 
 ## For a person
 
@@ -185,5 +192,5 @@ spot. Not packed with Draco or meshopt. `./duniya guide models` has all of it, w
 
 ## What is not there
 
-Faces and hands that do things, people who talk with each other, posts and cover for those who hunt, music that is streamed, saves other than tapes. A page in a browser has no
+Faces that move and hands that do things, cloth that the wind takes, people who talk with each other, posts and cover for those who hunt, music that is streamed, saves other than tapes. A page in a browser has no
 sound. On Linux there is no window and no lit picture: `look` shows the place in plain day, and everything else but `app` works.

@@ -16,18 +16,21 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `hands.blood`, `hand.blood` | From a pad, keys and a mouse to one record of the tape a tick; and THE loop, a picture at a time, with the pause menu |
 | `bench.blood` | The same loop while the game is being made: edits of its sources are taken as they come; in a window or with none |
 | `log.blood` | What a session leaves beside its tape |
-| `body.blood`, `moving.blood`, `look.blood` | The figure: its skeleton, what is drawn on it, what it is told of the walker, where it looks |
+| `body.blood`, `moving.blood`, `look.blood` | The figure: its skeleton, the capsules that the grey room and the small renderer draw on it, what it is told of the walker, where it looks |
 | `lamps.blood`, `lit.blood` | How a lamp hangs, the torch, and the frame for the deferred renderer (`Stage`) |
 | `draw.blood` | The same room for the small renderer |
 | `made.blood`, `heard.blood`, `listen.blood` | Sounds made by rule; which of them is heard when; and what a run sounds like, judged with no device |
-| `others.blood` | The people beside the player: into the world, the ground as they know it, their figures in their own colours, their steps |
+| `others.blood` | The people beside the player: into the world, the ground as they know it, their figures, their steps, and how they look to the small renderer |
+| `clad.blood` | Everybody of a level in the deferred frame, the player too: sewn once, bent as one skin in every picture (`gfx.Frame.bends`) |
+| `sewn.blood`, `limbs.blood`, `garments.blood` | How a figure is sewn: sheets and limbs with the bones that have them; the body; and what it wears |
+| `hangs.blood` | How a coat or a skirt hangs from the hips and goes over both legs, worked out anew for each picture and kept nowhere |
 | `moved.blood` | Where a lamp that moves is in a picture, and its hum with it |
 | `own.blood` | Sounds of a game's own, from their files to their voices |
 | `place.blood` | From a game's own level and light (`kit`) to a `Room`; how unsteady a lamp is |
 | `asks.blood` | What a game's image is asked for: its place, and after each tick what it says. And a fresh world of an image, tried for some ticks in a second process |
 | `brought.blood` | Models of files: those of a game's own level (`kit.model`), read once with the level and kept beside it (`Said.models`), and those that a program brings (`Room.bring`) |
 | `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
-| `roofs.blood` | Which pieces of a level keep rain and snow off: what is still, larger than a beam and over one's head |
+| `roofs.blood` | Which pieces and brought models of a level keep rain and snow off: what is still, larger than a beam and over one's head |
 | `mood.blood` | The look of a light between what it is and what it turns into, and its smoke, rain and glare |
 | `bears.blood` | What a place asks of a frame beside what one bears, in words: `look`'s `TOO MUCH` |
 | `gait.blood` | The clips of the figure that needs no file: it stands, walks, goes back and runs |

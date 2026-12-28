@@ -1,0 +1,152 @@
+/// How the made figure is sewn: sheets over the skeleton of `body.blood`, each point held by the bones near it, so that the whole bends as one skin
+/// (`gfx.Frames.add_bent`). A figure is modelled with its arms half down, so that neither a raised arm nor a hanging one is far from how it was cut.
+/// What is sewn is in `limbs.blood` (the body) and `garments.blood` (what it wears).
+namespace stage
+
+/// Which bones have a point, and how much each. The first 24 are the skeleton's; behind them are those of the cloth that hangs from the hips (`hangs.blood`).
+@derive(Copy, Eq, Show) struct Hold { joints: [u32; 4] = [0; 4], weights: [f32; 4] = [0.0; 4] }
+fn held(j: u64) -> Hold { Hold { joints: [j.to_u32(), 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] } }
+fn Hold.add(mut h: Hold, joint: u32, weight: f32) {
+    if weight <= 0.0 { return }
+    let least: u64 = 0
+    for i in 0..4u64 {
+        if h.weights[i] > 0.0 && h.joints[i] == joint { h.weights[i] += weight; return }
+        if h.weights[i] < h.weights[least] { least = i }
+    }
+    // A fifth bone takes the place of the one that matters least; the chip divides by the sum.
+    if h.weights[least] < weight { h.joints[least] = joint; h.weights[least] = weight }
+}
+fn between_holds(a: Hold, b: Hold, t: f32) -> Hold {
+    let out = Hold {}
+    for i in 0..4u64 { out.add(a.joints[i], a.weights[i] * (1.0 - t)) }
+    for i in 0..4u64 { out.add(b.joints[i], b.weights[i] * t) }
+    out
+}
+fn shared(a: u64, b: u64, t: f32) -> Hold { between_holds(held(a), held(b), t) }
+
+/// How the figure stands while it is cut: the skeleton at rest, with the arms down by `ARMS_DOWN` radians.
+struct Cut { places: Vec<anim.V3>, turns: Vec<anim.Quat> }
+const ARMS_DOWN: f32 = 1.2
+fn Cut.of(s: anim.Skeleton) -> Cut {
+    let pose: Vec<anim.Quat> = Vec.filled(JOINTS, anim.Quat {})
+    pose[9] = about(2, ARMS_DOWN)
+    pose[13] = about(2, 0.0 - ARMS_DOWN)
+    let c = Cut { places: Vec.filled(JOINTS, anim.V3 {}), turns: Vec.filled(JOINTS, anim.Quat {}) }
+    s.places(s.offsets[anim.PELVIS], pose, mut c.places, mut c.turns)
+    c
+}
+fn Cut.at(c: Cut, j: u64) -> gfx.V3 { let p = c.places[j]; gfx.v3(p.x, p.y, p.z) }
+/// A way that is `w` for a bone at rest, as it is while the figure is cut.
+fn Cut.way(c: Cut, j: u64, w: gfx.V3) -> gfx.V3 { let p = c.turns[j].rotate(anim.V3.new(w.x, w.y, w.z)); gfx.v3(p.x, p.y, p.z) }
+
+/// What a part of somebody is of. All parts of one of these are one mesh and one material; their colours are the points' own.
+const FLESH: u64 = 6
+const PANE: u64 = 7
+const HAIR: u64 = 8
+const STUFFS: u64 = 9
+fn stuff_at(o: kit.Of) -> u64 { match o { .Cloth => 0, .Oilskin => 1, .Leather => 2, .Brass => 3, .Steel => 4, .Wood => 5 } }
+
+/// Somebody's meshes, one for each stuff; those of which nothing is are empty.
+struct Sewn { parts: Vec<gfx.Solid> }
+fn Sewn.new() -> Sewn { Sewn { parts: [scenery.empty() for _ in 0..STUFFS] } }
+
+/// How a sheet is laid: how many cells each way, its size in metres for the picture, and its colour.
+@derive(Copy) struct Lay { of: u64, across: u32, down: u32, wide: f32 = 1.0, high: f32 = 1.0, colour: gfx.Colour }
+
+/// A sheet from (0, 0) to (1, 1). Its outside is where `u` crossed with `v` points: with `u` to the right as one faces it, `v` goes up.
+fn Sewn.sheet(mut s: Sewn, l: Lay, at: (f32, f32) -> gfx.V3, by: (f32, f32) -> Hold, shade: (f32, f32) -> f32) {
+    let one = gfx.Solid.sheet(l.across, l.down, [l.wide, l.high], at)
+    for j in 0..l.down + 1 { for i in 0..l.across + 1 {
+        let (u, v) = (i.to_f32() / l.across.to_f32(), j.to_f32() / l.down.to_f32())
+        let h = by(u, v)
+        one.joints.push(h.joints)
+        one.weights.push(h.weights)
+        one.colours.push(l.colour.scale(shade(u, v)))
+    } }
+    // Where a sheet runs out to a point it has no side of its own to face: that of the place beside it.
+    for i in 0..one.normals.len() { if one.normals[i].length() < 0.5 { one.normals[i] = one.normals[if i > 0 { i - 1 } else { 1u64 }]; if one.normals[i].length() < 0.5 { one.normals[i] = one.normals[std.num.min(i + l.across.to_u64() + 2, one.normals.len() - 1)] } } }
+    s.parts[l.of].add(one)
+}
+fn even(_u: f32, _v: f32) -> f32 { 1.0 }
+
+/// A ring that a limb is drawn over: its middle, the way to its right and the way ahead, how far it goes each way, and how square it is (2 is round).
+@derive(Copy) struct Hoop { at: gfx.V3, right: gfx.V3, ahead: gfx.V3, wide: f32, front: f32, back: f32, square: f32 = 2.0, by: Hold }
+
+/// Between four numbers, smoothly through the middle two; never beyond them, so that no limb swells between two rings.
+fn through(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let (m, n) = (0.5 * (c - a), 0.5 * (d - b))
+    let (lo, hi) = (std.f32.min(b, c), std.f32.max(b, c))
+    if (c - b) * (b - a) <= 0.0 { m = 0.0 }
+    if (d - c) * (c - b) <= 0.0 { n = 0.0 }
+    let (t2, t3) = (t * t, t * t * t)
+    std.f32.clamp((2.0 * t3 - 3.0 * t2 + 1.0) * b + (t3 - 2.0 * t2 + t) * m + (3.0 * t2 - 2.0 * t3) * c + (t3 - t2) * n, lo, hi)
+}
+fn through3(a: gfx.V3, b: gfx.V3, c: gfx.V3, d: gfx.V3, t: f32) -> gfx.V3 {
+    let (t2, t3) = (t * t, t * t * t)
+    let (m, n) = (c.sub(a).scale(0.5), d.sub(b).scale(0.5))
+    b.scale(2.0 * t3 - 3.0 * t2 + 1.0).add(m.scale(t3 - 2.0 * t2 + t)).add(c.scale(3.0 * t2 - 2.0 * t3)).add(n.scale(t3 - t2))
+}
+/// Which two rings a share of the way lies between.
+fn on_rings(n: u64, v: f32) -> (u64, f32) {
+    let x = std.f32.clamp(v, 0.0, 1.0) * (n - 1).to_f32()
+    let i = std.num.min(std.f32.floor(x).to_u64(), n - 2)
+    (i, v * (n - 1).to_f32() - i.to_f32())
+}
+fn ring_at(r: [Hoop], v: f32) -> Hoop {
+    let (i, t) = on_rings(r.len, v)
+    let (a, b, c, d) = (r[if i == 0 { 0u64 } else { i - 1 }], r[i], r[i + 1], r[std.num.min(i + 2, r.len - 1)])
+    Hoop {
+        at: through3(a.at, b.at, c.at, d.at, t), right: scenery.mixed(b.right, c.right, t).unit(), ahead: scenery.mixed(b.ahead, c.ahead, t).unit()
+        wide: through(a.wide, b.wide, c.wide, d.wide, t), front: through(a.front, b.front, c.front, d.front, t), back: through(a.back, b.back, c.back, d.back, t)
+        square: std.f32.lerp(b.square, c.square, t), by: b.by
+    }
+}
+/// The place on a ring at an angle: 0 is ahead, a quarter turn is to the right. `more` metres stand out from it.
+fn Hoop.point(r: Hoop, angle: f32, more: f32) -> gfx.V3 {
+    let (s, c) = core.maths.sin_cos(angle)
+    // On a squarer ring the corners go further out.
+    let k = if r.square == 2.0 { 1.0 } else { std.f32.pow(std.f32.pow(std.f32.abs(s), r.square) + std.f32.pow(std.f32.abs(c), r.square), -1.0 / r.square) }
+    let deep = if c >= 0.0 { r.front } else { r.back }
+    r.at.add(r.right.scale(s * k * r.wide + s * more)).add(r.ahead.scale(c * k * deep + c * more))
+}
+
+/// A limb over its rings, from the first to the last: `right` turned to `ahead` must be against the way it goes (as x and z are for one that goes up).
+fn Sewn.limb(mut s: Sewn, l: Lay, rings: [Hoop], more: (f32, f32) -> f32) {
+    s.sheet(l, { (u: f32, v: f32) -> gfx.V3 => ring_at(rings, v).point(u * core.maths.TAU, more(u, v)) }, { (_u: f32, v: f32) -> Hold =>
+        let (i, t) = on_rings(rings.len, v)
+        between_holds(rings[i].by, rings[i + 1].by, t)
+    }, even)
+}
+fn plain_limb(_u: f32, _v: f32) -> f32 { 0.0 }
+
+/// An upright ring, for a trunk, a leg or a head. `x` and `z` are its middle.
+fn level_ring(x: f32, y: f32, z: f32, wide: f32, front: f32, back: f32, by: Hold) -> Hoop { Hoop { at: gfx.v3(x, y, z), right: gfx.v3(1.0, 0.0, 0.0), ahead: gfx.v3(0.0, 0.0, 1.0), wide, front, back, by } }
+/// Of a limb that goes the way `way`: ahead stays ahead.
+fn ring_along(at: gfx.V3, way: gfx.V3, wide: f32, deep: f32, by: Hold) -> Hoop {
+    let z = gfx.v3(0.0, 0.0, 1.0)
+    let ahead = z.sub(way.scale(z.dot(way))).unit()
+    Hoop { at, right: way.cross(ahead), ahead, wide, front: deep, back: deep, by }
+}
+
+/// A thing of `scenery`'s that goes with one bone: its place and turn as the figure is cut.
+fn Sewn.pin(mut s: Sewn, of: u64, what: gfx.Solid, at: gfx.V3, turned: gfx.Quat, by: Hold, colour: gfx.Colour) {
+    let one = scenery.empty()
+    one.corners = what.corners.clone()
+    one.uvs = what.uvs.clone()
+    for i in 0..what.points.len() {
+        one.points.push(turned.turn(what.points[i]).add(at))
+        one.normals.push(turned.turn(what.normals[i]))
+        one.tangents.push(turned.turn(what.tangents[i]))
+        one.joints.push(by.joints)
+        one.weights.push(by.weights)
+        one.colours.push(colour)
+    }
+    s.parts[of].add(one)
+}
+
+/// The spine's own: which of its bones have a trunk at a height, each giving way to the next over some centimetres.
+fn trunk_at(c: Cut, y: f32) -> Hold {
+    let out = held(anim.PELVIS)
+    for j in 2..7u64 { out = between_holds(out, held(j), scenery.ease(c.places[j].y - 0.05, c.places[j].y + 0.05, y)) }
+    out
+}

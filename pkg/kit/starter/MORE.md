@@ -1,4 +1,4 @@
-# {{NAME}}: people, water, a scene, sounds of its own, lamps that move
+# {{NAME}}: people, water, a scene, sounds of its own, lamps that move, clothes
 
 Each piece can be put in as it stands, in this order, on top of the new game as it came. A test of the engine does so and plays it. `AGENTS.md` has the round
 (change, `swap`, `step`, `look`) and the first six things.
@@ -10,7 +10,7 @@ In `level.blood`, into `kit.Level {` at the end, behind `open: 0.55`. Their feet
 ```blood
         people: [
             kit.person("guard", kit.at(-5.5, 0.0, 3.5), 90.0).dressed(kit.rgb(0.07, 0.10, 0.17), kit.rgb(0.04, 0.04, 0.05)).with(.Helmet, kit.rgb(0.1, 0.1, 0.11))
-            kit.person("porter", kit.at(3.0, 0.0, -6.5), 0.0).with(.Pack, kit.rgb(0.2, 0.14, 0.08))
+            kit.person("porter", kit.at(3.0, 0.0, -6.5), 0.0).with(.Jacket, kit.rgb(0.13, 0.08, 0.05)).with(.Cap, kit.rgb(0.05, 0.05, 0.06)).with(.Pack, kit.rgb(0.2, 0.14, 0.08))
         ]
 ```
 
@@ -62,7 +62,7 @@ At the end of `after`:
 `guard.doing` is `.Walks`, `.Stands`, `.Wonders`, `.Chases`, `.Searches` or `.LooksRound`; `.sees`, `.after`, `.alert` and `.far` say the rest. He sees a player whose torch is
 on from farther (`lit`). He hears steps by their speed and the ground, splashes, and things that fall, half as well through a wall; Q held is soft. What falls he goes to
 see: throw something (`kit.throws(LEVEL, "NAME", kit.ahead().scale(7.0))`), or make a noise yourself: `g.folk.noise(kit.at(4.0, 0.0, 4.0), 12.0)`, between
-`begin` and `hunts`. Change a number, `swap`, and he has it where he stands.
+`begin` and `hunts`. `waits_at: [0.0, 0.0, 8.0]` is another wait for each stop of the round. Change a number, `swap`, and he has it where he stands.
 
 ## Asking the world
 
@@ -103,6 +103,13 @@ At the end of `happens`: when the gate is opened, the trough fills. Say it once,
 ```
 
 What is loose floats if it is lighter than its own size in water (a metre each way is 1000 kg), and can be stood on while it does.
+
+`look: kit.DARK_WATER` in the pool makes a black mirror of it, for a night with lamps; without, it is clear, as by day, and any `kit.Stuff` of your own will do. **Nobody swims:** who goes in
+walks on the bottom, over their head too. Put a rail round what is deep, or ask `kit.depth_of(LEVEL, "player")` in `after` and put them back with `kit.puts`.
+
+What opens it may be a wheel. A piece that `.goes()` turns about any line, here one along z through its hub, one and a half times about in three seconds:
+`kit.turns(mut g.wheel, LEVEL, "wheel", g.opened, HUB, kit.at(0.0, 0.0, 1.0), 540.0, 3.0)`, with `wheel: f32 = 0.0` in `State`. What goes round for ever has a number of
+its own that grows: `kit.turned_about(LEVEL, "fan", HUB, kit.at(0.0, 0.0, 1.0), g.angle)`, in every tick.
 
 ## Lamps that move
 
@@ -170,3 +177,22 @@ At the end of `after`:
 
 A loop is `.at(kit.at(..))`, `.on("NAME")` of a piece or a person, or `.everywhere()`; `g.say.loud(LEVEL, "rain", 0.3)` turns it down, said in every tick. Walls muffle it and halls
 ring with it as with the engine's own. `.speech()` marks a voice, and the rest is turned down under it. `./duniya listen` says what came of it: nobody here can hear.
+
+## Clothes
+
+The player and everybody else are dressed with the same words. In `level.blood`, in place of the line that begins with `player:`
+
+```blood
+        player: kit.you().dressed(kit.rgb(0.05, 0.05, 0.06), kit.rgb(0.03, 0.03, 0.04)).with(.Coat, kit.rgb(0.055, 0.032, 0.02)).of(.Leather).with(.Hat, kit.rgb(0.05, 0.04, 0.03)).with(.Scarf, kit.rgb(0.28, 0.03, 0.02)).with(.Boots, kit.rgb(0.03, 0.02, 0.015))
+```
+
+| Where | What to say |
+|---|---|
+| Over all, one of | `.Coat`, to under the knee, with a belt; `.Raincoat`, to the knee, its hood on the back unless there is a `.Hood` too; `.Jacket`; `.Shirt`. With none it is a long coat in the first colour of `.dressed(coat, legs)` |
+| Below | trousers in the second colour of `.dressed`, or `.Skirt`; shoes, or `.Boots` |
+| On the head, one of | `.Cap`, `.Hat`, `.Helmet`, `.Hood`, `.Globe` (a diver's, with a window), or nothing and `.Hair` in a colour of your own |
+| Besides | `.Gloves`, `.Scarf`, `.Pack`, `.Bands` round the arms, `.Staff` |
+
+`.of(.Leather)` behind a thing says what that thing is of, if not what it is of by itself: `.Cloth`, `.Oilskin`, `.Leather`, `.Brass`, `.Steel`, `.Wood`. A colour is in linear light: 0.05 is
+dark cloth, 0.4 is bright. Under a cold lamp ochre looks green and under a warm one orange, so look at it where it is worn: `./duniya look`, `./duniya look --view from:..:at:..`. Clothes are only seen: no
+rule and no hash knows of them. A changed line begins the place anew, as any change of the level does, with the player where they stood.

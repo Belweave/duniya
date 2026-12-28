@@ -151,6 +151,14 @@ is to it, so a rewind, the tape, `tape-run` and the next daemon keep it so, and 
 tape. `load`, `step` and `tape-run` say it each time. `swap` refuses with `no_game` and names the `load` that brings the
 game back: a game begins at tick 0 with its world, and one that came in half way would be a third kind of run.
 
+**What the game remembers.** `game-state` reads the game's own state as it writes itself down, field by field, a long one cut; `game-state folk.souls.0` goes further in. It reads and
+changes nothing.
+
+**A button of a step.** `--torch` and `--skip` are down for one tick, `--use-it` for all of them. One that is still down from the tick before is let go for a tick first. A `move` that
+would put somebody's feet into the ground is refused with the height that is right.
+
+**A swap that is refused** is an answer and no error, with what was wrong in it. Its first line is `NOTHING DONE by swap`, its JSON has `"nothing_done":true`, and the program ends with 1.
+
 **An edit and its tick.** `move` and `push` change the world at once, so `show` sees the edit
 before any tick. The edit waits, and the next new tick writes it into the tape as that tick's
 edit. A replay applies it at the start of that tick, which is the same world: a test and

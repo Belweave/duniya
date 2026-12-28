@@ -32,7 +32,7 @@ flickers, a door that opens when somebody steps before it, a line of words, a so
 runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./duniya look`. Nothing of the engine is built for it, so it takes a second or two.
 
 **`MORE.md` beside it has the rest as pieces of code to put in:** other people who find their way, one who hunts by sight and sound, questions to the world, water that rises
-and drains, lamps that turn, are carried or are sent about, a scene with no cut, sounds from WAV files. `step` and `look` say of each person where they are and what they do;
+and drains, lamps that turn, are carried or are sent about, a scene with no cut, sounds from WAV files, and how the player and others are dressed (`player: kit.you().with(.Coat, ..)`). `step` and `look` say of each person where they are and what they do;
 `step 60 --torch`, `--skip`, `--soft` press F, Enter and Q.
 
 **To make it rich, read that folder's `RECIPES.md`** ([references/recipes.md](references/recipes.md) here): a lit sign and its puddle, lanterns that sway, steam,
@@ -72,6 +72,7 @@ Over MCP the same step is the tool `step` with `{"n":120}`, and `look` hands you
 
 - **Read `not checked` in every answer.** It says what the answer does not prove. Pass it on when you report.
 - **Nothing moves until you `step`.** `move` and `push` change the world at once, and the rest reacts in the ticks after.
+- **`game-state` says what a game remembers,** field by field: whether a door counts as open, how far a wheel is round.
 - **Look before you say how something looks.** `list` and `show` give numbers, `look` gives the picture. Open it.
 - **A refusal tells you what to do.** It has a code, what was wrong, and `next`. Do that, do not guess.
 - **`duniya step --help`** works for every command, and `duniya guide` is the whole manual. Trust them over this page.

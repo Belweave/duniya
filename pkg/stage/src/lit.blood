@@ -17,13 +17,17 @@ pub struct Stage {
     priv cube: u32 = 0
     priv ball: u32 = 0
     priv waters: u32 = 0
+    /// Where the materials of their faces begin.
+    priv faces: u32 = 0
     priv walker: u32 = 0
     priv pieces: u32 = 0
     /// How long each piece of the figure was when its mesh was made.
     priv long: Vec<f32> = []
-    /// What each of the others is drawn with, piece by piece, and how often each had been put elsewhere when last drawn.
-    priv others: Vec<Vec<Dressed>> = []
-    priv puts: Vec<u32> = []
+    /// The people of a game's own level as they are dressed (`clad.blood`), how often each had been put elsewhere when last drawn, and what is wanted to bend them.
+    priv clad: Vec<Clad> = []
+    priv placed: Vec<u32> = []
+    priv cut: Option<Cut> = .None
+    priv stance: Stance = Stance {}
     priv words: u32 = 0
     priv glass: u32 = 0
     /// The pieces of each thing of the room's shelf, and the figures' own copies among them.
@@ -61,7 +65,11 @@ fn uneven(u: f32, v: f32) -> f32 { gfx.waves(u, v, 5, 7, 11) * 0.5 + gfx.waves(u
 fn pictures(room: Room) -> Vec<gfx.Image> {
     // A room that says what everything is made of has no use for these three.
     let pieces = room.pieces()
-    if !pieces.is_empty() { return album_of(pieces.view_of()).painted(pieces.view_of()) }
+    if !pieces.is_empty() {
+        let out = album_of(pieces.view_of()).painted(pieces.view_of())
+        if room.player is .Some(_) { clothes_painted(mut out) }
+        return out
+    }
     let n = PICTURE_DOTS
     let heights: Vec<f32> = Vec.with_capacity(n.to_u64() * n.to_u64())
     for y in 0..n { for x in 0..n { heights.push(uneven(x.to_f32() / n.to_f32(), y.to_f32() / n.to_f32())) } }
@@ -171,18 +179,19 @@ pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
     }
     s.words = s.material(gfx.Material { base: gfx.rgb(0.0, 0.0, 0.0), rough: 1.0, glow: gfx.rgb(0.85, 0.75, 0.15) })
     let _ = s.material(gfx.Material { base: gfx.rgb(0.0, 0.0, 0.0), rough: 1.0, glow: gfx.rgb(1.6, 1.4, 0.2) })
-    let _ = s.material(gfx.Material { base: gfx.rgb(0.3, 0.55, 0.65), rough: 0.08, clear: 0.9 })
     s.glass = s.materials.len().to_u32()
     for l in s.lamps {
         let most = std.f32.max(l.colour.r, std.f32.max(l.colour.g, l.colour.b))
         let _ = s.material(gfx.Material { base: gfx.rgb(0.0, 0.0, 0.0), rough: 1.0, glow: l.colour.scale(2.2 / most) })
     }
+    s.faces = s.materials.len().to_u32()
+    for i in 0..r.room.world.waters.len() { let _ = s.material(plain_of(if i < r.room.faces.len() { r.room.faces[i] } else { kit.WATER })) }
     let m = r.room.world.walkers[0].mover
     s.walker = s.solid(capsule(m.radius, m.half_height))
     let _ = s.material(gfx.Material { base: gfx.rgb(0.85, 0.4, 0.1), rough: 0.6 })
     let _ = s.material(gfx.Material { base: gfx.rgb(0.05, 0.05, 0.06), rough: 0.4 })
     s.pieces = s.materials.len().to_u32()
-    if r.figure is .Some(m) {
+    if r.room.player is .Some(_) { s.clothe(r, (s.own - CLOTHES).to_u32()) } else if r.figure is .Some(m) {
         for p in m.pieces {
             let long = joint_between(m, p.to, p.end, 1.0).sub(joint_between(m, p.from, p.at, 1.0)).length()
             s.long.push(long)
@@ -190,7 +199,6 @@ pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
             let _ = s.material(gfx.Material { base: p.colour, rough: 0.75 })
         }
     }
-    s.dress_others(r)
     let store = props.Store { solids: std.mem.take(mut s.solids), images: std.mem.take(mut s.images), materials: std.mem.take(mut s.materials) }
     s.brought = r.room.shelf.stock(mut store)
     s.solids = store.solids
@@ -198,6 +206,7 @@ pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
     s.materials = store.materials
     s.bent = store.bent
     s.more = r.room.shelf.room(gfx.Sizes {})
+    s.own_skins()
     move s
 }
 
@@ -264,7 +273,7 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
     s.show_brought(mut out, r, t)
     for i in 0..r.room.world.waters.len() {
         let w = r.room.world.waters[i]
-        s.show(mut out, s.waters + i.to_u32(), s.words + 2, gfx.Place { position: gfx.v3(0.5 * (w.low.x + w.high.x), w.level, 0.5 * (w.low.z + w.high.z)) }, false)
+        s.show(mut out, s.waters + i.to_u32(), s.faces + i.to_u32(), gfx.Place { position: gfx.v3(0.5 * (w.low.x + w.high.x), w.level, 0.5 * (w.low.z + w.high.z)) }, false)
     }
     let me = seen_at(r.before, r.now, t)
     // The capsule and its visor, or the figure's pieces: each has its place in the list, drawn or not.
@@ -288,7 +297,8 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
             s.show(mut out, s.walker + 1 + i.to_u32(), s.pieces + i.to_u32(), gfx.Place { position: gfx.v3(middle.x, middle.y, middle.z), rotation: gfx.Quat { x: q.x, y: q.y, z: q.z, w: q.w }, scale: gfx.v3(k, along.length() / s.long[i], k) }, true)
         }
     }
-    s.show_others(mut out, r, capsule, t)
+    let bends = r.room.shelf.bends(s.brought, r.room.world.tick.to_f32() - 1.0 + t)
+    s.show_clad(mut out, mut bends, r, eye, capsule, t, seconds)
     let (lamps, materials) = (s.lamps.clone(), s.materials.clone())
     for i in 0..lamps.len() {
         let l: view Hung = r.room.light.lamps[i]
@@ -314,7 +324,7 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
     s.write(mut out, dots, s.words + 1)
     let f = gfx.Frame {
         camera, camera_before: if cut { camera } else { before }, things: move out, materials: move materials, lamps: move lamps, ambient: mood.fill, sky: mood.sky, seconds, cut
-        bends: r.room.shelf.bends(s.brought, r.room.world.tick.to_f32() - 1.0 + t)
+        bends: move bends
         parts: gfx.Parts {}.at_quality(r.room.light.quality)
     }
     r.airs(mut f, mood, t, me.position.y - 0.87)

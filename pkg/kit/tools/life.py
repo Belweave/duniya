@@ -194,7 +194,7 @@ def piece(g):
     """Every piece of MORE.md, put in in its order as the page says, each taken by a swap and seen to do what it says."""
     page = (g.at / "MORE.md").read_text()
     code = re.findall(r"^```blood\n(.*?)^```", page, re.M | re.S)
-    if not g.hold("the page has its seventeen pieces of code", len(code) == 17, len(code)): return
+    if not g.hold("the page has its eighteen pieces of code", len(code) == 18, len(code)): return
     behind = lambda mark: lambda new: lambda old: old.replace(mark, mark + new, 1)
     before = lambda mark: lambda new: lambda old: old.replace(mark, new + mark, 1)
     instead = lambda line: lambda new: lambda old: re.sub(line, lambda _: new, old, count=1, flags=re.M)
@@ -237,8 +237,17 @@ def piece(g):
     if kit.depth_of(LEVEL, "player") > 9.0 || kit.stands_on(LEVEL, "player") == "gate" || kit.piece_now(LEVEL, "gate").y > 90.0 || kit.person_now(LEVEL, "guard").y > 90.0 { g.out = !g.out }
     g.folk.noise(kit.at(4.0, 0.0, 4.0), 0.1)
     let _ = kit.throws(LEVEL, "tub", kit.ahead().scale(0.1))
+    let part = 0.0f32
+    kit.turns(mut part, LEVEL, "wheel", g.opened, kit.at(0.0, 1.0, 0.0), kit.at(0.0, 0.0, 1.0), 540.0, 3.0)
+    let _ = kit.turned_about(LEVEL, "fan", kit.at(0.0, 1.0, 0.0), kit.at(0.0, 0.0, 1.0), 30.0)
 """
     g.edit("game.blood", end_of("after")(asks)); g.taken("kept"); g.do("step 30")
+    # ---- clothes: another picture of the player, and the same world
+    was = g.do("show player")["position"]
+    first = g.do("look")
+    put((17, "level", instead(r"^        player: .*\n"))); g.taken("restarted")
+    then = g.do("look")
+    g.hold("the player is dressed anew where they stood, and is another in the picture", first["hash"] != then["hash"] and (then.get("lit") or {}).get("player", "seen") in ("seen", "partly-hidden") and math.dist([was[k] for k in "xz"], [g.do("show player")["position"][k] for k in "xz"]) < 0.3, then.get("lit"))
 
 
 def pad(g):

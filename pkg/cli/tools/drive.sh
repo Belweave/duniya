@@ -825,7 +825,7 @@ same "tick 200, the second time" "$S200" "$(pick "r['result']['hash']")"
 # A swap that does not build is a receipt, not an error, and changes nothing.
 sed 's/^pub const PUSH: f32 = 3.5$/pub const PUSH: f32 = 3.5 oops/' "$G/game/src/game.blood" > "$G/game.new" && mv "$G/game.new" "$G/game/src/game.blood"
 grun swap --session swapped --json
-status_is 0; want '"how":"refused","line":"how=refused stage=build why='; want '"stage":"build"'; want '"changed":[]'; want "the swap was refused and nothing was changed"
+status_is 1; want '"nothing_done":true'; want '"how":"refused","line":"how=refused stage=build why='; want '"stage":"build"'; want '"changed":[]'; want "the swap was refused and nothing was changed"
 same "the image that runs, after a swap that was refused" "$IMAGE1" "$(pick "r['result']['image']")"
 grun rewind 0 --session swapped --json
 status_is 0

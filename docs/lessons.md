@@ -97,6 +97,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 - **Choose the clips before the weights.** One style of walking gave every start a crouching lunge. Without it the start was good, with no number changed.
 - **A clip for one moment must not sit among the everyday clips.** The matcher takes it for other things and leaves it half way. Give it a tag, ask for it by name, and play it out.
+- **Hold cloth against the walk itself, not against poses you made up.** A coat passed five invented poses, and on real stairs the knee came higher than the hip and through it.
 - **A foot that must be let go is lifted, not slid.** Sliding in an about-turn fell from 94 to 0.4 cm a second.
 - **When a clip must end facing one way, correct its turn at every tick.** The blend at its start eats a part of the turn.
 - **When you feel for the ground ahead, take off the slope you stand on**, or every slope is a step.

@@ -49,8 +49,48 @@ FILM = "a scene has the first picture, glides, walks somebody, gives all back wi
 LAMP = "a lamp goes with whoever carries it, a beacon turns, and neither is known to the world"
 FILE = "sounds of one's own are read when the level is made: one that is missing or broken is refused by its name"
 LOOP = "a loop is heard from the first tick, the game turns it down, one that is played is told by its name, and speech lowers what is all round"
+FACE = "each water has the look it was given, and one that was given none is clear"
+UNSAID = "a lamp that waits is dark from the first picture on, until the game says how bright it is"
+GLASS = "a cone goes out through the glass it is in, and ends at the wall behind that"
+ROUND = "a thing is turned about a line that lies level, round a hub that is not its middle"
+STOPS = "a guard goes past one stop of his round and stays at another, each as long as it was given"
+PRESS = "a step presses the torch and the scene's button for one tick, holds the one for doing things, and lets go first of what is down still"
+CLEARS = "a folder of the engine's own work is taken away whole, and nothing else can be"
+NOTHING = "an answer that came to nothing is no refusal, and says so in its first line, in its JSON and after the way there and back"
 TEXT = "what somebody remembers goes over as text to another state, and a game with nobody has no text of them"
+KNEE = "no knee comes through a coat, a jacket or a skirt: at no phase of a walk or a run, on no stairs, in no crouch"
+CUT = "on one who stands a coat hangs as it was cut, with no shelf at the hips, and at a run it is behind them"
+OWN = "each is drawn in their own clothes: nobody shares a skin, every skin is bent once, and the chip takes it"
+DRESSED = "a level that says nothing of its player has them in what is worn at night, and one that says something in that"
+SEWN = "whatever one can wear is sewn in its colour, faces outwards, goes with bones that are there, and is not too dear"
+TICK = "the same tick hangs the same, whoever looked before, and what is worn is not known to the world or to the figure"
+LAST = "somebody wears what was said last, and what nobody said is a long coat"
 PLANTS = [
+    ("every water has one look", S + "lit.blood", "s.faces + i.to_u32()", "s.faces", "pkg/stage", FACE),
+    ("a lamp that waits burns until it is spoken of", S + "lamps.blood", "if l.waits { 0.0 } else { 1.0 }", "1.0", "pkg/stage", UNSAID),
+    ("a cone ends in its own glass", S + "lamps.blood", "if radius <= OWN { return 1.0 }", "if radius > OWN { return free(p, camera.v3(at.x, at.y, at.z), 0.02, camera.v3(towards.x * radius, towards.y * radius, towards.z * radius)) }", "pkg/stage", GLASS),
+    ("a wheel turns about its middle and not about its hub", K + "do.blood", "through.add(turned_by(q, p.at.sub(through))).raw()", "p.at.raw()", "pkg/stage", ROUND),
+    ("a wheel turns the wrong way", K + "do.blood", "let k = std.f32.sin(half) / long", "let k = 0.0 - std.f32.sin(half) / long", "pkg/stage", ROUND),
+    ("a stop's own wait is not looked at", K + "people.blood", "if stop < k.waits_at.len() {", "if false {", "pkg/stage", STOPS),
+    ("the torch's button stays down for the whole step", D + "place.blood", "i > first && b == USE", "i > first", "pkg/daemon", PRESS),
+    ("a button that is still down is not let go first", D + "place.blood", "if late & b != 0 { 1 } else { 0 }", "0", "pkg/daemon", PRESS),
+    ("any folder can be taken away", D + "files.blood", 'if !under(full, std.path.join(project, ".duniya")) || full == std.path.join(project, ".duniya") {', "if false {", "pkg/daemon", CLEARS),
+    ("an answer that came to nothing says ok", "pkg/cmd/src/receipt.blood", 'if done.nothing_done { "NOTHING DONE by" } else { "ok" }', '"ok"', "pkg/cmd", NOTHING),
+    ("that it came to nothing is lost on the way", "pkg/cmd/src/receipt.blood", "b.as_bool() ?? false", "false", "pkg/cmd", NOTHING),
+    ("a coat hangs straight down whatever the legs do", S + "hangs.blood", "            for _ in 0u32..22 {", "            for _ in 0u32..0 {", "pkg/stage", KNEE),
+    ("a knee that is higher than the hip comes through", S + "hangs.blood", "const LEVEL_OUT: f32 = 2.15", "const LEVEL_OUT: f32 = 1.62", "pkg/stage", "nothing of the legs comes through the coat of the engine's own figure as it climbs stairs"),
+    ("a coat keeps out of one leg and not of both", S + "hangs.blood", "    for leg in legs { for part", "    for leg in [legs[0], legs[0]] { for part", "pkg/stage", KNEE),
+    ("a knee comes between two threads", S + "hangs.blood", "const HALF_WAY: f32 = 1.0195911", "const HALF_WAY: f32 = 0.92", "pkg/stage", KNEE),
+    ("the hips push a coat out into a shelf", S + "hangs.blood", "const THIGH_THICK: (f32, f32) = (0.080, 0.080)", "const THIGH_THICK: (f32, f32) = (0.115, 0.080)", "pkg/stage", CUT),
+    ("a coat runs ahead of who wears it", S + "hangs.blood", "std.f32.clamp(0.0 - (going.x * s + going.z * c), -4.5, 4.5)", "std.f32.clamp(going.x * s + going.z * c, -4.5, 4.5)", "pkg/stage", CUT),
+    ("everybody is dressed as the player", S + "clad.blood", "s.sew_one(cut, p, from)", "s.sew_one(cut, me, from)", "pkg/stage", OWN),
+    ("two people share one skin", S + "clad.blood", "(s.solids.len() + s.bent.len()).to_u32()", "(s.solids.len() + s.bent.len() % 6).to_u32()", "pkg/stage", OWN),
+    ("a level that says nothing has its player bare", S + "place.blood", "    r.player = .Some(l.player.clone())\n", "    r.player = .Some(kit.you())\n", "pkg/stage", DRESSED),
+    ("the default is forgotten", K + "level.blood", "player: Person = NIGHT", "player: Person = you()", "pkg/kit", "a level that says nothing of its player has them in a raincoat"),
+    ("a hat is said and not sewn", S + "garments.blood", "        .Hat => {\n            let crown", "        .Hat => if false {\n            let crown", "pkg/stage", SEWN),
+    ("a sheet is sewn inside out", S + "garments.blood", "let y = std.f32.lerp(hem, top, v); on_coat(u * core.maths.TAU, y, more(u * core.maths.TAU, y))", "let y = std.f32.lerp(hem, top, v); on_coat(0.0 - u * core.maths.TAU, y, more(u * core.maths.TAU, y))", "pkg/stage", SEWN),
+    ("how a coat hangs depends on how often one looked", S + "clad.blood", "stance.bend(c, clad[i].knit, going, seconds)", "stance.bend(c, clad[i].knit, going, seconds + s.was.len().to_f32() * 0.0 + if again { 0.4 } else { 0.0 })", "pkg/stage", TICK),
+    ("the first coat that was said is worn, and not the last", K + "people.blood", "for w in p.wears { if is(w.what) { out = .Some(w) } }", "for w in p.wears { if is(w.what) && out is .None { out = .Some(w) } }", "pkg/kit", LAST),
     ("a model from outside the game's folder is taken", K + "model.blood", 'if part.is_empty() || part.starts_with(".") { return false }', "", "pkg/kit", A_MODEL),
     ("a word for models does nothing on a box, and nobody says so", K + "model.blood", "if m.file.is_empty() {", "if false {", "pkg/kit", A_MODEL),
     ("what moves is bumped into by its triangles", K + "model.blood", "if m.bumps is .Triangles && (", "if false && (", "pkg/kit", A_MODEL),
@@ -69,6 +109,7 @@ PLANTS = [
     ("a state's hash forgets what is in it", K + "do.blood", "api.mix_text(api.HASH_START, std.json.encode(g))", "api.mix(api.HASH_START, std.json.encode(g).len())", "pkg/kit", "a field that is added to a state changes its hash without being named"),
     ("one may begin inside a wall", S + "place.blood", "THICK * 0.9, camera.v3(0.0, 0.002, 0.0)) < 1.0 { fail", "THICK * 0.9, camera.v3(0.0, 0.002, 0.0)) < 0.0 { fail", "pkg/stage", WORLD),
     ("a lamp is a thing of the world", S + "place.blood", "    room.light = light_of(light)\n", "    room.light = light_of(light)\n    room.world.tick += light.lamps.len()\n", "pkg/stage", WORLD),
+    ("a brought model overhead lets the rain through", S + "roofs.blood", "let half = if brought {", "if brought { return .None }\n    let half = if brought {", "pkg/stage", "a brought model that stands overhead is a roof, and one on the ground is none"),
     ("a table is a roof", S + "roofs.blood", "under > ground + HEADROOM", "under > ground", "pkg/stage", ROOFS),
     ("a beam is a roof", S + "roofs.blood", "NARROWEST { return .None }", "0.0 { return .None }", "pkg/stage", ROOFS),
     ("what moves is a roof", S + "roofs.blood", "if !(p.kind is .Still || p.kind is .Air) { return .None }", "", "pkg/stage", ROOFS),
@@ -92,7 +133,7 @@ PLANTS = [
     ("what a guard remembers is not kept", K + "people.blood", "    for part in 0..api.PAGES { put_page(mut f.souls[i].mind, part, api.World.page(part)) }\n", "", "pkg/stage", GUARD),
     ("a noise is heard for ever", P + "minds.blood", "m.lit.clear(); m.noises.clear()", "m.lit.clear()", "pkg/stage", LURED),
     ("a thought asks for memory", P + "minds.blood", "    let hunted = ", "    let more: Vec<u8> = Vec.with_capacity<u8>(64)\n    more.push(1)\n    let hunted = ", "pkg/stage", FREE),
-    ("one who is put elsewhere is smeared over the picture", S + "others.blood", "if !again && s.next < s.was.len() { s.was[s.next] = .None }", "let _ = again", "pkg/stage", DRAWN),
+    ("one who is put elsewhere is smeared over the picture", S + "clad.blood", "if !again && s.next < s.was.len() { s.was[s.next] = .None }", "let _ = again", "pkg/stage", DRAWN),
     ("a scene that is skipped is broken off", K + "scene.blood", "{ p.control.skip() }", "{ p.control.skip(); p.runs = false; p.sent.clear() }", "pkg/stage", FILM),
     ("the first picture is the player's", K + "scene.blood", "            p.control.eyes.now = 1.0\n", "", "pkg/stage", FILM),
     ("a lamp stays when who carries it goes", S + "moved.blood", "        if l.moves is .Carried { by } { who = r.carrier(by, t) }\n", "", "pkg/stage", LAMP),
