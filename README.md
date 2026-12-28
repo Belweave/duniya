@@ -99,11 +99,11 @@ claude mcp add duniya -- "$PWD/bin/duniya" mcp
 
 This is the engine's own picture of its test room, after the swap above.
 
-**And what an agent can make with it.** This one had never used Duniya. It had one page of instructions and took 34 minutes. Every shape and texture is made in code, and the picture is the engine's own.
+**And what an agent can make with it.** This one had never used Duniya. It had one page of instructions and took 34 minutes; it was redrawn since with the engine's newer light. Every shape and texture is made in code, and the picture is the engine's own.
 
 <img src="examples/ramen/ramen.jpg" alt="A small ramen stall at night, built like a model on a wooden table: paper lanterns under a striped awning, a lit sign, stools, a bicycle, and all of it mirrored in the wet street." width="800">
 
-It is [`examples/ramen`](examples/ramen/). `examples/ramen/draw.sh` draws it again on a Mac, and a copy of the folder is a good start for a scene of your own.
+It is [`examples/ramen`](examples/ramen/). `examples/ramen/draw.sh` draws it again on a Mac, and a copy of the folder is a good start for a scene of your own. [Look round it in a browser](https://duniya.belweave.com/demos/), with a small whole game, [`examples/pump-house`](examples/pump-house/), and two other places.
 
 **The engine's own test room to walk in**, on a Mac: `pkg/walk/tools/walk.sh` opens a window with a grey room, for keys and mouse or a gamepad. [Its page](pkg/walk/README.md) has the controls. It is a test box too.
 
@@ -119,7 +119,7 @@ Duniya is made for third-person story games, and not for open worlds. Multiplaye
 |---|---|
 | [`pkg/`](pkg/) | The engine, one package for each job |
 | [`game/`](game/) | The sample game |
-| [`examples/`](examples/) | A picture and a film with no game in them: the ramen stall |
+| [`examples/`](examples/) | A picture and a film with no game in them, the ramen stall; and a small whole game, the Pump House |
 | [`docs/`](docs/) | [What works today](docs/status.md), [decisions](docs/decisions.md), [design](docs/design/), [lessons](docs/lessons.md) |
 | [`skills/duniya/`](skills/duniya/SKILL.md) | What an agent reads to set Duniya up and drive it |
 | [`tools/`](tools/) | The gate, the installer, and small programs that reproduce faults we reported |

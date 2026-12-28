@@ -70,3 +70,19 @@ test("all day long nobody walks through anybody, through a solid thing or over t
   for (const i of on) if (people[i]!.ways.length > 1) { expect(far[i]!).toBeGreaterThan(25); expect(s[oW + i * W + WAY]!).toBeGreaterThan(18); expect(idle[i]!).toBeLessThan(150) }
   for (let k = 0; k < 12; k++) expect(s[oL + k]!).toBe(1)
 })
+test("every demo that the page lists has its folder's link, two pictures and a size, and the server's rules let its program run", async () => {
+  const at = import.meta.dir + "/demos/", page = await Bun.file(at + "index.html").text(), made = await Bun.file(import.meta.dir + "/../tools/demos.py").text()
+  const names = [...page.matchAll(/<!-- size ([a-z-]+) -->/g)].map(m => m[1]!)
+  expect(names.length).toBeGreaterThan(0)
+  for (const n of names) {
+    expect(page.split(`href="/demos/${n}/"`).length).toBe(3); expect(made).toContain(`"${n}": (`)
+    for (const f of [`${n}.webp`, `${n}-small.webp`]) { expect(page).toContain(f); expect(await Bun.file(at + f).exists()).toBe(true) }
+  }
+  // Vercel takes the last rule that fits. A demo's page brings its own script policy; the list of them keeps the site's.
+  const rules = (await Bun.file(import.meta.dir + "/vercel.json").json()).headers as { source: string, headers: { key: string, value: string }[] }[]
+  const says = (path: string, key: string) => rules.filter(r => new RegExp(`^${r.source}$`).test(path)).flatMap(r => r.headers).findLast(h => h.key === key)?.value
+  for (const path of ["/", "/demos/"]) expect(says(path, "Content-Security-Policy")).toContain("script-src 'self';")
+  expect(says(`/demos/${names[0]}/`, "Content-Security-Policy")).toBe("frame-ancestors 'none'")
+  expect(says(`/demos/${names[0]}/a.0123456789ab.wasm`, "Cache-Control")).toContain("immutable")
+  expect(says(`/demos/${names[0]}/`, "Cache-Control")).toBeUndefined()
+})

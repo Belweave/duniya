@@ -41,6 +41,9 @@ The `app.json` it ships with (`pkg/ship`), and in it `page`: a folder with a pac
 until the mouse is held. The entry is an exported function with the wiring of `main`, for Blood lets only such a function provide layers;
 `pkg/walk/app/page` is one, of 66 lines. The game half is linked in by the same door as in an app (`ship.Linked`), and has the same id.
 
+**A scene with no game in it** says `"half": null`, brings a program of its own and a page package, and is asked for no id: `examples/ramen` is one.
+`tools/demos.py` makes the pages of [duniya.belweave.com/demos](https://duniya.belweave.com/demos/), and tries each.
+
 ## Size and speed
 
 The grey room, Blood 0.0.25: 6.2 MB, of which 5.0 are the program and 1.1 the clips; 3.0 gzipped. The program is built with `--opt s`, which an app is not

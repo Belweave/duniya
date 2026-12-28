@@ -22,7 +22,7 @@ Bun.serve({
       }), { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } })
     }
     if (path.includes("..")) return new Response("no", { status: 400 })
-    const file = Bun.file(join(out, path === "/" ? "index.html" : path))
+    const file = Bun.file(join(out, path.endsWith("/") ? path + "index.html" : path))
     if (!(await file.exists())) return new Response("not found", { status: 404 })
     return new Response(file, { headers: { "cache-control": "no-store" } })
   },

@@ -83,6 +83,7 @@ def copy_sources(a, b):
 
 def beside(app):
     """The engine packages the game half uses besides `api`: what the package.blood beside its sources lists, in the order of their names."""
+    if app["half"] is None: return []
     f = (app["folder"] / app["half"]).resolve().parent / "package.blood"
     names = set(needs(f)) - {"api"} if f.exists() else set()
     # An image has one manifest, so what `kit` is written with is listed too: as `pkg/daemon/src/stage.blood` does (`OF_KIT`), or the id would be another.
@@ -92,14 +93,12 @@ def beside(app):
 def assemble(app, half, half_id):
     ws = SCRATCH / "workspace"
     shutil.rmtree(ws, ignore_errors=True)
-    used = closure([n for n in needs(app["program"] / "package.blood") if n != "game"] + ["api"] + beside(app))
+    used = closure([n for n in needs(app["program"] / "package.blood") if n != "game"] + (["api"] if half else []) + beside(app))
     for n, folder in used.items(): copy_sources(folder, ws / folder.relative_to(ROOT))
-    copy_sources(app["program"], ws / "app"); copy_sources(half, ws / "half/src")
-    more = "".join(f', Dep {{ name: "{n}" }}' for n in beside(app))
-    (ws / "half/package.blood").write_text(f'Package {{\n    name: "game"\n    deps: [Dep {{ name: "api", allow_ffi: true }}{more}]\n' + '    caps: []\n    ffi: Ffi { symbols: ["duniya_image", "@indirect"] }\n}\n')
-    text = lambda s: json.dumps(s, ensure_ascii=False).replace("$", "\\$")
-    (ws / "app/src/built.blood").write_text(f'namespace built\n\npub const APP: ship.Built = ship.Built {{ name: {text(app["name"])}, identifier: {text(app["identifier"])}, version: {text(app["version"])}, half: "{half_id}", models: {str(bool(app.get("models"))).lower()} }}\n')
-    members = "".join(f'        "{p}",\n' for p in [*(str(f.relative_to(ROOT)) for f in used.values()), "half", "app"])
+    copy_sources(app["program"], ws / "app")
+    # A program with no game in it, a scene to look at, has no half and nothing that asks for its id.
+    if half: put_half(app, half, half_id, ws)
+    members = "".join(f'        "{p}",\n' for p in [*(str(f.relative_to(ROOT)) for f in used.values()), *(["half"] if half else []), "app"])
     (ws / "workspace.blood").write_text(f'Workspace {{\n    members: [\n{members}    ]\n    toolchain: "{toolchain()}"\n}}\n')
     # What comes with Blood is fetched by the lock's own lines, and a lock that names what nobody uses is refused.
     names = sorted({m for f in used.values() for m in of_blood(f / "package.blood")})
@@ -107,6 +106,14 @@ def assemble(app, half, half_id):
     (ws / "package.lock").unlink(missing_ok=True)
     if entries: (ws / "package.lock").write_text("Lock {\n  deps: [\n" + "".join(entries) + "  ]\n}\n")
     return ws, used
+
+
+def put_half(app, half, half_id, ws):
+    copy_sources(half, ws / "half/src")
+    more = "".join(f', Dep {{ name: "{n}" }}' for n in beside(app))
+    (ws / "half/package.blood").write_text(f'Package {{\n    name: "game"\n    deps: [Dep {{ name: "api", allow_ffi: true }}{more}]\n' + '    caps: []\n    ffi: Ffi { symbols: ["duniya_image", "@indirect"] }\n}\n')
+    text = lambda s: json.dumps(s, ensure_ascii=False).replace("$", "\\$")
+    (ws / "app/src/built.blood").write_text(f'namespace built\n\npub const APP: ship.Built = ship.Built {{ name: {text(app["name"])}, identifier: {text(app["identifier"])}, version: {text(app["version"])}, half: "{half_id}", models: {str(bool(app.get("models"))).lower()} }}\n')
 
 
 def toolchain(): return re.search(r'toolchain:\s*"([^"]+)"', (ROOT / "workspace.blood").read_text()).group(1)

@@ -9,7 +9,7 @@
 APP.json is the one `pkg/ship/tools/ship.py` makes an app of, with a `page` in it: the `folder` of the page's own package beside the
 program, its `entry`, and the `hint` a player sees until the mouse is held. One with no package.blood beside it brings no program: the engine's own
 is taken (`pkg/stage/app`, and `page` in it), and `page` need say no more than its own `hint`, or nothing. The scratch workspace is ship's too, with that package
-and `pkg/page` in it: what is not there cannot be linked.
+and `pkg/page` in it: what is not there cannot be linked. `"half": null` says that a program of its own has no game in it: a scene to look at.
 
 The folder: index.html; bgpu's JavaScript as it is and ours; the program; each pack; notices.txt. Every name but the first and the last has
 the file's own hash in it, so a server may let a browser keep them for ever and none can be of another build than the rest.
@@ -48,7 +48,7 @@ def read(manifest):
 def workspace(app, half):
     """Ship's workspace, and in it the page's package and `pkg/page`. Answers it, its packages and the half's id."""
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    the_id = ship.half_id_of(app, half)
+    the_id = ship.half_id_of(app, half) if half else "none"
     ws, used = ship.assemble(app, half, the_id)
     own = app["folder"] / app["page"]["folder"]
     more = {n: f for n, f in ship.closure([n for n in ship.needs(own / "package.blood") if (n not in used and ship.packages().get(n))]).items() if n not in used}
@@ -173,7 +173,7 @@ def lay(app, program, notices, new):
 def make(manifest, out, half=None):
     began = time.time()
     app = read(manifest)
-    half = Path(half).resolve() if half else (app["folder"] / app["half"]).resolve()
+    half = Path(half).resolve() if half else app["half"] and (app["folder"] / app["half"]).resolve()
     ws, used, the_id = workspace(app, half)
     # A level says which models it has only when it runs: the same program is made for this machine and asked. Only a level that has one waits for that.
     if app["program"] != app["folder"] and any("kit.model(" in f.read_text() for f in half.glob("*.blood")):
