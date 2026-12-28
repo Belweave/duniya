@@ -1,0 +1,324 @@
+/// A person's cut as a scene again: which shot has the picture from when to when, where each line and each sound is now, and what of it a game cannot do, by its name and its
+/// place in the project. Nothing is left out in silence.
+///
+/// The camera of a shot is a function of the shot's own clock, so a piece of it is the same wherever it comes. The world is not: who walks, the rain and a lamp that
+/// flickers are where they are at that second of the game. A scene of a game is made for real, and is no film of one.
+namespace cut
+
+/// A cut as a scene of the game's.
+@derive(Eq) pub struct Back {
+    pub scene: kit.Scene
+    /// The pieces, in order: from which picture of the cut on, how many, of what, and how far off a sixtieth of a second had to be left.
+    pub pieces: Vec<PieceBack>
+    /// What cannot be in a game, and what is another than in the cut: each with its place.
+    pub left_out: Vec<str>
+    pub notes: Vec<str>
+}
+@derive(Eq, std.Show, std.Json, std.JsonSchema) pub struct PieceBack {
+    pub id: str
+    /// Where it is in the cut, in pictures, and from which picture of the shot on.
+    pub at: u64
+    pub pictures: u64
+    pub from_picture: u64
+    /// The act's second in the scene, and the shot's second at which it begins.
+    pub when_s: f64
+    pub from_s: f64
+    /// By how many seconds the camera is off the cut's, because the world goes in sixtieths: 0 at 60, 30, 20, 15, 12 and 10 pictures a second.
+    pub off_s: f64
+}
+
+/// One stretch of the picture track, as it is seen.
+struct Seen { clip: std.json.Value, shot: u64, from: u64, to: u64, inside: u64, frozen: bool = false }
+
+/// What a clip of a shot has on it that a game has no word for: the field, and what is said of it.
+const NOT_IN_A_GAME: [(str, str); 13] = [
+    ("effects", "effects"), ("transform", "a move of the picture on the screen"), ("parent", "a group it belongs to"), ("pin", "a pin"), ("matte", "a matte"), ("rect", "a place of its own on the screen"), ("fit", "a fit"), ("fit_align", "a fit")
+    ("ramp", "a change of speed"), ("opacity", "an opacity"), ("fade_in", "a fade in"), ("fade_out", "a fade out"), ("blend", "a blend")
+]
+/// Fields that say what is so anyway.
+fn says_nothing(c: std.json.Value, k: str) -> bool {
+    let .Some(v) = field(c, k) else { return true }
+    if v.is_null() || v.len() == 0 && !v.is_number() && !v.is_bool() { return true }
+    (k == "opacity" && v.as_f64() == .Some(1.0)) || ((k == "fade_in" || k == "fade_out") && v.as_f64() == .Some(0.0)) || (k == "blend" && v.as_str() == .Some("normal"))
+}
+
+fn time_text(rate: Rate, picture: u64) -> str { let n = (rate.moment(picture).ticks() / 60.0 * 100.0 + 0.5).to_u64(); let c = n % 100; "picture $picture (${n / 100}.${if c < 10 { "0" } else { "" }}$c s)" }
+
+/// Reads the pictures' tracks: at each picture the highest clip of a shot is what is seen.
+fn seen_in(doc: std.json.Value, p: Plan, rate: Rate, mut left: Vec<str>) -> Vec<Seen> {
+    let all: Vec<Seen> = []
+    let tracks: Vec<i64> = []
+    for c in items_of(part(doc, "clips")) {
+        let (id, src) = (said(c, "id"), said(c, "src"))
+        let shot: Option<u64> = .None
+        for i in 0..p.shots.len() { if p.shots[i].id == src { shot = .Some(i) } }
+        let .Some(s) = shot else { continue }
+        if !is_on(c, "video") { continue }
+        let (at, long, from) = (std.num.max(number(c, "at", 0), 0).to_u64(), std.num.max(number(c, "duration", 0), 0).to_u64(), std.num.max(number(c, "in", 0), 0).to_u64())
+        if long == 0 { continue }
+        for (k, words) in NOT_IN_A_GAME { if !says_nothing(c, k) { left.push("`$id` at ${time_text(rate, at)}: ${words} (`$k`)") } }
+        let speed = if field(c, "speed") is .Some(v) { match v.as_str() { .Some(t) => t, .None => v.encode() } } else { "1" }
+        let frozen = speed == "0"
+        if frozen { left.push("`$id` at ${time_text(rate, at)}: the picture stands still for $long pictures. In a game nothing stops: the shot goes on for as long, and its camera breathes on") }
+        else if speed != "1" && speed != "1/1" { left.push("`$id` at ${time_text(rate, at)}: it goes at speed $speed (`speed`). A game has one speed: the shot is there from the same picture on, at its own") }
+        all.push(Seen { clip: c.clone(), shot: s, from: at, to: at + long, inside: from, frozen })
+        tracks.push(number(c, "track", 0))
+    }
+    // Where two lie over one another the higher one is seen; where it fades in, it is a dissolve, and the game cuts in the middle of it.
+    let edges: Vec<u64> = []
+    for i in 0..all.len() {
+        edges.push(all[i].from)
+        edges.push(all[i].to)
+        for j in 0..all.len() {
+            if i == j || !(all[j].from < all[i].from && all[j].to > all[i].from && all[j].to < all[i].to) { continue }
+            let (a, b) = (said(all[j].clip, "id"), said(all[i].clip, "id"))
+            left.push("from ${time_text(rate, all[i].from)} to picture ${all[j].to} `$a` goes over into `$b`: in a game it is a cut, in the middle of it")
+            edges.push((all[i].from + all[j].to) / 2)
+        }
+    }
+    edges.sort()
+    let out: Vec<Seen> = []
+    for e in 0..edges.len() {
+        if e + 1 >= edges.len() || edges[e] == edges[e + 1] { continue }
+        let (a, b) = (edges[e], edges[e + 1])
+        let best: Option<u64> = .None
+        for i in 0..all.len() {
+            if all[i].from > a || all[i].to < b { continue }
+            // The first half of a dissolve is still the one below.
+            let early = false
+            for j in 0..all.len() { if j != i && all[j].from < all[i].from && all[j].to > all[i].from && all[j].to < all[i].to && b <= (all[i].from + all[j].to) / 2 { early = true } }
+            if early { continue }
+            if best is .Some(k) && tracks[k] >= tracks[i] { continue }
+            best = .Some(i)
+        }
+        let .Some(i) = best else { continue }
+        let x = all[i]
+        let inside = if x.frozen { x.inside } else { x.inside + a - x.from }
+        // One that goes on where the last stretch ended is the same stretch, also when somebody has cut it in two and moved nothing.
+        if !out.is_empty() {
+            let k = out.len() - 1
+            let l = out[k]
+            if l.shot == x.shot && l.to == a && (l.inside + (l.to - l.from) == inside || x.frozen && l.inside + (l.to - l.from) == inside + 1 || l.frozen && l.inside == inside && x.frozen) { out[k].to = b; continue }
+        }
+        out.push(Seen { clip: x.clip.clone(), shot: x.shot, from: a, to: b, inside, frozen: x.frozen })
+    }
+    out
+}
+
+/// Ticks as a part of one is left out.
+fn round(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+/// So many ticks as seconds, in as few digits as still are that tick: 20 are 0.33, and whoever reads the scene can read them.
+fn seconds_of(ticks: u64) -> f32 {
+    let x = ticks.to_f64() / 60.0
+    for p in [1.0f64, 10.0, 100.0, 1000.0] { let y = std.f64.floor(x * p + 0.5) / p; if round(y * 60.0) == ticks.to_i64() { return y.to_f32() } }
+    x.to_f32()
+}
+/// The same for how long a line stands, of which a part of a tick is left out and not rounded.
+fn long_of(ticks: u64) -> f32 {
+    let x = ticks.to_f64() / 60.0
+    for p in [1.0f64, 10.0, 100.0, 1000.0] { let y = (std.f64.floor(x * p + 0.999999) / p).to_f32(); if (y * 60.0).to_u64() == ticks { return y } }
+    // 1.05 is a hair under 63 ticks as the machine has it, and would be 62.
+    ((std.f64.floor(x * 1000.0) + 1.0) / 1000.0).to_f32()
+}
+
+/// The cut in `doc` as a scene. `scene` is the one it was made from; `kept` is what lies beside the project.
+pub fn back_of(doc: std.json.Value, kept: Kept, scene: kit.Scene) -> Result<Back, str> {
+    let r: view Record = kept.record
+    let p: view Plan = r.plan
+    let .Some(rate) = Rate.from_text(p.rate) else { return .Err("the take's rate is written as `${p.rate}`, which is none") }
+    let goes = match field(doc, "rate") { .Some(v) => if v.is_str() { v.as_str() ?? "" } else { v.encode() }, .None => p.rate.clone() }
+    if goes != p.rate { return .Err("the project goes at $goes pictures a second, and the take in it at ${p.rate}") }
+    let out = Back { scene: kit.Scene { acts: [], name: scene.name.clone() }, pieces: [], left_out: [], notes: [] }
+    let seen = seen_in(doc, p, rate, mut out.left_out)
+    if seen.is_empty() { return .Err("no shot of the scene `${p.scene}` is in the cut") }
+    let acts: Vec<kit.Act> = []
+    // Where each stretch of the old scene is in the new one: from which old tick, how many, and to which new one.
+    let ways: Vec<(u64, u64, u64)> = []
+    let longest: Vec<u64> = Vec.filled(p.shots.len(), 0u64)
+    let end: u64 = 0
+    for i in 0..seen.len() {
+        let x = seen[i]
+        let s: view Shot = p.shots[x.shot]
+        if i == 0 && x.from > 0 { out.left_out.push("before ${time_text(rate, x.from)} there is no shot: a game shows no empty picture, so `${s.id}` begins at once and is there for longer") }
+        if i > 0 && seen[i - 1].to < x.from { out.left_out.push("from ${time_text(rate, seen[i - 1].to)} to picture ${x.from} there is no shot: the one before it stays") }
+        let begins = if i == 0 { 0u64 } else { x.from }
+        // The picture's moment in the new scene, the tick it lies in, and where the shot is then.
+        let m = rate.moment(begins)
+        let of_shot = rate.moment(p.first + s.first + x.inside).ticks() - s.from.to_f64() + s.inside.to_f64()
+        let want = of_shot - (m.ticks() - m.tick.to_f64())
+        let from = std.num.max(round(want), 0).to_u64()
+        let off = (from.to_f64() - want).abs() / 60.0
+        let until = if i + 1 < seen.len() { seen[i + 1].from } else { x.to }
+        // A cut's first tick is as the picture has it; its last is the next one's first, or the shot's own end where all of it is there.
+        let n = until - begins
+        end = if i + 1 == seen.len() && x.inside + n == s.pictures && from == s.inside { m.tick + (s.to - s.from) } else { let e = rate.moment(until); e.tick + if e.rest > 0 { 1u64 } else { 0 } }
+        longest[x.shot] = std.num.max(longest[x.shot], from + end - m.tick)
+        // It comes over from what was before it only where that is before it still.
+        let over: u64 = 0
+        if s.over > 0 && x.inside == 0 {
+            let same = i > 0 && x.shot > 0 && seen[i - 1].shot + 1 == x.shot && seen[i - 1].inside + (x.from - seen[i - 1].from) == p.shots[x.shot - 1].pictures
+            if same { over = s.over } else { out.notes.push("`${s.id}` came over from `${if x.shot > 0 { p.shots[x.shot - 1].id.clone() } else { "the player" }}` in ${s.over.to_f64() / 60.0} s, and that is not before it now: in the game it is a cut, and its first pictures are of the shot alone") }
+        }
+        let when = seconds_of(m.tick)
+        let act: view kit.Act = scene.acts[s.act]
+        match act.does {
+            .Films { shot, .. } => {
+                if shot.goes is .Some(g) && from > s.inside { out.notes.push("`${s.id}` goes with `${g.who}`: it is worked out as they go, and beginning in the middle it begins anew there") }
+                acts.push(kit.after(when).films_from(shot, seconds_of(over), seconds_of(from)))
+            },
+            .Looks { eye, at, wide, over: glide } => {
+                let left = (glide * 60.0 + 0.5).to_u64()
+                if from > 0 && from < left { out.notes.push("`${s.id}` begins in the middle of a glide: in the game it is the rest of it, and goes a little otherwise") }
+                acts.push(kit.after(when).looks_wide(eye, at, if from == 0 { seconds_of(over) } else if from < left { seconds_of(left - from) } else { 0.0 }, wide))
+            },
+            _ => return .Err("the act ${s.act} of the scene has no picture: the scene is not the one that was filmed"),
+        }
+        ways.push((s.from + from - std.num.min(s.inside, from), end - m.tick, m.tick))
+        out.pieces.push(PieceBack { id: s.id.clone(), at: begins, pictures: n, from_picture: x.inside, when_s: when.to_f64(), from_s: from.to_f64() / 60.0, off_s: off })
+        if off > 0.0001 { out.notes.push("`${s.id}` at ${time_text(rate, begins)}: the world goes in sixtieths of a second, and the camera is ${(off * 10000.0 + 0.5).to_u64().to_f64() / 10.0} ms off the cut's") }
+    }
+    // A piece of a longer move is the same only when all of the move is worked out.
+    for i in 0..p.shots.len() {
+        let s: view Shot = p.shots[i]
+        let made = (s.made_s * 60.0 + 0.5).to_u64()
+        if longest[i] == 0 || longest[i] >= made { continue }
+        for a in mut acts { if a.does is .Films { shot, over, from } && shot.name == s.shot && shot.lasts is .None && has_mark_after(shot, longest[i]) { a.does = .Films { shot: shot.clone().lasts(s.made_s), over, from } } }
+    }
+    lines_back(doc, kept, scene, rate, mut acts, mut out)
+    sounds_back(doc, kept, scene, rate, ways, mut acts, mut out)
+    world_back(p, scene, ways, mut acts, mut out)
+    others_told(doc, kept, rate, mut out)
+    let gives: f32 = 1.8
+    for a in scene.acts { if a.does is .Gives { over } { gives = over } }
+    // In order of time; of those in one tick, the picture first.
+    acts.sort_by { a, b => if a.when != b.when { a.when.cmp(b.when) } else { rank(a).cmp(rank(b)) } }
+    // What was to happen after the picture is given back has no place any more.
+    let last = seconds_of(end)
+    acts.retain { a => a.when <= last }
+    acts.push(kit.after(last).gives(gives))
+    out.scene.acts = acts
+    if out.scene.fault() is .Some(why) { return .Err("the cut makes no scene: $why") }
+    .Ok(out)
+}
+fn rank(a: kit.Act) -> u64 { match a.does { .Films { .. } | .Looks { .. } => 0, .Gives { .. } => 2, _ => 1 } }
+
+/// Whether a shot has anything of its own after so many ticks, or so near before that its landing hangs on it.
+fn has_mark_after(s: kit.Shot, ticks: u64) -> bool {
+    let t = ticks.to_f32() / 60.0 - 1.0
+    for c in s.cues {
+        let at: f32 = match c { .Stands { when, .. } => when, .Looks { when, .. } => when, .Rests { until } => until, .Pans { to, .. } => to, .Whips { to, settles, .. } => to + settles, .Pulls { to, .. } => to, .Zooms { to, .. } => to, .Rolls { when, .. } => when, .Passes { when, over, .. } => when + over }
+        if at > t { return true }
+    }
+    false
+}
+
+fn lines_back(doc: std.json.Value, kept: Kept, scene: kit.Scene, rate: Rate, mut acts: Vec<kit.Act>, mut out: Back) {
+    let r: view Record = kept.record
+    let there: Vec<u64> = Vec.filled(r.lines.len(), 0u64)
+    for c in items_of(part(doc, "clips")) {
+        let (id, src) = (said(c, "id"), said(c, "src"))
+        for i in 0..r.lines.len() {
+            if src != "line.${i + 1}" { continue }
+            let l: view Line = r.lines[i]
+            there[i] += 1
+            let at = std.num.max(number(c, "at", 0), 0).to_u64()
+            let was = clip_of(kept.made, "line.${i + 1}")
+            let as_was = was is .Some(w) && same_timing(w, c)
+            let words = match field(part(doc, "media"), src) { .Some(m) => said(m, "text"), .None => line_text(l) }
+            if l.act is .None {
+                if !as_was || words != line_text(l) { out.left_out.push("`$id` at ${time_text(rate, at)}: \"$words\" is said by the game itself and not by the scene, so where and what it is, is in the game's own rules") }
+                continue
+            }
+            let who = if !l.who.is_empty() && words.starts_with("${l.who}: ") { l.who.clone() } else { "" }
+            let line = if who.is_empty() { words.clone() } else { words[who.len() + 2..words.len()].clone() }
+            let (tick, ticks) = if as_was { (l.tick, l.ticks) } else { (rate.moment(at).tick, (rate.moment(std.num.max(number(c, "duration", 1), 1).to_u64()).ticks() + 0.5).to_u64()) }
+            let when = kit.after(seconds_of(tick))
+            // As it is written in the scene, when nobody changed how long it is.
+            let long = long_of(ticks)
+            if as_was && l.act is .Some(a) && scene.acts[a].does is .Tells { seconds, .. } { long = seconds }
+            acts.push(if who.is_empty() { when.tells(line, long) } else { when.speaks(who, line, long) })
+        }
+    }
+    for i in 0..there.len() { if there[i] == 0 && r.lines[i].act is .Some(_) { out.notes.push("the line \"${r.lines[i].words}\" is not in the cut, and not in the scene") } }
+}
+
+/// The old scene's moment in the new one, by the pictures. Of one that nobody sees any more: the beginning of the piece behind it, and false.
+fn new_tick(ways: Vec<(u64, u64, u64)>, tick: u64) -> (u64, bool) {
+    for (from, long, to) in ways { if tick >= from && tick < from + long { return (to + tick - from, true) } }
+    let best: Option<(u64, u64)> = .None
+    for (from, _, to) in ways { if from >= tick && (best is .None || best is .Some(b) && from < b.0) { best = .Some((from, to)) } }
+    if best is .Some(b) { return (b.1, false) }
+    let last = ways[ways.len() - 1]
+    (last.2 + last.1, false)
+}
+
+fn sounds_back(doc: std.json.Value, kept: Kept, scene: kit.Scene, rate: Rate, ways: Vec<(u64, u64, u64)>, mut acts: Vec<kit.Act>, mut out: Back) {
+    let r: view Record = kept.record
+    let p: view Plan = r.plan
+    for x in r.sounds {
+        let .Some(a) = x.act else { continue }
+        let .Plays { noise, at, gain } = scene.acts[a].does else { continue }
+        // Its moment among the take's pictures, and which pieces of the stem have it.
+        let place = (x.tick * rate.pictures).to_f64() / (60 * rate.per).to_f64() - p.first.to_f64()
+        let (times, moved): (u64, bool) = (0, false)
+        for c in items_of(part(doc, "clips")) {
+            if said(c, "src") != "sound.happens" || !is_on(c, "audio") { continue }
+            let (from, long, to) = (number(c, "in", 0).to_f64(), number(c, "duration", 0).to_f64(), number(c, "at", 0).to_f64())
+            if place < from || place >= from + long { continue }
+            times += 1
+            let as_was = to == from
+            let tick = if as_was { x.tick } else { moved = true; ((place - from + to) * (60 * rate.per).to_f64() / rate.pictures.to_f64() + 0.5).to_u64() }
+            let louder = match field(c, "gain_db") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            acts.push(kit.after(seconds_of(tick)).plays(noise, at, if louder == 0.0 { gain } else { (gain.to_f64() * std.f64.pow(10.0, louder / 20.0)).to_f32() }))
+        }
+        if times == 0 { out.notes.push("the ${x.what} at ${time_text(rate, std.f64.max(place, 0.0).to_u64())} of the take is in no piece of the cut, and not in the scene") }
+        let _ = moved
+    }
+    let _ = ways
+}
+
+/// What the scene does with the world stays with the pictures it was seen in.
+fn world_back(p: Plan, scene: kit.Scene, ways: Vec<(u64, u64, u64)>, mut acts: Vec<kit.Act>, mut out: Back) {
+    let _ = p
+    for a in scene.acts {
+        let walks = a.does is .Walks { .. } | .Sends { .. }
+        if !walks { continue }
+        let tick = (a.when * 60.0 + 0.5).to_u64()
+        let (to, seen) = new_tick(ways, tick)
+        if !seen { out.notes.push("at ${a.when} s somebody is sent on their way, in pictures that are not in the cut: they go when the next piece begins, at ${seconds_of(to)} s") }
+        acts.push(kit.Act { when: seconds_of(to), does: a.does.clone() })
+    }
+}
+
+/// All else that is in the project.
+fn others_told(doc: std.json.Value, kept: Kept, rate: Rate, mut out: Back) {
+    let r: view Record = kept.record
+    let media = part(doc, "media")
+    let moved: u64 = 0
+    for c in items_of(part(doc, "clips")) {
+        let (id, src, at) = (said(c, "id"), said(c, "src"), std.num.max(number(c, "at", 0), 0).to_u64())
+        let known = src.starts_with("line.") && clip_of(kept.made, src) is .Some(_)
+        for s in r.plan.shots { if s.id == src { known = true } }
+        if is_stem(r, src) {
+            known = true
+            let was = clip_of(kept.made, id)
+            let as_was = was is .Some(w) && same_timing(w, c)
+            for (k, words) in [("gain_db", "a loudness"), ("fade_in", "a fade in"), ("fade_out", "a fade out"), ("effects", "effects"), ("speed", "a speed")] {
+                if says_nothing(c, k) || k == "gain_db" && src == "sound.happens" { continue }
+                out.left_out.push("`$id` at ${time_text(rate, at)}: $words (`$k`). How loud a game is, is in its level and its light")
+            }
+            if !as_was && src != "sound.happens" { moved += 1 }
+        }
+        if known { continue }
+        let what = match field(media, src) { .Some(m) => match said(m, "type") { "text" => "the title \"${said(m, "text")}\"", "" => "`${m.as_str() ?? src}`", t => "a `$t`" }, .None => "`$src`" }
+        out.left_out.push("`$id` at ${time_text(rate, at)}: $what. It is Bloodshot's own, and no game has it")
+    }
+    if moved > 0 { out.notes.push("$moved pieces of what is all round or said aloud lie elsewhere than they did: in a game that comes from its places and its rules, and not from the scene") }
+    for k in keys_of(doc) {
+        let plain = false
+        for q in ["version", "rate", "size", "media", "clips", "markers", "events"] { if q == k { plain = true } }
+        if plain || field(kept.made, k) is .Some(_) { continue }
+        if field(doc, k) is .Some(v) && v.len() > 0 { out.left_out.push("`$k`, over the whole project: no game has it") }
+    }
+    if field(doc, "size") != field(kept.made, "size") { out.left_out.push("the project's size: a game is as large as its window") }
+}

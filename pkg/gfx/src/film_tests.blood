@@ -1,0 +1,109 @@
+/// A film's picture against the screen's, on a real chip as in frame_tests.blood.
+namespace gfx
+
+fn graded_bench(b: Bench) -> Frame {
+    let f = bare(b)
+    f.parts = Parts {}
+    f.grade = Grade { contrast: 1.2, saturation: 1.1, vignette: 0.3 }
+    f.bloom = Bloom { strength: 0.4 }
+    f
+}
+/// The bytes that lie more than `by` apart, and the furthest.
+fn apart_by(a: [u8], b: [u8], by: i32) -> (u64, i32) {
+    let (n, most): (u64, i32) = (0, 0)
+    for i in 0..a.len() { let d = { let q = a[i].to_i32() - b[i].to_i32(); if q < 0 { 0 - q } else { q } }; most = std.num.max(most, d); if d > by { n += 1 } }
+    (n, most)
+}
+
+test "a film's picture is what the screen shows, before it is rounded to bytes, and again after another size of the picture" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { film: true }) } {
+        let b = Bench.new()?
+        let f = graded_bench(b)
+        let first: Vec<u8> = []
+        for size in [small().output, Size { width: 480, height: 270 }, small().output] {
+            Frames.sized(size, size.dots())?
+            assert Frames.sizes().output == size && Frames.sizes().inner == size
+            for i in 0u32..6 { f.cut = i == 0; let _ = Frames.draw(f)? }
+            let shown = Frames.read(.Shown)?
+            let film = one_film(mut f, 6, 0, .AsShown)?
+            assert film.len() == size.dots() * 8 && shown.len() == size.dots() * 4
+            // The screen's noise against bands is a step and a half in the dark, and a film has none.
+            let (n, most) = apart_by(on_screen(film.view_of()), shown, 2)
+            if n > 0 { std.test.fail_msg("$n bytes of ${size.width}x${size.height} are up to $most from what the screen shows") }
+            if size == small().output { if first.is_empty() { first = film.clone() } else { assert first == film } }
+        }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "the light of a film has nothing of the grade, the glare or the curve in it, and is over 1 where a lamp is" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { film: true, plain: true }) } {
+        Frames.sized(small().inner, small().inner.dots())?
+        let b = Bench.new()?
+        let f = graded_bench(b)
+        f.materials[1].glow = rgb(9.0, 7.0, 5.0)
+        f.camera.exposure = 0.5
+        let lit = one_film(mut f, 1, 0, .AsLit)?
+        let light = Frames.read(.Light)?
+        let most: f32 = 0.0
+        for i in 0..lit.len() / 8 { for c in 0..3u64 {
+            let (x, y) = (half(lit, i * 8 + c * 2), std.f32.max(half(light, i * 8 + c * 2), 0.0) * 0.5)
+            most = std.f32.max(most, x)
+            if std.f32.abs(x - y) > 0.002 * std.f32.max(1.0, y) { std.test.fail_msg("dot $i has $x and its light is $y") }
+        } }
+        assert most > 4.0
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+fn one_film(mut f: Frame, settle: u32, uncounted: u32, of: FilmLight) -> Vec<u8> needs { Frames } fails { GpuError } {
+    let first = f.clone()
+    first.cut = true
+    f.cut = false
+    Frames.film(first, f, settle, uncounted, of)?
+    Frames.filmed()?
+}
+fn grained(mut f: Frame, grain: f32, uncounted: u32) -> Vec<u8> needs { Frames } fails { GpuError } {
+    f.grade.grain = grain
+    one_film(mut f, 10, uncounted, .AsShown)?
+}
+
+test "frames that nobody drew change the grain and nothing else" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { film: true }) } {
+        let b = Bench.new()?
+        let f = graded_bench(b)
+        let (a, b2, c) = (grained(mut f, 0.1, 0)?, grained(mut f, 0.1, JITTERS * 2)?, grained(mut f, 0.1, 0)?)
+        assert a == c
+        assert apart_by(on_screen(a.view_of()), on_screen(b2.view_of()), 1).0 > a.len() / 80
+        let (n, most) = apart_by(on_screen(grained(mut f, 0.0, 0)?.view_of()), on_screen(grained(mut f, 0.0, JITTERS * 2)?.view_of()), 6)
+        if n > 0 { std.test.fail_msg("$n bytes are up to $most apart with no grain") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a layer that was not made for a film says so" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let got = try Frames.film(bare(b), bare(b), 2, 0, .AsShown)
+        assert got is .Err(e) && e.why.contains("film")
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "two pictures on their way at once come back in their order, each as if it had been alone" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { film: true, timed: true }) } {
+        let b = Bench.new()?
+        let (f, h) = (graded_bench(b), graded_bench(b))
+        h.camera.eye.x += 1.0
+        h.camera_before = h.camera
+        let (one, two) = (one_film(mut f, 4, 0, .AsShown)?, one_film(mut h, 4, 0, .AsShown)?)
+        let (a, c) = (f.clone(), h.clone())
+        a.cut = true
+        c.cut = true
+        Frames.film(a, f, 4, 0, .AsShown)?
+        Frames.film(c, h, 4, 0, .AsShown)?
+        assert Frames.filmed()? == one && Frames.filmed()? == two && one != two
+        let got = try Frames.filmed()
+        assert got is .Err(_)
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "the noise against bands is where a film takes it out of" {
+    for t in [FRAME_TONEMAP_WGSL, OWN_SHOWN_WGSL] { assert t.contains(BANDS_WGSL) && !still_of(t).contains("255.0") }
+}

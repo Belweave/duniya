@@ -1,0 +1,232 @@
+/// OpenEXR files of one picture in linear light: three channels of half floats, by rows from the top, plain or packed by ZIP over sixteen rows at a time. Written with
+/// `std.compress.deflate` and nothing else. The same dots give the same bytes: no time, no name and no machine is in the file.
+///
+/// The colours are those of every screen (Rec. 709, D65), which is what the frame is reckoned in; the file says so. There is no alpha: a frame covers all of its picture.
+namespace gfx
+
+/// How the dots lie in the file.
+@derive(Copy, Eq, Show, std.Json) pub enum ExrPack { Plain, Zip }
+
+const EXR_MARK: u32 = 20000630
+/// Rows that are packed together.
+const EXR_ROWS: u64 = 16
+/// Red, green, blue and white of Rec. 709.
+const EXR_COLOURS: [f32; 8] = [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290]
+
+fn put_name(mut out: std.bytes.Bytes, s: str) { out.push_str(s); out.push_byte(0) }
+fn attribute(mut out: std.bytes.Bytes, name: str, kind: str, bytes: u64) { put_name(mut out, name); put_name(mut out, kind); out.push_u32_le(bytes.to_u32()) }
+
+fn exr_head(size: Size, pack: ExrPack) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    for x in [EXR_MARK, 2] { out.push_u32_le(x) }
+    attribute(mut out, "channels", "chlist", 3 * 18 + 1)
+    for c in ["B", "G", "R"] { put_name(mut out, c); for x in [1u32, 0, 1, 1] { out.push_u32_le(x) } }
+    out.push_byte(0)
+    attribute(mut out, "chromaticities", "chromaticities", 32)
+    for x in EXR_COLOURS { out.push_u32_le(x.to_bits()) }
+    attribute(mut out, "compression", "compression", 1)
+    out.push_byte(if pack is .Zip { 3 } else { 0 })
+    for w in ["dataWindow", "displayWindow"] { attribute(mut out, w, "box2i", 16); for x in [0u32, 0, size.width - 1, size.height - 1] { out.push_u32_le(x) } }
+    attribute(mut out, "lineOrder", "lineOrder", 1)
+    out.push_byte(0)
+    attribute(mut out, "pixelAspectRatio", "float", 4)
+    out.push_u32_le(1.0f32.to_bits())
+    attribute(mut out, "screenWindowCenter", "v2f", 8)
+    for _ in 0..2 { out.push_u32_le(0) }
+    attribute(mut out, "screenWindowWidth", "float", 4)
+    out.push_u32_le(1.0f32.to_bits())
+    out.push_byte(0)
+    out
+}
+
+/// The most bytes that the file of one picture can have.
+pub fn exr_at_most(size: Size) -> u64 { size.dots() * 6 + size.height.to_u64() * 16 + 1024 }
+
+/// The bytes of an EXR file for a picture of four half floats a dot (red, green, blue, and one that is left out), by rows from the top.
+/// With a `Rounding` each value is written as the one it is taken for.
+pub fn exr(rgba: [u8], size: Size, pack: ExrPack, by: Rounding = Rounding {}) -> Vec<u8> requires rgba.len() == size.dots() * 8 && size.dots() > 0 {
+    let (w, h) = (size.width.to_u64(), size.height.to_u64())
+    let rows: u64 = if pack is .Zip { EXR_ROWS } else { 1 }
+    let blocks = (h + rows - 1) / rows
+    let line = w * 6
+    let out = exr_head(size, pack)
+    // Where each block lies is known once it is packed.
+    let table = out.len()
+    for _ in 0..blocks { out.push_u32_le(0); out.push_u32_le(0) }
+    let places: Vec<u64> = Vec.with_capacity(blocks)
+    let raw: Vec<u8> = Vec.filled(line * rows, 0u8)
+    let sorted: Vec<u8> = Vec.filled(line * rows, 0u8)
+    for b in 0..blocks {
+        let (from, to) = (b * rows, std.num.min((b + 1) * rows, h))
+        let bytes = (to - from) * line
+        for y in from..to {
+            let (at, into) = (y * w * 8, (y - from) * line)
+            for c in 0..3u64 {
+                // Blue first, then green, then red.
+                let (src, dst) = (at + (2 - c) * 2, into + c * w * 2)
+                if by.to.is_empty() { for x in 0..w { raw[dst + x * 2] = rgba[src + x * 8]; raw[dst + x * 2 + 1] = rgba[src + x * 8 + 1] } }
+                else { for x in 0..w { let v = by.to[rgba[src + x * 8].to_u64() | rgba[src + x * 8 + 1].to_u64() << 8]; raw[dst + x * 2] = (v & 255).to_u8(); raw[dst + x * 2 + 1] = (v >> 8).to_u8() } }
+            }
+        }
+        places.push(out.len())
+        out.push_u32_le(from.to_u32())
+        if pack is .Zip {
+            // The low bytes together and the high bytes together, each as how far it is from the one before.
+            let half = (bytes + 1) / 2
+            for i in 0..bytes / 2 { sorted[i] = raw[i * 2]; sorted[half + i] = raw[i * 2 + 1] }
+            let before: u32 = sorted[0].to_u32()
+            for i in 1..bytes { let now = sorted[i].to_u32(); sorted[i] = ((now + 384 - before) & 255).to_u8(); before = now }
+            let packed = std.compress.deflate.deflate_zlib_level(sorted.view_of()[0..bytes], 4)
+            if packed.len() < bytes {
+                out.push_u32_le(packed.len().to_u32())
+                out.push_bytes(packed.view_of())
+                continue
+            }
+        }
+        out.push_u32_le(bytes.to_u32())
+        out.push_bytes(raw.view_of()[0..bytes])
+    }
+    let file = std.bytes.Bytes.into_vec(move out)
+    for b in 0..blocks { for i in 0..8u64 { file[table + b * 8 + i] = ((places[b] >> (i * 8).to_u32()) & 255).to_u8() } }
+    file
+}
+
+/// What each half float is written as, so that a picture packs well: of all that are as good as it, the one with the most noughts at its end. Empty: as it is.
+pub struct Rounding { to: Vec<u16> = [] }
+/// `AsShown`: no value is further off than a quarter of one step of a screen's 255, which is ten bits. `AsLit`: none further than one part in 512, for a grade may lift the dark.
+pub fn Rounding.new(of: FilmLight) -> Rounding {
+    let light: Vec<f32> = Vec.with_capacity(0x7C01)
+    for i in 0u32..0x7C01 { light.push(std.f16.from_bits(i.to_u16()).to_f32()) }
+    let step: Vec<f32> = [match of { .AsShown => screen_step(std.f32.min(x, 1.0)), .AsLit => x } for x in light]
+    let to: Vec<u16> = Vec.with_capacity(65536)
+    for i in 0u32..65536 {
+        // Below nought there is no light, and what is no number is none either.
+        if i >= 0x8000 || i > 0x7C00 { to.push(0); continue }
+        let best = i
+        for z in 1u32..11 {
+            let c = (i + (1u32 << (z - 1))) >> z << z
+            if c > 0x7BFF && i < 0x7C00 { break }
+            let off = (step[c.to_u64()] - step[i.to_u64()]).abs()
+            if off <= (match of { .AsShown => 0.25f32, .AsLit => std.f32.max(light[i.to_u64()] / 512.0, 0.00001) }) { best = c } else { break }
+        }
+        to.push(best.to_u16())
+    }
+    Rounding { to }
+}
+/// How many of a screen's 255 steps a light is.
+fn screen_step(x: f32) -> f32 { 255.0 * (if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }) }
+
+/// Why a file is not one that `exr` wrote.
+@derive(Eq, Show) pub struct NoExr { pub why: str }
+
+/// An EXR as it was read: four half floats a dot, the last of them 1.
+pub struct ExrRead { pub rgba: Vec<u8>, pub size: Size, pub pack: ExrPack }
+
+fn exr_word(b: [u8], at: u64) -> u32 fails { NoExr } {
+    if at + 4 > b.len() { fail NoExr { why: "the file ends at byte ${b.len()}, in the middle of something" } }
+    b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
+}
+fn exr_name(b: [u8], mut at: u64) -> str fails { NoExr } {
+    let from = at
+    while at < b.len() && b[at] != 0 { at += 1 }
+    if at >= b.len() || at - from > 255 { fail NoExr { why: "a name in the head has no end" } }
+    at += 1
+    std.text.from_utf8_slice(b[from..at - 1]) ?? ""
+}
+
+/// Reads back what `exr` writes: red, green and blue in half floats, plain or by ZIP. It is for looking at a take and for the tests, and no reader of every EXR there is.
+pub fn exr_read(b: [u8]) -> ExrRead fails { NoExr } {
+    if exr_word(b, 0)? != EXR_MARK || exr_word(b, 4)? != 2 { fail NoExr { why: "it is no EXR of one picture in rows" } }
+    let at: u64 = 8
+    let (channels, pack, corner): (str, u8, [u32; 4]) = ("", 255, [0; 4])
+    while at < b.len() && b[at] != 0 {
+        let name = exr_name(b, mut at)?
+        let _ = exr_name(b, mut at)?
+        let n = exr_word(b, at)?.to_u64()
+        at += 4
+        if at + n > b.len() { fail NoExr { why: "`$name` reaches past the end of the file" } }
+        if name == "channels" {
+            let c = at
+            while c < at + n && b[c] != 0 { channels.push(exr_name(b, mut c)?); if exr_word(b, c)? != 1 { fail NoExr { why: "a channel is not of half floats" } }; c += 16 }
+        }
+        if name == "compression" && n == 1 { pack = b[at] }
+        if name == "dataWindow" && n == 16 { for i in 0..4u64 { corner[i] = exr_word(b, at + i * 4)? } }
+        at += n
+    }
+    at += 1
+    if channels != "BGR" { fail NoExr { why: "its channels are `$channels`, and B, G and R are read" } }
+    if pack != 0 && pack != 3 { fail NoExr { why: "it is packed in way $pack, and 0 (not) and 3 (ZIP) are read" } }
+    if corner[0] != 0 || corner[1] != 0 || corner[2] >= 32768 || corner[3] >= 32768 { fail NoExr { why: "its picture begins elsewhere than at 0, 0, or is too large" } }
+    let size = Size { width: corner[2] + 1, height: corner[3] + 1 }
+    let (w, h) = (size.width.to_u64(), size.height.to_u64())
+    let rows: u64 = if pack == 3 { EXR_ROWS } else { 1 }
+    let (line, blocks) = (w * 6, (h + rows - 1) / rows)
+    let out: Vec<u8> = Vec.filled(size.dots() * 8, 0u8)
+    for i in 0..size.dots() { out[i * 8 + 7] = 0x3C }
+    for k in 0..blocks {
+        let place = exr_word(b, at + k * 8)?.to_u64() | exr_word(b, at + k * 8 + 4)?.to_u64() << 32
+        if place > b.len() || exr_word(b, place)?.to_u64() != k * rows { fail NoExr { why: "row ${k * rows} is not where the file says" } }
+        let (from, n) = (place + 8, exr_word(b, place + 4)?.to_u64())
+        let bytes = (std.num.min((k + 1) * rows, h) - k * rows) * line
+        if n > bytes || from + n > b.len() { fail NoExr { why: "row ${k * rows} has $n bytes" } }
+        let raw: Vec<u8> = if n == bytes { b[from..from + n].to_vec() } else {
+            let flat: Vec<u8> = try { std.compress.deflate.inflate_zlib(b[from..from + n], .{})? } catch { _ => fail NoExr { why: "row ${k * rows} cannot be unpacked" } }
+            if flat.len() != bytes { fail NoExr { why: "row ${k * rows} unpacks to ${flat.len()} bytes, and $bytes are wanted" } }
+            for i in 1..bytes { flat[i] = ((flat[i - 1].to_u32() + flat[i].to_u32() + 128) & 255).to_u8() }
+            let half = (bytes + 1) / 2
+            let two: Vec<u8> = Vec.filled(bytes, 0u8)
+            for i in 0..bytes / 2 { two[i * 2] = flat[i]; two[i * 2 + 1] = flat[half + i] }
+            two
+        }
+        for y in 0..bytes / line { for c in 0..3u64 { for x in 0..w {
+            let (src, dst) = (y * line + c * w * 2 + x * 2, ((k * rows + y) * w + x) * 8 + (2 - c) * 2)
+            out[dst] = raw[src]
+            out[dst + 1] = raw[src + 1]
+        } } }
+    }
+    ExrRead { rgba: out, size, pack: if pack == 3 { .Zip } else { .Plain } }
+}
+
+/// The half float nearest to a number, as its bits; the even one of two that are as near.
+pub fn half_bits(x: f32) -> u16 {
+    let b = x.to_bits()
+    let (sign, e, m) = ((b >> 16 & 0x8000).to_u16(), (b >> 23 & 255).to_i32() - 112, b & 0x7F_FFFF)
+    if (b & 0x7FFF_FFFF) > 0x7F80_0000 { return 0x7E00 }
+    if e >= 31 { return sign | 0x7C00 }
+    if e <= 0 {
+        if e < -10 { return sign }
+        let (whole, by) = (m | 0x80_0000, (14 - e).to_u32())
+        let (up, rest, middle) = (whole >> by, whole & ((1u32 << by) - 1), 1u32 << (by - 1))
+        return sign | (up + (if rest > middle || rest == middle && up & 1 == 1 { 1u32 } else { 0 })).to_u16()
+    }
+    let up = e.to_u32() << 10 | m >> 13
+    let rest = m & 0x1FFF
+    sign | (up + (if rest > 0x1000 || rest == 0x1000 && up & 1 == 1 { 1u32 } else { 0 })).to_u16()
+}
+pub fn half_at(b: [u8], at: u64) -> f32 { std.f16.from_bits(b[at].to_u16() | b[at + 1].to_u16() << 8).to_f32() }
+
+/// What a screen is given for light from 0 to 1, as a byte: sRGB.
+pub fn screen_byte(light: f32) -> u8 {
+    let x = std.f32.clamp(light, 0.0, 1.0)
+    let y = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+    (y * 255.0 + 0.5).to_u8()
+}
+/// A picture of half floats as 16 bits a channel of a screen's own scale, red, green and blue, the low byte first: for whoever makes a movie of it.
+pub struct Deep { of: Vec<u16> }
+pub fn Deep.new() -> Deep { Deep { of: [if i >= 0x7C00 { if i == 0x7C00 { 65535u16 } else { 0 } } else { (screen_step(std.f32.min(std.f16.from_bits(i.to_u16()).to_f32(), 1.0)) * 257.0 + 0.5).to_u16() } for i in 0u32..65536] } }
+pub fn Deep.dots(d: Deep, rgba: [u8]) -> Vec<u8> {
+    let n = rgba.len() / 8
+    let out: Vec<u8> = Vec.filled(n * 6, 0u8)
+    for i in 0..n { for c in 0..3u64 { let v = d.of[rgba[i * 8 + c * 2].to_u64() | rgba[i * 8 + c * 2 + 1].to_u64() << 8]; out[i * 6 + c * 2] = (v & 255).to_u8(); out[i * 6 + c * 2 + 1] = (v >> 8).to_u8() } }
+    out
+}
+
+/// A picture of half floats as a screen shows it: four bytes a dot.
+pub fn on_screen(rgba: [u8]) -> Vec<u8> {
+    // Every half float there is, once: 65,536 powers and no more, however many dots.
+    let all: Vec<u8> = Vec.with_capacity(65536)
+    for i in 0u32..65536 { let x = std.f16.from_bits(i.to_u16()).to_f32(); all.push(if x > 0.0 { screen_byte(x) } else { 0 }) }
+    let out: Vec<u8> = Vec.with_capacity(rgba.len() / 2)
+    for i in 0..rgba.len() / 8 { for c in 0..3u64 { out.push(all[rgba[i * 8 + c * 2].to_u64() | rgba[i * 8 + c * 2 + 1].to_u64() << 8]) }; out.push(255) }
+    out
+}

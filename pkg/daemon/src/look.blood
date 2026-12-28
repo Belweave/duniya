@@ -113,7 +113,26 @@ pub service Eyes {
     fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal };
     /// Draws a film's frames, one after another: each picture half as wide and high as `LIT`.
     fn shoot(r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal };
+    /// Makes the chip ready for a take. `put` is what must be on it first, and `mark` its mark.
+    fn film_begins(how: daemon.TakeHow, put: Option<stage.Stage>, mark: u64) fails { cmd.Refusal };
+    /// Has the chip draw one picture of a take, and does not wait for it; `filmed` gives the oldest of them back, of so many looks: four half floats a dot. Between the two there is time
+    /// for what the processor has to do with the one before.
+    fn film(t: daemon.TakeSight, keys: Vec<kit.Bind>, how: daemon.TakeHow) fails { cmd.Refusal };
+    fn filmed(looks: u64) -> Vec<u8> fails { cmd.Refusal };
 }
+
+/// How the pictures of a take are drawn.
+@derive(Copy, Eq, std.Show) pub struct TakeHow {
+    pub size: gfx.Size
+    pub light: gfx.FilmLight = .AsShown
+    /// Every dot is reckoned, and none is the upscale's.
+    pub fine: bool = false
+    /// The words of the screen are on it.
+    pub words: bool = false
+    /// Frames until a picture's light has settled.
+    pub settle: u64 = 16
+}
+
 
 /// A film's pictures, and what each of its frames took the chip by its own clock, the first few left out; none where the chip keeps no time.
 pub struct Shot { pub pictures: Vec<Vec<u8>>, pub chip_ms: Vec<f32> }
@@ -141,6 +160,9 @@ pub layer Eyes.Chip(move why: str): Eyes needs { gfx.Gpu } {
     fn on_chip() -> u64 { 0 }
     fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { by_small(p, why)? }
     fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames(why) }
+    fn film_begins(_how: daemon.TakeHow, _put: Option<stage.Stage>, _mark: u64) fails { cmd.Refusal } { fail no_frames(why) }
+    fn film(_t: daemon.TakeSight, _keys: Vec<kit.Bind>, _how: daemon.TakeHow) fails { cmd.Refusal } { fail no_frames(why) }
+    fn filmed(_looks: u64) -> Vec<u8> fails { cmd.Refusal } { fail no_frames(why) }
 }
 
 /// The same with the deferred frame beside it, of the size `LIT`: the device that `main` made at the first lit look.
@@ -154,6 +176,7 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
         let (shown, asks) = std.sync.Shared.with_mutex(shelf) { mut k =>
             let asks: Vec<str> = []
             try {
+                as_large_as(LIT, gfx.RECKONED_AT_MOST)?
                 if p.put is .Some(lit) {
                     k.mark = 0
                     lit.put()?
@@ -176,6 +199,7 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
         let out = daemon.Shot { pictures: [], chip_ms: [] }
         std.sync.Shared.with_mutex(shelf) { mut k =>
             try {
+                as_large_as(LIT, gfx.RECKONED_AT_MOST)?
                 if r.put is .Some(lit) {
                     k.mark = 0
                     lit.put()?
@@ -199,6 +223,53 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
         }
         out
     }
+    fn film_begins(how: daemon.TakeHow, put: Option<stage.Stage>, mark: u64) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(shelf) { mut k =>
+            try {
+                // Also where the size is the same: what an earlier take left on its way is forgotten.
+                gfx.Frames.sized(how.size, if how.fine { how.size.dots() } else { gfx.RECKONED_AT_MOST })?
+                if put is .Some(lit) {
+                    k.mark = 0
+                    lit.put()?
+                    k.mark = mark
+                }
+            } catch { gfx.GpuError { why } => fail failed_look(why) }
+        }
+    }
+    fn film(t: daemon.TakeSight, keys: Vec<kit.Bind>, how: daemon.TakeHow) fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(shelf) { mut k =>
+            try {
+                for x in t.looks {
+                    if how.words && k.speech.put(t.say, keys, .Keys, text.Pause {}, how.size) { gfx.Frames.write(mut k.speech.canvas)? }
+                    // A film's grain is another in every picture; without this it would be the same in all, for each is as many frames after a cut.
+                    gfx.Frames.film(x[0], x[1], how.settle.to_u32(), if x[1].grade.grain > 0.0 { gfx.JITTERS * 2 * (1 + (t.mark % 65536).to_u32()) } else { 0 }, how.light)?
+                }
+            } catch { gfx.GpuError { why } => fail failed_look(why) }
+        }
+    }
+    fn filmed(looks: u64) -> Vec<u8> fails { cmd.Refusal } { try { mean_of_films(looks)? } catch { gfx.GpuError { why } => fail failed_look(why) } }
+}
+
+/// The picture's size, when a take or a look before had another.
+priv fn as_large_as(size: gfx.Size, reckoned: u64) needs { gfx.Frames } fails { gfx.GpuError } {
+    let now = gfx.Frames.sizes()
+    if now.output != size || now.reckoned != reckoned { gfx.Frames.sized(size, reckoned)? }
+}
+
+/// The next picture of a take: the mean of its looks through the shutter, as light.
+priv fn mean_of_films(looks: u64) -> Vec<u8> needs { gfx.Frames } fails { gfx.GpuError } {
+    let first = gfx.Frames.filmed()?
+    if looks <= 1 { return first }
+    let light: Vec<f32> = [std.f16.from_bits(i.to_u16()).to_f32() for i in 0u32..65536]
+    let sum: Vec<f32> = Vec.filled(first.len() / 2, 0.0f32)
+    for i in 0..looks {
+        let one = if i == 0 { first } else { gfx.Frames.filmed()? }
+        for j in 0..sum.len() { sum[j] += light[one[j * 2].to_u64() | one[j * 2 + 1].to_u64() << 8] }
+    }
+    let out: Vec<u8> = Vec.filled(sum.len() * 2, 0u8)
+    let part = 1.0 / looks.to_f32()
+    for j in 0..sum.len() { let h = gfx.half_bits(sum[j] * part); out[j * 2] = (h & 255).to_u8(); out[j * 2 + 1] = (h >> 8).to_u8() }
+    out
 }
 
 /// The layer of a daemon on a machine with no adapter: rays on the processor. `why` is what
@@ -217,6 +288,9 @@ pub layer Eyes.Rays(move why: str): Eyes {
         daemon.LitSeen { shown: small.colour.clone(), size: small.size, small, report: seen.report.clone(), drawn_by: "rays", chip: seen.report.chip.clone(), note: "this machine gave no graphics device (${why.replace("\n", " ")}), so the picture was made by rays on the processor, with NONE of the game's lamps, air or words. How the light looks cannot be judged by it" }
     }
     fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames(why) }
+    fn film_begins(_how: daemon.TakeHow, _put: Option<stage.Stage>, _mark: u64) fails { cmd.Refusal } { fail no_frames(why) }
+    fn film(_t: daemon.TakeSight, _keys: Vec<kit.Bind>, _how: daemon.TakeHow) fails { cmd.Refusal } { fail no_frames(why) }
+    fn filmed(_looks: u64) -> Vec<u8> fails { cmd.Refusal } { fail no_frames(why) }
 }
 
 /// The layer of a daemon before its first look: the loop waits at a `look` and comes back
@@ -228,6 +302,9 @@ pub layer Eyes.Shut: Eyes {
     fn on_chip() -> u64 { 0 }
     fn light(_p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { fail daemon.refusal(.DaemonOnly, "look needs the daemon's graphics device, and this process has none open", "report it; the front must send this command to the daemon") }
     fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames("this process has no device open") }
+    fn film_begins(_how: daemon.TakeHow, _put: Option<stage.Stage>, _mark: u64) fails { cmd.Refusal } { fail no_frames("this process has no device open") }
+    fn film(_t: daemon.TakeSight, _keys: Vec<kit.Bind>, _how: daemon.TakeHow) fails { cmd.Refusal } { fail no_frames("this process has no device open") }
+    fn filmed(_looks: u64) -> Vec<u8> fails { cmd.Refusal } { fail no_frames("this process has no device open") }
 }
 
 /// A thing that can move and that a picture does not show, and a look that shows it.

@@ -37,6 +37,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **Text from a script is not text from a tape.** The direction of a look is rounded on its way to the tape, so the same tick drawn from each differs in its picture while every hash agrees. Compare pictures of two replays.
 
 - **A hash that folds two numbers with an exclusive or gives nought for two that are the same.** One crate over the border of two tiles was the same number to both, and what hung on it was taken for unchanged. Stir the first before the second comes in.
+- **A move that is cut short is another move.** One that eases into its last mark lands sooner when its end comes sooner, and was up to 0.6 m off. Say how long it is made for, apart from how much of it is seen.
 - **A number of a box is no part of a state that is hashed.** A test kept one in its game's half, and had another hash in every run.
 
 ## Checks
@@ -63,6 +64,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 - **A script that works on Linux has not worked on macOS until it has run there.** There is no `/proc`, `wc -l` pads its number, and `/bin/sh` is bash 3.2, which broke on an odd backtick inside `$( )`. `/bin/bash -n` finds that in a second.
 - **On macOS, a program copied over an existing copy of itself is killed at its next start** ("Code Signature Invalid"). Copy it to a new name and move it into place.
+- **zsh does not split a variable into words.** `for v in "check a.json"; do program $v` gave the program one word, which it took for a file and opened a window for. Write such a loop for `bash`, and give a program that has a window a subcommand first, always.
 - **`pgrep -f WORD` in a script given on the command line finds the script itself**, so a wait for other work never ends.
 - **Every `rm` names its folder as `"${X:?}/build"`.** A lost variable once made it `rm -rf /build`.
 
@@ -90,6 +92,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 ## Pictures
 
+- **Noise against bands is for bytes.** Laid on a picture of half floats it hides nothing, and made its file an eighth larger. Take it out before you pack.
+- **ZIP packs noughts and not smallness.** A picture of 6.4 MB rounded to 1024 steps still took 5.1; with each value written as the half float within a quarter step that ends in the most noughts it took 3.4.
 - **Ask the drawing which triangle a dot is.** Four guesses at what a spot was, three of them wrong.
 - **A check on the whole picture can pass with the lighting gone**, because glass and rain draw over the black. Check the opaque frame by itself.
 - **A stand-in that looks like a fault is a fault.** Rain made of equal bars passed its checks and was taken for a failing GPU. A stand-in may be plain; it must still read as what it stands for.
@@ -118,6 +122,10 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **On a Mac no browser says that a key went up that was held with Command.** Let go of all keys when Command goes up, and when the focus goes.
 - **A scale that the developer tools make up does not reach `devicePixelContentBox`.** Start the browser with `--force-device-scale-factor` to test the canvas's dots.
 - **The browser's own words for a key change while it is held**: `a` becomes `A` with Shift. Remember a key by `code`, not by `key`.
+
+## Sound
+
+- **A bus turned down to nothing still rings in the room.** Each voice goes into the reverb by itself, past its bus: a stem that was to be silent had the ring of all the others.
 
 ## A look
 

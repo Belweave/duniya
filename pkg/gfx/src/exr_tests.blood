@@ -1,0 +1,87 @@
+namespace gfx
+
+/// A picture with slopes, noise and light far over white.
+fn exr_sample(size: Size) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size.dots() * 8)
+    let dice: u32 = 7
+    for y in 0..size.height { for x in 0..size.width {
+        dice = dice.wrapping_mul(1664525).wrapping_add(1013904223)
+        for v in [x.to_f32() / 64.0, y.to_f32() * 0.001, (dice >> 20).to_f32() * 0.01, 1.0] { let h = half_bits(v); out.push((h & 255).to_u8()); out.push((h >> 8).to_u8()) }
+    } }
+    out
+}
+
+test "an EXR is read back to the bit, plain and packed, whatever its height, and is the same file twice" {
+    for size in [Size { width: 1, height: 1 }, Size { width: 37, height: 16 }, Size { width: 64, height: 45 }] {
+        let dots = exr_sample(size)
+        for pack in [ExrPack.Plain, ExrPack.Zip] {
+            let file = exr(dots.view_of(), size, pack)
+            assert file == exr(dots.view_of(), size, pack) && file.len() <= exr_at_most(size)
+            let back = exr_read(file.view_of())?
+            assert back.size == size && back.pack == pack && back.rgba == dots
+        }
+    }
+}
+
+test "a slope packs to much less than it is" {
+    let size = Size { width: 256, height: 64 }
+    let out: Vec<u8> = []
+    for y in 0..size.height { for x in 0..size.width { for v in [x.to_f32() / 256.0, y.to_f32() / 64.0, 0.25, 1.0] { let h = half_bits(v); out.push((h & 255).to_u8()); out.push((h >> 8).to_u8()) } } }
+    assert exr(out.view_of(), size, .Zip).len() * 4 < exr(out.view_of(), size, .Plain).len()
+}
+
+test "a cut or a changed EXR is refused in words" {
+    let size = Size { width: 40, height: 40 }
+    let file = exr(exr_sample(size).view_of(), size, .Zip)
+    for n in [0u64, 7, 200, file.len() - 1] { let got = try exr_read(file.view_of()[0..n]); assert got is .Err(_) }
+    let other = file.clone()
+    other[0] = 1
+    let got = try exr_read(other.view_of())
+    assert got is .Err(_)
+}
+
+test "a half float is the nearest one, and comes back as itself" {
+    for bits in 1u32..0x7C00 { let x = std.f16.from_bits(bits.to_u16()).to_f32(); assert half_bits(x) == bits.to_u16() && half_bits(0.0 - x) == bits.to_u16() | 0x8000 }
+    assert half_bits(1.0) == 0x3C00 && half_bits(65504.0) == 0x7BFF && half_bits(1.0e9) == 0x7C00 && half_bits(1.0e-12) == 0
+    // Halfway between two goes to the even one, and a hair more goes up.
+    assert half_bits(1.0 + 1.0 / 2048.0) == 0x3C00 && half_bits(1.0 + 1.1 / 2048.0) == 0x3C01 && half_bits(1.0 + 3.0 / 2048.0) == 0x3C02
+}
+
+test "what a screen is given for a half float" {
+    let dots: Vec<u8> = []
+    for v in [0.0f32, 0.0021, 0.2140, 5.0] { let h = half_bits(v); dots.push((h & 255).to_u8()); dots.push((h >> 8).to_u8()) }
+    assert on_screen(dots.view_of()) == [0u8, 7, 127, 255]
+}
+
+test "a picture is rounded by no more than nobody can see, once and for all, and packs to much less for it" {
+    for of in [FilmLight.AsShown, FilmLight.AsLit] {
+        let r = Rounding.new(of)
+        assert r.to.len() == 65536
+        for i in 0u32..0x7C00 {
+            let (x, y) = (std.f16.from_bits(i.to_u16()).to_f32(), std.f16.from_bits(r.to[i.to_u64()]).to_f32())
+            let off = if of is .AsShown { (screen_step(std.f32.min(x, 1.0)) - screen_step(std.f32.min(y, 1.0))).abs() * 4.0 } else { (x - y).abs() / std.f32.max(x / 512.0, 0.00001) }
+            if off > 1.0001 { std.test.fail_msg("$x is written as $y") }
+            // Rounded again it is itself.
+            assert r.to[r.to[i.to_u64()].to_u64()] == r.to[i.to_u64()]
+        }
+        assert r.to[0x3C00] == 0x3C00 && r.to[0x7C00] == 0x7C00 && r.to[0x8001] == 0 && r.to[0xFE00] == 0
+    }
+    let size = Size { width: 256, height: 64 }
+    let dots: Vec<u8> = []
+    let dice: u32 = 7
+    for y in 0..size.height { for x in 0..size.width { for c in 0u32..4 {
+        dice = dice.wrapping_mul(1664525).wrapping_add(1013904223)
+        let h = half_bits(0.05 + 0.0005 * x.to_f32() + 0.0002 * (dice >> 24).to_f32() / 255.0)
+        dots.push((h & 255).to_u8())
+        dots.push((h >> 8).to_u8())
+    } } }
+    assert exr(dots.view_of(), size, .Zip, Rounding.new(.AsShown)).len() * 5 / 2 < exr(dots.view_of(), size, .Zip).len()
+}
+
+test "a movie's dots are a screen's, in sixteen bits" {
+    let dots: Vec<u8> = []
+    for v in [0.0f32, 1.0, 0.2140, -1.0, 7.0, 0.0031308, 0.5, 0.0] { let h = half_bits(v); dots.push((h & 255).to_u8()); dots.push((h >> 8).to_u8()) }
+    let d = Deep.new().dots(dots.view_of())
+    let at = [d[i * 2].to_u32() | d[i * 2 + 1].to_u32() << 8 for i in 0u64..6]
+    assert at.len() == 6 && at[0] == 0 && at[1] == 65535 && at[2] / 257 == 127 && at[3] == 65535 && at[4] > 2500 && at[4] < 2700
+}

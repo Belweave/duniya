@@ -1,0 +1,101 @@
+/// A frame as light and not as a screen's bytes: what a film is made of (`Frames.film`). The last pass writes to a picture of half floats, by the pipelines that a layer
+/// with a window has for the window's format; so what is drawn is the same to the last sum, and only the rounding to bytes is left out.
+///
+/// Only a layer that is asked for it (`How.film`) has any of this. No game's program is.
+namespace gfx
+
+/// What of a frame a film keeps.
+@derive(Copy, Eq, Show, std.Json) pub enum FilmLight {
+    /// What a player sees: with the glare, the grade, the tone map's curve and the last look, from 0 to 1. A screen's sRGB of it is the picture itself.
+    AsShown,
+    /// The light itself, times the exposure, with the lens and before the glare, the grade, the curve and the last look. 0.18 is a middle grey, and a lamp may be 50.
+    AsLit,
+}
+
+/// The picture of half floats, and the pipeline that lays the light on it as it is. Made at the first film and gone with the picture's size.
+@derive(Copy) struct FilmSheets { picture: bgpu.Texture, view: bgpu.TextureView, module: bgpu.ShaderModule, lit: bgpu.RenderPipeline }
+
+const FILM_WGSL: str = "
+@group(1) @binding(0) var light: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+@group(1) @binding(2) var glare: texture_2d<f32>;
+struct Shown { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex
+fn vs_show(@builtin(vertex_index) i: u32) -> Shown {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return Shown(vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
+}
+@fragment
+fn fs_film(in: Shown) -> @location(0) vec4<f32> {
+    return vec4<f32>(clamp(textureSampleLevel(light, smooth_sampler, in.uv, 0.0).rgb * g.jitter.z, vec3<f32>(0.0), vec3<f32>(65504.0)), 1.0);
+}
+"
+
+/// One number for all that a frame says, to the last bit of every number in it. Every field is named here: one that is added later does not compile until it is in it too.
+pub fn Frame.mark(f: Frame) -> u64 {
+    let Frame { camera, camera_before, things, materials, lamps, ambient, sky, dome, shut, mirrors, mirror_part, star, fog, pools, roofs, bends, seconds, uncounted, cut, parts, bloom, grade, focus, shutter, last } = f
+    let b = std.bytes.Bytes.with_capacity(65536)
+    for t in ["$camera $camera_before", "$things", "$materials", "$lamps", "$ambient $sky $dome", "$shut $mirrors $mirror_part $star", "$fog", "$pools", "$roofs", "$seconds $uncounted $cut $parts $bloom $grade $focus $shutter $last"] { b.push_str(t) }
+    for x in bends {
+        let Bend { solid, bones, centre, radius } = x
+        b.push_str("$solid $centre $radius")
+        for r in bones { for k in r { b.push_u32_le(k.to_bits()) } }
+    }
+    std.hash.xxh64(b.view_of(), 0)
+}
+
+fn Studio.film_sheets(s: Studio, size: Size) -> FilmSheets needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let (d, faults): (view bgpu.Device, Vec<str>) = (s.device, [])
+    let picture = d.create_texture(label: "film", size: .{ width: size.width, height: size.height, depth_or_array_layers: 1 }, format: LIGHT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
+    let module = module_of(d, "film", [GLOBALS_WGSL, FILM_WGSL], mut faults)
+    let layout = d.create_pipeline_layout(bind_group_layouts: [.Some(s.works.globals_layout), .Some(s.works.shown_layout)])
+    let lit = d.create_render_pipeline(label: "film", layout: .Some(layout), vertex: .{ module: module, entry_point: "vs_show" }, fragment: .Some(.{ module: module, entry_point: "fs_film", targets: [.Some(.{ format: LIGHT })] }))
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    wrong(d, "making the picture of a film")?
+    FilmSheets { picture, view: d.create_view(picture), module, lit }
+}
+fn FilmSheets.drop(f: FilmSheets, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    d.drop(bgpu.AnyResource.RenderPipeline(f.lit))
+    d.drop(bgpu.AnyResource.TextureView(f.view))
+    d.drop(bgpu.AnyResource.Texture(f.picture))
+}
+
+/// The noise that keeps a screen's bytes from showing bands, as it stands in the text of the last passes. A film has no use for it, and it packs worse than anything.
+const BANDS_WGSL: str = " + vec3<f32>((grain(in.clip.xy) - 0.5) / 255.0 * (0.2 + 0.8 * shown.g))"
+/// A last pass without it. `film_tests.blood` holds that it is there to be taken out.
+fn still_of(text: str) -> str { text.replace(BANDS_WGSL, "") }
+
+fn Studio.film(s: Studio, mut g: Going, first: Frame, then: Frame, settle: u32, uncounted: u32, of: FilmLight) needs { bgpu.Gpu, std.Log, Fx } fails { GpuError } {
+    if s.surface is .Some(_) { fail GpuError { why: "a film is made with no window, and this Frames has one" } }
+    let (.Some(tonemap), .Some(words)) = (s.works.tonemap_window, s.works.brush.window) else { fail GpuError { why: "this Frames was not made for a film (`How.film`)" } }
+    let size = g.pack.sizes.output
+    let made = match g.laid()?.film { .Some(x) => x, .None => {
+        let x = s.film_sheets(size)?
+        let sheets = std.mem.replace(mut g.sheets, .None)
+        if sheets is .Some(t) { t.film = .Some(x); g.sheets = .Some(t) }
+        x
+    } }
+    let glass = match of {
+        .AsShown => Glass { view: made.view, tonemap, words, window: true, quick: true },
+        .AsLit => Glass { view: made.view, tonemap: made.lit, words, plain: true, quick: true },
+    }
+    // The words are for the picture itself, and not for the frames that lead up to it.
+    let kept = std.mem.replace(mut g.words, Written {})
+    let n = std.num.max(settle, 1)
+    for i in 0..n {
+        s.wait_for_last(g)?
+        let last = i + 1 == n
+        if last { g.words = std.mem.replace(mut kept, Written {}) }
+        let to = if last { glass } else { Glass { unseen: true, ..glass } }
+        if i == 0 { let _ = s.draw_to(mut g, first, to)? } else if last && uncounted > 0 { let f = then.clone(); f.uncounted = uncounted; let _ = s.draw_to(mut g, f, to)? } else { let _ = s.draw_to(mut g, then, to)? }
+    }
+    g.films.push(wide_on_its_way(s.device, made.picture, size))
+    wrong(s.device, "drawing a film's picture")?
+}
+
+fn Studio.filmed(s: Studio, mut g: Going) -> Vec<u8> needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let b = g.films.remove(0) catch { _ => fail GpuError { why: "no picture of a film is on its way" } }
+    let out = wide_from(s.device, b, g.pack.sizes.output)?
+    wrong(s.device, "reading a film's picture back")?
+    out
+}

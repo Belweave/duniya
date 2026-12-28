@@ -1,0 +1,169 @@
+/// A scene as a film is taken of it: when it ran, which act has which stretch of it, and the picture of any moment, also of those that a cut left out.
+///
+/// The world is made by ticks, sixty in a second, and a film has other pictures than that. A moment is so many ticks after the scene began and a part of one, reckoned in whole
+/// numbers, so no rate drifts: at 24 a second every other picture lies halfway between two ticks, and is what the engine draws there.
+///
+/// Every picture stands for itself. It is drawn until its light has settled, from a cut, with nothing left of the picture before; so it hangs on the moment alone, and the same
+/// moment is the same picture whatever was filmed before it and however often. What moves is sharp in it: a shutter is as many looks through its opening, laid over one another.
+namespace stage
+
+/// One act of a scene that has the picture, from its cut to the next.
+@derive(Eq, Show, std.Json) pub struct Footage {
+    /// The shot's name, or `looks-3` for a glide, by its place among the acts that have the picture. The second time a shot comes it is `name-2`.
+    pub id: str
+    /// Its place in `Scene.acts`.
+    pub act: u64
+    /// The shot; empty for a glide or a look that stands.
+    pub shot: str
+    /// Ticks since the scene began, and its end.
+    pub from: u64, pub to: u64
+    /// Ticks in which the picture comes over from what was there before; 0 is a cut.
+    pub over: u64
+    /// Ticks of the shot that are over when it comes.
+    pub inside: u64
+}
+
+pub fn scene_ticks(seconds: f32) -> u64 { ticks_in(seconds) }
+
+/// The pieces of a scene, in order; and the tick at which it gives the picture back, where a film of it ends.
+pub fn footage_of(s: kit.Scene) -> (Vec<Footage>, u64) {
+    let out: Vec<Footage> = []
+    let end: u64 = 0
+    for i in 0..s.acts.len() {
+        let a: view kit.Act = s.acts[i]
+        let at = ticks_in(a.when)
+        let (shot, over, inside): (str, f32, f32) = match a.does {
+            .Films { shot, over, from } => (shot.name.clone(), over, from),
+            .Looks { over, .. } => ("", over, 0.0),
+            .Gives { .. } => { end = at; continue },
+            _ => continue,
+        }
+        if !out.is_empty() { let k = out.len() - 1; out[k].to = at }
+        let id = if shot.is_empty() { "looks-${out.len() + 1}" } else { shot.clone() }
+        let again: u64 = 1
+        for p in out { if p.shot == shot && !shot.is_empty() { again += 1 } }
+        out.push(Footage { id: if again > 1 { "$id-$again" } else { id }, act: i, shot, from: at, to: at, over: ticks_in(over), inside: ticks_in(inside) })
+    }
+    if !out.is_empty() { let k = out.len() - 1; out[k].to = std.num.max(end, out[k].from) }
+    // Two acts in one tick: the first of them is never seen.
+    out.retain { p => p.to > p.from }
+    (out, end)
+}
+
+/// Finds when each scene ran, for one who goes over the ticks once more and calls `tick` after each.
+pub struct Finder { scenes: Vec<kit.Scene>, reader: Reader, on: bool = false,
+    /// By the scenes' order, the tick before the first of the last time it ran.
+    pub began: Vec<Option<u64>> }
+pub fn Finder.of(scenes: Vec<kit.Scene>) -> Finder { Finder { scenes: scenes.clone(), reader: Reader.of(scenes, []), began: Vec.filled(scenes.len(), Option<u64>.None) } }
+pub fn Finder.tick(mut f: Finder, r: Run) {
+    if !(r.seen.eyes > 0.0) { f.on = false; return }
+    // One that begins while another gives the picture back is seen by its first act.
+    let first = r.seen.films is .Some(x) && x.top.ticks <= 1
+    if f.on && !first { return }
+    if f.reader.begins(r.seen) is .Some((i, when)) {
+        let tick = r.room.world.tick
+        if tick >= when + 1 { f.began[i] = .Some(tick - when - 1); f.on = true }
+    }
+}
+
+/// Which picture is looked at: the scene's own, or how a piece would go on after its end.
+@derive(Copy, Eq, Show) pub enum Asked { AsRun, GoesOn { from: u64, inside: u64, of: u64, frame: scene.Frame } }
+
+/// How a piece goes on when it is not cut: its shot by its own clock, or the look that stands. Nothing for a shot that goes with somebody.
+pub fn Run.goes_on(r: Run, s: kit.Scene, p: Footage) -> Option<Asked> {
+    match s.acts[p.act].does {
+        .Films { shot, .. } => { if shot.goes is .Some(_) { return .None }; .Some(.GoesOn { from: p.from, inside: p.inside, of: api.name_hash(shot.name), frame: scene.Frame {} }) },
+        .Looks { eye, at, wide, .. } => .Some(.GoesOn { from: p.from, inside: 0, of: 0, frame: scene.Frame { eye: k3c(eye), at: k3c(at), fov_y: wide * DEGREE } }),
+        _ => .None,
+    }
+}
+
+/// Whether a shot that is worked out for longer is the same as long as it is seen now. One with a mark after its end lands sooner, and is not.
+pub fn same_for_longer(s: kit.Shot, now: f32, longer: f32) -> bool {
+    if s.goes is .Some(_) { return false }
+    let (a, b): (Option<ShotReady>, Option<ShotReady>) = (try made_of("", s, 0.0, now), try made_of("", s, 0.0, longer))
+    let (.Some(x), .Some(y)) = (move a, move b) else { return false }
+    let n = (now * 30.0).to_u64()
+    for i in 0..=n { let t = now.to_f64() * i.to_f64() / std.num.max(n, 1).to_f64(); if x.picture(t, 0.0) != y.picture(t, 0.0) { return false } }
+    true
+}
+
+fn goes_at(of: u64, frame: scene.Frame, ticks: u32) -> scene.View { scene.View { eyes: 1.0, frame, films: if of == 0 { .None } else { .Some(scene.Films { top: scene.Film { of, ticks } }) } } }
+/// The camera at a moment of the last tick, `t` of the way through it. `first`: it is the first tick of a piece that is cut to, so nothing is between it and the one before.
+/// `tick` counts from the scene's beginning. The run is left as it was, but for what `focus` reads of the lens until the next look.
+pub fn Run.filmed(mut r: Run, look: camera.Look, asked: Asked, tick: u64, t: f32, first: bool) -> camera.Seen {
+    let kept = (r.seen, r.was_seen, r.cam, r.handing, r.view_before, r.hurried)
+    // Nobody hurries a film.
+    r.hurried = 0
+    r.seen.hurry = false
+    if asked is .GoesOn { from, inside, of, frame } {
+        let ticks = (tick - from + inside).to_u32() + 1
+        r.seen = goes_at(of, frame, ticks)
+        r.was_seen = goes_at(of, frame, ticks - 1)
+    } else if first { r.was_seen = r.seen }
+    let out = r.look(look, t, 0.0)
+    r.seen = kept.0
+    r.was_seen = kept.1
+    r.cam = kept.2
+    r.handing = kept.3
+    r.view_before = kept.4
+    r.hurried = kept.5
+    out
+}
+
+/// The two frames that a picture by itself is drawn from: the first is a cut, and the second is drawn until it has settled.
+pub fn Stage.settled(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t: f32) -> [gfx.Frame; 2] {
+    s.forget()
+    let first = s.frame(r, seen, look, t, false, Corner {})
+    first.cut = true
+    let then = s.frame(r, seen, look, t, false, Corner {})
+    then.cut = false
+    s.forget()
+    [move first, move then]
+}
+
+fn pushed(mut b: std.bytes.Bytes, v: Vec<gfx.V3>) { b.push_u32_le(v.len().to_u32()); for p in v { for k in [p.x, p.y, p.z] { b.push_u32_le(k.to_bits()) } } }
+/// One number for everything of the place that is on the chip and not in a frame: its meshes, its pictures, its skies and its shaders. With `gfx.Frame.mark` it is all that a picture
+/// is made from. Every field is named here, so one that is added later does not compile until somebody has said what it means for it.
+pub fn Stage.mark(s: Stage) -> u64 {
+    let out: Vec<u64> = []
+    for x in s.solids {
+        let gfx.Solid { points, normals, tangents, uvs, colours, mirrored, joints, weights, corners } = x
+        let b = std.bytes.Bytes.with_capacity(points.len() * 64)
+        pushed(mut b, points)
+        pushed(mut b, normals)
+        pushed(mut b, tangents)
+        for u in uvs { for k in u { b.push_u32_le(k.to_bits()) } }
+        b.push_u32_le(colours.len().to_u32())
+        for c in colours { for k in [c.r, c.g, c.b] { b.push_u32_le(k.to_bits()) } }
+        for m in mirrored { b.push_byte(if m { 1 } else { 0 }) }
+        for j in joints { for k in j { b.push_u32_le(k) } }
+        for w in weights { for k in w { b.push_u32_le(k.to_bits()) } }
+        for c in corners { b.push_u32_le(c) }
+        out.push(std.hash.xxh64(b.view_of(), 1))
+    }
+    for i in s.images { let gfx.Image { rgba, large, copies } = i; out.push(std.hash.xxh64(rgba.view_of(), if large { 3 } else { 2 })); out.push(api.name_hash("$copies")) }
+    for d in s.skies { out.push(d.mark()) }
+    for h in s.shaders { out.push(api.name_hash("$h")) }
+    for b in s.bent { out.push(b.index.to_u64()) }
+    let all = std.bytes.Bytes.with_capacity(out.len() * 8)
+    for x in out { all.push_u64_le(x) }
+    std.hash.xxh64(all.view_of(), 7)
+}
+
+// ---- what a film sounds like --------------------------------------------------------------------
+
+/// The stems: what is all round (rooms, loops, lamps, music), what happens (steps, gates, what the game starts), and voices.
+pub const STEMS: [(str, str); 3] = [("around", "what is all round: loops, lamps, music"), ("happens", "what happens: steps, gates, what the game starts"), ("voices", "voices")]
+/// Three pairs of ears on one run, each deaf to what the others hear.
+pub struct Stems { pub ears: Vec<Ear> }
+pub fn Stems.new(room: Room, from: u64, ticks: u64) -> Stems {
+    let out: Vec<Ear> = []
+    for k in 0..STEMS.len {
+        let e = Ear.new(room, from, ticks)
+        for (bus, whose) in [(sound.AMBIENCE, 0u64), (sound.MUSIC, 0), (sound.EFFECTS, 1), (sound.SPEECH, 2)] { if whose != k { e.mixer.leave_out(bus) } }
+        out.push(move e)
+    }
+    Stems { ears: move out }
+}
+pub fn Stems.tick(mut s: Stems, r: Run, seen: camera.Seen) { for e in mut s.ears { e.tick(r, seen) } }

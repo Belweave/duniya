@@ -1,0 +1,199 @@
+/// A take as a project of Bloodshot's: each shot a clip that has the shot's name, the lines as words that can be edited, each stem on a track of its own, in as many pieces as
+/// there are shots, so that a shot's sound can go where the shot goes. And what becomes of a project that somebody has worked in when the take is made anew: `renewed`.
+///
+/// What the engine puts into a project is known by its name, and by a copy of the project as it was put there (`Kept.made`). Whatever is other than in that copy is a
+/// person's, and stays.
+namespace cut
+
+/// The tracks: pictures at the bottom, words over them, sound from ten on.
+pub const PICTURE_TRACK: u64 = 0
+pub const WORDS_TRACK: u64 = 4
+pub const SOUND_TRACK: u64 = 10
+
+/// What is kept beside a project, so that the next one knows what a person changed: `NAME.duniya.json`.
+@derive(std.Json, Eq) pub struct Kept {
+    pub form: u64 = KEPT_FORM
+    /// The take's folder, from the engine's project on.
+    pub take: str
+    pub record: Record
+    /// The project as the engine made it last.
+    pub made: std.json.Value
+}
+pub const KEPT_FORM: u64 = 1
+
+/// How the words of a line are written. A person changes them in the project; these are where they begin.
+@derive(Eq, std.Show) pub struct WordsLook { pub size: u64 = 0, pub colour: str = "#FFFFFF" }
+
+fn even(n: u64) -> u64 { n / 2 * 2 }
+/// A line as it stands on the picture: who says it, and what.
+pub fn line_text(l: Line) -> str { if l.who.is_empty() { l.words.clone() } else { "${l.who}: ${l.words}" } }
+
+/// Where a stem's piece for a shot lies, in pictures of the take, and how long it is: no longer than there is sound.
+fn heard_for(r: Record, rate: Rate, s: Shot) -> u64 {
+    let there = if r.samples > r.early { (r.samples - r.early) * rate.pictures / (48000 * rate.per) } else { 0 }
+    if s.first >= there { 0 } else { std.num.min(s.pictures, there - s.first) }
+}
+
+/// The project of a take. `folder` is the take's folder as the project's file sees it: `../takes/opening`.
+pub fn project_of(r: Record, folder: str, look: WordsLook) -> std.json.Value {
+    let p: view Plan = r.plan
+    let rate = Rate.from_text(p.rate) ?? Rate {}
+    let (w, h) = (r.size[0].to_u64(), r.size[1].to_u64())
+    let media: Vec<(str, std.json.Value)> = []
+    let clips: Vec<std.json.Value> = []
+    for i in 0..p.shots.len() {
+        let s: view Shot = p.shots[i]
+        let files: Vec<std.json.Value> = []
+        for k in 0..s.pictures { files.push(text("$folder/${picture_file(p, .Film { picture: s.first + k })}")) }
+        for k in 0..s.after { files.push(text("$folder/${picture_file(p, .After { shot: i, picture: k })}")) }
+        let movie = ""
+        for m in r.movies { if m.mark == s.id { movie = m.file.clone() } }
+        if !movie.is_empty() { media.push((s.id.clone(), text("$folder/$movie"))) }
+        else { media.push((s.id.clone(), object([("type", text("exr_sequence")), ("files", list(move files)), ("frame_origin", whole(0)), ("rate", text(p.rate))]))) }
+        clips.push(object([("id", text(s.id)), ("src", text(s.id)), ("track", whole(PICTURE_TRACK)), ("at", whole(s.first)), ("in", whole(0)), ("duration", whole(s.pictures)), ("video", flag(true)), ("audio", flag(false)), ("clock", text("pictures"))]))
+    }
+    let size = if look.size > 0 { look.size } else { std.num.max(h / 24, 8) }
+    for i in 0..r.lines.len() {
+        let l: view Line = r.lines[i]
+        let (at, _) = picture_at(rate, p.first, p.pictures, l.tick)
+        let until = std.num.min(at + std.num.max((l.ticks * rate.pictures + 30 * rate.per) / (60 * rate.per), 1), p.pictures)
+        let id = "line.${i + 1}"
+        let (across, high) = (even(w * 4 / 5), even(size * 3))
+        media.push((id.clone(), object([("type", text("text")), ("text", text(line_text(l))), ("size", whole(size)), ("color", text(look.colour)), ("align", text("center"))])))
+        clips.push(object([("id", text(id)), ("src", text(id)), ("track", whole(WORDS_TRACK)), ("at", whole(at)), ("in", whole(0)), ("duration", whole(std.num.max(until, at + 1) - at)), ("rect", list([whole(even((w - across) / 2)), whole(even(h - high - h / 18)), whole(across), whole(high)]))]))
+    }
+    for k in 0..r.stems.len() {
+        let f: view File = r.stems[k]
+        // One in which there is nothing would only be in the way.
+        if f.silent { continue }
+        media.push(("sound.${f.mark}", text("$folder/${f.file}")))
+        for s in p.shots {
+            let n = heard_for(r, rate, s)
+            if n == 0 { continue }
+            clips.push(object([("id", text("${s.id}.${f.mark}")), ("src", text("sound.${f.mark}")), ("track", whole(SOUND_TRACK + k)), ("at", whole(s.first)), ("in", whole(s.first)), ("duration", whole(n)), ("video", flag(false)), ("audio", flag(true)), ("audio_offset_samples", whole(r.early))]))
+        }
+    }
+    object([("version", whole(1)), ("rate", text(p.rate)), ("size", list([whole(w), whole(h)])), ("media", object(move media)), ("clips", list(move clips))])
+}
+
+/// What came of putting a new take under a project.
+@derive(Eq) pub struct Renewed {
+    pub project: std.json.Value
+    /// What a person has changed in it, each in words: all of it is still there.
+    pub kept: Vec<str>
+    /// What could not stay as it was, or was not taken over because of what a person did.
+    pub notes: Vec<str>
+}
+
+/// When and where a clip is, and how fast it goes.
+const TIMING: [str; 5] = ["track", "at", "in", "duration", "speed"]
+fn same_timing(a: std.json.Value, b: std.json.Value) -> bool { for k in TIMING { if field(a, k) != field(b, k) { return false } }; true }
+
+/// Where a moment of the old take's stems is in the new one: as far into the same shot.
+fn sound_place(old: Plan, new: Plan, at: u64) -> Option<u64> {
+    for s in old.shots { if at >= s.first && at < s.first + s.pictures { for n in new.shots { if n.id == s.id { return .Some(n.first + std.num.min(at - s.first, std.num.max(n.pictures, 1) - 1)) } } } }
+    .None
+}
+
+/// The project `now` after a new take: `kept` is what the engine put there last, and `new` what it would put there today. What a person changed stays, field by field. When a
+/// clip of the engine's lies elsewhere in time than it was put, or is cut, or is gone, the whole order in time is theirs, and the engine changes nothing in it but what a
+/// shorter shot forces.
+pub fn renewed(kept: Kept, now: std.json.Value, record: Record, new: std.json.Value) -> Result<Renewed, str> {
+    let was: view std.json.Value = kept.made
+    if now == was { return .Ok(Renewed { project: new.clone(), kept: [], notes: [] }) }
+    for k in ["rate", "size"] {
+        if field(was, k) != field(new, k) { return .Err("the take is of another $k than the cut: ${match field(new, k) { .Some(v) => v.encode(), .None => "" }}, and the cut is ${match field(was, k) { .Some(v) => v.encode(), .None => "" }}") }
+    }
+    let out = Renewed { project: now.clone(), kept: [], notes: [] }
+    let old_plan: view Plan = kept.record.plan
+    let plan: view Plan = record.plan
+    let now_clips = items_of(part(now, "clips"))
+    // Whose is the order in time?
+    let theirs = false
+    for c in items_of(part(was, "clips")) {
+        let id = said(c, "id")
+        match clip_of(now, id) {
+            .Some(n) => if !same_timing(c, n) { theirs = true; out.kept.push("`$id` ${moved_words(c, n)}") },
+            .None => { theirs = true; out.kept.push("`$id` is not in the cut") },
+        }
+    }
+    for c in now_clips { if clip_of(was, said(c, "id")) is .None && belongs(was, said(c, "src")) { theirs = true; out.kept.push("`${said(c, "id")}` is another piece of `${said(c, "src")}`") } }
+    // The bin: what is the engine's and as it was is taken anew.
+    let (was_media, now_media, new_media) = (part(was, "media"), part(now, "media"), part(new, "media"))
+    let media: Vec<(str, std.json.Value)> = []
+    let gone: Vec<str> = []
+    for id in keys_of(now_media) {
+        let (w, n, x) = (field(was_media, id), field(now_media, id), field(new_media, id))
+        let .Some(mine) = n else { continue }
+        if w is .None { media.push((id.clone(), mine)); out.kept.push("`$id` in the bin"); continue }
+        let .Some(first) = w else { continue }
+        match x {
+            .Some(y) => {
+                let stayed: Vec<str> = []
+                media.push((id.clone(), if mine.is_object() && y.is_object() { merged(first, mine, y, mut stayed) } else if mine != first { mine.clone() } else { y }))
+                if !stayed.is_empty() { out.kept.push("`$id`: ${std.text.join(stayed, ", ")}") }
+            },
+            .None => { gone.push(id.clone()); out.notes.push("the game has no `$id` any more: what was cut from it is out of the cut") },
+        }
+    }
+    for id in keys_of(new_media) {
+        if field(now_media, id) is .Some(_) { continue }
+        if field(was_media, id) is .Some(_) { out.kept.push("`$id` is out of the bin"); continue }
+        if field(new_media, id) is .Some(v) { media.push((id.clone(), v)) }
+        if theirs { out.notes.push("`$id` is new in the game: it is in the bin, and in the cut where you put it") }
+    }
+    let clips: Vec<std.json.Value> = []
+    for c in now_clips {
+        let (id, src) = (said(c, "id"), said(c, "src"))
+        if gone.contains(src) { continue }
+        let (w, x) = (clip_of(was, id), clip_of(new, id))
+        let stayed: Vec<str> = []
+        let mine = if w is .Some(first) && x is .Some(y) { merged(first, if theirs { with_timing(c, y, first) } else { c }, y, mut stayed) } else { c.clone() }
+        if theirs { mine = with_timing(mine, c, c) }
+        for k in TIMING { stayed.retain { s => s != k } }
+        if !stayed.is_empty() { out.kept.push("`$id`: ${std.text.join(stayed, ", ")}") }
+        if theirs {
+            if src.starts_with("sound.") && is_stem(record, src) {
+                let at = number(c, "in", 0)
+                match sound_place(old_plan, plan, std.num.max(at, 0).to_u64()) { .Some(to) => mine = with(mine, "in", .Some(whole(to))), .None => {} }
+            }
+            mine = shortened(mine, record, id, mut out.notes)
+        }
+        clips.push(mine)
+    }
+    for c in items_of(part(new, "clips")) {
+        let id = said(c, "id")
+        if clip_of(now, id) is .Some(_) { continue }
+        // One that a person took out stays out; one that is new in the game goes in where nothing is in its way.
+        if clip_of(was, id) is .None && !theirs { clips.push(c.clone()) }
+    }
+    if theirs { for s in plan.shots { for o in old_plan.shots { if o.id == s.id && o.pictures != s.pictures { out.notes.push("the game has `${s.id}` for ${s.pictures} pictures now, and had it for ${o.pictures}: the cut has it as long as you left it") } } } }
+    for c in now_clips { let id = said(c, "id"); if clip_of(was, id) is .None && !belongs(was, said(c, "src")) { out.kept.push("`$id`, a clip of `${said(c, "src")}`") } }
+    out.project = with(with(now, "media", .Some(object(move media))), "clips", .Some(list(move clips)))
+    .Ok(out)
+}
+
+fn belongs(was: std.json.Value, src: str) -> bool { field(part(was, "media"), src) is .Some(_) }
+fn is_stem(r: Record, src: str) -> bool { for f in r.stems { if "sound.${f.mark}" == src { return true } }; false }
+/// `a` with the timing of `b`; what `b` does not say of it, `other` does not either.
+fn with_timing(a: std.json.Value, b: std.json.Value, _other: std.json.Value) -> std.json.Value { let out = a.clone(); for k in TIMING { out = with(out, k, field(b, k)) }; out }
+fn moved_words(a: std.json.Value, b: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for k in TIMING { if field(a, k) != field(b, k) { out.push("$k ${match field(a, k) { .Some(v) => v.encode(), .None => "none" }} to ${match field(b, k) { .Some(v) => v.encode(), .None => "none" }}") } }
+    std.text.join(out, ", ")
+}
+
+/// A clip that reaches past what the take has of its source now ends where that ends.
+fn shortened(c: std.json.Value, r: Record, id: str, mut notes: Vec<str>) -> std.json.Value {
+    let src = said(c, "src")
+    let most: i64 = -1
+    for s in r.plan.shots { if s.id == src { most = (s.pictures + s.after).to_i64() } }
+    if is_stem(r, src) { let rate = Rate.from_text(r.plan.rate) ?? Rate {}; most = ((r.samples - std.num.min(r.early, r.samples)) * rate.pictures / (48000 * rate.per)).to_i64() }
+    // One that goes at a speed of its own is Bloodshot's to judge.
+    if most < 0 || field(c, "speed") is .Some(_) || field(c, "ramp") is .Some(_) { return c.clone() }
+    let (from, long) = (number(c, "in", 0), number(c, "duration", 0))
+    if from + long <= most { return c.clone() }
+    if from >= most { notes.push("`$id` begins at picture $from of `$src`, and the new take has only $most: it shows the last one, and wants to be cut anew"); return with(with(c, "in", .Some(whole((most - 1).to_u64()))), "duration", .Some(whole(1))) }
+    notes.push("`$id` is ${from + long - most} pictures shorter: the new take of `$src` ends there")
+    with(c, "duration", .Some(whole((most - from).to_u64())))
+}

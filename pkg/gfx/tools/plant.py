@@ -636,9 +636,9 @@ PLANTS = [
      "test", F_COSTS, "nobody took"),
 ]
 
-# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures, of brought surfaces, and fifteen of the looks (sky, sun, lens, streaks, mirrors, skin, shaders). One door leads all of them to it
+# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures, of brought surfaces, five of a film, and fifteen of the looks (sky, sun, lens, streaks, mirrors, skin, shaders). One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 15
+ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 5 + 15
 
 
 def run(args):

@@ -12,7 +12,7 @@
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
 #   tools/check.sh --only NAME  one step by its short name (clock, check, tests, bits, program,
-#                               lint, one, world, driven, picture, stranger, held, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
+#                               lint, one, world, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
@@ -221,6 +221,15 @@ held() {
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E '^ +NO' | head -20; echo "$out" | tail -3; return 1 ;; esac
 }
 
+# A scene as a film studio's take, cut there by hand and brought back (pkg/cut, D-176), in a new game and from the outside: the same files twice, what a person changed still there
+# after a new take, and the scene that came back the cut picture for picture; and FILM.md of a new game, line by line. What asks Bloodshot is left out by name where it is not.
+# Planted fault: the room rings with what a stem leaves out (`left_out` in pkg/sound/src/mix.blood): RED, for a stem that is silent is in the cut.
+films() {
+    [ "$(uname)" = Darwin ] || { echo "LEFT OUT: a take is drawn on a Mac's chip"; return 0; }
+    out=$(python3 -B pkg/cut/tools/try.py 2>&1); last=$(echo "$out" | tail -1); echo "$out" | grep 'LEFT OUT'; echo "$last"
+    case "$last" in "GREEN"*) ;; *) echo "$out" | grep -E '^BAD|Error' | head -20; return 1 ;; esac
+}
+
 # Hot swap end to end (D-126, pkg/live): the stand-in host and the game image are built, and
 # fourteen cases are held: a constant, a field, a column, a trap, a snapshot of both halves.
 # Planted fault: `--plant wrong-tick` given to the script.
@@ -259,7 +268,7 @@ step clock   "the world has no hidden clock"           no_hidden_clock
 step check   "types and ownership"                     blood check pkg examples tools/motion
 step tests   "tests, by their counts"                  tests
 if [ "$level" = quick ]; then
-    left_out "bits program lint one world driven picture stranger held swap play sense" "--quick"
+    left_out "bits program lint one world driven picture stranger held films swap play sense" "--quick"
     echo "QUICK: $(tools/host.sh), $(blood --version). This is not the gate."
     exit 0
 fi
@@ -282,6 +291,7 @@ step driven  "the program, driven and handled roughly" driven
 step picture "a picture off screen, and the same in the dark" picture
 step stranger "a game of one's own, as a stranger makes it" stranger
 step held    "a camera that somebody holds"         held
+step films   "a scene taken, cut and brought back"  films
 step swap    "hot swap, end to end"                    swap
 step play    "the game image on the real world"        play
 step sense   "what an agent sees, by numbers"           sense

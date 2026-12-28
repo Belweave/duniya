@@ -16,6 +16,7 @@ changes, only this game's own code is built, in under a second or two.
 | `props/` | models of your own, if you bring any: see below |
 | `FEEL.md` | other feels, each to put in as it stands: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and the edges of a level |
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
+| `FILM.md` | a scene filmed for a film studio, cut there by hand, and brought back as code |
 | `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
 | `LOOKS.md` | a look of its own: a lens, a sky, a sun or a moon, mirrors, skin, surfaces and particles of your own, a cartoon. Nothing the game reads |
 | `app.json`, `app/icon.png` | the name and the icon of the finished app or page |

@@ -347,4 +347,6 @@ there: a first mark before 0 and a last one after the end are gone through at sp
 **You cannot see a jerk in a picture, so let it be read:** `./duniya step 620`, then `./duniya shots`. It says of every shot and glide the second, the reason and what mends it: `FAULT`, what holds the
 camera could not do that, or it goes through a wall, which it names; `LOOK`, it is possible and may look wrong, or somebody has left the picture. A scene that has not run is held against the level as it stands.
 
+To cut a scene by hand, as a film is cut, and have the cut back as a scene: [FILM.md](FILM.md).
+
 The steps, the breath and the street are recordings of real cameras by other people. An app or a page of a game that has them carries their credits by itself, and one that has none has no recording in it.

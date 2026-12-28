@@ -25,6 +25,8 @@ The stick is the game's own: `forward` is up on it, and where that leads is said
 
 **The camera of a scene.** `duniya shots` reads every shot and glide of the scenes that the game's `door.blood` names (`kit.scenes`): the second, the reason, and what mends it. `FAULT` is what the thing that holds the camera could not do, or a wall that it goes through, by its name; `LOOK` is possible and may look wrong, or somebody has left the picture. Step until the scene is over first; what has not run is held against the level as it stands. `duniya shots NAME` reads one, `--who guard` looks for somebody beside those the shot says itself.
 
+**A scene for a film studio.** Step until the scene is over, `duniya take --plan` for how large it will be, then `duniya take`: EXRs in linear light, three stems, the camera and a list of what happened, in `out/takes/NAME`. `duniya cut NAME` makes a Bloodshot project of it, and made again after a new take keeps what somebody changed there. `duniya cut-back out/cut/NAME.json` gives the cut as a `kit.Scene` in the game's own words, and names what no game has. An old take is of the game as it was: `load --replace`, `step`, `take` again. Bloodshot need not be there for any of these. Never start `bloodshot` with a path as its first word: that opens a window. `FILM.md` of a new game has the round.
+
 **What the kit has.** `duniya words` lists it, `duniya words lantern` says one with its fields. The words are read from the engine's own sources.
 
 **A page.** `duniya page`, in a game's folder, makes `out/` + the game's name + ` page`: files for any web server, from any path. The answer has the size, the

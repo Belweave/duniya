@@ -1,0 +1,58 @@
+# `cut`: a scene filmed, cut by hand, and back
+
+A scene of a game becomes a take that a film studio reads, the take a project of [Bloodshot](https://github.com/anomalyco/bloodshot), and a person's cut of it a `kit.Scene` in the game's own words.
+`FILM.md` of a new game is the round as one works it. Bloodshot is a program of its own: nothing of it is linked, and all but the cutting works where it is not.
+
+| Part | Where |
+|---|---|
+| The clock of a film beside the world's, what a take is on paper, the project, what stays of a person's changes, the way back, the code | here: plain values, no file, no chip, nothing granted |
+| Which picture is of which moment, and the camera of a shot after its cut | [`stage/filming.blood`](../stage/src/filming.blood) |
+| The ticks, gone over from the first | [`daemon/take.blood`](../daemon/src/take.blood) |
+| The picture as half floats, and the EXR | [`gfx/film.blood`](../gfx/src/film.blood), [`gfx/exr.blood`](../gfx/src/exr.blood) |
+| The commands `take`, `cut`, `cut-back` | [`cli/take.blood`](../cli/src/take.blood), [`cli/cut.blood`](../cli/src/cut.blood) |
+
+## What holds
+
+- **Every picture stands for itself.** It is drawn from a cut until its light has settled, with nothing left of the picture before. So it hangs on the moment alone, a take twice is the same files to the
+  byte on one machine, and a picture whose frame, meshes and pictures are the same numbers as last time is not drawn again. What draws (the program, the system) is among those numbers.
+- **The world is that of who watched.** A take goes over the ticks from the first, for how somebody's legs stand is in no snapshot, and ends at the hash it began with.
+- **What a person changed stays.** Beside a project lies a copy of it as the engine put it there (`NAME.duniya.json`). What is other than in the copy is somebody's, field by field. Once a clip of the
+  engine's lies elsewhere in time, all of the order in time is theirs.
+- **The way back is exact for the camera, and for nothing else.** A shot's camera hangs on the shot's own clock, so a piece of it is the same wherever it comes. The rain, a lamp that flickers and whoever
+  breathes hang on the game's. In a yard where nothing of that is seen, the scene that came back is the cut picture for picture, 285 of 285, to the byte (`tools/try.py`, Apple M4).
+
+## What the files are
+
+A take is `plate.take/1`: `take.json`, `picture/%06d.exr` with `manifest.json`, `after/SHOT/` for what each shot goes on by (or `film.mov` and `shots/SHOT.mov`), `sound/*.wav` (48 kHz, 24 bits), `camera.json` (`bm.camera/1`, z up), and
+`duniya.json`, which is ours. The EXRs hold red, green and blue in half floats, Rec. 709, packed by ZIP. `--light as-shown`, the plain way, has the game's glare, grade, curve and last look in them, and is what a
+player's screen shows before it is rounded to bytes; `as-lit` has the light times the exposure, and none of these.
+
+## What it costs
+
+1008 pictures of 1920×1080, a yard at night in the rain (Apple M4):
+
+| Kept as | Room | Time | Most memory of the daemon |
+|---|---|---|---|
+| EXR, plain way | 3.0 GB | 156 s | 259 MB |
+| HEVC, ten bits | 97 MB | 148 s | 298 MB |
+
+- **EXR** is packed by ZIP, which is all that Bloodshot reads. So the work is in what ZIP is given: a film has none of the noise that hides a screen's bands, and each value is written as the half float with the most
+  noughts at its end within a quarter of one of a screen's 255 steps, or for `as-lit` within a part in 512 of it. `--exact` leaves the values alone, for twice the room.
+- **Movies** (`--files hevc`, `prores`) are made by the Mac's own encoders, 24 pictures at a time, and joined with nothing made anew. A project by movies and one by pictures are the same cut: `cut` changes the one for
+  the other under it. A ProRes is the same file twice, a HEVC is not.
+- **The time** is the chip's: sixteen frames until the light of a picture has settled, of which only the last has a glare and a last pass. `--settle 8` takes a third off, and is up to four of a screen's 255 steps
+  off in one dot of a hundred, against three. 10 and 12 are worse than 8: the light comes in rounds of eight. While the chip draws one picture the processor packs the one before.
+- **Memory** does not grow with the film.
+
+A game that makes no film has none of it: the half floats' last pass is made only for a layer that asks (`How.film`), and that is the daemon's. Marble as an app is the same 11.8 MB
+as before, and as a page 3.3 KB more in 7.3 MB (1.9 of them gzipped).
+
+## What does not
+
+- No film of a whole project from Bloodshot 0.1.1 as it is installed: `project render` wants its source folder there. Mended in its source since; the release after 0.1.1 has it. Not tried by us.
+- No live pictures: Bloodshot asks a running session only about files called `.blend`.
+- The look's own `blur` is not in a take; `--shutter` is, by as many looks as one asks for.
+- A shot that goes with somebody has no pictures after its cut, and cut into its middle it begins anew there.
+- Steps, and what the game itself says and starts, come when they come: they are no part of a scene, and a cut cannot move them.
+
+`blood test pkg/cut`; `python3 pkg/cut/tools/plant.py` for the faults that the tests of this package and its neighbours must catch; `python3 -B pkg/cut/tools/try.py` for all of it from the outside.

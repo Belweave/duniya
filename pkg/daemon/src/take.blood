@@ -1,0 +1,312 @@
+/// A take of a scene: the ticks in which it ran, gone over once more from the first, with a picture wherever the film has one, what is heard, and what happened when.
+///
+/// It begins at tick 0 whatever is filmed. The world could be put to a later tick by a snapshot, but how somebody's legs stand is no part of one, and a take has to show what
+/// was watched. The world is held to the hash it had: whoever films changes nothing.
+namespace daemon
+
+/// What a take is asked for, less what only concerns the picture.
+pub struct TakeAsk {
+    /// A scene's or a shot's name; empty for the scene that ran last.
+    pub what: str = ""
+    pub rate: cut.Rate = cut.Rate {}
+    /// How many pictures each shot goes on after its cut; a second of them when nothing is said.
+    pub after: Option<u64> = .None
+    /// How far the shutter is open, in degrees of 360, and through how many looks.
+    pub shutter: u64 = 0
+    pub looks: u64 = 1
+}
+
+/// One picture, ready to be drawn: the two frames of each look through the shutter.
+pub struct TakeSight {
+    pub of: cut.Of
+    pub looks: Vec<[gfx.Frame; 2]>
+    pub say: kit.Say
+    /// One number for all that it is made from.
+    pub mark: u64
+    /// Where the camera stands: its eye, its three ways, how wide it is, and where it is sharp.
+    pub eye: [f32; 3]
+    pub ahead: [f32; 3]
+    pub right: [f32; 3]
+    pub up: [f32; 3]
+    pub fov_y: f32
+    pub sharp_at: f32
+}
+
+/// What a picture is drawn with that stays the same from one to the next.
+pub struct TakePlace { pub mark: u64, pub put: Option<stage.Stage>, pub keys: Vec<kit.Bind>, pub draws_out: bool, pub grains: bool }
+
+/// What was heard and what happened, once all ticks are made. Ticks count from the scene's beginning.
+pub struct TakeHeard {
+    pub stems: Vec<(str, Vec<u8>)>
+    /// Those in which nothing is to be heard.
+    pub silent: Vec<str>
+    pub samples: u64
+    /// Samples of each stem before the first picture.
+    pub early: u64
+    pub lines: Vec<cut.Line>
+    pub sounds: Vec<cut.Sound>
+    pub left_out: u64
+    pub hash: str
+}
+
+/// A take on its way.
+priv struct Taking {
+    plan: cut.Plan, ask: daemon.TakeAsk, rate: cut.Rate, scene: kit.Scene, pieces: Vec<stage.Footage>
+    /// The tick the world was at, and its hash there.
+    to: u64, want: u64
+    next: u64, last: u64
+    stems: Vec<stage.Stems>
+    lines: Vec<cut.Line> = [], sounds: Vec<cut.Sound> = []
+    was_left: u64 = 0, was_line: str = ""
+    place_mark: u64 = 0
+}
+
+/// Samples of a tick, and how long the rooms ring before what is kept begins.
+priv const TICK_SAMPLES: u64 = 800
+priv const RINGS: u64 = 120
+
+priv fn no_place_to_film(s: daemon.Scene) -> cmd.Refusal { not(.NoLevel, "`${s.level}` is the engine's test room, and only a game has scenes", "`load` in the folder of a game (`new` makes one)") }
+
+/// The scenes of the game that runs now.
+pub fn Scene.scenes(s: daemon.Scene) -> Vec<kit.Scene> fails { cmd.Refusal } {
+    if s.place.is_empty() || s.sessions.is_empty() || s.shown.is_empty() { fail no_place_to_film(s) }
+    if s.shown[0].scenes.is_empty() { fail not(.NoShots, "the game names no scene: `kit.scenes(mut t, [OPENING])` in the `table` of its door.blood says which there are", "write that line, `load --replace`, `step` until the scene is over, then `take`; `words Scene` says what a scene is made of") }
+    s.shown[0].scenes.clone()
+}
+
+/// One number for a scene as it is written.
+pub fn scene_mark(s: kit.Scene) -> str { hash_text(api.name_hash("$s")) }
+
+/// When each scene of the game last ran in this session, and what a take of one would hold. The world is as it was afterwards.
+priv fn laid_out(mut s: daemon.Scene, ask: daemon.TakeAsk) -> (cut.Plan, u64) needs { daemon.Stage } fails { cmd.Refusal } {
+    let scenes = s.scenes()?
+    if !s.waiting.is_empty() { fail not(.EditRefused, "there are edits that no tick has taken yet, and going over the ticks would lose them", "step 1") }
+    let to = s.world.tick
+    let want = hash_now(mut s)?
+    let finder = stage.Finder.of(scenes)
+    all_over(mut s, to, want) { mut r, _look => finder.tick(r) }?
+    // What is asked for: a scene, or a shot in one.
+    let names: Vec<str> = []
+    let found: Option<(u64, str)> = .None
+    let ran: u64 = 0
+    for i in 0..scenes.len() {
+        let called = stage.scene_called(scenes[i], i)
+        names.push("`$called`")
+        for f in stage.footage_of(scenes[i]).0 { names.push("`${f.id}`") }
+        if ask.what.is_empty() { if finder.began[i] is .Some(b) && (found is .None || b >= ran) { found = .Some((i, "")); ran = b }; continue }
+        if found is .Some(_) { continue }
+        if called == ask.what { found = .Some((i, "")); continue }
+        for f in stage.footage_of(scenes[i]).0 { if f.id == ask.what { found = .Some((i, f.id.clone())) } }
+    }
+    let .Some((i, only)) = found else {
+        if ask.what.is_empty() { fail not(.NoShot, "no scene has run in this session: the world is at tick $to", "`step` until the scene is over, then `take`") }
+        fail not(.NoShot, "no scene and no shot is called `${ask.what}`; there are ${std.text.join(names, ", ")}", "`take` with no name films the scene that ran last")
+    }
+    let called = stage.scene_called(scenes[i], i)
+    let (pieces, end) = stage.footage_of(scenes[i])
+    if pieces.is_empty() { fail not(.NoShot, "the scene `$called` has no picture of its own: no `films` and no `looks` in it", "give it one, `load --replace`, `step`, then `take`") }
+    let .Some(began) = finder.began[i] else { fail not(.NoShot, "the scene `$called` has not run in this session up to tick $to", "`step` until it has begun and is over (it takes $end ticks), then `take`") }
+    if to < began + end { fail not(.NoSuchTick, "the scene `$called` began after tick $began and takes $end ticks, and the world is at tick $to", "step ${began + end - to}") }
+    // The ticks of an older image are made by that image, with its scenes and its light: a film of them is none of the game as it is now.
+    let at_first = world.image_for(s.images.view_of(), began) ?? ""
+    let at_last = world.image_for(s.images.view_of(), to) ?? ""
+    if at_first != at_last { fail not(.NoSuchTick, "the scene `$called` ran before the last `swap`: a take of these ticks would show the game as it was then", "`load --replace`, `step ${began + end + 60}`, then `take`") }
+    let r = ask.rate
+    let (from, till) = (pieces[0].from, end)
+    for p in pieces { if p.id == only { from = p.from; till = p.to } }
+    let (first, over) = (r.first_at(from), r.first_at(till))
+    let plan = cut.Plan { scene: called.clone(), shot: only.clone(), level: s.level.clone(), image: at_last, rate: r.to_text(), began, from_tick: from, ticks: till - from, first, pictures: over - first, shots: [], words: scene_mark(scenes[i]), notes: [] }
+    // How many pictures a shot can go on for: as asked, and no more than there are ticks for.
+    let wanted = ask.after ?? r.first_at(60)
+    let longer = (r.moment(wanted).ticks() / 60.0).to_f32() + 0.1
+    for p in pieces {
+        if p.to <= from || p.from >= till { continue }
+        let (a, b) = (r.first_at(p.from), r.first_at(p.to))
+        if b == a { plan.notes.push("`${p.id}` is shorter than one picture at ${plan.rate} a second, and has none"); continue }
+        let after = wanted
+        while after > 0 && began + r.moment(b + after - 1).tick + 1 > to { after -= 1 }
+        if after < wanted { plan.notes.push("`${p.id}` goes on for $after pictures after its cut and not for $wanted: the session has no ticks after that; `step ${began + r.moment(b + wanted).tick + 2 - to}` more gives them") }
+        let made: f32 = match scenes[i].acts[p.act].does { .Films { shot, from: inside, .. } => std.f32.max(shot.lasts ?? 0.0, stage.shown_until(scenes[i], p.act) - scenes[i].acts[p.act].when + inside), _ => 0.0 }
+        if after > 0 { match scenes[i].acts[p.act].does {
+            .Films { shot, from: inside, .. } => {
+                let now = (p.to - p.from).to_f32() / 60.0 + inside
+                if shot.goes is .Some(_) { plan.notes.push("`${p.id}` goes with somebody, and is there for as long as it is seen: it has no pictures after its cut"); after = 0 }
+                else if !stage.same_for_longer(shot, made, now + longer) { plan.notes.push("`${p.id}` has a mark after its end and lands sooner for it, so for longer it is another move: it has no pictures after its cut. `.lasts(..)` makes it one move whatever is seen of it"); after = 0 }
+            },
+            _ => {},
+        } }
+        plan.shots.push(cut.Shot { id: p.id.clone(), act: p.act, shot: p.shot.clone(), from: p.from, to: p.to, over: p.over, inside: p.inside, first: a - first, pictures: b - a, after, made_s: made })
+    }
+    if plan.pictures == 0 { fail not(.NoShot, "`${if only.is_empty() { called } else { only }}` is shorter than one picture at ${plan.rate} a second", "take more of it, or at another `--rate`") }
+    (plan, i)
+}
+
+/// Goes over all ticks from the first and calls `each` after every one. The world has to come out as it was.
+priv fn all_over(mut s: daemon.Scene, to: u64, want: u64, each: (mut stage.Run, camera.Look) -> ()) needs { daemon.Stage } fails { cmd.Refusal } {
+    from_start(mut s, 0)?
+    while s.world.tick < to { let look = one_more(mut s)?; let _ = beside<()>(mut s) { mut r => each(mut r, look) } }
+    settled_again(mut s, want)?
+}
+priv fn one_more(mut s: daemon.Scene) -> camera.Look needs { daemon.Stage } fails { cmd.Refusal } {
+    settle_image(mut s)?
+    let at = s.world.tick
+    try { tick_both(mut s, s.tape.at(at))?; note(mut s)? } catch { r => fail stopped("tick ${at + 1} could not be made again (${r.what}); the world stands there") }
+    look_now(s)
+}
+priv fn settled_again(mut s: daemon.Scene, want: u64) needs { daemon.Stage } fails { cmd.Refusal } {
+    settle_image(mut s)?
+    let hash = hash_now(mut s)?
+    if hash != want { fail not(.HashDiffers, "going over the ticks again came to ${hash_text(hash)} at tick ${s.world.tick}, and it was ${hash_text(want)}", "report it with both hashes") }
+}
+
+/// What a take would hold, and nothing made of it.
+pub fn Scene.take_plan(mut s: daemon.Scene, ask: daemon.TakeAsk) -> cut.Plan needs { daemon.Stage } fails { cmd.Refusal } { laid_out(mut s, ask)?.0 }
+
+/// Goes back to the first tick for a take. `take_next` is called until it has no more, then `take_ends`; or `take_left`, when something else failed.
+pub fn Scene.take_begins(mut s: daemon.Scene, ask: daemon.TakeAsk, on_chip: u64) -> (cut.Plan, daemon.TakePlace) needs { daemon.Stage } fails { cmd.Refusal } {
+    s.taking.clear()
+    let to = s.world.tick
+    let (plan, i) = laid_out(mut s, ask)?
+    let want = hash_now(mut s)?
+    let scene = s.shown[0].scenes[i].clone()
+    if s.lit.is_empty() { let made = beside<stage.Stage>(mut s) { mut r => stage.Stage.new(r) }; if move made is .Some(x) { s.lit.push(move x) } }
+    if s.lit.is_empty() { fail stopped("the place could not be made ready for a picture") }
+    from_start(mut s, 0)?
+    let stems = stage.Stems.new(s.shown[0].room, plan.began + plan.from_tick + 1, plan.ticks)
+    let last = plan.first
+    for x in plan.shots { last = std.num.max(last, plan.first + x.first + x.pictures + x.after) }
+    let place_mark = s.lit[0].mark()
+    let put: Option<stage.Stage> = if on_chip == s.mark { .None } else { .Some(s.lit[0].clone()) }
+    let place = daemon.TakePlace { mark: s.mark, put: move put, keys: s.shown[0].keys.clone(), draws_out: false, grains: false }
+    s.taking.push(Taking { plan: plan.clone(), ask: TakeAsk { what: ask.what.clone(), ..ask }, rate: ask.rate, scene, pieces: stage.footage_of(s.shown[0].scenes[i]).0, to, want, next: plan.first, last, stems: [move stems], place_mark })
+    (plan, move place)
+}
+
+/// One tick more of a take: the ears hear it, and what was said and started is written down.
+priv fn take_tick(mut s: daemon.Scene, mut k: Taking) -> camera.Look needs { daemon.Stage } fails { cmd.Refusal } {
+    let look = one_more(mut s)?
+    let (tick, first) = (s.world.tick, k.plan.began + k.plan.from_tick)
+    let till = first + k.plan.ticks
+    let _ = beside<()>(mut s) { mut r =>
+        let seen = r.look(look, 1.0, sim.DT)
+        if tick + RINGS > first && tick <= till { k.stems[0].tick(r, seen) }
+        let say = r.say
+        // A line is new when it is another one, or when its time has begun again.
+        if say.left > 0 && (say.line != k.was_line || say.left > k.was_left) && tick > first && tick <= till { k.lines.push(cut.Line { who: say.who.clone(), words: say.line.clone(), tick: tick - 1 - k.plan.began, ticks: say.left }) }
+        k.was_left = say.left
+        k.was_line = say.line.clone()
+    }
+    look
+}
+
+/// The pictures of the next moment of the film: its own, and those of shots that go on after their cut. Nothing when there are no more.
+pub fn Scene.take_next(mut s: daemon.Scene) -> Vec<daemon.TakeSight> needs { daemon.Stage } fails { cmd.Refusal } {
+    let held: Option<Taking> = try s.taking.pop()
+    let .Some(k) = move held else { return [] }
+    let done = try take_next_of(mut s, mut k)
+    s.taking.push(move k)
+    match move done { .Ok(v) => v, .Err(r) => fail r }
+}
+
+priv struct Wanted { of: cut.Of, piece: u64, goes: Option<stage.Asked> }
+
+priv fn take_next_of(mut s: daemon.Scene, mut k: Taking) -> Vec<daemon.TakeSight> needs { daemon.Stage } fails { cmd.Refusal } {
+    if k.next >= k.last { return [] }
+    let n = k.next
+    k.next += 1
+    let base = k.rate.moment(n)
+    let moments: Vec<cut.Moment> = if k.ask.shutter == 0 { [base] } else { [base.later(k.rate, (2 * i + 1) * k.ask.shutter, 2 * k.ask.looks * 360) for i in 0..k.ask.looks] }
+    let wanted: Vec<Wanted> = []
+    for j in 0..k.plan.shots.len() {
+        let x: view cut.Shot = k.plan.shots[j]
+        let (a, b) = (k.plan.first + x.first, k.plan.first + x.first + x.pictures)
+        if n < a || n >= b + x.after { continue }
+        let piece: u64 = 0
+        for q in 0..k.pieces.len() { if k.pieces[q].act == x.act { piece = q } }
+        wanted.push(Wanted { of: if n < b { .Film { picture: n - k.plan.first } } else { .After { shot: j, picture: n - b } }, piece, goes: s.shown[0].goes_on(k.scene, k.pieces[piece]) })
+    }
+    let sights: Vec<Option<daemon.TakeSight>> = [Option<daemon.TakeSight>.None for _ in 0..wanted.len()]
+    // The looks through the shutter go forward in time, and each is made for every picture that wants it before the world goes on.
+    for i in 0..moments.len() {
+        let m = moments[i]
+        // No session reaches further than it does.
+        if k.plan.began + m.tick + 1 > k.to { m = cut.Moment { tick: k.to - k.plan.began - 1, ..m } }
+        let look = look_now(s)
+        while s.world.tick < k.plan.began + m.tick + 1 { look = take_tick(mut s, mut k)? }
+        let kept: Option<stage.Stage> = try s.lit.pop()
+        let .Some(got) = move kept else { fail stopped("the place could not be made ready for a picture") }
+        let lit = got
+        let _ = beside<()>(mut s) { mut r =>
+            for q in 0..wanted.len() {
+                let (of, goes) = (wanted[q].of, wanted[q].goes)
+                let p: view stage.Footage = k.pieces[wanted[q].piece]
+                let (asked, first) = if m.tick < p.to { (stage.Asked.AsRun, p.over == 0 && m.tick == p.from) } else if goes is .Some(g) { (g, false) } else { (stage.Asked.AsRun, false) }
+                // One that cannot go on is seen up to its last moment, and what a longer shutter would see of the next shot is not in it.
+                if m.tick >= p.to && goes is .None { continue }
+                let seen = r.filmed(look, asked, m.tick, m.part(), first)
+                let frames = lit.settled(r, seen, look, m.part())
+                // The second is made of the same moment by the same rule: what the one is made from says the other too.
+                let mark = api.mix_text(k.place_mark, "${frames[0].mark()}")
+                let had = std.mem.replace(mut sights[q], .None)
+                match move had {
+                    .Some(x) => { let y = x; y.looks.push(move frames); y.mark = api.mix_text(y.mark, "$mark"); sights[q] = .Some(move y) },
+                    .None => {
+                        let (e, d) = (seen.pose.eye, seen.pose.look.ahead())
+                        let up = frames[0].camera.up.unit()
+                        // A horizon that leans takes the right hand with it, which a look alone knows nothing of.
+                        let side = gfx.v3(d.x, d.y, d.z).cross(up).unit()
+                        let sharp = frames[0].focus.at
+                        sights[q] = .Some(daemon.TakeSight { of, looks: [move frames], say: if m.tick < p.to { r.say.clone() } else { kit.Say {} }, mark, eye: [e.x, e.y, e.z], ahead: [d.x, d.y, d.z], right: [side.x, side.y, side.z], up: [up.x, up.y, up.z], fov_y: seen.pose.fov_y, sharp_at: sharp })
+                    },
+                }
+            }
+        }
+        s.lit.push(move lit)
+    }
+    let out: Vec<daemon.TakeSight> = []
+    for x in move sights { if x is .Some(y) { out.push(y) } }
+    out
+}
+
+/// The rest of the ticks, and what was heard. The world is where it was, and the same.
+pub fn Scene.take_ends(mut s: daemon.Scene) -> daemon.TakeHeard needs { daemon.Stage } fails { cmd.Refusal } {
+    let held: Option<Taking> = try s.taking.pop()
+    let .Some(got) = move held else { fail stopped("no take was begun") }
+    let k = got
+    while s.world.tick < k.to { let _ = take_tick(mut s, mut k)? }
+    settled_again(mut s, k.want)?
+    let out = daemon.TakeHeard { stems: [], silent: [], samples: 0, early: 0, lines: k.lines.clone(), sounds: [], left_out: 0, hash: hash_text(k.want) }
+    let m = k.rate.moment(k.plan.first)
+    out.early = ((m.ticks() - k.plan.from_tick.to_f64()) * TICK_SAMPLES.to_f64() + 0.5).to_u64()
+    for i in 0..stage.STEMS.len {
+        let clip = k.stems[0].ears[i].clip("${k.plan.scene}, ${stage.STEMS[i].0}")
+        out.samples = clip.frames()
+        let still = true
+        for j in 0..clip.frames() { if clip.l[j] != 0.0 || clip.r[j] != 0.0 { still = false; break } }
+        if still { out.silent.push(stage.STEMS[i].0.clone()) }
+        out.stems.push((stage.STEMS[i].0.clone(), sound.wav_encode(clip, .Pcm24)))
+    }
+    let from = k.plan.began + k.plan.from_tick
+    for b in k.stems[0].ears[0].heard.began {
+        if b.tick <= from || b.tick > from + k.plan.ticks { continue }
+        if out.sounds.len() >= 4000 { out.left_out += 1; continue }
+        out.sounds.push(cut.Sound { what: k.stems[0].ears[0].heard.word(b.what), tick: b.tick - 1 - k.plan.began, at: [b.at.x, b.at.y, b.at.z], gain: b.gain })
+    }
+    // Which of them the scene itself says and starts.
+    for i in 0..k.scene.acts.len() {
+        let at = stage.scene_ticks(k.scene.acts[i].when)
+        match k.scene.acts[i].does {
+            .Tells { line, .. } => for l in mut out.lines { if l.tick == at && l.words == line && l.act is .None { l.act = .Some(i) } },
+            .Plays { noise, at: place, .. } => for x in mut out.sounds { if x.tick == at && x.what == stage.noise_word(noise) && x.at == [place.x, place.y, place.z] && x.act is .None { x.act = .Some(i); break } },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Gives the world back as it was when a take could not be ended.
+pub fn Scene.take_left(mut s: daemon.Scene) needs { daemon.Stage } {
+    let held: Option<Taking> = try s.taking.pop()
+    let .Some(k) = move held else { return }
+    let _ = try { while s.world.tick < k.to { let _ = one_more(mut s)? }; settled_again(mut s, k.want)? }
+}
