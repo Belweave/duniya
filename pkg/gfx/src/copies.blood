@@ -1,0 +1,270 @@
+/// Pictures that somebody brings: made square from any size, and their smaller copies, so that what is far off neither shimmers nor
+/// turns another colour. The pictures of `textures` that are made by rule keep their plain copies (`halved`).
+namespace gfx
+
+/// What a picture's numbers are, for its smaller copies are made by that.
+@derive(Copy, Eq, Show)
+pub enum Copies {
+    /// Four numbers a dot, each by itself.
+    Plain,
+    /// Colour in sRGB bytes: light is averaged, not bytes.
+    Colour,
+    /// The same with holes: what has less alpha than this (0 to 1) is one. As large a part of each copy is there as of the picture
+    /// itself, so a tree far off does not lose its leaves; and no dot takes its colour from a hole.
+    Cut(f32),
+    /// `Material.surface`: the normal's x and y, roughness, metal. Where bumps are smaller than a dot the copy is rougher instead.
+    Surface,
+}
+
+/// Light for each sRGB byte.
+fn light_table() -> Vec<f32> {
+    let t: Vec<f32> = Vec.with_capacity(256)
+    for i in 0u32..256 {
+        let c = i.to_f32() / 255.0
+        t.push(if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) })
+    }
+    t
+}
+/// How fine the way back is: the byte for the root of a light. By the root the dark tones have as many steps as they need.
+const BACK: u64 = 4096
+fn byte_table() -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(BACK)
+    for i in 0..BACK {
+        let r = i.to_f32() / (BACK - 1).to_f32()
+        let l = r * r
+        let c = if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055 }
+        t.push(rounded(c))
+    }
+    t
+}
+fn rounded(x: f32) -> u8 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+fn byte_of(back: [u8], light: f32) -> u8 { back[(core.maths.sqrt(std.f32.clamp(light, 0.0, 1.0)) * (BACK - 1).to_f32() + 0.5).to_u64()] }
+
+/// A number of a picture whose 128 is none, and back.
+pub fn leaning(b: u8) -> f32 { std.f32.max((b.to_f32() - 128.0) / 127.0, -1.0) }
+fn leaned(x: f32) -> u8 { (std.f32.clamp(x, -1.0, 1.0) * 127.0 + 128.5).to_u8() }
+
+/// Four numbers a dot, `wide` by `high`.
+pub struct Dots { pub wide: u32, pub high: u32, pub at: Vec<f32> }
+
+/// Where in `n` dots each of `to` dots looks: the first one, how many, and the part each has. Fewer dots are the mean of all they cover;
+/// more are taken between the two nearest, round the edge, for a picture is taken to go on there.
+struct Looks { first: Vec<u32>, count: Vec<u32>, begin: Vec<u32>, part: Vec<f32> }
+fn looks(n: u32, to: u32, squares: bool) -> Looks {
+    let out = Looks { first: [], count: [], begin: [], part: [] }
+    let k = n.to_f32() / to.to_f32()
+    for i in 0..to {
+        out.begin.push(out.part.len().to_u32())
+        if n == to { out.first.push(i); out.count.push(1); out.part.push(1.0); continue }
+        if squares && n < to { out.first.push((i.to_u64() * n.to_u64() / to.to_u64()).to_u32()); out.count.push(1); out.part.push(1.0); continue }
+        if n < to {
+            let at = (i.to_f32() + 0.5) * k - 0.5
+            let low = std.f32.floor(at)
+            out.first.push(((low.to_i64() + n.to_i64()) % n.to_i64()).to_u32())
+            out.count.push(2)
+            out.part.push(1.0 - (at - low))
+            out.part.push(at - low)
+            continue
+        }
+        let (from, end) = (i.to_f32() * k, (i + 1).to_f32() * k)
+        let low = std.f32.floor(from).to_u32()
+        let high = std.num.min(std.f32.ceil(end - 0.0001).to_u32(), n)
+        out.first.push(low)
+        out.count.push(high - low)
+        for j in low..high { out.part.push((std.f32.min(end, (j + 1).to_f32()) - std.f32.max(from, j.to_f32())) / k) }
+    }
+    out
+}
+
+/// The same picture `to` dots square, whatever its size and shape were. `squares`: its dots are to be seen as squares.
+pub fn Dots.fitted(d: Dots, to: u32, squares: bool = false) -> Dots {
+    fitted(d.wide, d.high, to, squares) { i => [d.at[i * 4], d.at[i * 4 + 1], d.at[i * 4 + 2], d.at[i * 4 + 3]] }
+}
+
+/// The same for a picture that is asked for its dots one by one, by rows: of a large one no more than two rows are ever held as numbers.
+pub fn fitted(wide: u32, high: u32, to: u32, squares: bool, dot: (u64) -> [f32; 4]) -> Dots {
+    let (across, down) = (looks(wide, to, squares), looks(high, to, squares))
+    let n = to.to_u64()
+    // The last two rows of the picture that were looked at, as wide as they come out, and which they are.
+    let rows: [Vec<f32>; 2] = [Vec.filled(n * 4, 0.0f32), Vec.filled(n * 4, 0.0f32)]
+    let (held, next): ([u64; 2], u64) = ([std.u64.MAX; 2], 0)
+    let out: Vec<f32> = Vec.filled(n * n * 4, 0.0f32)
+    for y in 0..n {
+        let (first, begin) = (down.first[y].to_u64(), down.begin[y].to_u64())
+        for j in 0..down.count[y].to_u64() {
+            let row = (first + j) % high.to_u64()
+            let slot: u64 = if held[0] == row { 0 } else if held[1] == row { 1 } else { 2 }
+            if slot == 2 {
+                slot = next
+                next = 1 - next
+                held[slot] = row
+                for x in 0..n {
+                    let sum: [f32; 4] = [0.0; 4]
+                    for i in 0..across.count[x].to_u64() {
+                        let has = dot(row * wide.to_u64() + (across.first[x].to_u64() + i) % wide.to_u64())
+                        let part = across.part[across.begin[x].to_u64() + i]
+                        for c in 0u64..4 { sum[c] += has[c] * part }
+                    }
+                    for c in 0u64..4 { rows[slot][x * 4 + c] = sum[c] }
+                }
+            }
+            let part = down.part[begin + j]
+            for i in 0..n * 4 { out[y * n * 4 + i] += rows[slot][i] * part }
+        }
+    }
+    Dots { wide: to, high: to, at: out }
+}
+
+/// Light for a byte of an sRGB picture, by a table that is made once.
+pub struct Light { priv of: Vec<f32> }
+pub fn Light.new() -> Light { Light { of: light_table() } }
+/// One dot of a colour picture as light; with holes, light times alpha, so that a hole's colour counts for nothing.
+pub fn Light.dot(l: Light, rgba: [u8], i: u64, holes: bool) -> [f32; 4] {
+    let a = rgba[i * 4 + 3].to_f32() / 255.0
+    let k = if holes { a } else { 1.0f32 }
+    [l.of[rgba[i * 4].to_u64()] * k, l.of[rgba[i * 4 + 1].to_u64()] * k, l.of[rgba[i * 4 + 2].to_u64()] * k, a]
+}
+
+/// A whole colour picture as light (`Light.dot`).
+pub fn Dots.of_colour(rgba: [u8], wide: u32, high: u32, holes: bool) -> Dots {
+    let light = Light.new()
+    let at: Vec<f32> = Vec.with_capacity(rgba.len())
+    for i in 0..rgba.len() / 4 { for x in light.dot(rgba, i, holes) { at.push(x) } }
+    Dots { wide, high, at }
+}
+pub fn Dots.colour_bytes(d: Dots, holes: bool) -> Vec<u8> {
+    let back = byte_table()
+    let out: Vec<u8> = Vec.with_capacity(d.at.len())
+    for i in 0..d.at.len() / 4 {
+        let a = d.at[i * 4 + 3]
+        let k = if holes && a > 0.0 { 1.0 / a } else { 1.0f32 }
+        for c in 0u64..3 { out.push(byte_of(back, d.at[i * 4 + c] * k)) }
+        out.push(rounded(a))
+    }
+    out
+}
+
+/// How much rougher a place looks whose bumps are not seen one by one: `long` is the length of the mean of its normals.
+pub fn roughened(rough: f32, long: f32) -> f32 {
+    let spread = std.f32.min(2.0 * (1.0 - long) / std.f32.max(long, 0.05), 1.0)
+    core.maths.sqrt(core.maths.sqrt(std.f32.min(rough * rough * rough * rough + std.f32.max(spread, 0.0), 1.0)))
+}
+
+/// Each two by two dots as one.
+fn halved_dots(d: Dots) -> Dots {
+    let (n, half) = (d.wide.to_u64(), (d.wide / 2).to_u64())
+    let out: Vec<f32> = Vec.with_capacity(half * half * 4)
+    for y in 0..half { for x in 0..half {
+        let at = (y * 2 * n + x * 2) * 4
+        for c in 0u64..4 { out.push((d.at[at + c] + d.at[at + 4 + c] + d.at[at + n * 4 + c] + d.at[at + n * 4 + 4 + c]) * 0.25) }
+    } }
+    Dots { wide: d.wide / 2, high: d.wide / 2, at: out }
+}
+
+/// A picture of `dots` squared and all its smaller copies, the largest first.
+pub fn copies_of(rgba: [u8], dots: u32, how: Copies) -> Vec<Vec<u8>> {
+    match how {
+        .Plain => {
+            let out: Vec<Vec<u8>> = [rgba.to_vec()]
+            for level in 0..levels_of(dots) - 1 { out.push(halved(out[level.to_u64()], dots >> level)) }
+            out
+        }
+        .Colour => {
+            let (out, d): (Vec<Vec<u8>>, Dots) = ([rgba.to_vec()], Dots.of_colour(rgba, dots, dots, false))
+            for _ in 1..levels_of(dots) { d = halved_dots(d); out.push(d.colour_bytes(false)) }
+            out
+        }
+        .Cut(least) => cut_copies(rgba, dots, least),
+        .Surface => surface_copies(rgba, dots),
+    }
+}
+
+/// How often each alpha is met, looked for as the chip does, between the dots and round the edge: four looks a dot.
+fn met(rgba: [u8], dots: u32) -> [u64; 256] {
+    let (counts, n): ([u64; 256], u64) = ([0; 256], dots.to_u64())
+    for y in 0..n { for x in 0..n {
+        let here = rgba[(y * n + x) * 4 + 3].to_u32()
+        for (dx, dy) in [(1u64, 1u64), (n - 1, 1), (1, n - 1), (n - 1, n - 1)] {
+            let (i, j) = ((x + dx) % n, (y + dy) % n)
+            // A quarter of the way to the next dot each way.
+            counts[((here * 9 + (rgba[(y * n + i) * 4 + 3].to_u32() + rgba[(j * n + x) * 4 + 3].to_u32()) * 3 + rgba[(j * n + i) * 4 + 3].to_u32() + 8) / 16).to_u64()] += 1
+        }
+    } }
+    counts
+}
+/// What part of a picture is there.
+fn part_there(rgba: [u8], dots: u32, least: f32) -> f32 {
+    let (counts, n) = (met(rgba, dots), 0u64)
+    for i in std.f32.ceil(least * 255.0).to_u64()..256 { n += counts[i] }
+    n.to_f32() / (dots.to_f32() * dots.to_f32() * 4.0)
+}
+
+fn cut_copies(rgba: [u8], dots: u32, least: f32) -> Vec<Vec<u8>> {
+    let (out, d): (Vec<Vec<u8>>, Dots) = ([rgba.to_vec()], Dots.of_colour(rgba, dots, dots, true))
+    let want = part_there(rgba, dots, least)
+    for _ in 1..levels_of(dots) {
+        d = halved_dots(d)
+        let small = d.colour_bytes(true)
+        // The alpha that as many dots are over as should be there becomes the least that is.
+        let counts = met(small, d.wide)
+        // Of all that could be, the one that leaves nearest to as many.
+        let (over, edge, apart): (u64, u64, u64) = (0, 256, std.u64.MAX)
+        let enough = (want * small.len().to_f32() + 0.5).to_u64()
+        for i in 0u64..255 {
+            let e = 255 - i
+            if counts[e] == 0 { continue }
+            over += counts[e]
+            let d = if over > enough { over - enough } else { enough - over }
+            if enough > 0 && d < apart { apart = d; edge = e }
+        }
+        if edge < 256 {
+            let k = std.f32.ceil(least * 255.0) / edge.to_f32()
+            for i in 0..small.len() / 4 { small[i * 4 + 3] = std.f32.min(small[i * 4 + 3].to_f32() * k + 0.01, 255.0).to_u8() }
+        }
+        out.push(small)
+    }
+    // What a hole is coloured shows at its rim: it has the colour of the next smaller copy, from the smallest up.
+    let level = out.len() - 1
+    while level > 0 {
+        level -= 1
+        let n = (dots >> level.to_u32()).to_u64()
+        for y in 0..n { for x in 0..n {
+            let at = (y * n + x) * 4
+            if out[level][at + 3] == 0 { for c in 0u64..3 { out[level][at + c] = out[level + 1][(y / 2 * (n / 2) + x / 2) * 4 + c] } }
+        } }
+    }
+    out
+}
+
+fn surface_copies(rgba: [u8], dots: u32) -> Vec<Vec<u8>> {
+    // Two lists of four: the normals as arrows, and roughness and metal.
+    let (ways, worn): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(rgba.len()), Vec.with_capacity(rgba.len()))
+    for i in 0..rgba.len() / 4 {
+        let (x, y) = (leaning(rgba[i * 4]), leaning(rgba[i * 4 + 1]))
+        for f in [x, y, core.maths.sqrt(std.f32.max(1.0 - x * x - y * y, 0.0)), 0.0] { ways.push(f) }
+        for f in [rgba[i * 4 + 2].to_f32() / 255.0, rgba[i * 4 + 3].to_f32() / 255.0, 0.0, 0.0] { worn.push(f) }
+    }
+    let (a, b) = (Dots { wide: dots, high: dots, at: ways }, Dots { wide: dots, high: dots, at: worn })
+    let out: Vec<Vec<u8>> = [rgba.to_vec()]
+    for _ in 1..levels_of(dots) {
+        a = halved_dots(a)
+        b = halved_dots(b)
+        out.push(surface_bytes(a, b))
+    }
+    out
+}
+
+/// The bytes of a `Material.surface` picture: `ways` holds normals as arrows, whose means may be shorter than one, `worn` roughness and metal.
+pub fn surface_bytes(ways: Dots, worn: Dots) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ways.at.len())
+    for i in 0..ways.at.len() / 4 {
+        let n = v3(ways.at[i * 4], ways.at[i * 4 + 1], ways.at[i * 4 + 2])
+        let long = n.length()
+        let k = if long > 0.0001 { 1.0 / long } else { 0.0f32 }
+        out.push(leaned(n.x * k))
+        out.push(leaned(n.y * k))
+        out.push(rounded(roughened(worn.at[i * 4], std.f32.min(long, 1.0))))
+        out.push(rounded(worn.at[i * 4 + 1]))
+    }
+    out
+}

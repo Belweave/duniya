@@ -5,7 +5,7 @@ description: Set up and drive Duniya, a game engine written in Blood that agents
 
 # Duniya
 
-A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** one command makes a small game of your own, lit, walkable and heard, and you go on from there. There is no finished game, no way to bring a model into a level, no other people in one. The lit picture, the window and the app want a Mac with Apple silicon.
+A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** one command makes a small game of your own, lit, walkable and heard, and you go on from there. There is no finished game. The lit picture, the window and the app want a Mac with Apple silicon.
 
 ## Set up
 
@@ -31,6 +31,10 @@ cd ../my-game
 flickers, a door that opens when somebody steps before it, a line of words, a sound, a picture looked at and an app). It is short, and a test of the engine
 runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./duniya look`. Nothing of the engine is built for it, so it takes a second or two.
 
+**`MORE.md` beside it has the rest as pieces of code to put in:** other people who find their way, one who hunts by sight and sound, questions to the world, water that rises
+and drains, lamps that turn, are carried or are sent about, a scene with no cut, sounds from WAV files. `step` and `look` say of each person where they are and what they do;
+`step 60 --torch`, `--skip`, `--soft` press F, Enter and Q.
+
 **To make it rich, read that folder's `RECIPES.md`** ([references/recipes.md](references/recipes.md) here): a lit sign and its puddle, lanterns that sway, steam,
 an awning, a tube of light, fire, a power cut, a picture and a shape of your own. A new yard and a street at night are the same words.
 
@@ -41,6 +45,16 @@ an awning, a tube of light, fire, a power cut, a picture and a shape of your own
 - **`TOO MUCH`** in a look: the place asks for more than a frame can bear. It says what of, and what to do.
 - `./duniya page` makes a folder that any web server can show: the game in a browser with WebGPU, tried in one before it says so. Publishing it is the person's to decide.
 - `play` opens a window with sound on somebody's screen: only when they ask for it. `play --unseen FILE` is the same loop with neither.
+
+**A model of one's own** is one line in `level.blood`, with the file in the game's folder:
+
+```blood
+        kit.model("props/barrel.glb", kit.at(2.0, 0.0, 1.0)).named("barrel").loose(25.0)
+```
+
+Then `./duniya swap`, and `./duniya look --cut barrel`. `./duniya show barrel` says how large it is, what one bumps into and why, and what of the file is not shown. A figure with clips
+moves on the spot with `.plays("idle")`. What comes well out of a model maker: one binary `.glb`, metres, y up, front along +z, named by what it is, 200 to 20,000
+triangles, one or two materials, pictures of 1024 dots, no Draco or meshopt. `./duniya guide models` has the rest. Ask whose a model is before it goes into anything others get.
 
 Start your agent's client in the new folder and it finds the MCP server there by itself (`.mcp.json`).
 

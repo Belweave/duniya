@@ -1,0 +1,105 @@
+/// What a game can ask the world: what is first between here and there, who can be seen from where, what the torch shines on, how deep somebody stands in
+/// water. All of it can be asked in `happens` and in `after`.
+namespace kit
+
+/// What a ray met. `what` is the name of the level's piece, empty for one with no name and for a thing the game made.
+@derive(Eq, Show) pub struct Met { at: V3, far: f32, what: str, body: u64, normal: V3 }
+
+/// The first thing on the straight way from one place to another: a wall, a crate, a gate. People are not things and are not met. `.None`: nothing is between.
+pub fn between(l: Level, from: V3, to: V3) -> Option<Met> needs { api.World } {
+    let way = to.sub(from)
+    let h = api.World.ray(from.raw(), way.raw(), api.Asking {})
+    if !h.known { return .None }
+    let what = if piece_of(l, h.body) is .Some(i) { l.pieces[i].name.clone() } else { "" }
+    .Some(Met { at: from_raw(h.point), far: way.length() * h.part, what, body: h.body, normal: from_raw(h.normal) })
+}
+/// Whether nothing is between two places. It asks for no memory.
+pub fn is_clear(from: V3, to: V3) -> bool needs { api.World } { !api.World.ray(from.raw(), to.sub(from).raw(), api.Asking {}).known }
+
+/// Whether a place lies in a cone: from `from`, towards `towards` (its length does not count), `wide` degrees from edge to edge, `far` metres long.
+pub fn in_cone(from: V3, towards: V3, wide: f32, far: f32, place: V3) -> bool {
+    let (d, long) = (place.sub(from), towards.length())
+    let away = d.length()
+    if !(away <= far) || !(long > 0.0) { return false }
+    away < 0.001 || (d.x * towards.x + d.y * towards.y + d.z * towards.z) / (away * long) >= std.f32.cos(std.f32.min(0.5 * wide, 180.0) * TO_RADIANS)
+}
+/// The same, and nothing between.
+pub fn is_seen(from: V3, towards: V3, wide: f32, far: f32, place: V3) -> bool needs { api.World } { in_cone(from, towards, wide, far, place) && is_clear(from, place) }
+
+// ---- the torch -----------------------------------------------------------------------------
+
+/// Whether the player's torch is on: F, or a click of the right stick, and `kit.walk` keeps it in `Me`. It is the torch that is drawn.
+pub fn torch_on(me: Me) -> bool { me.torch is .Some(_) }
+/// Takes it out of the hand, or puts it there lit. Then say so in the picture too, in every tick: `g.say.torch(kit.torch_on(g.me))`.
+pub fn set_torch(mut me: Me, on: bool) { me.torch = if on { .Some(true) } else { .None } }
+
+/// How far the torch reaches and how wide it is, in metres and degrees: as it is drawn.
+pub const TORCH_FAR: f32 = 18.0
+pub const TORCH_WIDE: f32 = 58.0
+
+/// Where the light of the torch comes from and which way it goes: from before the chest, to where the player looks, but no further round than an arm goes.
+pub fn torch_beam() -> (V3, V3) needs { api.World } {
+    let (c, me) = (api.World.controls(), api.World.walker(0))
+    let round = std.f32.clamp(wrapped((if c.known { c.yaw } else { me.facing }) - me.facing), -1.2, 1.2)
+    let (yaw, level) = (me.facing + round, std.f32.cos(c.pitch))
+    (at(me.at.x, me.at.y + 0.36, me.at.z), at(level * std.f32.sin(yaw), std.f32.sin(c.pitch), level * std.f32.cos(yaw)))
+}
+/// Whether the torch is on and its light falls on a place, with nothing between.
+pub fn torch_shines_at(me: Me, place: V3) -> bool needs { api.World } {
+    if !torch_on(me) { return false }
+    let (from, towards) = torch_beam()
+    is_seen(from, towards, TORCH_WIDE, TORCH_FAR, place)
+}
+/// The same for a named piece: its own body does not stand in its light.
+pub fn torch_shines_on(me: Me, l: Level, name: str) -> bool needs { api.World } {
+    if !torch_on(me) { return false }
+    let b = body(l, name)
+    let r = api.World.position(b)
+    if !r.known { return false }
+    let (from, towards) = torch_beam()
+    let place = from_raw(r.v)
+    in_cone(from, towards, TORCH_WIDE, TORCH_FAR, place) && !api.World.ray(from.raw(), place.sub(from).raw(), api.Asking { but: b }).known
+}
+
+// ---- water ---------------------------------------------------------------------------------
+
+fn pool_at(l: Level, name: str) -> Option<u32> {
+    for i in 0..l.pools.len() { if l.pools[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+/// Sends the face of a pool to a height, in so many seconds, slowly at both ends. Say it once, when it is to begin. What is loose floats up with it. False for a name
+/// the level does not have. A pool goes no higher than its `most`, which the level says.
+pub fn fills(l: Level, pool: str, to: f32, seconds: f32) -> bool needs { api.World } {
+    let .Some(i) = pool_at(l, pool) else { return false }
+    api.World.move_level(i, to, std.f32.max(seconds * 60.0, 1.0).to_u64(), true)
+}
+/// Where the face of a pool is now, as a height of the world.
+pub fn water_level(l: Level, pool: str) -> f32 needs { api.World } { if pool_at(l, pool) is .Some(i) { api.World.water(i).level } else { 0.0 } }
+/// Whether it is still on its way.
+pub fn water_moves(l: Level, pool: str) -> bool needs { api.World } { if pool_at(l, pool) is .Some(i) { api.World.water(i).moving } else { false } }
+/// How many metres of water are over somebody's feet: `"player"` or a name. 0 is dry.
+pub fn depth_of(l: Level, who: str) -> f32 needs { api.World } { api.World.walker(walker(l, who)).water }
+
+/// Whether somebody stepped into water in this tick, or out of it. Ask in `after`.
+@derive(Copy, Eq, Show) pub enum Wet { Same, In, Out }
+pub fn stepped_in_water(l: Level, who: str) -> Wet needs { api.World } {
+    let n = walker(l, who)
+    for i in 0..api.World.events() {
+        let e = api.World.event(i)
+        if e.kind != api.CHANGED_DEPTH || e.walker != n { continue }
+        if e.was == 0 && e.now > 0 { return .In }
+        if e.now == 0 && e.was > 0 { return .Out }
+    }
+    .Same
+}
+/// The named piece that somebody stands on, or an empty text: a crate that floats, a lift.
+pub fn stands_on(l: Level, who: str) -> str needs { api.World } {
+    let w = api.World.walker(walker(l, who))
+    if w.ground == api.NO_BODY { return "" }
+    if piece_of(l, w.ground) is .Some(i) { l.pieces[i].name.clone() } else { "" }
+}
+/// Where a named piece is now, or where the level put it when it cannot move; very far for a name the level does not have.
+pub fn piece_now(l: Level, name: str) -> V3 needs { api.World } {
+    let r = api.World.position(body(l, name))
+    if r.known { from_raw(r.v) } else { at(100000.0, 0.0, 0.0) }
+}

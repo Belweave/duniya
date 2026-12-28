@@ -27,10 +27,7 @@ pub struct Moving {
     diary: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Whether that and the hashes are kept: they grow with every tick.
     keeps: bool = true
-    priv facing: f32 = 0.0
-    priv runs: bool = false
-    /// Ticks in which something kept the walker from going as fast as it wants.
-    priv held: u64 = 0
+    priv legs: Legs = Legs {}
     priv image: str = ""
     priv upper: anim.Upper = anim.Upper {}
 }
@@ -44,9 +41,33 @@ pub const RUN_TURNS: u32 = 8
 
 fn a3(p: phys.Vec3) -> anim.V3 { anim.V3.new(p.x, p.y, p.z) }
 
+/// What is kept of a walker from tick to tick to tell its figure what it does.
+@derive(Copy) struct Legs {
+    facing: f32 = 0.0
+    runs: bool = false
+    /// Ticks in which something kept it from going as fast as it wants.
+    held: u64 = 0
+}
+
+/// What the figure of the walker at `who` is asked for after a tick. `brisk`: faster than this is a run.
+fn Legs.asks(mut l: Legs, w: sim.World, who: u64, turn: f32, brisk: f32, landed: f32) -> anim.Asked {
+    let me = w.walkers[who]
+    // Runs are for one who wants to go faster than `brisk`, and until that one stands or walks again: a stop from a run is one.
+    let speed = core.maths.sqrt(me.mover.vel.x * me.mover.vel.x + me.mover.vel.z * me.mover.vel.z)
+    if me.wish_speed > brisk { l.runs = true } else if speed < 0.4 || (me.wish_speed > 0.0 && speed < brisk) { l.runs = false }
+    // One who has pushed at a wall for longer than a start takes is told that it goes no faster than it does: it stands there.
+    let gets = me.mover.vel.x * me.wish.x + me.mover.vel.z * me.wish.z
+    l.held = if me.wish_speed > 0.5 && gets < 0.4 * me.wish_speed { l.held + 1 } else { 0 }
+    let asked = told(w, who, anim.angle_between(me.facing, l.facing), turn, landed, if l.runs { EVERYDAY | RUNS } else { EVERYDAY })
+    asked.about = if l.runs { RUN_TURNS } else { WALK_TURNS }
+    if l.held > PUSHES { asked.drive.velocity = asked.model.velocity }
+    l.facing = me.facing
+    asked
+}
+
 /// What the figure is told of the walker as the last tick left it.
-fn told(w: sim.World, turned: f32, turn: f32, landed: f32, tags: u32) -> anim.Asked {
-    let me = w.walkers[0]
+fn told(w: sim.World, who: u64, turned: f32, turn: f32, landed: f32, tags: u32) -> anim.Asked {
+    let me = w.walkers[who]
     let m = me.mover
     let wet = me.def.depths.at(me.depth_state)
     let wish = a3(me.wish).scale(me.wish_speed * wet.speed)
@@ -121,18 +142,20 @@ pub fn figure_for(w: sim.World, clips: [u8]) -> Moving fails { NoPlace } {
 fn Moving.of(w: sim.World, move s: anim.Skeleton, move library: anim.Library) -> Moving {
     let matrix = anim.Matrix.build(library)
     let t = anim.Tuning {}
-    let figure = anim.Figure.new(library, matrix, s, t, told(w, 0.0, 11.0, 0.0, EVERYDAY))
-    Moving { before: Shown.of(figure), now: Shown.of(figure), skeleton: move s, library: move library, matrix: move matrix, tuning: t, figure: move figure, pieces: pieces(), facing: w.walkers[0].facing }
+    let figure = anim.Figure.new(library, matrix, s, t, told(w, 0, 0.0, 11.0, 0.0, EVERYDAY))
+    Moving { before: Shown.of(figure), now: Shown.of(figure), skeleton: move s, library: move library, matrix: move matrix, tuning: t, figure: move figure, pieces: pieces(), legs: Legs { facing: w.walkers[0].facing } }
 }
 
-/// It stands where the walker is, as if it had always stood there: after the world was put to another tick.
-pub fn Moving.settle(mut m: Moving, w: sim.World) {
-    m.figure = anim.Figure.new(m.library, m.matrix, m.skeleton, m.tuning, told(w, 0.0, m.turn, 0.0, EVERYDAY))
+/// It stands where the walker is, as if it had always stood there: after the walker was put elsewhere.
+fn Moving.stand(mut m: Moving, w: sim.World) {
+    m.figure = anim.Figure.new(m.library, m.matrix, m.skeleton, m.tuning, told(w, 0, 0.0, m.turn, 0.0, EVERYDAY))
     m.before = Shown.of(m.figure)
     m.now = Shown.of(m.figure)
-    m.facing = w.walkers[0].facing
-    m.runs = false
-    m.held = 0
+    m.legs = Legs { facing: w.walkers[0].facing }
+}
+/// The same after the world was put to another tick: what was kept of the ticks before is forgotten too.
+pub fn Moving.settle(mut m: Moving, w: sim.World) {
+    m.stand(w)
     m.hashes.clear()
     m.diary.clear()
 }
@@ -141,20 +164,9 @@ fn Shown.of(f: anim.Figure) -> Shown { Shown { places: f.places.clone(), turns: 
 
 /// After each tick of the world.
 pub fn Moving.tick(mut m: Moving, w: sim.World, landed: f32) {
-    let facing = w.walkers[0].facing
-    // Runs are for one who wants to go faster than `brisk`, and until that one stands or walks again: a stop from a run is one.
-    let me = w.walkers[0]
-    let speed = core.maths.sqrt(me.mover.vel.x * me.mover.vel.x + me.mover.vel.z * me.mover.vel.z)
-    if me.wish_speed > m.brisk { m.runs = true } else if speed < 0.4 || (me.wish_speed > 0.0 && speed < m.brisk) { m.runs = false }
-    // One who has pushed at a wall for longer than a start takes is told that it goes no faster than it does: it stands there.
-    let gets = me.mover.vel.x * me.wish.x + me.mover.vel.z * me.wish.z
-    m.held = if me.wish_speed > 0.5 && gets < 0.4 * me.wish_speed { m.held + 1 } else { 0 }
-    let asked = told(w, anim.angle_between(facing, m.facing), m.turn, landed, if m.runs { EVERYDAY | RUNS } else { EVERYDAY })
-    asked.about = if m.runs { RUN_TURNS } else { WALK_TURNS }
-    if m.held > PUSHES { asked.drive.velocity = asked.model.velocity }
+    let asked = m.legs.asks(w, 0, m.turn, m.brisk, landed)
     asked.upper = m.upper
     asked.room = room(w.physics, asked.model.at, m.figure.root)
-    m.facing = facing
     m.figure.tick(m.library, m.matrix, m.skeleton, m.tuning, asked) { at, reach => under(w.physics, at, reach) }
     m.before = std.mem.replace(mut m.now, Shown.of(m.figure))
     if !m.keeps { return }

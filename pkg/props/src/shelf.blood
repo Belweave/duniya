@@ -1,0 +1,340 @@
+/// The models of a level. A line of the level puts one into the world; a file that many lines name is read, and kept, once. All of it
+/// is done while the level is made: a tick has no `Files` to ask, so it cannot read one.
+namespace props
+
+/// Where a level's files are read from. A program's `main` says: a folder, or what a finished app carries.
+pub service Files {
+    /// A file, whole. `next` says what to do when it cannot be had.
+    fn read(name: str) -> Vec<u8> fails { NoFile };
+    /// A number that is another when the file was written again; it costs far less than reading it. 0 for one that is not there.
+    fn stamp(name: str) -> u64;
+}
+@derive(Eq, Show) pub struct NoFile { pub why: str, pub next: str }
+
+/// Files of a folder. A name that begins with `/` is a file anywhere.
+pub layer Files.Folder(root: str): Files needs { std.sys.Fs } {
+    fn stamp(name: str) -> u64 { stamp_at(place_in(root, name)) }
+    fn read(name: str) -> Vec<u8> fails { NoFile } {
+        let at = place_in(root, name)
+        try { std.sys.Fs.read(at)? } catch { std.sys.IoError { kind, .. } => fail NoFile { why: "it cannot be read ($kind): $at", next: "put the file there, or name the one that is meant" } }
+    }
+}
+fn place_in(root: str, name: str) -> str { if name.starts_with("/") { name.clone() } else { std.path.join(root, name) } }
+fn stamp_at(path: str) -> u64 needs { std.sys.Fs } {
+    let got: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match got { .Some(x) => std.hash.xxh64(std.bytes.of_str("${x.len} ${x.modified} ${x.inode}").view_of(), 0) | 1, .None => 0 }
+}
+/// Files that are in the hand already: for tests.
+pub layer Files.Held(files: Vec<(str, Vec<u8>)>): Files {
+    fn stamp(name: str) -> u64 { for (n, b) in files { if n == name { return std.hash.xxh64(b.view_of(), 0) | 1 } }; 0 }
+    fn read(name: str) -> Vec<u8> fails { NoFile } {
+        for (n, b) in files { if n == name { return b.clone() } }
+        fail NoFile { why: "it is not there", next: "name one that is" }
+    }
+}
+
+/// What a level may take. One that wants more is refused with the number.
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    /// While one file is read (`glb.Limits`).
+    pub reading: u64 = 1_073_741_824
+    /// Triangles that a file draws, and all files of the level together, each counted once.
+    pub triangles: u64 = 200_000
+    pub all_triangles: u64 = 600_000
+    /// Bytes of all pictures on the chip, with their smaller copies.
+    pub pictures: u64 = 268_435_456
+    pub dots: Dots = Dots {}
+    /// Things that stand in the level, and materials of one file.
+    pub things: u64 = 512
+    pub materials: u64 = 32
+}
+
+/// A level that cannot be made: which file, what is wrong, and what to do.
+@derive(Eq, Show)
+pub struct Refused { pub file: str, pub code: str, pub what: str, pub next: str }
+pub fn Refused.text(r: Refused) -> str { "REFUSED ${r.code}: ${r.file}: ${r.what}\n  next: ${r.next}" }
+
+/// How a model stands in the level.
+@derive(Eq, Show)
+pub struct Put {
+    /// The place on the ground that the middle of its foot stands on.
+    pub at: phys.Vec3
+    pub turned: phys.Quat = phys.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    /// It can be pushed and falls; else it never moves.
+    pub loose: bool = false
+    pub shape: Shape = Shape.ByRule
+    /// Kilograms a cubic metre of its shape: 150 is a wooden thing that is mostly air, as a crate or a barrel is; a full barrel has 900, stone 2500.
+    /// Its mass is this times its size.
+    pub density: f32 = 150.0
+    /// Its weight in kilograms, in place of `density`. 0: it is worked out.
+    pub mass: f32 = 0.0
+    /// It goes where a game sends it, and pushes what is in its way. Its shape is then one for what moves.
+    pub goes: bool = false
+    /// It is only seen: nobody meets it.
+    pub air: bool = false
+    pub friction: f32 = 0.6
+    /// The world says what it meets (`phys.Material.tells`), so that a knock can be heard.
+    pub tells: bool = false
+    /// For a file whose unit is not the metre.
+    pub scale: f32 = 1.0
+    /// `at` is where the file's own origin goes, and not its foot.
+    pub by_origin: bool = false
+    /// It is as large as it is meant to be, whatever its name says.
+    pub any_size: bool = false
+    /// The clip it plays from the start, by its name or a part of it; `first` is the first. Empty: it stands at rest.
+    pub clip: str = ""
+}
+
+/// A file of the level, read once.
+pub struct Kept {
+    pub name: str
+    /// `b3:` and 32 letters of the BLAKE3 hash of its bytes.
+    pub hash: str
+    pub look: Look
+    pub judged: glb.Judged
+    /// What the reader left behind.
+    pub warnings: Vec<glb.Warning>
+    pub triangles: u64
+    priv bulk: Bulk
+    priv forms: Vec<(Shape, bool, f32, u64)> = []
+}
+
+/// One thing that stands in the level.
+pub struct Standing {
+    pub body: phys.Body
+    /// Which of `Shelf.files` it is.
+    pub file: u64
+    pub scale: f32
+    pub loose: bool
+    /// Its shape in the world, and why it is that.
+    pub form: str
+    /// Kilograms; 0 for what never moves.
+    pub mass: f32
+    /// Its place among the forms, or none for what is only seen.
+    priv shaped: Option<u64>
+    /// What it plays, if it is a figure. Only drawn: `Shelf.play` changes it, and no tick reads it.
+    pub playing: Option<Playing> = .None
+}
+
+pub struct Shelf {
+    pub budget: Budget = Budget {}
+    pub files: Vec<Kept> = []
+    pub things: Vec<Standing> = []
+    /// Each form that is in use, once.
+    priv forms: Vec<Form> = []
+    /// The names files were asked for by, for one name is not read twice.
+    priv asked: Vec<(str, u64)> = []
+}
+
+pub fn Shelf.new(budget: Budget = Budget {}) -> Shelf { Shelf { budget } }
+
+fn file_hash(bytes: [u8]) -> str { let all = std.hash.blake3(bytes); "b3:${std.enc.hex_str_in(all[0..16], .Lower)}" }
+fn last_name(file: str) -> str { let w = [x.clone() for x in file.split("/")]; w[w.len() - 1].clone() }
+
+/// THE LINE OF A LEVEL: this file, here, turned so, standing for good or loose, with this shape. Gives its body.
+pub fn Shelf.put(mut s: Shelf, mut w: phys.World, file: str, how: Put) -> phys.Body needs { Files } fails { Refused } {
+    let _ = s.file(file)?
+    s.stand(mut w, file, how)?
+}
+
+/// The same for a file that is on the shelf already (`take`). Nothing is read.
+pub fn Shelf.stand(mut s: Shelf, mut w: phys.World, file: str, how: Put) -> phys.Body fails { Refused } {
+    if s.things.len() >= s.budget.things { fail refused(file, "over_budget", "it would be thing ${s.things.len() + 1} of a level that may have ${s.budget.things}", "put fewer things there, or raise Budget.things") }
+    if !(how.scale > 0.0001 && how.scale < 10000.0) { fail refused(file, "bad_line", "a scale of ${how.scale}", "scale is a number over 0; 0.01 makes metres of centimetres") }
+    if !(how.density > 0.0 && how.density < 100000.0) { fail refused(file, "bad_line", "a density of ${how.density} kg a cubic metre", "wood has about 600, water 1000, iron 7800") }
+    let k = s.known(file) ?? fail refused(file, "no_file", "nobody has read it", "take it from its folder first")
+    let name = last_name(file)
+    if s.files[k].judged.scale != 1.0 && how.scale == 1.0 && !how.any_size {
+        fail refused(file, "wrong_size", s.files[k].judged.faults[0].text, "say scale=${short(s.files[k].judged.scale)} in its line, or size=any if it is meant to be so large")
+    }
+    let playing = s.clip_of(k, how.clip, file)?
+    let form = s.form(k, how, file)?
+    let origin = if how.by_origin { how.at.add(turn(how.turned, p3(s.files[k].look.foot).scale(how.scale))) } else { how.at }
+    let volume = s.forms[form].volume
+    let density = if how.mass > 0.0 && volume > 0.0 { how.mass / volume } else { how.density }
+    let made: Result<(phys.Body, f32), phys.Refusal> = try {
+        let body = w.add_body(phys.BodyDef { kind: if how.loose { .Dynamic } else if how.goes { .Kinematic } else { .Fixed }, position: origin, rotation: how.turned, name })?
+        if !how.air { s.forms[form].onto(mut w, body, phys.Material { density, friction: how.friction, tells: how.tells })? }
+        (body, w.mass(body)?)
+    }
+    match made {
+        .Ok((body, mass)) => {
+            s.things.push(Standing { body, file: k, scale: how.scale, loose: how.loose, form: if how.air { "nothing: it is only seen" } else { s.forms[form].why.clone() }, mass, shaped: if how.air { .None } else { .Some(form) }, playing })
+            body
+        }
+        .Err(e) => fail refused(file, "no_shape", "the world does not take it: $e", "its place must be numbers and its turn a unit quaternion; if both are, ask for shape=box"),
+    }
+}
+fn refused(file: str, code: str, what: str, next: str) -> Refused { Refused { file: file.clone(), code: code.clone(), what: what.clone(), next: next.clone() } }
+fn short(x: f32) -> str { let t = "${(x * 100000.0).round() / 100000.0}"; t }
+fn turn(q: phys.Quat, v: phys.Vec3) -> phys.Vec3 { p3(gfx.Quat { x: q.x, y: q.y, z: q.z, w: q.w }.turn(gfx.v3(v.x, v.y, v.z))) }
+
+/// What one of `things` is to who bumps into it, about its body's own place; none if it is only seen.
+pub fn Shelf.form_of(s: Shelf, thing: u64) -> Option<Form> { if s.things[thing].shaped is .Some(k) { .Some(s.forms[k].clone()) } else { .None } }
+
+/// How large a file's model is, as a line has it, before it is put anywhere.
+pub fn Shelf.size_of(mut s: Shelf, file: str, how: Put) -> phys.Vec3 needs { Files } fails { Refused } { let k = s.file(file)?; p3(s.files[k].look.size).scale(how.scale) }
+
+/// Whether a file's model has clips to move by.
+pub fn Shelf.has_clips(mut s: Shelf, file: str) -> bool needs { Files } fails { Refused } { let k = s.file(file)?; s.files[k].look.motion is .Some(_) }
+
+fn Shelf.known(s: Shelf, file: str) -> Option<u64> {
+    for (n, k) in s.asked { if n == file { return .Some(k) } }
+    .None
+}
+
+/// The place of a file in `files`; it is read if nobody has asked for it yet.
+fn Shelf.file(mut s: Shelf, file: str) -> u64 needs { Files } fails { Refused } {
+    if s.known(file) is .Some(k) { return k }
+    let bytes = try { Files.read(file)? } catch { NoFile { why, next } => fail refused(file, "no_file", why, next) }
+    s.take(file, bytes)?
+}
+
+/// Puts a file on the shelf whose bytes are in the hand. Gives its place in `files`.
+pub fn Shelf.take(mut s: Shelf, file: str, bytes: [u8]) -> u64 fails { Refused } {
+    if s.known(file) is .Some(k) { return k }
+    let hash = file_hash(bytes)
+    // The same bytes under another name are the same model.
+    for k in 0..s.files.len() { if s.files[k].hash == hash { s.asked.push((file.clone(), k)); return k } }
+    s.files.push(taken(file, bytes, hash, s.budget)?)
+    let k = s.files.len() - 1
+    let fault = s.over()
+    if fault is .Some((what, next)) { s.files.truncate(s.files.len() - 1); fail refused(file, "over_budget", what, next) }
+    s.asked.push((file.clone(), k))
+    k
+}
+
+/// One file read, judged and made ready.
+fn taken(file: str, bytes: [u8], hash: str, budget: Budget) -> Kept fails { Refused } {
+    let b = try { glb.read(bytes, glb.Limits { max_bytes: budget.reading })? } catch { e => fail refused(file, e.code, "${e.what} (at ${if e.at.is_empty() { "the file" } else { e.at.clone() }})", e.next) }
+    let m = b.model
+    // Before anything is made of it: a small file can show one mesh a million times.
+    let triangles = m.standing()
+    if triangles == 0 { fail refused(file, "empty", "there is nothing to be seen in it", "export the meshes with it") }
+    if triangles > budget.triangles { fail refused(file, "over_budget", "$triangles triangles, where one file may have ${budget.triangles}", "make a simpler model of it, or raise Budget.triangles") }
+    if m.materials.len() > budget.materials { fail refused(file, "over_budget", "${m.materials.len()} materials, where one file may have ${budget.materials}: each is a draw of its own", "join materials in the program that made it, or raise Budget.materials") }
+    let judged = glb.judge(m, last_name(file))
+    let rest = m.at_rest()
+    let look = Look.of(m, rest, budget.dots)
+    if !(look.size.length() > 0.0001) { fail refused(file, "empty", "all of it lies in one point", "export it again") }
+    let bulk = Bulk.of(m, rest, look.foot)
+    Kept { name: last_name(file), hash: hash.clone(), look, judged, warnings: b.warnings, triangles, bulk }
+}
+
+/// What all files together have too much of, if anything.
+fn Shelf.over(s: Shelf) -> Option<(str, str)> {
+    let all: u64 = 0
+    for f in s.files { all += f.triangles }
+    if all > s.budget.all_triangles { return .Some(("with it the level's files have $all triangles, where ${s.budget.all_triangles} are the most", "make simpler models, or raise Budget.all_triangles")) }
+    let bytes = s.picture_bytes()
+    if bytes > s.budget.pictures { return .Some(("with it the level's pictures take ${bytes / 1_048_576} MB of the chip, where ${s.budget.pictures / 1_048_576} are the most", "use fewer or smaller pictures, or ask for smaller ones with Budget.dots, or raise Budget.pictures")) }
+    .None
+}
+
+/// How many pictures of each size the files bring, and what they take on the chip.
+pub fn Shelf.images(s: Shelf) -> gfx.Images {
+    let n = gfx.Images {}
+    for f in s.files { for p in f.look.pictures { if p.large { n.large += 1 } else { n.small += 1 } } }
+    n
+}
+pub fn Shelf.picture_bytes(s: Shelf) -> u64 {
+    let n = s.images()
+    gfx.Sizes { images: n.small, image_dots: s.budget.dots.small, large: n.large, large_dots: s.budget.dots.large }.picture_bytes()
+}
+
+/// The form of a file for a line, made once for each way it is asked for.
+fn Shelf.form(mut s: Shelf, k: u64, how: Put, file: str) -> u64 fails { Refused } {
+    let loose = how.loose || how.goes
+    for (shape, moves, scale, at) in s.files[k].forms { if shape == how.shape && moves == loose && scale == how.scale { return at } }
+    let form = try { Form.chosen(s.files[k].bulk, how.shape, loose, how.scale)? } catch { Unfit { why, next } => fail refused(file, "no_shape", why, next) }
+    s.forms.push(move form)
+    let at = s.forms.len() - 1
+    s.files[k].forms.push((how.shape, loose, how.scale, at))
+    at
+}
+
+/// What a line's `clip` starts, or a refusal that lists the clips there are.
+fn Shelf.clip_of(s: Shelf, k: u64, name: str, file: str) -> Option<Playing> fails { Refused } {
+    if name.is_empty() { return .None }
+    let .Some(m) = s.files[k].look.motion else { fail refused(file, "no_clip", "it has no clips", "leave clip= away, or export the animation with it") }
+    let .Some(clip) = m.clip(name) else { fail refused(file, "no_clip", "no clip of it is called '$name'", "it has: ${std.text.join([c.0.clone() for c in m.clips()], ", ")}") }
+    .Some(Playing { clip })
+}
+/// Has the thing `i` play another clip from the tick `now` on, going over to it in `over` ticks. False if it has none of that name.
+pub fn Shelf.play(mut s: Shelf, i: u64, name: str, now: f32, over: f32 = 12.0) -> bool {
+    let .Some(m) = s.files[s.things[i].file].look.motion else { return false }
+    let .Some(clip) = m.clip(name) else { return false }
+    s.things[i].playing = .Some(if s.things[i].playing is .Some(p) { p.into(clip, now, over) } else { Playing { clip, since: now } })
+    true
+}
+
+/// The number that names a level with its models: `room` is what names it without them. A tape made with other models has another. With no model it is `room`.
+pub fn Shelf.mark(s: Shelf, room: u64) -> u64 {
+    if s.things.is_empty() { return room }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(room)
+    for t in s.things { b.push_str(s.files[t.file].hash) }
+    std.hash.xxh64(b.view_of(), 0)
+}
+
+/// A thing in words: what it is, how large, what it is to bump into, what it weighs, what is not shown.
+pub fn Shelf.line(s: Shelf, i: u64) -> str {
+    let t = s.things[i].clone()
+    let d = s.files[t.file].look.size.scale(t.scale)
+    let weighs = if t.loose { "loose, ${tenth(t.mass)} kg" } else { "it stands for good" }
+    "${s.files[t.file].name}: ${tenth(d.x)} x ${tenth(d.y)} x ${tenth(d.z)} m; to bump into it is ${t.form}; $weighs${s.plays(i)}"
+}
+fn Shelf.plays(s: Shelf, i: u64) -> str {
+    let .Some(m) = s.files[s.things[i].file].look.motion else { return "" }
+    let names = m.clips()
+    if s.things[i].playing is .Some(p) { return "; it plays ${names[p.clip.to_u64()].0}, of ${names.len()} clips" }
+    "; it stands at rest, and has clips: ${std.text.join([c.0.clone() for c in names], ", ")}"
+}
+fn tenth(x: f32) -> str { "${(x * 100.0).round() / 100.0}" }
+
+/// What is to be known of a file, once: its faults, what the reader left behind and what the frame does not show.
+pub fn Kept.notes(f: Kept) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in f.judged.faults { out.push("FAULT ${x.text}") }
+    for w in f.warnings { out.push("${w.at}: ${w.what}") }
+    for t in f.bulk.said { out.push(t.clone()) }
+    if f.look.changed.len() > 0 { out.push("changed: ${std.text.join(f.look.changed, "; ")}") }
+    if f.look.said.len() > 0 { out.push("not shown: ${std.text.join(f.look.said, "; ")}") }
+    out
+}
+
+/// A line of a level as text: `FILE at=X,Y,Z [turned=RADIANS] [loose] [shape=box|hull|hulls|triangles|post] [density=N] [friction=N] [scale=N] [by=origin] [size=any] [clip=NAME]`.
+/// The file's name is all that comes before the first ` at=`. `turned` is about the upright axis.
+pub fn line_of(text: str) -> (str, Put) fails { Refused } {
+    let halves = try { std.text.split_once(text.trim(), " at=")? } catch { _ => fail refused(text, "bad_line", "a line without a place", LINE) }
+    let file = halves.before.trim().clone()
+    let words = [w.clone() for w in halves.after.split(" ")]
+    let at: Vec<f32> = []
+    for n in words[0].split(",") { at.push(number(file, "at", n)?) }
+    if at.len() != 3 { fail refused(file, "bad_line", "at=${words[0]} is not three numbers", LINE) }
+    let p = Put { at: phys.Vec3.new(at[0], at[1], at[2]) }
+    for w in words[1..words.len()] {
+        if w.is_empty() { continue }
+        if w == "loose" { p.loose = true; continue }
+        let kv = try { std.text.split_once(w, "=")? } catch { _ => fail refused(file, "bad_line", "'$w' is not understood", LINE) }
+        let (key, value) = (kv.before.clone(), kv.after.clone())
+        match key {
+            "turned" => p.turned = phys.Quat.about(phys.Vec3.new(0.0, 1.0, 0.0), number(file, key, value)?),
+            "density" => p.density = number(file, key, value)?,
+            "clip" => p.clip = value,
+            "friction" => p.friction = number(file, key, value)?,
+            "scale" => p.scale = number(file, key, value)?,
+            "by" => { if value != "origin" { fail refused(file, "bad_line", "by=$value", LINE) }; p.by_origin = true },
+            "size" => { if value != "any" { fail refused(file, "bad_line", "size=$value", LINE) }; p.any_size = true },
+            "shape" => p.shape = match value { "box" => Shape.Box, "hull" => Shape.Hull, "hulls" => Shape.Hulls, "triangles" => Shape.Triangles, "post" => Shape.Post, _ => fail refused(file, "bad_line", "no shape is called '$value'", LINE) },
+            _ => fail refused(file, "bad_line", "'$w' is not understood", LINE),
+        }
+    }
+    (file, p)
+}
+const LINE: str = "a line is: FILE at=X,Y,Z [turned=RADIANS] [loose] [shape=box|hull|hulls|triangles|post] [density=KG_A_CUBIC_METRE] [friction=N] [scale=N] [by=origin] [size=any] [clip=NAME]"
+fn number(file: str, key: str, text: str) -> f32 fails { Refused } {
+    let x = try { std.num.parse_f64(text)? } catch { _ => fail refused(file, "bad_line", "$key=$text is not a number", LINE) }
+    if !x.is_finite() { fail refused(file, "bad_line", "$key=$text is no finite number", LINE) }
+    x.to_f32()
+}

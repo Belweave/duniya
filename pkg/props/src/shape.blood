@@ -1,0 +1,344 @@
+/// From a model to the world: the shape that others bump into, chosen by rule and said in words, or named by the caller.
+namespace props
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    /// By the rule of `Form.chosen`.
+    ByRule,
+    /// The box that holds it.
+    Box,
+    /// The skin drawn tight over all of it: no hollows.
+    Hull,
+    /// Such a skin for each of its bodies: a table has room between its legs.
+    Hulls,
+    /// The triangles themselves, hollows and all. Only for what never moves.
+    Triangles,
+    /// An upright capsule as tall as it is and a third as wide: a person, whatever their arms do.
+    Post,
+}
+
+/// The rule's numbers. A skin or a box that is so full of the thing is as good as it.
+const BOXY: f32 = 0.92
+const FULL: f32 = 0.75
+/// The most hulls one thing has, and the most triangles the rule takes for a shape: the world's state holds all of them every time it is saved.
+pub const HULLS_AT_MOST: u64 = 16
+pub const TRIANGLES_BY_RULE: u64 = 8000
+pub const TRIANGLES_AT_MOST: u64 = 50000
+/// Nothing is thinner than this to bump into, in metres.
+const THINNEST: f32 = 0.02
+
+/// What a model is made of for the world, about the middle of its foot: found once a file.
+pub struct Bulk {
+    /// The points and triangles that stop somebody, points of one place made one.
+    points: Vec<phys.Vec3>
+    corners: Vec<u32>
+    /// Of each triangle, whether its back stops somebody too.
+    both: Vec<bool>
+    /// Of each point, which body it is of; and each body's own points. A body is what hangs together.
+    bodies: Vec<Vec<phys.Vec3>>
+    low: phys.Vec3
+    high: phys.Vec3
+    /// What the triangles hold between them, in cubic metres, and whether they are closed, so that this means something.
+    holds: f32
+    closed: bool
+    /// It has a skeleton.
+    jointed: bool
+    /// What was left out of it, and why.
+    said: Vec<str>
+}
+
+/// What stands in the world for a model.
+pub struct Form {
+    pub shape: Shape
+    /// For `Box`: half its sides and its middle. For `Post` these too: half its height is `half.y`, its radius `half.x`.
+    pub half: phys.Vec3 = phys.Vec3 {}
+    pub middle: phys.Vec3 = phys.Vec3 {}
+    pub hulls: Vec<Vec<phys.Vec3>> = []
+    /// For `Triangles`: those met from the front, and those that are also met from behind.
+    pub points: Vec<phys.Vec3> = []
+    pub corners: Vec<u32> = []
+    pub backs: Vec<u32> = []
+    /// Cubic metres, for its weight. 0 for triangles.
+    pub volume: f32 = 0.0
+    /// What it is and why.
+    pub why: str = ""
+}
+
+fn p3(v: gfx.V3) -> phys.Vec3 { phys.Vec3.new(v.x, v.y, v.z) }
+
+/// `rest` is `m.at_rest()`; `foot` is where the middle of its foot is there.
+fn Bulk.of(m: glb.Model, rest: [glb.Mesh], foot: gfx.V3) -> Bulk {
+    let b = Bulk { points: [], corners: [], both: [], bodies: [], low: phys.Vec3 {}, high: phys.Vec3 {}, holds: 0.0, closed: true, jointed: m.skeletons.len() > 0, said: [] }
+    // Leaves and the like stop nobody, unless there is nothing else.
+    let leafy = [cut_of(m, k) > 0.0 for k in m.materials]
+    let of = [g.material.to_u64() < leafy.len() && leafy[g.material.to_u64()] for g in rest]
+    let (solid, holed): (u64, u64) = (0, 0)
+    for i in 0..rest.len() { if of[i] { holed += rest[i].triangle_count() } else { solid += rest[i].triangle_count() } }
+    let skip = holed > 0 && solid > 0
+    if skip { b.said.push("what a picture cuts out (leaves, grilles) stops nobody") }
+    // Points as near as the last bits of an exporter's sums are one: a hundred-thousandth of the thing's size.
+    let box = whole_bounds(rest)
+    let grid = Grid { near: std.f32.max(box.size().length() * 0.00001, 0.0000001), at: std.Map<(i32, i32, i32), u32>.new() }
+    for i in 0..rest.len() {
+        if skip && of[i] { continue }
+        let g = rest[i]
+        let both = g.material.to_u64() < m.materials.len() && (m.materials[g.material.to_u64()].double_sided || of[i])
+        let to: Vec<u32> = []
+        for v in 0..g.vertex_count() {
+            let q = g3(g.at(v)).sub(foot)
+            to.push(grid.place(mut b.points, p3(q)))
+        }
+        for t in 0..g.triangle_count() {
+            let v = [to[g.idx[t * 3].to_u64()], to[g.idx[t * 3 + 1].to_u64()], to[g.idx[t * 3 + 2].to_u64()]]
+            if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] { continue }
+            for x in v { b.corners.push(x) }
+            b.both.push(both)
+        }
+    }
+    b.measure()
+    b.apart()
+    b
+}
+
+/// Which points there are, by cells twice as wide as what counts as near.
+priv struct Grid { near: f32, at: std.Map<(i32, i32, i32), u32> }
+/// The number of the point at `p`: one that is near it already, or a new one.
+priv fn Grid.place(mut g: Grid, mut points: Vec<phys.Vec3>, p: phys.Vec3) -> u32 {
+    let wide = 2.0 * g.near
+    let (x, y, z) = (std.f32.floor(p.x / wide).to_i32(), std.f32.floor(p.y / wide).to_i32(), std.f32.floor(p.z / wide).to_i32())
+    // Whatever is near lies in this cell or in one of the seven on the sides it is nearest to.
+    let (sx, sy, sz): (i32, i32, i32) = (if p.x / wide - x.to_f32() < 0.5 { -1i32 } else { 1i32 }, if p.y / wide - y.to_f32() < 0.5 { -1 } else { 1 }, if p.z / wide - z.to_f32() < 0.5 { -1 } else { 1 })
+    for i in 0i32..8 {
+        let have: Option<u32> = try g.at.get((x + sx * (i & 1), y + sy * (i >> 1 & 1), z + sz * (i >> 2)))
+        if have is .Some(k) && points[k.to_u64()].sub(p).length_squared() <= g.near * g.near { return k }
+    }
+    let k = points.len().to_u32()
+    points.push(p)
+    let own: Option<u32> = try g.at.get((x, y, z))
+    if own is .None { g.at.insert((x, y, z), k) }
+    k
+}
+
+fn Bulk.measure(mut b: Bulk) {
+    let (low, high) = (phys.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY), phys.Vec3.new(-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY))
+    let sum: f64 = 0.0
+    // Of a closed body every edge is met once each way.
+    let edges: std.Map<u64, i32> = std.Map<u64, i32>.new()
+    for t in 0..b.corners.len() / 3 {
+        let v = [b.corners[t * 3], b.corners[t * 3 + 1], b.corners[t * 3 + 2]]
+        let (p, q, r) = (b.points[v[0].to_u64()], b.points[v[1].to_u64()], b.points[v[2].to_u64()])
+        for x in [p, q, r] { low = lower(low, x); high = higher(high, x) }
+        sum += (p.x * (q.y * r.z - q.z * r.y) + p.y * (q.z * r.x - q.x * r.z) + p.z * (q.x * r.y - q.y * r.x)).to_f64() / 6.0
+        for c in 0u64..3 {
+            let (a, z) = (v[c].to_u64(), v[(c + 1) % 3].to_u64())
+            let (key, way): (u64, i32) = if a < z { (a << 32 | z, 1) } else { (z << 32 | a, -1) }
+            let had: Option<i32> = try edges.get(key)
+            edges.insert(key, (had ?? 0) + way)
+        }
+    }
+    let open: u64 = 0
+    edges.for_each { _k, n => if n != 0 { open += 1 } }
+    b.closed = open == 0
+    b.low = low
+    b.high = high
+    b.holds = sum.to_f32()
+}
+fn lower(a: phys.Vec3, b: phys.Vec3) -> phys.Vec3 { phys.Vec3.new(std.f32.min(a.x, b.x), std.f32.min(a.y, b.y), std.f32.min(a.z, b.z)) }
+fn higher(a: phys.Vec3, b: phys.Vec3) -> phys.Vec3 { phys.Vec3.new(std.f32.max(a.x, b.x), std.f32.max(a.y, b.y), std.f32.max(a.z, b.z)) }
+
+/// A body and the box that holds it, while bodies are joined.
+priv struct Lump { points: Vec<phys.Vec3>, low: phys.Vec3, high: phys.Vec3 }
+priv fn Lump.room(l: Lump) -> f32 { let d = l.high.sub(l.low); std.f32.max(d.x, 0.001) * std.f32.max(d.y, 0.001) * std.f32.max(d.z, 0.001) }
+/// How much of a small one's box lies in a large one's.
+priv fn Lump.within(s: Lump, l: Lump) -> f32 {
+    let d = [std.f32.min(s.high.x, l.high.x) - std.f32.max(s.low.x, l.low.x), std.f32.min(s.high.y, l.high.y) - std.f32.max(s.low.y, l.low.y), std.f32.min(s.high.z, l.high.z) - std.f32.max(s.low.z, l.low.z)]
+    let own = s.high.sub(s.low)
+    let k: f32 = 1.0
+    for (has, all) in [(d[0], own.x), (d[1], own.y), (d[2], own.z)] { k = k * std.f32.clamp((has + 0.001) / (all + 0.001), 0.0, 1.0) }
+    k
+}
+
+/// Finds what hangs together, and joins to a larger body whatever lies in its box: a hoop to its barrel, a hinge to its door.
+fn Bulk.apart(mut b: Bulk) {
+    let up: Vec<u32> = [i.to_u32() for i in 0..b.points.len()]
+    for t in 0..b.corners.len() / 3 { for c in 1u64..3 {
+        let (x, y) = (top_of(mut up, b.corners[t * 3]), top_of(mut up, b.corners[t * 3 + c]))
+        if x != y { up[std.num.max(x, y).to_u64()] = std.num.min(x, y) }
+    } }
+    let place: std.Map<u32, u64> = std.Map<u32, u64>.new()
+    let lumps: Vec<Lump> = []
+    let used: Vec<bool> = Vec.filled(b.points.len(), false)
+    for c in b.corners { used[c.to_u64()] = true }
+    for i in 0..b.points.len() {
+        if !used[i] { continue }
+        let t = top_of(mut up, i.to_u32())
+        let have: Option<u64> = try place.get(t)
+        let k = have ?? lumps.len()
+        if have is .None { place.insert(t, k); lumps.push(Lump { points: [], low: b.points[i], high: b.points[i] }) }
+        lumps[k].points.push(b.points[i])
+        lumps[k].low = lower(lumps[k].low, b.points[i])
+        lumps[k].high = higher(lumps[k].high, b.points[i])
+    }
+    // The largest first; of two alike the one that came first, so every machine has the same order.
+    let order = [i for i in 0..lumps.len()]
+    let rooms = [l.room() for l in lumps]
+    order.sort_by { x, y => match rooms[y].cmp(rooms[x]) { .Equal => x.cmp(y), other => other } }
+    let kept: Vec<Lump> = []
+    for i in order {
+        let joined = false
+        for k in 0..kept.len() {
+            if lumps[i].within(kept[k]) < 0.6 { continue }
+            for p in lumps[i].points { kept[k].points.push(p) }
+            kept[k].low = lower(kept[k].low, lumps[i].low)
+            kept[k].high = higher(kept[k].high, lumps[i].high)
+            joined = true
+            break
+        }
+        if !joined { kept.push(Lump { points: lumps[i].points.clone(), low: lumps[i].low, high: lumps[i].high }) }
+    }
+    b.bodies = [l.points.clone() for l in kept]
+}
+fn top_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let x = i
+    while up[x.to_u64()] != x { let next = up[x.to_u64()]; up[x.to_u64()] = up[next.to_u64()]; x = next }
+    x
+}
+
+/// The cubic metres of the hull the world makes of these points, by the world itself; 0 when it is too thin to be one.
+fn volume_of(points: [phys.Vec3]) -> f32 {
+    let v: Option<f32> = try {
+        let w = phys.World.new(phys.WorldDef { fixed_bodies: 1, moving_bodies: 1 })?
+        let b = w.add_body(phys.BodyDef { kind: .Dynamic })?
+        let _ = w.add_hull(b, points, phys.Material { density: 1000.0 })?
+        w.mass(b)? / 1000.0
+    }
+    v ?? 0.0
+}
+
+fn scaled(points: [phys.Vec3], k: f32) -> Vec<phys.Vec3> { [p.scale(k) for p in points] }
+fn hundredths(x: f32) -> str { "${(x * 100.0 + 0.5).to_i64()} in 100" }
+
+/// The form of a model `scale` times as large, `loose` or standing for good. Fails with what is wrong and what to do.
+///
+/// THE RULE, in its order:
+/// 0. What has a skeleton and is nearly as tall as it is wide, or taller, is a post: arms that are held out stop nobody.
+/// 1. A thing that fills 92 in 100 of its box is a box.
+/// 2. What is one body, or whose bodies fill three quarters of the skin over all of them, is one hull; but one that stands for good and is
+///    hollow (its triangles hold less than three quarters of the skin), or open, so that nobody can tell, is its triangles.
+/// 3. Else what is loose is a hull a body, sixteen at most, and what stands for good is its triangles, if they are 8,000 at most.
+/// 4. What is too thin for any hull is its box, made two centimetres thick.
+fn Form.chosen(b: Bulk, asked: Shape, loose: bool, scale: f32) -> Form fails { Unfit } {
+    let (low, high) = (b.low.scale(scale), b.high.scale(scale))
+    let d = high.sub(low)
+    let half = phys.Vec3.new(0.5 * std.f32.max(d.x, THINNEST), 0.5 * std.f32.max(d.y, THINNEST), 0.5 * std.f32.max(d.z, THINNEST))
+    let box = 8.0 * half.x * half.y * half.z
+    let as_box = Form { shape: .Box, half, middle: low.add(high).scale(0.5), volume: box }
+    let triangles = b.corners.len() / 3
+    if asked is .Post || (asked is .ByRule && b.jointed && d.y >= 0.8 * std.f32.max(d.x, d.z)) {
+        let r = std.f32.max(std.f32.min(d.y / 6.0, 0.5 * std.f32.max(d.x, d.z)), 0.5 * THINNEST)
+        let tall = std.f32.max(half.y, r)
+        return Form { shape: .Post, half: phys.Vec3.new(r, tall, r), middle: phys.Vec3.new(0.5 * (low.x + high.x), low.y + tall, 0.5 * (low.z + high.z)), volume: core.maths.PI * r * r * (2.0 * (tall - r) + 4.0 / 3.0 * r), why: if asked is .Post { "an upright capsule, as asked" } else { "an upright capsule: it has a skeleton, and what it holds out stops nobody" } }
+    }
+    match asked {
+        .Box => { as_box.why = "a box, as asked"; return as_box }
+        .Triangles => {
+            if loose { fail Unfit { why: "triangles are only for what never moves, and this is loose", next: "ask for shape=hulls, or leave `loose` away" } }
+            if triangles > TRIANGLES_AT_MOST { fail Unfit { why: "$triangles triangles to bump into, where $TRIANGLES_AT_MOST are the most: each save of the world holds them all", next: "ask for shape=hulls, or make a simpler model" } }
+            return b.triangles(scale, "its $triangles triangles, as asked")
+        }
+        _ => {}
+    }
+    let all = scaled(b.hull_points(), scale)
+    let skin = volume_of(all)
+    let parts: Vec<Vec<phys.Vec3>> = []
+    let (inside, thin): (f32, u64) = (0.0, 0)
+    if asked is .Hulls || (asked is .ByRule && b.bodies.len() > 1) {
+        for one in b.bodies {
+            let p = scaled(one, scale)
+            let v = volume_of(p)
+            if v <= 0.0 { thin += 1; continue }
+            inside += v
+            parts.push(p)
+        }
+    }
+    let left = if thin > 0 { "; $thin of its bodies are too thin to stop anybody" } else { "" }
+    match asked {
+        .Hull => {
+            if skin <= 0.0 { fail Unfit { why: "it is too thin or too small for a hull", next: "ask for shape=box" } }
+            return one_hull(all, skin, "a hull over all of it, as asked")
+        }
+        .Hulls => {
+            if parts.is_empty() { fail Unfit { why: "none of its bodies is thick enough for a hull", next: "ask for shape=box" } }
+            if parts.len() > HULLS_AT_MOST { fail Unfit { why: "it is made of ${parts.len()} bodies, where $HULLS_AT_MOST hulls are the most", next: "ask for shape=hull, or join bodies in the model" } }
+            return Form { shape: .Hulls, volume: inside, why: "${parts.len()} hulls, one a body, as asked$left", hulls: move parts }
+        }
+        _ => {}
+    }
+    if skin <= 0.0 { as_box.why = "a box, for it is too thin for anything else"; return as_box }
+    let holds = if b.closed && b.holds > 0.0 { std.f32.min(b.holds * scale * scale * scale / skin, 1.0) } else { -1.0 }
+    let hollow = !loose && triangles <= TRIANGLES_BY_RULE && holds < FULL
+    if skin >= BOXY * box && !hollow { as_box.why = "a box: it fills ${hundredths(skin / box)} of one"; return as_box }
+    let full = b.bodies.len() == 1 || inside >= FULL * skin
+    if full && !hollow { return one_hull(all, skin, if b.bodies.len() == 1 { "a hull: it is one body" } else { "a hull over all of it: its ${b.bodies.len()} bodies fill ${hundredths(inside / skin)} of that" }) }
+    if !loose {
+        if triangles <= TRIANGLES_BY_RULE { return b.triangles(scale, if holds < 0.0 { "its $triangles triangles: they are open somewhere, so it may be hollow" } else if hollow { "its $triangles triangles: it is hollow, and holds ${hundredths(holds)} of the hull over it" } else { "its $triangles triangles: its bodies fill only ${hundredths(inside / skin)} of the hull over them" }) }
+    }
+    if parts.len() > 0 && parts.len() <= HULLS_AT_MOST { return Form { shape: .Hulls, volume: inside, why: "${parts.len()} hulls, one a body: they fill ${hundredths(inside / skin)} of the hull over all of them$left", hulls: move parts } }
+    one_hull(all, skin, "a hull over all of it, room between its ${b.bodies.len()} bodies and all: more than $HULLS_AT_MOST would be too many")
+}
+fn one_hull(points: [phys.Vec3], volume: f32, why: str) -> Form { Form { shape: .Hull, hulls: [points.to_vec()], volume, why: why.clone() } }
+/// A shape that cannot be had, and what to do.
+@derive(Eq, Show) pub struct Unfit { pub why: str, pub next: str }
+
+fn Bulk.hull_points(b: Bulk) -> Vec<phys.Vec3> {
+    let out: Vec<phys.Vec3> = []
+    for one in b.bodies { for p in one { out.push(p) } }
+    out
+}
+fn Bulk.triangles(b: Bulk, scale: f32, why: str) -> Form {
+    let backs: Vec<u32> = []
+    for t in 0..b.both.len() { if b.both[t] { for c in [0u64, 2, 1] { backs.push(b.corners[t * 3 + c]) } } }
+    Form { shape: .Triangles, points: scaled(b.points, scale), corners: b.corners.clone(), backs, why: why.clone() }
+}
+
+/// Gives a body its form.
+fn box_of(points: [phys.Vec3]) -> (phys.Vec3, phys.Vec3) {
+    let (low, high) = (points[0], points[0])
+    for p in points {
+        low = phys.Vec3.new(std.f32.min(low.x, p.x), std.f32.min(low.y, p.y), std.f32.min(low.z, p.z))
+        high = phys.Vec3.new(std.f32.max(high.x, p.x), std.f32.max(high.y, p.y), std.f32.max(high.z, p.z))
+    }
+    (low.add(high).scale(0.5), high.sub(low).scale(0.5))
+}
+/// The smallest upright boxes round it, each by its middle and half its size: one for each hull, else one.
+pub fn Form.boxes(f: Form) -> Vec<(phys.Vec3, phys.Vec3)> {
+    match f.shape {
+        .Box | .Post => [(f.middle, f.half)],
+        .Triangles => if f.points.is_empty() { [] } else { [box_of(f.points)] },
+        _ => [box_of(h) for h in f.hulls],
+    }
+}
+/// The one box round all of it.
+pub fn Form.box_round(f: Form) -> (phys.Vec3, phys.Vec3) {
+    let all = f.boxes()
+    if all.is_empty() { return (phys.Vec3 {}, phys.Vec3 {}) }
+    let (low, high) = (all[0].0.sub(all[0].1), all[0].0.add(all[0].1))
+    for (m, h) in all {
+        let (a, b) = (m.sub(h), m.add(h))
+        low = phys.Vec3.new(std.f32.min(low.x, a.x), std.f32.min(low.y, a.y), std.f32.min(low.z, a.z))
+        high = phys.Vec3.new(std.f32.max(high.x, b.x), std.f32.max(high.y, b.y), std.f32.max(high.z, b.z))
+    }
+    (low.add(high).scale(0.5), high.sub(low).scale(0.5))
+}
+
+fn Form.onto(f: Form, mut w: phys.World, body: phys.Body, stuff: phys.Material) fails { phys.Refusal } {
+    match f.shape {
+        .Box => { let _ = w.add_box_at(body, f.half, f.middle, phys.Quat {}, stuff)? }
+        .Post => { let up = phys.Vec3.new(0.0, f.half.y - f.half.x, 0.0); let _ = w.add_capsule(body, f.middle.sub(up), f.middle.add(up), f.half.x, stuff)? }
+        .Triangles => {
+            let _ = w.add_mesh(body, f.points, f.corners, stuff)?
+            if !f.backs.is_empty() { let _ = w.add_mesh(body, f.points, f.backs, stuff)? }
+        }
+        _ => for h in f.hulls { let _ = w.add_hull(body, h, stuff)? }
+    }
+}

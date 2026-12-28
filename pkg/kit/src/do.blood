@@ -25,14 +25,20 @@ const DT: f32 = 0.016666668
 }
 
 /// What the walker remembers from tick to tick.
-@derive(Copy, Eq, Show, std.Json) pub struct Me { buttons: u32 = 0, was: u32 = 0, running: bool = false }
+@derive(Eq, Show, std.Json) pub struct Me {
+    buttons: u32 = 0
+    was: u32 = 0
+    running: bool = false
+    /// The torch is on. See `kit.torch_on`.
+    @std.Json(omit_empty) torch: Option<bool> = .None
+}
 
 const LEFT_STICK: u32 = 64
 const STILL: f32 = 1.0
 
 fn wrapped(a: f32) -> f32 { if a > 3.1415927 { a - 6.2831855 } else if a < -3.1415927 { a + 6.2831855 } else { a } }
 
-fn go(me: api.Walker, way: V3, speed: f32, top: f32, jump: bool, p: Pace) needs { api.World } {
+fn go(who: u32, me: api.Walker, way: V3, speed: f32, top: f32, jump: bool, p: Pace) needs { api.World } {
     let has = (me.velocity.x * me.velocity.x + me.velocity.z * me.velocity.z).sqrt()
     // Pushed no harder than legs can: a start and a stop are soft, and a turn right about at a run is a real one.
     let felt = if speed > 0.0 || has >= STILL || has == 0.0 { 1.0f32 } else { STILL / has }
@@ -40,17 +46,22 @@ fn go(me: api.Walker, way: V3, speed: f32, top: f32, jump: bool, p: Pace) needs 
     let z = p.start * speed * way.z - p.stop * felt * me.velocity.z
     let (hard, most) = ((x * x + z * z).sqrt(), p.push + p.push_more * std.f32.max(has, speed))
     let part = if hard > most { most / hard } else { 1.0f32 }
-    let _ = api.World.set_pace(0, api.Pace { speed: top, ground_accel: p.start * part, air_accel: 2.0, friction: p.stop * part, stop_speed: STILL, jump_speed: p.jump })
-    let _ = api.World.steer(0, way.raw(), speed / top, jump)
+    let _ = api.World.set_pace(who, api.Pace { speed: top, ground_accel: p.start * part, air_accel: 2.0, friction: p.stop * part, stop_speed: STILL, jump_speed: p.jump })
+    let _ = api.World.steer(who, way.raw(), speed / top, jump)
 }
 
 /// Walks the player by their hands: where the stick says as the camera looks, turned to face that way. Call it once in every tick, before physics.
-pub fn walk(mut m: Me, p: Pace) needs { api.World } {
+pub fn walk(mut m: Me, p: Pace) needs { api.World } { let c = scene.Control {}; walk_with(mut m, p, mut c) }
+
+/// The same, with what a scene wants of the figure mixed in, as much as it has of it.
+fn walk_with(mut m: Me, p: Pace, mut scenes: scene.Control) needs { api.World } {
     let c = api.World.controls()
     let me = api.World.walker(0)
     m.was = m.buttons
     m.buttons = c.buttons
     if c.buttons & LEFT_STICK != 0 { m.running = true }
+    // Off is as it was before it was ever on.
+    if pressed(m, .Torch) { m.torch = if m.torch is .Some(_) { .None } else { .Some(true) } }
     if c.move_x == 0.0 && c.move_y == 0.0 { m.running = false }
     let _ = api.World.set_gait(0, api.Gait { step_up: p.step, step_down: p.step + 0.05, slope: 0.75 })
     let _ = api.World.set_depth(0, 0, api.Depth { name: api.name_of("ankles"), from: 0.1, back: 0.04, speed: 0.6 })
@@ -63,10 +74,19 @@ pub fn walk(mut m: Me, p: Pace) needs { api.World } {
     let off = wrapped((if c.left > 0.3 { looks } else { to }) - me.facing)
     let turn = std.f32.clamp(off, 0.0 - most, most)
     let jump = pressed(m, .Jump) && me.ground != api.NO_BODY
+    if scenes.hands.now > 0.0 {
+        let asks = if part > 0.0 { scene.Wish { x: std.f32.sin(to) * part * top, z: std.f32.cos(to) * part * top, turn } } else { scene.Wish {} }
+        let (w, _) = scenes.steer(scene.Body { x: me.at.x, z: me.at.z, vx: me.velocity.x, vz: me.velocity.z, facing: me.facing }, asks, DT)
+        let long = (w.x * w.x + w.z * w.z).sqrt()
+        go(0, me, if long > 0.0 { at(w.x / long, 0.0, w.z / long) } else { V3 {} }, long, std.f32.max(top, scenes.spot.speed), false, p)
+        let _ = api.World.face(0, me.facing + w.turn)
+        return
+    }
     if part > 0.0 {
-        go(me, at(std.f32.sin(to), 0.0, std.f32.cos(to)), part * top, top, jump, p)
+        let (way, much) = past_people(me, at(std.f32.sin(to), 0.0, std.f32.cos(to)))
+        go(0, me, way, part * top * much, top, jump, p)
         let _ = api.World.face(0, me.facing + turn)
-    } else { go(me, V3 {}, 0.0, top, jump, p) }
+    } else { go(0, me, V3 {}, 0.0, top, jump, p) }
 }
 
 /// Whether the button went down in this tick. A button that is held is pressed once.
@@ -111,6 +131,15 @@ pub fn stands_in(l: Level, name: str) -> bool needs { api.World } {
         if e.kind == api.IS_IN && e.a == mark && e.walker == 0 { return true }
     }
     false
+}
+
+/// Gives a loose piece a speed, in metres a second: thrown, kicked, dropped. It goes on from where it is. False when it is not loose, or the level has none of that name.
+pub fn throws(l: Level, name: str, way: V3) -> bool needs { api.World } { api.World.set_velocity(body(l, name), way.raw(), at(way.z, 0.0, 0.0 - way.x).scale(1.5).raw()) }
+/// Which way the player looks, level and one metre long.
+pub fn ahead() -> V3 needs { api.World } {
+    let c = api.World.controls()
+    let yaw = if c.known { c.yaw } else { api.World.walker(0).facing }
+    at(std.f32.sin(yaw), 0.0, std.f32.cos(yaw))
 }
 
 /// Slow at both ends.
@@ -163,6 +192,12 @@ pub fn turn_of(degrees: V3) -> api.Q4 {
     times(z, times(y, x))
 }
 
+/// A place turned by such a rotation about nought.
+pub fn turned_by(q: api.Q4, v: V3) -> V3 {
+    let (tx, ty, tz) = (2.0 * (q.y * v.z - q.z * v.y), 2.0 * (q.z * v.x - q.x * v.z), 2.0 * (q.x * v.y - q.y * v.x))
+    at(v.x + q.w * tx + q.y * tz - q.z * ty, v.y + q.w * ty + q.z * tx - q.x * tz, v.z + q.w * tz + q.x * ty - q.y * tx)
+}
+
 // ---- the door of the image -----------------------------------------------------------------
 
 /// What the engine asks a game's image for, beside what every image answers (`api.half`).
@@ -170,7 +205,7 @@ pub const ASKS_LEVEL: str = "kit.level"
 pub const ASKS_LIGHT: str = "kit.light"
 pub const ASKS_SAY: str = "kit.say"
 /// The words that the engine and a game's image have in common: another number is another form of them.
-pub const FORM: u64 = 2
+pub const FORM: u64 = 4
 pub const ASKS_FORM: str = "kit.form"
 
 /// Everything of the table that is the same in every game: the state, the level, the light, what is said, how the figure moves and where it looks.

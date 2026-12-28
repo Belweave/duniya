@@ -1,8 +1,8 @@
 # 14 — Assets, cooking and streaming
 
-Not built. This chapter is the design that the packs, the cooker and the streamer are to follow. What exists
-is small: the grey room's clips are made into one pack by a tool ([`tools/motion`](../../tools/motion/README.md)),
-and a finished app maps its packs from disk ([`pkg/ship`](../../pkg/ship/README.md)).
+The packs, the cooker and the streamer are not built: for them this chapter is a design. What exists is small. A level takes GLB files as they are,
+while it is made (section 2a, [`pkg/props`](../../pkg/props/README.md)); the grey room's clips are made into one pack by a tool ([`tools/motion`](../../tools/motion/README.md)),
+and a finished app reads its packs from disk ([`pkg/ship`](../../pkg/ship/README.md)).
 
 ## 1. Three forms of everything
 
@@ -39,6 +39,18 @@ The game reads only packs. A development build can patch a pack in place when on
 Every asset has a stable id assigned at creation. Nothing is looked up by path at run time. Santa
 Monica bolted an asset database on late and paid for it; their advice was "plan to ship your
 interim solution".
+
+## 2a. A model with no cooker (D-167)
+
+*Built in `pkg/props`.* Until there is a cooker, a level reads the GLB files it names while it is made, and never in a tick: the service that
+reads is not there for one. Each file is read, judged and made ready once, however many things are of it.
+
+- **A budget in place of a cooked size**: triangles, materials and bytes of pictures, each with a refusal that has the number in it.
+- **Pictures are held unpacked**, at one of two sizes, so a level has room for some fifty of 1024 x 1024 in 256 MB. Block formats (section 3) would hold four times as many.
+- **The file's hash is part of the level's name**, so a tape refuses to play on another model.
+- **A game's own level names a file by its path in the game's folder** (`kit.model`). The level stays a constant of the game's image: whoever asks the image for it reads the files then, before there
+  is a world, so a level is still plain values and a tick still has nothing to read with. A finished app asks its own level what to carry, and is not made while nobody says whose a model is.
+- **What it costs** is the start: every picture is decoded, made square and copied smaller each time a program begins. A cooker would do this once.
 
 ## 3. Cooking
 

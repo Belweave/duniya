@@ -2,7 +2,8 @@
 namespace stage
 
 /// What an image says of its place. A game with no level of its own, as the sample game of the gym, answers `.None`.
-pub struct Said { level: kit.Level, light: kit.Light }
+/// `models` are the files of the level's models, once they were read (`with_models`).
+pub struct Said { level: kit.Level, light: kit.Light, models: Vec<Carried> = [] }
 
 /// The level and the light of an image. It fails in words when it has them in a form this program does not read.
 pub fn asked_of(image: live.Image) -> Option<Said> needs { api.Ask, play.Line } fails { NoPlace } {
@@ -16,6 +17,12 @@ pub fn asked_of(image: live.Image) -> Option<Said> needs { api.Ask, play.Line } 
     .Some(Said { level: move place, light: move lit })
 }
 
+/// The same with the files of its models, read from the game's folder: all that a place is made of. What is missing is said in words.
+pub fn place_of_image(image: live.Image) -> Option<Said> needs { api.Ask, play.Line, props.Files } fails { NoPlace } {
+    let .Some(said) = asked_of(image)? else { return .None }
+    .Some(said.with_models()?)
+}
+
 /// Asks the game's half, after a tick of a world that somebody else holds, for the figure's numbers and for what it says.
 pub fn Run.asks(mut r: Run, mut w: sim.World, s: play.Session) needs { api.Ask } {
     let out = std.mem.replace(mut r.figure, .None)
@@ -24,6 +31,23 @@ pub fn Run.asks(mut r: Run, mut w: sim.World, s: play.Session) needs { api.Ask }
         r.figure = .Some(move m)
     }
     r.heed(said_by(s, mut w))
+    r.was_seen = r.seen
+    r.seen = scene.View.of({ i => s.ask(mut w, "view", i) })
+    if !r.room.people.is_empty() { r.folk = folk_by(s, mut w) }
+}
+
+/// What the game says of the people beside the player, for one that says it (`kit.folk`).
+pub fn folk_by(s: play.Session, mut w: sim.World) -> Vec<kit.PersonNow> needs { api.Ask } {
+    let raw = s.ask(mut w, kit.ASKS_FOLK, 0) ?? api.NONE
+    if raw == api.NONE { return [] }
+    std.hot.try_box_into_inner<Vec<kit.PersonNow>>(raw) ?? []
+}
+
+/// A scene that is on from the very beginning has the first picture too, before any tick.
+fn Run.sees_first(mut r: Run, s: play.Session) needs { api.Ask } {
+    if r.room.world.tick > 0 { return }
+    r.seen = scene.View.of({ i => s.ask(mut r.room.world, "view", i) })
+    r.was_seen = r.seen
 }
 
 /// What the game says after the last tick, or nothing for one that says nothing in this way.
@@ -43,16 +67,23 @@ pub fn image_to_try(args: Vec<str>) -> Option<str> {
     .None
 }
 
-pub fn try_image(path: str) -> u8 needs { live.Loader, api.Ask, play.Line, std.sys.Stdio } {
+/// The word that tells such a program where the game's folder is: a level names its models from there.
+pub const GAME_AT: str = "game-at="
+pub fn game_at(args: Vec<str>) -> str {
+    for word in args { if word.starts_with(GAME_AT) { return word[GAME_AT.len()..word.len()].clone() } }
+    ""
+}
+
+pub fn try_image(path: str) -> u8 needs { live.Loader, api.Ask, play.Line, props.Files, std.sys.Stdio } {
     let opened = try live.open(path)
     let image = match move opened { .Ok(i) => i, .Err(api.Refused { why }) => return no_good(why) }
-    let got = try asked_of(image)
+    let got = try place_of_image(image)
     let said = match move got { .Ok(s) => s, .Err(NoPlace { why }) => return no_good(why) }
     let .Some(place) = move said else { return no_good("the image says no place") }
-    let built = try placed(place.level, place.light)
+    let built = try placed(place.level, place.light, place.models)
     let room = match move built { .Ok(r) => r, .Err(NoPlace { why }) => return no_good(why) }
     let none = live.Sources { api: "", game: "", scratch: "", toolchain: "" }
-    let started = try play.start_on(play.Setup { sources: none, rehearser: [], bodies: room.named.clone() }, move image)
+    let started = try play.start_on(play.Setup { sources: none, rehearser: [], bodies: room.named.clone(), ground: room.ground.clone() }, move image)
     let s = match move started { .Ok(s) => s, .Err(live.Failed { why }) => return no_good(why) }
     let began: Option<Run> = try Run.start(move room)
     let .Some(got) = move began else { return no_good("the place could not be begun") }
@@ -74,15 +105,17 @@ pub struct Begun { run: Run, session: play.Session, said: Said, start: u64 }
 
 /// Begins an image's place. `back` is where the player stood in the one before it, and where they looked: they stand there again if there is room
 /// and ground there, and else at the level's start.
-pub fn begun(move image: live.Image, setup: play.Setup, clips: [u8], back: Option<(phys.Vec3, f32)>) -> Begun needs { api.Ask, play.Line } fails { NoPlace } {
-    let .Some(said) = asked_of(image)? else { fail NoPlace { why: "the game says no place: `kit.game` is not called in its table" } }
-    let room = placed(said.level, said.light)?
-    let with_bodies = play.Setup { bodies: room.named.clone(), ..setup.clone() }
+pub fn begun(move image: live.Image, setup: play.Setup, clips: [u8], back: Option<(phys.Vec3, f32)>) -> Begun needs { api.Ask, play.Line, props.Files, std.sys.Fs } fails { NoPlace } {
+    let .Some(said) = place_of_image(image)? else { fail NoPlace { why: "the game says no place: `kit.game` is not called in its table" } }
+    let room = placed(said.level, said.light, said.models)?
+    room.own = sounds_of(said.level, setup.files)?
+    let with_bodies = play.Setup { bodies: room.named.clone(), ground: room.ground.clone(), ..setup.clone() }
     let session = try { play.start_on(with_bodies, move image)? } catch { live.Failed { why } => fail NoPlace { why } }
     let began: Option<Run> = try Run.start(move room)
     let .Some(got) = move began else { fail NoPlace { why: "the place could not be begun" } }
     let run = got
-    let start = run.hash_now(session) ?? fail NoPlace { why: "the place as built could not be packed" }
+    // A tape of a place with models is of that place with these very models (`daemon.stands` counts it the same way).
+    let start = run.room.shelf.mark(run.hash_now(session) ?? fail NoPlace { why: "the place as built could not be packed" })
     if back is .Some(b) && has_room(run.room.world.physics, b.0) {
         let e = sim.Edit.PlaceWalker { walker: sim.WalkerId { handle: core.Handle { index: 0, generation: 1 } }, position: b.0, facing: b.1 }
         let done: Option<()> = try run.room.world.apply_edit(e)
@@ -91,6 +124,7 @@ pub fn begun(move image: live.Image, setup: play.Setup, clips: [u8], back: Optio
     run.figure = .Some(figure_for(run.room.world, clips)?)
     run.settle()
     run.heed(said_by(session, mut run.room.world))
+    run.sees_first(session)
     Begun { run: move run, session: move session, said: move said, start }
 }
 

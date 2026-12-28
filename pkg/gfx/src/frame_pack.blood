@@ -4,7 +4,16 @@ namespace gfx
 
 /// Where a mesh lies on the chip, and the ball that holds it.
 @derive(Copy, Eq, Show)
-pub struct SolidSpan { pub first_corner: u32, pub corners: u32, pub first_point: u32, pub points: u32, pub centre: V3, pub radius: f32 }
+pub struct SolidSpan { pub first_corner: u32, pub corners: u32, pub first_point: u32, pub points: u32, pub centre: V3, pub radius: f32
+    /// For a mesh with bones: its first place in the list of skins plus one, and how many bones it goes by.
+    pub skin: u32 = 0
+    pub bones: u32 = 0
+    /// For a figure's own mesh: the first point of the mesh it is bent from plus one. `first_point` begins two sets of its points.
+    pub from: u32 = 0
+    /// As packed for one frame: how far off the points of the frame before lie, and one number for how it stands.
+    pub old: u32 = 0
+    pub stamp: u32 = 0
+}
 
 /// Things of one mesh that are drawn together: `count` of them from `first` on in `FramePack.lists`.
 @derive(Copy, Eq, Show)
@@ -47,8 +56,11 @@ pub struct FramePack {
     pub runs: Vec<DrawRun> = []
     pub opaque: Runs = Runs {}
     pub clear: Runs = Runs {}
+    /// What has holes.
+    pub cut: Runs = Runs {}
     /// What is drawn into each map, for those that are drawn again.
     pub cast_runs: [Runs; 8] = [Runs {}; 8]
+    pub cast_cuts: [Runs; 8] = [Runs {}; 8]
     pub redraw: [bool; 8] = [false; 8]
     pub held: [Held; 8] = [Held {}; 8]
     pub packs: Packs = Packs {}
@@ -63,6 +75,13 @@ pub struct FramePack {
     priv mirror_before: bool = false
     priv fog_before: bool = false
     priv seconds_before: f32 = 0.0
+    /// The meshes as this frame has them: a figure's points are now in one set and now in the other.
+    pub spans: Vec<SolidSpan> = []
+    pub bones: Vec<u8> = []
+    pub jobs: Vec<u8> = []
+    pub work: Vec<u8> = []
+    priv turns: Vec<Turn> = []
+    priv frame: u64 = 0
     priv order: Vec<u32> = []
     priv starts: Vec<u32> = []
     priv asks: Vec<Asks> = []
@@ -205,7 +224,7 @@ fn FramePack.triangles(k: FramePack, spans: [SolidSpan], r: Runs) -> u64 {
 }
 
 /// Refuses what the sizes have no room for, and what names a mesh, a material or a picture that is not there.
-fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: u32) fails { GpuError } {
+fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) fails { GpuError } {
     let s = k.sizes
     for (what, has, most) in [("things", f.things.len(), s.things), ("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools), ("roofs", f.roofs.len(), ROOFS)] {
         if has > most.to_u64() { fail GpuError { why: "$has $what is over the budget of $most" } }
@@ -216,8 +235,8 @@ fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: u32) fai
         if t.material.to_u64() >= f.materials.len() { fail GpuError { why: "thing $i names material ${t.material} and there are ${f.materials.len()}" } }
     }
     for i in 0..f.materials.len() {
-        for named in [f.materials[i].picture, f.materials[i].detail, f.materials[i].glow_picture] {
-            if named is .Some(p) && p.index >= images { fail GpuError { why: "material $i names picture ${p.index} and there are $images" } }
+        for named in [f.materials[i].picture, f.materials[i].detail, f.materials[i].glow_picture, f.materials[i].surface] {
+            if named is .Some(p) && !p.is_there(images.small, images.large) { fail GpuError { why: if p.index >= LARGE { "material $i names large picture ${p.index - LARGE} and there are ${images.large}" } else { "material $i names picture ${p.index} and there are ${images.small}" } } }
         }
     }
     for i in 0..f.pools.len() {
@@ -230,13 +249,18 @@ fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: u32) fai
 
 /// Packs a frame. `spans` says where each mesh lies, `images` how many pictures there are, `jitter` where in its dot the
 /// frame looks. Fails, and changes nothing that is kept, if the frame holds more than there is room for.
-pub fn FramePack.pack(mut k: FramePack, f: Frame, spans: [SolidSpan], images: u32, jitter: [f32; 2]) fails { GpuError } {
-    k.refuse(f, spans, images)?
+pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Images, jitter: [f32; 2]) fails { GpuError } {
+    k.refuse(f, laid, images)?
+    k.refuse_bends(f, laid)?
     let s = k.sizes
     if f.cut { k.number = 0 }
     let cut = k.number == 0
     let lens = f.camera.lens(s.inner)
     let was = if cut { lens } else { f.camera_before.lens(s.inner) }
+    let spans = std.mem.take(mut k.spans)
+    spans.clear()
+    for x in laid { spans.push(x) }
+    k.pack_bends(f, mut spans, cut)
     k.packs = Packs { things: f.things.len().to_u32() }
     k.runs.clear()
     k.lists.clear()
@@ -261,11 +285,12 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, spans: [SolidSpan], images: u3
         put_place(mut k.things, if cut { t.now } else { t.before })
         let c = t.now.scale
         put3(mut k.things, v3(1.0 / std.f32.max(c.x * c.x, 0.000001), 1.0 / std.f32.max(c.y * c.y, 0.000001), 1.0 / std.f32.max(c.z * c.z, 0.000001)), 0.0)
-        for x in [t.material, i.to_u32(), 0u32, 0] { k.things.push_u32_le(x) }
+        for x in [t.material, i.to_u32(), spans[t.solid.index.to_u64()].old, 0u32] { k.things.push_u32_le(x) }
     }
-    k.opaque = k.gather(f, { (i: u64) -> bool => f.materials[f.things[i].material.to_u64()].clear <= 0.0 && ball_seen(f, spans, lens, i) })
+    k.opaque = k.gather(f, { (i: u64) -> bool => f.is_whole(i) && ball_seen(f, spans, lens, i) })
+    k.cut = k.gather(f, { (i: u64) -> bool => f.is_cut(i) && ball_seen(f, spans, lens, i) })
     k.clear = if f.parts.transparents { k.gather(f, { (i: u64) -> bool => f.materials[f.things[i].material.to_u64()].clear > 0.0 && ball_seen(f, spans, lens, i) }) } else { Runs {} }
-    for r in [k.opaque, k.clear] {
+    for r in [k.opaque, k.cut, k.clear] {
         for i in r.from..r.to { k.packs.seen += k.runs[i].count }
         k.packs.triangles += k.triangles(spans, r)
     }
@@ -312,6 +337,18 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, spans: [SolidSpan], images: u3
     k.lit_before = f.parts.reflections
     k.fog_before = f.parts.fog
     k.number = k.number.wrapping_add(1)
+    k.spans = move spans
+}
+
+/// Which of the three ways a thing is drawn: as it is, with holes, or clear.
+fn Frame.is_whole(f: Frame, i: u64) -> bool { let m = f.materials[f.things[i].material.to_u64()]; m.clear <= 0.0 && m.cut <= 0.0 }
+fn Frame.is_cut(f: Frame, i: u64) -> bool { let m = f.materials[f.things[i].material.to_u64()]; m.clear <= 0.0 && m.cut > 0.0 }
+
+/// Whether a thing throws a shadow in a lamp's cone.
+fn stands_in(f: Frame, spans: [SolidSpan], l: Lamp, axis: V3, sin: f32, cos: f32, i: u64) -> bool {
+    let t = f.things[i]
+    let (centre, radius) = ball_of(t.now, spans[t.solid.index.to_u64()])
+    t.casts && in_cone(l.position, axis, sin, cos, l.radius, centre, radius)
 }
 
 fn ball_seen(f: Frame, spans: [SolidSpan], lens: Lens, i: u64) -> bool {
@@ -338,6 +375,7 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
     for m in 0u64..8 {
         k.redraw[m] = false
         k.cast_runs[m] = Runs {}
+        k.cast_cuts[m] = Runs {}
         let .Some(id) = k.held[m].lamp else { continue }
         k.packs.held += 1
         for l in f.lamps {
@@ -347,15 +385,12 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
             let (sin, cos) = core.maths.sin_cos(std.f32.min(outer * 1.03 * 1.4143, 1.5))
             let shows = shape_of(Place { position: l.position, scale: axis }, 1, outer.to_bits().to_u64())
             let (runs, listed) = (k.runs.len(), k.lists.len())
-            let its = k.gather(f, { (i: u64) -> bool =>
-                let t = f.things[i]
-                if !t.casts || f.materials[t.material.to_u64()].clear > 0.0 { false } else {
-                    let (centre, radius) = ball_of(t.now, spans[t.solid.index.to_u64()])
-                    in_cone(l.position, axis, sin, cos, l.radius, centre, radius)
-                }
-            })
-            for r in its.from..its.to {
+            let its = k.gather(f, { (i: u64) -> bool => f.is_whole(i) && stands_in(f, spans, l, axis, sin, cos, i) })
+            let cuts = k.gather(f, { (i: u64) -> bool => f.is_cut(i) && stands_in(f, spans, l, axis, sin, cos, i) })
+            for r in its.from..cuts.to {
                 for j in 0..k.runs[r].count { shows = shape_of(f.things[word(k.lists, (k.runs[r].first + j).to_u64() * 4).to_u64()].now, k.runs[r].solid, shows) }
+                // A figure that stands otherwise throws another shadow.
+                if spans[k.runs[r].solid.to_u64()].from > 0 { shows = mixed(shows, spans[k.runs[r].solid.to_u64()].stamp) }
             }
             // 0 is a map that shows nothing yet.
             if shows == 0 { shows = 1 }
@@ -368,8 +403,9 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
             k.held[m].shows = shows
             k.redraw[m] = true
             k.cast_runs[m] = its
+            k.cast_cuts[m] = cuts
             k.packs.redrawn += 1
-            k.packs.cast_triangles += k.triangles(spans, its)
+            k.packs.cast_triangles += k.triangles(spans, Runs { from: its.from, to: cuts.to })
         }
     }
 
@@ -442,6 +478,7 @@ fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
         for x in [m.wet, m.porosity, m.clear, m.bump, m.repeats, 1.0 / std.f32.max(m.water_size, 0.001), m.thin, 0.0] { put(mut k.materials, x) }
         for named in [m.picture, m.detail, m.glow_picture] { k.materials.push_u32_le(match named { .Some(p) => p.index + 1, .None => 0 }) }
         k.materials.push_u32_le(0)
+        put_brought(mut k.materials, m)
     }
     k.boxes.clear()
     for b in f.fog.boxes {

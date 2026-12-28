@@ -1,0 +1,278 @@
+/// From a model to what the frame takes: a solid for each material, the materials with their numbers, and their pictures, by glTF's own
+/// meaning. What the frame cannot show is said in words. It needs no chip.
+namespace props
+
+/// How large pictures may be. Both are powers of two, and the renderer's own (`gfx.Sizes.image_dots`, `large_dots`).
+@derive(Copy, Eq, Show)
+pub struct Dots { pub small: u32 = 512, pub large: u32 = 1024 }
+
+/// Which pictures a material wears, by their place in `Look.pictures`.
+@derive(Copy, Eq, Show)
+pub struct Wears {
+    pub colour: Option<u64> = .None
+    pub surface: Option<u64> = .None
+    /// Where it glows and in what colour.
+    pub glow: Option<u64> = .None
+}
+
+/// A model as the frame has it. It stands on the middle of its foot: `foot` is where that was in the file.
+pub struct Look {
+    pub solids: Vec<gfx.Solid> = []
+    /// Which of `materials` each solid is of.
+    pub of: Vec<u64> = []
+    /// Without their pictures: those are in `wears`, for a picture has a number only once it is on the chip.
+    pub materials: Vec<gfx.Material> = []
+    pub wears: Vec<Wears> = []
+    pub pictures: Vec<gfx.Image> = []
+    /// Its bones and clips, if the file has any clip. Its solids are then as they were modelled, each point with its bones, and it stands by `Motion.pose` alone.
+    pub motion: Option<Motion> = .None
+    pub foot: gfx.V3 = gfx.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub size: gfx.V3 = gfx.V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// What of the file is not shown, once each; and what was done to its pictures.
+    pub said: Vec<str> = []
+    pub changed: Vec<str> = []
+}
+
+fn once(mut list: Vec<str>, text: str) { if !list.any({ t => t == text }) { list.push(text.clone()) } }
+fn g3(v: glb.Vec3) -> gfx.V3 { gfx.v3(v.x, v.y, v.z) }
+fn whole_bounds(rest: [glb.Mesh]) -> glb.Aabb {
+    let b = glb.Aabb { min: glb.Vec3.splat(std.f32.INFINITY), max: glb.Vec3.splat(-std.f32.INFINITY) }
+    for g in rest { for i in g.idx { let p = g.at(i.to_u64()); b = glb.Aabb { min: b.min.min(p), max: b.max.max(p) } } }
+    b
+}
+/// The middle of its foot.
+fn foot_of(b: glb.Aabb) -> glb.Vec3 { glb.Vec3.new(0.5 * (b.min.x + b.max.x), b.min.y, 0.5 * (b.min.z + b.max.z)) }
+
+/// `rest` is `m.at_rest()`: every mesh where it stands.
+pub fn Look.of(m: glb.Model, rest: [glb.Mesh], dots: Dots) -> Look {
+    let o = Look {}
+    let box = whole_bounds(rest)
+    o.foot = g3(foot_of(box))
+    o.size = g3(box.size())
+    let made: Vec<Made> = []
+    // What moves is taken as it was modelled, and is put where it stands by its bones.
+    let (parts, foot): (Vec<glb.Mesh>, gfx.V3) = if m.clips.is_empty() { (rest.to_vec(), o.foot) } else {
+        let motion = Motion.of(m, o.foot)
+        let meshes = motion.meshes(m)
+        o.motion = .Some(move motion)
+        (move meshes, gfx.v3(0.0, 0.0, 0.0))
+    }
+    // One solid a material: all that is of one stuff is one draw.
+    for k in 0..m.materials.len() + 1 {
+        let s = gfx.Solid { points: [], normals: [], corners: [] }
+        let mine = if k < m.materials.len() { m.materials[k] } else { glb.Material { rough: 0.8, metal: 0.0 } }
+        let second = lies_by_second(mine)
+        for g in parts {
+            if g.idx.is_empty() || (if g.material.to_u64() < m.materials.len() { g.material.to_u64() } else { m.materials.len() }) != k { continue }
+            s.add(solid_of(g, mine, second, foot, wants_both(m, mine)))
+        }
+        if s.corners.is_empty() { continue }
+        o.of.push(o.materials.len())
+        o.solids.push(move s)
+        o.material(m, mine, second, dots, mut made)
+    }
+    if m.clips.any({ c => c.morphs.len() > 0 }) { once(mut o.said, "what its clips do to its morphs") }
+    if m.meshes.any({ g => g.morphs.len() > 0 }) { once(mut o.said, "its morphs") }
+    o
+}
+
+/// A picture that is made already: from which of the file's, and by which numbers.
+@derive(Copy, Eq)
+priv struct Made { a: i32, b: i32, how: u32, rough: u32, at: u64 }
+
+/// The picture by which all the others of a material lie.
+fn slot_of(k: glb.Material) -> glb.Slot { for s in [k.albedo_map, k.normal_map, k.rough_metal_map] { if s.picture >= 0 { return s } }; k.emissive_map }
+fn lies_by_second(k: glb.Material) -> bool { slot_of(k).second }
+
+/// Whether a picture has any dot that is less than half there.
+fn has_holes(p: glb.Picture) -> bool {
+    for i in 0..p.rgba.len() / 4 { if p.rgba[i * 4 + 3] < 128 { return true } }
+    false
+}
+/// The least alpha that is there, or 0 for a surface with no holes. Leaves are often sent as see-through: they are cut out too.
+fn cut_of(m: glb.Model, k: glb.Material) -> f32 {
+    if k.albedo_map.picture < 0 || k.transmission > 0.0 { return 0.0 }
+    let least = match k.alpha { .Mask => k.cutoff, .Blend => 0.5, .Opaque => return 0.0 }
+    if k.alpha is .Blend && (k.opacity < 0.95 || !has_holes(m.pictures[k.albedo_map.picture.to_u64()])) { return 0.0 }
+    // The number and the picture are multiplied, and the shader has the picture alone.
+    std.f32.clamp(least / std.f32.max(k.opacity, 0.001), 0.004, 1.0)
+}
+fn clear_of(k: glb.Material, cut: f32) -> f32 {
+    if cut > 0.0 { return 0.0 }
+    if k.transmission > 0.0 { return std.f32.min(k.transmission, 1.0) }
+    if k.alpha is .Blend { std.f32.clamp(1.0 - k.opacity, 0.0, 1.0) } else { 0.0 }
+}
+/// A back of its own for what is seen from both sides, unless it has holes: those are drawn from both sides anyway.
+fn wants_both(m: glb.Model, k: glb.Material) -> bool { k.double_sided && cut_of(m, k) == 0.0 }
+
+fn ends_of(s: glb.Slot) -> [gfx.Ends; 2] {
+    let of = [s.wrap_u, s.wrap_v]
+    let out = [gfx.Ends.Again, gfx.Ends.Again]
+    for i in 0u64..2 { out[i] = match of[i] { .Repeat => gfx.Ends.Again, .Mirror => gfx.Ends.Mirrored, .Clamp => gfx.Ends.Held } }
+    out
+}
+
+fn Look.material(mut o: Look, m: glb.Model, k: glb.Material, second: bool, dots: Dots, mut made: Vec<Made>) {
+    let cut = cut_of(m, k)
+    let g = gfx.Material { base: gfx.rgb(k.albedo.x, k.albedo.y, k.albedo.z), rough: k.rough, metal: k.metal, glow: gfx.rgb(k.emissive.x, k.emissive.y, k.emissive.z), clear: clear_of(k, cut), cut, bump: k.normal_scale }
+    let w = Wears {}
+    if k.alpha is .Mask && k.albedo_map.picture < 0 && k.opacity < k.cutoff { once(mut o.said, "that a material is cut away as a whole: it is there") }
+    if k.alpha is .Blend && cut > 0.0 { once(mut o.said, "how a rim fades: what the file blends by a picture with holes is cut out at half") }
+    if k.alpha is .Blend && cut == 0.0 && k.albedo_map.picture >= 0 && g.clear > 0.0 { once(mut o.said, "where a picture lets more light through and where less: it is one number") }
+    let slot = slot_of(k)
+    g.ends = ends_of(slot)
+    if k.albedo_map.picture >= 0 { w.colour = .Some(o.colour(m, k.albedo_map, cut, dots, mut made)) }
+    let used: [Option<glb.Slot>; 2] = [.None, .None]
+    for (i, s, what) in [(0u64, k.normal_map, "bumps"), (1, k.rough_metal_map, "wear")] {
+        if s.picture < 0 { continue }
+        if s.second != second { once(mut o.said, "$what whose picture lies by other coordinates than the colour's"); continue }
+        if s.wrap_u != slot.wrap_u || s.wrap_v != slot.wrap_v { once(mut o.said, "how the picture of $what ends at its edge: it ends as the colour's does") }
+        used[i] = .Some(s)
+    }
+    if used[0] is .Some(_) || used[1] is .Some(_) {
+        w.surface = .Some(o.surface(m, k, used[0], used[1], dots, mut made))
+        // Roughness is in the picture as it comes out, so that its smaller copies are right.
+        g.rough = 1.0
+    }
+    if k.emissive_map.picture >= 0 && std.f32.max(k.emissive.x, std.f32.max(k.emissive.y, k.emissive.z)) > 0.0 {
+        if k.emissive_map.second != second { once(mut o.said, "a glow whose picture lies by other coordinates than the colour's: all of the material glows") } else { w.glow = .Some(o.colour(m, k.emissive_map, 0.0, dots, mut made)) }
+    }
+    if k.unlit {
+        if w.colour is .None { g.glow = g.base; g.base = gfx.rgb(0.0, 0.0, 0.0) } else { once(mut o.said, "that it wants no light: it is lit") }
+    }
+    if k.occlusion_map.picture >= 0 { once(mut o.said, "the shade in its corners that a picture holds") }
+    if k.clearcoat > 0.0 { once(mut o.said, "a layer of varnish") }
+    if std.f32.max(k.sheen.x, std.f32.max(k.sheen.y, k.sheen.z)) > 0.0 { once(mut o.said, "the sheen of cloth") }
+    g.thin = std.f32.clamp(k.translucency, 0.0, 1.0)
+    o.materials.push(g)
+    o.wears.push(w)
+}
+
+/// The size a picture is kept at: small when it is no larger than that.
+fn Look.kept_at(mut o: Look, p: glb.Picture, dots: Dots) -> (u32, bool) {
+    let long = std.num.max(p.w, p.h)
+    let large = long > dots.small && dots.large > dots.small
+    let to = if large { dots.large } else { dots.small }
+    if long > to { once(mut o.changed, "a picture of ${p.w} x ${p.h} dots is kept at $to x $to") } else if p.w != p.h { once(mut o.changed, "a picture of ${p.w} x ${p.h} dots is stretched to $to x $to, which changes its sharpness only") }
+    (to, large)
+}
+
+fn Look.colour(mut o: Look, m: glb.Model, s: glb.Slot, cut: f32, dots: Dots, mut made: Vec<Made>) -> u64 {
+    let key = Made { a: s.picture, b: -1, how: cut.to_bits(), rough: 0, at: 0 }
+    for x in made { if x.a == key.a && x.b == key.b && x.how == key.how { return x.at } }
+    let p = m.pictures[s.picture.to_u64()]
+    let (to, large) = o.kept_at(p, dots)
+    let holes = cut > 0.0
+    let rgba = if p.w == to && p.h == to { p.rgba.clone() } else {
+        let light = gfx.Light.new()
+        gfx.fitted(p.w, p.h, to, s.nearest) { i => light.dot(p.rgba, i, holes) }.colour_bytes(holes)
+    }
+    o.pictures.push(gfx.Image { rgba, large, copies: if holes { gfx.Copies.Cut(cut) } else { gfx.Copies.Colour } })
+    made.push(Made { at: o.pictures.len() - 1, ..key })
+    o.pictures.len() - 1
+}
+
+/// The normal's picture and that of roughness and metal as one; they may be of two sizes.
+fn Look.surface(mut o: Look, m: glb.Model, k: glb.Material, normal: Option<glb.Slot>, worn: Option<glb.Slot>, dots: Dots, mut made: Vec<Made>) -> u64 {
+    let key = Made { a: if normal is .Some(x) { x.picture } else { -1 }, b: if worn is .Some(x) { x.picture } else { -1 }, how: 1, rough: k.rough.to_bits(), at: 0 }
+    for x in made { if x.a == key.a && x.b == key.b && x.how == key.how && x.rough == key.rough { return x.at } }
+    let (to, large) = (0u32, false)
+    for i in [key.a, key.b] { if i >= 0 { let (t, l) = o.kept_at(m.pictures[i.to_u64()], dots); to = std.num.max(to, t); large = large || l } }
+    let ways = if key.a >= 0 {
+        let p = m.pictures[key.a.to_u64()]
+        gfx.fitted(p.w, p.h, to, false) { i => way_at(p.rgba, i) }
+    } else { gfx.fitted(1, 1, to, false) { _i => [0.0f32, 0.0, 1.0, 0.0] } }
+    let wear = if key.b >= 0 {
+        let p = m.pictures[key.b.to_u64()]
+        gfx.fitted(p.w, p.h, to, false) { i => [p.rgba[i * 4 + 1].to_f32() / 255.0 * k.rough, p.rgba[i * 4 + 2].to_f32() / 255.0, 0.0, 0.0] }
+    } else { gfx.fitted(1, 1, to, false) { _i => [k.rough, 1.0, 0.0, 0.0] } }
+    o.pictures.push(gfx.Image { rgba: gfx.surface_bytes(ways, wear), large, copies: .Surface })
+    made.push(Made { at: o.pictures.len() - 1, ..key })
+    o.pictures.len() - 1
+}
+/// A dot of a normal's picture as an arrow one long.
+fn way_at(rgba: [u8], i: u64) -> [f32; 4] {
+    let v = glb.Vec3.new(gfx.leaning(rgba[i * 4]), gfx.leaning(rgba[i * 4 + 1]), std.f32.max(gfx.leaning(rgba[i * 4 + 2]), 0.0)).normalize_or_zero()
+    if v == glb.Vec3.ZERO { [0.0, 0.0, 1.0, 0.0] } else { [v.x, v.y, v.z, 0.0] }
+}
+
+/// A mesh that stands on its foot, with what its pictures want to know, and its back where that is seen too.
+fn solid_of(g: glb.Mesh, k: glb.Material, second: bool, foot: gfx.V3, both: bool) -> gfx.Solid {
+    let n = g.vertex_count()
+    let s = gfx.Solid { points: [g3(g.at(i)).sub(foot) for i in 0..n], normals: [g3(g.normal_at(i)) for i in 0..n], corners: g.idx.clone() }
+    let uv = if second && g.uv2.len() > 0 { g.uv2.view_of() } else { g.uv.view_of() }
+    if g.joints.len() > 0 {
+        s.joints = [[g.joints[i * 4], g.joints[i * 4 + 1], g.joints[i * 4 + 2], g.joints[i * 4 + 3]] for i in 0..n]
+        s.weights = [[g.weights[i * 4], g.weights[i * 4 + 1], g.weights[i * 4 + 2], g.weights[i * 4 + 3]] for i in 0..n]
+    }
+    if g.color.len() > 0 { s.colours = [gfx.rgb(g.color[i * 4], g.color[i * 4 + 1], g.color[i * 4 + 2]) for i in 0..n] }
+    if uv.len() > 0 {
+        s.uvs = [[uv[i * 2], uv[i * 2 + 1]] for i in 0..n]
+        if k.normal_map.picture >= 0 {
+            if g.tan.len() > 0 && !second {
+                s.tangents = [gfx.v3(g.tan[i * 4], g.tan[i * 4 + 1], g.tan[i * 4 + 2]) for i in 0..n]
+                s.mirrored = [g.tan[i * 4 + 3] < 0.0 for i in 0..n]
+            } else { runs_along(mut s) }
+        }
+    }
+    if both { with_back(mut s) }
+    s
+}
+
+/// The way that `u` runs at each point, from the triangles about it, for a file that does not say. Where a picture lies mirrored on one side of
+/// an edge and not on the other, the edge's points become two each.
+fn runs_along(mut s: gfx.Solid) {
+    let n = s.points.len()
+    let sums: Vec<gfx.V3> = Vec.filled(n * 2, gfx.v3(0.0, 0.0, 0.0))
+    let turned: Vec<bool> = []
+    for t in 0..s.corners.len() / 3 {
+        let v = [s.corners[t * 3].to_u64(), s.corners[t * 3 + 1].to_u64(), s.corners[t * 3 + 2].to_u64()]
+        let (e, f) = (s.points[v[1]].sub(s.points[v[0]]), s.points[v[2]].sub(s.points[v[0]]))
+        let (a, b, c) = (s.uvs[v[0]], s.uvs[v[1]], s.uvs[v[2]])
+        let (u1, v1, u2, v2) = (b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1])
+        // glTF's v runs down the picture, so one that is not mirrored has a side below nothing.
+        let side = u1 * v2 - u2 * v1
+        let mirrored = side > 0.0
+        let way = e.scale(v2).sub(f.scale(v1)).scale(if side < 0.0 { -1.0 } else { 1.0 }).unit()
+        turned.push(mirrored)
+        for i in v { let at = i * 2 + if mirrored { 1 } else { 0 }; sums[at] = sums[at].add(way) }
+    }
+    let twin: Vec<u32> = Vec.filled(n, 0)
+    s.mirrored = Vec.filled(n, false)
+    let used: Vec<u8> = Vec.filled(n, 0)
+    for t in 0..turned.len() { for c in 0u64..3 { let i = s.corners[t * 3 + c].to_u64(); used[i] = used[i] | if turned[t] { 2 } else { 1 } } }
+    s.tangents = [way_along(sums[i * 2 + if used[i] == 2 { 1 } else { 0 }], s.normals[i]) for i in 0..n]
+    for i in 0..n {
+        s.mirrored[i] = used[i] == 2
+        if used[i] != 3 { continue }
+        twin[i] = s.points.len().to_u32()
+        s.points.push(s.points[i])
+        s.normals.push(s.normals[i])
+        s.uvs.push(s.uvs[i])
+        if s.colours.len() > i { s.colours.push(s.colours[i]) }
+        if s.joints.len() > i { s.joints.push(s.joints[i]); s.weights.push(s.weights[i]) }
+        s.tangents.push(way_along(sums[i * 2 + 1], s.normals[i]))
+        s.mirrored.push(true)
+    }
+    for t in 0..turned.len() { if turned[t] { for c in 0u64..3 { let i = s.corners[t * 3 + c].to_u64(); if used[i] == 3 { s.corners[t * 3 + c] = twin[i] } } } }
+}
+fn way_along(sum: gfx.V3, n: gfx.V3) -> gfx.V3 {
+    let flat = sum.sub(n.scale(n.dot(sum)))
+    if flat.length() > 0.000001 { return flat.unit() }
+    if std.f32.abs(n.y) < 0.9 { gfx.v3(0.0, 1.0, 0.0).cross(n).unit() } else { n.cross(gfx.v3(0.0, 0.0, 1.0)).unit() }
+}
+
+/// The same triangles once more, seen from behind: glTF turns the whole normal round there, bumps and all.
+fn with_back(mut s: gfx.Solid) {
+    let (n, corners) = (s.points.len(), s.corners.len())
+    for i in 0..n {
+        s.points.push(s.points[i])
+        s.normals.push(s.normals[i].scale(-1.0))
+        if !s.uvs.is_empty() { s.uvs.push(s.uvs[i]) }
+        if !s.colours.is_empty() { s.colours.push(s.colours[i]) }
+        if !s.joints.is_empty() { s.joints.push(s.joints[i]); s.weights.push(s.weights[i]) }
+        if !s.tangents.is_empty() { s.tangents.push(s.tangents[i].scale(-1.0)) }
+        if !s.mirrored.is_empty() { s.mirrored.push(!s.mirrored[i]) }
+    }
+    for t in 0..corners / 3 { for c in [0u64, 2, 1] { s.corners.push(s.corners[t * 3 + c] + n.to_u32()) } }
+}

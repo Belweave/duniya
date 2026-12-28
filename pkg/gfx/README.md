@@ -304,11 +304,11 @@ a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
 
 | Name | What it is | Example |
 |---|---|---|
-| `Frame` | Everything one frame is drawn from: `camera`, `camera_before`, `things`, `materials`, `lamps`, `ambient`, `sky`, `fog`, `pools`, `seconds`, `cut`, `parts`, `bloom`, `grade`. Exposure is `camera.exposure`. | above |
+| `Frame` | Everything one frame is drawn from: `camera`, `camera_before`, `things`, `materials`, `lamps`, `ambient`, `sky`, `fog`, `pools`, `bends`, `seconds`, `cut`, `parts`, `bloom`, `grade`. Exposure is `camera.exposure`. | above |
 | `Thing` | One drawn thing: `solid`, `material` (its place in `Frame.materials`), `now`, `before`, `casts` (throws a shadow, default true). | above |
 | `Thing.still(solid, material, at)` | A thing that did not move. | above |
 | `Place` | `position`, `rotation`, `scale`. | `gfx.Place { position: gfx.v3(0.0, 1.0, 0.0), scale: gfx.v3(2.0, 1.0, 1.0) }` |
-| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `glow_picture` (where and in what colour it glows), `wet` 0, `water_size` 1 (0.1 for a model on a table), `porosity` 0.5, `thin` 0 (light on its back comes through: cloth, paper), `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1. | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
+| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `glow_picture` (where and in what colour it glows), `wet` 0, `water_size` 1 (0.1 for a model on a table), `porosity` 0.5, `thin` 0 (light on its back comes through: cloth, paper), `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1; and for what somebody brings `surface`, `cut` 0, `ends` ([below](#brought-surfaces)). | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
 | `Lamp` | `id` (the same from frame to frame), `position`, `colour` (at one metre), `radius`, `kind`, `shadow`, `reach`, `in_fog` 1, `fast`, `contact` 0, `source` 0. | above |
 | `LampKind` | `.Round`, or `.Cone { towards, inner, outer }` in radians from its middle. | above |
 | `Shadow` | `.Never`, or `.Wanted(priority)`: a map if one is free, by priority and then by size on the picture. | `shadow: .Wanted(2)` |
@@ -334,34 +334,50 @@ a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
 
 | Name | What it is | Example |
 |---|---|---|
-| `Solid` | Triangles as data: `points`, `normals`, `tangents` (may be empty), `uvs` (may be empty), `corners`, counter-clockwise from outside. | `gfx.Solid { points, normals, corners }` |
+| `Solid` | Triangles as data: `points`, `normals`, `tangents`, `uvs`, `colours`, `mirrored` (each may be empty), `corners`, counter-clockwise from outside. | `gfx.Solid { points, normals, corners }` |
 | `Solid.box(half, cells)`, `Solid.ball(radius, around, down)` | Made by rule. | `gfx.Solid.ball(1.0, 48, 24)` |
 | `Solid.sheet(across, down, uv, at)` | A surface from `at(u, v)`. Its outside is where `u` crosses `v`. | `gfx.Solid.sheet(8, 8, [1.0, 1.0], { (u: f32, v: f32) -> gfx.V3 => gfx.v3(u, v, 0.0) })` |
 | `Solid.turned(height, around, down, radius)` | Turned about y, open at its ends. | `gfx.Solid.turned(0.4, 32, 6, { (v: f32) -> f32 => 0.3 - 0.24 * v })` |
 | `s.add(more)`, `s.triangles()`, `s.fault()` | Joins another in; counts; why the chip cannot take it. | `s.fault() is .None` |
-| `Image` | `rgba`, `Sizes.image_dots` square. A `picture` is sRGB; a `detail` is lean along u, lean along v, roughness, height. | `gfx.Image { rgba: bytes }` |
+| `Image` | `rgba`, `Sizes.image_dots` square, or `Sizes.large_dots` with `large`. `copies`: how its smaller copies are made. A `picture` is sRGB; a `detail` is lean along u, lean along v, roughness, height. | `gfx.Image { rgba: bytes }` |
 | `waves(u, v, across, down, seed)` | Smooth unevenness, 0 to 1, that repeats at the edges: for pictures made by rule. | `gfx.waves(0.3, 0.7, 5, 7, 1)` |
 | `SolidId`, `ImageId` | The handles. They stay good as long as the layer does. | |
+
+### Brought surfaces
+
+What a glTF material needs beside the above (`src/brought.blood`, `src/copies.blood`). [`props`](../props/README.md) fills all of it from a file. A frame with none of it draws what it did.
+
+| Name | What it is |
+|---|---|
+| `Material.surface` | A picture of the normal's x and y (128 is none), roughness, metal: glTF's, in one. `rough` and `metal` are multiplied by it, `bump` is the normal's scale. It takes the place of `detail` |
+| `Material.cut` | Above 0: what has less alpha than this in `picture` is a hole, for the eye and for the lamps, and the thing is seen from both sides. These surfaces have two pipelines of their own, the only ones with a `discard`; all others keep the chip's early depth test |
+| `Material.ends`, `Ends` | What a picture does beyond its edge, along u and along v: `.Again`, `.Mirrored`, `.Held` |
+| `Solid.colours`, `Solid.mirrored` | A colour a point; where the picture lies mirrored |
+| `Sizes.large`, `large_dots`, `LARGE`, `Images` | A second size of pictures, 1024 dots unless told otherwise. None are there until asked for |
+| `Sizes.picture_bytes()` | What all pictures take: 5.3 bytes a dot. 1.4 MB for 512 x 512, 5.6 for 1024 x 1024 |
+| `Copies` | `.Plain`, `.Colour` (light is averaged), `.Cut(least)` (as much of a leaf is there far off as near), `.Surface` (small bumps become roughness) |
+| `fitted`, `Dots`, `Light`, `surface_bytes`, `roughened`, `leaning` | A picture of any size and shape made square, and a `surface` picture from its parts |
 
 ### Drawing it
 
 | Name | What it is | Example |
 |---|---|---|
 | `Frames` | The service. `chip()`, `sizes()`, `add_solid(s)`, `add_image(i)`, `draw(frame)`, `present(frame, size)`, `present_and_read(frame, size)`, `enlarged_by()`, `times()`, `read(which)`. | `gfx.Frames.draw(frame)?` |
+| `Frames.make_room(sizes)` | Room for a level that wants more than the layer was opened with: meshes, pictures, bones. What was put there before is gone, so stock it again, also when nothing had to grow. No pipeline is made | above |
 | `Frames.Bgpu(sizes, how)` | The real layer. Every pipeline is made here and none later. | above |
 | `Frames.present(frame, size)` | Draws a frame to the window of `How.to`, `size` dots large, and waits for the display. `.Skipped` if the window took none. | `gfx.Frames.present(frame, size)? is .Presented` |
 | `Frames.write(canvas)`, `Gpu.write(canvas)` | Words over the next picture of either path, drawn or presented, and over that one only: a filled [`text.Canvas`](../text/README.md), begun at the picture's own size. They go on last, in the last pass, after the upscale. More than `WORDS_AT_MOST` (2048) boxes and letters, or a canvas of another size, are refused. With no canvas nothing is written or drawn. | `canvas.begin(2560, 1664); canvas.prompt(action); gfx.Frames.write(mut canvas)?` |
 | `Frames.TestBox(sizes)` | No chip: packs and refuses as the real one does, and draws one flat grey. | `provide { gfx.Frames.TestBox(gfx.Sizes {}) } { .. }` |
 | `FramesBelow` | What the real layer needs under it; provide it in the same `provide`. | above |
-| `Sizes` | Every size there is: `inner` 1280×832, `output` 2560×1664, `tile`, `slices`, `fog`, `shadows` 3, `shadow_dots` 1024, room for meshes and pictures, and the most of each thing in a frame. | `gfx.Sizes { shadows: 2 }` |
+| `Sizes` | Every size there is: `inner` 1280×832, `output` 2560×1664, `tile`, `slices`, `fog`, `shadows` 3, `shadow_dots` 1024, room for meshes and pictures of two sizes (`images` of `image_dots`, `large` of `large_dots`), and the most of each thing in a frame. | `gfx.Sizes { shadows: 2 }` |
 | `s.grid()`, `s.fault()` | The clusters across, down and deep; why these sizes cannot be. | `gfx.Sizes {}.fault() is .None` |
 | `MAPS_AT_MOST`, `LAMPS_AT_ONCE` | 8 shadow maps; 128 lamps lit in one picture, the largest first (`Packs.lamps_left_out` counts the rest). | |
 | `s.shown_at(size)` | These sizes for a window: all of its dots reckoned up to 1280 by 832 of them (`RECKONED_AT_MOST`), and from there on enlarged, three times each way at most. | `gfx.Sizes {}.shown_at(size).inner` |
 | `How` | `to`: `.OffScreen`, or a window (`host.Window.target()`). `timed`: each frame is waited for and timed. `plain`: no upscale over time and no jitter. `own`: our own upscale even where there is MetalFX. | `gfx.How { timed: true }` |
-| `Drew` | What `draw` did: `packs`, `particles`, `words`, `metalfx`, `pipelines`. | `gfx.Frames.draw(frame)?.pipelines == 19`; two more with a window: the tone map and the words in its format |
+| `Drew` | What `draw` did: `packs`, `particles`, `words`, `metalfx`, `pipelines`. | `pipelines` is `gfx.PIPELINES.len()` after every frame; two more with a window: the tone map and the words in its format |
 | `Packs` | Counts: `things`, `seen`, `triangles`, `lamps`, `lamps_left_out`, `asked`, `held`, `redrawn`, `cast_triangles`. | `drew.packs.held` |
 | `Frames.enlarged_by()` | `metalfx`; or `own: ` or `plain: ` and why. | `own: MetalFX is only on Metal` |
-| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the 12 passes and the 19 pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
+| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the passes and the pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
 | `Which` | What can be read back: `.Shown`, `.Motion`, `.Depth`, `.Light`. Slow: the frame is waited for. | `gfx.Frames.read(.Shown)?` |
 
 A frame over a budget, or one that names a mesh, material or picture that is not there, is refused with the number.
@@ -421,8 +437,25 @@ from Bones, an engine in Blood under the MIT licence: [COPIED.md](COPIED.md) say
 | `FRAME_GLOBALS_BYTES`, `LAMP_BYTES`, `THING_BYTES`, `MATERIAL_BYTES`, `SOLID_POINT_BYTES`, `FOG_BOX_BYTES`, `POOL_BYTES`, `CAST_BYTES` | Struct sizes. A test reads the shaders' own structs and holds every member to its place. |
 | `Fx` | The few foreign calls behind MetalFX. It is in `FramesBelow`; nobody else needs it. |
 
-**Skinned meshes** have a door and no more: the vertex stage reads points from a storage buffer by index, so a compute
-pass may write them. Nothing does yet, and their motion would need last frame's points as well.
+### Skin
+
+A mesh whose points go with bones (`Solid.joints`, `Solid.weights`: four a point) is bent on the chip, before everything else, by one compute pass for all figures (`src/skin.blood`).
+
+```blood
+let body = gfx.Frames.add_solid(mesh)?          // with joints and weights; drawn by itself it stands as it was modelled
+let one = gfx.Frames.add_bent(body)?            // a figure's own copy: each that stands otherwise than another wants one
+frame.things.push(gfx.Thing.still(one, material, place))
+frame.bends.push(gfx.Bend { solid: one, bones, centre, radius })
+```
+
+| Name | What it is |
+|---|---|
+| `Bend` | How a figure stands in this frame: of each bone three rows of four, from where the point was modelled to where it is; and a ball that holds it all, for what is left out of the picture is left out by it |
+| `Frame.bends` | One for each figure that has moved. One that is not in it stands as it stood |
+| `Frames.add_bent(of)` | Two sets of points, written by turns: the last frame's are still there, so the motion of every point is known and nothing smears. After a cut, or a frame in which it was not bent, it has none |
+| `Sizes.skinned`, `bends`, `bones` | Room for points with bones, and for the figures and all their bones in one frame. 0 unless asked for |
+
+A shadow map is drawn anew when a figure in its cone stands otherwise. Bones that stretch one way only bend the normals a little wrong. No morphs.
 
 ### The proof place
 
@@ -452,10 +485,10 @@ A home for tool programs outside engine packages would take those two away again
 
 ## Not here
 
-In neither path: textures from files, sound.
+In neither path: sound. Pictures and models from files come in through [`props`](../props/README.md).
 
 In the deferred path: a sun and its cascades, baked light and probes,
-skinned meshes, skin, hair, eyes, depth of field, open water, UI, ids of what is under a dot.
+the scattering of skin, hair, eyes, depth of field, open water, UI, ids of what is under a dot.
 
 bgpu v0.1.3 traps on Metal when a bind group has fewer buffers than the one before it
 ([bgpu#11](https://github.com/Joseluk/bgpu/issues/11)). The lit group of `frames_bgpu.blood` steps round it: its clusters are

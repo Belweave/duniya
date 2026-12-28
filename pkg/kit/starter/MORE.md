@@ -1,0 +1,172 @@
+# {{NAME}}: people, water, a scene, sounds of its own, lamps that move
+
+Each piece can be put in as it stands, in this order, on top of the new game as it came. A test of the engine does so and plays it. `AGENTS.md` has the round
+(change, `swap`, `step`, `look`) and the first six things.
+
+## Somebody else
+
+In `level.blood`, into `kit.Level {` at the end, behind `open: 0.55`. Their feet, and the way they face in degrees:
+
+```blood
+        people: [
+            kit.person("guard", kit.at(-5.5, 0.0, 3.5), 90.0).dressed(kit.rgb(0.07, 0.10, 0.17), kit.rgb(0.04, 0.04, 0.05)).with(.Helmet, kit.rgb(0.1, 0.1, 0.11))
+            kit.person("porter", kit.at(3.0, 0.0, -6.5), 0.0).with(.Pack, kit.rgb(0.2, 0.14, 0.08))
+        ]
+```
+
+In `game.blood`, fields of `State`:
+
+```blood
+    folk: kit.Folk = kit.Folk {},
+    out: bool = false,
+```
+
+And `after`, whole. Whoever nothing is said of stands still.
+
+```blood
+fn after(mut g: State) needs { api.World } {
+    g.folk.begin(LEVEL, g.me)                     // first: who can be seen, and what can be heard
+    if g.folk.goes(LEVEL, "porter", if g.out { kit.at(3.0, 0.0, 4.5) } else { kit.at(3.0, 0.0, -6.5) }, 1.3) { g.out = !g.out }
+}
+```
+
+In `door.blood`, into `table`, so that `look` and `step` say what each of them does:
+
+```blood
+    kit.folk<State>(mut t) { g => g.folk.now(LEVEL) }
+```
+
+They find the way round walls, crates, each other and shut gates: an upright piece that `.goes()` is a door to them, open once it is out of the way. They do not wade
+deeper than half a metre. `kit.mark("lawn", ..).closed()` is ground they keep off, until `g.folk.opens(LEVEL, "lawn", true)`.
+
+## One who hunts
+
+In `game.blood`, above `State`. `kit.Hunter` has the rest of the numbers, each explained (`pkg/kit/src/people.blood` in the engine).
+
+```blood
+/// Where he walks, how fast, how far he sees and how near is caught.
+const GUARD: kit.Hunter = kit.Hunter { round: [kit.at(-5.5, 0.0, 3.5), kit.at(4.0, 0.0, 3.5), kit.at(-5.5, 0.0, -2.0)], waits: 1.0, sees: 9.0 }
+```
+
+At the end of `after`:
+
+```blood
+    let guard = g.folk.hunts(LEVEL, "guard", GUARD)
+    if guard.caught {
+        g.say.speaks("The guard", "Out with you.", 3.0)
+        let _ = kit.puts(LEVEL, "player", LEVEL.start, LEVEL.facing)
+        g.folk.forgets(LEVEL, "guard")
+    }
+```
+
+`guard.doing` is `.Walks`, `.Stands`, `.Wonders`, `.Chases`, `.Searches` or `.LooksRound`; `.sees`, `.after`, `.alert` and `.far` say the rest. He sees a player whose torch is
+on from farther (`lit`). He hears steps by their speed and the ground, splashes, and things that fall, half as well through a wall; Q held is soft. What falls he goes to
+see: throw something (`kit.throws(LEVEL, "NAME", kit.ahead().scale(7.0))`), or make a noise yourself: `g.folk.noise(kit.at(4.0, 0.0, 4.0), 12.0)`, between
+`begin` and `hunts`. Change a number, `swap`, and he has it where he stands.
+
+## Asking the world
+
+In `happens` or `after`. A place is `kit.at(..)`; distances in metres, angles in degrees.
+
+| Ask | Answer |
+|---|---|
+| `kit.between(LEVEL, from, to)` | the first thing on the way: `.at`, `.far`, `.what`; or `.None` |
+| `kit.is_seen(from, towards, 60.0, 12.0, place)` | whether a place is in a cone, with nothing between |
+| `kit.torch_on(g.me)`, `kit.torch_shines_on(g.me, LEVEL, "gate")`, `kit.torch_shines_at(g.me, place)` | the player's torch |
+| `kit.lamp_shines_at(LEVEL, LIGHT, g.say, "lantern", kit.player())` | whether a lamp's light falls there |
+| `kit.depth_of(LEVEL, "player")`, `kit.stepped_in_water(LEVEL, "player")` | metres of water over the feet; `.In` or `.Out` in the tick it happens (`after` only) |
+| `kit.stands_on(LEVEL, "player")`, `kit.piece_now(LEVEL, "gate")`, `kit.person_now(LEVEL, "guard")` | what is under them; where a thing or a person is now |
+| `kit.puts(LEVEL, "player", feet, degrees)` | puts somebody elsewhere at once; false if there is no room |
+
+## Water
+
+In `level.blood`, into the same place as `people`. Here it is a trough on the yard's floor with a rim round it, and what is in it floats.
+
+```blood
+        pools: [kit.Pool { low: kit.at(-6.6, 0.0, -0.6), high: kit.at(-4.6, 0.1, 1.4), name: "trough", most: .Some(0.8) }]
+```
+
+Into the list under `let all`:
+
+```blood
+        kit.slab(kit.at(-6.7, 0.0, -0.7), kit.at(-4.5, 0.9, -0.6), kit.STONE)
+        kit.slab(kit.at(-6.7, 0.0, 1.4), kit.at(-4.5, 0.9, 1.5), kit.STONE)
+        kit.slab(kit.at(-6.7, 0.0, -0.6), kit.at(-6.6, 0.9, 1.4), kit.STONE)
+        kit.slab(kit.at(-4.6, 0.0, -0.6), kit.at(-4.5, 0.9, 1.4), kit.STONE)
+        kit.box(kit.at(-5.6, 0.25, 0.4), kit.at(0.5, 0.4, 0.5), kit.WOOD).named("tub").loose(20.0)
+```
+
+At the end of `happens`: when the gate is opened, the trough fills. Say it once, when it is to begin.
+
+```blood
+    if g.opened && kit.water_level(LEVEL, "trough") < 0.2 && !kit.water_moves(LEVEL, "trough") { let _ = kit.fills(LEVEL, "trough", 0.75, 4.0) }
+```
+
+What is loose floats if it is lighter than its own size in water (a metre each way is 1000 kg), and can be stood on while it does.
+
+## Lamps that move
+
+In `light.blood`, into the list under `lamps`. In a hand, `at` does not count, and `to` is which way it shines, seen from `at`: here ahead and a little down.
+
+```blood
+        kit.Lamp { name: "hand", at: kit.at(0.0, 0.0, 0.0), to: .Some(kit.at(0.0, -0.45, 1.0)), colour: kit.rgb(22.0, 13.0, 5.0), wide: 130.0, soft: 0.9, reach: 10.0, hum: 0.0, glass: 0.07 }.carried("guard")
+```
+
+`wire: 1.2, sway: 6.0` hangs one on 1.2 m of wire and swings it by 6 degrees; `.turns(24.0)` turns a cone by 24 degrees a second. The game puts one elsewhere with
+`g.say.moves(LIGHT, "alley", kit.at(..), .Some(kit.at(..)))`, in every tick it is not where the file hangs it. Shadow, beam, glass and hum go with it, and every
+piece that is `.with` it and `.air()`, as a lantern of `RECIPES.md`. No hash
+knows of it unless you ask `kit.lamp_shines_at`.
+
+## A scene
+
+In `game.blood`, above `State`. What happens when, in seconds from the beginning; `gives` is the last.
+
+```blood
+const OPENING: kit.Scene = kit.Scene { acts: [
+    kit.after(0.0).looks(kit.at(5.0, 3.6, -5.0), kit.at(-2.0, 1.0, 3.0), 0.0)
+    kit.after(0.5).tells("They lock up at ten.", 3.0)
+    kit.after(1.0).looks(kit.at(-0.5, 2.0, -6.0), kit.at(-2.0, 1.2, 1.0), 3.0)
+    kit.after(4.4).gives(1.8)
+] }
+```
+
+A field of `State`, and in `happens` this line in place of `kit.walk(mut g.me, PACE)`:
+
+```blood
+    playing: kit.Playing = kit.Playing {},
+```
+
+```blood
+    g.playing.plays(OPENING, mut g.me, PACE, mut g.say)
+```
+
+In `door.blood`, `fresh` so that it is on from the very first picture, and a line into `table`:
+
+```blood
+    fn fresh(_seed: u64) -> State { State { playing: kit.opening(OPENING) } }
+```
+
+```blood
+    kit.scene<State>(mut t) { g => g.playing.control }
+```
+
+One that begins later: leave `fresh` as it was and say `g.playing.begins()`. `.walks(place, degrees, 1.4)` walks the player to a spot, `.sends("porter", place, 1.4)`
+somebody else (then `g.playing.people(LEVEL, mut g.folk)` in `after`, behind `begin`). Enter skips it, and the world is then as if it had been watched. While `g.playing.on()`
+somebody still has the picture.
+
+## Sounds of its own
+
+WAV files in a folder `sounds/` beside `game/`, and `sounds/CREDITS.txt` that says where each is from and on what terms: it goes into the app. In `level.blood`, beside `people`:
+
+```blood
+        sounds: [kit.sound("rain", "sounds/rain.wav").everywhere().loud(0.6), kit.sound("whistle", "sounds/whistle.wav")]
+```
+
+At the end of `after`:
+
+```blood
+    if guard.sees && guard.alert >= 1.0 && g.say.own.is_empty() && api.World.tick() % 90 == 0 { g.say.plays_own(LEVEL, "whistle", kit.person_now(LEVEL, "guard"), 1.0) }
+```
+
+A loop is `.at(kit.at(..))`, `.on("NAME")` of a piece or a person, or `.everywhere()`; `g.say.loud(LEVEL, "rain", 0.3)` turns it down, said in every tick. Walls muffle it and halls
+ring with it as with the engine's own. `.speech()` marks a voice, and the rest is turned down under it. `./duniya listen` says what came of it: nobody here can hear.

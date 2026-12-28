@@ -1,7 +1,7 @@
 # 17 — Bringing your own
 
 *Built: the reader of GLB models, a judge of their shapes, and a tool that shows a file ([section 7](#7-the-glb-reader)). Not built: the
-`bring` command, mending, the record of where a file came from, every other reader but BVH, and a level that uses such a model. A trial of motion and
+`bring` command, mending, the record of where a file came from, and every other reader but BVH. A level uses such a model by a line of its own ([`pkg/props`](../../pkg/props/README.md)). A trial of motion and
 sound was made in December 2026; section 6 has what it showed.*
 
 ## 1. The idea to hold on to
@@ -137,7 +137,7 @@ a room seen from within, a thing that hangs in the air. It says what it did not 
 gets the same words on every machine.
 
 **A body for it.** `phys.World.add_hull` makes a solid for physics out of a model's points (`Model.at_rest()` gives them where they stand): at most 44
-corners and no hollows. Nothing joins the two yet, and no brought model has been dropped in a world.
+corners and no hollows. [`pkg/props`](../../pkg/props/README.md) joins the two, and `gfx`: a line of a level puts a file into the world (D-167).
 
 **What it was tried on.** Fourteen files, all read, with no warning; every count and bound equal to what the file declares, as read by other code.
 

@@ -25,6 +25,12 @@ package whose `main` is the shipped program. That program is the game's own loop
 - finds `built.APP`, a `ship.Built` that the tool writes: name, identifier, version, and the id of the half's sources;
 - starts its half with `play.start_on(setup, ship.half(built.APP)?)`: no file is loaded, and nothing can be swapped.
 
+**Models** ([`props`](../props/README.md)): `"models": {"list": "models.txt", "credits": ["credits.txt"]}` names a list of a level's lines, whose GLB files lie beside it. The tool
+puts the list and each file into the bundle and refuses one that is missing; `built.APP.models` is then true, and the program gives the list to its level, as `pkg/walk/app` does.
+
+A game of one's own (`duniya new`) names its models in its level (`kit.model`), and nothing in `app.json`: the program that was built is asked for them (its word `models`), and each goes into the bundle under the path it has in the game's
+folder. `credits.txt` beside a model must say whose it is, or no app is made.
+
 **A game brings its own `identifier`**, under a domain that its maker owns, the other way round: `com.example.my-game`. The one in
 `pkg/walk/app/app.json` is the grey room's and nobody else's. macOS knows a program by it: the player's folder, its shaders and what it was
 allowed are kept under it, so two games with one identifier share them, and one that changes it leaves its players' files behind.
@@ -84,6 +90,8 @@ The grey room, Apple M3, macOS 27.0.1, Blood 0.0.25, 27 December 2026. `ship.py`
 | The clips | 1,155,324 |
 | Icon, notices, seal | 187,823 |
 | All of the bundle | 9,561,211; as a zip 5,107,571 |
+
+Since a level can bring models (D-167) the program is 0.9 MB larger, for the reader of GLB files and its decoders of PNG, JPEG and WebP: 10,175,072 on an Apple M4, where it was 9,268,800 the hour before.
 
 `--opt=s` would make the program 1.6 MB smaller, and is not used: it is slower. In cycles, by turns with `--release` on a quiet machine,
 medians of four runs, the tick took 15 per cent more, the search for a pose 14 and making a frame's list 26; with `--lto=full` 7, 10 and 4.

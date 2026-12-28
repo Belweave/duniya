@@ -83,6 +83,15 @@ pub service World {
     fn room() -> u32                             // how many more may be made
     fn remove(body: u64) -> bool                 // one the game made; never one of the level
     fn set_velocity(body: u64, velocity: V3, spin: V3) -> bool
+
+    // those who walk by themselves: the words of `pkg/kit` for it are `kit.Folk`
+    fn put_walker(walker: u32, feet: V3, facing: f32) -> bool          // elsewhere at once; false if there is no room
+    fn prey(p: Prey) -> bool                     // who may be hunted, and
+    fn noise(n: Noise) -> bool                   // what is to be heard, for all who think after it in this call
+    fn lend(part: u32, page: Page) -> bool       // what the next one who thinks remembers, page by page
+    fn habits(h: Habits) -> bool                 // how that one sees, hears, suspects and goes
+    fn think(walker: u32, going: Going) -> Thought                     // what it does, and a wish for `steer`
+    fn page(part: u32) -> Page                   // what it remembers now, to be kept in the state
 }
 ```
 

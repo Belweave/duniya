@@ -276,10 +276,10 @@ PLANTS = [
      "vec3<f32>(0.0)) * g.jitter.z;", "vec3<f32>(0.0));",
      "test", F_GLOW, "by the curve"),
     ("frame: a pipeline is made while frames are drawn", "frames_bgpu.blood",
-     "    s.fill(g.pack)\n", "    s.fill(g.pack)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
+     "    s.fill(g.pack, g.stock()?)\n", "    s.fill(g.pack, g.stock()?)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
      "test", F_PIPES, "assert drew.pipelines.to_u64() == PIPELINES.len()"),
     ("frame: the frame's bytes are sent to the chip forty times", "frames_bgpu.blood",
-     "    s.fill(g.pack)\n", "    for _ in 0u32..40 { s.fill(g.pack) }\n",
+     "    s.fill(g.pack, g.stock()?)\n", "    for _ in 0u32..40 { s.fill(g.pack, g.stock()?) }\n",
      "test", F_ASKED, "heap_budget_exceeded"),
     ("frame: a part that did not run is given the time it took when it last did", "frames_bgpu.blood",
      "if drawn & (1u32 << p.to_u32()) == 0 || (p == 8 && metalfx) { continue }", "if (p == 8 && metalfx) || p == 7 { continue }",
@@ -388,8 +388,8 @@ PLANTS = [
      "MetalFX.framework/MetalFX\"", "MetalFX.framework/MetalFY\"",
      "frame.sh", "upscale", "this system has no MetalFX.framework"),
     ("frame: a pipeline is made while the proof's frames are drawn", "frames_bgpu.blood",
-     "    s.fill(g.pack)\n", "    s.fill(g.pack)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
-     "frame.sh", "steady", "20"),
+     "    s.fill(g.pack, g.stock()?)\n", "    s.fill(g.pack, g.stock()?)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
+     "frame.sh", "steady", "after each setting: 23"),
     ("frame: the fog has four times the cells", "proof.blood",
      "} else { gfx.Sizes { images: 4 } }", "} else { gfx.Sizes { images: 4, fog: [256, 168, 100] } }",
      "frame.sh times", "time of fog", "of 0.9 ms"),
@@ -554,9 +554,9 @@ PLANTS = [
      "test", F_COSTS, "nobody took"),
 ]
 
-# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality and of the words. One door leads all of them to it
+# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures and of brought surfaces. One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5
+ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4
 
 
 def run(args):
@@ -661,4 +661,4 @@ def main():
     sys.exit(1 if survived else 0)
 
 
-main()
+if __name__ == "__main__": main()

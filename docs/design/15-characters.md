@@ -233,8 +233,8 @@ must be led in again, or stepped from an earlier tick. Faces and secondary motio
 
 ## 2. AI (D-116)
 
-Built are the ground under it, [`pkg/nav`](../../pkg/nav/README.md) and [`pkg/mind`](../../pkg/mind/README.md) (D-162), and one hunter made of them, which so far
-hunts in a test only. Skills, posts, the coordinator and the companion are design.
+Built are the ground under it, [`pkg/nav`](../../pkg/nav/README.md) and [`pkg/mind`](../../pkg/mind/README.md) (D-162), one hunter made of them, and the words
+by which a game has people and hunters in its level, [`pkg/kit`](../../pkg/kit/README.md) (D-170). Skills, posts, the coordinator and the companion are design.
 
 ### Structure
 
@@ -264,6 +264,8 @@ true. What one character remembers of it is sixteen numbers, and lies in the sna
   at the last known place. Enemies do not cheat on position.
 - **Suspicion** rises with how clearly somebody is sensed and falls slowly. A mood begins at a higher level than it
   ends at (alarmed at 1, no longer under 0.45), or it would flicker at the border.
+- **What is over at once is not heard as steps are.** Steps have to go on for a while before they are taken for somebody. A thing that falls makes curious in one tick, and is gone and
+  looked for; it alarms nobody by itself.
 - **Counts, not time**: a hunter casts at most four rays a tick to see, to those who would be clearest, however many players there are.
 
 ### Space

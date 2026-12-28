@@ -53,7 +53,7 @@ together measured 1.74 ms in the alley (980,000 triangles, seven lamps) and abou
 million triangles, 64 lights), so their two lines of 2.0 have room for real materials.
 
 **Built** (`pkg/gfx`, `Frames.draw`; its [README](../../pkg/gfx/README.md)): G-buffer, clusters and lighting, shadowed spots, fog, reflections, rain, splashes and
-glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); bloom and a grade, a picture for glow, light through thin things, a mirror that settles, fire, smoke, snow and the like, and quality in steps (D-166); and the same frame in a window. Not built: the bake and its lookup, capsule shadows, skin, hair and eyes, depth of field, motion blur, UI, sun cascades.
+glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); bloom and a grade, a picture for glow, light through thin things, a mirror that settles, fire, smoke, snow and the like, and quality in steps (D-166); surfaces with holes and glTF's materials, and figures bent on the chip (D-167); and the same frame in a window. Not built: the bake and its lookup, capsule shadows, morphs on the chip, the scattering of skin, hair and eyes, depth of field, motion blur, UI, sun cascades.
 
 **Timed** (macOS 27.0.1, load 3.8 before and 4.0 after; 355,000 triangles, 51 lamps, 3 shadow maps, 9,960 particles): the whole frame
 **8.12 ms** of 12.7 (before D-159), the 99th of 100 frames 8.62. G-buffer and lighting 2.60 of 4.0, shadows 0.44 of 1.8, fog 0.55 of 0.9, reflections 0.33 of 0.9, transparents 0.66 of 0.7, the last pass 0.45 of 1.3, the upscale 2.94 of 3.1.

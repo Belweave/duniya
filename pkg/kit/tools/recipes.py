@@ -59,9 +59,15 @@ def main(a):
         r = subprocess.run([PROGRAM, "new", name, "--json"], cwd=base, env=env, capture_output=True, text=True)
         if not hold(f"new `{name}`", r.returncode == 0, r.stdout + r.stderr): return None
         made.append(base / name)
+        # The files the recipe of a model names, made in code: nobody's are needed.
+        (base / name / "props").mkdir()
+        for own, of in (("keeper", "figure"), ("chest", "crate")): shutil.copy(base / f"models/{of}.glb", base / name / f"props/{own}.glb")
         hold("it loads", do(base / name, "load").get("ok"))
         return base / name
 
+    b = subprocess.run(["blood", "build", "--release", "props.made.main", "-o", base / "made"], cwd=ROOT, capture_output=True, text=True)
+    if not hold("the maker of models builds", b.returncode == 0, b.stdout + b.stderr): return 1
+    subprocess.run([base / "made", base / "models", "512"], capture_output=True)
     try:
         at = None
         for name, code, shell in recipes():

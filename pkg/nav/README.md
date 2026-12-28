@@ -24,7 +24,7 @@ let wish = mesh.steer(mut way, me, near, nav.Filter {})  // a direction, how har
 |---|---|
 | `Shapes` | What stands fixed: `box`, `body_box`, `mesh` (one-sided ground as `phys` takes it, or a closed solid), `zone`, `door`, `link`, `finer` |
 | `Walker`, `Walker.of`, `.leaping` | Whose size the mesh is for. It stays on the ground unless it is told how it leaps and how deep it lets itself fall |
-| `bake(shapes, how)` | The mesh, or `NotBaked` with the reason |
+| `bake(shapes, how)`, `bake_alone(shapes, how)` | The mesh, or `NotBaked` with the reason. The second needs no threads and gives the same bytes |
 | `Mesh.path`, `path_between` | The way, written into a `Way`: up to 16 corners, `partial` if the goal cannot be reached, `cut` if it has more |
 | `Mesh.ray`, `nearest`, `height` | A straight line along the ground; the ground nearest to a place; how high it is there |
 | `Mesh.steer` | One tick along a way, going round walkers and crates |

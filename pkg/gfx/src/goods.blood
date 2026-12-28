@@ -1,0 +1,102 @@
+/// What a place brings to the chip: its meshes, pictures and bones, and the lists a frame fills with things and materials. It is apart from the pipelines and
+/// from what is as large as the picture, so a layer that outlives one place can be given room for the next (`Frames.make_room`).
+namespace gfx
+
+/// The room for a place, of `more`, in what is otherwise `s`.
+fn Sizes.stocked(s: Sizes, more: Sizes) -> Sizes {
+    Sizes {
+        solids: std.num.max(s.solids, more.solids), points: std.num.max(s.points, more.points), corners: std.num.max(s.corners, more.corners)
+        things: std.num.max(s.things, more.things), materials: std.num.max(s.materials, more.materials)
+        skinned: std.num.max(s.skinned, more.skinned), bends: std.num.max(s.bends, more.bends), bones: std.num.max(s.bones, more.bones)
+        // Pictures are what is dear: no more of them than are wanted.
+        images: more.images, image_dots: more.image_dots, large: more.large, large_dots: more.large_dots
+        ..s
+    }
+}
+/// Whether there is room for `more` already.
+fn Sizes.has_room(s: Sizes, more: Sizes) -> bool {
+    s.stocked(more) == Sizes { images: more.images, large: more.large, large_dots: more.large_dots, ..s } && more.image_dots == s.image_dots && more.images <= s.images
+        && more.large <= s.large && (more.large == 0 || more.large_dots == s.large_dots)
+}
+
+@derive(Copy)
+struct Goods {
+    points: bgpu.Buffer
+    corners: bgpu.Buffer
+    things: bgpu.Buffer
+    lists: bgpu.Buffer
+    materials: bgpu.Buffer
+    skins: bgpu.Buffer
+    bones: bgpu.Buffer
+    jobs: bgpu.Buffer
+    work: bgpu.Buffer
+    pictures: bgpu.Texture
+    large: bgpu.Texture
+    mesh_group: bgpu.BindGroup
+    skin_group: bgpu.BindGroup
+    /// Of the pictures as colours and as numbers, and the same of the large ones.
+    views: [bgpu.TextureView; 4]
+}
+
+fn Goods.new(d: bgpu.Device, w: Works, s: Sizes) -> Goods needs { bgpu.Gpu, std.Log } {
+    let storage = bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST
+    let points = d.create_buffer(label: "points", size: s.points.to_u64() * SOLID_POINT_BYTES, usage: storage)
+    let corners = d.create_buffer(label: "corners", size: s.corners.to_u64() * 4, usage: bgpu_types.BufferUsages.INDEX | bgpu_types.BufferUsages.COPY_DST)
+    let things = d.create_buffer(label: "things", size: s.things.to_u64() * THING_BYTES, usage: storage)
+    // Every thing once for the camera and once for each map.
+    let lists = d.create_buffer(label: "lists", size: s.things.to_u64() * (1 + s.shadows.to_u64()) * 4, usage: storage)
+    let materials = d.create_buffer(label: "materials", size: s.materials.to_u64() * MATERIAL_BYTES, usage: storage)
+    let skins = d.create_buffer(label: "skins", size: std.num.max(s.skinned, 1).to_u64() * SKIN_BYTES, usage: storage)
+    let bones = d.create_buffer(label: "bones", size: std.num.max(s.bones, 1).to_u64() * BONE_BYTES, usage: storage)
+    let jobs = d.create_buffer(label: "bends", size: std.num.max(s.bends, 1).to_u64() * JOB_BYTES, usage: storage)
+    let work = d.create_buffer(label: "bends, by workgroup", size: (if s.bends > 0 { s.points / BENT_AT_ONCE + s.bends } else { 1 }).to_u64() * 8, usage: storage)
+    let pictures = picture_list(d, "pictures", s.images, s.image_dots)
+    let large = picture_list(d, "large pictures", s.large, s.large_dots)
+    let views = [
+        d.create_view(pictures, dimension: .Some(.D2Array), format: .Some(.Rgba8UnormSrgb)), d.create_view(pictures, dimension: .Some(.D2Array))
+        d.create_view(large, dimension: .Some(.D2Array), format: .Some(.Rgba8UnormSrgb)), d.create_view(large, dimension: .Some(.D2Array))
+    ]
+    Goods {
+        points, corners, things, lists, materials, skins, bones, jobs, work, pictures, large, views
+        mesh_group: d.create_bind_group(label: "meshes", layout: w.mesh_layout, entries: [
+            .{ binding: 0, resource: points.as_entire_binding() }, .{ binding: 1, resource: things.as_entire_binding() }, .{ binding: 2, resource: lists.as_entire_binding() },
+            .{ binding: 3, resource: materials.as_entire_binding() }, .{ binding: 4, resource: .TextureView(views[0]) }, .{ binding: 5, resource: .TextureView(views[1]) },
+            .{ binding: 6, resource: .Sampler(w.wrap) }, .{ binding: 7, resource: .TextureView(w.water_view) }, .{ binding: 8, resource: .TextureView(views[2]) }, .{ binding: 9, resource: .TextureView(views[3]) },
+        ])
+        skin_group: d.create_bind_group(label: "skin", layout: w.skin_layout, entries: [
+            .{ binding: 0, resource: points.as_entire_binding() }, .{ binding: 1, resource: skins.as_entire_binding() }, .{ binding: 2, resource: bones.as_entire_binding() },
+            .{ binding: 3, resource: jobs.as_entire_binding() }, .{ binding: 4, resource: work.as_entire_binding() },
+        ])
+    }
+}
+/// Pictures of one size with their smaller copies; one dot when there are to be none.
+fn picture_list(d: bgpu.Device, label: str, many: u32, dots: u32) -> bgpu.Texture needs { bgpu.Gpu, std.Log } {
+    let wide = if many > 0 { dots } else { 1 }
+    let read = bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST
+    d.create_texture(label: label.clone(), size: .{ width: wide, height: wide, depth_or_array_layers: std.num.max(many, 1) }, mip_level_count: levels_of(wide), format: .Rgba8Unorm, usage: read, view_formats: [.Rgba8UnormSrgb])
+}
+
+fn Goods.drop(o: Goods, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    for x in [o.mesh_group, o.skin_group] { d.drop(bgpu.AnyResource.BindGroup(x)) }
+    for x in o.views { d.drop(bgpu.AnyResource.TextureView(x)) }
+    for x in [o.pictures, o.large] { d.drop(bgpu.AnyResource.Texture(x)) }
+    for x in [o.points, o.corners, o.things, o.lists, o.materials, o.skins, o.bones, o.jobs, o.work] { d.drop(bgpu.AnyResource.Buffer(x)) }
+}
+
+/// Room for another place, and nothing of the last one. What is there is kept when it is enough; else it is made anew, and the next frame is one after a cut.
+fn Studio.make_room(s: Studio, mut g: Going, room: Sizes) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    g.spans.clear()
+    g.images = Images {}
+    g.pack.forget()
+    if g.goods is .Some(_) && g.pack.sizes.has_room(room) { return }
+    let sizes = g.pack.sizes.stocked(room)
+    if sizes.fault() is .Some(why) { fail GpuError { why } }
+    // What names the old lists goes first.
+    s.let_go(mut g)
+    if g.goods is .Some(old) { old.drop(s.device) }
+    g.goods = .Some(Goods.new(s.device, s.works, sizes))
+    s.lay_out(mut g, sizes)?
+    wrong(s.device, "making room for a place")?
+}
+/// The lists there are. They are made with the layer.
+fn Going.stock(g: Going) -> Goods fails { GpuError } { match g.goods { .Some(o) => o, .None => fail GpuError { why: "there is no room for meshes: the last change of it failed" } } }

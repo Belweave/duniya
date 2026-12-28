@@ -258,7 +258,25 @@ own mesh as it is; cloth, cables, faces and whatever is `.air()` never.
 
 ## A model from a file
 
-Not in this version: every shape here is made in code. See the engine's `docs/status.md`.
+A `.glb` in the game's folder, `props/keeper.glb` here, is a piece like the others. The first is a figure with a clip of its own, on the step that is empty for it;
+the second lies there and can be pushed.
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.model("props/keeper.glb", kit.at(0.0, 0.4, -0.5)).turned(kit.at(0.0, 180.0, 0.0)).named("keeper").plays("first")
+        kit.model("props/chest.glb", kit.at(-2.6, 0.0, -1.9)).named("chest").loose(18.0)
+```
+
+```sh
+./duniya show chest
+./duniya look --view from:-1.2,1.7,-4.6:at:-0.5,0.9,-0.4
+```
+
+The place is where its foot stands. `show` says how large it is, what one bumps into and why, and what of the file is not shown. `./duniya guide models` has all its words, and what comes
+well out of a model maker: one binary `.glb`, metres, y up, front along +z, up to 20,000 triangles, one or two materials, pictures of 1024 dots. An app and a page carry it, and
+want `props/credits.txt` that says whose it is. A file you wrote again is taken by the next `swap`. A scene that is lit for made shapes suits a model as well: hang a lamp near it, for
+metal and glass show what they mirror.
 
 ## When it is too much
 

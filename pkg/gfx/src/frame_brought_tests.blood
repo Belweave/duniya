@@ -1,0 +1,207 @@
+/// What a brought surface asks of the frame: pictures of two sizes, glTF's surface picture, holes, edges and coloured points.
+/// Those that draw want a chip, as in frame_tests.blood.
+namespace gfx
+
+fn square(dots: u32, at: (u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(dots.to_u64() * dots.to_u64() * 4)
+    for y in 0..dots { for x in 0..dots { for b in at(x, y) { out.push(b) } } }
+    out
+}
+
+test "copies: a fine chequer of black and white is as bright far off as near, and one colour stays that colour" {
+    let b = copies_of(square(16, { (x: u32, y: u32) -> [u8; 4] => if (x + y) % 2 == 0 { [255u8, 255, 255, 255] } else { [0u8, 0, 0, 255] } }), 16, .Colour)
+    assert b.len() == 5 && b[4].len() == 4
+    // Half the light is byte 188, not 128.
+    for level in 1u64..5 { assert b[level][0] == 188 && b[level][3] == 255 }
+    for k in [1u8, 17, 90, 200, 254] {
+        let one = copies_of(square(8, { (_x: u32, _y: u32) -> [u8; 4] => [k, 0, 255, 255] }), 8, .Colour)
+        assert one[3] == [k, 0u8, 255, 255]
+    }
+}
+
+test "copies: a leaf with holes has as many of them far off as near, and its rim is not coloured by them" {
+    // Small green spots, strewn, on purple that is not there: a plain mean would fall under the least alpha nearly everywhere.
+    let leaf = square(64, { (x: u32, y: u32) -> [u8; 4] => if scattered(x / 2, y / 2, 5) < 0.3 { [40u8, 200, 60, 255] } else { [250u8, 0, 250, 0] } })
+    let want = part_there(leaf, 64, 0.5)
+    assert want > 0.2 && want < 0.35
+    let all = copies_of(leaf, 64, .Cut(0.5))
+    for level in 1u64..4 {
+        let has = part_there(all[level], 64 >> level.to_u32(), 0.5)
+        if has < want - 0.08 || has > want + 0.08 { std.test.fail_msg("copy $level has $has of its dots and the picture $want") }
+    }
+    for level in all { for i in 0..level.len() / 4 { assert level[i * 4] == 40 && level[i * 4 + 1] == 200 && level[i * 4 + 2] == 60 } }
+}
+
+test "copies: bumps too small to be seen make a surface rougher, and a smooth one stays as smooth" {
+    let bumps = square(8, { (x: u32, _y: u32) -> [u8; 4] => [if x % 2 == 0 { 48u8 } else { 208 }, 128, 51, 255] })
+    let far = copies_of(bumps, 8, .Surface)
+    assert far[1][0] == 128 && far[1][1] == 128 && far[1][2] > 150 && far[1][3] == 255
+    let flat = copies_of(square(8, { (_x: u32, _y: u32) -> [u8; 4] => [160u8, 128, 51, 0] }), 8, .Surface)
+    assert flat[3] == [160u8, 128, 51, 0]
+}
+
+test "a picture of any size and shape is made square: means where it shrinks, between two where it grows, squares where it is to have them" {
+    // Eight by two: the left half red, the right half blue.
+    let wide: Vec<u8> = []
+    for _ in 0..2 { for x in 0..8 { for b in if x < 4 { [255u8, 0, 0, 255] } else { [0u8, 0, 255, 255] } { wide.push(b) } } }
+    let d = Dots.of_colour(wide, 8, 2, false)
+    let small = d.fitted(4).colour_bytes(false)
+    assert small.len() == 64 && small[0] == 255 && small[4] == 255 && small[8] == 0 && small[10] == 255
+    let large = d.fitted(16).colour_bytes(false)
+    assert large.len() == 1024 && large[4 * 4] == 255 && large[4 * 12 + 2] == 255 && large[7 * 4] < 255 && large[7 * 4] > 128
+    let squares = d.fitted(16, true).colour_bytes(false)
+    for i in 0..squares.len() / 4 { assert (squares[i * 4] == 255) == (i % 16 < 8) && (squares[i * 4 + 2] == 255) == (i % 16 >= 8) }
+    // Three dots to two: the middle one is shared.
+    let three = Dots { wide: 3, high: 1, at: [0.0f32, 0.0, 0.0, 1.0, 0.6, 0.6, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0] }.fitted(2)
+    assert near(three.at[0], 0.2, 0.0001) && near(three.at[4], 0.86667, 0.0001) && three.at.len() == 16
+}
+
+fn brought_sizes() -> Sizes { Sizes { large: 3, large_dots: 128, images: 4, ..small() } }
+
+/// A standing sheet two metres wide that faces +z, u to the right and v down, as glTF has pictures; `mirrored`: u runs to the left.
+fn board(mirrored: bool) -> Solid {
+    let s = Solid.sheet(4, 4, [1.0, 1.0], { (u: f32, v: f32) -> V3 => v3(u * 2.0 - 1.0, v * 2.0 - 1.0, 0.0) })
+    for i in 0..s.points.len() {
+        s.uvs[i] = [if mirrored { 1.0 - s.uvs[i][0] } else { s.uvs[i][0] }, 1.0 - s.uvs[i][1]]
+        s.tangents[i] = v3(if mirrored { -1.0 } else { 1.0 }, 0.0, 0.0)
+        s.mirrored.push(mirrored)
+    }
+    s
+}
+
+fn before_board(solid: SolidId, m: Material, l: Lamp) -> Frame {
+    let camera = Camera { eye: v3(0.3, 0.2, 3.0), target: v3(0.0, 0.0, 0.0), near: 0.1, far: 60.0 }
+    Frame {
+        camera, camera_before: camera, things: [Thing.still(solid, 0, Place { position: v3(0.0, 0.0, 0.0) })], materials: [m], lamps: [l]
+        ambient: dark(), sky: rgb(0.0, 0.0, 0.0), parts: Parts { fog: false, reflections: false, shadows: false, transparents: false }, cut: true
+    }
+}
+
+test "a surface picture is what glTF says it is: its normal leans to u and up, its roughness and metal are multiplied, mirrored or not" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(brought_sizes(), How { plain: true }) } {
+        let size = small().inner
+        // A normal that leans half to the right of the picture and a little up; half as rough and a quarter as metallic as the material.
+        let (x, y) = (leaning(178), leaning(153))
+        let lies = Frames.add_image(Image { rgba: square(128, { (_x: u32, _y: u32) -> [u8; 4] => [178u8, 153, 128, 64] }), large: true, copies: .Surface })?
+        let red = Frames.add_image(Image { rgba: square(64, { (_x: u32, _y: u32) -> [u8; 4] => [188u8, 188, 255, 255] }), copies: .Colour })?
+        let m = Material { base: rgb(0.8, 0.4, 0.5), rough: 0.9, metal: 0.8, picture: .Some(red), surface: .Some(lies) }
+        let l = Lamp { id: 1, position: v3(1.2, 1.5, 2.0), colour: rgb(20.0, 18.0, 16.0), radius: 15.0 }
+        for mirrored in [false, true] {
+            let f = before_board(Frames.add_solid(board(mirrored))?, m, l)
+            let _ = Frames.draw(f)?
+            let light = Frames.read(.Light)?
+            let at = places(Frames.read(.Depth)?, f, size)
+            let n = v3(if mirrored { 0.0 - x } else { x }, y, core.maths.sqrt(1.0 - x * x - y * y))
+            // By number, as the picture has them: 188 is half the light.
+            let same = Material { base: rgb(0.8 * 0.5029, 0.4 * 0.5029, 0.5), rough: 0.9 * 128.0 / 255.0, metal: 0.8 * 64.0 / 255.0 }
+            let looked: u32 = 0
+            for j in 6u32..20 { for i in 10u32..22 {
+                let (px, py) = (i * 10, j * 8)
+                let p = at[(py * size.width + px).to_u64()]
+                if std.f32.abs(p.x) > 0.95 || std.f32.abs(p.y) > 0.95 { continue }
+                let (is, want) = (light_at(light, size, px, py), by_hand(l, p, n, f.camera.eye, same))
+                for c in 0u64..3 { if std.f32.abs(is[c] - want[c]) > 0.02 * want[c] + 0.004 { std.test.fail_msg("mirrored $mirrored, dot $px,$py, part $c: ${is[c]} and not ${want[c]}") } }
+                looked += 1
+            } }
+            assert looked > 60
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "what a picture cuts out is not there: not to the eye from either side, and not to the lamp" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(brought_sizes(), How { plain: true }) } {
+        let size = small().inner
+        // The left half of the board is a hole.
+        let half = Frames.add_image(Image { rgba: square(128, { (x: u32, _y: u32) -> [u8; 4] => [255u8, 255, 255, if x < 64 { 0 } else { 255 }] }), large: true, copies: .Cut(0.5) })?
+        let leaf = Material { base: rgb(0.5, 0.5, 0.5), rough: 0.8, picture: .Some(half), cut: 0.5, ends: [.Held, .Held] }
+        let b = Bench.new()?
+        let l = Lamp { id: 1, position: v3(0.0, 3.0, 0.0), colour: rgb(60.0, 60.0, 60.0), radius: 15.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.8, outer: 1.0 }, shadow: .Wanted(1) }
+        let f = before_board(Frames.add_solid(board(false))?, leaf, l)
+        // It lies flat, a metre over the ground, its picture's right to +x: seen from above, and then from below.
+        f.things[0] = Thing.still(f.things[0].solid, 0, Place { position: v3(0.0, 1.0, 0.0), rotation: Quat.about(v3(1.0, 0.0, 0.0), -1.5707964) })
+        f.materials.push(Material { base: rgb(0.5, 0.5, 0.5), rough: 0.9 })
+        f.things.push(Thing.still(b.ground, 1, Place { position: v3(0.0, 0.0, 0.0) }))
+        f.parts.shadows = true
+        for (eye, seen_from) in [(v3(0.0, 4.0, 1.5), "above"), (v3(0.0, 0.35, 2.4), "below")] {
+            f.camera = Camera { eye, target: v3(0.0, 0.6, 0.0), near: 0.1, far: 60.0 }
+            f.camera_before = f.camera
+            let drew = Frames.draw(f)?
+            assert drew.packs.redrawn == 1 && drew.pipelines.to_u64() == PIPELINES.len()
+            let (light, at) = (Frames.read(.Light)?, places(Frames.read(.Depth)?, f, size))
+            let (there, hole, shade, lit): (u32, u32, u32, u32) = (0, 0, 0, 0)
+            for i in 0..at.len() {
+                let (p, y) = (at[i], light_at(light, size, i.to_u32() % size.width, i.to_u32() / size.width)[1])
+                if p.y > 0.9 { if p.x > 0.02 { there += 1 } else if p.x < -0.02 { hole += 1 } }
+                // The lamp is two metres over the board, so the shadow of what is there is half as wide again.
+                if p.y < 0.01 && p.y > -1.0 && std.f32.abs(p.z) < 1.2 {
+                    if p.x > 0.15 && p.x < 1.3 { if y > 0.01 { std.test.fail_msg("from $seen_from: no shadow at $p: $y") }; shade += 1 }
+                    if p.x < -0.15 && p.x > -1.3 { if y < 0.1 { std.test.fail_msg("from $seen_from: the hole throws a shadow at $p: $y") }; lit += 1 }
+                }
+            }
+            if there < 300 || hole > 0 || lit < 300 || (seen_from == "below" && shade < 300) { std.test.fail_msg("from $seen_from: $there dots of the leaf, $hole in its hole, $shade in its shade, $lit beside it") }
+        }
+        // With no cut the same picture is no hole.
+        f.materials[0].cut = 0.0
+        let _ = Frames.draw(f)?
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "beyond its edge a picture begins again, goes back or stops, as it is told, and a point's own colour is multiplied in" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(brought_sizes(), How { plain: true }) } {
+        let size = small().inner
+        // Dark on the left, bright on the right; laid twice across the board.
+        let steps = Frames.add_image(Image { rgba: square(64, { (x: u32, _y: u32) -> [u8; 4] => if x < 32 { [0u8, 0, 0, 255] } else { [255u8, 255, 255, 255] } }), copies: .Colour })?
+        let s = board(false)
+        for p in s.points { s.colours.push(rgb(0.25, 1.0, if p.y > 0.0 { 1.0 } else { 0.0 })) }
+        let id = Frames.add_solid(s)?
+        // Which quarters of the board, from the left, are bright.
+        for (ends, want) in [(Ends.Again, [false, true, false, true]), (Ends.Mirrored, [false, true, true, false]), (Ends.Held, [false, true, true, true])] {
+            let f = before_board(id, Material { base: rgb(1.0, 1.0, 1.0), rough: 1.0, picture: .Some(steps), repeats: 2.0, ends: [ends, .Again] }, Lamp { id: 1, position: v3(0.0, 0.0, 40.0), colour: rgb(1.0, 1.0, 1.0), radius: 50.0 })
+            f.lamps.clear()
+            f.ambient = Ambient { from_above: rgb(1.0, 1.0, 1.0), from_below: rgb(1.0, 1.0, 1.0) }
+            let _ = Frames.draw(f)?
+            let light = Frames.read(.Light)?
+            for q in 0u64..4 {
+                let .Some(spot) = f.camera.project(size, v3(-0.75 + 0.5 * q.to_f32(), 0.6, 0.0)) else { continue }
+                let c = light_at(light, size, spot.x.to_u32(), spot.y.to_u32())
+                if (c[1] > 0.5) != want[q] { std.test.fail_msg("$ends: quarter $q is ${c[1]}") }
+                if want[q] && !(near(c[0] / c[1], 0.25, 0.06) && near(c[2], c[1], 0.02)) { std.test.fail_msg("the points' colour is not in ${c[0]}, ${c[1]}, ${c[2]}") }
+            }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a picture of the wrong size, one too many, and one that is not there are refused with the number" {
+    let sizes = brought_sizes()
+    provide { Frames.TestBox(sizes) } { try {
+        let wrong = try Frames.add_image(Image { rgba: square(64, { (_x: u32, _y: u32) -> [u8; 4] => [9u8, 9, 9, 9] }), large: true })
+        if wrong is .Err(e) { assert e.why.contains("every large picture is 128 dots square") } else { std.test.fail_msg("a small picture was taken for a large one") }
+        for i in 0u32..3 { assert Frames.add_image(Image { rgba: square(128, { (_x: u32, _y: u32) -> [u8; 4] => [9u8, 9, 9, 9] }), large: true })?.index == LARGE + i }
+        let full = try Frames.add_image(Image { rgba: square(128, { (_x: u32, _y: u32) -> [u8; 4] => [9u8, 9, 9, 9] }), large: true })
+        if full is .Err(e) { assert e.why.contains("room for 3 large pictures") } else { std.test.fail_msg("a fourth of three was taken") }
+        let f = before_board(Frames.add_solid(board(false))?, Material { base: rgb(1.0, 1.0, 1.0), surface: .Some(ImageId { index: LARGE + 3 }) }, Lamp { id: 1, position: v3(0.0, 0.0, 4.0), colour: rgb(1.0, 1.0, 1.0), radius: 5.0 })
+        let lost = try Frames.draw(f)
+        if lost is .Err(e) { assert e.why.contains("names large picture 3 and there are 3") } else { std.test.fail_msg("a picture that is not there was drawn") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a warm frame with holes and surface pictures asks for no more memory than bgpu does by itself, and packing for none" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(brought_sizes(), How {}) } {
+        let b = Bench.new()?
+        let f = everything(b)
+        let half = Frames.add_image(Image { rgba: square(64, { (x: u32, _y: u32) -> [u8; 4] => [255u8, 255, 255, if x < 32 { 0 } else { 255 }] }), copies: .Cut(0.5) })?
+        let lies = Frames.add_image(Image { rgba: square(128, { (_x: u32, _y: u32) -> [u8; 4] => [128u8, 128, 128, 0] }), large: true, copies: .Surface })?
+        f.materials.push(Material { base: rgb(0.5, 0.5, 0.5), picture: .Some(half), surface: .Some(lies), cut: 0.5 })
+        let last = (f.materials.len() - 1).to_u32()
+        f.things.push(Thing.still(b.box, last, Place { position: v3(0.0, 1.0, 1.0) }))
+        for _ in 0u32..12 { let _ = Frames.draw(f)? }
+        assert drawn_warm(f)?.packs.things == 5
+        let k = FramePack { sizes: brought_sizes() }
+        let ball = SolidSpan { first_corner: 0, corners: 36, first_point: 0, points: 90, centre: v3(0.0, 0.0, 0.0), radius: 1.0 }
+        for _ in 0u32..4 { k.pack(f, [ball, ball, ball], Images { small: 1, large: 1 }, [0.0, 0.0])? }
+        packed_once(mut k, f, [ball, ball, ball])?
+        assert k.cut.to > k.cut.from && k.packs.seen > 3
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+@budget(max_heap_allocs: 0)
+priv fn packed_once(mut k: FramePack, f: Frame, spans: [SolidSpan]) fails { GpuError } { k.pack(f, spans, Images { small: 1, large: 1 }, [0.0, 0.0])? }

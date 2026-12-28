@@ -24,7 +24,9 @@ let wish = k.think(mut h, mesh, mut search, me, others, noises, near, nav.Filter
 | `Alert` | Suspicion that rises and falls, with other borders up than down |
 | `Memory`, `Trace` | Where up to eight others were last noticed, less sure with every tick |
 | `Hunting`, `Habits`, `Hunter` | The hunter above |
-| `Hunter.pack`, `unpack` | For a snapshot: always `HUNTER_BYTES` |
+| `Hunter.sends`, `asks_again`, `sees_now` | Its post is elsewhere now: a round is a post that moves on. The ground changed. Whether it has whom it is after in sight |
+| `Noise.at_once`, `SOMETHING`, `Alert.startle` | A thing that falls: one tick of it makes curious, and is gone and looked for, though nobody made it |
+| `Hunter.pack`, `unpack`, `HUNTER_FORM` | For a snapshot, and for a state that outlives a swap: always `HUNTER_BYTES`, in the form with that number |
 
 ## The trial
 
@@ -46,10 +48,12 @@ The hashes are written in the test, so another kind of machine says by itself wh
 
 ## What it does not do
 
-- **Nobody has met it with a pad in the hand.** Whether being hunted by it is any good is not known.
+- **Nobody has met it with a pad in the hand.** Whether being hunted by it is any good is not known. A game has it through [`kit`](../kit/README.md) (`kit.Hunter`).
 - No cover, no posts, no two who agree on who goes where, no companion.
 - It sees one place of somebody, given by the game. Half hidden is not a thing it knows.
 - A sound through a wall is half as loud, however many walls there are: one ray asks.
-- It knows no doors: one that is shut is a wall to it unless the `Filter` says otherwise.
+- It opens no doors: one that is shut is a wall to it unless the `Filter` says otherwise. Once one has opened it is told (`asks_again`).
 - What it does when it has caught somebody is the game's.
-- Swapping the game's code carries state over by field name, and `phys.Vec3` has no text form: a `Hunter` cannot be carried over yet when its type changes.
+- **Carried over a swap.** A game's state goes from one type to the next as text, by its fields' names, and a `Hunter` has arrays, which have no text form. So whoever keeps one keeps
+  its bytes as numbers with `HUNTER_FORM` beside them (`play` and `kit` do): any state type carries those. The numbers of its kind are handed in with every
+  `think`, so an edit of them holds from the next tick and nothing is forgotten. A `Hunter` that itself has other fields one day gets another form, and one of an older form begins anew where it stands.

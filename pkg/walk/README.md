@@ -9,6 +9,7 @@ pkg/walk/tools/clips.sh                         # once: makes the figure's clips
 pkg/walk/tools/walk.sh                          # builds, OPENS A WINDOW and plays; Escape opens the menu, which can end it. --quiet: no sound
 pkg/walk/tools/walk.sh --listen FILE.tape       # what a tape sounds like, with no device: a WAV, a picture and what is wrong with it
 pkg/walk/tools/walk.sh --replay --shots 300     # plays your last session again with no window, holds every tick, draws tick 300
+pkg/walk/tools/walk.sh --with FILE.glb          # with a model somebody brings, in the light before you: walk round it, push it
 pkg/walk/tools/try.sh                           # all that can be shown with no window: tours, tapes, an edit while it runs
 pkg/walk/tools/scene.sh                         # the grey scene with no window: both hand-overs, skips, hashes; --plants for its faults
 pkg/walk/tools/walk.sh --pace FILE.tape         # no window: a tape's frames at sixty a second, what each part took, how many came late
@@ -58,6 +59,15 @@ It has none of these lamps; the tools whose pictures are held byte by byte use i
 `pkg/stage/src/lit.blood` makes the frame out of a `Run` and changes nothing in it: `Stage.new` makes every mesh, picture and material once,
 `Stage.frame` says where each thing is and where it was in the picture before. A jump of the eye is a cut, and then nothing is kept of the
 pictures before. `tapes/look/light.pad` goes past every lamp, and into the low room with the torch.
+
+## A model somebody brings
+
+`--with FILE.glb` puts it to the left of the pillar, under the warm lamp, loose; as often as wanted, up to five. One that has clips stands there for good and plays the first. One larger than there is room for stands in the empty half of the hall, for good.
+`--with LIST.txt` has a line for each thing (`barrel.glb at=-2,0,1.5 turned=0.4 loose`), with the files beside the list. The terminal says of each what one bumps into and why, what it weighs, and what of the file is not shown.
+All of it is [`props`](../props/README.md); `brought.blood` of [`stage`](../stage/README.md) is the room's part.
+
+The bytes of every model are in the room's mark, so a tape plays again only with the same models: give `--replay` the same words. If they differ it says which are missing. The room as it is has none, and
+its tapes are what they were. The small renderer shows a box in place of a model.
 
 ## The scene
 

@@ -109,7 +109,7 @@ It is [`examples/ramen`](examples/ramen/). `examples/ramen/draw.sh` draws it aga
 
 ## What is not there yet
 
-Recorded sound, music and speech: what a game has is made by rule. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Bringing in your own models and motion. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
+Recorded sound, music and speech: what a game has is made by rule. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Motion of your own for the player's figure. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
 
 Duniya is made for third-person story games, and not for open worlds. Multiplayer is not built yet; the engine is being kept ready for it.
 

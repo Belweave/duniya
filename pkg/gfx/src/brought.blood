@@ -1,0 +1,111 @@
+/// What a surface that somebody brings needs of the shaders (glTF's materials): pictures of two sizes, a picture that says how it lies
+/// and how rough and how metallic it is, edges at which a picture ends, and holes. A material that asks for none of it costs what it did.
+namespace gfx
+
+/// What a picture does beyond its edge.
+@derive(Copy, Eq, Show)
+pub enum Ends { Again, Mirrored, Held }
+
+/// A picture of `Sizes.large_dots` has this in its `ImageId`; the rest is its place among those.
+pub const LARGE: u32 = 65536
+
+fn Ends.bits(e: Ends) -> u32 { match e { .Again => 0, .Mirrored => 1, .Held => 2 } }
+
+/// Whether there is such a picture, with `small` and `large` of them on the chip.
+fn ImageId.is_there(i: ImageId, small: u32, large: u32) -> bool { if i.index >= LARGE { i.index - LARGE < large } else { i.index < small } }
+
+/// How many pictures a layer holds of each size.
+@derive(Copy, Eq, Show)
+pub struct Images { pub small: u32 = 0, pub large: u32 = 0 }
+
+/// The id the next picture gets, once it is known to fit.
+fn Images.next(n: Images, i: Image, sizes: Sizes) -> ImageId fails { GpuError } {
+    let (there, room, dots) = if i.large { (n.large, sizes.large, sizes.large_dots) } else { (n.small, sizes.images, sizes.image_dots) }
+    if there >= room { fail GpuError { why: "there is room for $room ${if i.large { "large " } else { "" }}pictures and all of it is taken" } }
+    let bytes = dots.to_u64() * dots.to_u64() * 4
+    if i.rgba.len() != bytes { fail GpuError { why: "a picture of ${i.rgba.len()} bytes; every ${if i.large { "large " } else { "" }}picture is $dots dots square, which is $bytes" } }
+    ImageId { index: if i.large { LARGE + there } else { there } }
+}
+fn Images.count(mut n: Images, i: Image) { if i.large { n.large += 1 } else { n.small += 1 } }
+
+/// The bytes that pictures take on the chip with their smaller copies, a third more than the dots alone.
+pub fn Sizes.picture_bytes(s: Sizes) -> u64 {
+    (s.images.to_u64() * s.image_dots.to_u64() * s.image_dots.to_u64() + s.large.to_u64() * s.large_dots.to_u64() * s.large_dots.to_u64()) * 16 / 3
+}
+
+fn put_brought(mut out: Vec<u8>, m: Material) {
+    for x in [match m.surface { .Some(p) => p.index + 1, .None => 0 }, m.ends[0].bits() | m.ends[1].bits() << 2, m.cut.to_bits(), 0u32] { out.push_u32_le(x) }
+}
+
+/// The colour of a point and whether its picture lies mirrored, as the shader's `Point.turns_v.w` has them: 0 is white and not mirrored.
+fn painted(c: Option<Colour>, mirrored: bool) -> u32 {
+    let k = c ?? rgb(1.0, 1.0, 1.0)
+    less(k.r) | less(k.g) << 8 | less(k.b) << 16 | if mirrored { 1 << 24 } else { 0 }
+}
+
+fn less(x: f32) -> u32 { 255 - (core.maths.sqrt(std.f32.clamp(x, 0.0, 1.0)) * 255.0 + 0.5).to_u32() }
+
+/// The pictures of the meshes, for every shader that reads one. It wants `materials` beside it.
+const PICTURES_WGSL: str = "
+@group(1) @binding(4) var pictures: texture_2d_array<f32>;
+@group(1) @binding(5) var details: texture_2d_array<f32>;
+@group(1) @binding(6) var wrap_sampler: sampler;
+@group(1) @binding(8) var large_pictures: texture_2d_array<f32>;
+@group(1) @binding(9) var large_details: texture_2d_array<f32>;
+
+const LARGE: u32 = 65536u;
+
+// Pictures are named by their number and one, and a large one by LARGE more. The slopes are taken before anything branches.
+fn colour_of(n: u32, uv: vec2<f32>, ux: vec2<f32>, uy: vec2<f32>) -> vec4<f32> {
+    if (n > LARGE) { return textureSampleGrad(large_pictures, wrap_sampler, uv, n - LARGE - 1u, ux, uy); }
+    return textureSampleGrad(pictures, wrap_sampler, uv, n - 1u, ux, uy);
+}
+fn numbers_of(n: u32, uv: vec2<f32>, ux: vec2<f32>, uy: vec2<f32>) -> vec4<f32> {
+    if (n > LARGE) { return textureSampleGrad(large_details, wrap_sampler, uv, n - LARGE - 1u, ux, uy); }
+    return textureSampleGrad(details, wrap_sampler, uv, n - 1u, ux, uy);
+}
+fn ended_one(x: f32, how: u32, wide: f32) -> f32 {
+    if (how == 1u) { let t = fract(x * 0.5) * 2.0; return min(t, 2.0 - t); }
+    // Half a look inside the edge, for the look itself would go on at the other side.
+    if (how == 2u) { let e = min(max(wide * 0.5, 0.001), 0.5); return clamp(x, e, 1.0 - e); }
+    return x;
+}
+// Where on its picture a place lies, by what the picture does beyond its edge.
+fn ended(uv: vec2<f32>, how: u32, ux: vec2<f32>, uy: vec2<f32>) -> vec2<f32> {
+    if (how == 0u) { return uv; }
+    return vec2<f32>(ended_one(uv.x, how & 3u, max(abs(ux.x), abs(uy.x))), ended_one(uv.y, how >> 2u, max(abs(ux.y), abs(uy.y))));
+}
+"
+
+/// Surfaces with holes, seen from both sides. THE ONLY PLACE THAT THROWS DOTS AWAY: pipelines of their own, which only such things are
+/// drawn by, so that everything else keeps the chip's early depth test (chapter 13, section 9).
+const CUT_GBUFFER_WGSL: str = "
+@fragment
+fn fs_gbuffer_cut(in: Seen, @builtin(front_facing) front: bool) -> Kept {
+    var s = surface(in);
+    if (s.alpha < bitcast<f32>(materials[in.material & 0xffffu].brought.z)) { discard; }
+    if (!front) { s.normal = -s.normal; }
+    return kept_of(in, s);
+}
+"
+const CUT_CAST_WGSL: str = "
+@group(1) @binding(3) var<storage, read> materials: array<Material>;
+
+struct Falls { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) @interpolate(flat) material: u32 };
+
+@vertex
+fn vs_cast_cut(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32) -> Falls {
+    let it = things[lists[slot]];
+    let p = points[point];
+    return Falls(cast_view * vec4<f32>(placed(it.now, vec4<f32>(p.place_u.xyz, 1.0)), 1.0), vec2<f32>(p.place_u.w, bitcast<f32>(p.turns_v.z)), it.info.x);
+}
+
+@fragment
+fn fs_cast_cut(in: Falls) {
+    let m = materials[in.material];
+    let uv = in.uv * m.repeats.x;
+    let ux = dpdx(uv);
+    let uy = dpdy(uv);
+    if (m.pictures.x > 0u && colour_of(m.pictures.x, ended(uv, m.brought.y, ux, uy), ux, uy).a < bitcast<f32>(m.brought.z)) { discard; }
+}
+"

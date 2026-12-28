@@ -9,7 +9,7 @@ each, for each is a build. A plant is caught only if the test it names failed. E
 import os, subprocess, sys
 
 ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-K, S, C, D = "pkg/kit/src/", "pkg/stage/src/", "pkg/cli/src/", "pkg/daemon/src/"
+K, S, C, D, P = "pkg/kit/src/", "pkg/stage/src/", "pkg/cli/src/", "pkg/daemon/src/", "pkg/play/src/"
 NONE = "a level that nobody could stand in is refused, and the words name the piece"
 WORLD = "a level becomes a world: the same twice, each piece where it was said, and a start inside a wall is refused"
 FRAME = "the deferred frame takes a place whole: every form, every pattern, rain, and a lamp the game turned down"
@@ -33,9 +33,37 @@ FILES = "a new game has its files filled in, a script that finds the engine what
 ROOFS = "what is large, still and over one's head is a roof; the ground, a crate, a beam, a gate and a table are none"
 MOST = "of more roofs than a frame has room for the largest stay, in their order"
 LIES = "an awning of cloth and a leaning sheet are roofs as they lie"
+MODELS = "models of a level stand in its world: for good, loose with the weight that was said, sent by the game, or only seen"
+NAMED = "a place is named by its models' bytes too, so that a changed file is another place and a tape refuses it"
+SAID_SO = "what is wrong with a level's model is said with the piece, the file and what to write in the level"
+A_MODEL = "a model is a piece as others are, and one that cannot be is refused in words that say what to write"
+B = S + "brought.blood"
+WAY = "somebody finds the way round a crate and a pillar, through a gate once it is up, and onto a lawn once it is open"
+KNOWS = "somebody knows a model that stands, one that is loose and a gate that is one, and what knocks is told"
+LAWN = "nobody but the player walks on ground that is closed"
+GUARD = "a guard goes his round, sees the player in the open and not through the wall, runs them down, and it can all be taken back"
+LURED = "a noise lures a guard from his round, and he goes back to it"
+DRAWN = "everybody is drawn in their own colours, steps like the player, and is not smeared when they are put elsewhere"
+FREE = "six who hunt at once ask for no memory once they run, and the time of a tick is said"
+FILM = "a scene has the first picture, glides, walks somebody, gives all back with no cut, and skipped it ends in the same world"
+LAMP = "a lamp goes with whoever carries it, a beacon turns, and neither is known to the world"
+FILE = "sounds of one's own are read when the level is made: one that is missing or broken is refused by its name"
+LOOP = "a loop is heard from the first tick, the game turns it down, one that is played is told by its name, and speech lowers what is all round"
+TEXT = "what somebody remembers goes over as text to another state, and a game with nobody has no text of them"
 PLANTS = [
+    ("a model from outside the game's folder is taken", K + "model.blood", 'if part.is_empty() || part.starts_with(".") { return false }', "", "pkg/kit", A_MODEL),
+    ("a word for models does nothing on a box, and nobody says so", K + "model.blood", "if m.file.is_empty() {", "if false {", "pkg/kit", A_MODEL),
+    ("what moves is bumped into by its triangles", K + "model.blood", "if m.bumps is .Triangles && (", "if false && (", "pkg/kit", A_MODEL),
+    ("a loose model has the weight of its size", B, "mass: if p.kind is .Loose { kg } { kg } else { 0.0 }", "mass: 0.0", "pkg/stage", MODELS),
+    ("a model that goes stands still", B, "goes: p.kind is .Goes", "goes: false", "pkg/stage", MODELS),
+    ("a model that is only seen stops one", B, "air: p.kind is .Air", "air: false", "pkg/stage", MODELS),
+    ("the game cannot name a model", B, "        r.named.push(body)\n", "", "pkg/stage", MODELS),
+    ("a changed file is the same place", B, "b.push_u64_le(std.hash.xxh64(m.bytes.view_of(), 0))", "b.push_u64_le(m.file.len())", "pkg/stage", NAMED),
+    ("a refusal speaks of a list and not of the level", B, "Next: ${in_kit(next)}", "Next: $next", "pkg/stage", SAID_SO),
+    ("another light numbers the models' pictures anew", B, "{ s.images[0..s.own].to_vec() }", "{ s.images.clone() }", "pkg/stage", "another light over a place with models leaves its pictures where they are on the chip"),
+    ("a clip is forgotten on the way", B, "clip: m.clip.clone()", "clip: \"\"", "pkg/stage", MODELS),
     ("two pieces may have one name", K + "level.blood", "if !p.name.is_empty() && l.pieces[k].name == p.name {", "if false {", "pkg/kit", NONE),
-    ("a slab with its corners the wrong way round is taken", K + "level.blood", "if !is_size(p.half) {", "if false {", "pkg/kit", NONE),
+    ("a slab with its corners the wrong way round is taken", K + "level.blood", "if p.model is .None && !is_size(p.half) {", "if false {", "pkg/kit", NONE),
     ("a line stays for ever", K + "say.blood", "if s.left > 0 { s.left -= 1 }", "", "pkg/kit", LINE),
     ("a prompt stays when nobody offers it", K + "say.blood", "    s.prompt = .None\n    s.dims.clear()", "    s.dims.clear()", "pkg/kit", LINE),
     ("a state's hash forgets what is in it", K + "do.blood", "api.mix_text(api.HASH_START, std.json.encode(g))", "api.mix(api.HASH_START, std.json.encode(g).len())", "pkg/kit", "a field that is added to a state changes its hash without being named"),
@@ -49,9 +77,28 @@ PLANTS = [
     ("a mark is drawn", S + "place.blood", "seen: !(p.kind is .Mark)", "seen: true", "pkg/stage", WORLD),
     ("a crate has the weight of its size and not the one it was given", S + "place.blood", "{ kg / volume } else { 1000.0 }", "{ 1000.0 + 0.0 * kg / volume } else { 1000.0 }", "pkg/stage", WORLD),
     ("a lamp that the game turns down burns on", S + "lit.blood", "        lamps[i].colour = lamps[i].colour.scale(k)\n", "", "pkg/stage", FRAME),
-    ("a second place is put behind the first on the chip", S + "lit.blood", "    gfx.Frames.clear()\n", "", "pkg/stage", FRAME),
+    ("a second place is put behind the first on the chip", "pkg/gfx/src/frames.blood", "            k.spans.clear(); k.images = Images {}; k.pack.forget()\n            if", "            if", "pkg/stage", FRAME),
     ("the picture is taken from where the player was", S + "run.blood", "    let _ = try sim.phase_snapshot(mut r.room.world)\n", "", "pkg/stage", THERE),
     ("a foot that is down goes along with the body", S + "gait.blood", "    let z = long * (0.5 - k)\n", "    let z = long * 0.4 * (0.5 - k)\n", "pkg/stage", FEET),
+    ("somebody walks through a shut gate", P + "minds.blood", "f.doors.set(l.door, !l.shuts(", "f.doors.set(l.door, true || !l.shuts(", "pkg/stage", WAY),
+    ("what is loose is walked into", P + "minds.blood", "    for (b, r) in m.ground.loose {\n", "    for (b, r) in m.ground.loose {\n        if true { continue }\n", "pkg/stage", WAY),
+    ("nobody asks for a way again when a gate has opened", P + "minds.blood", "{ h.asks_again() }", "{}", "pkg/stage", WAY),
+    ("a model that stands is not known to who walks by", S + "others.blood", "            _ => for (m, h) in form.boxes() {", "            _ => for (m, h) in form.boxes() { if true { continue };", "pkg/stage", KNOWS),
+    ("a gate that is a model is no door", S + "others.blood", "        .Goes if half.y >= 0.6", "        .Goes if half.y >= 60.0", "pkg/stage", KNOWS),
+    ("a loose model falls in silence", S + "brought.blood", "tells: heard && p.kind is .Loose { .. }", "tells: false && heard", "pkg/stage", KNOWS),
+    ("a model has no name for a sound to hang on", S + "brought.blood", "    r.piece_names.push(p.name.clone())\n", "", "pkg/stage", KNOWS),
+    ("closed ground is open", P + "minds.blood", "i >= 64 || (shut >> i) & 1 == 0", "true", "pkg/stage", LAWN),
+    ("a guard sees through a wall", P + "minds.blood", "{ from, to => (try w.physics.ray(from, to.sub(from))) is .Ok(.None) }", "{ _from, _to => true }", "pkg/stage", GUARD),
+    ("what a guard remembers is not kept", K + "people.blood", "    for part in 0..api.PAGES { put_page(mut f.souls[i].mind, part, api.World.page(part)) }\n", "", "pkg/stage", GUARD),
+    ("a noise is heard for ever", P + "minds.blood", "m.lit.clear(); m.noises.clear()", "m.lit.clear()", "pkg/stage", LURED),
+    ("a thought asks for memory", P + "minds.blood", "    let hunted = ", "    let more: Vec<u8> = Vec.with_capacity<u8>(64)\n    more.push(1)\n    let hunted = ", "pkg/stage", FREE),
+    ("one who is put elsewhere is smeared over the picture", S + "others.blood", "if !again && s.next < s.was.len() { s.was[s.next] = .None }", "let _ = again", "pkg/stage", DRAWN),
+    ("a scene that is skipped is broken off", K + "scene.blood", "{ p.control.skip() }", "{ p.control.skip(); p.runs = false; p.sent.clear() }", "pkg/stage", FILM),
+    ("the first picture is the player's", K + "scene.blood", "            p.control.eyes.now = 1.0\n", "", "pkg/stage", FILM),
+    ("a lamp stays when who carries it goes", S + "moved.blood", "        if l.moves is .Carried { by } { who = r.carrier(by, t) }\n", "", "pkg/stage", LAMP),
+    ("a sound that is not there is left out in silence", S + "own.blood", "catch { _ => fail NoPlace { why: \"the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder\" } }", "catch { _ => continue }", "pkg/stage", FILE),
+    ("the game cannot turn a loop down", S + "own.blood", "to = std.f32.clamp(l.to, 0.0, 8.0)", "to = 1.0 + 0.0 * l.to", "pkg/stage", LOOP),
+    ("a word that was never said is in the text of the state", K + "say.blood", "    @std.Json(omit_empty) torch: Option<bool>", "    torch: Option<bool>", "pkg/kit", TEXT),
     ("cloth can be made to lie there and be pushed", K + "shapes.blood", ".Cloth { .. } => if !(p.kind is .Air) {", ".Cloth { .. } => if false {", "pkg/kit", SHAPES),
     ("a lamp and an effect may have one name", K + "light.blood", "if !e.name.is_empty() && l.place_of(e.name) != .Some(EFFECTS_FROM + i) {", "if false {", "pkg/kit", BEGUN),
     ("an effect that waits begins by itself", S + "mood.blood", "if e.waits { 0.0 } else { 1.0 }", "1.0", "pkg/stage", WAITS),
@@ -59,7 +106,7 @@ PLANTS = [
     ("a dawn never comes", S + "mood.blood", "let by_itself = if c.over > 0.0 {", "let by_itself = if c.over > 0.0 && false {", "pkg/stage", "a dawn comes by itself in its seconds"),
     ("each of forty bowls has a mesh of its own", S + "dressed.blood", "let solid = found(m.solids, key) ??", "let solid = found(m.solids, key + place) ??", "pkg/stage", FORTY),
     ("a pattern darkens what it lies on", S + "dressed.blood", "base: over_mean(plain.base, m.means[k.to_u64()])", "base: plain.base", "pkg/stage", WHOLE),
-    ("a lantern stays when its lamp swings", S + "dressed.blood", "gfx.Place { position: from.add(q.turn(p.position.sub(from)))", "gfx.Place { position: from.add(p.position.sub(from))", "pkg/stage", SWINGS),
+    ("a lantern stays when its lamp swings", S + "dressed.blood", "r.to.add(r.turn.turn(p.position.sub(r.from)))", "r.to.add(p.position.sub(r.from))", "pkg/stage", SWINGS),
     ("a lantern's paper glows on when its lamp is out", S + "dressed.blood", "        if lamp is .Some(l) { s.burns.push((made, l)) }\n", "", "pkg/stage", SWINGS),
     ("one walks through a pipe", S + "place.blood", "if thick >= 0.03 {", "if thick >= 3.0 {", "pkg/stage", MET),
     ("a loose bowl weighs what a box round it would", S + "place.blood", "{ kg / hull_volume(rim) }", "{ kg / volume }", "pkg/stage", "a turned thing that is loose weighs what it was given"),
@@ -76,7 +123,8 @@ PLANTS = [
 ]
 # These need the program: what must be in the trial's words is that it did not hold.
 TRIAL = [
-    ("a changed level is swapped in as if it were the same", D + "scene.blood", "if level_mark(said.level) != s.mark {", "if false {", "another level begins the place anew, and says so"),
+    ("a tape is played on other models", D + "scene.blood", "s.shown[0].room.shelf.mark(first)", "first", "tape-run tapes/models.tape --session letter"),
+    ("a changed level is swapped in as if it were the same", D + "scene.blood", "if said.mark() != s.mark {", "if false {", "another level begins the place anew, and says so"),
     ("a changed lamp is not taken", D + "scene.blood", "    s.shown[0].room.light = stage.light_of(said.light)\n", "", "the picture is another one"),
     ("a look says nothing of the player", D + "light.blood", "if id == stage.WALKER { mine += 1;", "if false { mine += 1;", "the player is on it"),
 ]

@@ -23,6 +23,8 @@ pub fn Doors.set(mut d: Doors, door: u16, open: bool) requires door > 0 && door 
     let k = (door - 1).to_u64()
     if open { d.shut[k / 64] = d.shut[k / 64] & ~(1u64 << (k % 64)) } else { d.shut[k / 64] = d.shut[k / 64] | (1u64 << (k % 64)) }
 }
+/// The first 64 of them as one word, a bit for each that is shut: to see at a glance whether anything changed.
+pub fn Doors.first(d: Doors) -> u64 { d.shut[0] }
 pub fn Doors.is_open(d: Doors, door: u16) -> bool {
     if door == 0 || door > MAX_DOORS { return true }
     let k = (door - 1).to_u64()
@@ -84,27 +86,53 @@ priv struct Job { at: u64, tile: Tile = Tile {}, join: Joins = Joins {} }
 ///
 /// For a loader or a cooker, not for a tick: it asks for memory as it likes.
 pub fn bake(shapes: Shapes, how: Bake) -> Mesh needs { std.tasks.Tasks } fails { NotBaked } {
+    let g = laid_out(shapes, how)?
+    let soup = Soup.gather(shapes, g)
+    let jobs = jobs_of(g)
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { k, mut c => c[0].tile = g.tile(shapes, soup, k, how) }
+    let m = tiled(how, g, mut jobs)?
+    // The ways between pieces need every tile, so they come second.
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { k, mut c => c[0].join = join_tile(m, shapes, k) }
+    m.joined(mut jobs)
+    m
+}
+
+/// The same mesh, to the byte, made by whoever calls and nobody else: for a loader that has no threads to give, as a page in a browser.
+pub fn bake_alone(shapes: Shapes, how: Bake) -> Mesh fails { NotBaked } {
+    let g = laid_out(shapes, how)?
+    let soup = Soup.gather(shapes, g)
+    let jobs = jobs_of(g)
+    for k in 0..jobs.len() { jobs[k].tile = g.tile(shapes, soup, k, how) }
+    let m = tiled(how, g, mut jobs)?
+    for k in 0..jobs.len() { jobs[k].join = join_tile(m, shapes, k) }
+    m.joined(mut jobs)
+    m
+}
+
+priv fn laid_out(shapes: Shapes, how: Bake) -> Grid fails { NotBaked } {
     if shapes.problem(how) is .Some(why) { fail why }
     let (lo, hi) = shapes.bounds()
     let side = how.tile.to_f32() * how.cell
     let nx = std.num.max(((hi.x - lo.x) / side).ceil().to_i32(), 1)
     let nz = std.num.max(((hi.z - lo.z) / side).ceil().to_i32(), 1)
-    let g = Grid { ox: lo.x, oz: lo.z, side: side, pad: padding(how).to_f32() * how.cell, nx: nx, nz: nz }
-    let n = (nx * nz).to_u64()
-    let soup = Soup.gather(shapes, g)
-    let jobs: Vec<Job> = [Job { at: k } for k in 0..n]
-    let across = nx.to_u64()
-    std.tasks.par_for_chunks_mut(mut jobs, 1) { k, mut c => c[0].tile = build_tile(shapes, soup, k, g.ox + (k % across).to_f32() * side, g.oz + (k / across).to_f32() * side, how) }
-    let m = Mesh { how: how, grid: g, tiles: [], joins: [], link_base: Vec.filled(n + 1, 0u32) }
+    Grid { ox: lo.x, oz: lo.z, side: side, pad: padding(how).to_f32() * how.cell, nx: nx, nz: nz }
+}
+priv fn jobs_of(g: Grid) -> Vec<Job> { [Job { at: k } for k in 0..(g.nx * g.nz).to_u64()] }
+fn Grid.tile(g: Grid, shapes: Shapes, soup: Soup, k: u64, how: Bake) -> Tile {
+    let across = g.nx.to_u64()
+    build_tile(shapes, soup, k, g.ox + (k % across).to_f32() * g.side, g.oz + (k / across).to_f32() * g.side, how)
+}
+priv fn tiled(how: Bake, g: Grid, mut jobs: Vec<Job>) -> Mesh fails { NotBaked } {
+    let m = Mesh { how: how, grid: g, tiles: [], joins: [], link_base: Vec.filled(jobs.len() + 1, 0u32) }
     for j in mut jobs {
         if j.tile.full { fail .TooFine }
         m.tiles.push(std.mem.replace(mut j.tile, Tile {}))
     }
-    // The ways between pieces need every tile, so they come second.
-    std.tasks.par_for_chunks_mut(mut jobs, 1) { k, mut c => c[0].join = join_tile(m, shapes, k) }
-    for j in mut jobs { m.joins.push(std.mem.replace(mut j.join, Joins {})) }
-    for t in 0..n { m.link_base[t + 1] = m.link_base[t] + m.joins[t].link.len().to_u32() }
     m
+}
+fn Mesh.joined(mut m: Mesh, mut jobs: Vec<Job>) {
+    for j in mut jobs { m.joins.push(std.mem.replace(mut j.join, Joins {})) }
+    for t in 0..m.joins.len() { m.link_base[t + 1] = m.link_base[t] + m.joins[t].link.len().to_u32() }
 }
 
 fn Mesh.slot(m: Mesh, x: i32, z: i32) -> u64 { (z * m.grid.nx + x).to_u64() }

@@ -17,6 +17,8 @@ pub const REHEARSE_LEVEL: str = "rehearse-level="
 /// Where a daemon finds the game of its project and keeps what it builds of it. Plain data,
 /// made once when the daemon starts.
 pub struct GamePlan {
+    /// The project's folder: a level names its models from there.
+    pub folder: str = "",
     /// The folder of the game's sources; empty when the project has no game.
     pub game: str,
     /// The folder of the engine's `api` sources, which every image is built with.
@@ -42,6 +44,9 @@ pub fn GamePlan.none(why: str) -> daemon.GamePlan {
     daemon.GamePlan { game: "", api: "", scratch: "", kept: "", program: "", blood: "blood", beside: [], clips: "", why_none: why.clone() }
 }
 
+/// The project's folder: the game's sources are its `game/src`.
+priv fn GamePlan.folder(p: daemon.GamePlan) -> str { p.game.strip_suffix("/game/src") ?? p.game.clone() }
+
 pub fn GamePlan.has(p: daemon.GamePlan) -> bool { !p.game.is_empty() }
 
 /// Whether the project's game has a place of its own, said in the words of `kit`. One without runs on the engine's test level.
@@ -59,7 +64,7 @@ pub fn GamePlan.sources(p: daemon.GamePlan) -> live.Sources {
 pub fn GamePlan.setup(p: daemon.GamePlan, level: str, move bodies: Vec<phys.Body>) -> play.Setup {
     play.Setup {
         sources: p.sources(),
-        rehearser: [p.program.clone(), "$REHEARSE_LEVEL$level"],
+        rehearser: [p.program.clone(), "$REHEARSE_LEVEL$level", "${stage.GAME_AT}${p.folder}"],
         bodies,
     }
 }
@@ -74,6 +79,8 @@ pub struct Placed {
     /// `.None` for a game with no place of its own.
     pub said: Option<stage.Said>
     pub clips: Vec<u8>
+    /// The sounds of the game's own that the level names, read.
+    pub own: Vec<sound.Clip>
     /// How long the compiler took, in nanoseconds; 0 when these very sources were built before.
     pub build_ns: u64
 }
@@ -148,7 +155,7 @@ pub layer Stage.None: Stage {
 }
 
 /// The daemon's layer: `play`, with the real loader and the real compiler under it.
-pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, props.Files, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn open(setup: play.Setup, id: str) -> play.Session fails { cmd.Refusal } {
         let build = if id.is_empty() {
             true
@@ -213,14 +220,16 @@ pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, std.sys.Fs,
         let play.Opened { image, ns } = move opened
         let now = live.id_of(image.path) ?? ""
         if !id.is_empty() && now != id { fail not(.ImageMissing, "the game's image $id is not kept on this machine (${sources.kept}), and the game's sources here build $now, another image", "put the game's sources back as they were for $id; or load the level again for a new world") }
-        let said = try { stage.asked_of(image)? } catch { stage.NoPlace { why } => fail not(.GameRefused, why, "build the program again, `duniya daemon-stop`, then load again") }
+        let asked = try { stage.asked_of(image)? } catch { stage.NoPlace { why } => fail not(.GameRefused, why, "build the program again, `duniya daemon-stop`, then load again") }
+        let said: Option<stage.Said> = match move asked { .Some(s) => .Some(try { s.with_models()? } catch { stage.NoPlace { why } => fail refused_place(why) }), .None => .None }
         let clips: Vec<u8> = if !plan.clips.is_empty() && there(plan.clips) { std.sys.Fs.read(plan.clips) ?? [] } else { [] }
-        daemon.Placed { id: now, said: move said, clips, build_ns: ns }
+        let own: Vec<sound.Clip> = if said is .Some(s) && s.level.fault() is .None { try { stage.sounds_of(s.level, plan.folder())? } catch { stage.NoPlace { why } => fail refused_place(why) } } else { [] }
+        daemon.Placed { id: now, said: move said, clips, own: move own, build_ns: ns }
     }
     fn place_of(s: play.Session) -> Option<stage.Said> { try { stage.asked_of(s.live.image)? } catch { _ => .None } }
     fn asks(s: play.Session, mut w: sim.World, mut r: stage.Run) { r.asks(mut w, s) }
     fn tried(plan: daemon.GamePlan, id: str) -> str {
-        let job = try live.Job.start([plan.program.clone(), "${stage.TRY_IMAGE}${live.kept_file(plan.kept, id)}"], "", std.path.join(plan.scratch, "try.log"))
+        let job = try live.Job.start([plan.program.clone(), "${stage.TRY_IMAGE}${live.kept_file(plan.kept, id)}", "${stage.GAME_AT}${plan.folder}"], "", std.path.join(plan.scratch, "try.log"))
         match move job {
             .Ok(j) => { let ended = j.end(); if ended.code == 0 { "" } else { plan.sources().named(live.verdict_why(ended)) } },
             .Err(live.Failed { why }) => why.clone(),
@@ -248,6 +257,15 @@ priv fn listed_beside(text: str) -> Vec<str> {
     out
 }
 
+/// The packages that `kit` itself is written with, for a game that names `kit` alone: an image has the sources of all of them.
+priv const OF_KIT: [str; 3] = ["camera", "core", "scene"]
+priv fn with_what_they_use(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    if names.contains("kit") { for n in OF_KIT { if !out.contains(n) { out.push(n.clone()) } } }
+    out.sort()
+    out
+}
+
 /// Where the daemon of a project finds its game. The game's sources are the project's
 /// `game/src`. The engine's `api` sources, which every image is built with, are the project's
 /// own `pkg/api/src` when the project is the engine's repository, and otherwise the ones
@@ -268,7 +286,7 @@ pub fn find_game(project: str, program: str) -> daemon.GamePlan needs { std.sys.
     // The other packages of the engine that the game names lie beside `api`'s.
     let packages = try { std.path.parent(std.path.parent(api)?)? } catch { _ => "" }
     let beside: Vec<live.Beside> = []
-    for name in listed_beside(std.sys.Fs.read_text(std.path.join(project, "game/package.blood")) ?? "") {
+    for name in with_what_they_use(listed_beside(std.sys.Fs.read_text(std.path.join(project, "game/package.blood")) ?? "")) {
         let from = std.path.join(packages, "$name/src")
         if !there(from) { return daemon.GamePlan.none("the game in $game uses the package `$name` (game/package.blood says so), and the engine has none at $from") }
         beside.push(live.Beside { name: name.clone(), from })
@@ -288,7 +306,7 @@ pub fn find_game(project: str, program: str) -> daemon.GamePlan needs { std.sys.
         }
     }
     daemon.GamePlan {
-        game, api, scratch: std.path.join(project, ".duniya/game/scratch"), kept: std.path.join(project, ".duniya/game/kept"),
+        folder: project.clone(), game, api, scratch: std.path.join(project, ".duniya/game/scratch"), kept: std.path.join(project, ".duniya/game/kept"),
         program: program.clone(), blood, beside, clips: std.path.join(project, "game/clips.anim"), why_none: "",
     }
 }
@@ -301,7 +319,7 @@ priv fn unfit(why: str) -> u8 needs { std.sys.Stdio } {
 /// THE rehearsal of a swap, when this program was started as one (`live.asked` saw its
 /// words): the level the daemon named is built as it always is, and `play` runs the new image
 /// on the copy of both halves it was sent. Answers the exit code.
-pub fn rehearse(a: live.Asked, args: Vec<str>) -> u8 needs { live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio } {
+pub fn rehearse(a: live.Asked, args: Vec<str>) -> u8 needs { live.Loader, api.Ask, play.Line, props.Files, std.sys.Fs, std.sys.Stdio } {
     let level = ""
     for word in args {
         if word.starts_with(REHEARSE_LEVEL) { level = word[REHEARSE_LEVEL.len()..word.len()].clone() }
@@ -311,13 +329,13 @@ pub fn rehearse(a: live.Asked, args: Vec<str>) -> u8 needs { live.Loader, api.As
         // A game's own place is what the new image says it is; one with another level is not swapped in but begun anew, so this one fits.
         let opened = try live.open(a.image)
         let image = match move opened { .Ok(i) => i, .Err(api.Refused { why }) => return unfit(why) }
-        let got = try stage.asked_of(image)
+        let got = try stage.place_of_image(image)
         let said = match move got { .Ok(s) => s, .Err(stage.NoPlace { why }) => return unfit(why) }
         let .Some(place) = move said else { return unfit("the image says no place") }
-        let laid = try stage.placed(place.level, place.light)
+        let laid = try stage.placed(place.level, place.light, place.models)
         let room = match move laid { .Ok(r) => r, .Err(stage.NoPlace { why }) => return unfit(why) }
-        let stage.Room { world: fresh, named, .. } = move room
-        return play.rehearse(a, move fresh, named.view_of())
+        let stage.Room { world: fresh, named, ground, .. } = move room
+        return play.rehearse_on(a, move fresh, named.view_of(), ground)
     }
     let made = try world.build(level)
     let Result.Ok(built) = move made else { return unfit("the level `$level` could not be built for the rehearsal") }

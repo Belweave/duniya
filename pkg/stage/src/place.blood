@@ -18,45 +18,53 @@ fn glow_of(p: Prop) -> gfx.Colour { match p.piece { .Some(k) => c_of(k.stuff.glo
 fn ground_of(g: kit.Ground) -> Ground { match g { .Stone => .Stone, .Wood => .Wood, .Metal => .Metal, .Water => .Water } }
 
 /// The room at tick 0 with the player at the start. The same level gives the same world on every machine. The place of a prop is that of its piece.
-pub fn placed(l: kit.Level, light: kit.Light) -> Room fails { NoPlace } {
+/// `models` are the files that the level names (`Said.models`), read by whoever has the game's folder: nothing is read here.
+pub fn placed(l: kit.Level, light: kit.Light, models: Vec<Carried> = []) -> Room fails { NoPlace } {
     if l.fault() is .Some(why) { fail NoPlace { why: "the level: $why" } }
     if light.fault() is .Some(why) { fail NoPlace { why: "the light: $why" } }
     if at_odds(l, light) is .Some(why) { fail NoPlace { why: "the level: $why" } }
-    let made: Option<Room> = try built(l)
-    let .Some(r) = move made else { fail NoPlace { why: "the level: the physics refused a piece of it, too thin or too far away" } }
-    let room = r
+    for p in light.lamps { if p.moves is .Carried { by } && by != "player" && kit.walker(l, by) == api.NO_WALKER { fail NoPlace { why: "the light: the lamp `${p.name}` is carried by `$by`, and the level has nobody called that" } } }
+    let room = try { built(l, models)? } catch { NoPlace { why } => fail NoPlace { why }, _ => fail NoPlace { why: "the level: the physics refused a piece of it, too thin or too far away" } }
     room.light = light_of(light)
     room.roofs = roofs_of(l)
     let me = room.world.walkers[0].mover
+    if people_stuck(room, l) is .Some(why) { fail NoPlace { why } }
     // One who begins inside something would be stuck, and would say that the game does not work.
     if free(room.world.physics, camera.v3(me.pos.x, me.pos.y, me.pos.z), THICK * 0.9, camera.v3(0.0, 0.002, 0.0)) < 1.0 { fail NoPlace { why: "the level: the start ${l.start.x},${l.start.y},${l.start.z} is inside a piece; it is where the feet are, and there must be 1.8 m of room above it" } }
     move room
 }
 
-fn built(l: kit.Level) -> Room fails { phys.Refusal, core.PoolFull, core.Stale } {
+fn built(l: kit.Level, models: Vec<Carried>) -> Room fails { NoPlace, phys.Refusal, core.PoolFull, core.Stale } {
     let moving: u32 = 0
     for p in l.pieces { if p.kind is .Loose { .. } || p.kind is .Goes { moving += 1 } }
-    let world = sim.World.new(phys.World.new(phys.WorldDef { fixed_bodies: l.pieces.len().to_u32() - moving + 1, moving_bodies: moving + 8 })?, 1, 1)
+    let world = sim.World.new(phys.World.new(phys.WorldDef { fixed_bodies: l.pieces.len().to_u32() - moving + 1, moving_bodies: moving + 8 })?, 1, 1 + l.people.len().to_u32())
     let r = Room { world: move world, props: [], named: [], speaks: true }
     for p in l.pieces {
+        if p.model is .Some(m) {
+            r.stand_model(p, m, models, !l.people.is_empty())?
+            continue
+        }
         let kind: phys.BodyKind = match p.kind { .Loose { .. } => .Dynamic, .Goes => .Kinematic, _ => .Fixed }
         let q = kit.turn_of(p.turn)
         let body = r.world.physics.add_body(phys.BodyDef { kind, position: p3(p.at), rotation: phys.Quat { x: q.x, y: q.y, z: q.z, w: q.w } })?
         let half = p3(p.half)
-        if !(p.kind is .Air) { met_as(mut r.world.physics, body, p)? }
+        if !(p.kind is .Air) { met_as(mut r.world.physics, body, p, !l.people.is_empty())? }
         let s: view kit.Stuff = p.stuff
         r.props.push(Prop {
             body, half, colour: c_of(s.colour), ground: ground_of(s.underfoot), seen: !(p.kind is .Mark), piece: .Some(p.clone())
             form: match p.shape { .Ball => .Ball, .Pillar | .Turned { .. } => .Pillar, _ => .Box }
         })
+        r.piece_names.push(p.name.clone())
         if !p.name.is_empty() {
             if p.kind is .Goes { r.groans.push(r.named.len()) }
             r.named.push(body)
         }
     }
-    for w in l.pools { let _ = r.world.add_water(sim.WaterVolume { low: p3(w.low), high: v(w.high.x, w.high.y + 0.3, w.high.z), level: w.high.y, from: w.high.y, to: w.high.y })? }
+    for w in l.pools { let _ = r.world.add_water(sim.WaterVolume { low: p3(w.low), high: v(w.high.x, w.most ?? (w.high.y + 0.3), w.high.z), level: w.high.y, from: w.high.y, to: w.high.y })? }
     let me = r.world.add_walker(sim.Walker { mover: phys.Mover { half_height: TALL, radius: THICK, pos: v(l.start.x, l.start.y + FEET, l.start.z) }, facing: core.maths.wrap_angle(l.facing * kit.TO_RADIANS) })?
     r.world.set_player(me)?
+    r.people_in(l)?
+    r.sounds = l.sounds.clone()
     // How it rings: as large as what is in it, as open as it says.
     let (low, high) = (l.pieces[0].at, l.pieces[0].at)
     for p in l.pieces { low = kit.at(std.f32.min(low.x, p.at.x), 0.0, std.f32.min(low.z, p.at.z)); high = kit.at(std.f32.max(high.x, p.at.x), 0.0, std.f32.max(high.z, p.at.z)) }
@@ -71,11 +79,11 @@ fn built(l: kit.Level) -> Room fails { phys.Refusal, core.PoolFull, core.Stale }
 
 fn across(a: f32) -> f32 { std.f32.clamp(a, 4.0, 60.0) }
 
-/// What a piece is to one who bumps into it, as `pkg/kit/src/shapes.blood` says.
-fn met_as(mut w: phys.World, body: phys.Body, p: kit.Piece) fails { phys.Refusal } {
+/// What a piece is to one who bumps into it, as `pkg/kit/src/shapes.blood` says. `heard`: somebody is there who hears what falls.
+fn met_as(mut w: phys.World, body: phys.Body, p: kit.Piece, heard: bool) fails { phys.Refusal } {
     let (half, still) = (p3(p.half), !(p.kind is .Loose { .. } || p.kind is .Goes))
     let volume = match p.shape { .Ball => 4.1887902 * p.half.x * p.half.x * p.half.x, .Pillar => 6.2831853 * p.half.x * p.half.x * p.half.y, _ => 8.0 * p.half.x * p.half.y * p.half.z }
-    let of = phys.Material { sensor: p.kind is .Mark, density: if p.kind is .Loose { kg } { kg / volume } else { 1000.0 } }
+    let of = phys.Material { sensor: p.kind is .Mark, density: if p.kind is .Loose { kg } { kg / volume } else { 1000.0 }, tells: heard && p.kind is .Loose { .. } }
     match p.shape {
         .Ball => { let _ = w.add_sphere(body, p.half.x, of)? },
         .Pillar => { let _ = w.add_hull(body, rim_of(p.half.x, p.half.y), of)? },
@@ -127,6 +135,7 @@ fn at_odds(l: kit.Level, light: kit.Light) -> Option<str> {
         let lamp: Option<u64> = .None
         for k in 0..light.lamps.len() { if light.lamps[k].name == p.with { lamp = .Some(k) } }
         let .Some(k) = lamp else { return .Some("$who is `.with(\"${p.with}\")`, and the light has no lamp of that name") }
+        if !(light.lamps[k].moves is .Stays) && !(p.kind is .Air) { return .Some("$who goes with the lamp `${p.with}`, so it must be only seen: `.air()`. Else one would bump into it where it is not") }
         if light.lamps[k].sway > 0.0 && !(p.kind is .Air) { return .Some("$who swings with the lamp `${p.with}`, so it must be only seen: `.air()`. Else one would bump into it where it is not") }
     }
     let n = album_of(l.pieces.view_of()).images.to_u64()
@@ -153,6 +162,7 @@ pub fn light_of(l: kit.Light) -> Light {
             at: k3(p.at), to: k3(p.to ?? p.at.sub(kit.at(0.0, 1.0, 0.0))), colour: c_of(p.colour), radius: p.reach, inner: outer * (1.0 - std.f32.clamp(p.soft, 0.02, 1.0)), outer
             round: p.to is .None, flicker: std.f32.clamp(p.flicker, 0.0, 1.0), hum: std.f32.clamp(p.hum, 0.0, 4.0), glass: std.f32.clamp(p.glass, 0.0, 1.0), shadow: p.shadow, wire: p.wire, sway: p.sway
         })
+        if !(p.moves is .Stays) { out.moving.push((out.names.len(), p.clone())) }
         out.names.push(p.name.clone())
     }
     out

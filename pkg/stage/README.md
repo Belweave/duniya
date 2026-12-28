@@ -20,8 +20,12 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `lamps.blood`, `lit.blood` | How a lamp hangs, the torch, and the frame for the deferred renderer (`Stage`) |
 | `draw.blood` | The same room for the small renderer |
 | `made.blood`, `heard.blood`, `listen.blood` | Sounds made by rule; which of them is heard when; and what a run sounds like, judged with no device |
+| `others.blood` | The people beside the player: into the world, the ground as they know it, their figures in their own colours, their steps |
+| `moved.blood` | Where a lamp that moves is in a picture, and its hum with it |
+| `own.blood` | Sounds of a game's own, from their files to their voices |
 | `place.blood` | From a game's own level and light (`kit`) to a `Room`; how unsteady a lamp is |
 | `asks.blood` | What a game's image is asked for: its place, and after each tick what it says. And a fresh world of an image, tried for some ticks in a second process |
+| `brought.blood` | Models of files: those of a game's own level (`kit.model`), read once with the level and kept beside it (`Said.models`), and those that a program brings (`Room.bring`) |
 | `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
 | `roofs.blood` | Which pieces of a level keep rain and snow off: what is still, larger than a beam and over one's head |
 | `mood.blood` | The look of a light between what it is and what it turns into, and its smoke, rain and glare |

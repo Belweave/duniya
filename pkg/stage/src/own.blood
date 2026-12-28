@@ -1,0 +1,82 @@
+/// Sounds of a game's own (`kit.Sound`): read when its level is made, kept in the room as clips, and played beside the engine's own by the same rules.
+namespace stage
+
+/// More than this for one file is refused: ten minutes of stereo at 48 kHz are 110 MB.
+const FILE_MOST: u64 = 120_000_000
+/// Seconds over which the end of a loop goes over into its beginning, for a file that does not say how it loops.
+const SEAM: f32 = 0.08
+
+/// Reads the sounds a level names, in its order. `folder` is the game's own; a finished app has them all in one, by their file names. What is missing or broken is said.
+pub fn sounds_of(l: kit.Level, folder: str) -> Vec<sound.Clip> needs { std.sys.Fs } fails { NoPlace } {
+    let out: Vec<sound.Clip> = []
+    for s in l.sounds {
+        let inside = std.path.join(folder, s.file)
+        let at = if std.sys.Fs.exists(inside) ?? false { inside } else { std.path.join(folder, kit.file_name(s.file)) }
+        let bytes = try { std.sys.Fs.read(at)? } catch { _ => fail NoPlace { why: "the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder" } }
+        if bytes.len() > FILE_MOST { fail NoPlace { why: "the level: the sound `${s.name}`: `${s.file}` has ${bytes.len() / 1_000_000} MB, and one sound may have ${FILE_MOST / 1_000_000}" } }
+        match sound.wav_decode(s.name, bytes) {
+            .Ok(clip) => {
+                if clip.frames() == 0 { fail NoPlace { why: "the level: the sound `${s.name}`: `${s.file}` is empty" } }
+                let c = clip
+                if !(s.heard is .Once) && c.loop_end == 0 { c.looped(SEAM) }
+                c.origin = sound.Origin { kind: "file", source: s.file.clone() }
+                out.push(move c)
+            },
+            .Err(why) => fail NoPlace { why: "the level: the sound `${s.name}`: `${s.file}` is no WAV file that can be read: $why" },
+        }
+    }
+    out
+}
+
+/// The voices of the loops, and every sound by its place in the level.
+pub struct Own { sounds: Vec<sound.Sound> = [], loops: Vec<sound.Voice> = [], names: Vec<str> = [] }
+
+fn own_bus(s: kit.Sound) -> sound.Bus { if s.voice { sound.SPEECH } else if s.heard is .Once { sound.EFFECTS } else { sound.AMBIENCE } }
+
+/// Where a loop is: nowhere for one that is everywhere.
+fn own_place(r: Room, s: kit.Sound) -> Option<phys.Vec3> {
+    match s.heard {
+        .At { place } => .Some(p3(place)),
+        .On { name } => {
+            if name == "player" { return .Some(r.world.walkers[0].mover.pos) }
+            for i in 0..r.people.len() { if r.people[i].name == name { return .Some(r.world.walkers[i + 1].mover.pos) } }
+            for i in 0..r.piece_names.len() { if r.piece_names[i] == name { let at: Option<phys.Vec3> = try r.world.physics.position(r.props[i].body); return at } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn Heard.own_begins(mut h: Heard, mut m: sound.Mixer, r: Room) {
+    for i in 0..std.num.min(r.own.len(), r.sounds.len()) {
+        let s: view kit.Sound = r.sounds[i]
+        let kept = m.add(r.own[i].clone())
+        h.own.sounds.push(kept)
+        h.own.names.push(s.name.clone())
+        h.own.loops.push(if s.heard is .Once { sound.Voice {} } else {
+            let at = own_place(r, s)
+            m.play(kept, sound.Play { bus: own_bus(s), gain: s.gain, looped: true, priority: 60.0, fade_in: 0.6, place: if at is .Some(p) { .Some(sound.Place { pos: s3(p), near: s.near, far: s.far }) } else { .None } })
+        })
+    }
+}
+
+fn Heard.own_goes(mut h: Heard, mut m: sound.Mixer, r: Run, tick: u64) {
+    if h.own.sounds.is_empty() { return }
+    for i in 0..h.own.loops.len() {
+        let s: view kit.Sound = r.room.sounds[i]
+        if s.heard is .Once { continue }
+        let to: f32 = 1.0
+        for l in r.say.louds { if l.sound == i { to = std.f32.clamp(l.to, 0.0, 8.0) } }
+        m.set_gain(h.own.loops[i], s.gain * to, 0.12)
+        if s.heard is .On { .. } && own_place(r.room, s) is .Some(p) { m.move_to(h.own.loops[i], s3(p), sound.Vec3.new(0.0, 0.0, 0.0)) }
+    }
+    for c in r.say.own {
+        if c.sound >= h.own.sounds.len() { continue }
+        let s: view kit.Sound = r.room.sounds[c.sound]
+        let gain = s.gain * std.f32.clamp(c.gain, 0.0, 8.0)
+        let v = m.play(h.own.sounds[c.sound], sound.Play { bus: own_bus(s), gain, place: if c.at is .Some(p) { .Some(sound.Place { pos: s3(p3(p)), near: s.near, far: s.far }) } else { .None } })
+        h.once[h.next % REMEMBERED] = v
+        h.next += 1
+        h.note(tick, .Own(c.sound), if c.at is .Some(p) { p3(p) } else { r.now.walker.position }, gain)
+    }
+}

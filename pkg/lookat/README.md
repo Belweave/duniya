@@ -3,17 +3,14 @@
 A look at one GLB file, for a person or an agent that was given one:
 
 ```sh
-pkg/glb/tools/look-at.sh FILE.glb [--picture OUT.png] [--max-mb N]
+pkg/glb/tools/look-at.sh FILE.glb [--picture OUT.png [--clip NAME]] [--max-mb N]
 ```
 
 It prints a receipt: what [`glb`](../glb/README.md) read, what was left behind, what the judge says, and what nobody checked. Exit 0: read,
 also when the judge found faults. 1: refused. 2: called wrongly. 3: read, but the picture that was asked for could not be made. It is a package of its own because it opens a file and `glb` may not.
 
-With `--picture` it draws the model with [`gfx`](../gfx/README.md) as it is: from the front (+z) and from the back, at rest, side by side,
-2048 x 1024. Every model is drawn equally large. No window opens. The receipt lists what the picture does not show of this file:
+It also says what the thing would be in a level, standing for good and loose: what one bumps into and why, and what it weighs ([`props`](../props/README.md)).
 
-- where a surface is metal and where not: a material has one number here, the mean of its picture;
-- pictures larger or smaller than 1024 x 1024, which are stretched to that size;
-- how a picture ends at its edge: here it always begins again;
-- a second way in which pictures lie, holes that a picture cuts out, glow and shade that come from pictures, varnish, sheen, colours at points,
-  morphs and clips.
+With `--picture` it draws the model by the same code a level uses, in good light: from the front (+z) and from the back, at rest, side by side,
+2048 x 1024. With `--clip NAME` (a clip's name, a part of it, or `first`) it shows four moments of that clip instead, from the front and from its left. Every model is drawn equally large. No window opens. Pictures are kept at up to 2048 x 2048 dots here, where a level has 1024 x 1024. The
+receipt lists what the picture does not show of this file; [what that can be](../props/README.md#what-the-frame-is-given) is one list for both.

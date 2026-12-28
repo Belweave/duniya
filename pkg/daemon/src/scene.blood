@@ -302,6 +302,8 @@ pub struct Shown {
     pub waiting_edits: u64,
     /// What the game did to this thing in the ticks of the last `step`. Null when no step was made since the world was loaded, made again by a new daemon, or taken back.
     pub last_step: Option<daemon.LastStep>,
+    /// Of a model from a file, in words: how large it is, what one bumps into and why, what it weighs, its clips, and what of it is not shown. Empty for anything else.
+    pub model: Vec<str>,
 }
 
 /// What `load` made.
@@ -392,6 +394,8 @@ pub struct Stepped {
     pub game: daemon.GameDid,
     /// In a game's own place: where the player is, what they can read and what the game had heard. Null in the gym.
     pub player: Option<daemon.PlayerNow>,
+    /// In a game's own place: everybody beside the player, where they are and what they do after the last tick.
+    pub people: Vec<daemon.PersonRow>,
     /// Bodies the physics is still moving: the ones not asleep. A walker is no body of this count; `list` shows a walker as awake always.
     pub awake: u64,
 }
@@ -673,23 +677,25 @@ priv fn scene_of(level: str, move fresh: sim.World, move names: world.Names, pla
 /// Tick 0 is noted and its hash known.
 priv fn stands(mut s: daemon.Scene) needs { daemon.Stage } fails { cmd.Refusal } {
     note(mut s)?
-    s.start = hash_now(mut s)?
-    let first = s.start
+    let first = hash_now(mut s)?
+    // A tape of a place with models is of that place with these very models.
+    s.start = if s.shown.is_empty() { first } else { s.shown[0].room.shelf.mark(first) }
     mark(mut s, 0, first)
 }
 
 /// A game's own place at tick 0, from an image that is built. `level` is empty for whatever it is called.
 priv fn begun(level: str, plan: daemon.GamePlan, move placed: daemon.Placed) -> daemon.Scene needs { daemon.Stage } fails { cmd.Refusal } {
-    let daemon.Placed { id, said, clips, .. } = move placed
+    let daemon.Placed { id, said, clips, own, .. } = move placed
     let .Some(place) = move said else { fail not(.GameRefused, "the game names the package `kit` and its image says no place: `kit.game` is not called in its table", "look at door.blood of a new game (`duniya new`), then load again") }
     if !level.is_empty() && level != place.level.name { fail not(.NoLevel, "no level is called `$level`: this project's own place is `${place.level.name}`", "load") }
-    let (fresh, names, named, run) = stood_up(place, clips)?
+    let (fresh, names, named, run) = stood_up(place, clips, own)?
     let s = scene_of(place.level.name, move fresh, move names, plan)
-    s.mark = level_mark(place.level)
+    s.mark = place.mark()
     s.place.push(move place)
     s.clips = clips
+    let ground = run.room.ground.clone()
     s.shown.push(move run)
-    let session = Stage.open(plan.setup(s.level, move named), id)?
+    let session = Stage.open(play.Setup { ground: move ground, ..plan.setup(s.level, move named) }, id)?
     s.images.push(world.ImageAt { from_tick: 0, id: session.id() })
     s.sessions.push(move session)
     s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
@@ -708,7 +714,7 @@ priv fn light_again(mut s: daemon.Scene) needs { daemon.Stage } {
     // Its lamps are materials of the stage; the pictures of what things are made of stay as they are.
     let old: Option<stage.Stage> = try s.lit.pop()
     if move old is .Some(x) {
-        let images = x.images.clone()
+        let images = x.own_pictures()
         let made = beside<stage.Stage>(mut s) { mut r => stage.Stage.with(r, images.clone()) }
         if move made is .Some(y) { s.lit.push(move y) }
     }
@@ -835,7 +841,7 @@ pub fn Scene.thing(s: daemon.Scene, name: str) -> daemon.Shown fails { cmd.Refus
     daemon.Shown {
         name: row.name.clone(), kind: p.kind.clone(), position: at_of(p.at), rotation: turn_of(p.turn),
         velocity: at_of(p.velocity), awake: p.awake, made_by: made_by(s, row.thing), tick: s.world.tick, revision: edits_of(s, row.thing),
-        waiting_edits: s.waiting.len(), last_step: last_step_of(s, row.thing),
+        waiting_edits: s.waiting.len(), last_step: last_step_of(s, row.thing), model: said_of_model(s, row.thing),
     }
 }
 
@@ -1001,6 +1007,7 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
         let input = hands_of(s, hold, mut look, goal)
         if tick_once(mut s, input)? { replayed = replayed + 1 }
         if !s.shown.is_empty() { for c in s.shown[0].say.cues { if sounds.len() < 8 { sounds.push("tick ${s.world.tick} ${stage.noise_word(c.noise)}") } } }
+        if !s.shown.is_empty() { for c in s.shown[0].say.own { if sounds.len() < 8 && c.sound < s.shown[0].room.sounds.len() { sounds.push("tick ${s.world.tick} ${s.shown[0].room.sounds[c.sound].name}") } } }
         if !s.shown.is_empty() && s.shown[0].say.line != line {
             line = s.shown[0].say.line.clone()
             if !line.is_empty() && told_lines.len() < 6 { told_lines.push("tick ${s.world.tick}: $line") }
@@ -1044,7 +1051,7 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
     s.last.push(LastTold { from, to: s.world.tick, told })
     daemon.Stepped {
         from_tick: from, to_tick: s.world.tick, hash: hash_text(hash), replayed,
-        edits_recorded: if replayed < n { edits } else { 0 }, dropped_ticks: dropped, same_as_first, moved, made, game, player: player_now(s, goal, sounds, told_lines),
+        edits_recorded: if replayed < n { edits } else { 0 }, dropped_ticks: dropped, same_as_first, moved, made, game, player: player_now(s, goal, sounds, told_lines), people: people_now(s),
         awake: s.world.physics.awake_bodies(),
     }
 }
@@ -1054,15 +1061,18 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
 priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { cmd.Refusal } {
     let again = !s.sessions.is_empty()
     let named: Vec<phys.Body> = []
+    let ground = play.Ground {}
     let (fresh, names): (sim.World, world.Names) = if s.place.is_empty() {
         let made = try { world.build(s.level)? } catch { _ => fail stopped("the level `${s.level}` could not be built again") }
         named = made.moving()
         let world.Built { world: w, names: n, .. } = move made
         (move w, move n)
     } else {
-        let (w, n, bodies, run) = stood_up(s.place[0], s.clips)?
+        let own = if s.shown.is_empty() { [] } else { std.mem.take(mut s.shown[0].room.own) }
+        let (w, n, bodies, run) = stood_up(s.place[0], s.clips, own)?
         named = bodies
         s.shown.clear()
+        ground = run.room.ground.clone()
         s.shown.push(move run)
         (move w, move n)
     }
@@ -1072,7 +1082,7 @@ priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { 
     s.names = move names
     s.rewind = sim.Rewind.new(SNAP_EVERY, SNAP_KEEP)
     if again {
-        let session = Stage.open(s.plan.setup(s.level, move named), s.images[0].id)?
+        let session = Stage.open(play.Setup { ground: move ground, ..s.plan.setup(s.level, move named) }, s.images[0].id)?
         s.sessions.push(move session)
         s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
         light_again(mut s)
@@ -1386,7 +1396,7 @@ priv fn restarted(mut s: daemon.Scene, move placed: daemon.Placed) -> daemon.Swa
     }
     let where = if stays { "the player stands where they stood" } else { "there is no room or no ground where the player stood, so they are at the level's start" }
     daemon.Swapped {
-        how: "restarted", line: "how=restarted: the level changed, and a world cannot be given other walls while it runs, so the place was built anew at tick 0; $where, and all that the game remembered is as at the start", stage: .None, why: .None,
+        how: "restarted", line: "how=restarted: the level changed, or the file of a model in it, and a world cannot be given other walls while it runs, so the place was built anew at tick 0; $where, and all that the game remembered is as at the start", stage: .None, why: .None,
         image: id, image_before: before, tick: 0, runs_from_tick: 1, rows_before, rows: Stage.rows(s.sessions[0])?,
         build_ms: ms_of(build_ns), rehearsal_ms: 0.0, whole_ms: ms_of(build_ns), dropped_ticks: tick, kept_tape: .None, window: .None,
     }
@@ -1414,7 +1424,7 @@ pub fn Scene.swap(mut s: daemon.Scene) -> daemon.Swapped needs { daemon.Stage } 
                 if placed.said is .Some(said) {
                     if said.level.fault() is .Some(why) { return not_swapped(s, "level", why)? }
                     if said.light.fault() is .Some(why) { return not_swapped(s, "light", why)? }
-                    if level_mark(said.level) != s.mark { return restarted(mut s, move placed)? }
+                    if said.mark() != s.mark { return restarted(mut s, move placed)? }
                 }
             },
         }

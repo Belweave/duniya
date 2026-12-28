@@ -108,9 +108,6 @@ fn vs_cast(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32
 /// What the opaque and the clear meshes share: the vertex stage, and what a surface is at a dot (chapter 13, section 4;
 /// water on it by D-127).
 const SURFACE_WGSL: str = "
-@group(1) @binding(4) var pictures: texture_2d_array<f32>;
-@group(1) @binding(5) var details: texture_2d_array<f32>;
-@group(1) @binding(6) var wrap_sampler: sampler;
 @group(1) @binding(7) var water: texture_2d_array<f32>;
 
 struct Seen {
@@ -122,7 +119,9 @@ struct Seen {
     // Where the point is on the picture now and where it was in the frame before, x, y and w, both without jitter.
     @location(4) now: vec3<f32>,
     @location(5) before: vec3<f32>,
+    // The material's number, and in bit 24 whether the picture lies mirrored.
     @location(6) @interpolate(flat) material: u32,
+    @location(7) paint: vec3<f32>,
 };
 
 @vertex
@@ -139,40 +138,56 @@ fn vs_mesh(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32
     out.uv = vec2<f32>(p.place_u.w, bitcast<f32>(p.turns_v.z));
     out.now = (g.view_proj_still * vec4<f32>(world, 1.0)).xyw;
     out.before = (g.view_proj_before * vec4<f32>(placed(it.before, vec4<f32>(old.place_u.xyz, 1.0)), 1.0)).xyw;
-    out.material = it.info.x;
+    out.material = it.info.x | (p.turns_v.w & 0x1000000u);
+    let white = vec3<f32>(1.0) - unpack4x8unorm(p.turns_v.w).xyz;
+    out.paint = white * white;
     return out;
 }
 
-// `shine` is what its glow is multiplied by: 1, or what the picture of its glow says.
-struct Surface { base: vec3<f32>, normal: vec3<f32>, rough: f32, metal: f32, shine: vec3<f32> };
+// `shine` is what its glow is multiplied by: 1, or what the picture of its glow says. `alpha` is that of its picture.
+struct Surface { base: vec3<f32>, normal: vec3<f32>, rough: f32, metal: f32, shine: vec3<f32>, alpha: f32 };
 
 // A number of a detail picture, whose 128 is none.
 fn both_ways(x: f32) -> f32 { return (x * 255.0 - 128.0) / 127.0; }
 
 fn surface(in: Seen) -> Surface {
-    let m = materials[in.material];
+    let m = materials[in.material & 0xffffu];
     // Every slope is taken here, before anything branches: what follows reads pictures inside branches.
-    let uv = in.uv * m.repeats.x;
-    let ux = dpdx(uv);
-    let uy = dpdy(uv);
+    let whole = in.uv * m.repeats.x;
+    let ux = dpdx(whole);
+    let uy = dpdy(whole);
+    let uv = ended(whole, m.brought.y, ux, uy);
     let wx = dpdx(in.world);
     let wy = dpdy(in.world);
     let n = normalize(in.normal);
     let t = normalize(in.tangent - n * dot(n, in.tangent) + vec3<f32>(0.00001, 0.0, 0.0));
-    let b = cross(n, t);
-    var base = m.base.rgb;
+    let b = cross(n, t) * select(1.0, -1.0, (in.material & 0x1000000u) != 0u);
+    var base = m.base.rgb * in.paint;
     var rough = m.base.w;
+    var metal = m.glow.w;
+    var alpha = 1.0;
     var lean = vec2<f32>(0.0);
     var height = 0.5;
-    if (m.pictures.x > 0u) { base *= textureSampleGrad(pictures, wrap_sampler, uv, m.pictures.x - 1u, ux, uy).rgb; }
-    if (m.pictures.y > 0u) {
-        let d = textureSampleGrad(details, wrap_sampler, uv, m.pictures.y - 1u, ux, uy);
+    if (m.pictures.x > 0u) {
+        let c = colour_of(m.pictures.x, uv, ux, uy);
+        base *= c.rgb;
+        alpha = c.a;
+    }
+    if (m.brought.x > 0u) {
+        // As glTF has it: a normal and not a lean, and numbers that the material's are multiplied by.
+        let d = numbers_of(m.brought.x, uv, ux, uy);
+        let way = vec2<f32>(both_ways(d.x), both_ways(d.y));
+        lean = way * (m.wet.w / sqrt(max(1.0 - dot(way, way), 0.01)));
+        rough *= d.z;
+        metal *= d.w;
+    } else if (m.pictures.y > 0u) {
+        let d = numbers_of(m.pictures.y, uv, ux, uy);
         lean = vec2<f32>(both_ways(d.x), both_ways(d.y)) * m.wet.w;
         rough += both_ways(d.z) * 0.5;
         height = d.a;
     }
     var shine = vec3<f32>(1.0);
-    if (m.pictures.z > 0u) { shine = textureSampleGrad(pictures, wrap_sampler, uv, m.pictures.z - 1u, ux, uy).rgb; }
+    if (m.pictures.z > 0u) { shine = colour_of(m.pictures.z, uv, ux, uy).rgb; }
     var push = vec3<f32>(0.0);
     let wet = m.wet.x;
     if (wet > 0.0) {
@@ -206,7 +221,8 @@ fn surface(in: Seen) -> Surface {
     rough = clamp(rough, 0.045, 1.0);
     s.rough = sqrt(sqrt(clamp(rough * rough * rough * rough + turn, 0.0, 1.0)));
     s.base = base;
-    s.metal = m.glow.w;
+    s.metal = metal;
+    s.alpha = alpha;
     s.shine = shine;
     return s;
 }
@@ -230,21 +246,23 @@ fn motion_of(now: vec3<f32>, before: vec3<f32>) -> vec2<f32> {
     return (before.xy / max(before.z, 0.0001) - now.xy / max(now.z, 0.0001)) * vec2<f32>(0.5, -0.5);
 }
 
-@fragment
-fn fs_gbuffer(in: Seen) -> Kept {
-    let s = surface(in);
+fn kept_of(in: Seen, s: Surface) -> Kept {
+    let material = in.material & 0xffffu;
     var out: Kept;
     out.base = vec4<f32>(s.base, 1.0);
-    if (materials[in.material].pictures.z > 0u) {
+    if (materials[material].pictures.z > 0u) {
         // There is no room for a second colour: where it shines, the lighting takes the material's own, without its picture.
         let much = max(s.shine.r, max(s.shine.g, s.shine.b));
         out.base = vec4<f32>(mix(s.base, s.shine / max(much, 0.0001), smoothstep(0.02, 0.2, much)), sqrt(much));
     }
     out.normal = vec4<f32>(s.normal * 0.5 + vec3<f32>(0.5), 1.0);
-    out.surface = vec4<f32>(s.rough, s.metal, f32(in.material & 255u) / 255.0, f32(in.material >> 8u) / 255.0);
+    out.surface = vec4<f32>(s.rough, s.metal, f32(material & 255u) / 255.0, f32(material >> 8u) / 255.0);
     out.motion = motion_of(in.now, in.before);
     return out;
 }
+
+@fragment
+fn fs_gbuffer(in: Seen) -> Kept { return kept_of(in, surface(in)); }
 
 // Where nothing is drawn: no surface, and the motion of what is without end, which only a turn of the camera moves.
 @fragment
@@ -556,7 +574,7 @@ const CLEAR_WGSL: str = "
 @fragment
 fn fs_clear(in: Seen) -> Over {
     let s = surface(in);
-    let m = materials[in.material];
+    let m = materials[in.material & 0xffffu];
     let ahead = in.clip.w;
     let px = in.clip.xy;
     let uv = px * g.inner.zw;

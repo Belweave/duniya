@@ -102,7 +102,7 @@ def as_its_page_says(g, quick):
     words = g.result("words").get("words", [])
     hold("the kit's words are told, and one of them with its fields", len(words) > 80 and "flicker: f32" in (g.result("words Lamp").get("words") or [{}])[0].get("written", ""), len(words))
     g.do("words no-such-thing", want="no_word")
-    if not hold("the page has its nine pieces of code", len(code) == 9, len(code)): return
+    if not hold("the page has its ten pieces of code", len(code) == 10, len(code)): return
     all_of, lamps = into("let all: Vec<kit.Piece> = [\n"), into("    lamps: [\n")
     for file, change in [("level.blood", all_of(code[0])), ("level.blood", lambda old: old.replace("    kit.Level {\n", code[1] + "    kit.Level {\n", 1)), ("light.blood", lamps(code[2])), ("level.blood", all_of(code[3])), ("game.blood", field(code[4])), ("game.blood", end_of("happens", code[5])),
                          ("game.blood", lambda old: re.sub(r"^fn after\(.*\n", lambda _: code[6], old, flags=re.M)), ("game.blood", field(code[7])), ("game.blood", end_of("happens", code[8]))]: g.edit(file, change)
@@ -124,6 +124,48 @@ def as_its_page_says(g, quick):
         made = g.do("page").get("result") or {}
         hold("the page for a browser is there, and a browser played it", (Path(made.get("page", "/none")) / "index.html").is_file() and made.get("tried", "").startswith("Chrome") and Path(made.get("picture", "/none")).is_file(), made)
     if "film" in said: hold("the film is there", Path(said["film"].get("path", "/none")).stat().st_size > 20000)
+
+
+def models(g, engine, quick):
+    """What the page says of a model of one's own, with two that are made in code: its two lines, a file written again, one cut short, and the app that carries them."""
+    line = [t for kind, t in blocks((g.at / "AGENTS.md").read_text()) if kind == "blood"][9]
+    made = engine.parent / "models"
+    b = run(["blood", "build", "--release", "props.made.main", "-o", engine / "bin/made"], engine); hold("the maker of models builds", b.returncode == 0, b.stdout + b.stderr)
+    run([engine / "bin/made", made, "256"], engine); here = g.at / "props"; here.mkdir()
+    into_level = into("let all: Vec<kit.Piece> = [\n")
+    g.edit("level.blood", into_level(line))
+    s = g.result("swap"); hold("a level with a model that is not there is refused by the name of its piece", s.get("how") == "refused" and "`keeper` has the model `props/keeper.glb`" in (s.get("why") or ""), s)
+    for name, of in (("keeper", "figure"), ("chest", "crate")): shutil.copy(made / f"{of}.glb", here / f"{name}.glb")
+    s = g.result("swap"); hold("with its files there it is begun anew", s.get("how") == "restarted", s)
+    k, c = g.result("show keeper"), g.result("show chest")
+    hold("the figure is an upright post that plays its first clip", "upright" in k["model"][0] and "it plays stand" in k["model"][0], k.get("model"))
+    hold("the chest is loose, with the weight that was said", c["kind"] == "dynamic body" and "loose, 18.0 kg" in c["model"][0], c.get("model"))
+    # The player still stands where the page left them, in the alley.
+    g.do("load --replace"); a = g.do("look --cut keeper"); is_lit(g, a)
+    if MAC: hold("the keeper is on a picture", len((a.get("result", {}).get("lit") or {}).get("cuts", [])) == 1)
+    first = g.result("step 240 --to chest --run")
+    after = g.result("show chest")["position"]
+    g.do("tape-save tapes/models.tape"); g.do("session-new models")
+    t = g.result("tape-run tapes/models.tape --session models"); hold("a tape with models comes to the same hash", t.get("same_as_saved") is True and t["hash"] == first["hash"], t)
+    hold("the player went up to the chest and it was in the way", abs(after["x"] + 3.1) + abs(after["z"] + 0.6) > 0.05, after)
+    whole = (here / "chest.glb").read_bytes()
+    (here / "chest.glb").write_bytes(whole[:3000]); s = g.result("swap")
+    hold("a file cut short is refused, and says where", s.get("how") == "refused" and "props/chest.glb" in (s.get("why") or "") and "3000" in s["why"], s)
+    # One letter of a name in the figure's file: the world is the same to the last bit, and the tape is of the other file.
+    (here / "chest.glb").write_bytes(whole); one = (here / "keeper.glb").read_bytes(); (here / "keeper.glb").write_bytes(one.replace(b'"doll"', b'"dolk"'))
+    g.do("session-new letter"); g.do("tape-run tapes/models.tape --session letter", want="other_level"); (here / "keeper.glb").write_bytes(one)
+    shutil.copy(made / "barrel.glb", here / "chest.glb"); s = g.result("swap")
+    hold("another file under the same name is taken, though no code changed", s.get("how") == "restarted" and s["image"] == s["image_before"] and "barrel" not in str(s["why"]), s)
+    hold("and it is another shape", "hull" in g.result("show chest")["model"][0])
+    g.do("session-new other"); g.do("tape-run tapes/models.tape --session other", want="other_level")
+    if quick or not MAC: print(f"   LEFT OUT: the app with models ({'--quick' if quick else 'it wants a Mac'})"); return
+    g.do("app", want="not_shipped")
+    (here / "credits.txt").write_text("keeper, chest: made in code by the engine's pkg/props/src/made.blood\n")
+    g.do("step 90 --walk forward"); g.do("tape-save tapes/barrel.tape")
+    a = g.result("app --tape tapes/barrel.tape"); app = Path(a.get("app", "/none"))
+    hold("the app carries them and plays the tape to its hash", (app / "Contents/Resources/props/keeper.glb").is_file() and a.get("tape", "").startswith("the same hash"), a)
+    w = g.result("page"); index = Path(w.get("page", "/none")) / "index.html"
+    hold("the page carries them too, and a browser played it", index.is_file() and '"props/keeper.glb"' in index.read_text() and w.get("tried", "").startswith("Chrom"), w)
 
 
 def twice(g):
@@ -203,6 +245,7 @@ def main(a):
         r = json.loads(run([engine / "bin/duniya", "new", "game-in-here", "--json"], engine).stdout)
         hold("a folder in the engine's own is refused", r["error"]["code"] == "inside_engine" and not (engine / "game-in-here").exists())
         print("== the page of the new folder, a folder with a space in its name"); as_its_page_says(made[0], quick)
+        print("== a model of one's own"); models(made[0], engine, quick)
         print("== changes, hashes, refusals, MCP");
         # The starter as it came, before anything in it is changed: one world on every machine.
         g = made[1]; g.do("load --session main"); g.do("step 330 --to 0,-3"); here = g.result("step 300 --walk forward")["hash"]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes a game into one macOS .app that needs nothing of ours installed (D-148).
 
-  ship.py APP.json [--out DIR] [--half DIR]   makes DIR/NAME.app (DIR: out/ of the checkout) and prints a receipt: its size by part
+  ship.py APP.json [--out DIR] [--half DIR] [--models LIST]   makes DIR/NAME.app (DIR: out/ of the checkout) and prints a receipt: its size by part
   ship.py --check NAME.app                    holds a bundle against the rules below again
   ship.py --clean                             removes the scratch folder and its build stores
 
@@ -14,7 +14,9 @@ APP.json lies in the folder of the game's program, a Blood package that provides
   A manifest with no package.blood beside it brings no program: the engine's own for a game of one's own is built (`pkg/stage/app`), and
   `half` is the folder `game/src` unless it says another.
   packs                       [{file, credits: [files], made_by}]: each goes into Resources, its credits into Notices.txt
-`--half` takes the game half from another folder, for planted faults.
+  A model that the level of such a game names (`kit.model`) is carried by itself: the built program says which. `credits.txt` beside it must say whose it is.
+  models                      {list, credits: [files]}: a list of a level's lines (`pkg/props`), whose GLB files lie beside it. All go into Resources
+`--half` takes the game half from another folder, for planted faults; `--models` another list, whose credits are `credits.txt` beside it.
 
 The program is built in a scratch workspace that holds copies of the packages it depends on, and no others: what is not there
 cannot be linked. The rules a bundle is held to are in `faults`. Signed ad hoc, for this Mac. Nothing is sent anywhere.
@@ -44,6 +46,11 @@ def bare(text): return re.sub(r"//.*", "", text)
 def needs(package): return re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', bare(package.read_text()))
 
 
+def of_blood(package):
+    """Packages it depends on that come with Blood itself (`source: .Blood`): the lock pins them, and they are under Blood's licence."""
+    return re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)",\s*source:\s*\.Blood', re.sub(r"test_deps:\s*\[.*?\]", "", bare(package.read_text()), flags=re.S))
+
+
 def packages():
     """Every package that may be linked: its folder and what it depends on, by its name."""
     found = {}
@@ -59,7 +66,8 @@ def closure(first):
         if n in got: continue
         if n in LEFT_OUT: raise Refused(f"the program depends on `{n}`, which is for making a game and is not shipped")
         if n not in have: raise Refused(f"no package is called `{n}`")
-        got[n] = have[n]; todo += needs(have[n] / "package.blood")
+        f = have[n] / "package.blood"
+        got[n] = have[n]; todo += [m for m in needs(f) if m not in of_blood(f)]
     return dict(sorted(got.items()))
 
 
@@ -76,7 +84,9 @@ def copy_sources(a, b):
 def beside(app):
     """The engine packages the game half uses besides `api`: what the package.blood beside its sources lists, in the order of their names."""
     f = (app["folder"] / app["half"]).resolve().parent / "package.blood"
-    return sorted(set(needs(f)) - {"api"}) if f.exists() else []
+    names = set(needs(f)) - {"api"} if f.exists() else set()
+    # An image has one manifest, so what `kit` is written with is listed too: as `pkg/daemon/src/stage.blood` does (`OF_KIT`), or the id would be another.
+    return sorted(names | (set(needs(packages()["kit"] / "package.blood")) - {"api"} | {"core"} if "kit" in names else set()))
 
 
 def assemble(app, half, half_id):
@@ -88,9 +98,14 @@ def assemble(app, half, half_id):
     more = "".join(f', Dep {{ name: "{n}" }}' for n in beside(app))
     (ws / "half/package.blood").write_text(f'Package {{\n    name: "game"\n    deps: [Dep {{ name: "api", allow_ffi: true }}{more}]\n' + '    caps: []\n    ffi: Ffi { symbols: ["duniya_image", "@indirect"] }\n}\n')
     text = lambda s: json.dumps(s, ensure_ascii=False).replace("$", "\\$")
-    (ws / "app/src/built.blood").write_text(f'namespace built\n\npub const APP: ship.Built = ship.Built {{ name: {text(app["name"])}, identifier: {text(app["identifier"])}, version: {text(app["version"])}, half: "{half_id}" }}\n')
+    (ws / "app/src/built.blood").write_text(f'namespace built\n\npub const APP: ship.Built = ship.Built {{ name: {text(app["name"])}, identifier: {text(app["identifier"])}, version: {text(app["version"])}, half: "{half_id}", models: {str(bool(app.get("models"))).lower()} }}\n')
     members = "".join(f'        "{p}",\n' for p in [*(str(f.relative_to(ROOT)) for f in used.values()), "half", "app"])
     (ws / "workspace.blood").write_text(f'Workspace {{\n    members: [\n{members}    ]\n    toolchain: "{toolchain()}"\n}}\n')
+    # What comes with Blood is fetched by the lock's own lines, and a lock that names what nobody uses is refused.
+    names = sorted({m for f in used.values() for m in of_blood(f / "package.blood")})
+    entries = [re.search(r'    LockedDep \{\n      name: "' + re.escape(m) + r'"\n.*?\n    \}\n', (ROOT / "package.lock").read_text(), re.S)[0] for m in names]
+    (ws / "package.lock").unlink(missing_ok=True)
+    if entries: (ws / "package.lock").write_text("Lock {\n  deps: [\n" + "".join(entries) + "  ]\n}\n")
     return ws, used
 
 
@@ -259,37 +274,84 @@ def parts(app, program, packs):
     return [("program", whole), ("of it code", code), ("of it tables", tables), *((f"pack {p}", n) for p, n in in_folder.items()), ("icon", icon), ("notices", notices), ("seal and Info.plist", rest), ("all", size(app))]
 
 
+def with_models(app):
+    """The models of a level among the packs: the list, with plain names, and each file once. Gives what the list is to say."""
+    m = app.get("models")
+    if not m: return None
+    at = app["folder"] / m["list"]
+    if not at.is_file(): raise Refused(f"the list of models {at} is not there")
+    lines, files = [], {}
+    for line in at.read_text().splitlines():
+        if not line.strip() or line.strip().startswith("#"): continue
+        name, place = line.strip().split(" at=", 1) if " at=" in line else (line.strip(), None)
+        if place is None: raise Refused(f"{at.name}: the line '{line}' has no place: FILE.glb at=X,Y,Z")
+        file = (at.parent / name).resolve()
+        if not file.is_file(): raise Refused(f"the model {name} of {at.name} is not there")
+        if files.setdefault(file.name, file) != file: raise Refused(f"two models are called {file.name}: give one another name")
+        lines.append(f"{file.name} at={place}")
+    if not m.get("credits"): raise Refused(f"the models of {at.name} name no credits: say where they are from and their terms")
+    for file in files.values(): app["packs"].append({"file": str(file), "credits": [str(app["folder"] / c) for c in m["credits"]], "made_by": "whoever made the level"})
+    return "\n".join(lines) + "\n"
+
+
+def models_of_level(app, program):
+    """The models that the level of a game of one's own names (`kit.model`), as the program that was built says them, among the packs: each under
+    the path it has in the game's folder, with the `credits.txt` beside it."""
+    r = run(program, "models")
+    if r.returncode: raise Refused(f"the program does not say which models its level has: {r.stderr.strip() or r.stdout.strip()}")
+    for name in [l[6:] for l in r.stdout.splitlines() if l.startswith("model ")]:
+        file = app["folder"] / name
+        if not file.is_file(): raise Refused(f"the level has the model {name}, and it is not in {app['folder']}")
+        if not (file.parent / "credits.txt").is_file():
+            raise Refused(f"nobody says where {name} is from: write {Path(name).parent / 'credits.txt'} beside it, a line for each model there with who made it and on which terms it may be given away. It goes into the app's Notices.txt")
+        app["packs"].append({"file": name, "as": name, "credits": [str(Path(name).parent / "credits.txt")], "made_by": "whoever made the level"})
+
+
+def in_bundle(pack): return pack.get("as") or Path(pack["file"]).name
+
+
 def app_of(manifest):
     """What an app.json says, and where its program is: beside it, or the engine's own for a game that brings none. `pkg/page` reads it here too."""
     app = json.loads(manifest.read_text()); app["folder"] = manifest.parent
     own = (manifest.parent / "package.blood").exists()
     app["program"] = manifest.parent if own else ROOT / "pkg/stage/app"
-    if not own: app.setdefault("entry", "stage_app.main"); app.setdefault("half", "game/src"); app.setdefault("packs", [])
+    if not own:
+        app.setdefault("entry", "stage_app.main"); app.setdefault("half", "game/src"); app.setdefault("packs", [])
+        # The sounds of the game's own go in by themselves: the level names them, and the program reads them by their file names.
+        have = {p["file"] for p in app["packs"]}
+        app["packs"] += [{"file": f, "credits": ["sounds/CREDITS.txt"], "made_by": "whoever made the game"} for f in (str(p.relative_to(manifest.parent)) for p in sorted((manifest.parent / "sounds").rglob("*.wav"))) if f not in have]
     if not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", app["identifier"]): raise Refused(f"{app['identifier']!r} is not a bundle identifier")
     if "/" in app["name"]: raise Refused("a name has no / in it")
     return app
 
 
-def make(manifest, out, half=None):
+def make(manifest, out, half=None, models=None):
     began = time.time()
     manifest = Path(manifest).resolve()
     app = app_of(manifest)
+    if models: app["models"] = {"list": str(Path(models).resolve()), "credits": [str(Path(models).resolve().parent / "credits.txt")]}
+    listed = with_models(app)
     half = Path(half).resolve() if half else (app["folder"] / app["half"]).resolve()
     for p in app["packs"]:
+        if p.get("credits") == ["sounds/CREDITS.txt"] and not (app["folder"] / "sounds/CREDITS.txt").is_file(): raise Refused("the game has sounds of its own and no sounds/CREDITS.txt: write there where each is from and on what terms, for it goes into the app's notices")
         if not (app["folder"] / p["file"]).is_file(): raise Refused(f"the pack {p['file']} is not there: {p.get('made_by', 'nobody says what')} makes it")
     SCRATCH.mkdir(parents=True, exist_ok=True)
     the_id = half_id_of(app, half)
     ws, used = assemble(app, half, the_id)
-    text = notices(app, used)
     b = run("blood", "build", "--release", app["entry"], "-o", SCRATCH / "program", cwd=ws)
     if b.returncode: raise Refused(f"it was not built:\n{b.stdout}{b.stderr}")
+    if app["program"] == ROOT / "pkg/stage/app": models_of_level(app, SCRATCH / "program")
+    text = notices(app, used)
     # Made whole beside where it goes, and moved there only when every rule held.
     new, final = Path(out) / ".making" / f"{app['name']}.app", Path(out) / f"{app['name']}.app"
     shutil.rmtree(new.parent, ignore_errors=True)
     (new / "Contents/MacOS").mkdir(parents=True); (new / "Contents/Resources").mkdir()
     program = app["identifier"].split(".")[-1]
     shutil.copy(SCRATCH / "program", new / "Contents/MacOS" / program)
-    for p in app["packs"]: shutil.copyfile(app["folder"] / p["file"], new / "Contents/Resources" / Path(p["file"]).name)
+    for p in app["packs"]:
+        to = new / "Contents/Resources" / in_bundle(p)
+        to.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(app["folder"] / p["file"], to)
+    if listed is not None: (new / "Contents/Resources/models.txt").write_text(listed)
     (new / "Contents/Resources/Notices.txt").write_text(text)
     (new / "Contents/Resources/Icon.icns").write_bytes(icon_of(app))
     (new / "Contents/Info.plist").write_bytes(plistlib.dumps({
@@ -297,7 +359,7 @@ def make(manifest, out, half=None):
         "CFBundleShortVersionString": app["version"], "CFBundleVersion": app["version"], "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleIconFile": "Icon", "LSMinimumSystemVersion": minimum(SCRATCH / "program"), "LSApplicationCategoryType": "public.app-category.games",
         "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
-        "DuniyaPacks": sorted(Path(p["file"]).name for p in app["packs"]), "DuniyaHalf": the_id}))
+        "DuniyaPacks": sorted([in_bundle(p) for p in app["packs"]] + (["models.txt"] if listed is not None else [])), "DuniyaHalf": the_id}))
     s = run("codesign", "--force", "--sign", "-", "--identifier", app["identifier"], new)
     if s.returncode: raise Refused(f"it could not be signed: {s.stderr}")
     bad = faults(new)
@@ -310,7 +372,7 @@ def make(manifest, out, half=None):
         shutil.rmtree(final)
     new.rename(final); shutil.rmtree(new.parent)
     print(f"shipped {final}\n  half={the_id}")
-    for what, n in parts(final, program, [Path(p["file"]).name for p in app["packs"]]): print(f"  {n:>10,} bytes  {what}")
+    for what, n in parts(final, program, [in_bundle(p) for p in app["packs"]]): print(f"  {n:>10,} bytes  {what}")
     print(f"  packages: {' '.join(used)}\n  held: files paths making libraries program signature; seconds={time.time() - began:.0f}")
     return 0
 
@@ -328,13 +390,14 @@ def main(a):
         for b in bad: print(f"NOT HELD {b}")
         if not bad: print("held: files paths making libraries program signature")
         return 1 if bad else 0
-    out, half = ROOT / "out", None
-    while len(a) > 2 and a[-2] in ("--out", "--half"):
+    out, half, models = ROOT / "out", None, None
+    while len(a) > 2 and a[-2] in ("--out", "--half", "--models"):
         if a[-2] == "--out": out = Path(a[-1])
+        elif a[-2] == "--models": models = a[-1]
         else: half = a[-1]
         a = a[:-2]
     if len(a) != 1 or a[0].startswith("-"): print(__doc__); return 2
-    try: return make(a[0], out, half)
+    try: return make(a[0], out, half, models)
     except (Refused, OSError, KeyError, ValueError) as e: print(f"REFUSED: {e}"); return 2
 
 

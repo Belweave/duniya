@@ -161,7 +161,7 @@ def lay(app, program, notices, new):
     parts = {}
     def put(what, name, data): name = named(name, data); (new / name).write_bytes(data); parts[what] = name; return name
     module = put("program", app["identifier"].split(".")[-1] + ".wasm", program)
-    packs = {put(f"pack {Path(p['file']).name}", Path(p["file"]).name, (app["folder"] / p["file"]).read_bytes()): Path(p["file"]).name for p in app["packs"]}
+    packs = {put(f"pack {ship.in_bundle(p)}", Path(p["file"]).name, (app["folder"] / p["file"]).read_bytes()): ship.in_bundle(p) for p in app["packs"]}
     what = {"module": module, "packs": packs, "sizes": {n: (new / n).stat().st_size for n in (module, *packs)}}
     fill = {"title": app["name"], "hint": app["page"]["hint"], "notices": "notices.txt", "bgpu": put("bgpu's JavaScript", "bgpu.js", BGPU.read_bytes()), "page": put("our JavaScript", "page.js", (WEB / "page.js").read_bytes()), "what": json.dumps(what)}
     html = re.sub(r"\{(title|hint|notices|bgpu|page|what)\}", lambda m: fill[m.group(1)], (WEB / "index.html").read_text())
@@ -175,6 +175,10 @@ def make(manifest, out, half=None):
     app = read(manifest)
     half = Path(half).resolve() if half else (app["folder"] / app["half"]).resolve()
     ws, used, the_id = workspace(app, half)
+    # A level says which models it has only when it runs: the same program is made for this machine and asked. Only a level that has one waits for that.
+    if app["program"] != app["folder"] and any("kit.model(" in f.read_text() for f in half.glob("*.blood")):
+        build(ws, app["entry"], SCRATCH / "asked")
+        ship.models_of_level(app, SCRATCH / "asked")
     notices = ship.notices(app, used)
     build(ws, app["page"]["entry"], SCRATCH / "page.wasm", *WASM)
     new, final = Path(out) / ".making-page", Path(out) / "page"

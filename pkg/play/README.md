@@ -95,13 +95,23 @@ costs 11 ns a call (it is leased with a key made once; with `std.hot.try_with_bo
 makes the key every time, it was 141 ns),
 and a whole call from the game 67 ns on the M3.
 
+## Those who walk by themselves
+
+`minds.blood` serves `api.World.think` and its kin. The stage holds a mesh of the level's ground (`Setup.ground`, baked in `start_on`: 11 to 16 ms with the rest of the start, for a yard of 20 by 20 m on a
+quiet Apple M4), the doors in it, and room to think in; it holds nothing that a tick leaves behind. What somebody remembers is lent by the game, eight pages of fourteen words, thought with, and taken back.
+
+- **A door is shut while its leaf stands in the doorway**: that is asked of the leaf's body, not of the game. When a door changes, whoever has a way asks for it anew.
+- What was said to be heard (`noise`) or hunted (`prey`) in one call of a tick is over at the next, so nothing of it is state.
+- A memory of another form (`mind.HUNTER_FORM`) is one who begins anew where they stand.
+- A rehearsal has the same ground: `rehearse_on`.
+
 ## Names
 
 ### Starting and ending (`session.blood`)
 
 | name | what it is | example |
 |---|---|---|
-| `Setup { sources, rehearser, rehearse_ticks = 30, seed = 1, bodies = [] }` | what a game half is made from. `sources.kept` must name a folder. `rehearse_ticks: 0` switches the rehearsal off | above |
+| `Setup { sources, rehearser, rehearse_ticks = 30, seed = 1, bodies = [], ground, files = "" }` | what a game half is made from. `ground` is for a level where somebody walks by themselves; `files` is the folder of the game's own files, which `play` never reads. `sources.kept` must name a folder. `rehearse_ticks: 0` switches the rehearsal off | above |
 | `start(setup, clock) -> Session` fails `live.Failed` | builds the image (or finds it kept) and starts a fresh game on it; waits for the compiler | `play.start(setup) { => std.sys.Clock.now() }?` |
 | `start_kept(setup, id) -> Session` fails `live.Failed` | the same on the kept image `id`; nothing is built, no sources needed | `play.start_kept(setup, "92f6f840903a5e70")?` |
 | `start_on(setup, move image) -> Session` fails `live.Failed` | on an image already open (`live.open(path)`, or a test's door) | `play.start_on(setup, live.open(path)?)?` |

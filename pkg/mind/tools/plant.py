@@ -36,6 +36,8 @@ PLANTS = [
     ("it does not give up", "hunter.blood", "            h.memory.drop(h.after)\n            h.after = core.Handle.none()\n", "", SOUND, "home > 0"),
     ("it does not look round", "hunter.blood", "            if tick - h.began >= b.look_round.to_u64() { .Done } else { .Running }\n", "            .Done\n", SOUND, "looked >= 180"),
     ("it goes round things as if it ran", "hunter.blood", "nav.Me { speed: me.speed * push, ..me }", "me", SOUND, "metres < 6.8"),
+    ("a thing that falls startles nobody", "hunter.blood", "        if n.at_once { h.alert.startle(v) }\n", "", "a thing that falls once is gone and looked for, and then home it goes; a step as short is not heeded", "nearest < 0.5"),
+    ("one who is there keeps the numbers it was born with", "hunter.blood", "    h.alert.fall = k.habits.fall\n", "", "a hunter that is there already takes the numbers of its kind as they are now", "a.h.alert.level < 0.05"),
     # the parts
     ("a plan is not begun again when it was left", "tree.blood", "        if m.mem[s + 1] + 1 == now && m.mem[s] != 0 {", "        if m.mem[s] != 0 {", "a tree goes on from a mind that was kept, and one that is too large does nothing", "mut walked, 6, 8"),
     ("a tree with no room runs all the same", "tree.blood", "    if !t.fits() { return .Failed }\n", "", "a tree goes on from a mind that was kept, and one that is too large does nothing", "many.run(mut m, 3)"),

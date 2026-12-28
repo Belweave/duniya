@@ -1,0 +1,342 @@
+/// Somebody beside the player. A level says who is there (`people: [kit.person("guard", ..)]`); the game's state holds what they remember (`folk: kit.Folk`);
+/// and in every tick, in `after`, the game says what each one does: goes somewhere, turns to something, or hunts.
+///
+///     fn after(mut g: State) needs { api.World } {
+///         g.folk.begin(LEVEL, g.me)                                  // first: who can be seen and what can be heard
+///         let now = g.folk.hunts(LEVEL, "guard", GUARD)              // GUARD: a kit.Hunter, plain numbers
+///         if now.caught { .. }
+///     }
+///
+/// They find the way round walls, crates, shut doors and each other, on a mesh that is made of the level's pieces when the level is.
+namespace kit
+
+// ---- in the level --------------------------------------------------------------------------
+
+/// Something on the figure.
+@derive(Copy, Eq, Show, std.Json) pub enum Wear {
+    /// A round cap without a peak; a hood that covers the neck too.
+    Helmet, Hood,
+    /// A pack on the back, a band round each arm, a staff in the left hand.
+    Pack, Bands, Staff,
+}
+@derive(Copy, Eq, Show) pub struct Worn { what: Wear, colour: Colour }
+
+/// Who somebody is and where they are at the start. What they do is said in every tick (`Folk`).
+@derive(Eq, Show) pub struct Person {
+    /// a-z, 0-9 and -, and no piece's name.
+    name: str
+    /// Where the feet are, and which way they look, in degrees as `Level.facing`.
+    at: V3
+    facing: f32 = 0.0
+    /// The colours of the engine's own figure, and what it has on.
+    coat: Colour = Colour { r: 0.09, g: 0.11, b: 0.16 }
+    legs: Colour = Colour { r: 0.05, g: 0.05, b: 0.06 }
+    skin: Colour = Colour { r: 0.62, g: 0.42, b: 0.30 }
+    wears: Vec<Worn> = []
+}
+pub fn person(name: str, feet: V3, facing: f32) -> Person { Person { name: name.clone(), at: feet, facing } }
+pub fn Person.dressed(move p: Person, coat: Colour, legs: Colour) -> Person { p.coat = coat; p.legs = legs; p }
+pub fn Person.with(move p: Person, what: Wear, colour: Colour) -> Person { p.wears.push(Worn { what, colour }); p }
+
+/// The most people beside the player.
+pub const PEOPLE: u64 = 24
+
+fn people_fault(l: Level) -> Option<str> {
+    if l.people.len() > PEOPLE { return .Some("${l.people.len()} people and there is room for $PEOPLE") }
+    for i in 0..l.people.len() {
+        let p: view Person = l.people[i]
+        let who = "`${p.name}`"
+        if !good_name(p.name) { return .Some("somebody is called $who: a name is a-z, 0-9 and -, from a letter on") }
+        if p.name == "player" || p.name.starts_with("piece-") { return .Some("somebody is called $who: that name is the engine's own") }
+        if !is_place(p.at) || !(p.facing.abs() < 100000.0) { return .Some("$who is at no place: ${p.at.x},${p.at.y},${p.at.z}") }
+        for k in 0..i { if l.people[k].name == p.name { return .Some("two people are called $who") } }
+        for q in l.pieces { if q.name == p.name { return .Some("somebody and a piece are both called $who") } }
+    }
+    let shut: u64 = 0
+    for p in l.pieces { if p.ground is .Closed { shut += 1; if !(p.kind is .Mark) { return .Some("`${p.name}` is closed to people and is no mark: `kit.mark(..).closed()`") } } }
+    if shut > 64 { return .Some("$shut marks are closed to people and there is room for 64") }
+    .None
+}
+
+// ---- what they do --------------------------------------------------------------------------
+
+/// What somebody is doing.
+@derive(Copy, Eq, Show, std.Json) pub enum Doing { Stands, Walks, Wonders, Chases, Searches, LooksRound }
+pub fn Doing.word(d: Doing) -> str { match d { .Stands => "stands", .Walks => "walks", .Wonders => "wonders", .Chases => "chases", .Searches => "searches", .LooksRound => "looks round" } }
+fn doing_of(d: u32) -> Doing { match d { api.WONDERS => .Wonders, api.CHASES => .Chases, api.SEARCHES => .Searches, api.LOOKS_ROUND => .LooksRound, api.GOES => .Walks, _ => .Stands } }
+
+/// A kind of hunter, as a game's numbers. Keep it as a constant: a swap that changes one changes it for whoever is there, and nobody forgets anything.
+@derive(Eq, Show) pub struct Hunter {
+    /// The places of the round, one after the other and then from the first again; none is to stand where the level put them. And how long at each.
+    round: Vec<V3> = []
+    waits: f32 = 1.5
+    /// Metres a second: on the round, looking for somebody, and after them. The player runs at 4.0.
+    walk: f32 = 1.35
+    search: f32 = 2.0
+    run: f32 = 3.5
+    /// How far it sees, how wide in degrees near by and at that distance, and within how many metres it notices from any side.
+    sees: f32 = 13.0
+    wide: f32 = 130.0
+    wide_far: f32 = 60.0
+    near: f32 = 1.1
+    /// From how many times as far it sees one whose torch is on.
+    lit: f32 = 1.7
+    /// How well it hears: 0 is deaf, 1 as people do, 2 from twice as far.
+    hears: f32 = 1.0
+    /// Seconds in full view until it is sure; until it is calm again; until it has forgotten whom it does not find; that it looks round.
+    notices: f32 = 0.7
+    calms: f32 = 9.0
+    forgets: f32 = 20.0
+    looks: f32 = 3.0
+    /// How near is caught, in metres from middle to middle.
+    catches: f32 = 1.1
+}
+
+/// What came of a tick of hunting.
+@derive(Copy, Eq, Show) pub struct Hunt {
+    doing: Doing = .Stands
+    /// It has the player in sight now.
+    sees: bool = false
+    /// It is after the player, in sight or not. False while it goes to see what fell.
+    after: bool = false
+    /// How sure it is that something is there, 0 to 1: at 1 it goes after them.
+    alert: f32 = 0.0
+    /// How far the player's feet are from its own, while it is after them.
+    far: f32 = 0.0
+    /// It has them: in sight, and within `catches`. What follows is the game's to say.
+    caught: bool = false
+}
+
+/// What one of them remembers. `mind` is for the engine alone.
+@derive(Eq, Show, std.Json) pub struct Soul {
+    mind: Vec<u64> = []
+    /// Which place of the round is next, and for how many ticks it has stood at it.
+    stop: u32 = 0
+    stood: u32 = 0
+    doing: Doing = .Stands
+    alert: f32 = 0.0
+    after: bool = false
+}
+
+/// What all people of a level remember: a field of your state.
+@derive(Eq, Show, std.Json) pub struct Folk {
+    @std.Json(omit_empty) souls: Vec<Soul> = []
+    /// Marks that were closed and are open now, by their place among the closed ones.
+    @std.Json(omit_empty) opened: Vec<u32> = []
+}
+
+fn person_at(l: Level, name: str) -> Option<u64> {
+    for i in 0..l.people.len() { if l.people[i].name == name { return .Some(i) } }
+    .None
+}
+/// The number of somebody for `api.World`: the player is 0. `api.NO_WALKER` for a name the level does not have.
+pub fn walker(l: Level, name: str) -> u32 {
+    if name == "player" { return 0 }
+    if person_at(l, name) is .Some(i) { i.to_u32() + 1 } else { api.NO_WALKER }
+}
+/// Where somebody's middle is now; far away for a name the level does not have.
+pub fn person_now(l: Level, name: str) -> V3 needs { api.World } {
+    let w = api.World.walker(walker(l, name))
+    if w.known { from_raw(w.at) } else { at(100000.0, 0.0, 0.0) }
+}
+fn feet(w: api.Walker) -> V3 { at(w.at.x, w.at.y - MIDDLE, w.at.z) }
+/// How high a walker's middle is over its feet.
+const MIDDLE: f32 = 0.87
+
+// ---- how loud things are: how far each carries, in metres
+
+/// A step: nothing up to this speed, and so many metres for each metre a second above it. At a walk that is 1.8 m, at a run 10.8, with Q held 0.4.
+const SOFT: f32 = 1.0
+const STEPS: f32 = 3.6
+/// Times as far on wood, on metal, in water.
+fn ground_rings(g: Ground) -> f32 { match g { .Stone => 1.0, .Wood => 1.25, .Metal => 1.6, .Water => 1.8 } }
+const SPLASH: f32 = 9.0
+
+/// The piece of the level that a body's number names, if it is one of the level's.
+pub fn piece_of(l: Level, body: u64) -> Option<u64> {
+    // The host makes a body for each piece, in the level's order, before any other.
+    let place = body & 0xFFFF_FFFF
+    if body >> 32 == 1 && place < l.pieces.len() { .Some(place) } else { .None }
+}
+
+/// First in `after`, in every tick. Everybody stands until something else is said of them; the player can be seen; and what the player's steps,
+/// splashes and landings, and things that fall, sound like can be heard.
+pub fn Folk.begin(mut f: Folk, l: Level, me: Me) needs { api.World } {
+    while f.souls.len() < l.people.len() { f.souls.push(Soul {}) }
+    for i in 0..l.people.len() { let _ = api.World.steer(i.to_u32() + 1, V3 {}.raw(), 0.0, false) }
+    for seat in 0..api.World.seats() {
+        let s = api.World.seat(seat)
+        if !s.taken { continue }
+        let _ = api.World.prey(api.Prey { walker: s.walker, lit: seat == 0 && torch_on(me) })
+        let w = api.World.walker(s.walker)
+        if w.ground == api.NO_BODY { continue }
+        let speed = (w.velocity.x * w.velocity.x + w.velocity.z * w.velocity.z).sqrt()
+        let on: Ground = if w.water > 0.1 { .Water } else if piece_of(l, w.ground) is .Some(i) { l.pieces[i].stuff.underfoot } else { .Stone }
+        let reach = (speed - SOFT) * STEPS * ground_rings(on)
+        if reach > 0.3 { let _ = api.World.noise(api.Noise { at: feet(w).raw(), reach, by: s.walker, at_once: false }) }
+    }
+    for i in 0..api.World.events() {
+        let e = api.World.event(i)
+        if e.kind == api.MET || e.kind == api.MET_AGAIN {
+            if e.speed > 1.0 { let _ = api.World.noise(api.Noise { at: e.point, reach: std.f32.min(2.0 + 2.2 * std.f32.max(e.impulse, 0.0).sqrt(), 24.0), by: api.NO_WALKER, at_once: true }) }
+        } else if e.kind == api.LANDED && e.speed > 3.0 && is_player(e.walker) {
+            let _ = api.World.noise(api.Noise { at: feet(api.World.walker(e.walker)).raw(), reach: e.speed * 1.6, by: e.walker, at_once: true })
+        } else if e.kind == api.CHANGED_DEPTH && is_player(e.walker) {
+            let _ = api.World.noise(api.Noise { at: feet(api.World.walker(e.walker)).raw(), reach: SPLASH, by: e.walker, at_once: true })
+        }
+    }
+}
+
+fn is_player(walker: u32) -> bool needs { api.World } {
+    for seat in 0..api.World.seats() { let s = api.World.seat(seat); if s.taken && s.walker == walker { return true } }
+    false
+}
+
+/// A noise that the game makes, over at once, heard as far as `reach` metres with nothing between, and half as well through a wall. Say it after `begin` and before
+/// whoever is to hear it. Whoever does goes to see.
+pub fn Folk.noise(f: Folk, at: V3, reach: f32) needs { api.World } { let _ = f; let _ = api.World.noise(api.Noise { at: at.raw(), reach, by: api.NO_WALKER, at_once: true }) }
+
+/// Opens ground that the level has closed to people (`kit.mark("lawn", ..).closed()`), or closes it again. The player is not held by it.
+pub fn Folk.opens(mut f: Folk, l: Level, mark: str, open: bool) {
+    let place: u32 = 0
+    for p in l.pieces {
+        if !(p.ground is .Closed) { continue }
+        if p.name == mark {
+            let had = f.opened.contains(place)
+            if open && !had { f.opened.push(place) }
+            if !open && had { f.opened.retain { x => x != place } }
+            return
+        }
+        place += 1
+    }
+}
+fn Folk.shut(f: Folk) -> u64 {
+    let bits = std.u64.MAX
+    for p in f.opened { bits = bits & ~(1u64 << p) }
+    bits
+}
+
+fn page_of(words: Vec<u64>, part: u32) -> api.Page {
+    let i = (part * api.PAGE_WORDS).to_u64()
+    if words.len() < i + 14 { return api.Page {} }
+    api.Page { a: words[i], b: words[i + 1], c: words[i + 2], d: words[i + 3], e: words[i + 4], f: words[i + 5], g: words[i + 6], h: words[i + 7], i: words[i + 8], j: words[i + 9], k: words[i + 10], l: words[i + 11], m: words[i + 12], n: words[i + 13] }
+}
+fn put_page(mut words: Vec<u64>, part: u32, p: api.Page) {
+    let i = (part * api.PAGE_WORDS).to_u64()
+    for x in [p.a, p.b, p.c, p.d, p.e, p.f, p.g, p.h, p.i, p.j, p.k, p.l, p.m, p.n] {
+        if i < words.len() { words[i] = x } else { words.push(x) }
+        i += 1
+    }
+}
+
+/// The mind of one person for one tick, and their legs by it.
+fn Folk.thinks(mut f: Folk, l: Level, i: u64, h: api.Habits, to: V3, facing: f32, speed: f32, lit: f32) -> api.Thought needs { api.World } {
+    let who = i.to_u32() + 1
+    let me = api.World.walker(who)
+    let shut = f.shut()
+    for part in 0..api.PAGES { let _ = api.World.lend(part, page_of(f.souls[i].mind, part)) }
+    let _ = api.World.habits(h)
+    let t = api.World.think(who, api.Going { to: to.raw(), facing, speed, farther: lit, shut })
+    if !t.known { return t }
+    for part in 0..api.PAGES { put_page(mut f.souls[i].mind, part, api.World.page(part)) }
+    f.souls[i].doing = doing_of(t.doing)
+    f.souls[i].alert = t.alert
+    f.souls[i].after = t.after != api.NO_WALKER
+    let p = Pace {}
+    let _ = api.World.set_gait(who, api.Gait { step_up: p.step, step_down: p.step + 0.05, slope: 0.75 })
+    let _ = api.World.set_depth(who, 0, api.Depth { name: api.name_of("ankles"), from: 0.1, back: 0.04, speed: 0.6 })
+    go(who, me, from_raw(t.wish), t.push * speed, speed, false, p)
+    let _ = api.World.face(who, t.facing)
+    t
+}
+
+/// Sends somebody to a place, at so many metres a second (1.4 is a walk, 3.4 a run). Say it in every tick of the way; true once they stand there. When there is
+/// no way, as with a gate shut before them, they go as near as they get and wait, and go on when there is one. They see and hear nobody.
+pub fn Folk.goes(mut f: Folk, l: Level, name: str, to: V3, speed: f32) -> bool needs { api.World } {
+    let .Some(i) = person_at(l, name) else { return false }
+    if i >= f.souls.len() { return false }
+    let me = api.World.walker(i.to_u32() + 1)
+    let t = f.thinks(l, i, CALM, to, me.facing, speed, 1.0)
+    let d = to.sub(feet(me))
+    t.known && t.doing == api.STANDS && d.x * d.x + d.z * d.z < 1.0
+}
+
+/// Somebody stays where they are and turns to a place.
+pub fn Folk.turns(mut f: Folk, l: Level, name: str, to: V3) needs { api.World } {
+    let .Some(i) = person_at(l, name) else { return }
+    if i >= f.souls.len() { return }
+    let me = api.World.walker(i.to_u32() + 1)
+    let _ = f.thinks(l, i, CALM, feet(me), std.f32.atan2(to.x - me.at.x, to.z - me.at.z), 1.0, 1.0)
+}
+/// One who sees and hears nobody, and goes as fast as it is told.
+const CALM: api.Habits = api.Habits { range: 0.0, near: 0.0, ears: 0.0, stroll: 1.0, turn: 5.0 }
+
+/// Somebody hunts: walks the round, sees and hears the player, goes after them, looks for them where they were last, gives up and goes back to the round.
+pub fn Folk.hunts(mut f: Folk, l: Level, name: str, k: Hunter) -> Hunt needs { api.World } {
+    let .Some(i) = person_at(l, name) else { return Hunt {} }
+    if i >= f.souls.len() { return Hunt {} }
+    let me = api.World.walker(i.to_u32() + 1)
+    let n = k.round.len()
+    let to = if n == 0 { l.people[i].at } else { k.round[f.souls[i].stop.to_u64() % n] }
+    let facing = if n == 0 { l.people[i].facing * TO_RADIANS } else { me.facing }
+    let top = std.f32.max(std.f32.max(k.run, k.walk), 0.1)
+    let t = f.thinks(l, i, api.Habits {
+        range: k.sees, wide: 0.5 * k.wide * TO_RADIANS, narrow: 0.5 * k.wide_far * TO_RADIANS, near: k.near, ears: k.hears
+        rise: std.f32.max(k.notices, DT), fall: std.f32.max(k.calms, DT), forget: std.f32.max(k.forgets * 60.0, 1.0).to_u32(), look_round: std.f32.max(k.looks * 60.0, 1.0).to_u32()
+        chase: k.run / top, search: k.search / top, stroll: k.walk / top, close: k.catches * 0.8
+    }, to, facing, top, k.lit)
+    // At a place of the round it waits, and goes on to the next.
+    if t.doing == api.STANDS && n > 1 {
+        f.souls[i].stood += 1
+        if f.souls[i].stood.to_f32() >= k.waits * 60.0 { f.souls[i].stood = 0; f.souls[i].stop = (f.souls[i].stop + 1) % n.to_u32() }
+    } else { f.souls[i].stood = 0 }
+    let after = t.after != api.NO_WALKER
+    Hunt { doing: doing_of(t.doing), sees: t.sees, after, alert: t.alert, far: t.far, caught: after && t.sees && t.doing == api.CHASES && t.far <= k.catches }
+}
+
+/// Somebody forgets all they saw and heard, and begins their round anew: after the player was put back to a gate.
+pub fn Folk.forgets(mut f: Folk, l: Level, name: str) { if person_at(l, name) is .Some(i) { if i < f.souls.len() { f.souls[i] = Soul {} } } }
+
+/// Puts somebody elsewhere at once, on their feet and facing so many degrees: `"player"`, or a name of the level's. In the picture it is a cut and no smear. False,
+/// and nothing done, if there is no such person or no room for one to stand there.
+pub fn puts(l: Level, name: str, feet: V3, facing: f32) -> bool needs { api.World } { api.World.put_walker(walker(l, name), feet.raw(), facing * TO_RADIANS) }
+
+/// The way of one who would walk into somebody, turned to pass them, and how much of the speed is left. With nobody there it is the way itself.
+fn past_people(me: api.Walker, way: V3) -> (V3, f32) needs { api.World } {
+    let (x, z) = (way.x, way.z)
+    for i in 1..api.World.walkers() {
+        let o = api.World.walker(i)
+        let (dx, dz) = (o.at.x - me.at.x, o.at.z - me.at.z)
+        let far = (dx * dx + dz * dz).sqrt()
+        let speed = (me.velocity.x * me.velocity.x + me.velocity.z * me.velocity.z).sqrt()
+        if far > 0.72 + 0.09 * speed || far < 0.001 || (o.at.y - me.at.y).abs() > 1.6 { continue }
+        let into = (x * dx + z * dz) / far
+        if into > 0.0 { x -= into * dx / far; z -= into * dz / far }
+    }
+    if x == way.x && z == way.z { return (way, 1.0) }
+    let left = (x * x + z * z).sqrt()
+    if left < 0.05 { return (V3 {}, 0.0) }
+    (at(x / left, 0.0, z / left), left)
+}
+
+// ---- what an agent is told of them
+
+/// Somebody after a tick, for `look` and `step`.
+@derive(Eq, Show, std.Json) pub struct PersonNow { name: str, walker: u32, doing: Doing, after: bool, alert: f32 }
+/// All of them, in the level's order.
+pub fn Folk.now(f: Folk, l: Level) -> Vec<PersonNow> {
+    let out: Vec<PersonNow> = []
+    for i in 0..l.people.len() {
+        let s = if i < f.souls.len() { (f.souls[i].doing, f.souls[i].after, f.souls[i].alert) } else { (Doing.Stands, false, 0.0f32) }
+        out.push(PersonNow { name: l.people[i].name.clone(), walker: i.to_u32() + 1, doing: s.0, after: s.1, alert: s.2 })
+    }
+    out
+}
+pub const ASKS_FOLK: str = "kit.folk"
+/// In `door.blood`, beside `kit.game`, for a game with people: `kit.folk<State>(mut t, LEVEL) { g => g.folk.now(LEVEL) }`. Then `look` and `step` say what each does.
+pub fn folk<G: std.Storable>(mut t: api.Turn, now: (G) -> Vec<PersonNow>) {
+    api.entry(mut t, ASKS_FOLK) { state, _arg =>
+        let got = std.hot.try_with_box<G, Vec<PersonNow>>(state) { g => now(g) }
+        match got { .Some(v) => std.hot.box_new(v), .None => api.NONE }
+    }
+}

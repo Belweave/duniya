@@ -12,7 +12,9 @@ changes, only this game's own code is built, in under a second or two.
 | `game/src/light.blood` | the lamps, how dark the dark is, mist, rain, steam and smoke, how the picture is graded, and what of it changes when something happens |
 | `game/src/game.blood` | what happens, in every tick, sixty times a second |
 | `game/src/door.blood` | the names of what the engine calls. Nothing to change until you add a system |
-| `RECIPES.md` | nine finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut. Nothing the game reads |
+| `props/` | models of your own, if you bring any: see below |
+| `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move: each as code to put in |
+| `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
 | `app.json`, `app/icon.png` | the name and the icon of the finished app or page |
 
 ## The round
@@ -136,6 +138,22 @@ themselves. You cannot hear them: `./duniya listen` says what the last seconds s
 **A page for a browser:** `./duniya page` makes a folder in `out/` that any web server can show, from any path. It says how large it is, in which browser it was
 tried and how to look at it here. It is silent, wants a keyboard and a mouse or a gamepad, and a browser with WebGPU; another browser is told so in words.
 
+## More than that
+
+[MORE.md](MORE.md) has each of these as pieces of code, in an order in which they can be put in. All are run by a test of the engine.
+
+- **Somebody else:** `people: [kit.person("guard", kit.at(..), 90.0)]` in the level; in `after`, `g.folk.begin(LEVEL, g.me)`, then `g.folk.goes(LEVEL, "guard", kit.at(..), 1.4)`.
+  They find the way round walls, crates, shut gates and each other. `step` and `look` say where each is and what they do.
+- **One who hunts:** `g.folk.hunts(LEVEL, "guard", GUARD)`, with a `kit.Hunter` of numbers: a round, how far and wide it sees, what it hears. It answers what he is doing and
+  whether he has caught the player. What follows is yours: `kit.puts(LEVEL, "player", ..)` sets somebody elsewhere at once.
+- **Asking the world:** `kit.between`, `kit.is_seen`, `kit.torch_shines_on`, `kit.lamp_shines_at`, `kit.depth_of`, `kit.stands_on`.
+- **Water:** `pools: [kit.Pool { name: "pool", .. }]`, `kit.fills(LEVEL, "pool", height, seconds)`. What is light enough floats up with it.
+- **Lamps that move:** `wire` and `sway` hang one and swing it; `.turns(24.0)`, `.carried("guard")` behind a lamp, or `g.say.moves(..)`. What is `.with("NAME")` goes along.
+- **A scene:** a `kit.Scene` of acts by the second, played by `g.playing.plays(..)`. It gives the picture back with no cut, and Enter skips it.
+- **Sounds of your own:** WAV files in `sounds/`, named in the level: once at a place, or a loop at a place, on a thing, or everywhere.
+
+`step 60 --torch`, `--skip` and `--soft` press F, Enter and Q for you.
+
 ## For a person
 
 `./duniya play` opens a window: W A S D and the mouse, Shift to run, Space to jump, E to do what the prompt says, F for the torch, Escape for the menu; or a
@@ -147,10 +165,25 @@ and you stand where they stood and can `look` at what they saw.
 
 ## A model of your own
 
-The round step called `stand` in the middle of the yard is left empty for one. Models from files cannot be put into a level by this version; see the
-engine's `docs/status.md` for what can.
+The round step called `stand` in the middle of the yard is left empty for one. Put the file into a folder `props` beside `game`, and a line into the
+list in `level.blood`. The first is a figure with a clip of its own, the second something that can be pushed:
+
+```blood
+        kit.model("props/keeper.glb", kit.at(0.0, 0.4, -0.5)).turned(kit.at(0.0, 180.0, 0.0)).named("keeper").plays("first")
+        kit.model("props/chest.glb", kit.at(-3.1, 0.0, -0.6)).named("chest").loose(18.0)
+```
+
+Then `./duniya swap` and `./duniya look --cut keeper`. The place in the line is where the middle of its **foot** stands. With neither `.loose(kg)` nor `.goes()`
+it stands for good; `.air()` is only seen. What one bumps into is chosen by a rule: `./duniya show chest` says what it was and why, how large the thing is and
+what of the file is not shown, and `.bumps(.Box)` is a choice of your own. A file that was written again is taken by the next `swap`, or by the open window.
+
+**Out of the program that made it:** one binary `.glb` with its pictures in it, in metres, y up, the front along +z, named by what it is (`barrel.glb`: then a
+wrong unit is found). Up to 20,000 triangles for a thing and one or two materials; pictures of 1024 dots at most, larger ones are made smaller; clips baked to the bones, walking on the
+spot. Not packed with Draco or meshopt. `./duniya guide models` has all of it, with what does not come.
+
+`./duniya app` and `./duniya page` carry the models of the level. They want a file `props/credits.txt` that says who made each and on which terms it may be given away.
 
 ## What is not there
 
-Other people in the level, a scene with its own camera (the engine has it, in `pkg/scene` and `pkg/script`; `pkg/walk/game` shows it), music, speech, saves
-other than tapes. On Linux there is no window and no lit picture: `look` shows the place in plain day, and everything else but `app` works.
+Faces and hands that do things, people who talk with each other, posts and cover for those who hunt, music that is streamed, saves other than tapes. A page in a browser has no
+sound. On Linux there is no window and no lit picture: `look` shows the place in plain day, and everything else but `app` works.

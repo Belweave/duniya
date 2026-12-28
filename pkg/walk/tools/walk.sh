@@ -17,6 +17,8 @@
 #                     --words no   nothing is written over them; also with --pace
 #        with any form: --frame deferred|small   what draws: the deferred frame with the room's lamps and the torch (the default;
 #                     it needs Metal, and without it the small one draws and this terminal says so), or the small renderer
+#                     --with FILE.glb   a model somebody brings stands in the light, to walk round and to push; as often as wanted. Or a
+#                     list, FILE.txt, of lines such as `barrel.glb at=1,0,2 turned=0.5 loose`. --replay wants the same words. No window: add --script
 #   walk.sh --pace [FILE.tape]                 no window and no picture: a tape's frames through the deferred path, sixty a second;
 #                                              says what each part took and how many came late (tools/quiet.sh run ...)
 #        with pictures or --pace: --without PART,PART   the deferred frame without contact, soft-shadows, occlusion, shadows, fog,
@@ -42,8 +44,8 @@ out=$root/pkg/walk/out
 PATH=$HOME/.blood/bin:$PATH
 export PATH
 
-usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-what=play; file=""; name=""; shots=""; swap=""; more=""; listen=""; first=1; ticks=1200
+usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+what=play; file=""; name=""; shots=""; swap=""; more=""; listen=""; with=""; first=1; ticks=1200
 while [ $# -gt 0 ]; do
     case "$1" in
         --replay) what=replay; name=${name:-replay}; case "${2:-}" in ''|--*) ;; *) file=$2; shift ;; esac; shift ;;
@@ -57,6 +59,9 @@ while [ $# -gt 0 ]; do
         --shots) shots=${2:-}; [ -n "$shots" ] || usage; shift 2 ;;
         --swap) swap=${2:-}; [ -n "$swap" ] || usage; shift 2 ;;
         --body|--view|--sheet|--from|--frame|--without|--size|--menu|--device|--words) [ -n "${2:-}" ] || usage; more="$more ${1#--}=$2"; shift 2 ;;
+        --with) [ -f "${2:-}" ] || { echo "walk REFUSED no_file: ${2:-} is not there: give the path of a .glb file, or of a list"; exit 2; }
+            case "$2" in /*) w=$2 ;; *) w=$(pwd)/$2 ;; esac; with="$with
+$w"; shift 2 ;;
         --clean)
             for o in "$HOME"/.cache/blood/v1/ws/*/origin; do
                 [ -f "$o" ] && grep -q "\"physical_path\":\"$scratch/" "$o" && rm -rf "$(dirname "$o")"
@@ -79,5 +84,7 @@ set -- "root=$root" "out=$out" "scratch=$scratch" "toolchain=$toolchain"
 [ -n "$name" ] && set -- "$@" "name=$name"
 [ -n "$shots" ] && set -- "$@" "shots=$shots"
 [ -n "$swap" ] && set -- "$@" "swap=$swap"
+IFS='
+'; for w in $with; do set -- "$@" "with=$w"; done; unset IFS
 # shellcheck disable=SC2086  # none of these words holds a space
 exec "$out/walk" "$@" $more

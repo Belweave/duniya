@@ -104,8 +104,8 @@ walkers that landed) is there as events in the image's second call of the same t
   (a hit frame spawning a projectile), where a tick's delay is visible. Santa Monica's deferral
   hurt combat for exactly this reason. An immediate handler's reach is stated in its type.
 
-A list of the **noises** made in a tick, for whoever hears, is designed and not built. The game would say a noise in either call (where, how
-far it reaches, whose), and it would lie in the same list of events, behind those of the walkers. It would be no state: what somebody heard is, and that is the mind's.
+**Noises** are said by the game in its second call of a tick (`api.World.noise`: where, how far it reaches, whose, and whether it is over at once) for whoever thinks after it in that
+call. `pkg/kit` makes them of steps, splashes, landings and things that fall. They are no events and no state: what somebody heard is, and that is the mind's (D-170).
 
 Subscriptions carry **filters** that the engine evaluates before calling gameplay code: "only when
 the entity is the player", "only when the region is this one". The rule from Santa Monica: when a

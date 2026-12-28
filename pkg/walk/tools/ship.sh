@@ -2,6 +2,7 @@
 # The grey room as an app that needs nothing of ours: makes out/Grey Room.app and proves it with no window and no sound.
 #
 #   ship.sh            makes it; plays five tours' tapes in it, in a sandbox, to the development build's hashes and one picture;
+#                      makes it once more with models in it, and plays a tape that pushes one;
 #                      goes through the window's frames without one, draws the window's first picture off screen, and lets the development build play the session that was kept
 #   ship.sh --plants   the same, then faults that must be caught: a pack that lies outside the bundle, a game half with one other
 #                      number, and those of pkg/ship/tools/plant.py on the finished bundle
@@ -20,7 +21,7 @@ case "${1:-}" in
     --start) exec python3 pkg/ship/tools/start.py "$app" ;;
     --clean) for o in "$HOME"/.cache/blood/v1/ws/*/origin; do [ -f "$o" ] && grep -q "\"physical_path\":\"$scratch/" "$o" && rm -rf "$(dirname "$o")"; done
         python3 pkg/ship/tools/ship.py --clean; rm -rf "$app" "$proof" "$scratch"; exit 0 ;;
-    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 [ -f "$out/clips.anim" ] || { echo "RED: no clips: pkg/walk/tools/clips.sh makes them"; exit 2; }
 [ ! -x tools/quiet.sh ] || tools/quiet.sh wait
@@ -49,6 +50,18 @@ walk back "play=$proof/session.tape" name=ship-back || red="$red session-played-
 grep -E '^(NOTE|DIFFERS|figure ticks|replay)' "$out/ship-back.txt" | sed 's/^/the kept session, played by the development build: /'
 grep -q '^replay ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" && grep -q '^figure ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" || red="$red session-differs"
 
+# The same room with models in it: the app carries them, and has the development build's world. They are made here, in code, and are nobody's.
+models=$scratch/models; list=$models/models.txt; mkdir -p "$models"
+blood build --release props.made.main -o "$scratch/made" > "$out/build-made.log" 2>&1 && "$scratch/made" "$models" 128 > /dev/null || red="$red models-not-made"
+printf 'crate.glb at=0.9,0,1.4 loose\nbarrel.glb at=-1.2,0,2 loose\ntable.glb at=-3,0,4 turned=0.4\nplant.glb at=3,0,1\nlantern.glb at=-3,0.77,4 loose\n' > "$list"
+echo "Made by pkg/props (src/made.blood), under Duniya's own licence." > "$models/credits.txt"
+printf '10\n170 left=-0.56,0.83\n40\n' > "$models/to-it.pad"
+walk with "script=$models/to-it.pad" name=ship-with "with=$list" || red="$red development-with-models"
+python3 pkg/ship/tools/ship.py $json --out "$proof/with" --models "$list" > "$proof/with.txt" 2>&1 || { tail -5 "$proof/with.txt"; red="$red models-not-shipped"; }
+grep -E 'bytes  pack .*(glb|all)' "$proof/with.txt"
+carried=$(python3 pkg/ship/tools/alone.py "$proof/with/Grey Room.app" "$out/ship-with.tape" 2>&1) || red="$red models-not-carried"
+echo "$carried" | grep -E '^(ship-with|NOT HELD|GREEN|RED)' | sed 's/^/with models: /'
+
 if [ "$plants" = --plants ]; then
     one=$out/ship-tour.tape; planted=$proof/planted
     must() { want=$1; name=$2; shift 2; "$@" > "$proof/$name.txt" 2>&1; got=$?
@@ -62,6 +75,13 @@ if [ "$plants" = --plants ]; then
     cmp -s pkg/walk/game/src/game.blood "$planted/half/game.blood" && red="$red the-number-was-not-planted"
     must 0 another-half-is-shipped python3 pkg/ship/tools/ship.py $json --half "$planted/half" --out "$planted"
     must 1 another-half-plays-otherwise python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$one"
+    rm -rf "$planted"
+    # The app with one of its models gone, and with another one in its place under the same name.
+    mkdir -p "$planted"; cp -Rc "$proof/with/Grey Room.app" "$planted/"; inside="$planted/Grey Room.app/Contents/Resources"
+    rm "$inside/crate.glb"
+    must 1 a-model-is-missing python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$out/ship-with.tape" --open
+    "$scratch/made" "$scratch/other" 64 > /dev/null; cp "$scratch/other/crate.glb" "$inside/crate.glb"
+    must 1 another-model-is-another-room python3 pkg/ship/tools/alone.py "$planted/Grey Room.app" "$out/ship-with.tape" --open
     rm -rf "$planted"
     python3 pkg/ship/tools/plant.py --bundle "$app" || red="$red bundle-rules"
 fi

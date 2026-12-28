@@ -21,8 +21,18 @@ pub struct Stage {
     priv pieces: u32 = 0
     /// How long each piece of the figure was when its mesh was made.
     priv long: Vec<f32> = []
+    /// What each of the others is drawn with, piece by piece, and how often each had been put elsewhere when last drawn.
+    priv others: Vec<Vec<Dressed>> = []
+    priv puts: Vec<u32> = []
     priv words: u32 = 0
     priv glass: u32 = 0
+    /// The pieces of each thing of the room's shelf, and the figures' own copies among them.
+    priv brought: Vec<Vec<props.Piece>> = []
+    bent: Vec<gfx.SolidId> = []
+    /// How many of `images` are the room's own; those of the shelf are behind them.
+    priv own: u64 = 0
+    /// The room on the chip that only what was brought wants.
+    priv more: gfx.Sizes = gfx.Sizes {}
     /// Where each thing was in the picture before, if it was in it. Every thing has the same place in this list from picture to picture.
     priv was: Vec<Option<gfx.Place>> = []
     priv next: u64 = 0
@@ -81,7 +91,12 @@ pub fn Stage.sizes(s: Stage) -> gfx.Sizes {
     let (points, corners): (u64, u64) = (0, 0)
     for x in s.solids { points += x.points.len(); corners += x.corners.len() }
     let least = stage_sizes()
-    gfx.Sizes { solids: std.num.max(least.solids, s.solids.len().to_u32()), points: std.num.max(least.points, points.to_u32()), corners: std.num.max(least.corners, corners.to_u32()), images: std.num.max(least.images, s.images.len().to_u32()), lamps: 128, materials: 1024, pools: 128, ..least }
+    let large: u64 = 0
+    for i in s.images { if i.large { large += 1 } }
+    let out = gfx.Sizes { solids: std.num.max(least.solids, (s.solids.len() + s.bent.len()).to_u32()), points: std.num.max(least.points, points.to_u32()), corners: std.num.max(least.corners, corners.to_u32()), images: std.num.max(least.images, (s.images.len() - large).to_u32()), large: large.to_u32(), lamps: 128, materials: 1024, pools: 128, ..least }
+    // Figures have points of their own and bones; and pictures of the second size are as large as the shelf made them.
+    for b in s.bent { out.points += 2 * s.solids[b.index.to_u64()].points.len().to_u32() }
+    gfx.Sizes { large_dots: s.more.large_dots, skinned: s.more.skinned, bends: s.more.bends, bones: s.more.bones, ..out }
 }
 
 fn ringed(u: f32, r: f32, y: f32) -> gfx.V3 { let (s, c) = core.maths.sin_cos(u * core.maths.TAU); gfx.v3(r * s, y, r * c) }
@@ -125,9 +140,9 @@ fn Stage.solid(mut s: Stage, solid: gfx.Solid) -> u32 { s.solids.push(solid.clon
 fn Stage.material(mut s: Stage, m: gfx.Material) -> u32 { s.materials.push(m); (s.materials.len() - 1).to_u32() }
 
 pub fn Stage.new(r: Run) -> Stage { Stage.with(r, pictures(r.room)) }
-/// The same with the pictures made already: what they are of has not changed.
+/// The same with the room's own pictures made already (`own_pictures`): what they are of has not changed.
 pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
-    let s = Stage { images: move images, lamps: hung(r.room.world.physics, r.room.light.lamps) }
+    let s = Stage { own: images.len(), images: move images, lamps: hung(r.room.world.physics, r.room.light.lamps) }
     let (plain, squares, lie) = (Option.Some(gfx.ImageId { index: PLAIN }), Option.Some(gfx.ImageId { index: SQUARES }), Option.Some(gfx.ImageId { index: ROUGH }))
     let pieces = r.room.pieces()
     let made = Made { album: album_of(pieces.view_of()) }
@@ -175,6 +190,14 @@ pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
             let _ = s.material(gfx.Material { base: p.colour, rough: 0.75 })
         }
     }
+    s.dress_others(r)
+    let store = props.Store { solids: std.mem.take(mut s.solids), images: std.mem.take(mut s.images), materials: std.mem.take(mut s.materials) }
+    s.brought = r.room.shelf.stock(mut store)
+    s.solids = store.solids
+    s.images = store.images
+    s.materials = store.materials
+    s.bent = store.bent
+    s.more = r.room.shelf.room(gfx.Sizes {})
     move s
 }
 
@@ -185,9 +208,8 @@ fn place_of(s: Still, body: phys.Body) -> u64 {
 
 /// Puts the meshes and the pictures on the chip, in place of whatever was there.
 pub fn Stage.put(s: Stage) needs { gfx.Frames } fails { gfx.GpuError } {
-    gfx.Frames.clear()
-    for i in 0..s.solids.len() { if gfx.Frames.add_solid(s.solids[i])?.index.to_u64() != i { fail gfx.GpuError { why: "the room's meshes were put where others are" } } }
-    for i in 0..s.images.len() { if gfx.Frames.add_image(s.images[i])?.index.to_u64() != i { fail gfx.GpuError { why: "the room's pictures were put where others are" } } }
+    gfx.Frames.make_room(s.sizes())?
+    props.put_on_chip(s.solids, s.images, s.bent)?
 }
 
 /// The next picture has nothing to do with the one before.
@@ -227,7 +249,7 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
     s.camera = .Some(camera)
     s.next = 0
     let out: Vec<gfx.Thing> = Vec.with_capacity(s.was.len())
-    let swing = [swung(r.room.light.lamps[i], i, seconds) for i in 0..s.lamps.len()]
+    let swing = [r.ride(i, t, seconds) for i in 0..s.lamps.len()]
     for i in 0..r.room.props.len() {
         let k = place_of(r.now, r.room.props[i].body)
         let now = r.now.bodies[k]
@@ -239,6 +261,7 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
         let place = gfx.Place { position: g3(part_way(was.position, now.position, t)), rotation: turn_between(was.rotation, now.rotation, t) }
         s.show(mut out, solid, of, match lamp { .Some(l) => swings(place, swing[l]), .None => place }, lamp is .None && s.materials[of.to_u64()].clear == 0.0)
     }
+    s.show_brought(mut out, r, t)
     for i in 0..r.room.world.waters.len() {
         let w = r.room.world.waters[i]
         s.show(mut out, s.waters + i.to_u32(), s.words + 2, gfx.Place { position: gfx.v3(0.5 * (w.low.x + w.high.x), w.level, 0.5 * (w.low.z + w.high.z)) }, false)
@@ -265,12 +288,14 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
             s.show(mut out, s.walker + 1 + i.to_u32(), s.pieces + i.to_u32(), gfx.Place { position: gfx.v3(middle.x, middle.y, middle.z), rotation: gfx.Quat { x: q.x, y: q.y, z: q.z, w: q.w }, scale: gfx.v3(k, along.length() / s.long[i], k) }, true)
         }
     }
+    s.show_others(mut out, r, capsule, t)
     let (lamps, materials) = (s.lamps.clone(), s.materials.clone())
     for i in 0..lamps.len() {
         let l: view Hung = r.room.light.lamps[i]
         let at = swings(gfx.Place { position: l.at }, swing[i]).position
         lamps[i].position = at
-        if swing[i] is .Some(w) && lamps[i].kind is .Cone { towards, inner, outer } { lamps[i].kind = .Cone { towards: w.1.turn(towards), inner, outer } }
+        if swing[i] is .Some(w) && lamps[i].kind is .Cone { towards, inner, outer } { lamps[i].kind = .Cone { towards: w.turn.turn(towards), inner, outer } }
+        if r.is_moved(i) { r.let_go(mut lamps[i], l, i, t) }
         if l.glass > 0.0 { s.show(mut out, s.ball, s.glass + i.to_u32(), gfx.Place { position: at, scale: gfx.v3(l.glass, l.glass, l.glass) }, false) } else { s.leave() }
         if l.wire > 0.0 { s.show(mut out, s.wire, s.pieces - 1, swings(gfx.Place { position: l.at.add(gfx.v3(0.0, 0.5 * l.wire, 0.0)), scale: gfx.v3(1.0, l.wire, 1.0) }, swing[i]), false) } else { s.leave() }
         let k = r.lamp_at(i, t) * mood.lamps
@@ -289,6 +314,7 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
     s.write(mut out, dots, s.words + 1)
     let f = gfx.Frame {
         camera, camera_before: if cut { camera } else { before }, things: move out, materials: move materials, lamps: move lamps, ambient: mood.fill, sky: mood.sky, seconds, cut
+        bends: r.room.shelf.bends(s.brought, r.room.world.tick.to_f32() - 1.0 + t)
         parts: gfx.Parts {}.at_quality(r.room.light.quality)
     }
     r.airs(mut f, mood, t, me.position.y - 0.87)

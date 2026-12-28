@@ -206,6 +206,10 @@ stranger() {
         out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B "pkg/kit/tools/$one.py" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "GREEN: "*|"NOT RUN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     done
+    # Somebody else in it, who hunts; water, a scene, sounds of its own, lamps that move: the worked yard, and every piece of code of a new folder's MORE.md.
+    # Planted fault: the line of pkg/kit/src/people.blood that keeps what a guard remembers (`put_page(`) taken out, in a copy of the engine: RED, six did not hold.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/life.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
 }
 
 # Hot swap end to end (D-126, pkg/live): the stand-in host and the game image are built, and

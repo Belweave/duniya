@@ -1,0 +1,204 @@
+/// Skin on the chip: a mesh that goes with bones is the picture, the motion and the shadow of the same mesh moved as a whole.
+namespace gfx
+
+/// A box whose upper half goes by the second of two bones and whose lower half by the first, a little of both between.
+fn jointed() -> Solid {
+    let s = Solid.box(v3(0.5, 1.0, 0.3), 6)
+    for p in s.points {
+        let k = std.f32.clamp(p.y * 2.0 + 0.5, 0.0, 1.0)
+        s.joints.push([0u32, 1, 0, 0])
+        s.weights.push([1.0 - k, k, 0.0, 0.0])
+    }
+    s
+}
+fn rows(p: Place) -> [f32; 12] {
+    let (x, y, z) = (p.rotation.turn(v3(p.scale.x, 0.0, 0.0)), p.rotation.turn(v3(0.0, p.scale.y, 0.0)), p.rotation.turn(v3(0.0, 0.0, p.scale.z)))
+    [x.x, y.x, z.x, p.position.x, x.y, y.y, z.y, p.position.y, x.z, y.z, z.z, p.position.z]
+}
+fn bent_by(solid: SolidId, a: Place, b: Place) -> Bend { Bend { solid, bones: [rows(a), rows(b)], centre: v3(0.0, 0.5, 0.0), radius: 3.0 } }
+fn skinned_sizes() -> Sizes { Sizes { skinned: 2000, bends: 3, bones: 8, ..small() } }
+fn leaning_by(k: f32) -> Place { Place { position: v3(0.6 * k, 0.2 + 0.3 * k, 0.1), rotation: Quat.about(v3(0.2, 0.3, 1.0), 0.5 * k) } }
+
+/// A figure, or the same mesh as a stiff thing, on a ground under a cone with a shadow.
+fn standing_there(b: Bench, solid: SolidId, now: Place, before: Place) -> Frame {
+    let f = bare(b)
+    f.things = [Thing.still(b.ground, 0, Place { position: v3(0.0, -1.0, 0.0) }), Thing { solid, material: 1, now, before }]
+    f.lamps.push(Lamp { id: 2, position: v3(2.0, 6.0, 2.0), colour: rgb(60.0, 60.0, 60.0), radius: 15.0, kind: .Cone { towards: v3(-2.0, -6.0, -2.0), inner: 0.3, outer: 0.6 }, shadow: .Wanted(1) })
+    f.parts.shadows = true
+    f
+}
+fn home() -> Place { Place { position: v3(0.0, 0.0, 0.0) } }
+
+/// How many numbers of two pictures of half floats are apart by more than `by`.
+fn halves_apart(a: [u8], b: [u8], by: f32) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() / 2 { if std.f32.abs(half(a, i * 2) - half(b, i * 2)) > by { n += 1 } }
+    n
+}
+
+test "a figure whose bones all go one way is the picture, the shadow and the motion of a stiff thing that went that way" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(skinned_sizes(), How { plain: true }) } {
+        let b = Bench.new()?
+        let stiff = Frames.add_solid(jointed())?
+        let own = Frames.add_bent(stiff)?
+        let (moves, still): (Vec<Vec<u8>>, u64) = ([], 0)
+        for i in 0u32..5 {
+            let (now, was) = (leaning_by(i.to_f32() * 0.2), leaning_by(if i == 0 { 0.0 } else { (i - 1).to_f32() * 0.2 }))
+            let f = standing_there(b, stiff, now, was)
+            f.cut = i == 0
+            // The stiff one first, and then the figure, each by itself; both have this frame's before.
+            let _ = Frames.draw(f)?
+            moves.push(Frames.read(.Light)?)
+            moves.push(Frames.read(.Motion)?)
+        }
+        for i in 0u32..5 {
+            let f = standing_there(b, own, home(), home())
+            f.cut = i == 0
+            let at = leaning_by(i.to_f32() * 0.2)
+            f.bends = [bent_by(own, at, at)]
+            let drew = Frames.draw(f)?
+            assert drew.packs.redrawn == 1 && drew.pipelines.to_u64() == PIPELINES.len()
+            let (light, motion) = (halves_apart(moves[(i * 2).to_u64()], Frames.read(.Light)?, 0.02), halves_apart(moves[(i * 2 + 1).to_u64()], Frames.read(.Motion)?, 0.0002))
+            // A dot at a rim may fall to either side.
+            if light > 160 || motion > 80 { std.test.fail_msg("frame $i: $light numbers of the light and $motion of the motion are not the stiff thing's") }
+            if i > 0 { still += halves_apart(moves[1], moves[(i * 2 + 1).to_u64()], 0.0002) }
+        }
+        // It did move, so that the motion says something.
+        assert still > 4000
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// A figure, or the same mesh as a stiff thing, goes for twelve frames through an upscale; what is shown then. `rests` tells the frame that the stiff one did not move.
+fn gone_through(figure: bool, rests: bool) -> Vec<u8> needs { Frames } fails { GpuError } {
+    let b = Bench.new()?
+    let stiff = Frames.add_solid(jointed())?
+    let own = Frames.add_bent(stiff)?
+    for i in 0u32..12 {
+        let (now, was) = (leaning_by(i.to_f32() * 0.09), leaning_by(if i == 0 { 0.0 } else { (i - 1).to_f32() * 0.09 }))
+        let f = if figure { standing_there(b, own, home(), home()) } else { standing_there(b, stiff, now, if rests { now } else { was }) }
+        f.cut = i == 0
+        if figure { f.bends = [bent_by(own, now, now)] }
+        let _ = Frames.draw(f)?
+    }
+    Frames.read(.Shown)?
+}
+
+test "an upscale over time, our own or the chip's, follows a figure by its motion as it follows a stiff thing" {
+    provide { std.Unsafe } { try {
+        for how in [How { own: true }, How {}] {
+            let shown: Vec<Vec<u8>> = []
+            for (figure, rests) in [(false, false), (true, false), (false, true)] { provide { FramesBelow, Frames.Bgpu(skinned_sizes(), how) } { shown.push(gone_through(figure, rests)?) } }
+            let (stiff, figure, lost) = (shown[0].clone(), shown[1].clone(), shown[2].clone())
+            let (off, without) = (off_by_mean(figure, stiff), off_by_mean(lost, stiff))
+            if off > 0.1 * without || !(without > 0.02) { std.test.fail_msg("own=${how.own}: the figure is $off off the stiff thing, and one with no motion $without") }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// The same mesh bent by the processor: every point by the sum of its bones, each by its part.
+fn bent_here(s: Solid, bones: [[f32; 12]]) -> Solid {
+    let out = Solid { points: [], normals: [], uvs: s.uvs.clone(), corners: s.corners.clone() }
+    for i in 0..s.points.len() {
+        let r: [f32; 12] = [0.0; 12]
+        for c in 0u64..4 { for k in 0u64..12 { r[k] += bones[s.joints[i][c].to_u64()][k] * s.weights[i][c] } }
+        let (p, n) = (s.points[i], s.normals[i])
+        out.points.push(v3(r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3], r[4] * p.x + r[5] * p.y + r[6] * p.z + r[7], r[8] * p.x + r[9] * p.y + r[10] * p.z + r[11]))
+        out.normals.push(v3(r[0] * n.x + r[1] * n.y + r[2] * n.z, r[4] * n.x + r[5] * n.y + r[6] * n.z, r[8] * n.x + r[9] * n.y + r[10] * n.z).unit())
+    }
+    out
+}
+
+test "a point that two bones share goes where both together take it, as the processor reckons it" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(skinned_sizes(), How { plain: true }) } {
+        let b = Bench.new()?
+        let (low, high) = (leaning_by(-0.3), Place { position: v3(0.5, 0.3, 0.2), rotation: Quat.about(v3(0.4, 1.0, 0.8), 1.1) })
+        let own = Frames.add_bent(Frames.add_solid(jointed())?)?
+        let same = Frames.add_solid(bent_here(jointed(), [rows(low), rows(high)]))?
+        let f = standing_there(b, own, home(), home())
+        f.bends = [bent_by(own, low, high)]
+        f.cut = true
+        let _ = Frames.draw(f)?
+        let (light, depth) = (Frames.read(.Light)?, Frames.read(.Depth)?)
+        f.things[1].solid = same
+        f.bends.clear()
+        let _ = Frames.draw(f)?
+        let (off, there) = (halves_apart(light, Frames.read(.Light)?, 0.02), Frames.read(.Depth)?)
+        let away: u64 = 0
+        for i in 0..there.len() / 4 { if std.f32.abs(number(there, i * 4) - number(depth, i * 4)) > 0.00005 { away += 1 } }
+        if off > 160 || away > 60 { std.test.fail_msg("$off numbers of the light and $away dots of the depth are not what the processor makes of it") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a figure that stands as it stood keeps its shadow map and has no motion, and after a cut it has none either" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(skinned_sizes(), How { plain: true }) } {
+        let b = Bench.new()?
+        let own = Frames.add_bent(Frames.add_solid(jointed())?)?
+        let f = standing_there(b, own, home(), home())
+        f.cut = true
+        f.bends = [bent_by(own, leaning_by(0.0), leaning_by(0.5))]
+        let _ = Frames.draw(f)?
+        f.cut = false
+        let none = Frames.read(.Motion)?
+        assert Frames.draw(f)?.packs.redrawn == 0 && halves_apart(none, Frames.read(.Motion)?, 0.00001) == 0
+        // The upper bone alone goes on: the shadow is drawn anew, and only its half has moved.
+        f.bends = [bent_by(own, leaning_by(0.0), leaning_by(0.8))]
+        assert Frames.draw(f)?.packs.redrawn == 1
+        let moved = halves_apart(none, Frames.read(.Motion)?, 0.0002)
+        assert moved > 300
+        // Without a bend it stands where it was put last, and rests.
+        f.bends.clear()
+        let _ = Frames.draw(f)?
+        assert halves_apart(none, Frames.read(.Motion)?, 0.00001) == 0
+        // One that was not bent in the frame before has no place there to come from.
+        f.bends = [bent_by(own, leaning_by(0.0), leaning_by(0.4))]
+        let _ = Frames.draw(f)?
+        assert halves_apart(none, Frames.read(.Motion)?, 0.00001) == 0
+        f.bends = [bent_by(own, leaning_by(0.3), leaning_by(0.1))]
+        f.cut = true
+        let _ = Frames.draw(f)?
+        assert halves_apart(none, Frames.read(.Motion)?, 0.00001) == 0
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a warm frame with a figure asks for memory as often as one without, and a figure costs a pass that is timed" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(skinned_sizes(), How { timed: true, plain: true }) } {
+        let b = Bench.new()?
+        let own = Frames.add_bent(Frames.add_solid(jointed())?)?
+        let f = standing_there(b, own, home(), home())
+        assert Frames.times().passes[12] == -1.0
+        for i in 0u32..12 { f.bends = [bent_by(own, leaning_by(0.0), leaning_by(i.to_f32() * 0.05))]; let _ = Frames.draw(f)? }
+        assert Frames.times().passes[12] >= 0.0 && PASSES[12] == "skin"
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(skinned_sizes(), How { plain: true }) } {
+        let b = Bench.new()?
+        let own = Frames.add_bent(Frames.add_solid(jointed())?)?
+        let f = standing_there(b, own, home(), home())
+        for i in 0u32..12 { f.bends = [bent_by(own, leaning_by(0.0), leaning_by(i.to_f32() * 0.05))]; let _ = Frames.draw(f)? }
+        assert drawn_warm(f)?.packs.things == 2
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+fn why_not(f: Frame) -> str needs { Frames } { match try Frames.draw(f) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "bones too few, too many, for a stiff mesh or for none are refused, and so is a figure that nobody bent" {
+    provide { Frames.TestBox(skinned_sizes()) } { try {
+        let b = Bench.new()?
+        let mesh = Frames.add_solid(jointed())?
+        let own = Frames.add_bent(mesh)?
+        for (of, says) in [(b.ball, "no bones"), (own, "no bones"), (SolidId { index: 99 }, "no mesh 99")] { let r = try Frames.add_bent(of); if r is .Err(e) { assert e.why.contains(says) } else { std.test.fail_msg("mesh ${of.index} was bent") } }
+        let f = standing_there(b, own, home(), home())
+        assert why_not(f).contains("no bend says how it stands")
+        f.bends = [Bend { solid: own, bones: [rows(home())], centre: v3(0.0, 0.0, 0.0), radius: 1.0 }]
+        assert why_not(f).contains("1 bones and its mesh goes by 2")
+        f.bends = [bent_by(mesh, home(), home())]
+        assert why_not(f).contains("no figure's")
+        f.bends = [bent_by(own, home(), home()), bent_by(own, home(), home())]
+        assert why_not(f).contains("bent twice")
+        f.bends = [Bend { solid: own, bones: [rows(home()) for _ in 0..9], centre: v3(0.0, 0.0, 0.0), radius: 1.0 }]
+        assert why_not(f).contains("over the budget of 8")
+        f.bends = [bent_by(own, home(), home())]
+        assert why_not(f) == ""
+        f.bends.clear()
+        assert why_not(f) == ""
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

@@ -3,10 +3,11 @@
 A model somebody brings, as plain data. A GLB file goes in as bytes; meshes, materials, pictures, a skeleton, clips and morphs
 come out, with a warning for everything that was left behind; a judge then says in words what is wrong with the shape. It opens no
 file, reads no clock, draws nothing and is granted nothing (`caps: []`); it depends on `core` and on Blood's own `image`. Parts of it came from Bones: [COPIED.md](COPIED.md).
+To put a model into a level, read ["Bring a model"](../props/README.md#bring-a-model).
 
 ```sh
 pkg/glb/tools/look-at.sh FILE.glb              # what is in a file, what was left behind, what the judge says
-pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png     # and a picture of it, from the front and from the back
+pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png     # and a picture of it, from the front and from the back, as a level would show it
 blood test pkg/glb                             # on GLBs made in the tests: nobody's model is needed
 python3 pkg/glb/tools/plant.py                 # plants faults, each of which a test must catch (in copies only)
 python3 -I pkg/glb/tools/compare.py FILE.glb…  # the reader held against the files' own numbers, read by other code
@@ -33,8 +34,9 @@ for g in b.model.meshes { draw(g.pos, g.nrm, g.idx, b.model.materials[g.material
 | `Light` | A lamp of the file, where its node stands at rest. |
 | `READ` | The extensions that are read. |
 | `judge(model, name)` | What is wrong with the shape. `name` says what it is, for its usual size: the file's name will do. |
-| `Judged`, `Finding` | `about`, `faults`, `notes`, `unlooked`; each finding with its places. `sound()`: no fault. `text(long)`: one a line. |
+| `Judged`, `Finding` | `about`, `faults`, `notes`, `unlooked`; each finding with its places. `scale`: what to scale it by when its unit is a fault. `sound()`: no fault. `text(long)`: one a line. |
 | `Model.problem()` | Nothing, or which index names nothing or which number is none. What `read` gives has no problem. |
+| `Model.standing()` | How many triangles that will be: a small file can show one mesh a million times. |
 | `Model.at_rest()` | The meshes where their nodes and joints put them, for a look at the whole. |
 
 Codes: `not_glb` `cut_short` `wrong_version` `bad_json` `bad_value` `missing` `past_end` `does_not_fit` `too_large` `compressed`

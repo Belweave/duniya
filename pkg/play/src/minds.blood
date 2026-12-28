@@ -1,0 +1,224 @@
+/// Those who walk by themselves: the host's side of `api.World.think` and its kin. The mesh of the ground, the doors in it and what stands about are the host's
+/// and the same for everybody; what one of them remembers is lent by the game for one call and given back. So nothing here is state: a rewind, a tape and
+/// a swap have only the game's half to carry.
+namespace play
+
+/// A leaf that moves and stands in a doorway: its body, half its size, and where its middle stands when it is shut. `middle` is where that is from the
+/// body's own place, for one that is held by its foot or its edge.
+@derive(Copy) pub struct Leaf { body: phys.Body, half: phys.Vec3, at: phys.Vec3, turn: phys.Quat, door: u16, middle: phys.Vec3 = phys.Vec3 {} }
+
+/// The ground of a level for those who walk by themselves, as plain data. As born: a level where nobody does.
+pub struct Ground {
+    /// What stands fixed, with its doorways and the pieces of ground that can be closed.
+    shapes: nav.Shapes = nav.Shapes.new()
+    walker: nav.Walker = nav.Walker {}
+    /// Whether somebody walks by themselves here. If not, no mesh is baked.
+    wanted: bool = false
+    leaves: Vec<Leaf> = []
+    /// The doors in the mesh for ground that the game closes and opens: bit `i` of `api.Going.shut` is the one at place `i`.
+    closed: Vec<u16> = []
+    /// Each box of water that has ground under it: its place among the waters, and its door. It is shut while the water is deeper than `wades`.
+    pools: Vec<(u32, u16)> = []
+    wades: f32 = 0.55
+    /// What can be pushed about and has to be gone round: a body, and how wide it is.
+    loose: Vec<(phys.Body, f32)> = []
+}
+
+/// Why no mesh could be made, in words.
+@derive(Eq, Show) pub struct NoGround { why: str }
+
+/// The mesh and all the room that thinking takes. Asked for once, when the game's half is begun.
+pub struct Minds {
+    mesh: nav.Mesh
+    search: nav.Search
+    ground: Ground
+    kind: mind.Hunting
+    others: Vec<mind.Other>
+    /// Of each of these, whether they carry a light.
+    lit: Vec<bool>
+    noises: Vec<mind.Noise>
+    near: Vec<nav.Near>
+    /// The memory that is lent: its form, then the bytes of a `mind.Hunter`.
+    memory: std.bytes.Bytes
+}
+
+/// The most noises and the most who may be hunted in one call of a tick; more are not heard, and not seen.
+pub const NOISES: u64 = 64
+pub const PREY: u64 = 128
+/// One word for the form, the bytes of a `mind.Hunter`, and one for the doors: no more than the pages hold.
+const MEMORY: u64 = (api.PAGES * api.PAGE_WORDS).to_u64() * 8
+
+pub fn Minds.of(move ground: Ground) -> Minds fails { NoGround } {
+    let made = try nav.bake_alone(ground.shapes, nav.Bake { walker: ground.walker })
+    let mesh = match move made {
+        .Ok(m) => m,
+        .Err(why) => fail NoGround { why: match why {
+            .Empty => "there is nothing fixed to walk on",
+            .TooBig => "the level is too large for a mesh of its ground",
+            .TooFine => "a part of the level has too many small pieces for a mesh of its ground",
+            _ => "the mesh of the ground could not be made: ${why}",
+        } },
+    }
+    let memory = std.bytes.Bytes.with_capacity(MEMORY)
+    for _ in 0..MEMORY { memory.push_byte(0) }
+    Minds {
+        search: nav.Search.on(mesh), mesh: move mesh, near: Vec.with_capacity<nav.Near>(ground.loose.len() + 256), ground: move ground
+        kind: mind.Hunting.new(mind.Habits {}), others: Vec.with_capacity<mind.Other>(PREY), lit: Vec.with_capacity<bool>(PREY), noises: Vec.with_capacity<mind.Noise>(NOISES), memory
+    }
+}
+
+/// What is said of one call of a tick is over.
+fn Minds.begin(mut m: Minds) { m.others.clear(); m.lit.clear(); m.noises.clear() }
+
+fn walker_handle(i: u32) -> core.Handle { core.Handle { index: i, generation: 1 } }
+fn feet_of(k: sim.Walker) -> phys.Vec3 { phys.Vec3.new(k.mover.pos.x, k.mover.pos.y - k.mover.half_height - k.mover.radius, k.mover.pos.z) }
+
+/// A place as a body turned by `q` about `at` has it.
+fn within_body(q: phys.Quat, at: phys.Vec3, p: phys.Vec3) -> phys.Vec3 {
+    let d = p.sub(at)
+    let (tx, ty, tz) = (2.0 * (d.y * q.z - d.z * q.y), 2.0 * (d.z * q.x - d.x * q.z), 2.0 * (d.x * q.y - d.y * q.x))
+    phys.Vec3.new(d.x + q.w * tx + (ty * q.z - tz * q.y), d.y + q.w * ty + (tz * q.x - tx * q.z), d.z + q.w * tz + (tx * q.y - ty * q.x))
+}
+fn size(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+/// Whether the leaf still stands where somebody would walk through its doorway: at the middle of it, from the shin to the head.
+fn Leaf.shuts(l: Leaf, w: phys.World, radius: f32, tall: f32) -> bool {
+    let (at, turn) = try { (w.position(l.body)?, w.rotation(l.body)?) } catch { _ => return false }
+    let foot = l.at.y - l.half.y
+    for high in [0.25f32, 0.6, 0.95] {
+        let p = within_body(turn, at, phys.Vec3.new(l.at.x, foot + tall * high, l.at.z)).sub(l.middle)
+        if size(p.x) < l.half.x + radius && size(p.y) < l.half.y && size(p.z) < l.half.z + radius { return true }
+    }
+    false
+}
+
+fn Minds.filter(m: Minds, w: sim.World, shut: u64) -> nav.Filter {
+    let f = nav.Filter { links: false }
+    for l in m.ground.leaves { f.doors.set(l.door, !l.shuts(w.physics, m.ground.walker.radius, m.ground.walker.height)) }
+    for i in 0..m.ground.closed.len() { f.doors.set(m.ground.closed[i], i >= 64 || (shut >> i) & 1 == 0) }
+    for (place, door) in m.ground.pools { if place.to_u64() < w.waters.len() { let v = w.waters[place.to_u64()]; f.doors.set(door, v.level - v.low.y <= m.ground.wades) } }
+    f
+}
+
+/// Who and what stands about, as they are now. Whom one runs after is not gone round.
+fn Minds.look_about(mut m: Minds, w: sim.World, after: u64) {
+    m.near.clear()
+    for i in 0..w.walkers.len() {
+        if i == after { continue }
+        let k = w.walkers[i]
+         m.near.push(nav.Near { pos: feet_of(k), vel: k.mover.vel, radius: k.mover.radius })
+    }
+    for (b, r) in m.ground.loose {
+        if (try w.physics.position(b)) is .Ok(p) && (try w.physics.linear_velocity(b)) is .Ok(vel) { m.near.push(nav.Near { pos: phys.Vec3.new(p.x, p.y - 0.7 * r, p.z), vel, radius: r, share: 1.0 }) }
+    }
+}
+
+const NO_THOUGHT: api.Thought = api.Thought { known: false, wish: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, push: 0.0, facing: 0.0, doing: api.STANDS, after: api.NO_WALKER, sees: false, far: 0.0, alert: 0.0, lost: true }
+
+fn doing_word(d: mind.Doing) -> u32 { match d { .Stands => api.STANDS, .Wonders => api.WONDERS, .Chases => api.CHASES, .Searches => api.SEARCHES, .LooksRound => api.LOOKS_ROUND, .GoesHome => api.GOES } }
+
+/// The one who is lent. A memory of another form, or none, is one who begins where they stand.
+fn Minds.lent(m: Minds, at: phys.Vec3, facing: f32) -> mind.Hunter {
+    let b = m.memory.view_of()
+    if std.bytes.load_u64_le(b, 0) == mind.HUNTER_FORM { if mind.Hunter.unpack(b[8..b.len]) is .Some(h) { return h } }
+    mind.Hunter.at(at, facing, m.kind)
+}
+
+fn Minds.think(mut m: Minds, w: sim.World, walker: u32, g: api.Going) -> api.Thought {
+    let k = w.walkers[walker.to_u64()]
+    let me = nav.Me { pos: feet_of(k), vel: k.mover.vel, radius: k.mover.radius, speed: if g.speed > 0.05 { g.speed } else { 0.05 }, on_ground: k.mover.on_ground }
+    let h = m.lent(me.pos, k.facing)
+    h.sends(vec3(g.to), g.facing)
+    // Where it was turned by something else since, as the ground it stands on or a hand that put it here, is where it faces.
+    h.facing = k.facing
+    for i in 0..m.others.len() { m.others[i].farther = if m.lit[i] { g.farther } else { 1.0 } }
+    m.look_about(w, if h.doing is .Chases { h.after.index.to_u64() } else { w.walkers.len() })
+    let f = m.filter(w, g.shut)
+    // Behind the bytes of the one who is lent lies which doors were shut when they last thought.
+    let doors = f.doors.first()
+    if std.bytes.load_u64_le(m.memory.view_of(), MEMORY - 8) != doors { h.asks_again() }
+    let wish = m.kind.think(mut h, m.mesh, mut m.search, me, m.others, m.noises, m.near, f, w.tick) { from, to => (try w.physics.ray(from, to.sub(from))) is .Ok(.None) }
+    m.memory.clear()
+    m.memory.push_u64_le(mind.HUNTER_FORM)
+    h.pack(mut m.memory)
+    while m.memory.len() < MEMORY - 8 { m.memory.push_byte(0) }
+    m.memory.push_u64_le(doors)
+    let hunted = !h.after.is_none() && h.after.index.to_u64() < w.walkers.len()
+    let far = if hunted { core.maths.sqrt(feet_of(w.walkers[h.after.index.to_u64()]).sub(me.pos).length_squared()) } else { 0.0 }
+    api.Thought {
+        known: true, wish: v3(wish.dir), push: wish.push, facing: h.facing, doing: doing_word(h.doing), after: if hunted { h.after.index } else { api.NO_WALKER }
+        sees: hunted && h.sees_now(w.tick), far, alert: h.alert.level, lost: wish.lost
+    }
+}
+
+/// Gives a stage the mesh of its level, where somebody walks by themselves.
+fn settle_minds(stage: u64, ground: Ground) fails { NoGround } {
+    if !ground.wanted { return }
+    let made: Vec<Minds> = [Minds.of(ground.clone())?]
+    let _ = std.hot.try_with_box_mut<Stage, ()>(stage) { mut s => std.mem.swap(mut s.minds, mut made) }
+}
+
+// ---- what `api.World` is served from, called on the stage
+
+fn Stage.prey(mut s: Stage, p: api.Prey) -> bool {
+    let i = p.walker.to_u64()
+    if s.minds.is_empty() || i >= s.world[0].walkers.len() || s.minds[0].others.len() >= PREY || !finite([p.high, p.light]) { return false }
+    let k = s.world[0].walkers[i]
+    let feet = feet_of(k)
+    s.minds[0].others.push(mind.Other { who: walker_handle(p.walker), feet, seen_at: phys.Vec3.new(feet.x, feet.y + p.high, feet.z), vel: k.mover.vel, light: p.light })
+    s.minds[0].lit.push(p.lit)
+    true
+}
+
+fn Stage.noise(mut s: Stage, n: api.Noise) -> bool {
+    if s.minds.is_empty() || s.minds[0].noises.len() >= NOISES || !finite([n.at.x, n.at.y, n.at.z, n.reach]) { return false }
+    let known = n.by.to_u64() < s.world[0].walkers.len()
+    s.minds[0].noises.push(mind.Noise { pos: vec3(n.at), reach: n.reach, by: if known { walker_handle(n.by) } else { mind.SOMETHING }, at_once: n.at_once })
+    true
+}
+
+fn Stage.lend(mut s: Stage, part: u32, p: api.Page) -> bool {
+    if s.minds.is_empty() || part >= api.PAGES { return false }
+    let words: [u64; 14] = [p.a, p.b, p.c, p.d, p.e, p.f, p.g, p.h, p.i, p.j, p.k, p.l, p.m, p.n]
+    let from = (part * api.PAGE_WORDS).to_u64()
+    for i in 0..14u64 { s.minds[0].memory.put_u64_le((from + i) * 8, words[i]) }
+    true
+}
+
+fn Stage.page(s: Stage, part: u32) -> api.Page {
+    if s.minds.is_empty() || part >= api.PAGES { return api.Page {} }
+    let from = (part * api.PAGE_WORDS).to_u64()
+    let b = s.minds[0].memory.view_of()
+    let w: [u64; 14] = [0; 14]
+    for i in 0..14u64 { w[i] = std.bytes.load_u64_le(b, (from + i) * 8) }
+    api.Page { a: w[0], b: w[1], c: w[2], d: w[3], e: w[4], f: w[5], g: w[6], h: w[7], i: w[8], j: w[9], k: w[10], l: w[11], m: w[12], n: w[13] }
+}
+
+fn Stage.habits(mut s: Stage, h: api.Habits) -> bool {
+    if s.minds.is_empty() || !finite([h.range, h.wide, h.narrow, h.near, h.eyes, h.ears, h.rise, h.fall, h.chase, h.search, h.stroll, h.turn, h.close, h.lead]) || !(h.rise > 0.0 && h.fall > 0.0) || h.forget == 0 { return false }
+    s.minds[0].kind.habits = mind.Habits {
+        sight: mind.Sight { range: h.range, wide: h.wide, narrow: h.narrow, near: h.near }, eyes: h.eyes, ears: h.ears, rise: h.rise, fall: h.fall, forget: h.forget
+        chase: h.chase, search: h.search, stroll: h.stroll, turn: h.turn, close: h.close, look_round: h.look_round, lead: h.lead
+    }
+    true
+}
+
+fn Stage.think(mut s: Stage, walker: u32, g: api.Going) -> api.Thought {
+    if s.minds.is_empty() || walker.to_u64() >= s.world[0].walkers.len() || !finite([g.to.x, g.to.y, g.to.z, g.facing, g.speed, g.farther]) { return NO_THOUGHT }
+    s.minds[0].think(s.world[0], walker, g)
+}
+
+/// Puts a walker elsewhere at once, if there is room for it to stand.
+fn Stage.put_walker(mut s: Stage, walker: u32, feet: api.V3, facing: f32) -> bool {
+    let i = walker.to_u64()
+    if i >= s.world[0].walkers.len() || !finite([feet.x, feet.y, feet.z, facing]) { return false }
+    let m = s.world[0].walkers[i].mover
+    let r = m.radius * 0.9
+    let foot = vec3(feet).add(phys.Vec3.new(0.0, m.radius + 0.02, 0.0))
+    if !((try s.world[0].physics.cast_sphere(foot, r, phys.Vec3.new(0.0, 2.0 * m.half_height, 0.0), phys.Asking {})) is .Ok(.None)) { return false }
+    let e = sim.Edit.PlaceWalker { walker: sim.WalkerId { handle: walker_handle(walker) }, position: phys.Vec3.new(feet.x, feet.y + m.half_height + m.radius + 0.01, feet.z), facing: core.maths.wrap_angle(facing) }
+    let put: Option<()> = try s.world[0].apply_edit(e)
+    let done = put is .Some(_)
+    if done { s.note(.Place, .Walker, i) }
+    done
+}

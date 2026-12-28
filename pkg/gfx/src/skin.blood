@@ -1,0 +1,171 @@
+/// Skin on the chip (chapter 13): a mesh whose points go with bones is bent by a compute pass into points of its own, which every later pass reads as it
+/// reads any mesh's. Two sets are kept and written by turns, so the frame before's place of every point is there and nothing smears.
+namespace gfx
+
+/// How one figure stands in this frame. `solid` is its own mesh, from `Frames.add_bent`.
+pub struct Bend {
+    pub solid: SolidId
+    /// Of each bone where it takes a point of the mesh as it was modelled: three rows of four, the last number of each the way it is moved.
+    pub bones: Vec<[f32; 12]>
+    /// A ball that holds it as it stands now, in the mesh's own space.
+    pub centre: V3
+    pub radius: f32
+}
+
+/// What is known of a bent mesh from frame to frame.
+@derive(Copy, Eq, Show)
+struct Turn {
+    /// Which of its two sets it stands in, and in which frame it was put there. 0: never yet.
+    set: u32 = 0
+    frame: u64 = 0
+}
+
+pub const BONE_BYTES: u64 = 48
+pub const SKIN_BYTES: u64 = 16
+const JOB_BYTES: u64 = 32
+/// Points a workgroup bends.
+const BENT_AT_ONCE: u32 = 64
+
+/// A point's four bones and how much each has of it, as the shader reads them.
+fn Solid.skin_bytes(s: Solid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.joints.len() * SKIN_BYTES)
+    for i in 0..s.joints.len() {
+        let (j, w) = (s.joints[i], s.weights[i])
+        for x in [j[0] | j[1] << 16, j[2] | j[3] << 16] { out.push_u32_le(x) }
+        for (a, b) in [(w[0], w[1]), (w[2], w[3])] { out.push_u32_le(sixteenth(a) | sixteenth(b) << 16) }
+    }
+    out
+}
+/// How many bones the points name: one more than the highest.
+fn Solid.bones_named(s: Solid) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.joints.len() { for c in 0u64..4 { if s.weights[i][c] > 0.0 { n = std.num.max(n, s.joints[i][c] + 1) } } }
+    n
+}
+fn sixteenth(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 65535.0 + 0.5).to_u32() }
+
+/// Where a figure's own copy of a mesh with bones would lie: two sets of its points, and its triangles where they are.
+fn bent_span(of: SolidId, spans: [SolidSpan], sizes: Sizes) -> SolidSpan fails { GpuError } {
+    if of.index.to_u64() >= spans.len() { fail GpuError { why: "there is no mesh ${of.index} to bend" } }
+    let s = spans[of.index.to_u64()]
+    if s.skin == 0 || s.from > 0 { fail GpuError { why: "mesh ${of.index} has no bones of its own" } }
+    if spans.len() >= sizes.solids.to_u64() { fail GpuError { why: "there is room for ${sizes.solids} meshes and all of it is taken" } }
+    let first = points_taken(spans)
+    let all = first + 2 * s.points.to_u64()
+    if all > sizes.points.to_u64() { fail GpuError { why: "$all points is over the budget of ${sizes.points}: a figure has two more sets of its mesh's" } }
+    SolidSpan { first_point: first.to_u32(), from: s.first_point + 1, ..s }
+}
+/// How many points are taken by these meshes.
+fn points_taken(spans: [SolidSpan]) -> u64 {
+    let n: u64 = 0
+    for s in spans { n = std.num.max(n, s.first_point.to_u64() + s.points.to_u64() * if s.from > 0 { 2 } else { 1 }) }
+    n
+}
+fn skins_taken(spans: [SolidSpan]) -> u64 {
+    let n: u64 = 0
+    for s in spans { if s.skin > 0 { n = std.num.max(n, (s.skin - 1 + s.points).to_u64()) } }
+    n
+}
+
+/// Forgets every figure: the meshes they were of are gone.
+fn FramePack.forget(mut k: FramePack) { k.turns.clear() }
+
+/// Refuses bends that name what is not there or are more than there is room for, and a figure that is drawn and was never bent.
+fn FramePack.refuse_bends(k: FramePack, f: Frame, spans: [SolidSpan]) fails { GpuError } {
+    let bones: u64 = 0
+    if f.bends.len() > k.sizes.bends.to_u64() { fail GpuError { why: "${f.bends.len()} figures is over the budget of ${k.sizes.bends}" } }
+    for i in 0..f.bends.len() {
+        let b = f.bends[i]
+        if b.solid.index.to_u64() >= spans.len() || spans[b.solid.index.to_u64()].from == 0 { fail GpuError { why: "bend $i names mesh ${b.solid.index}, which is no figure's (Frames.add_bent)" } }
+        let wants = spans[b.solid.index.to_u64()].bones.to_u64()
+        if b.bones.len() < wants { fail GpuError { why: "bend $i has ${b.bones.len()} bones and its mesh goes by $wants" } }
+        for j in 0..i { if f.bends[j].solid == b.solid { fail GpuError { why: "mesh ${b.solid.index} is bent twice in one frame" } } }
+        bones += b.bones.len()
+    }
+    if bones > k.sizes.bones.to_u64() { fail GpuError { why: "$bones bones is over the budget of ${k.sizes.bones}" } }
+    for i in 0..f.things.len() {
+        let s = f.things[i].solid.index.to_u64()
+        if s >= spans.len() || spans[s].from == 0 || (s < k.turns.len() && k.turns[s].frame > 0) { continue }
+        let bent = false
+        for b in f.bends { if b.solid.index.to_u64() == s { bent = true } }
+        if !bent { fail GpuError { why: "thing $i is a figure and no bend says how it stands" } }
+    }
+}
+
+/// Packs the bends, and makes of `spans` those of this frame: where each figure's points are now, how far off those of the frame before lie, and its ball.
+fn FramePack.pack_bends(mut k: FramePack, f: Frame, mut spans: Vec<SolidSpan>, cut: bool) {
+    k.bones.clear()
+    k.jobs.clear()
+    k.work.clear()
+    k.frame += 1
+    while k.turns.len() < spans.len() { k.turns.push(Turn {}) }
+    let first_bone: u32 = 0
+    for n in 0..f.bends.len() {
+        let b = f.bends[n]
+        let i = b.solid.index.to_u64()
+        let (s, was) = (spans[i], k.turns[i])
+        // Only what stood somewhere in the frame before has a place there.
+        let had = !cut && was.frame > 0 && was.frame + 1 == k.frame
+        let set: u32 = if had { 1 - was.set } else { 0 }
+        k.turns[i] = Turn { set, frame: k.frame }
+        for x in [s.from - 1, s.first_point + set * s.points, s.skin - 1, first_bone, s.points, 0u32, 0, 0] { k.jobs.push_u32_le(x) }
+        for g in 0..(s.points + BENT_AT_ONCE - 1) / BENT_AT_ONCE { k.work.push_u32_le(n.to_u32()); k.work.push_u32_le(g * BENT_AT_ONCE) }
+        let stamp: u64 = 1
+        for row in b.bones { for x in row { put(mut k.bones, x); stamp = mixed(stamp, x.to_bits()) } }
+        first_bone += b.bones.len().to_u32()
+        spans[i].centre = b.centre
+        spans[i].radius = b.radius
+        // The other set lies after this one or before it; the shader's sum goes round.
+        spans[i].old = if !had { 0 } else if set == 0 { s.points } else { 0u32.wrapping_sub(s.points) }
+        spans[i].stamp = ((stamp ^ (stamp >> 32)) & 0xFFFFFFFF).to_u32()
+    }
+    for i in 0..spans.len() { if spans[i].from > 0 { spans[i].first_point += k.turns[i].set * spans[i].points } }
+}
+
+const SKIN_WGSL: str = "
+// Where its points come from and go to, where its skin and its bones begin, how many points.
+struct Job { from_to_skin_bone: vec4<u32>, count: vec4<u32> };
+@group(0) @binding(0) var<storage, read_write> points: array<Point>;
+@group(0) @binding(1) var<storage, read> skins: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> bones: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> jobs: array<Job>;
+// Of each workgroup which job it is at, and its first point.
+@group(0) @binding(4) var<storage, read> work: array<vec2<u32>>;
+
+fn unfold(w: u32) -> vec3<f32> {
+    let f = unpack2x16snorm(w);
+    var n = vec3<f32>(f, 1.0 - abs(f.x) - abs(f.y));
+    let t = max(-n.z, 0.0);
+    n.x += select(t, -t, n.x >= 0.0);
+    n.y += select(t, -t, n.y >= 0.0);
+    return normalize(n);
+}
+fn fold(v: vec3<f32>) -> u32 {
+    let n = v / max(abs(v.x) + abs(v.y) + abs(v.z), 0.0000001);
+    if (n.z >= 0.0) { return pack2x16snorm(n.xy); }
+    return pack2x16snorm((vec2<f32>(1.0) - abs(n.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0)));
+}
+
+@compute @workgroup_size(64)
+fn bend(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) i: u32) {
+    let at = work[group.x];
+    let job = jobs[at.x];
+    let v = at.y + i;
+    if (v >= job.count.x) { return; }
+    let s = skins[job.from_to_skin_bone.z + v];
+    let which = vec4<u32>(s.x & 0xffffu, s.x >> 16u, s.y & 0xffffu, s.y >> 16u) * 3u + vec4<u32>(job.from_to_skin_bone.w * 3u);
+    let has = vec4<f32>(unpack2x16unorm(s.z), unpack2x16unorm(s.w));
+    let share = has / max(has.x + has.y + has.z + has.w, 0.0001);
+    let r0 = bones[which.x] * share.x + bones[which.y] * share.y + bones[which.z] * share.z + bones[which.w] * share.w;
+    let r1 = bones[which.x + 1u] * share.x + bones[which.y + 1u] * share.y + bones[which.z + 1u] * share.z + bones[which.w + 1u] * share.w;
+    let r2 = bones[which.x + 2u] * share.x + bones[which.y + 2u] * share.y + bones[which.z + 2u] * share.z + bones[which.w + 2u] * share.w;
+    let p = points[job.from_to_skin_bone.x + v];
+    let q = vec4<f32>(p.place_u.xyz, 1.0);
+    let n = unfold(p.turns_v.x);
+    let t = unfold(p.turns_v.y);
+    var out: Point;
+    out.place_u = vec4<f32>(dot(r0, q), dot(r1, q), dot(r2, q), p.place_u.w);
+    out.turns_v = vec4<u32>(fold(vec3<f32>(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n))), fold(vec3<f32>(dot(r0.xyz, t), dot(r1.xyz, t), dot(r2.xyz, t))), p.turns_v.zw);
+    points[job.from_to_skin_bone.y + v] = out;
+}
+"

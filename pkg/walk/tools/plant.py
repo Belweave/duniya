@@ -166,4 +166,4 @@ def main():
     print(f"planted={ran} caught={ran - survived} survived={survived}")
     return 1 if survived else 0
 
-sys.exit(main())
+if __name__ == "__main__": sys.exit(main())
