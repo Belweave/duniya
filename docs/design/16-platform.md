@@ -100,7 +100,13 @@ game runs and the machine is warm, and what happens when headphones are plugged 
 | Linux | PipeWire, with ALSA as the fallback | Not built. `Speakers.System` fails with words, and a game goes on without sound |
 | Windows | WASAPI | Not built |
 
-No game uses it yet: the room to walk in is still silent.
+**`Speakers.IfAny`** is what a game asks for: the machine's sound if it can be had, and nothing if not, with the reason in words, for a game goes on without it. It can
+also open the device and give it zeros whatever is played, which is how the grey room was tried on a machine that has to stay silent: in 25
+seconds of play at a load of 12 the output missed no frame (Apple M4). It does miss some if the mixer is held for long, so a game makes its sounds before it opens the device.
+
+**The grey room uses it** (D-165, [`pkg/walk`](../../pkg/walk/README.md#what-is-heard)). It looks at the run after each tick and starts, moves and stops voices, all of them made in code.
+A pause fades the whole out in a quarter of a second, holds the voices and lets them go on from there. Twenty seconds of a tape take a quarter of a second of one core of an M4, everything counted, which
+is at most 33 us of the 2,667 that a block lasts.
 
 **Files.** WAV is read and written. Streams are not built: a clip is whole in memory, 23 MB a minute in stereo. Which kind of file long music and
 speech are to have is open. *FLAC* has a reader in Blood's own `flac` package (early in 0.0.25) and loses nothing, at about half the size of a

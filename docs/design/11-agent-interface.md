@@ -256,7 +256,8 @@ made from the program itself. A command of two parts may be typed as two words (
 | `pick` | in `sense`, no command | above |
 | `lint` | `lint` | holds the program against its own rules: every surface made from the registry, the two lists equal. No budgets |
 | `measure` | `measure` | how fast the world steps: one round to warm, 3 to 15 measured, median and worst, one line under `metrics/`. Not the frame, a throttled machine, or old against new |
-| `play`, `bot`, `listen`, `feel`, `trace`, `why`, `check`, `test`, `judge`, `qa`, `cook`, `bake`, `pack`, `bring`, `mocap`, `scan`, `export`, `task`, `note` | not built | the gate is the script `tools/check.sh`; the window is `pkg/walk/tools/walk.sh`; an app is made by `pkg/walk/tools/ship.sh` |
+| `listen` | no command yet | what it is to answer is made by `pkg/walk/tools/walk.sh --listen FILE.tape` for the grey room: loudness, true peak, silences, a picture, and each sound with its tick, its place and its level at the ears, in this chapter's envelope |
+| `play`, `bot`, `feel`, `trace`, `why`, `check`, `test`, `judge`, `qa`, `cook`, `bake`, `pack`, `bring`, `mocap`, `scan`, `export`, `task`, `note` | not built | the gate is the script `tools/check.sh`; the window is `pkg/walk/tools/walk.sh`; an app is made by `pkg/walk/tools/ship.sh` |
 | sessions (section 6) | `session-new`, `session-list`, `session-drop`, `daemon-stop`, `daemon`, `mcp` | three commands, not one with sub-verbs |
 | not in the tables | `load LEVEL` | a level is a Blood function in `pkg/world` for now, standing in for placement text. One exists: `gym`. `--without-game` leaves the project's game out of that world |
 | not in the tables | `call NAME ARGS` | any command by name, its arguments as one JSON object |

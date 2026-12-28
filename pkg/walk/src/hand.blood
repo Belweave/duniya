@@ -20,6 +20,15 @@ pub struct Hand {
     capsule: bool = false
     priv upper: bool = false
     priv kept: u64 = 0
+    /// The menu. While it is open no tick is made and nothing goes on the tape.
+    pause: text.Pause = text.Pause {}
+    /// The player chose to leave: the loop ends, and `broke` stays empty.
+    leaves: bool = false
+    device: Device = .Keys
+    /// Buttons that were down when the menu closed: they were for the menu, and the world hears of them once they have been let go.
+    priv mute: u32 = 0
+    /// The pad's buttons and its stick, one picture ago.
+    priv pad_was: host.PadState = host.PadState {}
 }
 
 pub fn Hand.new() -> Hand { Hand {} }
@@ -29,8 +38,26 @@ pub struct Looked { seen: camera.Seen, t: f32 }
 
 /// The ticks that are due by `now`, in nanoseconds of the caller's clock, and the look for the picture between the last two. The look
 /// turns with every picture, the world only with a tick. `tick` makes one of the record it is given, and answers why if it could
-/// not: then there is no picture, and `h.broke` says why.
+/// not: then there is no picture, and `h.broke` says why. There is none either once the player left by the menu.
 pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, sim.Input) -> Option<Stopped>) -> Option<Looked> {
+    let pressed = h.pressed(frame)
+    h.device = h.held_last(frame)
+    h.pad_was = frame.pad
+    match h.pause.step(pressed, MENU_ENTRIES) {
+        .Entry(_) => { h.leaves = true; return .None },
+        // Whatever is down now was for the menu.
+        .GoOn => { h.mute = std.u32.MAX; frame.input.settle() },
+        _ => {},
+    }
+    if h.pause.on {
+        // Time goes on and the room does not: the same picture again, and the clock is kept so that nothing is caught up with.
+        frame.input.settle()
+        frame.hold_pointer = false
+        h.last = .Some(now)
+        h.upper = frame.pad.is_down(.North)
+        let t = h.owed / sim.DT
+        return .Some(Looked { seen: r.look(h.look, t, 0.0), t })
+    }
     if frame.input.was_pressed(.Tab) { h.held = !h.held }
     // The capsule or the figure: only what is drawn.
     let upper = frame.pad.is_down(.North)
@@ -43,7 +70,7 @@ pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick:
     h.owed += seconds
     while h.owed >= sim.DT {
         h.owed -= sim.DT
-        if tick(mut r, record_of(h.touch, h.look, frame.pad, mut frame.input)) is .Some(e) {
+        if tick(mut r, h.record(mut frame)) is .Some(e) {
             h.broke = e.why.clone()
             return .None
         }
@@ -54,6 +81,46 @@ pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick:
     let t = h.owed / sim.DT
     .Some(Looked { seen: r.look(h.look, t, seconds), t })
 }
+
+/// One tick's record, without the buttons that were for the menu.
+fn Hand.record(mut h: Hand, mut frame: host.Frame) -> sim.Input {
+    let input = record_of(h.touch, h.look, frame.pad, mut frame.input)
+    if h.mute != 0 && input.hands is .Some(x) {
+        h.mute = h.mute & x.buttons.to_u32()
+        let heard = x
+        heard.buttons = x.buttons & ~h.mute.to_u16()
+        input.hands = .Some(heard)
+    }
+    input
+}
+
+/// How far a stick is pushed for the menu to take it for a step.
+const PUSHED: f32 = 0.5
+/// What went down for the menu since the picture before, on either device.
+fn Hand.pressed(h: Hand, frame: host.Frame) -> text.Pressed {
+    let k: view host.Input = frame.input
+    let (now, was) = (frame.pad, h.pad_was)
+    let went = host.PadState { buttons: now.buttons & ~was.buttons }
+    text.Pressed {
+        pause: k.was_pressed(.Escape) || went.is_down(.Menu)
+        up: k.was_pressed(.Up) || k.was_pressed(.Char(87)) || went.is_down(.Up) || (now.left.y > PUSHED && was.left.y <= PUSHED)
+        down: k.was_pressed(.Down) || k.was_pressed(.Char(83)) || went.is_down(.Down) || (now.left.y < -PUSHED && was.left.y >= -PUSHED)
+        take: k.was_pressed(.Enter) || k.was_pressed(.Space) || went.is_down(.South)
+        back: went.is_down(.East)
+    }
+}
+
+/// The device that did something in this picture, or else the one of before.
+fn Hand.held_last(h: Hand, frame: host.Frame) -> Device {
+    if frame.input.pressed.len() > 0 || frame.input.buttons_pressed != 0 { return .Keys }
+    let p = frame.pad
+    let moved = p.buttons != h.pad_was.buttons || p.left_trigger > 0.3 || p.right_trigger > 0.3 || p.left.shaped(h.touch.move_feel) != host.Stick {} || p.right.shaped(h.touch.look_feel) != host.Stick {}
+    // A pad that was pulled out changed too, and is in nobody's hands.
+    if !p.there { .Keys } else if moved { .Pad } else { h.device }
+}
+
+/// What there is to read in the picture that `turn` answered.
+pub fn Hand.said(h: Hand, r: Run) -> Said { r.said(h.device, h.pause) }
 
 /// `turn`, and the picture for the small renderer.
 pub fn Hand.frame(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, sim.Input) -> Option<Stopped>) -> host.Next {

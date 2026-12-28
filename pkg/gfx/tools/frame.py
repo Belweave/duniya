@@ -113,7 +113,7 @@ def pictures(small):
         check(part, dots >= floor, f"without it {dots:.2f} dots in a thousand are plainly another ({floor:.2f} at least; {alike:.2f} of the same moment drawn again)")
     want = "metalfx" if "(Metal)" in whole["chip"] else "plain: MetalFX is only on Metal"
     check("upscale", whole["enlarged"] == want, whole["enlarged"])
-    steady = {f["pipelines"] for f in got.values()} == {"13"}
+    steady = {f["pipelines"] for f in got.values()} == {"14"}
     check("steady", steady, "pipelines after each setting: " + ", ".join(f["pipelines"] for f in got.values()))
     return whole
 

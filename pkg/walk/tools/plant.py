@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plant one fault at a time in pkg/walk and show that the named test catches it: only for the things that matter here,
 the same tape giving the same world, the tape holding what the simulation got, the camera staying out of walls, the loop by hand
-making the ticks that are due and no other, and the deferred frame being told where things were, when to forget, and where the torch is.
+making the ticks that are due and no other, the pause menu leaving no mark on the tape, what is heard following what the figure and the room do, and the deferred frame being told where things were, when to forget, and where the torch is.
 
 Run from the repository root:  python3 pkg/walk/tools/plant.py [WORD]
 With WORD, only the plants whose name contains it. A plant is caught only if the test it names failed and the assert that
@@ -9,7 +9,7 @@ fired holds the words given for it. Exit 1 if one survives. Each file is put bac
 """
 import os, re, subprocess, sys
 
-SRC, HAND, LIT, LAMPS = "pkg/walk/src/run.blood", "pkg/walk/src/hand.blood", "pkg/walk/src/lit.blood", "pkg/walk/src/lamps.blood"
+SRC, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN = "pkg/walk/src/run.blood", "pkg/walk/src/hand.blood", "pkg/walk/src/lit.blood", "pkg/walk/src/lamps.blood", "pkg/walk/src/words.blood", "pkg/walk/src/heard.blood", "pkg/walk/src/made.blood", "pkg/walk/src/listen.blood"
 ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 SAME = "the same hands give the same tape and the same hash at every tick, and the tape read back gives them again"
 TAPE = "what is on the tape is what the simulation got, bit for bit"
@@ -63,12 +63,83 @@ LIGHT = [
      "0.0 - ARM, ARM)\n    let held", "-4.0, 4.0)\n    let held", WALL, "the torch looks to"),
 ]
 
+PAUSED = "a pause makes no tick, turns no look, and puts nothing on the tape: the world after it is that of one who never paused"
+CLOSED = "a button that closed the menu is heard once it was let go and goes down again"
+READ = "all that the room says can be read over any picture, at every size, and its line stands long enough"
+SAYS = "before the shut gate a prompt says how it opens, in the words of the device that was used last, and nowhere else"
+MENU = [
+    ("ticks are made behind the open menu",
+     "        return .Some(Looked { seen: r.look(h.look, t, 0.0), t })\n", "", PAUSED, "r.room.world.tick == ticks"),
+    ("the clock runs on behind the menu, and the time is made up for",
+     "        frame.hold_pointer = false\n        h.last = .Some(now)\n", "        frame.hold_pointer = false\n", PAUSED, "b.hashes.len() <= a.hashes.len()"),
+    ("the button that closed the menu is heard by the room",
+     "h.mute = std.u32.MAX; ", "", CLOSED, "heard == ["),
+    ("a button that closed the menu is never heard again",
+     "        h.mute = h.mute & x.buttons.to_u32()\n", "", CLOSED, "heard == ["),
+    ("the last device is the pad for ever",
+     "    if frame.input.pressed.len() > 0 || frame.input.buttons_pressed != 0 { return .Keys }\n", "", SAYS, "h.device == .Keys"),
+]
+SAID = [
+    ("the prompt at the gate stays when it is open",
+     "gate.y < GATE_DOWN + 0.01 && ", "", SAYS, "said_is(r.said(.Keys, text.Pause {}), .None)"),
+    ("the line of the scene is gone before it can be read",
+     "from: 60, until: 270", "from: 60, until: 120", READ, "p.text"),
+]
+
+FOOT = "a foot makes one step when it comes down, however long it stands, and none when it was hardly up or there are no feet"
+LOUDER = "a run is heard louder than a walk, and a walk louder than one who shifts a foot"
+LOW = "the low room rings and the hall hardly does"
+KINDS = "stone, a crate, the moving plate and the pool are four grounds, and each has a sound of its own"
+BETWEEN = "a wall between the ears and a lamp muffles it, and open air does not"
+GROANS = "the gate groans while it moves and is still when it stands"
+HOLDS = "a pause fades all of it out and holds it, and what was sounding goes on after, with no click"
+CLEAN = "every sound that is made here is clean, says where it is from, and is the same each time"
+MEMORY = "a tick that is heard asks for no memory, also when a step begins"
+QUIET = "a room that cannot be heard makes nothing, and one that can is told of the menu"
+SOUNDS = [
+    ("a foot that stands steps again and again",
+     "std.mem.replace(mut h.up[side], 0)", "h.up[side]", FOOT, "steps at"),
+    ("a clip that changes under a foot is a step",
+     "const LIFTED: u64 = 5", "const LIFTED: u64 = 1", FOOT, "steps at"),
+    ("a run is no louder than a walk",
+     "loudness_at(speed) *", "loudness_at(1.5) *", LOUDER, "still ${still.0}"),
+    ("the low room rings as the hall does",
+     "    rooms(mut m)\n", "    rooms(mut m)\n    m.zones = []\n", LOW, "a quarter of a second after"),
+    ("a crate is stone to a foot",
+     "else { .Wood }", "else { .Stone }", KINDS, "== .Wood"),
+    ("no wall is ever asked about",
+     "    m.occlude { ears, at => wall_between(r.room.world.physics, ears, at) }\n", "", BETWEEN, "the lamp in the closet"),
+    ("the floor is in the way of the foot on it",
+     "(1.0 - hit.fraction) * long > ITS_OWN", "hit.fraction < 1.0", BETWEEN, "== 0.0"),
+    ("the gate groans on when it stands",
+     "if h.rest == 6 { m.stop(h.gate, 0.2) }", "", GROANS, "before $before"),
+    ("a pause cuts the sound off",
+     "h.level + if held { 0.0 - by } else { by }", "if held { 0.0f32 } else { 1.0 }", HOLDS, "a pause: before"),
+    ("what sounds runs on behind a pause",
+     "if held && h.level == 0.0 && !h.held { h.hold(mut m, true) }", "", HOLDS, "s.m.counts().0 == voices"),
+    ("every sound that began is kept for ever",
+     "if h.keeps { h.began", "if true { h.began", MEMORY, "heap_budget_exceeded"),
+    ("a quiet room makes its sounds all the same",
+     "    if !on { return Aloud {} }\n", "", QUIET, "m.counts().0 == 0"),
+]
+CLIPS = [
+    ("the hum does not end where it began",
+     "hz.to_f64() * 3.0 * k", "hz.to_f64() * 3.1337 * k", CLEAN, "${c.name}"),
+    ("a step begins and ends with a jolt",
+     "    c.fade(rise, fall)\n", "    for x in mut c.l { x += 0.1 }\n", CLEAN, "${c.name}"),
+]
+
+JUDGED = "the judge calls a silence a fault where a lamp is in clear sight, and not in the low room, which has none"
+JUDGE = [
+    ("the judge of a tape passes over a silence", "if hums { findings.push", "if false { findings.push", JUDGED, "calls_it_silent(broken)"),
+]
+
 def main():
     word = sys.argv[1] if len(sys.argv) > 1 else ""
-    files = {at: open(at).read() for at in (SRC, HAND, LIT, LAMPS)}
+    files = {at: open(at).read() for at in (SRC, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN)}
     survived = ran = 0
     try:
-        for at, name, find, put, test, words in [(SRC, *p) for p in PLANTS] + [(HAND, *p) for p in LOOP] + [(LIT, *p) for p in FRAME] + [(LAMPS, *p) for p in LIGHT]:
+        for at, name, find, put, test, words in [(SRC, *p) for p in PLANTS] + [(HAND, *p) for p in LOOP] + [(LIT, *p) for p in FRAME] + [(LAMPS, *p) for p in LIGHT] + [(HAND, *p) for p in MENU] + [(WORDS, *p) for p in SAID] + [(HEARD, *p) for p in SOUNDS] + [(MADE, *p) for p in CLIPS] + [(LISTEN, *p) for p in JUDGE]:
             if word not in name: continue
             ran += 1
             whole = files[at]
@@ -80,7 +151,9 @@ def main():
             said = done.stdout + done.stderr
             # Blood names the line of the assert, not its text.
             fired = [open(f).read().split("\n")[int(n) - 1] for f, n in re.findall(r"walk:walk\." + re.escape(test) + r" \((pkg/walk/src/\w+_tests\.blood):(\d+)\)", said)]
-            caught = any(words in line for line in fired)
+            # An assert in a helper of that test, the only one that ran, is a trap and names its own function.
+            fired += [open(f).read().split("\n")[int(n) - 1] for f, n in re.findall(r"assertion_failed in walk:walk\.\w+ at (pkg/walk/src/\w+_tests\.blood):(\d+)", said)]
+            caught = any(words in line for line in fired) or (words == "heap_budget_exceeded" and words in said)
             print(("caught:   " if caught else "SURVIVED: ") + name, flush=True)
             if not caught:
                 survived += 1

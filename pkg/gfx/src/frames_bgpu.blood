@@ -64,6 +64,7 @@ struct Works {
     /// The same, for the format of the window's frames.
     tonemap_window: Option<bgpu.RenderPipeline>
     window_format: bgpu_types.TextureFormat
+    brush: Brush
 
     clusters_layout: bgpu.BindGroupLayout
     lit_layout: bgpu.BindGroupLayout
@@ -138,6 +139,7 @@ struct Going {
     sheets: Option<Sheets> = .None
     /// Whether the window's frames were made so that they can be read back.
     readable: bool = false
+    words: Written = Written {}
 }
 
 fn Going.shared(sizes: Sizes) -> std.sync.Shared<std.sync.Mutex<Going>> { std.sync.Shared.new_mutex<Going>(Going { pack: FramePack { sizes } }) }
@@ -336,7 +338,7 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
     Works {
         points, corners, globals, casts, things, lists, materials, lamps, boxes, pools, pictures
         clusters, cast, gbuffer, nothing, fog_fill, fog_sum, mirror, lighting, clear, particles, occlude, soften, tonemap, tonemap_window
-        window_format: window_format ?? SHOWN
+        window_format: window_format ?? SHOWN, brush: Brush.new(d, window_format)
         clusters_layout, lit_layout, kept_layout, mirror_layout, over_layout, occlude_layout, soften_layout, shown_layout, smooth, nearer_or_same
         fog_view: fog[2], casts_view: d.create_view(cast_maps, dimension: .Some(.D2Array))
         globals_group: d.create_bind_group(label: "globals", layout: globals_layout, entries: [.{ binding: 0, resource: globals.as_entire_binding() }])
@@ -691,13 +693,18 @@ fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, t: Sheets,
     drawn
 }
 
-/// The last pass, to a picture or to a window's frame: `pipeline` is the one for its format.
-fn Studio.record_shown(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, to: bgpu.TextureView, pipeline: bgpu.RenderPipeline) needs { bgpu.Gpu, std.Log } {
-    let show = e.begin_render_pass(label: "tonemap", color_attachments: [.Some(.{ view: to, ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark(9))
-    show.set_pipeline(pipeline)
+/// How the last pass reaches what it draws on, a picture or a window's frame: the two pipelines for its format.
+@derive(Copy)
+struct Glass { view: bgpu.TextureView, tonemap: bgpu.RenderPipeline, words: bgpu.RenderPipeline }
+
+/// The last pass, with `words` items over all else.
+fn Studio.record_shown(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, to: Glass, words: u64) needs { bgpu.Gpu, std.Log } {
+    let show = e.begin_render_pass(label: "tonemap", color_attachments: [.Some(.{ view: to.view, ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark(9))
+    show.set_pipeline(to.tonemap)
     show.set_bind_group(0, s.works.globals_group)
     show.set_bind_group(1, t.shown_group)
     show.draw(0..3)
+    s.works.brush.draw(mut show, to.words, words)
     show.end(mut e)
 }
 
@@ -707,13 +714,14 @@ fn Studio.pipelines(s: Studio) -> u32 {
 }
 
 fn Studio.draw(s: Studio, mut g: Going, f: Frame) -> Drew needs { bgpu.Gpu, std.Log, Fx } fails { GpuError } {
-    let to = g.laid()?.shown_view
-    s.draw_to(mut g, f, to, s.works.tonemap)?
+    let to = Glass { view: g.laid()?.shown_view, tonemap: s.works.tonemap, words: s.works.brush.pipeline }
+    s.draw_to(mut g, f, to)?
 }
 
 /// Draws a frame, the last pass to `to`.
-fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: bgpu.TextureView, pipeline: bgpu.RenderPipeline) -> Drew needs { bgpu.Gpu, std.Log, Fx } fails { GpuError } {
+fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: Glass) -> Drew needs { bgpu.Gpu, std.Log, Fx } fails { GpuError } {
     let scaler_there = g.laid()?.scaler
+    let words = g.words.spend(g.pack.sizes.output)?
     // A frame that was refused leaves nothing behind.
     let cut = f.cut || g.pack.number == 0
     let jitter: [f32; 2] = if scaler_there is .Some(_) { jitter_of(if cut { 0 } else { g.pack.number }) } else { [0.0, 0.0] }
@@ -734,7 +742,7 @@ fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: bgpu.TextureView, pipel
         e = s.device.create_command_encoder()
         drawn = drawn | 256
     }
-    s.record_shown(mut e, t, to, pipeline)
+    s.record_shown(mut e, t, to, words)
     sent = s.device.submit([e.finish()])
     wrong(s.device, "drawing a frame")?
     g.sent = [g.sent[1], sent]
@@ -745,14 +753,14 @@ fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: bgpu.TextureView, pipel
     }
     let particles: u32 = 0
     for n in g.pack.pool_counts { particles += n }
-    Drew { packs: g.pack.packs, particles, metalfx: scaler_there is .Some(_), pipelines: s.pipelines() }
+    Drew { packs: g.pack.packs, particles, words: words.to_u32(), metalfx: scaler_there is .Some(_), pipelines: s.pipelines() }
 }
 
 /// Shows a frame in the window: `.None` if the window could not take one, else what was read back of it, which is nothing
 /// unless `read`. A window of another size than the frame before has what is as large as the picture made anew.
 fn Studio.present(s: Studio, mut g: Going, f: Frame, size: Size, read: bool) -> Option<Vec<u8>> needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
     let .Some(surface) = s.surface else { fail GpuError { why: "this Frames was opened off screen: it has no window to present to" } }
-    let .Some(pipeline) = s.works.tonemap_window else { fail GpuError { why: "this Frames has no pipeline for the window" } }
+    let (.Some(tonemap), .Some(words)) = (s.works.tonemap_window, s.works.brush.window) else { fail GpuError { why: "this Frames has no pipeline for the window" } }
     if size.dots() == 0 { return .None }
     if g.sheets is .None || g.pack.sizes.output != size { s.lay_out(mut g, g.pack.sizes.shown_at(size))? }
     let configured = match surface.get_configuration() { .Some(now) => now.width == size.width && now.height == size.height, .None => false }
@@ -767,7 +775,7 @@ fn Studio.present(s: Studio, mut g: Going, f: Frame, size: Size, read: bool) -> 
         g.pack.number = 0
         return .None
     } }
-    let drawn = try { s.draw_to(mut g, f, s.device.create_view(shot.texture(), .{ format: .Some(s.works.window_format) }), pipeline)? }
+    let drawn = try { s.draw_to(mut g, f, Glass { view: s.device.create_view(shot.texture(), .{ format: .Some(s.works.window_format) }), tonemap, words })? }
     if drawn is .Err(e) {
         shot.discard(surface, s.device)
         fail e
@@ -871,6 +879,7 @@ pub layer Frames.Bgpu(room: Sizes, how: How): Frames needs { bgpu.Gpu, std.Log, 
     fn sizes() -> Sizes { std.sync.Shared.with_mutex<Going, Sizes>(kept, { (mut g: Going) -> Sizes => g.pack.sizes }) }
     fn add_solid(s: Solid) -> SolidId fails { GpuError } { std.sync.Shared.with_mutex<Going, SolidId>(kept, { (mut g: Going) -> SolidId => open.add_solid(mut g, s)? }) }
     fn add_image(i: Image) -> ImageId fails { GpuError } { std.sync.Shared.with_mutex<Going, ImageId>(kept, { (mut g: Going) -> ImageId => open.add_image(mut g, i)? }) }
+    fn write(mut words: text.Canvas) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.works.brush.take(open.device, mut g.words, mut words)? }) }
     fn draw(f: Frame) -> Drew fails { GpuError } { std.sync.Shared.with_mutex<Going, Drew>(kept, { (mut g: Going) -> Drew => open.draw(mut g, f)? }) }
     fn present(f: Frame, size: Size) -> Shown fails { GpuError } { std.sync.Shared.with_mutex<Going, Shown>(kept, { (mut g: Going) -> Shown => if open.present(mut g, f, size, false)? is .Some(_) { Shown.Presented } else { Shown.Skipped } }) }
     fn present_and_read(f: Frame, size: Size) -> Option<Vec<u8>> fails { GpuError } { std.sync.Shared.with_mutex<Going, Option<Vec<u8>>>(kept, { (mut g: Going) -> Option<Vec<u8>> => open.present(mut g, f, size, true)? }) }

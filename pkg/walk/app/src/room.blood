@@ -104,29 +104,48 @@ fn first(mut j: ship.Journal, mut r: walk.Run) needs { gfx.Frames, std.sys.Fs, s
 }
 
 /// One turn of the window's loop, whichever renderer is to draw what it answers.
-fn turn(mut j: ship.Journal, mut h: walk.Hand, mut r: walk.Run, s: play.Session, mut frame: host.Frame, began: u64) -> Option<walk.Looked> needs { api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn turn(mut j: ship.Journal, mut h: walk.Hand, mut aloud: walk.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: walk.Run, s: play.Session, mut frame: host.Frame, began: u64) -> Option<walk.Looked> needs { api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     // The second time it is asked, the first picture has been shown.
     if frame.number == 1 { j.say("first_picture_ms=${(now - began) / 1_000_000}") }
-    let looked = h.turn(mut r, mut frame, now) { mut run, input => tick(mut run, input, s) }
+    let looked = h.turn(mut r, mut frame, now) { mut run, input =>
+        let wrong = tick(mut run, input, s)
+        aloud.tick(mixer, run)
+        wrong
+    }
+    if looked is .Some(l) { aloud.look(mixer, r, l, h.pause.on, now) }
     if h.is_due(r) { let _ = j.keep_session("session", built.APP.half, r.tape, r.hashes, r.figure_hashes()) }
     if !h.broke.is_empty() { j.say("STOPPED ${h.broke}") }
     looked
 }
 
-fn in_window(mut j: ship.Journal, mut window: host.Window, mut h: walk.Hand, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Gpu, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
-    host.run(mut window, .Some(.Escape), { (mut frame: host.Frame) -> host.Next =>
-        match turn(mut j, mut h, mut r, s, mut frame, began) { .Some(l) => host.Next.Show(r.shown(l.seen, l.t, h.capsule)), .None => host.Next.Quit }
+fn in_window(mut j: ship.Journal, mut window: host.Window, mut h: walk.Hand, mut aloud: walk.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Gpu, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let words = walk.Words.new()
+    host.run(mut window, .None, { (mut frame: host.Frame) -> host.Next =>
+        match turn(mut j, mut h, mut aloud, mixer, mut r, s, mut frame, began) {
+            .Some(l) => {
+                if (try words.over_small(h.said(r), frame.size)) is .Err(e) { j.say("STOPPED ${e.why}"); return host.Next.Quit }
+                host.Next.Show(r.shown(l.seen, l.t, h.capsule))
+            },
+            .None => host.Next.Quit,
+        }
     })?
 }
 
 /// The same through the deferred frame, with the room's lamps.
-fn in_window_lit(mut j: ship.Journal, mut window: host.Window, mut h: walk.Hand, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+fn in_window_lit(mut j: ship.Journal, mut window: host.Window, mut h: walk.Hand, mut aloud: walk.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: walk.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
     let stage = walk.Stage.new(r)
     stage.put()?
     j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
-    host.run_frames(mut window, .Some(.Escape), { (mut frame: host.Frame) -> host.NextFrame =>
-        match turn(mut j, mut h, mut r, s, mut frame, began) { .Some(l) => host.NextFrame.Show(stage.frame(r, l.seen, h.look, l.t, h.capsule, walk.Corner {})), .None => host.NextFrame.Quit }
+    let words = walk.Words.new()
+    host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
+        match turn(mut j, mut h, mut aloud, mixer, mut r, s, mut frame, began) {
+            .Some(l) => {
+                if (try words.over_lit(h.said(r), frame.size)) is .Err(e) { j.say("STOPPED ${e.why}"); return host.NextFrame.Quit }
+                host.NextFrame.Show(stage.frame(r, l.seen, h.look, l.t, h.capsule, walk.Corner {}))
+            },
+            .None => host.NextFrame.Quit,
+        }
     })?
 }
 
@@ -169,20 +188,36 @@ pub fn main() -> u8 {
         }
 
         let window = try { host.Window.open(title: TITLE, width: WINDOW.width, height: WINDOW.height, takes_focus: true)? } catch { host.Error { why } => return stopped(mut j, why) }
-        // The Gpu presents to the window, so it goes first: its `provide` is left before the window is closed.
-        let h = walk.Hand.new()
-        let lit = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(walk.stage_sizes(), gfx.How { to: window.target() }) } { in_window_lit(mut j, mut window, mut h, mut r, s, began)? } }
-        let ran = if lit is .Err(e) {
-            // Neither the run nor the window ends with it: the small renderer goes on from the same tick.
-            j.say("NOTE the deferred frame is not drawn: ${live.one_line(e.why)}. The small renderer draws instead")
-            try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { in_window(mut j, mut window, mut h, mut r, s, began)? } }
-        } else { move lit }
-        window.close()
+        let (mixer, done) = (std.sync.Mutex.new(sound.Mixer.new()), std.sync.Atomic.new(false))
+        // Before the device wants any sound: it would wait for the mixer meanwhile.
+        let aloud = walk.Aloud.new(mixer, true)
+        let ran: Option<Result<host.Ran, gfx.GpuError>> = .None
+        provide { std.tasks.PoolTasks, host.SoundSystem, host.RingMemory, host.Speakers.IfAny(host.AHEAD, .On) } { scope {
+            let feeder = fork { host.keep_fed(mixer, done) }
+            let silent = host.Speakers.silent()
+            if silent is .Some(why) { j.say("NOTE the room is silent: ${live.one_line(why)}") }
+            let h = walk.Hand.new()
+            aloud.on = silent is .None
+            // The Gpu presents to the window, so it goes first: its `provide` is left before the window is closed.
+            let lit = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(walk.stage_sizes(), gfx.How { to: window.target() }) } { in_window_lit(mut j, mut window, mut h, mut aloud, mixer, mut r, s, began)? } }
+            ran = .Some(if lit is .Err(e) {
+                // Neither the run nor the window ends with it: the small renderer goes on from the same tick.
+                j.say("NOTE the deferred frame is not drawn: ${live.one_line(e.why)}. The small renderer draws instead")
+                try { provide { gfx.Below, gfx.Gpu.Bgpu(window.target()) } { in_window(mut j, mut window, mut h, mut aloud, mixer, mut r, s, began)? } }
+            } else { move lit })
+            window.close()
+            aloud.ends(mixer)
+            if aloud.on { std.sys.Clock.sleep(std.time.nanos(walk.ENDS)) }
+            done.store(true, .Release)
+            std.tasks.Task.join_ok(move feeder)
+        } }
+        let _ = std.sync.Mutex.into_inner(move mixer)
         s.close()
         session(mut j, r)
         match ran {
-            .Ok(n) => { j.say("window frames=${n.frames} stopped=${n.stopped.word()}"); 0 },
-            .Err(e) => stopped(mut j, "the window's run ended: ${e.why}"),
+            .None => stopped(mut j, "the window's run never began"),
+            .Some(.Ok(n)) => { j.say("window frames=${n.frames} stopped=${n.stopped.word()}"); 0 },
+            .Some(.Err(e)) => stopped(mut j, "the window's run ended: ${e.why}"),
         }
     } }
 }

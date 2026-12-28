@@ -17,7 +17,7 @@ For story-led third-person action games. 100% Blood 🩸
 <p align="center"><sub>The garden is drawn for the website. <a href="#what-it-looks-like-today">What the engine draws today</a> is further down.</sub></p>
 
 > [!WARNING]
-> **Duniya is early pre-alpha.** There is a lit test room to walk about in, on a Mac, and no playable game. The game is silent, and anything may change.
+> **Duniya is early pre-alpha.** There is a lit test room to walk about in, on a Mac, and no playable game. The sounds of that room are stand-ins made by rule, which nobody has listened to yet, and anything may change.
 
 Duniya is a game engine written entirely in [Blood](https://blood-lang.org). AI agents work it, through one program, and a few people direct them. *Duniya* (दुनिया, دنیا) is the everyday word for *world* in Hindi and Urdu.
 

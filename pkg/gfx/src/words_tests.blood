@@ -1,0 +1,146 @@
+/// Words over the picture, on a real chip and off screen. What the chip draws is held to what `text`'s own painter draws with no chip over
+/// the same picture without words.
+namespace gfx
+
+fn screen(mut c: text.Canvas, size: Size, paused: bool) {
+    c.begin(size.width, size.height)
+    let _ = c.subtitle(text.Line { who: "Élodie", words: "Attends. Il y a quelqu'un là-dedans, et la porte n'est pas fermée.", until: 100 }, 5)
+    c.prompt(text.Action { key: "E", does: "Open the door" })
+    let _ = c.pause(text.Menu { title: "Paused", entries: ["Go on", "Leave"] }, text.Pause { on: paused, at: 1 })
+}
+
+/// How far the furthest of the chip's bytes is from the painter's, and how many of the picture without words the words changed.
+fn against(plain: [u8], size: Size, c: text.Canvas, seen: [u8]) -> (u64, u64) {
+    let p = text.Picture { w: size.width, h: size.height, rgb: [] }
+    for i in 0..plain.len() / 4 { p.rgb.push_bytes(plain[i * 4..i * 4 + 3]) }
+    p.draw(c.items, c.atlas)
+    let (most, changed): (u64, u64) = (0, 0)
+    for i in 0..p.rgb.len() / 3 { for k in 0..3u64 {
+        let (a, b) = (p.rgb[i * 3 + k].to_u64(), seen[i * 4 + k].to_u64())
+        most = std.num.max(most, if a > b { a - b } else { b - a })
+        if seen[i * 4 + k] != plain[i * 4 + k] { changed += 1 }
+    } }
+    (most, changed)
+}
+/// `text`'s own bound: chips round the blend as they like.
+const AS_NEAR_AS: u64 = 3
+
+/// A frame that is the same each time it is drawn.
+fn again(b: Bench) -> Frame { let f = bare(b); f.cut = true; f }
+
+test "the deferred frame has the words over it as the painter without a chip lays them, for one picture, and also from a canvas that another chip drew" {
+    provide { std.Unsafe } { try {
+        let c = text.Canvas.new()
+        for sizes in [small(), Sizes { inner: Size { width: 640, height: 360 }, output: Size { width: 1280, height: 720 }, ..small() }] { for paused in [false, true] {
+            // A new layer each time: this chip has none of the letters that the canvas thinks are drawn.
+            provide { FramesBelow, Frames.Bgpu(sizes, How {}) } {
+                let f = again(Bench.new()?)
+                assert Frames.draw(f)?.words == 0
+                let plain = Frames.read(.Shown)?
+                screen(mut c, sizes.output, paused)
+                Frames.write(mut c)?
+                assert Frames.draw(f)?.words.to_u64() == c.items.len()
+                let (most, changed) = against(plain, sizes.output, c, Frames.read(.Shown)?)
+                if most > AS_NEAR_AS || changed < 20000 { std.test.fail_msg("at ${sizes.output.width}x${sizes.output.height}, paused $paused, the furthest byte is $most off, and the words changed $changed") }
+                // The next picture says nothing of words and has none.
+                assert Frames.draw(f)?.words == 0
+                assert bytes_apart(plain, Frames.read(.Shown)?) == 0
+                // Letters that came since are sent too.
+                c.begin(sizes.output.width, sizes.output.height)
+                let _ = c.words(if paused { "Ω жук" } else { "Σ &%" }, text.rect(20.0, 20.0, 400.0, 100.0), text.Style { size: 40.0 })
+                Frames.write(mut c)?
+                let _ = Frames.draw(f)?
+                let (more, _) = against(plain, sizes.output, c, Frames.read(.Shown)?)
+                if more > AS_NEAR_AS { std.test.fail_msg("new letters: the furthest byte is $more off") }
+            }
+        } }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "the small renderer has the same words over its picture, and its depth and its ids know nothing of them" {
+    provide { std.Unsafe } { try { provide { Below, Gpu.Bgpu(Target.OffScreen) } {
+        let (c, size) = (text.Canvas.new(), Size { width: 960, height: 600 })
+        let plain = render(test_scene(0.6), size)?
+        for paused in [false, true] {
+            screen(mut c, size, paused)
+            Gpu.write(mut c)?
+            let seen = render(test_scene(0.6), size)?
+            let (most, changed) = against(plain.colour, size, c, seen.colour)
+            if most > AS_NEAR_AS || changed < 20000 { std.test.fail_msg("paused $paused, the furthest byte is $most off, and the words changed $changed") }
+            assert seen.ids == plain.ids && seen.depth == plain.depth
+            assert render(test_scene(0.6), size)?.colour == plain.colour
+        }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a window is given the words too, byte for byte as a picture off screen is, by both paths" {
+    provide { std.Unsafe } { try {
+        let (c, sizes) = (text.Canvas.new(), small())
+        let target = provide { Fx } { lone_view() }
+        let .Some(to) = target else { return }
+        let seen: Vec<u8> = []
+        provide { FramesBelow, Frames.Bgpu(sizes, How { to }) } {
+            let f = again(Bench.new()?)
+            screen(mut c, sizes.output, false)
+            Frames.write(mut c)?
+            let .Some(bytes) = Frames.present_and_read(f, sizes.output)? else { fail GpuError { why: "the window took no picture" } }
+            seen = move bytes
+            assert Frames.draw(f)?.pipelines.to_u64() == PIPELINES.len() + 2
+        }
+        provide { FramesBelow, Frames.Bgpu(sizes, How {}) } {
+            let f = again(Bench.new()?)
+            screen(mut c, sizes.output, false)
+            Frames.write(mut c)?
+            let _ = Frames.draw(f)?
+            assert bytes_apart(seen, Frames.read(.Shown)?) == 0
+        }
+        provide { Below, Gpu.Bgpu(to) } {
+            screen(mut c, sizes.output, true)
+            Gpu.write(mut c)?
+            let .Some(bytes) = show_and_read(test_scene(0.6), sizes.output)? else { fail GpuError { why: "the window took no picture" } }
+            Gpu.write(mut c)?
+            assert bytes_apart(bytes, render(test_scene(0.6), sizes.output)?.colour) == 0
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "words laid out for another size, and more of them than there is room for, are refused with the numbers" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let (b, c) = (Bench.new()?, text.Canvas.new())
+        screen(mut c, Size { width: 1280, height: 720 }, false)
+        Frames.write(mut c)?
+        let odd = try { Frames.draw(bare(b))? }
+        assert odd is .Err(e) && e.why == "the words were laid out for 1280x720 and the picture is 640x416"
+        // It is over with that picture.
+        assert Frames.draw(bare(b))?.words == 0
+        c.begin(640, 416)
+        for i in 0..WORDS_AT_MOST + 1 { c.plate(text.rect((i % 600).to_f32(), 0.0, 2.0, 2.0), text.PLATE, 0.0) }
+        let many = try { Frames.write(mut c)? }
+        assert many is .Err(e) && e.why == "2049 boxes and letters are over the budget of 2048"
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn laid_warm(mut c: text.Canvas, size: Size) { screen_warm(mut c, size) }
+/// What a frame does whose words have been there before, with no text made in it.
+fn screen_warm(mut c: text.Canvas, size: Size) {
+    c.begin(size.width, size.height)
+    c.prompt(DOOR)
+}
+const DOOR: text.Action = text.Action { key: "E", does: "Open the door" }
+/// bgpu's own share of a frame with words is a few more than of one without: three copies into buffers, and one draw.
+@budget(max_heap_allocs: 145)
+priv fn written_warm(mut c: text.Canvas, f: Frame) -> Drew needs { Frames } fails { GpuError } {
+    Frames.write(mut c)?
+    Frames.draw(f)?
+}
+
+test "words that were on the frame before ask for no memory of ours" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let (b, c) = (Bench.new()?, text.Canvas.new())
+        let f = everything(b)
+        for _ in 0u32..12 { screen_warm(mut c, small().output); Frames.write(mut c)?; let _ = Frames.draw(f)? }
+        laid_warm(mut c, small().output)
+        assert written_warm(mut c, f)?.words.to_u64() == c.items.len()
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

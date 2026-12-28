@@ -1,0 +1,91 @@
+/// Words over the picture: a `text.Canvas` drawn by the chip at the end of the last pass, over the finished picture and at its own size.
+/// Both paths of this package use it. What the shader does is `text`'s to say (`text.WORDS_WGSL`).
+namespace gfx
+
+/// The most boxes and letters of a frame: a subtitle of three long lines and a menu come to about 250.
+pub const WORDS_AT_MOST: u64 = 2048
+
+/// What is made once: a pipeline for a picture's format and one for the window's, and the buffers and the letters that a frame is copied into.
+@derive(Copy)
+struct Brush {
+    pipeline: bgpu.RenderPipeline
+    window: Option<bgpu.RenderPipeline>
+    group: bgpu.BindGroup
+    items: bgpu.Buffer
+    picture: bgpu.Buffer
+    atlas: bgpu.Texture
+}
+
+/// The words handed over for the next picture, and what is kept for the one after.
+struct Written {
+    items: u64 = 0
+    size: Size = Size { width: 0, height: 0 }
+    /// Whether this chip has every letter that the canvas had before this one came. A canvas tells of new letters once, and it may have told
+    /// another: when the deferred frame stops, the small path goes on with the same canvas.
+    has_letters: bool = false
+    bytes: Vec<u8> = []
+}
+
+fn Brush.new(d: bgpu.Device, window_format: Option<bgpu_types.TextureFormat>) -> Brush needs { bgpu.Gpu, std.Log } {
+    let both = bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT
+    let layout = d.create_bind_group_layout(label: "words", entries: [
+        .{ binding: 0, visibility: both, ty: buffer_of(.Storage { read_only: true }) },
+        .{ binding: 1, visibility: both, ty: buffer_of(.Uniform) },
+        .{ binding: 2, visibility: both, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } },
+    ])
+    let module = d.create_shader_module(label: "words", source: .Wgsl(text.WORDS_WGSL))
+    let pipelines = d.create_pipeline_layout(label: "words", bind_group_layouts: [.Some(layout)])
+    let items = d.create_buffer(label: "words", size: WORDS_AT_MOST * text.ITEM_BYTES, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    let picture = d.create_buffer(label: "words' picture", size: 16, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let atlas = d.create_texture(label: "letters", size: .{ width: text.ATLAS, height: text.ATLAS, depth_or_array_layers: 1 }, format: .R8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    let group = d.create_bind_group(label: "words", layout: layout, entries: [
+        .{ binding: 0, resource: items.as_entire_binding() }, .{ binding: 1, resource: picture.as_entire_binding() }, .{ binding: 2, resource: .TextureView(d.create_view(atlas)) },
+    ])
+    let window: Option<bgpu.RenderPipeline> = match window_format { .Some(format) => .Some(words_pipeline(d, module, pipelines, format)), .None => .None }
+    Brush { pipeline: words_pipeline(d, module, pipelines, SHOWN), window, group, items, picture, atlas }
+}
+
+/// `format` is sRGB: the shader's colours leave it as light, and the chip blends light.
+fn words_pipeline(d: bgpu.Device, module: bgpu.ShaderModule, layout: bgpu.PipelineLayout, format: bgpu_types.TextureFormat) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
+    d.create_render_pipeline(
+        label: "words", layout: .Some(layout),
+        vertex: .{ module: module, entry_point: "vs_words" },
+        fragment: .Some(.{ module: module, entry_point: "fs_words", targets: [.Some(.{ format: format, blend: .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING) })] }),
+    )
+}
+
+/// Takes what is on the canvas for the next picture: its items, and the letters this chip has not seen. An empty canvas writes nothing.
+fn Brush.take(b: Brush, d: bgpu.Device, mut w: Written, mut c: text.Canvas) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if c.items.len() > WORDS_AT_MOST { fail GpuError { why: "${c.items.len()} boxes and letters are over the budget of $WORDS_AT_MOST" } }
+    w.items = c.items.len()
+    if w.items == 0 { return }
+    w.size = Size { width: c.w.to_u32(), height: c.h.to_u32() }
+    c.bytes(mut w.bytes)
+    d.write_buffer(b.items, 0, w.bytes)
+    w.bytes.clear()
+    for x in [c.w, c.h, 0.0, 0.0] { w.bytes.push_u32_le(x.to_bits()) }
+    d.write_buffer(b.picture, 0, w.bytes)
+    let rows = if w.has_letters { c.atlas.changed() } else { Option.Some((0u32, text.ATLAS)) }
+    if rows is .Some(new) {
+        let (from, to) = new
+        d.write_texture(.{ texture: b.atlas, origin: .{ y: from } }, c.atlas.texels[(from * text.ATLAS).to_u64()..(to * text.ATLAS).to_u64()], .{ bytes_per_row: .Some(text.ATLAS), rows_per_image: .Some(to - from) }, .{ width: text.ATLAS, height: to - from, depth_or_array_layers: 1 })
+        c.atlas.taken()
+        w.has_letters = true
+    }
+}
+
+/// How many items go over the next picture, which is of `size`: those of one picture and no more. Words laid out for another size are refused.
+fn Written.spend(mut w: Written, size: Size) -> u64 fails { GpuError } {
+    let n = w.items
+    w.items = 0
+    if n > 0 && w.size != size { fail GpuError { why: "the words were laid out for ${w.size.width}x${w.size.height} and the picture is ${size.width}x${size.height}" } }
+    n
+}
+
+/// In the last pass, after all else in it.
+fn Brush.draw(b: Brush, mut pass: bgpu.RenderPass, pipeline: bgpu.RenderPipeline, items: u64) {
+    if items == 0 { return }
+    pass.set_pipeline(pipeline)
+    pass.set_bind_group(0, b.group)
+    pass.draw(0..6, 0..items)
+}

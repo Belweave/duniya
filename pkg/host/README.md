@@ -94,6 +94,26 @@ The pad that was used last is the one read. It is looked at once a frame: a pres
 the window, and `frame.turned` is how far the mouse went since the frame before, without end. `frame.pointer_held` says
 whether it is held: never while another window has the keyboard. It is let go when the loop ends.
 
+## Sound
+
+```blood
+provide { std.tasks.PoolTasks, host.SoundSystem, host.RingMemory, host.Speakers.IfAny(host.AHEAD, .On) } { scope {
+    let feeder = fork { host.keep_fed(mixer, done) }                   // `mixer` is a Mutex<sound.Mixer>, `done` an Atomic<bool>
+    if host.Speakers.silent() is .Some(why) { say(why) }               // no loudspeaker: the game goes on
+    // the game's loop, which changes the mixer with `mixer.with`
+    done.store(true, .Release)
+    std.tasks.Task.join_ok(move feeder)
+} }
+```
+
+| Name | What it is | Example |
+|---|---|---|
+| `Speakers` | Where sound goes: `wants()`, `play(samples)`, `state()`, `silent()`. | `Speakers.state().missed` |
+| `Speakers.IfAny(ahead, loud)` | The machine's own, or nothing if it cannot be had. `Loud` is `.On`, `.Off` (no device is opened) or `.Zeros` (it is opened and gets zeros whatever is played). | above |
+| `Speakers.System(ahead)` | The same for a program that is nothing without sound: fails with `NoSound`. | |
+| `Speakers.Kept(kept, at_once)` | For tests: keeps every sample. | |
+| `keep_fed(mixer, done)`, `feed(mixer)` | Mixes ahead of the device until told to stop; once. Have every sound made before the device is opened: a mixer that is held for long leaves a gap. | above |
+
 ## Input
 
 ```blood

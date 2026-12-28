@@ -10,7 +10,7 @@
 ///         }
 ///     }
 ///
-/// Only macOS has a device so far. On other systems `Speakers.System` fails with words, and a game goes on without sound.
+/// Only macOS has a device so far. On other systems `Speakers.System` fails with words, and a game that asked for `Speakers.IfAny` goes on without sound.
 namespace host
 
 /// Why there can be no sound.
@@ -33,6 +33,8 @@ pub service Speakers {
     /// Takes samples, left and right by turns, at 48 kHz.
     fn play(samples: [f32]);
     fn state() -> SoundState;
+    /// Why nothing that is played is heard, or `.None`.
+    fn silent() -> Option<str>;
 }
 
 /// Frames kept ready for the device: 21 ms. More is safer and later. A choice, and not yet tried in a game under load.
@@ -46,13 +48,44 @@ pub layer Speakers.System(ahead: u64): Speakers needs { SoundSystem, RingMemory 
     fn wants() -> u64 { out.wants() }
     fn play(samples: [f32]) { let _ = out.ring.fill(samples) }
     fn state() -> SoundState { SoundState { played: out.ring.count(WRITTEN, RELAXED), waiting: out.ring.waiting(), missed: out.ring.count(MISSED, RELAXED) } }
+    fn silent() -> Option<str> { .None }
 }
+
+/// How loud a program is to be.
+@derive(Copy, Eq, Show) pub enum Loud {
+    /// No device is opened.
+    Off,
+    /// The device is opened and fed as ever, and gets zeros whatever is played: for a machine that must stay silent, to see that a program under load
+    /// feeds it in time (`state().missed`).
+    Zeros,
+    On,
+}
+
+/// The machine's own sound if it can be had, and nothing if not: a game goes on without it. `silent()` says why nothing is heard.
+pub layer Speakers.IfAny(ahead: u64, loud: Loud): Speakers needs { SoundSystem, RingMemory } {
+    let out: Result<SoundOut, str> = open_if(ahead, loud)
+    defer close_if(out)
+    fn wants() -> u64 { match out { .Ok(o) => o.wants(), .Err(_) => 0 } }
+    fn play(samples: [f32]) {
+        let .Ok(o) = out else { return }
+        let zeros: [f32; 256] = [0.0; 256]
+        let _ = o.ring.fill(if loud is .On { samples } else { zeros[0..std.num.min(samples.len(), 256)] })
+    }
+    fn state() -> SoundState { match out { .Ok(o) => SoundState { played: o.ring.count(WRITTEN, RELAXED), waiting: o.ring.waiting(), missed: o.ring.count(MISSED, RELAXED) }, .Err(_) => SoundState {} } }
+    fn silent() -> Option<str> { match out { .Ok(_) => .None, .Err(why) => .Some(why.clone()) } }
+}
+fn open_if(ahead: u64, loud: Loud) -> Result<SoundOut, str> needs { SoundSystem, RingMemory } {
+    if loud is .Off { return .Err("no sound was asked for") }
+    match try { open_sound(ahead)? } { .Ok(o) => .Ok(o), .Err(e) => .Err(e.why.clone()) }
+}
+fn close_if(out: Result<SoundOut, str>) needs { SoundSystem, RingMemory } { if out is .Ok(o) { close_sound(o) } }
 
 /// What a test plays into: it keeps every sample, and wants the same number of frames each time it is asked.
 pub layer Speakers.Kept(kept: std.sync.Shared<std.sync.Mutex<Vec<f32>>>, at_once: u64): Speakers {
     fn wants() -> u64 { at_once }
     fn play(samples: [f32]) { std.sync.Shared.with_mutex(kept) { mut k => for x in samples { k.push(x) } } }
     fn state() -> SoundState { SoundState { played: std.sync.Shared.with_mutex(kept) { mut k => k.len() / 2 } } }
+    fn silent() -> Option<str> { .None }
 }
 
 /// Frames mixed while the mixer is held. The game waits for no more than this when both want it.
@@ -73,8 +106,9 @@ pub fn feed(mixer: std.sync.Mutex<sound.Mixer>) -> u64 needs { Speakers } {
     given
 }
 
-/// Feeds the device until `done` is true. For a thread of its own.
+/// Feeds the device until `done` is true, or not at all if there is none. For a thread of its own.
 pub fn keep_fed(mixer: std.sync.Mutex<sound.Mixer>, done: std.sync.Atomic<bool>) needs { Speakers, std.tasks.Tasks } {
+    if Speakers.silent() is .Some(_) { return }
     while !done.load(.Acquire) {
         let _ = feed(mixer)
         // A cancelled scope ends the sound too.

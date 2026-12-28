@@ -37,7 +37,7 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 
 | What | Shown by |
 |---|---|
-| A grey test room in a window, with keys and mouse or a gamepad, and a camera that stays out of the walls. A real gamepad and its rumble were not tried | `pkg/walk/tools/walk.sh` |
+| A grey test room in a window, with keys and mouse or a gamepad, and a camera that stays out of the walls, a prompt, and a pause menu that leaves no mark on the tape. The menu was never used by hand. A real gamepad and its rumble were not tried | `pkg/walk/tools/walk.sh` |
 | That room by the deferred frame: five lamps with shadows, a torch in the hand, shade where things touch. With no window, 5 of 3,597 frames came late over a minute on a quiet M3. It was played in the window before its last parts came: shade, soft shadows and occlusion are seen only in pictures and a film taken off screen | `pkg/walk/tools/walk.sh`; with no window, `--script FILE --shots T,T` and `--pace` |
 | Every session is a tape, and plays again tick for tick | `pkg/walk/tools/walk.sh --replay` |
 | A figure that walks by motion matching over open motion data, its feet held to the ground: a walk at a person's pace, a run, a turn right about that plants a foot, and a head that turns to what is looked at | `pkg/walk/tools/clips.sh` once, then `walk.sh` |
@@ -57,7 +57,7 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 |---|---|
 | A small renderer that draws the same scene to the same bytes, with a depth and an id for every dot | `pkg/gfx/tools/look.sh` |
 | A deferred frame: many lamps, shadowed spots, fog, a wet mirror, rain, glass, contact shade, soft shadows, occlusion, and MetalFX's upscale. 9.72 ms a frame of its 13.5 on a quiet machine, over a short run. The grey room's window uses it | `pkg/gfx/tools/frame.sh` |
-| Subtitles timed by the tick, a prompt and a pause menu, in Latin, Greek and Cyrillic letters, and a judge that finds what a player could not read. Drawn off screen on an Apple M4; no window and no game shows them yet | `blood test pkg/text`, `pkg/text/tools/look.py` |
+| Subtitles timed by the tick, a prompt and a pause menu, in Latin, Greek and Cyrillic letters, and a judge that finds what a player could not read. Both renderers draw them, and the grey room uses them. Looked at off screen on an Apple M4; nobody has yet seen them in a window | `blood test pkg/text pkg/gfx`, `pkg/walk/tools/walk.sh --script FILE --shots T,T --menu 0` |
 
 **Sound**
 
@@ -66,15 +66,16 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 | A mixer: up to 512 voices with places, 64 of them mixed, buses, ducking, rooms that ring, walls that muffle. The same samples to the bit however time is cut, and never a click or a clipped top in the tests | `blood test pkg/sound`, [its page](../pkg/sound/README.md) |
 | What is wrong with a sound, said without hearing it: loudness, peaks, clicks, clipping, silences, and a picture of it | `pkg/sound/tools/listen.sh FILE.wav` |
 | A way to a Mac's loudspeaker that never waits. It was opened with silence only | `blood test pkg/host` |
+| The grey room is heard: a step when the figure puts a foot down, by its speed and by what it stands on; a gate that groans; lamps that hum; a low room that rings; walls that muffle. All of it made in code. A tape gives the same hashes with it, and it can be judged with no device | `pkg/walk/tools/walk.sh`, `--quiet` for none; `walk.sh --listen FILE.tape` |
 
-Nobody has listened to any of it, and no game uses it yet.
+Nobody has listened to any of it. The Mac's output was opened by the room with zeros only, and missed none of them in 25 seconds of play on a busy Apple M4.
 
 `tools/check.sh` runs most of this, with the tests, and says what it left out. The window is never in it.
 
 ## What does not
 
 - **There is no playable game**, and no finished picture. The rooms are grey test boxes.
-- **No sound in a game.** The room is silent, there are no recorded sounds and no music, nothing is streamed, and no enemy hears. Sound comes out on macOS only.
+- **No recorded sound, no music, no speech.** The grey room's few sounds are stand-ins made by rule. Nothing is streamed, and no enemy hears. Sound comes out on macOS only.
 - **No story**, and no scene but the grey one: no acting, no faces, no cutscene editor. A script cannot yet do more than the game's own actions.
 - **No aiming, no cover, no other people** where you can meet them: the one hunter lives in a test.
 - **No faces, skin, hair or cloth.** The figure is one body in one set of clothes.

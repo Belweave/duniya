@@ -192,6 +192,7 @@ A stale frame does not show by itself. A caller that forgets `before` sees a sha
 | `Frames` | The service. `chip()`, `sizes()`, `add_solid(s)`, `add_image(i)`, `draw(frame)`, `present(frame, size)`, `present_and_read(frame, size)`, `enlarged_by()`, `times()`, `read(which)`. | `gfx.Frames.draw(frame)?` |
 | `Frames.Bgpu(sizes, how)` | The real layer. Every pipeline is made here and none later. | above |
 | `Frames.present(frame, size)` | Draws a frame to the window of `How.to`, `size` dots large, and waits for the display. `.Skipped` if the window took none. | `gfx.Frames.present(frame, size)? is .Presented` |
+| `Frames.write(canvas)`, `Gpu.write(canvas)` | Words over the next picture of either path, drawn or presented, and over that one only: a filled [`text.Canvas`](../text/README.md), begun at the picture's own size. They go on last, in the last pass, after the upscale. More than `WORDS_AT_MOST` (2048) boxes and letters, or a canvas of another size, are refused. With no canvas nothing is written or drawn. | `canvas.begin(2560, 1664); canvas.prompt(action); gfx.Frames.write(mut canvas)?` |
 | `Frames.TestBox(sizes)` | No chip: packs and refuses as the real one does, and draws one flat grey. | `provide { gfx.Frames.TestBox(gfx.Sizes {}) } { .. }` |
 | `FramesBelow` | What the real layer needs under it; provide it in the same `provide`. | above |
 | `Sizes` | Every size there is: `inner` 1280×832, `output` 2560×1664, `tile`, `slices`, `fog`, `shadows` 3, `shadow_dots` 1024, room for meshes and pictures, and the most of each thing in a frame. | `gfx.Sizes { shadows: 2 }` |
@@ -199,10 +200,10 @@ A stale frame does not show by itself. A caller that forgets `before` sees a sha
 | `MAPS_AT_MOST`, `LAMPS_AT_ONCE` | 8 shadow maps; 128 lamps lit in one picture, the largest first (`Packs.lamps_left_out` counts the rest). | |
 | `s.shown_at(size)` | These sizes for a window: all of its dots reckoned up to 1280 by 832 of them (`RECKONED_AT_MOST`), and from there on enlarged, three times each way at most. | `gfx.Sizes {}.shown_at(size).inner` |
 | `How` | `to`: `.OffScreen`, or a window (`host.Window.target()`). `timed`: each frame is waited for and timed. `plain`: no MetalFX and no jitter. | `gfx.How { timed: true }` |
-| `Drew` | What `draw` did: `packs`, `particles`, `metalfx`, `pipelines`. | `gfx.Frames.draw(frame)?.pipelines == 13`; one more with a window: the tone map in its format |
+| `Drew` | What `draw` did: `packs`, `particles`, `words`, `metalfx`, `pipelines`. | `gfx.Frames.draw(frame)?.pipelines == 14`; two more with a window: the tone map and the words in its format |
 | `Packs` | Counts: `things`, `seen`, `triangles`, `lamps`, `lamps_left_out`, `asked`, `held`, `redrawn`, `cast_triangles`. | `drew.packs.held` |
 | `Frames.enlarged_by()` | `metalfx`, or `plain: ` and why. | `plain: MetalFX is only on Metal` |
-| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the 11 passes and the 13 pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
+| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the 11 passes and the 14 pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
 | `Which` | What can be read back: `.Shown`, `.Motion`, `.Depth`, `.Light`. Slow: the frame is waited for. | `gfx.Frames.read(.Shown)?` |
 
 A frame over a budget, or one that names a mesh, material or picture that is not there, is refused with the number.
@@ -280,7 +281,7 @@ A home for tool programs outside engine packages would take those two away again
 
 ## Not here
 
-In neither path: textures from files, text, sound.
+In neither path: textures from files, sound.
 
 In the deferred path: a sun and its cascades, baked light and probes,
 skinned meshes, skin, hair, eyes, depth of field, open water, UI, ids of what is under a dot.

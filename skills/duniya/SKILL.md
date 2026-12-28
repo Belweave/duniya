@@ -5,7 +5,7 @@ description: Set up and drive Duniya, a game engine written in Blood that agents
 
 # Duniya
 
-A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** there is a grey test room (`gym`), no playable game, no sound. A person can walk about in another, lit room, on a Mac: `pkg/walk/tools/walk.sh` opens a window.
+A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** there is a grey test room (`gym`), which is silent, and no playable game. A person can walk about in another, lit room that is heard, on a Mac: `pkg/walk/tools/walk.sh` opens a window.
 
 ## Set up
 

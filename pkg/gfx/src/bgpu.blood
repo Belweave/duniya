@@ -34,6 +34,7 @@ struct Gear {
     /// The same, for the format of the window's frames.
     tonemap_window: Option<bgpu.RenderPipeline>
     window_format: bgpu_types.TextureFormat
+    brush: Brush
     tonemap_layout: bgpu.BindGroupLayout
     data_group: bgpu.BindGroup
     sun_group: bgpu.BindGroup
@@ -61,6 +62,7 @@ struct Kept {
     targets: Option<Targets> = .None
     /// Whether the window's frames were made so that they can be read back.
     readable: bool = false
+    words: Written = Written {}
 }
 
 /// The open chip: everything that has to be closed, and the gear made on it.
@@ -232,7 +234,7 @@ fn Gear.new(d: bgpu.Device, window_format: Option<bgpu_types.TextureFormat>) -> 
     let sun_group = d.create_bind_group(label: "sun", layout: sun_layout, entries: [.{ binding: 0, resource: .TextureView(sun_view) }, .{ binding: 1, resource: .Sampler(sun_sampler) }])
     Gear {
         points, corners, globals, instances, parts: m.parts, scene, sun, tonemap, tonemap_window
-        window_format: window_format ?? SHOWN, tonemap_layout, data_group, sun_group, sun_view,
+        window_format: window_format ?? SHOWN, brush: Brush.new(d, window_format), tonemap_layout, data_group, sun_group, sun_view,
     }
 }
 
@@ -276,8 +278,8 @@ fn Chip.draw_meshes(c: Chip, mut pass: bgpu.RenderPass, frame: Packed, with_grou
     }
 }
 
-/// Records a frame: the sun's picture, the scene into its three pictures, then light to `to` with `pipeline`.
-fn Chip.record(c: Chip, mut e: bgpu.CommandEncoder, frame: Packed, t: Targets, to: bgpu.TextureView, pipeline: bgpu.RenderPipeline) needs { bgpu.Gpu, std.Log } {
+/// Records a frame: the sun's picture, the scene into its three pictures, then light to `to`, and `words` items over it.
+fn Chip.record(c: Chip, mut e: bgpu.CommandEncoder, frame: Packed, t: Targets, to: Glass, words: u64) needs { bgpu.Gpu, std.Log } {
     let g = c.gear
     c.device.write_buffer(g.globals, 0, frame.globals)
     if !frame.instances.is_empty() { c.device.write_buffer(g.instances, 0, frame.instances) }
@@ -307,10 +309,11 @@ fn Chip.record(c: Chip, mut e: bgpu.CommandEncoder, frame: Packed, t: Targets, t
     c.draw_meshes(mut scene, frame, true)
     scene.end(mut e)
 
-    let tonemap = e.begin_render_pass(label: "tonemap", color_attachments: [.Some(.{ view: to, ops: .{ load: .Clear(none) } })])
-    tonemap.set_pipeline(pipeline)
+    let tonemap = e.begin_render_pass(label: "tonemap", color_attachments: [.Some(.{ view: to.view, ops: .{ load: .Clear(none) } })])
+    tonemap.set_pipeline(to.tonemap)
     tonemap.set_bind_group(0, t.tonemap_group)
     tonemap.draw(0..3)
+    g.brush.draw(mut tonemap, to.words, words)
     tonemap.end(mut e)
 }
 
@@ -335,9 +338,10 @@ fn read_texture(d: bgpu.Device, texture: bgpu.Texture, size: Size) -> Vec<u8> ne
 }
 
 fn Chip.draw(c: Chip, mut kept: Kept, frame: Packed) -> Drawn needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let words = kept.words.spend(frame.size)?
     let t = c.targets(mut kept, frame.size)
     let e = c.device.create_command_encoder()
-    c.record(mut e, frame, t, t.shown_view, c.gear.tonemap)
+    c.record(mut e, frame, t, Glass { view: t.shown_view, tonemap: c.gear.tonemap, words: c.gear.brush.pipeline }, words)
     let _ = c.device.submit([e.finish()])
     wrong(c.device, "drawing")?
     let colour = read_texture(c.device, t.shown, frame.size)?
@@ -354,7 +358,8 @@ fn Chip.present(c: Chip, mut kept: Kept, frame: Packed, read: bool) -> Option<Ve
 }
 
 fn Chip.present_on(c: Chip, surface: bgpu.Surface, mut kept: Kept, frame: Packed, read: bool) -> Option<Vec<u8>> needs { bgpu.Gpu, std.Log } fails { GpuError } {
-    let .Some(pipeline) = c.gear.tonemap_window else { fail GpuError { why: "this Gpu has no pipeline for the window" } }
+    let words = kept.words.spend(frame.size)?
+    let (.Some(tonemap), .Some(over)) = (c.gear.tonemap_window, c.gear.brush.window) else { fail GpuError { why: "this Gpu has no pipeline for the window" } }
     let fits = match surface.get_configuration() { .Some(now) => now.width == frame.size.width && now.height == frame.size.height, .None => false }
     if !fits || (read && !kept.readable) {
         // Once a frame has been read the window's frames stay readable: making them anew every time would flicker.
@@ -368,7 +373,7 @@ fn Chip.present_on(c: Chip, surface: bgpu.Surface, mut kept: Kept, frame: Packed
     } }
     let t = c.targets(mut kept, frame.size)
     let e = c.device.create_command_encoder()
-    c.record(mut e, frame, t, c.device.create_view(shot.texture(), .{ format: .Some(c.gear.window_format) }), pipeline)
+    c.record(mut e, frame, t, Glass { view: c.device.create_view(shot.texture(), .{ format: .Some(c.gear.window_format) }), tonemap, words: over }, words)
     let _ = c.device.submit([e.finish()])
     let seen: Result<Vec<u8>, GpuError> = if read { try { read_texture(c.device, shot.texture(), frame.size)? } } else { .Ok([]) }
     shot.present(surface, c.device)
@@ -409,6 +414,7 @@ pub layer Gpu.Bgpu(target: Target): Gpu needs { bgpu.Gpu, std.Log } fails { GpuE
     let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
 
     fn chip() -> str { open.name.clone() }
+    fn write(mut words: text.Canvas) fails { GpuError } { std.sync.Shared.with_mutex<Kept, ()>(kept, { (mut k: Kept) -> () => open.gear.brush.take(open.device, mut k.words, mut words)? }) }
     fn draw(frame: Packed) -> Drawn fails { GpuError } {
         std.sync.Shared.with_mutex<Kept, Drawn>(kept, { (mut k: Kept) -> Drawn => open.draw(mut k, frame)? })
     }

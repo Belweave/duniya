@@ -6,7 +6,8 @@ image), `camera`, `anim` (the figure) and `gfx`. The room, the figure, its clips
 
 ```sh
 pkg/walk/tools/clips.sh                         # once: makes the figure's clips from open motion data (about 30 MB fetched if it is not here)
-pkg/walk/tools/walk.sh                          # builds, OPENS A WINDOW and plays; Escape ends it. No sound
+pkg/walk/tools/walk.sh                          # builds, OPENS A WINDOW and plays; Escape opens the menu, which can end it. --quiet: no sound
+pkg/walk/tools/walk.sh --listen FILE.tape       # what a tape sounds like, with no device: a WAV, a picture and what is wrong with it
 pkg/walk/tools/walk.sh --replay --shots 300     # plays your last session again with no window, holds every tick, draws tick 300
 pkg/walk/tools/try.sh                           # all that can be shown with no window: tours, tapes, an edit while it runs
 pkg/walk/tools/scene.sh                         # the grey scene with no window: both hand-overs, skips, hashes; --plants for its faults
@@ -26,7 +27,9 @@ blood test pkg/walk                             # and python3 pkg/walk/tools/pla
 | The torch, on and off | a click of the right stick | F |
 | The figure or the bare capsule | the upper button (Y, triangle) | C |
 | Let the mouse go, take it again | | Tab |
-| End | | Escape, or close the window |
+| The pause menu | the menu button | Escape |
+| In it: up, down, take, go back | the cross or the left stick, the lower button, the right button | arrows or W S, Enter or Space, Escape |
+| End | *Leave* in the menu | the same, or close the window |
 
 **Change how it walks while it runs.** Edit a number at the top of `game/src/game.blood` and save. The terminal says when the new
 code runs, or why it was not taken; the old code goes on until then, and you stay where you are. `src/` is the host: a change there
@@ -71,6 +74,42 @@ How smooth the hand-overs are is measured from what is shown (`src/handover.bloo
 the step before it. The bound was written down first; `scene.sh` holds it from five starts, standing, walking and running, with the
 sticks held over both. A session recorded before the room had its gate answers "another room" and is not played.
 
+## The words
+
+TEST BOX (`src/words.blood`, packages `text` and `gfx`). Before the shut gate a prompt says how it opens; while the scene has the picture another says for
+five seconds how it is skipped, and one line stands on the scene's own ticks. A prompt names the button of the device that was used last. The program does not
+know who made a pad, so it says `B / Circle`. What is to be read is worked out from the `Run` after each tick and nothing that decides the world reads it, so
+a replay shows it on the same ticks.
+
+**The menu stops the room.** While it is open no tick is made, the look does not turn and nothing goes on the tape: a session with a pause in it plays again as
+one without. Whatever button was down when the menu closed is heard by the room only after it has been let go, or Enter would end the scene behind the menu.
+
+```sh
+pkg/walk/tools/walk.sh --script pkg/walk/tapes/scene/walk.pad --name words --from 1.6,8.4,-1.5708 --shots 200 --size 2560x1664 --device keys   # and --menu 0
+```
+
+## What is heard
+
+TEST BOX, and **nobody has listened to it**: every sound is a stand-in made in code (`src/made.blood`), from a seed, and what is said of them here is numbers.
+
+| Sound | When |
+|---|---|
+| A step | The figure puts a foot down (`anim.Figure.down`) that was up for five ticks or more. The faster the walker goes the louder: 0.42 at a walk, 1.25 at a run. Four kinds of ground, four sounds of each: stone; wood, on a crate; metal, on the moving floor; water, in the pool. The capsule has no feet and makes none |
+| A landing | The world says that the walker came down faster than 1.5 m/s |
+| The gate | It moves: louder and higher the faster it goes |
+| A hum | At each lamp, always |
+
+`src/heard.blood` looks at the `Run` after each tick and changes a `sound.Mixer`; it is given the run to read and cannot write to it, so a tape has the same hashes heard or not.
+The ears are on the walker's head and turned as the camera is; while a scene has the picture they go with it. A ray from them to each sound finds a wall between. The low room and
+the closet ring, the hall has no roof and hardly does. A pause fades all of it out in a quarter of a second and holds it. What the player skips of a scene is not heard.
+
+The loudspeaker is fed by a thread of its own. Without one, or if it does not open, the terminal says so once and the room is silent. `sound=zeros` opens it and gives it zeros
+whatever is played, and says at the end how many frames came too late: `out/walk .. live=FILE.pad sound=zeros` tries all of it on a machine that must not make a noise.
+
+`walk.sh --listen` gives `out/N.wav`, `out/N.wav.png` (the wave, and below it which pitches when) and `out/N.listen.json`, a receipt as [chapter 11](../../docs/design/11-agent-interface.md)
+has it: loudness, true peak, clicks, clipped tops, silences, and every sound that began with its tick, its place and how loud it was at the ears. One that is under -60 dB is named as
+not heard. **Not here:** crates that fall or are pushed make no sound, nor does the moving floor.
+
 ## The figure
 
 The world has a capsule: it has the place, the speed, the facing and the ground, and it is all that the game reads and all that is
@@ -105,7 +144,7 @@ tick of it, and the app of `app/` does not.
 3. Everything is drawn between the last two ticks. The camera asks the real physics how far a ball gets. `Hand.frame_lit` answers a
    frame for the deferred path and `Hand.frame` a scene for the small one; the ticks and the camera are the same.
 
-The walker is therefore seen up to a tick late, and the look is not. Neither the camera nor the picture's rate reaches the world.
+The walker is therefore seen up to a tick late, and the look is not. Neither the camera nor the picture's rate reaches the world, nor do the words and the sounds.
 
 ## What is written
 
@@ -124,5 +163,5 @@ A tour (`tapes/*.pad`) is what a pad does, as text: see `host.PadScript`.
 ## Grants
 
 `Scheduler`: `phys`. `Fs`: the tape, the log, the pictures, the game's sources. `Process`: the compiler, and the rehearsal, which is
-this program again. `Clock`: the pace of a run by hand; a script and a tape read it only to say how long a build took. `Stdio`: what
+this program again. `Scheduler` also: the thread that feeds the loudspeaker. `Clock`: the pace of a run by hand; a script and a tape read it only to say how long a build took. `Stdio`: what
 it says. `Env`: `gfx` finding its chip. `src/run.blood`, `level.blood`, `hands.blood` and `draw.blood`, `lit.blood` and `lamps.blood` need none of them.

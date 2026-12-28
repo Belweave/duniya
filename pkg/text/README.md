@@ -1,8 +1,8 @@
 # text
 
 Words on the picture: a **subtitle**, a **prompt** and a **pause menu**, laid out as a list of plain items that a painter draws,
-and a **judge** that finds what a player could not read. No window, chip, clock or file (`caps: []`). `gfx` does not draw them yet;
-[what it has to call](#what-gfx-has-to-call) is below. Much of it is from Bones: [COPIED.md](COPIED.md).
+and a **judge** that finds what a player could not read. No window, chip, clock or file (`caps: []`). `gfx` draws them
+over a picture ([how](#how-gfx-draws-them)), and the [grey room](../walk/README.md) is the first to use them. Much of it is from Bones: [COPIED.md](COPIED.md).
 
 ```sh
 tools/turn.py blood test pkg/text                                 # the tests; three of them draw on the chip, off screen
@@ -51,18 +51,19 @@ shorter side is under 504 dots. `Brief`: from `check_lines`. A game puts its own
 
 It cannot say whether words are well chosen, stand in the way of what matters, or are pleasant to read.
 
-## What gfx has to call
+## How gfx draws them
 
-`Brush` in [`src/chip_tests.blood`](src/chip_tests.blood) is all the bgpu there is: sixty lines to copy into `gfx`.
+```blood
+canvas.begin(size.width, size.height)                             // the size of the picture that is shown, not the inner one
+canvas.prompt(action)
+gfx.Frames.write(mut canvas)?                                      // or gfx.Gpu.write: over the next picture, and that one only
+```
 
-1. `package.blood`: `Dep { name: "text", allow_ffi: true }` (the grant is for this package's tests; see its `package.blood`).
-2. Once: `let brush = Brush.new(device, format)`, with the format of the last pass's target. It must be **sRGB** (`Rgba8UnormSrgb`
-   off screen, the window's own sRGB format in a window): colours leave the shader as light. It is one more pipeline for `PIPELINES`.
-3. Each frame the caller fills the canvas at the **output's** size, not the inner one: `canvas.begin(output.width, output.height)`.
-4. Before the last pass begins: `let n = brush.fill(device, mut canvas, mut bytes)`. It writes the items, the picture's size and
-   the atlas rows that are new. `bytes` is one `Vec<u8>` that is kept.
-5. In the last pass (`Studio.record_shown`), after the tone map's `draw(0..3)` and before `end`: `brush.draw(mut show, n)`. One draw,
-   premultiplied blend, no depth. A second pass is not needed and would load the whole picture again.
+`Brush` in [`gfx`'s `words.blood`](../gfx/src/words.blood) copies the items, the picture's size and the rows of the atlas that are new, and makes one draw at the
+end of the last pass: premultiplied blend, no depth, on an **sRGB** target, for colours leave the shader as light. A painter that is new to a canvas needs the
+whole atlas once, for `changed()` tells of each letter once and may have told another painter. The `Brush` in
+[`src/chip_tests.blood`](src/chip_tests.blood) is the same for this package's own tests, which cannot name `gfx`. Who depends on `text` writes
+`Dep { name: "text", allow_ffi: true }`: the grant is for those tests.
 
 The chip's picture is held to the software painter's: no byte further than 3, and at most one in 100,000 further than 1.
 

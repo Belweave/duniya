@@ -58,6 +58,11 @@ F_TIMES = "a timed frame says what each part that ran took, and says of a part t
 F_DISCARD = "no shader throws a dot away: it would cost the chip its early depth test"
 F_BEHIND = "what stands in a cone is dark behind it and nowhere else, and its shadow goes with it"
 F_GRAZED = "a surface that a lamp only grazes throws no shadow on itself"
+W_FRAME = "the deferred frame has the words over it as the painter without a chip lays them, for one picture, and also from a canvas that another chip drew"
+W_SMALL = "the small renderer has the same words over its picture, and its depth and its ids know nothing of them"
+W_WINDOW = "a window is given the words too, byte for byte as a picture off screen is, by both paths"
+W_REFUSED = "words laid out for another size, and more of them than there is room for, are refused with the numbers"
+W_WARM = "words that were on the frame before ask for no memory of ours"
 F_TEN = "a shadow comes over ten frames"
 F_REACH = "with no map a cone's light ends at the first wall along its axis"
 F_FOG = "fog takes of the light what its density and the way's length say, and gives what it throws on"
@@ -81,6 +86,30 @@ F_LAYOUT = "every number of a frame lies where the shader's own structs say it d
 
 # (what the fault is, file, text to find, text to put, "test", "run" or "frame.sh", what must catch it, words its failure must hold)
 PLANTS = [
+    ("words: they are drawn before the picture and not after it", "frames_bgpu.blood",
+     "    show.draw(0..3)\n    s.works.brush.draw(mut show, to.words, words)\n", "    s.works.brush.draw(mut show, to.words, words)\n    show.set_pipeline(to.tonemap)\n    show.set_bind_group(0, s.works.globals_group)\n    show.set_bind_group(1, t.shown_group)\n    show.draw(0..3)\n",
+     "test", W_FRAME, "the furthest byte is"),
+    ("words: a second chip is sent only the letters that are new to the canvas", "words.blood",
+     "if w.has_letters { c.atlas.changed() } else { Option.Some((0u32, text.ATLAS)) }", "c.atlas.changed()",
+     "test", W_FRAME, "the furthest byte is"),
+    ("words: letters that come later are not sent", "words.blood",
+     "if w.has_letters { c.atlas.changed() } else", "if w.has_letters { Option<(u32, u32)>.None } else",
+     "test", W_FRAME, "new letters: the furthest byte is"),
+    ("words: they stay for the pictures after", "words.blood",
+     "    let n = w.items\n    w.items = 0\n", "    let n = w.items\n",
+     "test", W_FRAME, "assert Frames.draw(f)?.words == 0"),
+    ("words: they are blended as if their colours were not yet weighed", "words.blood",
+     "BlendState.PREMULTIPLIED_ALPHA_BLENDING", "BlendState.ALPHA_BLENDING",
+     "test", W_SMALL, "the furthest byte is"),
+    ("words: the small renderer forgets them in a window", "bgpu.blood",
+     "tonemap, words: over }, words)", "tonemap, words: over }, 0)",
+     "test", W_WINDOW, "assert bytes_apart(bytes, render(test_scene(0.6), sizes.output)?.colour) == 0"),
+    ("words: those of another size are stretched over the picture", "words.blood",
+     "if n > 0 && w.size != size {", "if false {",
+     "test", W_REFUSED, "assert odd is .Err(e)"),
+    ("words: all are laid out anew each time", "words.blood",
+     "    if w.items == 0 { return }\n", "    if w.items == 0 { return }\n    for _ in 0u32..99 { let made: Vec<u8> = Vec.filled(8, 0u8); let _ = made.len() }\n",
+     "test", W_WARM, "heap_budget_exceeded"),
     ("the light left out of the shader", "shaders.blood",
      "let light = globals.ambient.rgb + globals.sun_colour.rgb * (facing * sunlit(in.world, n));", "let light = vec3<f32>(facing * sunlit(in.world, n)) * 0.0;",
      "test", SCENE, "assert check(p.colour) == .Ok"),
@@ -323,7 +352,7 @@ PLANTS = [
      "frame.sh", "upscale", "this system has no MetalFX.framework"),
     ("frame: a pipeline is made while the proof's frames are drawn", "frames_bgpu.blood",
      "    s.fill(g.pack)\n", "    s.fill(g.pack)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
-     "frame.sh", "steady", "14"),
+     "frame.sh", "steady", "15"),
     ("frame: the fog has four times the cells", "proof.blood",
      "} else { gfx.Sizes { images: 4 } }", "} else { gfx.Sizes { images: 4, fog: [256, 168, 100] } }",
      "frame.sh times", "time of fog", "of 0.9 ms"),
@@ -390,7 +419,7 @@ PLANTS = [
 
 # The tests that draw on the chip: of the small path, of the deferred one, of the window, and of the shade. One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 18 + 1 + 5
+ON_CHIP = 11 + 18 + 1 + 5 + 5
 
 
 def run(args):

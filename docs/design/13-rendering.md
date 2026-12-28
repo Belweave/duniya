@@ -440,12 +440,13 @@ gives one fixed grid of points through a whole clip, which this format needs.
 
 ### Words that change while the game runs (D-161)
 
-*Built in `pkg/text`; `gfx` does not draw them yet. Its [README](../../pkg/text/README.md) says what to call.*
+*Built: [`pkg/text`](../../pkg/text/README.md) lays them out, `gfx` draws them in both its paths (`Frames.write`, `Gpu.write`), and the grey room has a prompt, a line and a menu.*
 
 - **Plain items.** A subtitle, a prompt and the pause menu become a list of boxes and letters, 48 bytes each, and one picture of
   2048 by 2048 bytes that holds how far each dot of a letter is from its edge. No chip is needed to make or to test them. A
   frame whose words have not changed asks for no memory.
-- **Where.** Last in the frame's last pass, at the output's size, so the upscale never sees a letter. One pipeline, one draw.
+- **Where.** Last in the frame's last pass, at the output's size, so the upscale never sees a letter. One pipeline, one draw, and no pass of its own. The small renderer has
+  the same words, for a machine that cannot draw the deferred frame needs its menu too. A picture for which nothing was written costs nothing.
 - **Light, not bytes.** That pass writes to an sRGB target, so the chip blends light. A dark plate then covers less than its number
   suggests: over white, one of 0.82 leaves pure white words a contrast of 4.5 to 1, the least that is asked for. The plates are at 0.9.
 - **The judge** (`check_screen`) takes the picture behind the words to be anything from black to white and asks for 4.5 to 1. It also
