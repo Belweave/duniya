@@ -124,3 +124,28 @@ and in `after`:
     g.footing.minds()
     if g.footing.fell(6.0) { g.footing.puts_back(LEVEL, mut g.say) }
 ```
+
+## Somebody has the camera in the hand
+
+The same over the shoulder, and somebody walks behind them with it: it breathes, takes a step for each of theirs, leans into a stop. It is only seen: aim, the torch, `kit.is_seen` and the way of the
+stick know nothing of it. `by` may be any `kit.Support`, `sway` says how much of each part there is, and `part` how much now: more for one who runs or is hurt, none for one who aims.
+
+```blood
+fn view(g: State) -> kit.View needs { api.World } {
+    kit.View { boom: 2.6, shoulder: 0.5, wide: 55.0, steady: g.steady, held: .Some(kit.Held { by: .Shoulder, sway: kit.Sway { steps: 0.8 } }) }
+}
+```
+
+**Some players get sick of it.** `steady` is theirs: 0 is all of it, 1 none, here and in every shot of a scene. A field of `State`, a key in `KEYS`, and at the end of `moves` what it does:
+
+```blood
+    steady: f32 = 0.0,
+```
+
+```blood
+    kit.key("H", .Other),
+```
+
+```blood
+    if kit.pressed(g.me, .Other) { g.steady = if g.steady < 1.0 { 1.0 } else { 0.0 } }
+```

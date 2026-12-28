@@ -31,6 +31,7 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `brought.blood` | Models of files: those of a game's own level (`kit.model`), read once with the level and kept beside it (`Said.models`), and those that a program brings (`Room.bring`) |
 | `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
 | `seen.blood`, `covers.blood`, `shaded.blood` | A game's own skies, surfaces and shaders: from its functions or its files to what the frame reads, once, before the place is made |
+| `shots.blood`, `held.blood`, `reader.blood` | A camera that somebody holds ([`pkg/grip`](../grip/README.md)): the shots of a scene, worked out once; whoever follows somebody and the hand on the view, a tick at a time; and what is wrong with a move, in words |
 | `lens.blood`, `sun.blood`, `mirrors.blood`, `swarms.blood` | In a picture: what the lens is held on, where the sun stands, which two mirrors matter most, and an effect's particles |
 | `roofs.blood` | Which pieces and brought models of a level keep rain and snow off: what is still, larger than a beam and over one's head |
 | `mood.blood` | The look of a light between what it is and what it turns into, and its smoke, rain and glare |

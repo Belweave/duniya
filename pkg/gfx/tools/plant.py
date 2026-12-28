@@ -127,7 +127,7 @@ L_PICTURE = "a particle of a picture shows it upright and as large as it says, o
 PLANTS = [
     ("a drum's lower end is seen from inside", "mesh.blood", "else { [a, a + 1, first + across] }", "else { [a, first + across, a + 1] }", "test", WINDING, "assert turn.dot(na.add(nb).add(nc)) > 0.0"),
     ("words: they are drawn before the picture and not after it", "frames_bgpu.blood",
-     "    show.draw(0..3)\n    s.works.brush.draw(mut show, to.words, words)\n", "    s.works.brush.draw(mut show, to.words, words)\n    show.set_pipeline(to.tonemap)\n    show.set_bind_group(0, s.works.globals_group)\n    show.set_bind_group(1, t.shown_groups[turn])\n    show.draw(0..3)\n",
+     "    show.draw(0..3)\n    s.works.brush.draw(mut show, to.words, words)\n", "    s.works.brush.draw(mut show, to.words, words)\n    show.set_pipeline(to.tonemap)\n    show.set_bind_group(0, s.works.globals_group)\n    show.set_bind_group(1, from)\n    show.draw(0..3)\n",
      "test", W_FRAME, "the furthest byte is"),
     ("words: a second chip is sent only the letters that are new to the canvas", "words.blood",
      "if w.has_letters { c.atlas.changed() } else { Option.Some((0u32, text.ATLAS)) }", "c.atlas.changed()",
@@ -407,7 +407,7 @@ PLANTS = [
      "frame.sh", "upscale", "this system has no MetalFX.framework"),
     ("frame: a pipeline is made while the proof's frames are drawn", "frames_bgpu.blood",
      "    s.fill(g.pack, g.stock()?)\n", "    s.fill(g.pack, g.stock()?)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
-     "frame.sh", "steady", "after each setting: 23"),
+     "frame.sh", "steady", "after each setting: 37"),
     ("frame: the fog has four times the cells", "proof.blood",
      "} else { gfx.Sizes { images: 4 } }", "} else { gfx.Sizes { images: 4, fog: [256, 168, 100] } }",
      "frame.sh times", "time of fog", "of 0.9 ms"),
@@ -636,9 +636,9 @@ PLANTS = [
      "test", F_COSTS, "nobody took"),
 ]
 
-# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures and of brought surfaces. One door leads all of them to it
+# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures, of brought surfaces, and fifteen of the looks (sky, sun, lens, streaks, mirrors, skin, shaders). One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4
+ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 15
 
 
 def run(args):

@@ -214,6 +214,8 @@ scene in `pkg/walk` plays, takes over and gives back. It is a package of its own
 - **Skipping is time that nobody sees.** The button marks a wish; the ticks that are left are made at once and not shown, until the figure is given
   back; then the picture is the player's own. That is the one cut, and it was asked for. The world after it is that of whoever watches, hash for
   hash, because the same ticks made it. A second list of "what the scene leaves behind" would be a second truth, and it would drift.
+- **A shot with a body to it is more of the same** (D-175): the state says which shot has the picture and for how many ticks, and the host works out where its camera
+  is ([`pkg/stage`](../../pkg/stage/README.md), `shots.blood`). The camera's place is in no hash, for nothing is decided by it.
 - **A script that ends or is stopped gives back what it took**, so no fault in a scene can keep the controls.
 
 What it costs: the ticks of a skip fall into one picture. 569 of them took 82 to 132 ms on a MacBook Air M3 and 611 to 755 ms on a Core i7 laptop

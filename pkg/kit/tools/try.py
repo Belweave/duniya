@@ -102,6 +102,12 @@ def as_its_page_says(g, quick):
     words = g.result("words").get("words", [])
     hold("the kit's words are told, and one of them with its fields", len(words) > 80 and "flicker: f32" in (g.result("words Lamp").get("words") or [{}])[0].get("written", ""), len(words))
     g.do("words no-such-thing", want="no_word")
+    # Every file of the kit is told of, and so is every word that a page of the new folder sends its reader to.
+    left_out = sorted({f.name for f in (ROOT / "pkg/kit/src").glob("*.blood") if not f.name.endswith("_tests.blood")} - {w["file"] for w in words})
+    hold("no file of the kit is left out of its words", not left_out, left_out)
+    sent = sorted({w for page in g.at.glob("*.md") for w in re.findall(r"duniya words ([A-Za-z]+)", page.read_text())})
+    lost = [w for w in sent if run(["./duniya", "words", w, "--json"], g.at).returncode != 0]
+    hold("every word that a page names is there to be asked for", len(sent) > 4 and not lost, lost or sent)
     if not hold("the page has its ten pieces of code", len(code) == 10, len(code)): return
     all_of, lamps = into("let all: Vec<kit.Piece> = [\n"), into("    lamps: [\n")
     for file, change in [("level.blood", all_of(code[0])), ("level.blood", lambda old: old.replace("    kit.Level {\n", code[1] + "    kit.Level {\n", 1)), ("light.blood", lamps(code[2])), ("level.blood", all_of(code[3])), ("game.blood", field(code[4])), ("game.blood", end_of("happens", code[5])),

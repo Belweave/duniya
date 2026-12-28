@@ -21,6 +21,7 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `dress.blood` | things of several pieces, for `kit.add(mut all, ..)`: `sign`, `window`, `lantern`, `awning`, `post`; and `tube` |
 | `light.blood` | `Light`, `Lamp`, `Look` (air, rain, grade, glare), `Change` (what of it another value has when the game says so) |
 | `effects.blood` | `effect`, `Swarm`, `Shine`, `Haze`: particles of a game's own, for the light's `effects`; and `smoke`, `steam`, `fire`, `puff`, `sparks`, `dust`, `fireflies`, `mist`, which are such values and no more |
+| `shot.blood` | A camera that somebody holds: `kit.shot(..)` for a scene, `kit.Held` for a view |
 | `sky.blood`, `sun.blood`, `lens.blood` | `skies` and `indoors`; the look's `sun` and `sun_maps`; `focus`: `holds_on`, `holds_at`, `holds_ahead` |
 | `own.blood`, `noise.blood` | `Own`: skies and paints by the game's functions, handed over by `makes`; `Dot`; `value`, `gradient`, `simplex`, `cells`, `layered`, `ridged_n`, `warped`, those with `_n` with no seam |
 | `shaders.blood` | `surface_shader`, `last_look`: WGSL of the game's own, `Piece.shaded`, `Light.everything` |

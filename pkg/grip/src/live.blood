@@ -1,0 +1,344 @@
+/// Duniya's own, not BloodGrip's: the same body for a move that is known only as far as it has gone. `performed` (hand.blood) is given a whole
+/// move and answers a whole one. A `Grip` is given one reading after another and keeps in a `Body` what the next one needs.
+///
+/// What it answers is `performed`'s to the last bit, two readings late: how hard a camera is pushed is known from the readings on both sides
+/// (live_tests.blood holds it to that). One support differs: a racing drone leans into a turn because its pilot sees it coming, and here nobody does.
+namespace bloodgrip
+
+/// Every recording a support plays, unpacked once.
+priv struct Reel { pub still: Tape, pub slow: Tape, pub walk: Tape, pub run: Tape, pub even: Tape, pub ride: Option<Tape> }
+
+/// Nothing at all, for four seconds: what stands in an app for a recording that its game does not ask for (`pkg/ship/tools/ship.py`).
+priv fn blank_tape() -> Tape { Tape { seconds: 4.0, feet: [0.0, 1.0, 2.0, 3.0, 4.0], readings: Vec.filled(160, Six {}) } }
+
+priv fn reel_of(s: Support) -> Reel {
+    let ride: Option<Tape> = match give_of(s).ride { .Smooth => .None, .Street => .Some(street_tape()), .Air => .Some(hover_tape()) }
+    if !s.is_carried() { return Reel { still: blank_tape(), slow: blank_tape(), walk: blank_tape(), run: blank_tape(), even: blank_tape(), ride: move ride } }
+    let still = standing_tape()
+    let walk = walking_tape()
+    let slow = calmed(still, 0.7)
+    let even = calmed(walk, 2.0 * walk.seconds / steps_in(walk).to_f64())
+    Reel { still: move still, slow: move slow, walk: move walk, run: running_tape(), even: move even, ride: move ride }
+}
+
+/// Who holds it, with all that does not change while they do.
+pub struct Grip {
+    pub support: Support
+    pub operator: Operator
+    /// Seconds from one reading to the next.
+    pub dt: f64
+    priv reel: Reel
+    priv luck: Luck
+    priv give: Give
+    priv weight: Weight
+    priv arm: Weight
+}
+
+/// What the body keeps from one reading to the next: plain numbers of a fixed size, so it can be kept, put back and gone on from.
+@derive(Copy)
+pub struct Body {
+    /// The reading's number, and the time of the first.
+    pub count: u64 = 0
+    pub start_s: f64 = 0.0
+    priv x0: Six = Six {}, priv x1: Six = Six {}, priv x2: Six = Six {}
+    priv v0: Six = Six {}, priv v1: Six = Six {}, priv v2: Six = Six {}
+    /// The last four answers, the newest last.
+    priv out: [Six; 4] = [Six {}; 4]
+    priv speed: f64 = 0.0, priv pace: f64 = 0.0, priv winded: f64 = 0.0, priv feet: f64 = 0.0
+    priv quick: f64 = 0.0, priv brake: f64 = 0.0, priv gait: f64 = 0.0
+    priv knows_pan: f64 = 0.0, priv knows_tilt: f64 = 0.0, priv fast: f64 = 0.0
+    priv bank_a: f64 = 0.0, priv bank_b: f64 = 0.0
+    priv steps: Sprung = Sprung {}, priv lean: Sprung = Sprung {}
+}
+
+/// Where in its round a slow wave begins, as `Luck.phase` has it.
+priv fn phase_in(l: Luck, i: u64) -> f64 { -PI + TAU * l.units[i] }
+
+/// A mass on a spring between two readings.
+@derive(Copy)
+priv struct Sprung { pub force: Six = Six {}, pub v: Six = Six {}, pub x: Six = Six {} }
+
+/// One step of `spring`.
+priv fn Sprung.pulled(mut s: Sprung, first: bool, force: Six, dt: f64, hz: f64, damping: f64) -> Six {
+    if !first {
+        let omega = TAU * hz
+        let n = std.f64.max(1.0, std.f64.ceil(omega * dt / 0.12)).to_u64()
+        let h = dt / n.to_f64()
+        for k in 0..n {
+            let u = (k.to_f64() + 0.5) / n.to_f64()
+            for c in 0..6 {
+                let target = s.force.v[c] + (force.v[c] - s.force.v[c]) * u
+                s.v.v[c] += h * (omega * omega * (target - s.x.v[c]) - 2.0 * damping * omega * s.v.v[c])
+                s.x.v[c] += h * s.v.v[c]
+            }
+        }
+    }
+    s.force = force
+    s.x
+}
+
+/// One step of `lowpass`.
+priv fn eased_to(mut was: f64, first: bool, x: f64, dt: f64, seconds: f64) -> f64 {
+    was = if first { x } else { was + (1.0 - std.f64.exp(-dt / seconds)) * (x - was) }
+    was
+}
+
+/// A support with its recordings unpacked. That takes a moment: do it before pictures are drawn. `dt` is the time between two readings.
+pub fn Grip.of(support: Support, operator: Operator, dt: f64) -> Grip fails { Error } {
+    check_operator(support, operator)?
+    if !(dt >= 0.001 && dt <= 0.05) { fail refuse("Give a grip 20 to 1000 readings a second.") }
+    let usual = usual_kg(support)
+    let weight = Weight.of(operator.kg ?? usual, usual, reach_of(support))
+    let arm: Weight = if floats(support) || operator.manner is .Rough { Weight { short: true, ..weight } } else {
+        Weight { swing: CARRY_SWING * std.f64.pow(weight.swing, 0.75), ring: CARRY_RING * weight.ring, short: true, ..weight }
+    }
+    Grip { support, operator: operator.clone(), dt, reel: reel_of(support), luck: Luck.new(operator.seed, 160), give: give_of(support), weight, arm }
+}
+
+/// Where the body is given the camera without a hand on it: `Pose.focus_m` and `.mm` do not count.
+priv fn six_of(p: Pose) -> Six { Six { v: [p.eye.x, -p.eye.z, p.eye.y, p.pan_deg, p.tilt_deg, p.roll_deg] } }
+
+/// A body that takes the camera at `pose`, which has been going at `speed`, in metres a second, for a while. `start_s` is what the clock says then:
+/// the same moment has the same breath, however often it is begun.
+pub fn Grip.takes(g: Grip, start_s: f64, pose: Pose, speed: Vec3) -> Body {
+    let lead: u64 = 120
+    let b = Body { start_s: start_s - lead.to_f64() * g.dt }
+    for i in 0..=lead { b.goes(g, Pose { eye: pose.eye.sub(speed.scale((lead - i).to_f64() * g.dt)), ..pose }) }
+    b
+}
+
+/// The camera was put elsewhere at once, and has not been thrown there: what it was given is moved along to `pose`.
+pub fn Body.put(mut b: Body, pose: Pose) {
+    let to = six_of(pose)
+    for k in 0..6 {
+        let by = to.v[k] - b.x2.v[k]
+        b.x0.v[k] += by
+        b.x1.v[k] += by
+        b.x2.v[k] = to.v[k]
+    }
+}
+
+/// The next reading of the move.
+pub fn Body.goes(mut b: Body, g: Grip, pose: Pose) {
+    let n = b.count
+    b.count += 1
+    b.x0 = b.x1
+    b.x1 = b.x2
+    b.x2 = six_of(pose)
+    if n == 0 { b.x1 = b.x2; return }
+    // The speed at the reading before this one, by those on both sides of it.
+    b.v0 = b.v1
+    b.v1 = b.v2
+    let k = 1.0 / (g.dt * (if n == 1 { 1.0 } else { 2.0 }))
+    for c in 0..6 { b.v2.v[c] = (b.x2.v[c] - (if n == 1 { b.x1.v[c] } else { b.x0.v[c] })) * k }
+    if n == 1 { b.v1 = b.v2; return }
+    let j = 1.0 / (g.dt * (if n == 2 { 1.0 } else { 2.0 }))
+    let acc = Six {}
+    for c in 0..6 { acc.v[c] = (b.v2.v[c] - (if n == 2 { b.v1.v[c] } else { b.v0.v[c] })) * j }
+    let i = n - 2
+    // At the third reading the first is answered for: there `x1` is the second, and `x0` the first, as at every other.
+    b.answer(g, i, b.x0, b.v1, acc)
+}
+
+/// What the body does at reading `i`, from where the camera was then, how fast it went and how it was pushed.
+priv fn Body.answer(mut b: Body, g: Grip, i: u64, base: Six, vel: Six, acc: Six) {
+    for k in 0..3 { b.out[k] = b.out[k + 1] }
+    b.out[3] = Six {}
+    let o: view Operator = g.operator
+    if g.support is .Lock | .Virtual { return }
+    let first = i == 0
+    let dt = g.dt
+    let t = b.start_s + i.to_f64() * dt
+    let c = std.f64.cos(base.v[3] * RAD)
+    let s = std.f64.sin(base.v[3] * RAD)
+    let (breath, steps, response, tremor) = (Six {}, Six {}, Six {}, Six {})
+    let level = floats(g.support)
+    let hip = g.support is .Hip
+    let loose = o.manner is .Rough
+    if g.support.is_carried() {
+        let hand = Weight { short: true, ..g.weight }
+        let (q, calm, fast) = b.carried(g, first, t, vel, c, s, hand, if level || loose { LOOSE } else { STEADY })
+        steps = q
+        breath = calm
+        tremor = fast
+        if level {
+            steps = b.steps.pulled(first, steps, dt, 2.2 * g.weight.ring, 0.8)
+            let f = if g.support is .Gimbal { GIMBAL } else { STEADICAM }
+            for k in 0..6 {
+                steps.v[k] *= f.steps[k]
+                breath.v[k] *= if k > 2 { f.breath } else { 0.55 }
+                tremor.v[k] *= if k > 2 { 0.12 } else { 0.30 }
+            }
+            response = b.mounted(g, first, t, vel, acc, c, s).0
+        } else {
+            steps = b.steps.pulled(first, steps, dt, (if loose { 2.0 } else { 1.0 }) * FIRM_HZ * g.weight.ring, 0.8)
+            response = if loose { b.recoils(g, first, vel, acc, c, s, hip) } else { b.leans(g, first, vel, acc, c, s, hip) }
+            // As `catching`: the feet land harder while the body brakes.
+            let was = b.quick
+            let now = eased_to(mut b.quick, first, std.f64.hypot(vel.v[0], vel.v[1]), dt, 0.12)
+            let brake = eased_to(mut b.brake, first, if first { 0.0 } else { std.f64.max(0.0, was - now) / dt }, dt, 0.15)
+            let caught = 1.0 + 0.6 * std.f64.tanh(brake / 1.8)
+            for k in 0..6 { steps.v[k] *= (if k > 2 { caught } else { 1.0 }) * (if hip { 1.2 } else { 1.0 }) }
+        }
+        let drift = b.wanders(g, first, t, vel, c, s)
+        let sway = if g.support is .Gimbal { GIMBAL.sway } else { STEADICAM.sway }
+        for k in 0..6 { breath.v[k] += drift.v[k] * (if !level { 1.0 } else if k > 2 { sway } else { 0.7 }) }
+    } else {
+        let (pull, shake) = b.mounted(g, first, t, vel, acc, c, s)
+        response = pull
+        tremor = shake
+    }
+    for k in 0..6 { b.out[3].v[k] = o.shake * (o.breath * breath.v[k] + o.steps * steps.v[k] + o.response * response.v[k] + o.tremor * tremor.v[k]) }
+}
+
+/// One reading of `carried`: the steps, the breath and the tremor.
+priv fn Body.carried(mut b: Body, g: Grip, first: bool, t0: f64, vel: Six, c: f64, s: f64, weight: Weight, grasp: Grasp) -> (Six, Six, Six) {
+    let dt = g.dt
+    let luck: view Luck = g.luck
+    let speed = eased_to(mut b.speed, first, std.f64.hypot(vel.v[0], vel.v[1]), dt, 0.098)
+    let v = eased_to(mut b.pace, first, speed, dt, 0.40)
+    let winded = eased_to(mut b.winded, first, std.f64.clamp(speed / 3.5, 0.0, 1.0), dt, 4.0)
+    let still: view Tape = g.reel.still
+    let slow: view Tape = g.reel.slow
+    let walk: view Tape = g.reel.walk
+    let run: view Tape = g.reel.run
+    let side: f64 = if luck.units[18] < 0.5 { 1.0 } else { -1.0 }
+    let other: f64 = if luck.units[19] < 0.5 { 1.0 } else { -1.0 }
+    let ran = 2.0 * std.f64.floor(0.5 * luck.entry * steps_in(run).to_f64())
+    let u = std.f64.clamp((v - 1.75) / 0.7, 0.0, 1.0)
+    let running = u * u * (3.0 - 2.0 * u)
+    // As `trodden`: footfalls by the ground that is covered.
+    if first { b.feet = 2.0 * std.f64.floor(0.5 * luck.entry * steps_in(walk).to_f64()) + luck.units[22] }
+    b.feet += dt * cadence_of(speed, g.operator.step_m, weight) * (if running < 0.5 { haste(walk, b.feet) } else { haste(run, b.feet + ran) })
+    let walked = b.feet
+    let going = std.f64.tanh(v / 0.9)
+    let off = std.f64.clamp(v / 0.5, 0.0, 1.0)
+    let under_way = off * off * (3.0 - 2.0 * off)
+    let p = footfall(walk, walked)
+    let r = footfall(run, walked + ran)
+    let even = footfall(g.reel.even, walked)
+    p.v[4] = even.v[4] + grasp.nod * (p.v[4] - even.v[4])
+    p.v[2] = even.v[2] + grasp.bob * (p.v[2] - even.v[2])
+    let turn_walk = under_way * std.f64.pow(v / WALKED_AT, 0.35)
+    let bob_walk = under_way * std.f64.pow(v / WALKED_AT, 0.9)
+    let turn_run = under_way * std.f64.sqrt(std.f64.min(v, 7.0) / RAN_AT)
+    let full = 1.0 / std.f64.hypot(running, 1.0 - running)
+    let turn_a = [grasp.walk.x, grasp.walk.y, grasp.walk.z]
+    let turn_b = [grasp.run.x, grasp.run.y, grasp.run.z]
+    let q = Six {}
+    for k in 0..6 {
+        let much_a = if k < 3 { bob_walk } else { turn_walk * turn_a[k - 3] * weight.knock }
+        let much_b = if k < 3 { under_way } else { turn_run * turn_b[k - 3] * weight.knock }
+        q.v[k] = (if k < 3 { 1.0 } else { full }) * ((1.0 - running) * much_a * p.v[k] + running * much_b * r.v[k])
+    }
+    let t = t0 + luck.entry * still.seconds
+    let all = moment(still, t)
+    let calm = moment(slow, t)
+    let fast = Six {}
+    for k in 0..6 {
+        fast.v[k] = grasp.still * (1.0 + winded) * (all.v[k] - calm.v[k]) * weight.tremor * (1.0 - 0.8 * going)
+        calm.v[k] *= grasp.still * (1.0 + winded)
+    }
+    (faced(mirrored(q, side), c, s), faced(mirrored(calm, other), c, s), faced(mirrored(fast, other), c, s))
+}
+
+/// One reading of `leaning`.
+priv fn Body.leans(mut b: Body, g: Grip, first: bool, v: Six, a: Six, c: f64, s: f64, hip: bool) -> Six {
+    let forward = a.v[1] * c + a.v[0] * s
+    let side = a.v[0] * c - a.v[1] * s
+    let out = b.lean.pulled(first, Six { v: [
+        -0.004 * std.f64.tanh(a.v[0] / 2.5), -0.005 * std.f64.tanh(a.v[1] / 2.5), -0.003 * std.f64.tanh(a.v[2] / 2.5)
+        -0.14 * std.f64.tanh(v.v[3] / 50.0) - 0.053 * std.f64.tanh(a.v[3] / 180.0)
+        -0.085 * std.f64.tanh(forward / 3.0) - 0.072 * std.f64.tanh(v.v[4] / 29.0)
+        -0.092 * std.f64.tanh(side / 3.0) - 0.050 * std.f64.tanh(v.v[3] / 40.0)
+    ] }, g.dt, (if hip { 1.64 } else { 1.77 }) * g.arm.ring, 0.76)
+    for k in 0..6 { out.v[k] *= g.arm.swing }
+    out
+}
+
+/// One reading of `recoiling`.
+priv fn Body.recoils(mut b: Body, g: Grip, first: bool, v: Six, a: Six, c: f64, s: f64, hip: bool) -> Six {
+    let right = a.v[0] * c - a.v[1] * s
+    let forward = a.v[1] * c + a.v[0] * s
+    let out = b.lean.pulled(first, Six { v: [
+        -0.004 * a.v[0], -0.005 * a.v[1], -0.003 * a.v[2]
+        -0.012 * v.v[3] - 0.0014 * a.v[3]
+        -0.012 * v.v[4] - 0.11 * forward
+        -0.20 * right - 0.008 * v.v[3]
+    ] }, g.dt, (if hip { 1.85 } else { 2.25 }) * g.arm.ring, if hip { 0.62 } else { 0.71 })
+    for k in 0..6 { out.v[k] *= g.arm.swing }
+    out
+}
+
+/// One reading of `wandering`.
+priv fn Body.wanders(mut b: Body, g: Grip, first: bool, t: f64, vel: Six, c: f64, s: f64) -> Six {
+    let gait = eased_to(mut b.gait, first, std.f64.tanh(std.f64.hypot(vel.v[0], vel.v[1]) / 1.26), g.dt, 0.35)
+    let size: [f64; 6] = [0.034, 0.060, 0.010, 0.34, 0.24, 0.14]
+    let rates: [f64; 3] = [0.11, 0.19, 0.34]
+    let q = Six {}
+    for k in 0..6 {
+        for j in 0..3 {
+            let hz = rates[j] * (0.85 + 0.3 * g.luck.units[100 + 3 * k + j])
+            q.v[k] += size[k] * 0.6 * std.f64.sin(TAU * hz * t + phase_in(g.luck, 120 + 3 * k + j)) * (0.2 + 0.8 * gait)
+        }
+    }
+    faced(q, c, s)
+}
+
+/// Seconds over which a racing drone takes up a turn that nobody told its pilot of.
+priv const TAKEN_UP_S: f64 = 0.35
+
+/// One reading of `mounted`: the give, and what shakes it.
+priv fn Body.mounted(mut b: Body, g: Grip, first: bool, t: f64, vel: Six, acc: Six, c: f64, s: f64) -> (Six, Six) {
+    let give: view Give = g.give
+    let dt = g.dt
+    let luck: view Luck = g.luck
+    let knows_pan = eased_to(mut b.knows_pan, first, vel.v[3], dt, 1.2)
+    let knows_tilt = eased_to(mut b.knows_tilt, first, vel.v[4], dt, 1.2)
+    let speed = eased_to(mut b.fast, first, std.f64.sqrt(vel.v[0] * vel.v[0] + vel.v[1] * vel.v[1] + vel.v[2] * vel.v[2]), dt, 0.12)
+    let side_of: f64 = if luck.units[18] < 0.5 { 1.0 } else { -1.0 }
+    let a = acc.v
+    let v = vel.v
+    let forward = soft(a[1] * c + a[0] * s, 14.0)
+    let side = soft(a[0] * c - a[1] * s, 14.0)
+    let pull = faced(Six { v: [
+        -give.flex.x * side, -give.flex.y * forward, -give.flex.z * soft(a[2], 14.0)
+        -give.drag * soft(a[3], 700.0) / 100.0 - give.behind_s * soft(v[3] - knows_pan, 60.0)
+        give.nod * forward - give.drag * soft(a[4], 700.0) / 100.0 - give.behind_s * soft(v[4] - knows_tilt, 60.0)
+        -give.lean * side
+    ] }, c, s)
+    let shake = Six {}
+    let rates: [f64; 5] = [0.29, 0.47, 0.74, 1.0, 1.46]
+    for k in 0..6 {
+        let size = if k < 3 { give.rumble_m * (if k == 2 { 1.0 } else { 0.45 }) } else { give.rumble_deg }
+        for j in 0..5 {
+            let hz = give.rumble_hz * rates[j] * (0.93 + 0.14 * luck.units[20 + 5 * k + j])
+            shake.v[k] += size * 0.42 * std.f64.sin(TAU * hz * t + phase_in(luck, 60 + 5 * k + j))
+        }
+        shake.v[k] *= (give.idle + (1.0 - give.idle) * std.f64.tanh(1.3 * speed / give.full_speed)) * std.f64.min(g.weight.tremor, 1.5)
+    }
+    if g.reel.ride is .Some(tape) {
+        let (far, turned) = if give.ride is .Street { road_at(speed) } else { (1.0f64, 1.0f64) }
+        let q = faced(mirrored(moment(tape, t + luck.entry * tape.seconds), side_of), c, s)
+        for k in 0..6 { shake.v[k] += (if k < 3 { far } else { turned }) * std.f64.min(g.weight.tremor, 1.5) * q.v[k] }
+    }
+    let response = b.lean.pulled(first, pull, dt, give.hz * g.weight.ring, give.damping)
+    for k in 0..6 { response.v[k] *= g.weight.swing }
+    if give.banks {
+        let once = eased_to(mut b.bank_a, first, a[0] * c - a[1] * s, dt, 0.5 * TAKEN_UP_S)
+        let bank = eased_to(mut b.bank_b, first, once, dt, 0.5 * TAKEN_UP_S)
+        response.v[5] += std.f64.atan(bank / 9.81) / RAD
+    }
+    (response, shake)
+}
+
+/// How far the body has the camera off its place: metres in the world's axes, and degrees.
+@derive(Copy)
+pub struct Off { pub eye: Vec3 = Vec3 {}, pub pan_deg: f64 = 0.0, pub tilt_deg: f64 = 0.0, pub roll_deg: f64 = 0.0 }
+
+/// The answer `u` of the way from the reading before the last to the last, 0 to 1. It runs three readings behind, so that the curve through them is
+/// smooth however many pictures are taken of it: a twentieth of a second at 60 a second.
+pub fn Body.off(b: Body, u: f64) -> Off {
+    let q = read(b.out, 1, std.f64.clamp(u, 0.0, 1.0))
+    Off { eye: eye_of(q), pan_deg: q.v[3], tilt_deg: q.v[4], roll_deg: q.v[5] }
+}

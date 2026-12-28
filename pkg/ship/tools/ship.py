@@ -81,6 +81,46 @@ def copy_sources(a, b):
                 to.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(Path(at) / f, to)
 
 
+# ---- whose hands are in it ----------------------------------------------------------------
+
+# A camera that is carried moves as real ones did, by recordings that are other people's (`pkg/grip`). A game has those that it asks for and no others, and their credits go with it.
+RECORDINGS = {"hands": (("standing", "walking", "running"), r"kit\.Held\b|\.(Shoulder|Hip|Stabilizer|Gimbal)\b"), "street": (("street",), r"\.Vehicle\b"), "hover": (("hover",), r"\.Drone\b")}
+GRIP = ROOT / "pkg/grip"
+
+
+def held_by(half):
+    """Which recordings the game's half can ask for. Nobody has a camera held who does not say so by one of these words."""
+    text = bare("\n".join(f.read_text() for f in sorted(Path(half).rglob("*.blood")))) if half else ""
+    if not re.search(r"\bkit\.(shot|Shot|Held)\b", text): return []
+    return [name for name, (_, word) in RECORDINGS.items() if re.search(word, text)]
+
+
+def tapes():
+    """Where each recording lies in BloodGrip's sources, and how its first row reads: that is in a program if it is."""
+    found = {}
+    for f in sorted((GRIP / "src").glob("*.blood")):
+        for m in re.finditer(r"^priv fn (\w+)_tape\(\) -> Tape \{\n(.*?)^\}", f.read_text(), re.M | re.S): found[m.group(1)] = (f.name, m.group(0), re.search(r'"([^"]{60,})"', m.group(2)).group(1))
+    return found
+
+
+def leave_out(ws, half):
+    """Takes every recording that the game has no use for out of the sources it is built of."""
+    kept = {t for name in held_by(half) for t in RECORDINGS[name][0]}
+    for tape, (file, text, _) in tapes().items():
+        f = ws / "pkg/grip/src" / file
+        if tape in kept or not f.exists(): continue
+        f.write_text(f.read_text().replace(text, f"priv fn {tape}_tape() -> Tape {{ blank_tape() }}"))
+
+
+def uncredited(program, notices):
+    """What is wrong when a program has a recording in it and its notices do not say whose it is."""
+    bad = []
+    for name, (all_of_it, _) in RECORDINGS.items():
+        there = [t for t in all_of_it if tapes()[t][2].encode() in program]
+        if there and (GRIP / f"credits/{name}.txt").read_text().strip() not in notices: bad.append(f"credits: the program has the recording {', '.join(there)} in it, and the notices do not say whose it is")
+    return bad
+
+
 def beside(app):
     """The engine packages the game half uses besides `api`: what the package.blood beside its sources lists, in the order of their names."""
     if app["half"] is None: return []
@@ -96,6 +136,8 @@ def assemble(app, half, half_id):
     used = closure([n for n in needs(app["program"] / "package.blood") if n != "game"] + (["api"] if half else []) + beside(app))
     for n, folder in used.items(): copy_sources(folder, ws / folder.relative_to(ROOT))
     copy_sources(app["program"], ws / "app")
+    leave_out(ws, half)
+    app["held_by"] = held_by(half)
     # A program with no game in it, a scene to look at, has no half and nothing that asks for its id.
     if half: put_half(app, half, half_id, ws)
     members = "".join(f'        "{p}",\n' for p in [*(str(f.relative_to(ROOT)) for f in used.values()), *(["half"] if half else []), "app"])
@@ -220,6 +262,7 @@ def notices(app, used):
     if not (blood / "LICENSE").exists(): raise Refused(f"Blood's licence is not at {blood}")
     for f in sorted(blood.iterdir()):
         if NOTICE.match(f.name): add(f"Blood {toolchain()}, its runtime and library: {f.name}", f)
+    for name in app.get("held_by", []): add(f"BloodGrip's recordings: {name}.txt", GRIP / f"credits/{name}.txt")
     for p in app["packs"]:
         if not p.get("credits"): raise Refused(f"the pack {p['file']} names no credits: say where it is from and its terms")
         for c in p["credits"]: add(f"{Path(p['file']).name}: {Path(c).name}", app["folder"] / c)
@@ -251,6 +294,7 @@ def faults(app):
     data = (app / program).read_bytes()
     for word, what in MAKING.items():
         if word in data: bad.append(f"making: the program has {what} in it ({word.decode()!r})")
+    bad += uncredited(data, (app / "Contents/Resources/Notices.txt").read_text() if (app / "Contents/Resources/Notices.txt").is_file() else "")
     if (kind := run("lipo", "-archs", app / program).stdout.strip()) != "arm64": bad.append(f"program: it is for {kind!r} and not arm64")
     libraries = [l.split(" (")[0].strip() for l in run("otool", "-L", app / program).stdout.splitlines()[1:]]
     for l in libraries:
@@ -380,7 +424,7 @@ def make(manifest, out, half=None, models=None):
     new.rename(final); shutil.rmtree(new.parent)
     print(f"shipped {final}\n  half={the_id}")
     for what, n in parts(final, program, [in_bundle(p) for p in app["packs"]]): print(f"  {n:>10,} bytes  {what}")
-    print(f"  packages: {' '.join(used)}\n  held: files paths making libraries program signature; seconds={time.time() - began:.0f}")
+    print(f"  packages: {' '.join(used)}\n  held: files paths making credits libraries program signature; seconds={time.time() - began:.0f}")
     return 0
 
 
@@ -395,7 +439,7 @@ def main(a):
     if len(a) == 2 and a[0] == "--check":
         bad = faults(a[1])
         for b in bad: print(f"NOT HELD {b}")
-        if not bad: print("held: files paths making libraries program signature")
+        if not bad: print("held: files paths making credits libraries program signature")
         return 1 if bad else 0
     out, half, models = ROOT / "out", None, None
     while len(a) > 2 and a[-2] in ("--out", "--half", "--models"):

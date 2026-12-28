@@ -12,7 +12,7 @@
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
 #   tools/check.sh --only NAME  one step by its short name (clock, check, tests, bits, program,
-#                               lint, one, world, driven, picture, stranger, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
+#                               lint, one, world, driven, picture, stranger, held, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
@@ -214,6 +214,13 @@ stranger() {
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
 }
 
+# A scene's camera that somebody holds, in a new game and from the outside (pkg/grip, D-175): watched, skipped, gone back into, swapped in
+# its middle, played again from its tape. Planted fault: what was carried is not kept for a host that goes back (`Run.keep_carried`).
+held() {
+    out=$(python3 -B pkg/grip/tools/try.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E '^ +NO' | head -20; echo "$out" | tail -3; return 1 ;; esac
+}
+
 # Hot swap end to end (D-126, pkg/live): the stand-in host and the game image are built, and
 # fourteen cases are held: a constant, a field, a column, a trap, a snapshot of both halves.
 # Planted fault: `--plant wrong-tick` given to the script.
@@ -252,7 +259,7 @@ step clock   "the world has no hidden clock"           no_hidden_clock
 step check   "types and ownership"                     blood check pkg examples tools/motion
 step tests   "tests, by their counts"                  tests
 if [ "$level" = quick ]; then
-    left_out "bits program lint one world driven picture stranger swap play sense" "--quick"
+    left_out "bits program lint one world driven picture stranger held swap play sense" "--quick"
     echo "QUICK: $(tools/host.sh), $(blood --version). This is not the gate."
     exit 0
 fi
@@ -274,6 +281,7 @@ step world   "the same world through the program"      same_world
 step driven  "the program, driven and handled roughly" driven
 step picture "a picture off screen, and the same in the dark" picture
 step stranger "a game of one's own, as a stranger makes it" stranger
+step held    "a camera that somebody holds"         held
 step swap    "hot swap, end to end"                    swap
 step play    "the game image on the real world"        play
 step sense   "what an agent sees, by numbers"           sense

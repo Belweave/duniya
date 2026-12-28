@@ -68,6 +68,7 @@ def in_bundle(app):
         ("no licence notices", "files", lambda a: (a / "Contents/Resources/Notices.txt").unlink(), True),
         ("a program that can run a compiler", "making", word(b"--emit"), True),
         ("a program with an MCP server in it", "making", word(b"tools/list"), True),
+        ("a recording of somebody's hands, and nobody says whose", "credits", word(ship.tapes()["walking"][2].encode()), True),
         ("a program that keeps a project's daemon", "making", word(b".duniya/"), True),
         ("a library that is not the system's", "libraries", library, True),
         ("a bundle changed after it was signed", "signature", put(pack, b"x"), False),

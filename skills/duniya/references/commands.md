@@ -23,6 +23,8 @@ The stick is the game's own: `forward` is up on it, and where that leads is said
 
 **The edges.** `duniya roam` sends somebody everywhere in a game's level by real hands, for half a minute or so, and says where they fell out, got stuck, or got in and never out. Each comes with a tape: `duniya tape-run out/roam/fall-1.tape --session look-1`, then `look` there. `--places` says how far it goes, `--no-jumps` leaves jumps out.
 
+**The camera of a scene.** `duniya shots` reads every shot and glide of the scenes that the game's `door.blood` names (`kit.scenes`): the second, the reason, and what mends it. `FAULT` is what the thing that holds the camera could not do, or a wall that it goes through, by its name; `LOOK` is possible and may look wrong, or somebody has left the picture. Step until the scene is over first; what has not run is held against the level as it stands. `duniya shots NAME` reads one, `--who guard` looks for somebody beside those the shot says itself.
+
 **What the kit has.** `duniya words` lists it, `duniya words lantern` says one with its fields. The words are read from the engine's own sources.
 
 **A page.** `duniya page`, in a game's folder, makes `out/` + the game's name + ` page`: files for any web server, from any path. The answer has the size, the

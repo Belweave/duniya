@@ -1,4 +1,4 @@
-# {{NAME}}: people, water, a scene, sounds of its own, lamps that move, clothes, a lift, minds of your own
+# {{NAME}}: people, water, a scene, sounds of its own, lamps that move, clothes, a lift, minds of your own, a camera that somebody holds
 
 Each piece can be put in as it stands, in this order, on top of the new game as it came. A test of the engine does so and plays it. `AGENTS.md` has the round
 (change, `swap`, `step`, `look`) and the first six things.
@@ -304,3 +304,47 @@ And in `after`, in place of the line with `hunts`. He does what he did, until yo
 ```blood
     let guard = hunt(mut g.folk, LEVEL, "guard", GUARD, mut g.hunting)
 ```
+
+## A camera that somebody holds
+
+An act of a scene may be a **shot** in place of `looks`: a move with marks, and somebody or something that carries it. It has weight: a shoulder breathes and takes a step for each step of the
+ground, a crane bounces as it lands. Nothing of that is there unless you ask, and no hash knows where a camera is. In `game.blood`, in place of `const OPENING`, whole:
+
+```blood
+/// Down from the roofs on the arm of a crane, which stands in the corner. It moves already when the picture is there.
+const DOWN: kit.Shot = kit.shot("down", .Crane).about(kit.at(6.0, 1.0, -7.0)).shows("player")
+    .mark(0.0 - 0.6, kit.at(2.2, 3.9, -7.0), kit.at(-2.0, 1.0, -1.0)).mark(4.2, kit.at(1.0, 2.1, -6.6), kit.at(-2.3, 1.2, -4.1))
+/// Somebody walks behind them, to their right.
+const BEHIND: kit.Shot = kit.shot("behind", .Shoulder).trails("player", kit.Behind { right: 0.6, back: 2.4 }).wide(50.0)
+const OPENING: kit.Scene = kit.Scene { name: "opening", acts: [
+    kit.after(0.0).films(DOWN, 0.0)
+    kit.after(0.5).tells("They lock up at ten.", 3.0)
+    kit.after(3.6).films(BEHIND, 1.4)
+    kit.after(4.4).walks(kit.at(-2.0, 0.0, 1.6), 10.0, 1.4)
+    kit.after(8.0).gives(1.8)
+] }
+```
+
+In `door.blood`, into `table`, every scene that has a shot, for the engine works the moves out before anybody plays:
+
+```blood
+    kit.scenes(mut t, [OPENING])
+```
+
+`films(SHOT, 1.4)` comes over from what the player sees, or from the picture before, in so many seconds; 0 cuts. The shot runs until the next `films`, `looks` or `gives`, and its seconds begin with 0
+there: a first mark before 0 and a last one after the end are gone through at speed.
+
+| In a shot | What it does |
+|---|---|
+| `kit.shot("name", .Shoulder)` | who holds it: `.Shoulder`, `.Hip`, `.Stabilizer`, `.Gimbal`, `.Head` (turns on the spot), `.Slider`, `.Dolly`, `.Pedestal`, `.Jib`, `.Crane`, `.Vehicle`, `.Drone`, `.Fpv`, `.Lock`, `.Nobody` |
+| `.mark(2.0, eye, at)`, `.stands(..)`, `.looks(..)`, `.rests(5.0)` | where it is and what it looks at then; one of the two alone; stay until then |
+| `.pans(from, to, at)`, `.whips(from, to, at)` | the head turns to a place, at ease or as fast as it can |
+| `.passes(3.0, .Crane)` | another takes it from their hands, with no cut |
+| `.wide(40.0)`, `.lens(.Classic, 32.0)`, `.stop(2.8)`, `.pulls(from, to, at)`, `.zooms(from, to, 20.0)`, `.rolls(2.0, 5.0)` | how wide; a real lens; that not all is sharp, and what is; closer; the horizon leans |
+| `.trails("player", kit.Behind {})`, `.follows("porter", kit.at(3.0, 0.4, 0.0), 1.4)` | goes with somebody, all through the shot: round behind them, or always from one side. It has no marks then |
+| `.about(place)`, `.sways(kit.Sway { all: 0.5 })`, `.shows("guard")` | where an arm stands; how much of a body there is; who is to be seen |
+
+**You cannot see a jerk in a picture, so let it be read:** `./duniya step 620`, then `./duniya shots`. It says of every shot and glide the second, the reason and what mends it: `FAULT`, what holds the
+camera could not do that, or it goes through a wall, which it names; `LOOK`, it is possible and may look wrong, or somebody has left the picture. A scene that has not run is held against the level as it stands.
+
+The steps, the breath and the street are recordings of real cameras by other people. An app or a page of a game that has them carries their credits by itself, and one that has none has no recording in it.

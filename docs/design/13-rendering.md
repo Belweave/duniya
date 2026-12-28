@@ -551,34 +551,34 @@ pictures of the lens, the mirrors and the far light's maps are made on the chip 
 **What it costs.** Apple M4, macOS 27.2, 1920x1200 from 1280x800, December 2026, by `tools/quiet.sh run pkg/looks/tools/looks.sh cost`: milliseconds of the chip, the middle of 36 frames with the part and of 36 without it, by turns. Two runs
 of the last lines were up to 1.0 apart; what lies between them is said as from and to.
 
-| Part | Adds | The frame with it | Without |
-|---|---|---|---|
-| Lens, one thing sharp | 2.4 | 10.8 | 8.4 |
-| Streaks: the camera turns / only things move | 2.2 / 1.3 | 9.3 / 8.9 | 7.2 / 7.6 |
-| Sky, seen, lighting and mirrored: at dusk / by day | 1.0 / 0.3 | 8.8 / 5.2 | 7.8 / 4.8 |
-| One sky half turned into another; or its colour in the fog as well | 1.1 | 8.8 | 7.7 |
-| Sun: three maps / one | 1.5 / 1.3 | 6.7 / 6.5 | 5.2 |
-| Moon through a cloth; sun in haze | 0.5; 0.8 | 4.8; 5.6 | 4.3; 4.9 |
-| Planar mirror: a pool / a glass on a wall | 0.3 / 0.2 | 9.6 / 7.8 | 9.3 / 7.6 |
-| Skin, a face that fills the picture | 0.5 | 6.1 | 5.6 |
-| A surface function on one wall | 0.2 | 9.0 | 8.8 |
-| A last look: ink / coarse dots | 0.3 / 0.5 | 9.1 / 9.2 | 8.8 |
-| **All of it in one picture** | **6.8 to 7.0** | **15.3** | 8.3 to 8.5 |
+| Part | Adds | The frame with it | Without | Adds on an Apple M3 |
+|---|---|---|---|---|
+| Lens, one thing sharp | 2.4 | 10.8 | 8.4 | 2.2 |
+| Streaks: the camera turns / only things move | 2.2 / 1.3 | 9.3 / 8.9 | 7.2 / 7.6 | 2.5 / 1.4 |
+| Sky, seen, lighting and mirrored: at dusk / by day | 1.0 / 0.3 | 8.8 / 5.2 | 7.8 / 4.8 | 1.3 / 0.4 |
+| One sky half turned into another; or its colour in the fog as well | 1.1 | 8.8 | 7.7 | 1.3 |
+| Sun: three maps / one | 1.5 / 1.3 | 6.7 / 6.5 | 5.2 | 1.8 / 1.6 |
+| Moon through a cloth; sun in haze | 0.5; 0.8 | 4.8; 5.6 | 4.3; 4.9 | 0.6; 0.9 |
+| Planar mirror: a pool / a glass on a wall | 0.3 / 0.2 | 9.6 / 7.8 | 9.3 / 7.6 | 0.3 / 0.2 |
+| Skin, a face that fills the picture | 0.5 | 6.1 | 5.6 | 0.6 |
+| A surface function on one wall | 0.2 | 9.0 | 8.8 | 0.3 |
+| A last look: ink / coarse dots | 0.3 / 0.5 | 9.1 / 9.2 | 8.8 | 0.5 / 0.6 |
+| **All of it in one picture** | **6.8 to 7.0** | **15.3** | 8.3 to 8.5 | **8.3**: 17.5 with, 9.3 without |
 
-| Quality | All of it: the middle, and the 99th of 100 | The same place with none of it |
-|---|---|---|
-| 3 | 15.9 to 16.3, 16.7 | 8.3 to 8.6, 9.1 |
-| 2 | 12.9 to 13.9, 15.1 to 16.7 | 7.2 to 7.6, 8.0 to 8.9 |
-| 1 | 8.1 to 8.9, 8.3 to 9.1 | 5.1 to 5.7, 5.3 to 5.9 |
-| 0 | 4.0 to 4.4, 4.2 to 4.6 | 3.4 to 3.5, 3.5 to 6.5 |
+| Quality | All of it: the middle, and the 99th of 100 | The same place with none of it | On an Apple M3: all of it; none of it |
+|---|---|---|---|
+| 3 | 15.9 to 16.3, 16.7 | 8.3 to 8.6, 9.1 | 17.6, 18.6; 9.2, 9.8 |
+| 2 | 12.9 to 13.9, 15.1 to 16.7 | 7.2 to 7.6, 8.0 to 8.9 | 14.6, 15.4; 8.0, 8.6 |
+| 1 | 8.1 to 8.9, 8.3 to 9.1 | 5.1 to 5.7, 5.3 to 5.9 | 9.3, 9.9; 5.8, 6.3 |
+| 0 | 4.0 to 4.4, 4.2 to 4.6 | 3.4 to 3.5, 3.5 to 6.5 | 4.4, 5.0; 3.7, 3.9 |
 
 The 99ths at quality 3 are of the second run alone: in the first something else was on the machine, and they were 18.4 and 17.0.
 
 A mirror's cost is that of what stands behind it: this court has few triangles, and a street in a glass will take more. What asks for none of it is as quick as before: the ramen stall 8.68 and 8.73 where the program before had 8.77 twice, the proof
 place 9.06 and 9.13 where it had 9.09 and 9.28.
 
-**What is to stand together.** Not all of it at full quality: on an Apple M4 that is over 13.5 ms and on an Apple M3 further over. The stall's 99th frame is 10.3 ms on the M3 and 9.0 here, so take these numbers a seventh higher there (a guess: **none of it is
-measured on an M3**). Beside a frame of ten milliseconds that leaves about three: a sky with a sun of one map and skin; or a lens with a mirror and a surface of one's own; streaks only for a moment. A place that is plainer than the
+**What is to stand together.** Not all of it at full quality: that is 15.3 ms on an Apple M4 and 17.5 on an Apple M3, where 13.5 are to be had. The M3's column is one run of the same command on a MacBook Air on mains power, 28 December 2026, begun at a load of 3.9; what a part adds there is a seventh to a quarter
+more than on an Apple M4; the lens takes a little less. Beside a frame of ten milliseconds that leaves about three: a sky with a sun of one map and skin; or a lens with a mirror and a surface of one's own; streaks only for a moment. A place that is plainer than the
 stall has room for more. At quality 1 all of it fits.
 
 **On a page** all of it is there: the test yard's tape came to the hash of the Mac in Chrome 159 with no window, and its last picture was 0.6 of 255 apart in the mean. At 1920x1200 one frame followed the other in 16.7 ms, 17.6 for the 99th of 100, and in 8.1 with no rate to keep (Apple M4, December 2026, on a quiet machine). Two things differ. The upscale is our own, as

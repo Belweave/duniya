@@ -325,13 +325,13 @@ followed one is drawn thinner instead of being hidden.
 
 ### Shake (D-140)
 
-*Not built.*
+*Not built, but for a camera that somebody holds.*
 
 - **The simulation raises `Shake` events** on a tick, with a kind, a strength and a place: a
   script's action, a shot, an impact over a threshold. They are in the snapshot.
 - **Presentation makes the motion.** The last stage of the camera stack adds an offset and a roll
-  from seeded noise, scaled by distance to the place, dying away over frames. Handheld sway is the
-  same stage at a low steady level set per rig.
+  from seeded noise, scaled by distance to the place, dying away over frames. Handheld sway is not
+  noise: it is built, of recordings and of the walker's own steps (D-175, [`pkg/grip`](../../pkg/grip/README.md)).
 - It never feeds back. The aim point, and what the on-screen service reports, come from the
   unshaken camera. Motion vectors take the shaken one.
 - Recoil is a shake event and a kick on the aim. The kick is simulation: it moves the next shot.

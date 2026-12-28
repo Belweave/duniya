@@ -1,0 +1,380 @@
+/// The reader of a game's shots: what is wrong with a move, in words. Nobody who works by commands sees a jerk, and a still shows none.
+///
+/// BloodGrip says of a move whether what holds it could make it, where it is abrupt and what mends that. What only we know is added: which piece of the level the camera goes
+/// through or nearly touches, moving pieces and people where they are at that second, and when who should be seen leaves the picture or is behind something.
+///
+/// A scene that has run is read as it ran: whoever has the ticks (`daemon`) goes over them once more and calls `Reader.tick` after each. One that has not run is read against the
+/// level as it stands now, and that is said; and of one who follows somebody nothing can be said before.
+namespace stage
+
+/// Nearer than this is nearly touched, and nearer than that it goes through: a camera has some size, and what is nearer than 0.1 m is not drawn.
+const NEARLY: f32 = 0.2
+const THROUGH: f32 = 0.03
+/// Shorter than so many ticks nobody sees that somebody is gone, or that they are back.
+const BLINK: u64 = 6
+
+/// One tick of a picture.
+struct Reading { second: f32, pose: camera.Pose, whole: bool, focus: f32
+    /// The scene has all of the picture, though one shot may still come over another.
+    all: bool = true
+    /// Where whoever follows somebody has the camera, less what their body does to it.
+    bare: Option<bloodgrip.Pose> = .None
+    /// What is near the eye, by its place in `names`, and how near.
+    near: Option<(u64, f32)> = .None
+    /// Of each who should be seen: 0 seen, 1 out of the picture, 2 and on: behind that name.
+    lost: Vec<u64> = [] }
+
+/// One act that has the picture, as far as it was read.
+struct Run1 { scene: u64, act: u64, from_tick: u64, readings: Vec<Reading> = [], who: Vec<str> = [] }
+
+pub struct Reader {
+    scenes: Vec<kit.Scene>
+    /// Whom to look for in every shot, beside those that it says itself.
+    who: Vec<str> = []
+    priv runs: Vec<Run1> = []
+    priv names: Vec<str> = []
+    /// The scene that runs, and the tick in which it began.
+    priv on: Option<(u64, u64)> = .None
+    priv eye: Option<camera.V3> = .None
+}
+
+/// What was found at one shot, or at one glide of a scene.
+pub struct ShotRead {
+    pub name: str, pub scene: str, pub held_by: str
+    /// When it begins in its scene, and how long it is seen, in seconds.
+    pub when: f32, pub seconds: f32
+    /// The ticks in which it ran; the same number twice when it was read against the level as it stands.
+    pub from_tick: u64, pub to_tick: u64, pub ran: bool
+    /// The report in lines, the first of which is the sum of it.
+    pub text: str
+    pub findings: Vec<bloodgrip.Finding>
+}
+
+fn picture_act(a: kit.Act) -> bool { a.does is .Looks { .. } | .Films { .. } }
+fn ticks_in(seconds: f32) -> u64 { (std.f32.max(seconds, 0.0) * 60.0 + 0.5).to_u64() }
+
+pub fn Reader.of(scenes: Vec<kit.Scene>, who: Vec<str>) -> Reader { Reader { scenes: scenes.clone(), who: who.clone() } }
+
+fn Reader.named(mut w: Reader, name: str) -> u64 {
+    for i in 0..w.names.len() { if w.names[i] == name { return i } }
+    w.names.push(name.clone())
+    w.names.len() - 1
+}
+
+fn called_there(r: Run, body: phys.Body) -> str {
+    for i in 0..r.room.props.len() { if r.room.props[i].body == body { return if i < r.room.piece_names.len() && !r.room.piece_names[i].is_empty() { r.room.piece_names[i].clone() } else { "piece-${i + 1}" } } }
+    "a thing the game made"
+}
+
+fn met_by(r: Run, from: camera.V3, radius: f32, along: camera.V3) -> Option<(phys.Body, f32)> {
+    match try r.room.world.physics.cast_sphere(v(from.x, from.y, from.z), radius, v(along.x, along.y, along.z), phys.Asking {}) { .Ok(.Some(h)) => match try r.room.world.physics.body_of_shape(h.shape) { .Ok(b) => .Some((b, h.fraction)), .Err(_) => .None }, _ => .None }
+}
+
+/// What the eye is in or next to; `way` is how it came there since the tick before.
+fn Reader.near_to(mut w: Reader, r: Run, eye: camera.V3, way: Option<camera.V3>) -> Option<(u64, f32)> {
+    if way is .Some(d) && d.length() > 0.001 { if met_by(r, eye.sub(d), THROUGH, d) is .Some(m) { return .Some((w.named(called_there(r, m.0)), 0.0)) } }
+    let best: Option<(u64, f32)> = .None
+    for i in 0..r.now.walkers.len() {
+        if i >= r.room.world.walkers.len() || i == 0 && !r.has_person() { continue }
+        let (p, m) = (r.now.walkers[i].position, r.room.world.walkers[i].mover)
+        let up = std.f32.max(std.f32.abs(eye.y - p.y) - m.half_height, 0.0)
+        let gap = core.maths.sqrt((eye.x - p.x) * (eye.x - p.x) + up * up + (eye.z - p.z) * (eye.z - p.z)) - m.radius
+        if gap < NEARLY && (best is .None || best is .Some(b) && gap < b.1) { best = .Some((w.named(if i == 0 { "player" } else if i <= r.room.people.len() { r.room.people[i - 1].name.clone() } else { "somebody" }), std.f32.max(gap, 0.0))) }
+    }
+    let up = camera.v3(0.0, 0.001, 0.0)
+    if met_by(r, eye, NEARLY, up) is .Some(m) {
+        let (gap, met) = (NEARLY, m.0)
+        for radius in [0.14f32, 0.09, 0.05, THROUGH] { if met_by(r, eye, radius, up) is .Some(n) { gap = if radius == THROUGH { 0.0 } else { radius }; met = n.0 } }
+        if best is .None || best is .Some(b) && gap < b.1 { best = .Some((w.named(called_there(r, met)), gap)) }
+    }
+    best
+}
+
+/// Whether somebody is in the picture: 0, out of it 1, or behind what.
+fn Reader.sight_of(mut w: Reader, r: Run, p: camera.Pose, name: str) -> u64 {
+    let .Some(top) = r.where_is(name, 1.0) else { return 1 }
+    let person = name == "player"
+    for x in r.room.people { if x.name == name { person = true } }
+    let own: Option<phys.Body> = .None
+    for i in 0..r.room.piece_names.len() { if r.room.piece_names[i] == name { own = .Some(r.room.props[i].body) } }
+    let (ahead, right, up) = axes(p)
+    let k = core.maths.sin_cos(0.5 * p.fov_y)
+    let high = k.0 / k.1
+    let (outside, shut, behind): (bool, u64, u64) = (true, 0, 0)
+    let head = camera.v3(top.x, top.y, top.z)
+    // Of somebody the head and the middle: one of the two is enough.
+    let places: Vec<camera.V3> = if person { [head, head.add(camera.v3(0.0, -0.75, 0.0))] } else { [head] }
+    for q in places {
+        let d = q.sub(p.eye)
+        let deep = d.dot(ahead)
+        if deep < 0.05 { continue }
+        let (x, y) = (d.dot(right) / (deep * high * SHAPE.to_f32()), d.dot(up) / (deep * high))
+        if x > -1.0 && x < 1.0 && y > -1.0 && y < 1.0 { outside = false }
+        if met_by(r, p.eye, 0.01, d) is .Some(m) { if m.1 < 1.0 - 0.1 / d.length() && own != .Some(m.0) { shut += 1; behind = w.named(called_there(r, m.0)) } }
+    }
+    if outside { 1 } else if shut == places.len() { behind + 2 } else { 0 }
+}
+/// Ahead, to the right and up in a picture, each a metre long.
+fn axes(p: camera.Pose) -> (camera.V3, camera.V3, camera.V3) {
+    let (s, c) = core.maths.sin_cos(p.roll)
+    let (right, up) = (p.look.right(), camera.Look { yaw: p.look.yaw, pitch: p.look.pitch + 0.5 * core.maths.PI }.ahead())
+    (p.look.ahead(), right.scale(c).sub(up.scale(s)), up.scale(c).add(right.scale(s)))
+}
+
+fn Reader.reading(mut w: Reader, r: Run, pose: camera.Pose, second: f32, whole: bool, focus: f32, who: Vec<str>, way: Option<camera.V3>) -> Reading {
+    let near = w.near_to(r, pose.eye, way)
+    Reading { second, pose, whole, focus, near, lost: [w.sight_of(r, pose, n) for n in who] }
+}
+
+/// Whom an act is to show.
+fn Reader.shown_in(w: Reader, a: kit.Act) -> Vec<str> {
+    let out = w.who.clone()
+    if a.does is .Films { shot, .. } {
+        for n in shot.shown { if !out.contains(n) { out.push(n.clone()) } }
+        if shot.goes is .Some(g) { if !out.contains(g.who) { out.push(g.who.clone()) } }
+    }
+    out
+}
+
+/// Which act has the picture `at` ticks after the scene began.
+fn act_at(s: kit.Scene, at: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..s.acts.len() { if picture_act(s.acts[i]) && ticks_in(s.acts[i].when) <= at { out = .Some(i) } }
+    out
+}
+
+/// The scene that has just taken the picture: a shot says it by its name, and a glide by where it stands.
+fn Reader.begins(w: Reader, v: scene.View) -> Option<(u64, u64)> {
+    for i in 0..w.scenes.len() {
+        for a in w.scenes[i].acts {
+            if !picture_act(a) { continue }
+            let is_it = match a.does {
+                .Films { shot, .. } => v.films is .Some(f) && f.top.of == api.name_hash(shot.name),
+                .Looks { eye, at, .. } => v.films is .None && v.frame.eye == camera.v3(eye.x, eye.y, eye.z) && v.frame.at == camera.v3(at.x, at.y, at.z),
+                _ => false,
+            }
+            if is_it { return .Some((i, ticks_in(a.when))) }
+            break
+        }
+    }
+    .None
+}
+
+/// After each tick of the stretch that is read, in their order. `look` is where the player looks.
+pub fn Reader.tick(mut w: Reader, mut r: Run, look: camera.Look) {
+    let tick = r.room.world.tick
+    if !(r.seen.eyes > 0.0) { w.on = .None; w.eye = .None; return }
+    if w.on is .None && w.begins(r.seen) is .Some(b) {
+        // One that is on from the first picture has it before its first act has come.
+        w.on = .Some((b.0, if tick >= b.1 + 1 { tick - b.1 } else { 0 }))
+    }
+    let .Some((s, began)) = w.on else { return }
+    let at = tick - std.num.min(began, tick)
+    let .Some(act) = act_at(w.scenes[s], at) else { return }
+    let seen = r.look(look, 1.0, sim.DT)
+    let new = w.runs.is_empty() || w.runs[w.runs.len() - 1].scene != s || w.runs[w.runs.len() - 1].act != act || w.runs[w.runs.len() - 1].from_tick > tick
+    if new {
+        let who = w.shown_in(w.scenes[s].acts[act])
+        w.runs.push(Run1 { scene: s, act, from_tick: tick, who })
+        if seen.jumped { w.eye = .None }
+    }
+    let i = w.runs.len() - 1
+    let who = w.runs[i].who.clone()
+    let whole = r.seen.eyes >= 1.0 && (r.seen.films is .None || r.through.part >= 1.0)
+    let way: Option<camera.V3> = match w.eye { .Some(e) => if seen.jumped || seen.pose.eye.sub(e).length() > STRIDE { .None } else { .Some(seen.pose.eye.sub(e)) }, .None => .None }
+    let focus: f32 = match r.through.top { .Some(l) => l.at, .None => r.seen.frame.at.sub(r.seen.frame.eye).length() }
+    let q = w.reading(r, seen.pose, at.to_f32() * sim.DT - w.scenes[s].acts[act].when, whole, focus, who, way)
+    q.all = r.seen.eyes >= 1.0
+    if r.carried.all[0] is .Some(c) && c.of == r.through.of { q.bare = .Some(c.now) }
+    w.runs[i].readings.push(move q)
+    w.eye = .Some(seen.pose.eye)
+}
+
+// ---- what is made of it -----------------------------------------------------------------------
+
+/// A smooth curve through readings a sixtieth of a second apart: what is judged is how the move bends, and between two readings nobody knows it.
+struct Curve { at: Vec<[f64; 8]>, bends: Vec<[f64; 8]> }
+fn Curve.through(poses: Vec<bloodgrip.Pose>) -> Curve {
+    let at: Vec<[f64; 8]> = [[p.eye.x, p.eye.y, p.eye.z, p.pan_deg, p.tilt_deg, p.roll_deg, p.focus_m, p.mm] for p in poses]
+    let n = at.len()
+    let bends: Vec<[f64; 8]> = Vec.filled(n, [0.0f64; 8])
+    let share: Vec<f64> = Vec.filled(n, 0.0f64)
+    for i in 1..n - 1 {
+        let d = 4.0 - share[i - 1]
+        share[i] = 1.0 / d
+        for k in 0..8u64 { bends[i][k] = (6.0 * (at[i - 1][k] - 2.0 * at[i][k] + at[i + 1][k]) - bends[i - 1][k]) / d }
+    }
+    for j in 2..n { let i = n - j; for k in 0..8u64 { bends[i][k] -= share[i] * bends[i + 1][k] } }
+    Curve { at, bends }
+}
+fn Curve.pose(c: Curve, seconds: f64) -> bloodgrip.Pose {
+    let x = std.f64.clamp(seconds * 60.0, 0.0, (c.at.len() - 1).to_f64())
+    let i = std.num.min(x.to_u64(), c.at.len() - 2)
+    let (b, q) = (x - i.to_f64(), [0.0f64; 8])
+    let a = 1.0 - b
+    for k in 0..8u64 { q[k] = a * c.at[i][k] + b * c.at[i + 1][k] + ((a * a * a - a) * c.bends[i][k] + (b * b * b - b) * c.bends[i + 1][k]) / 6.0 }
+    bloodgrip.Pose { eye: bloodgrip.v3(q[0], q[1], q[2]), pan_deg: q[3], tilt_deg: q[4], roll_deg: q[5], focus_m: q[6], mm: q[7] }
+}
+
+fn as_grip(p: camera.Pose, near: f64, focus: f32) -> bloodgrip.Pose {
+    bloodgrip.Pose { eye: bloodgrip.v3(p.eye.x.to_f64(), p.eye.y.to_f64(), p.eye.z.to_f64()), pan_deg: pan_from(p.look.yaw, near), tilt_deg: p.look.pitch.to_f64() * DEGREES, roll_deg: p.roll.to_f64() * DEGREES, focus_m: focus.to_f64(), mm: FULL / SHAPE / (2.0 * std.f64.tan(0.5 * p.fov_y.to_f64())) }
+}
+
+fn second_at(x: f32) -> str { let n = (std.f32.abs(x) * 100.0 + 0.5).to_u64(); let c = n % 100; "${if x < -0.005 { "-" } else { "" }}${n / 100}.${if c < 10 { "0" } else { "" }}$c" }
+
+/// What the level and those who should be seen have to say of a stretch.
+fn Reader.found_in(w: Reader, x: Run1) -> Vec<bloodgrip.Finding> {
+    let out: Vec<bloodgrip.Finding> = []
+    let n = x.readings.len()
+    let i: u64 = 0
+    while i < n {
+        let .Some(a) = x.readings[i].near else { i += 1; continue }
+        let (from, least) = (i, i)
+        while i < n && x.readings[i].near is .Some(b) && b.0 == a.0 { if x.readings[least].near is .Some(c) && b.1 < c.1 { least = i }; i += 1 }
+        let gap: f32 = match x.readings[least].near { .Some(c) => c.1, .None => 0.0 }
+        let name = w.names[a.0]
+        let (t, u, at) = (x.readings[from].second.to_f64(), x.readings[i - 1].second.to_f64(), x.readings[least].second.to_f64())
+        let over = bloodgrip.Stretch { from_s: t, to_s: u }
+        out.push(if gap <= 0.0 { bloodgrip.Finding.told(.Fault, "set.through", at, over, "The camera goes through `$name`.").by(0.0, NEARLY.to_f64(), "m", "Move the marks to one side of it, or `$name` out of the way by then.") }
+            else { bloodgrip.Finding.told(.Look, "set.near", at, over, "It nearly touches `$name`.").by(gap.to_f64(), NEARLY.to_f64(), "m", "") })
+    }
+    for k in 0..x.who.len() {
+        let i: u64 = 0
+        while i < n {
+            let what = if x.readings[i].whole { x.readings[i].lost[k] } else { 0 }
+            if what == 0 { i += 1; continue }
+            let from = i
+            // Back for a blink, or behind another post for one, is not back.
+            let last = i
+            while i < n && i <= last + BLINK { if x.readings[i].whole && x.readings[i].lost[k] == what { last = i }; i += 1 }
+            i = last + 1
+            if last - from < BLINK { continue }
+            let who = x.who[k]
+            let (t, u) = (x.readings[from].second, x.readings[last].second)
+            let until = if last + 1 >= n || !x.readings[last + 1].whole { "to the end" } else { "until ${second_at(u)} s" }
+            let note = if what == 1 { "`$who` is out of the picture, $until." } else { "`$who` is hidden behind `${w.names[what - 2]}`, $until." }
+out.push(bloodgrip.Finding.told(.Look, if what == 1 { "seen.leaves" } else { "seen.hidden" }, t.to_f64(), bloodgrip.Stretch { from_s: t.to_f64(), to_s: u.to_f64() }, note))
+        }
+    }
+    out
+}
+
+fn read_text(move r: bloodgrip.Report, more: Vec<bloodgrip.Finding>) -> (str, Vec<bloodgrip.Finding>) {
+    let all = r
+    all.insert(more.clone())
+    (in_shots(all.text()).trim().clone(), all.findings.clone())
+}
+
+fn holds_word(s: kit.Shot) -> str {
+    let out = support_of(s.by).name()
+    for c in s.cues { if c is .Passes { by, .. } { out = "$out, then ${support_of(by).name()}" } }
+    out
+}
+
+/// What is said of one stretch. `shots` are the takes of the game.
+fn Reader.said(w: Reader, shots: Vec<ShotReady>, x: Run1, ran: bool) -> ShotRead {
+    let s: view kit.Scene = w.scenes[x.scene]
+    let a: view kit.Act = s.acts[x.act]
+    let more = w.found_in(x)
+    let n = x.readings.len()
+    let seconds = shown_until(s, x.act) - a.when
+    let last: u64 = if n > 0 { x.from_tick + n - 1 } else { x.from_tick }
+    let out = ShotRead { name: "looks", scene: scene_called(s, x.scene), held_by: "nobody", when: a.when, seconds, from_tick: x.from_tick, to_tick: if ran { last } else { x.from_tick }, ran, text: "", findings: [] }
+    if a.does is .Films { shot, .. } {
+        out.name = shot.name.clone()
+        out.held_by = holds_word(shot)
+        for m in shots {
+            if m.shot.name == shot.name && m.how is .Known { take } {
+                let (text, all) = read_text(take.check(60.0), more)
+                out.text = text
+                out.findings = all
+                return out
+            }
+        }
+        if n == 0 { out.text = "NOT READ: it goes with `${match shot.goes { .Some(g) => g.who.clone(), .None => "somebody" }}`, and where they go is known once the scene has run. `step` until it is over, then `shots`."; return out }
+        let bare = [q.bare ?? as_grip(q.pose, 0.0, q.focus) for q in x.readings]
+        let (text, all) = w.inspected(shot.by, bare, more)
+        out.text = text
+        out.findings = all
+        return out
+    }
+    let poses: Vec<bloodgrip.Pose> = []
+    let pan: f64 = 0.0
+    for q in x.readings {
+        if !q.all { if poses.is_empty() { continue } else { break } }
+        let p = as_grip(q.pose, pan, q.focus)
+        pan = p.pan_deg
+        poses.push(p)
+    }
+    let still = true
+    for p in poses { if p.eye.sub(poses[0].eye).length() > 0.001 || (p.pan_deg - poses[0].pan_deg).abs() + (p.tilt_deg - poses[0].tilt_deg).abs() > 0.05 { still = false } }
+    let (text, all) = if still {
+        let first = "glide ${second_at(0.0)} to ${second_at(n.to_f32() * sim.DT)} s. It stands still.${if more.is_empty() { "" } else { " ${more.len()} to look at." }}"
+        for f in more { first.push("\n${if f.level is .Fault { "FAULT" } else { "LOOK " }} ${second_at(f.at_s.to_f32())} s  ${f.rule}. ${f.note}${if f.fix.is_empty() { "" } else { " ${f.fix}" }}") }
+        (first, more.clone())
+    } else { w.inspected(.Nobody, poses, more) }
+    out.text = text
+    out.findings = all
+    out
+}
+
+/// BloodGrip's report of a camera whose way is known only as readings. A glide has no body and nobody's limits: it is held against those of any camera.
+fn Reader.inspected(w: Reader, by: kit.Support, poses: Vec<bloodgrip.Pose>, more: Vec<bloodgrip.Finding>) -> (str, Vec<bloodgrip.Finding>) {
+    if poses.len() < 12 { return ("NOT READ: it was seen for ${poses.len()} ticks, and that is too short to judge.", more.clone()) }
+    let c = Curve.through(poses)
+    let how = bloodgrip.Inspection { to_s: (poses.len() - 1).to_f64() / 60.0, limits: if by is .Nobody { bloodgrip.Limits.general() } else { support_of(by).limits() } }
+    let got = try bloodgrip.inspect(if by is .Nobody { "glide" } else { support_of(by).name() }, how) { t => c.pose(t) }
+    match move got { .Ok(r) => read_text(r, more), .Err(bloodgrip.Error { detail }) => ("NOT READ: ${in_shots(detail)}", more.clone()) }
+}
+
+/// Everything there is to say, in the order of the scenes. What has not run is read against the level as it stands in `r` now.
+pub fn Reader.reads(mut w: Reader, r: Run) -> Vec<ShotRead> {
+    let out: Vec<ShotRead> = []
+    let now = r.room.world.tick
+    for s in 0..w.scenes.len() { for a in 0..w.scenes[s].acts.len() {
+        if !picture_act(w.scenes[s].acts[a]) { continue }
+        // The last time that it ran.
+        let mine: Option<u64> = .None
+        for i in 0..w.runs.len() { if w.runs[i].scene == s && w.runs[i].act == a { mine = .Some(i) } }
+        match mine {
+            .Some(i) => { let x = w.runs[i].clone(); out.push(w.said(r.shots, x, true)) },
+            .None => { let x = w.stood(r, s, a, now); out.push(w.said(r.shots, x, false)) },
+        }
+    } }
+    out
+}
+
+/// An act that has not run, as it would be with everything where it is now.
+fn Reader.stood(mut w: Reader, r: Run, s: u64, a: u64, now: u64) -> Run1 {
+    let who = w.shown_in(w.scenes[s].acts[a])
+    let out = Run1 { scene: s, act: a, from_tick: now, who: who.clone() }
+    let n = std.num.max(ticks_in(shown_until(w.scenes[s], a) - w.scenes[s].acts[a].when), 1)
+    let before: Option<camera.V3> = .None
+    for i in 0..=n {
+        let second = i.to_f32() * sim.DT
+        let got: Option<(camera.Pose, f32)> = match w.scenes[s].acts[a].does {
+            .Films { shot, .. } => {
+                let p: Option<(camera.Pose, f32)> = .None
+                for m in r.shots { if m.shot.name == shot.name && m.picture(second.to_f64(), 0.0) is .Some(x) { p = .Some((x.0.pose, x.1.at)) } }
+                p
+            },
+            .Looks { eye, at, wide, over } => {
+                let (from, to) = (frame_before(w.scenes[s], a) ?? (eye, at), (eye, at))
+                let part = if over > 0.0 { camera.eased(std.f32.min(second / over, 1.0)) } else { 1.0 }
+                let (e, l) = (way_between(from.0, to.0, part), way_between(from.1, to.1, part))
+                .Some((camera.aim(k3c(e), k3c(l), wide * DEGREE, 0.0).pose, l.sub(e).length()))
+            },
+            _ => .None,
+        }
+        let .Some((pose, focus)) = got else { continue }
+        let q = w.reading(r, pose, second, true, focus, who, match before { .Some(e) => .Some(pose.eye.sub(e)), .None => .None })
+        out.readings.push(move q)
+        before = .Some(pose.eye)
+    }
+    out
+}
+/// Where the glide before an act has left the picture.
+fn frame_before(s: kit.Scene, act: u64) -> Option<(kit.V3, kit.V3)> {
+    for back in 1..=act { let a: view kit.Act = s.acts[act - back]; if picture_act(a) { return if a.does is .Looks { eye, at, .. } { .Some((eye, at)) } else { .None } } }
+    .None
+}

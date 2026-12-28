@@ -30,6 +30,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 ## The same bits everywhere
 
+- **Of two numbers that are equal on paper, which is the smaller hangs on the last digit of a sine.** A reader named the one frame here and the next one there. Let numbers that differ by a thousand-millionth be one, and take the first.
 - **A NaN has different bits on x86-64 and arm64**, `ffc00000` and `7fc00000`. Two machines that agree on every number still disagree on a hash that holds one.
 - **bbox3d and `std` do not agree on `sin` and `atan2`.** Each is the same on every chip, and they differ from each other. Use one, from one module.
 - **bbox3d stays on one thread under 256 awake bodies.** A test of its thread pool with a small world tests nothing unless you call `set_work_sizes(WorkSizes.LEAST)`.

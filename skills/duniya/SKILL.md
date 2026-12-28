@@ -32,11 +32,12 @@ flickers, a door that opens when somebody steps before it, a line of words, a so
 runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./duniya look`. Nothing of the engine is built for it, so it takes a second or two.
 
 **Decide first how it feels, and do not take the yard's feel for the engine's.** `game/src/feel.blood` holds the camera, the keys and the walk, and `FEEL.md` has six others to put in as they
-stand: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all. A game that keeps the yard's camera, coat and light is the yard again.
+stand: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and somebody's hand on the camera, for a game that wants one. A game that keeps the yard's camera, coat and light is the yard again.
 When a level stands, `./duniya roam` goes everywhere in it by itself and says where one falls out and where one gets stuck.
+When a scene stands, step until it is over and `./duniya shots` says what is wrong with its camera: you cannot see a jerk in a still.
 
 **`MORE.md` beside it has the rest as pieces of code to put in:** other people who find their way, wait for a lift and say when there is none, one who hunts by sight and sound (and a copy of him to change), minds of your own, questions to the world, water that rises
-and drains, lamps that turn, are carried or are sent about, a scene with no cut, sounds from WAV files, and how the player and others are dressed (`player: kit.you().with(.Coat, ..)`). `step` and `look` say of each person where they are and what they do;
+and drains, lamps that turn, are carried or are sent about, a scene with no cut, a camera that somebody holds, sounds from WAV files, and how the player and others are dressed (`player: kit.you().with(.Coat, ..)`). `step` and `look` say of each person where they are and what they do;
 `step 60 --torch`, `--skip`, `--soft` press F, Enter and Q.
 
 **To make it rich, read that folder's `RECIPES.md`** ([references/recipes.md](references/recipes.md) here): a lit sign and its puddle, lanterns that sway, steam,

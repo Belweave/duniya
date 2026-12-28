@@ -1,0 +1,270 @@
+/// A camera that somebody carries while nobody knows how it will go on: one that goes with a person of the level (`kit.Shot.trails`, `.follows`), and a hand on the
+/// camera one plays with (`kit.Held`).
+///
+/// BloodGrip wants the whole move before it begins. Here it is given a tick at a time, by `bloodgrip.Body`, which does the same to the last bit; and where whoever follows
+/// stands is worked out from what the followed one has done so far: a spring that is `late` behind them, and another that comes round in `turns` after they turn.
+///
+/// What is kept from tick to tick is a `Holder`: plain numbers of a fixed size. A host that goes back to an earlier tick (`Run.keeps`) has those of the last half a minute, so
+/// a picture is the same after a rewind; further back the ticks are made again anyway.
+namespace stage
+
+/// Somebody with a camera after one tick.
+@derive(Copy) pub struct Holder {
+    /// What it is for: the number of a shot, or of a hand on the view.
+    of: u64
+    /// The world's tick, and how many ticks it has been going.
+    tick: u64
+    ran: u32
+    body: bloodgrip.Body
+    /// Where it was given the camera at the tick before, and now: without the body.
+    was: bloodgrip.Pose
+    now: bloodgrip.Pose
+    goes: Trail = Trail {}
+    /// How much of a hand there is, a tick ago and now.
+    share_was: f32 = 1.0
+    share: f32 = 1.0
+}
+
+/// The place one walks to who follows somebody, and which way is behind them.
+@derive(Copy) struct Trail { at: bloodgrip.Vec3 = bloodgrip.Vec3 {}, speed: bloodgrip.Vec3 = bloodgrip.Vec3 {}, aim: bloodgrip.Vec3 = bloodgrip.Vec3 {}, aim_speed: bloodgrip.Vec3 = bloodgrip.Vec3 {}
+    way: f64 = 0.0, way_speed: f64 = 0.0, way_to: f64 = 0.0 }
+
+const TICK: f64 = 1.0 / 60.0
+/// Slower than this somebody stands, and which way they went last still holds; to go round behind one who turned right about asks for a clear step.
+const CREEPS: f64 = 0.12
+const STEPS_BACK: f64 = 0.6
+
+/// One tick of a spring that never swings over and is `late` seconds behind what goes evenly.
+fn sprung(x: f64, v: f64, to: f64, late: f64) -> (f64, f64) {
+    if late < 0.001 { return (to, (to - x) / TICK) }
+    let w = 2.0 / late
+    let k = std.f64.exp(-w * TICK)
+    let off = x - to
+    let b = v + w * off
+    (to + (off + b * TICK) * k, (v - w * b * TICK) * k)
+}
+fn sprung3(mut x: bloodgrip.Vec3, mut v: bloodgrip.Vec3, to: bloodgrip.Vec3, late: f64) {
+    let (a, b, c) = (sprung(x.x, v.x, to.x, late), sprung(x.y, v.y, to.y, late), sprung(x.z, v.z, to.z, late))
+    x = bloodgrip.v3(a.0, b.0, c.0)
+    v = bloodgrip.v3(a.1, b.1, c.1)
+}
+fn way_of(v: bloodgrip.Vec3) -> f64 { std.f64.atan2(v.x, 0.0 - v.z) * DEGREES }
+fn nearest(a: f64, near: f64) -> f64 { a - 360.0 * std.f64.floor((a - near) / 360.0 + 0.5) }
+
+/// Whoever is followed at one tick: what of them is looked at, how fast they go, and which way they face.
+struct Led { at: bloodgrip.Vec3, speed: bloodgrip.Vec3, facing: f32 }
+
+/// As if they had gone on like this for ever.
+fn Trail.begins(l: Led, g: kit.Goes) -> Trail {
+    let late = g.how.late.to_f64()
+    let going = std.f64.hypot(l.speed.x, l.speed.z) > CREEPS
+    let way = if going { way_of(l.speed) } else { pan_from(l.facing, 0.0) }
+    Trail { at: l.at.sub(l.speed.scale(late)), speed: l.speed, aim: l.at.sub(l.speed.scale(0.4 * late)), aim_speed: l.speed, way, way_to: way }
+}
+
+fn Trail.goes_on(mut t: Trail, l: Led, g: kit.Goes) {
+    let late = g.how.late.to_f64()
+    sprung3(mut t.at, mut t.speed, l.at, late)
+    sprung3(mut t.aim, mut t.aim_speed, l.at, 0.4 * late)
+    let fast = std.f64.hypot(t.speed.x, t.speed.z)
+    let to = nearest(way_of(t.speed), t.way_to)
+    if fast > CREEPS && ((to - t.way_to).abs() < 90.0 || fast > STEPS_BACK) { t.way_to = to }
+    let (way, turning) = sprung(t.way, t.way_speed, t.way_to, g.how.turns.to_f64())
+    t.way = way
+    t.way_speed = turning
+}
+
+/// Where the camera is then, with nobody's body on it.
+fn Trail.pose(t: Trail, g: kit.Goes, near: f64) -> bloodgrip.Pose {
+    let eye = if g.turns {
+        t.at.add(bloodgrip.heading(t.way + 90.0, 0.0).scale(g.how.right.to_f64())).add(bloodgrip.heading(t.way, 0.0).scale(0.0 - g.how.back.to_f64())).add(bloodgrip.v3(0.0, g.how.up.to_f64(), 0.0))
+    } else { t.at.add(grip3(g.off)) }
+    let d = t.aim.sub(eye)
+    let flat = std.f64.hypot(d.x, d.z)
+    bloodgrip.Pose { eye, pan_deg: if flat > 0.001 { nearest(way_of(d), near) } else { near }, tilt_deg: std.f64.atan2(d.y, flat) * DEGREES, focus_m: d.length() }
+}
+
+/// Whom a shot goes with, after the last tick; nothing when the level has nobody of that name.
+fn Run.led(r: Run, g: kit.Goes) -> Option<Led> {
+    let who: Option<u64> = if g.who == "player" { .Some(0) } else { .None }
+    for i in 0..r.room.people.len() { if r.room.people[i].name == g.who { who = .Some(i + 1) } }
+    let .Some(i) = who else { return .None }
+    if i >= r.room.world.walkers.len() || i >= r.now.walkers.len() { return .None }
+    let m = r.room.world.walkers[i].mover
+    let p = r.now.walkers[i].position
+    .Some(Led { at: bloodgrip.v3(p.x.to_f64(), (p.y - m.half_height - m.radius + g.how.looks).to_f64(), p.z.to_f64()), speed: bloodgrip.v3(m.vel.x.to_f64(), if m.on_ground { 0.0 } else { m.vel.y.to_f64() }, m.vel.z.to_f64()), facing: r.now.walkers[i].facing })
+}
+
+fn near3(a: bloodgrip.Pose, b: bloodgrip.Pose, t: f64) -> bloodgrip.Pose { nearer(bloodgrip.Pose { focus_m: a.focus_m + (b.focus_m - a.focus_m) * t, ..a }, b, t) }
+
+/// How many ticks a host that goes back keeps: as many as `daemon` reaches by its snapshots, and one snapshot more.
+const BACK: u64 = 60 * 34
+/// The three that there can be at once: the upper shot, the one it comes over, and the hand on the view.
+const ON_VIEW: u64 = 2
+@derive(Copy) pub struct Hands3 { all: [Option<Holder>; 3] = [Option<Holder>.None; 3] }
+
+/// The number of a hand: who holds, and how.
+fn hand_number(h: kit.Held) -> u64 { api.mix_text(api.HASH_START, "${h.by} ${h.sway}") }
+
+/// The body of a hand on the view, made once for each way of holding.
+fn Run.grip_for(mut r: Run, h: kit.Held) -> Option<u64> {
+    let of = hand_number(h)
+    for i in 0..r.grips.len() { if r.grips[i].0 == of { return .Some(i) } }
+    let made: Option<bloodgrip.Grip> = try bloodgrip.Grip.of(support_of(h.by), operator_of(h.sway), TICK)
+    let .Some(g) = move made else { return .None }
+    // A game that asks for another one in every tick does not fill the memory with them.
+    if r.grips.len() >= 8 { r.grips.clear() }
+    r.grips.push((of, move g))
+    .Some(r.grips.len() - 1)
+}
+
+/// How long it takes for a hand to come and to go.
+const COMES: f32 = 0.5
+
+/// After a tick: whoever carries a camera goes on by one, begins, or is no more. Called again at the same tick it does nothing.
+fn Run.carries(mut r: Run) {
+    let tick = r.room.world.tick
+    let films = r.seen.films
+    let wants = r.view.held is .Some(_) || r.carried.all[ON_VIEW] is .Some(_)
+    if films is .None && !wants { if r.carried.all[0] is .Some(_) || r.carried.all[1] is .Some(_) { r.carried = Hands3 {} }; return }
+    let was = r.carried
+    let out = Hands3 {}
+    if films is .Some(f) {
+        let covered = r.was_seen.films is .Some(w) && w.top.of == f.top.of && w.top.part >= 1.0
+        for slot in 0..2u64 {
+            let film = if slot == 0 { f.top } else { f.under }
+            // One that another has quite covered, a tick ago already, is seen no more.
+            if film.of == 0 || slot == 1 && f.top.part >= 1.0 && covered { continue }
+            for m in r.shots {
+                if m.of != film.of { continue }
+                let .Goes { grip } = m.how else { continue }
+                let .Some(g) = m.shot.goes else { continue }
+                let .Some(led) = r.led(g) else { continue }
+                // The one that was on top may be the one below now.
+                let before: Option<Holder> = .None
+                for c in [was.all[0], was.all[1]] { if c is .Some(x) && x.of == film.of { before = .Some(x) } }
+                if before is .Some(x) && x.tick == tick && x.ran == film.ticks { out.all[slot] = .Some(x); continue }
+                if before is .Some(x) && x.tick + 1 == tick && x.ran + 1 == film.ticks {
+                    let next = x
+                    if r.was_led_away(g.who) { next.goes = Trail.begins(led, g) } else { next.goes.goes_on(led, g) }
+                    let pose = next.goes.pose(g, x.now.pan_deg)
+                    if r.was_led_away(g.who) { next.body.put(pose) }
+                    next.was = if r.was_led_away(g.who) { pose } else { x.now }
+                    next.now = pose
+                    next.tick = tick
+                    next.ran = film.ticks
+                    next.body.goes(grip, pose)
+                    out.all[slot] = .Some(next)
+                } else {
+                    let goes = Trail.begins(led, g)
+                    let pose = goes.pose(g, 0.0)
+                    out.all[slot] = .Some(Holder { of: film.of, tick, ran: film.ticks, body: grip.takes(film.ticks.to_f64() * TICK, pose, led.speed), was: pose, now: pose, goes })
+                }
+            }
+        }
+    }
+    if wants { out.all[ON_VIEW] = r.hand_goes(was.all[ON_VIEW], tick) }
+    r.carried = out
+    r.keep_carried(tick)
+}
+
+/// Whether somebody was put elsewhere at once in the last tick.
+fn Run.was_led_away(r: Run, who: str) -> bool {
+    if who == "player" { return r.leapt }
+    for i in 0..r.room.people.len() { if r.room.people[i].name == who && i + 1 < r.now.walkers.len() && i + 1 < r.before.walkers.len() { return was_put(r.before.walkers[i + 1], r.now.walkers[i + 1]) } }
+    false
+}
+
+/// What the hand on the view is given: whoever is followed, where they stand, and where the player looks. Its steps are so those of the walker, and not those of an eye that
+/// swings round them.
+fn Run.handed(r: Run, near: f64) -> bloodgrip.Pose {
+    let look = r.held_look(r.looked, 1.0)
+    if r.view.stands is .Some(s) {
+        let a = camera.aim(k3c(s.eye), k3c(s.at), 1.0, look.yaw)
+        return bloodgrip.Pose { eye: grip3(s.eye), pan_deg: pan_from(a.pose.look.yaw, near), tilt_deg: a.pose.look.pitch.to_f64() * DEGREES }
+    }
+    let p = r.now.walker.position
+    let at = r.view.about ?? kit.at(p.x, p.y, p.z)
+    bloodgrip.Pose { eye: grip3(at), pan_deg: pan_from(look.yaw, near), tilt_deg: look.pitch.to_f64() * DEGREES }
+}
+
+fn Run.hand_goes(mut r: Run, before: Option<Holder>, tick: u64) -> Option<Holder> {
+    if before is .Some(x) { if x.tick == tick { return before } }
+    let asked: Option<(u64, u64)> = match r.view.held { .Some(h) => match r.grip_for(h) { .Some(i) => .Some((r.grips[i].0, i)), .None => .None }, .None => .None }
+    let part: f32 = match r.view.held { .Some(h) => h.part, .None => 0.0 }
+    let going: Option<Holder> = match before { .Some(x) => if x.tick + 1 == tick { before } else { .None }, .None => .None }
+    let .Some(x) = going else {
+        // It begins: at once where nothing was seen before it, and little by little where one plays already.
+        let .Some((of, i)) = asked else { return .None }
+        let pose = r.handed(0.0)
+        let m = r.room.world.walkers[0].mover
+        let speed = if r.view.stands is .Some(_) || r.view.about is .Some(_) { bloodgrip.Vec3 {} } else { bloodgrip.v3(m.vel.x.to_f64(), 0.0, m.vel.z.to_f64()) }
+        let share: f32 = if tick <= 1 || r.view_before.held is .Some(_) { part } else { 0.0 }
+        return .Some(Holder { of, tick, ran: 0, body: r.grips[i].1.takes(tick.to_f64() * TICK, pose, speed), was: pose, now: pose, share_was: share, share })
+    }
+    let next = x
+    // Another way of holding: the one there is goes first, and then the other comes.
+    let same = asked is .Some(a) && a.0 == x.of
+    let to: f32 = if same { part } else { 0.0 }
+    next.share_was = x.share
+    next.share = camera.moved(x.share, to, sim.DT, COMES)
+    if !same && next.share <= 0.0 && x.share <= 0.0 {
+        if asked is .None { return .None }
+        r.view_before.held = .None
+        return r.hand_goes(.None, tick)
+    }
+    let mine: Option<u64> = .None
+    for i in 0..r.grips.len() { if r.grips[i].0 == x.of { mine = .Some(i) } }
+    let .Some(i) = mine else { return .None }
+    let pose = r.handed(x.now.pan_deg)
+    // Whoever is put elsewhere, whose camera is another one now, or whose look the game turns, is not thrown there.
+    let turned = (pose.pan_deg - x.now.pan_deg).abs() + (pose.tilt_deg - x.now.tilt_deg).abs()
+    if r.leapt || pose.eye.sub(x.now.eye).length() > 1.0 || turned > 25.0 { next.body.put(pose) }
+    next.was = x.now
+    next.now = pose
+    next.tick = tick
+    next.ran += 1
+    next.body.goes(r.grips[i].1, pose)
+    .Some(next)
+}
+
+/// Keeps what there is for a host that goes back.
+fn Run.keep_carried(mut r: Run, tick: u64) {
+    if !r.keeps { return }
+    if r.kept.is_empty() { r.kept = Vec.filled(BACK, (std.u64.MAX, Hands3 {})) }
+    r.kept[tick % BACK] = (tick, r.carried)
+}
+/// The world was put to another tick: whoever carried a camera then does again.
+fn Run.carried_back(mut r: Run) {
+    let tick = r.room.world.tick
+    r.carried = if !r.kept.is_empty() && r.kept[tick % BACK].0 == tick { r.kept[tick % BACK].1 } else { Hands3 {} }
+}
+
+/// The picture of a shot that goes with somebody, `t` of the way from the tick before to the last.
+fn Run.carried_by(r: Run, slot: u64, m: ShotReady, t: f32) -> Option<(camera.Aim, Lensed)> {
+    let .Some(c) = r.carried.all[slot] else { return .None }
+    if c.of != m.of { return .None }
+    let at = near3(c.was, c.now, t.to_f64())
+    let mm = mm_of(m.shot.wide, FULL)
+    let gate = FULL
+    if m.shot.lens is .Some(l) { mm = l.mm.to_f64(); gate = glass_of(l.of).gate_mm() }
+    let p = bloodgrip.Pose { mm, ..shaken(at, c.body.off(t.to_f64()), (1.0 - r.view.steady).to_f64()) }
+    .Some((aimed(camera.Pose { eye: from_grip(p.eye), look: look_from(p), fov_y: angle_of(mm, gate), roll: (p.roll_deg / DEGREES).to_f32() }, p.focus_m.to_f32()), lensed(p, m.shot.stop)))
+}
+fn shaken(p: bloodgrip.Pose, by: bloodgrip.Off, k: f64) -> bloodgrip.Pose {
+    bloodgrip.Pose { eye: p.eye.add(by.eye.scale(k)), pan_deg: p.pan_deg + by.pan_deg * k, tilt_deg: p.tilt_deg + by.tilt_deg * k, roll_deg: p.roll_deg + by.roll_deg * k, ..p }
+}
+
+/// The view with somebody's hand on it: what is seen, and nothing else. It is not pushed into a wall.
+fn Run.by_hand(r: Run, seen: camera.Seen, t: f32) -> camera.Seen {
+    let .Some(c) = r.carried.all[ON_VIEW] else { return seen }
+    let k = (c.share_was + (c.share - c.share_was) * t) * (1.0 - r.view.steady)
+    if k <= 0.0 { return seen }
+    let off = c.body.off(t.to_f64())
+    let out = seen
+    let way = from_grip(off.eye).scale(k)
+    out.pose.eye = seen.pose.eye.add(way.scale(free(r.room.world.physics, seen.pose.eye, r.cam.rig.ball - 0.01, way)))
+    out.pose.look = camera.Look { yaw: core.maths.wrap_angle(seen.pose.look.yaw - (off.pan_deg / DEGREES).to_f32() * k), pitch: seen.pose.look.pitch + (off.tilt_deg / DEGREES).to_f32() * k }
+    out.pose.roll = seen.pose.roll + (off.roll_deg / DEGREES).to_f32() * k
+    out
+}

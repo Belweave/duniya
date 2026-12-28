@@ -1,0 +1,122 @@
+/// `shots`: every shot of the game's scenes read by numbers, and what is wrong with one said in words. The reading is `stage.Reader`; here it is a command, over
+/// the ticks of the session in which the scenes ran.
+namespace daemon
+
+/// How many of the last ticks are gone over: ten minutes.
+priv const SHOTS_BACK: u64 = 36000
+
+/// One thing that was found at a shot.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct ShotFound {
+    /// `FAULT`: what holds the camera could not do this, or it goes through something. `LOOK`: it is possible, and may look wrong; it can be meant.
+    pub level: str,
+    /// What was looked at: `travel.speed`, `turn.kink`, `set.through`, `seen.hidden` and so on.
+    pub rule: str,
+    /// The second of the shot at which it is worst, and from when to when it lasts.
+    pub at_s: f64,
+    pub from_s: f64,
+    pub to_s: f64,
+    /// Why, in words.
+    pub note: str,
+    /// What to change. For a shot with marks it was tried and it works. Empty where nobody knows better than you.
+    pub fix: str,
+}
+
+/// One shot, or one glide of a scene.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct ShotTold {
+    /// The shot's name; `looks` for a glide.
+    pub name: str,
+    pub scene: str,
+    /// What holds it, in the order they do.
+    pub held_by: str,
+    /// When it begins in its scene and how long it is seen, in seconds.
+    pub begins_s: f64,
+    pub seconds: f64,
+    /// Whether it was read as it ran in this session. If not, it was held against the level as it stands at this tick.
+    pub ran: bool,
+    pub from_tick: u64,
+    pub to_tick: u64,
+    /// The sum of it in a line.
+    pub says: str,
+    pub found: Vec<daemon.ShotFound>,
+}
+
+/// What `shots` read.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct ShotsRead {
+    pub shots: Vec<daemon.ShotTold>,
+    /// How many faults there are in all of them, and how many moments to look at.
+    pub faults: u64,
+    pub looks: u64,
+    /// The world's state, which reading changes nothing in.
+    pub hash: str,
+}
+
+priv fn hundredth(x: f64) -> f64 { let n = x * 100.0; (if n < 0.0 { n - 0.5 } else { n + 0.5 }).to_i64().to_f64() / 100.0 }
+
+/// What was read, and the same as a page of text.
+pub fn Scene.read_shots(mut s: daemon.Scene, only: str, who: Vec<str>) -> (daemon.ShotsRead, str) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.place.is_empty() || s.sessions.is_empty() || s.shown.is_empty() { fail not(.NoLevel, "`${s.level}` is no game's own place, and only a game has scenes", "`load` in the folder of a game (`new` makes one)") }
+    let scenes = s.shown[0].scenes.clone()
+    if scenes.is_empty() { fail not(.NoShots, "the game names no scene: `kit.scenes(mut t, [OPENING])` in the `table` of its door.blood says which there are", "write that line, `swap`, then `shots`; `words Shot` says what a shot is made of") }
+    for name in who {
+        let there = name == "player"
+        for p in s.shown[0].room.people { if p.name == name { there = true } }
+        for p in s.shown[0].room.piece_names { if !p.is_empty() && p == name { there = true } }
+        if !there { fail not(.NoThing, "nobody and nothing is called `$name` in `${s.level}`", "`list` says who is there") }
+    }
+    let reader = stage.Reader.of(scenes, who)
+    let n = std.num.min(s.world.tick, SHOTS_BACK)
+    let before = hash_now(mut s)?
+    if n > 0 { gone_over(mut s, n) { mut r, look => reader.tick(mut r, look) }? }
+    let read = beside<Vec<stage.ShotRead>>(mut s) { mut r => reader.reads(r) } ?? []
+    let out = daemon.ShotsRead { shots: [], faults: 0, looks: 0, hash: hash_text(before) }
+    let page = ""
+    let names: Vec<str> = []
+    for x in read {
+        names.push(x.name.clone())
+        if !only.is_empty() && x.name != only && x.scene != only { continue }
+        let found: Vec<daemon.ShotFound> = []
+        for f in x.findings {
+            if f.level is .Fault { out.faults += 1 } else { out.looks += 1 }
+            // A camera that shakes can have thousands: the first say it all, and the page counts the rest.
+            if found.len() < 40 { found.push(daemon.ShotFound { level: if f.level is .Fault { "FAULT" } else { "LOOK" }, rule: f.rule.clone(), at_s: hundredth(f.at_s), from_s: hundredth(f.from_s), to_s: hundredth(f.to_s), note: f.note.clone(), fix: stage.in_shots(f.fix) }) }
+        }
+        let lines = x.text.lines()
+        let says = if lines.is_empty() { "" } else { lines[0].clone() }
+        let how = if x.ran { "as it ran, ticks ${x.from_tick} to ${x.to_tick}" } else { "it has not run: held against the level as it stands at tick ${x.from_tick}" }
+        page.push("${x.scene}, at ${hundredth(x.when.to_f64())} s: ${if x.name == "looks" { "a glide" } else { "`${x.name}`, ${x.held_by}" }}, seen for ${hundredth(x.seconds.to_f64())} s ($how)\n")
+        for l in lines { page.push("  $l\n") }
+        out.shots.push(daemon.ShotTold { name: x.name.clone(), scene: x.scene.clone(), held_by: x.held_by.clone(), begins_s: hundredth(x.when.to_f64()), seconds: hundredth(x.seconds.to_f64()), ran: x.ran, from_tick: x.from_tick, to_tick: x.to_tick, says, found })
+    }
+    if out.shots.is_empty() { fail not(.NoShot, "no shot and no scene is called `$only`; there are ${std.text.join(names, ", ")}", "`shots` reads all of them") }
+    (out, page)
+}
+
+/// Read every shot of the game's scenes and say what is wrong with it: where it is abrupt, what holds it could not do, which wall it goes through, when somebody leaves the picture, and what mends it.
+@derive(cmd.Command)
+@cmd.Command(area: .Judge,
+    when: "you wrote or changed a scene: a jerk is in no still picture, and this says the second, the reason and what mends it. Step until the scene is over first, and it is read as it ran, with everybody where they were",
+    when_not: "you want to know whether a shot is good: film it and look; this counts, and knows no taste",
+    next: "film look swap",
+    example: "shots",
+    errors: "no_world: the session holds no world, so load first; no_level: the session's world is not a game's own place; no_shots: the game names no scenes in its door.blood; no_shot: no shot and no scene has that name; no_thing: nobody and nothing has the name given with `--who`; edit_refused: an edit waits for the next tick, so step first; no_such_tick: the ticks could not be gone over; no_light: the level has no light of its own; hash_differs: going over the ticks again came to another world, a fault in the engine; sim_stopped: the ticks could not be made again, a fault in the engine; image_missing: the tape names an image of the game that is not kept here; game_refused: the game could not be started again; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct Shots {
+    /// One shot or one scene by its name. Left out: all of them.
+    @cmd.Command(positional: true)
+    name: str = "",
+    /// Who or what else should be seen, by name: `player`, a person, a piece. A shot says so itself with `.shows(..)`.
+    who: Vec<str> = [],
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn shots(a: Shots) -> cmd.Did<daemon.ShotsRead> needs { daemon.Worlds } fails { cmd.Refusal } {
+    let (got, page) = Worlds.shots(a.name, a.who)?
+    let unchecked = cmd.Unchecked.of("nobody has watched it: whether a shot is good, and whether a LOOK is meant, is for whoever wrote it")
+        .and("a piece that is only seen (`.air()`), smoke and signs stop no camera and hide nobody here")
+    let still = false
+    for s in got.shots { if !s.ran { still = true } }
+    let unchecked = if still { unchecked.and("what has not run in this session: where people and gates are by then is not known. Step until the scene is over, then read again") } else { unchecked }
+    cmd.Done.new(unchecked).with_proof("state-hash", "after", got.hash).with_page(page.trim()).answer(got)
+}

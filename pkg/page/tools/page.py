@@ -139,6 +139,7 @@ def faults(folder):
             if w in data: bad.append(f"making: {name} has {making} in it ({w.decode()!r})")
     if policy(html) not in html: bad.append("policy: index.html does not forbid the browser every server but its own")
     if what["module"] not in there or not set(ours) <= set(there): return bad
+    bad += ship.uncredited(there[what["module"]], there.get("notices.txt", b"").decode())
     try: asks, gives = door(there[what["module"]])
     except (Refused, IndexError, UnicodeDecodeError) as e: return [*bad, f"program: {e}"]
     offered = set(re.findall(r"\b((?:bgpu|duniya)_\w+):", b"".join(there[o] for o in ours).decode()))
@@ -197,7 +198,7 @@ def make(manifest, out, half=None):
     for w, data in {**raw, "all": None}.items():
         a, b = (len(data), len(gzip.compress(data, 9))) if data is not None else (sum(map(len, raw.values())), sum(len(gzip.compress(d, 9)) for d in raw.values()))
         print(f"  {a:>10,} bytes  {b:>10,} gzipped  {w}")
-    print(f"  packages: {' '.join(used)}\n  held: files names sizes paths root elsewhere making policy asks; seconds={time.time() - began:.0f}")
+    print(f"  packages: {' '.join(used)}\n  held: files names sizes paths root elsewhere making credits policy asks; seconds={time.time() - began:.0f}")
     return 0
 
 
@@ -220,7 +221,7 @@ def main(a):
         if len(a) == 2 and a[0] == "--check":
             bad = faults(a[1])
             for b in bad: print(f"NOT HELD {b}")
-            if not bad: print("held: files names sizes paths root elsewhere making policy asks")
+            if not bad: print("held: files names sizes paths root elsewhere making credits policy asks")
             return 1 if bad else 0
         out, half = ROOT / "out", None
         while len(a) > 2 and a[-2] in ("--out", "--half"):

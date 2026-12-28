@@ -19,6 +19,8 @@ pub struct Run {
     folk: Vec<kit.PersonNow> = []
     /// The player was put elsewhere at once since the last picture: the camera is there and does not run after them.
     put: bool = false
+    /// The same, in the last tick.
+    priv leapt: bool = false
     /// What the scene, if one runs, has of the picture: after the tick before, and after the last.
     was_seen: scene.View = scene.View {}
     seen: scene.View = scene.View {}
@@ -45,6 +47,17 @@ pub struct Run {
     dims_before: Vec<f32> = []
     /// Done to the world with the next tick, and written into its record: as where the player begins, when that is not the level's start.
     edits: Vec<sim.Edit> = []
+    /// The shots of the game's scenes (`shots.blood`), and whoever carries a camera (`held.blood`).
+    scenes: Vec<kit.Scene> = []
+    shots: Vec<ShotReady> = []
+    through: Through = Through {}
+    carried: Hands3 = Hands3 {}
+    priv grips: Vec<(u64, bloodgrip.Grip)> = []
+    /// Where the player looked in the last tick.
+    priv looked: camera.Look = camera.Look {}
+    /// The host goes back to earlier ticks, and what was carried then is to be there again.
+    keeps: bool = false
+    priv kept: Vec<(u64, Hands3)> = []
     priv snap: sim.Snapshot = sim.Snapshot.new()
 }
 
@@ -90,6 +103,8 @@ fn Run.asks_what_is_seen(mut r: Run, session: play.Session) needs { api.Ask } {
     if r.keys_from != session.id() {
         let raw = session.ask(mut r.room.world, kit.ASKS_KEYS, 0) ?? api.NONE
         r.takes_keys(session.id(), raw)
+        let scenes = session.ask(mut r.room.world, kit.ASKS_SCENES, 0) ?? api.NONE
+        r.takes_scenes(scenes)
     }
 }
 
@@ -122,13 +137,20 @@ fn Run.with_figure(mut r: Run, f: (mut Moving, mut sim.World) -> ()) {
 fn Run.after_tick(mut r: Run) {
     r.hashes.push(r.snap.hash())
     if r.tape.len() > 0 && r.room.light.torch { r.torch.tick(r.tape.at(r.tape.len() - 1).input(0), r.room.speaks, r.say.torch) }
+    if r.tape.len() > 0 { r.looks_by(r.tape.at(r.tape.len() - 1).input(0)) }
     r.follow()
 }
 
 /// The same for a world that somebody else steps: what the player's hands did in the tick is told.
 pub fn Run.took(mut r: Run, input: sim.Input) {
     if r.room.light.torch { r.torch.tick(input, r.room.speaks, r.say.torch) }
+    r.looks_by(input)
     r.follow()
+}
+
+fn Run.looks_by(mut r: Run, input: sim.Input) {
+    if input.hands is .Some(h) { r.looked = camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } }
+    if r.say.looks is .Some(to) { r.looked = look_to(to) }
 }
 
 /// What is seen takes up the world as the last tick left it: where everything was and is, and the figure.
@@ -138,7 +160,8 @@ pub fn Run.follow(mut r: Run) {
     r.landed = 0.0
     for h in r.room.world.frame.happened { if h.did == .Landed && h.walker.handle.index == 0 { r.landed = h.speed } }
     let landed = r.landed
-    if was_put(r.before.walker, r.now.walker) {
+    r.leapt = was_put(r.before.walker, r.now.walker)
+    if r.leapt {
         // One who was put elsewhere was never between.
         r.put = true
         r.before.walker = r.now.walker
@@ -148,6 +171,8 @@ pub fn Run.follow(mut r: Run) {
         let (a, b) = (r.before.bodies[i], r.now.bodies[i])
         if a.body == b.body && b.position.sub(a.position).length_squared() > LEAPS * LEAPS { r.before.bodies[i] = b }
     }
+    // Before those who were put elsewhere are drawn as if they had always been there.
+    r.carries()
     r.others_follow()
 }
 
@@ -175,8 +200,10 @@ pub fn Run.settle(mut r: Run) {
     r.now = Still.of(r.room.world)
     r.before = Still.of(r.room.world)
     r.landed = 0.0
+    r.leapt = false
     r.with_figure { mut m, mut w => m.settle(w) }
     r.others_settle()
+    r.carried_back()
 }
 
 /// How much of a way a ball gets in the world.
@@ -222,22 +249,30 @@ pub fn Run.turned(r: Run, was: camera.Look, now: camera.Look) -> camera.Look {
 
 /// The camera's next picture, `t` of the way from the tick before to the last, `seconds` after the picture before. `look` is the player's own.
 pub fn Run.look(mut r: Run, look: camera.Look, t: f32, seconds: f32) -> camera.Seen {
+    // At the very first picture nobody has made a tick.
+    if r.room.world.tick == 0 { r.looked = look }
+    r.carries()
     let seen = r.by_view(look, t, seconds)
+    seen = r.by_hand(seen, t)
     let inside = r.inside_of(t)
     // After a skip there is no way from the picture before to this one.
     let v = if r.hurried > 0 { r.seen } else { scene.View.between(r.was_seen, r.seen, t) }
     r.hurried = 0
-    if v.eyes == 0.0 && !r.handing.begun { return seen }
+    if v.eyes == 0.0 && !r.handing.begun { if r.through.of != 0 || r.through.eyes != 0.0 { r.through = Through {} }; return seen }
+    // A shot that is cut to is there for the whole of the tick.
+    if v.films is .Some(_) && r.was_seen.eyes == 0.0 && r.seen.eyes >= 1.0 { v.eyes = 1.0 }
     let (mine, ball) = (camera.Aim { pose: seen.pose, reach: seen.away }, r.cam.rig.ball)
     let handing = r.handing
-    if v.eyes > 0.0 && v.eyes < 1.0 { v.choose(mut handing, mine, inside, ball) { from, radius, along => free(r.room.world.physics, from, radius, along) } }
-    let pose = v.picture(mut handing, mine)
+    let shot = r.through.of
+    let other = r.scene_aim(v, mine, t)
+    if v.eyes > 0.0 && v.eyes < 1.0 { handing.choose(mine, other, inside, ball) { from, radius, along => free(r.room.world.physics, from, radius, along) } }
+    let pose = handing.picture(mine, other, camera.eased(v.eyes))
     r.handing = handing
     if v.eyes < 1.0 {
         pose.eye = camera.in_sight(pose.eye, inside, ball, camera.eased(v.eyes)) { from, radius, along => free(r.room.world.physics, from, radius, along) }
     }
     // What is said of the player's camera is said of the picture: how far it is from the walker, and nothing is in the way of a scene's.
-    camera.Seen { pose, away: pose.eye.sub(inside).length(), blocked: seen.blocked && v.eyes < 1.0, jumped: seen.jumped && v.eyes < 1.0 }
+    camera.Seen { pose, away: pose.eye.sub(inside).length(), blocked: seen.blocked && v.eyes < 1.0, jumped: seen.jumped && v.eyes < 1.0 || r.through.of != shot && r.through.part >= 1.0 && v.eyes >= 1.0 }
 }
 
 /// Whether the eye is nearer to anything than the camera's ball, less a centimetre and a half: THE check of the promise, asked of the world anew.

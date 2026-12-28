@@ -200,7 +200,7 @@ def piece(g):
     """Every piece of MORE.md, put in in its order as the page says, each taken by a swap and seen to do what it says."""
     page = (g.at / "MORE.md").read_text()
     code = re.findall(r"^```blood\n(.*?)^```", page, re.M | re.S)
-    if not g.hold("the page has its twenty-eight pieces of code", len(code) == 28, len(code)): return
+    if not g.hold("the page has its thirty pieces of code", len(code) == 30, len(code)): return
     behind = lambda mark: lambda new: lambda old: old.replace(mark, mark + new, 1)
     before = lambda mark: lambda new: lambda old: old.replace(mark, new + mark, 1)
     instead = lambda line: lambda new: lambda old: re.sub(line, lambda _: new, old, count=1, flags=re.M)
@@ -275,6 +275,15 @@ def piece(g):
         if k == 12: g.edit("game.blood", lambda t: t.replace("    g.cat.lives(", "    if api.World.tick() % 300 == 0 { g.folk.noise(kit.player(), 14.0) }\n    g.cat.lives(", 1)); g.taken("kept")
         did.append(who(g.do("step 60"), "cat")["does"])
     g.hold("the cat comes near to who stands still, and flees when something bangs", any("comes near" in d for d in did) and any("flees" in d for d in did[12:]), did)
+    # ---- a camera that somebody holds: the scene once more, now with two shots, read as it ran
+    put((28, "game", instead(r"^const OPENING: (?s:.*?)^\] \}\n")), (29, "door", table)); g.do("load --replace")
+    r = g.do("shots down"); g.hold("before it has run a shot is read against the level as it stands", r["faults"] == 0 and r["shots"][0]["ran"] is False and "can make this move" in r["shots"][0]["says"], r)
+    g.do("step 620"); r = g.do("shots")
+    g.hold("then the scene is read as it ran: a crane, and one who walks behind them, and nothing is wrong with either", [s["name"] for s in r["shots"]] == ["down", "behind"] and all(s["ran"] for s in r["shots"]) and r["faults"] == 0, r)
+    g.edit("game.blood", lambda t: t.replace(".mark(4.2, kit.at(1.0, 2.1, -6.6)", ".mark(1.2, kit.at(1.0, 2.1, -9.6)")); g.do("load --replace"); g.do("step 620"); r = g.do("shots down")["shots"][0]
+    g.hold("a crane that is torn round and goes through the wall is a fault, by the second and the wall's name, and it is said what mends it",
+        any(f["rule"] == "set.through" and "`piece-" in f["note"] for f in r["found"]) and any(f["rule"].startswith("travel.") and f["level"] == "FAULT" and f["fix"] for f in r["found"]), r)
+    g.edit("game.blood", lambda t: t.replace(".mark(1.2, kit.at(1.0, 2.1, -9.6)", ".mark(4.2, kit.at(1.0, 2.1, -6.6)"))
     # ---- the hunter out of `minds`, his world held against that of the kit's own
     ends = []
     for copied in (False, True):
@@ -306,7 +315,7 @@ def pad(g):
 def feel(g):
     """Every feel of FEEL.md in the same yard, one after another, each begun anew: the same hand on the stick, and another thing each time."""
     code = re.findall(r"^```blood\n(.*?)^```", (g.at / "FEEL.md").read_text(), re.M | re.S)
-    if not g.hold("the page has its twelve pieces of code", len(code) == 12, len(code)): return
+    if not g.hold("the page has its sixteen pieces of code", len(code) == 16, len(code)): return
     born = (g.at / "game/src/feel.blood").read_text()
     def feels(name, *of):
         text = born
@@ -333,6 +342,7 @@ def feel(g):
     g.do("load --replace"); g.do("step 1"); a = g.do("step 1")["player"]["at"]; b = g.do("step 60 --walk forward --jump")["player"]["at"]
     g.hold("a body of its own: the stick alone goes nowhere, a press throws it", math.hypot(*ahead) < 0.05 and b["z"] - a["z"] > 1.5, (ahead, a, b))
     # ---- nobody: a marble in the same yard, and then it is as it was
+    held(g, code)
     files = {f: (g.at / "game/src" / f).read_text() for f in ("level.blood", "game.blood")}
     g.edit("level.blood", lambda t: t.replace("    let all: Vec<kit.Piece> = [\n", "    let all: Vec<kit.Piece> = [\n" + code[8], 1))
     g.edit("game.blood", lambda t: re.sub(r"^fn after\(.*\n", 'fn after(mut _g: State) needs { api.World } { let _ = kit.becomes(LEVEL, "marble") }\n', t, flags=re.M))
@@ -344,6 +354,22 @@ def feel(g):
     # ---- edges: the yard as it came is closed; with a wall gone it is not; and with the footing nobody is lost
     (g.at / "game/src/feel.blood").write_text(born); g.edit("game.blood", lambda t: re.sub(r"^fn after\(.*\n", lambda _: "fn after(mut g: State) needs { api.World } {\n" + code[11] + "}\n", t, flags=re.M)); g.do("load --replace")
     r = g.do("roam --places 900"); g.hold("the yard is closed all round", r.get("falls") == [] and r.get("traps") == [] and r.get("stuck") == [] and r.get("reached", 0) > 100, r)
+
+
+def held(g, code):
+    """Somebody has the camera in the hand: another picture, the same world, and a key that takes the hand away."""
+    feel = g.at / "game/src/feel.blood"; was, state = feel.read_text(), (g.at / "game/src/game.blood").read_text()
+    ends = []
+    for hand in (False, True):
+        g.edit("game.blood", lambda t: t.replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n" + code[13], 1)) if not hand else None
+        text = re.sub(r"^fn view\(.*?(\}\n(?=\n|\Z))", lambda _: code[12] if hand else code[12].replace("held: .Some(kit.Held { by: .Shoulder, sway: kit.Sway { steps: 0.8 } })", "held: .None"), was, count=1, flags=re.M | re.S)
+        text = text.replace('kit.key("Enter", .Back)\n', 'kit.key("Enter", .Back)\n' + code[14]); text = re.sub(r"(\nfn moves\(.*?\n)\}\n", lambda m: m.group(1) + code[15] + "}\n", text, count=1, flags=re.S)
+        feel.write_text(text); g.do("load --replace")
+        s = g.do("step 90 --walk forward"); a = g.do("look")["hash"]; again = g.do("look")["hash"]
+        g.do("rewind --to 60"); g.do("step 30"); back = g.do("look")["hash"]
+        ends.append((s["hash"], s["player"]["at"], a)); g.hold("the same tick has the same picture, also after going back", a == again == back, (a, again, back))
+    g.hold("a hand on the camera is seen, and the world knows nothing of it", ends[0][:2] == ends[1][:2] and ends[0][2] != ends[1][2], ends)
+    feel.write_text(was); (g.at / "game/src/game.blood").write_text(state)
 
 
 def half(base, name, f):
