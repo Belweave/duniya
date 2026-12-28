@@ -20,7 +20,7 @@ It needs Bun and nothing else. All the words are in `index.html`, and the setup 
 | `src/feel.ts` | Springs for the eye and the hand: the drop when touched, lanterns, rings on the water, who looks where |
 | `src/page.ts`, `src/define.ts`, `src/twin.ts` | The exhibits |
 | `brand/` | The mark. `brand/sheet.html` shows every size and ground |
-| `engine/` | Two real pictures from `duniya look` |
+| `engine/` | Real pictures from the engine: two from `duniya look`, and the stall of [`examples/ramen`](../examples/ramen/) |
 
 **The garden is a model of the engine's ideas and not the engine.** The page says so; keep it so. Every number about the engine on the page has its source in [`docs/status.md`](../docs/status.md).
 

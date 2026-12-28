@@ -21,6 +21,7 @@ const shots: Record<string, Shot> = {
   bits: { at: [0, 0, 0], yaw: .785, pitch: 1.2, span: 38, y: 0, py: .46 },
   kind: { at: [0, 0, 0], yaw: .785, pitch: .3, span: 20, y: 0 },
   drive: { at: [-3, 1, -3], yaw: .62, pitch: .4, span: 40, y: -.1, py: .5 },
+  made: { at: [0, 1, 0], yaw: .785, pitch: .3, span: 40, y: -1.3, py: -1.05, pspan: 44 },
   today: { at: [0, 2, 0], yaw: .785, pitch: .26, span: 28, y: -.12, py: .5 },
   name: { at: [0, 1, 0], yaw: .785, pitch: .34, span: 33, y: -.92, py: -.5, pspan: 40 },
   end: { at: [0, 1.4, 0], yaw: .785, pitch: .34, span: 27, y: -.06, py: .42, pspan: 34 },
@@ -97,7 +98,7 @@ export class World {
       if (side) { cx = W * .76; span = 38 }
       else if (this.phone) span = Math.max(span, 36 * H / W * (s.span < 20 ? .5 : 1))
       else if (id === "drive") { const free = words.getBoundingClientRect().left - W * .018; span = Math.max(36, 37 * H / (free * 1.12)); cx = free - 18 * H / span } // all of the city, in the room beside the panel
-      else if (id !== "name" && id !== "kind") {
+      else if (id !== "name" && id !== "kind" && id !== "made") {
         const box = words.getBoundingClientRect(), gap = W * .018, near = 1.05
         if (box.left < W * .3) { // words on the left: the garden's left corner stands clear of them
           const tip = -Math.min(...across) * near, free = W * .84 - box.right - gap

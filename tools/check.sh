@@ -34,6 +34,8 @@ case "${1:-}" in
     *) echo "RED: do not know $1"; exit 2 ;;
 esac
 ran=0
+# Heavy work takes turns on a machine: five gates at once brought a laptop to a load of 158 on 27 December 2026.
+[ -n "${DUNIYA_TURN:-}" ] || ! command -v python3 >/dev/null 2>&1 || exec tools/turn.py tools/check.sh "$@"
 # Another job may be taking a time on this machine and have asked for quiet: hold, for some minutes at most.
 [ -n "${DUNIYA_QUIET_MINE:-}" ] || tools/quiet.sh wait
 unset DUNIYA_JUDGE_TIMES
@@ -105,11 +107,11 @@ same_world() {
 # Planted faults: a failing assert; and CC=/nonexistent, which makes every test "refused".
 # With --quick only the packages a change can have broken are tested, and Blood may answer from its cache.
 tests() {
-    what="pkg tools/motion"
+    what="pkg examples tools/motion"
     if [ "$level" = quick ]; then
         unset BLOOD_NO_VERDICT_CACHE
         what=$(python3 tools/affected.py) || return 1
-        [ "$what" != ALL ] || what="pkg tools/motion"
+        [ "$what" != ALL ] || what="pkg examples tools/motion"
         [ -n "$what" ] || { echo "no package is touched since origin/main: no test to run"; return 0; }
         echo "testing:" $what
     fi
@@ -220,7 +222,7 @@ ship() {
 step clock   "the world has no hidden clock"           no_hidden_clock
 # A folder of the maintainers' own, not in a published copy, has a check of its own.
 [ ! -d private ] || step private "what stays in private/ stays there" private/tools/check.sh
-step check   "types and ownership"                     blood check pkg tools/motion
+step check   "types and ownership"                     blood check pkg examples tools/motion
 step tests   "tests, by their counts"                  tests
 if [ "$level" = quick ]; then
     left_out "bits program lint one world driven picture swap play sense" "--quick"

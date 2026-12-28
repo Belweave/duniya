@@ -61,6 +61,7 @@ software renderer. Numbers are of the MacBook unless they say otherwise, and it 
 - **No saves** but tapes.
 - **No Windows and no console.** On Linux there is no window.
 - **`--host`**, to drive a daemon on another machine, is refused.
-- Open worlds and multiplayer are not what Duniya is for.
+- **No multiplayer yet.** A world has one player and nothing goes over a network. The engine is being kept ready for it.
+- Open worlds are not what Duniya is for.
 
 The [design](design/) describes much that is not built. Each chapter says so where it matters.

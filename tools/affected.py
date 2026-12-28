@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Which packages can a change have broken? Prints their folders, one a line: every package under
-pkg/ with a file that differs from BASE (default origin/main) or is not tracked yet, and every
+pkg/ and examples/ with a file that differs from BASE (default origin/main) or is not tracked yet, and every
 package that depends on one, however far off. Prints `ALL` when it cannot tell: no such BASE, or a
 change to what every package stands on (the workspace, vendor/). A change to game/ counts as one to `play`
 and `live`, which build it. Documents affect no package.
@@ -26,22 +26,22 @@ def main():
     files = a[1:] if a[:1] == ["--files"] else changed(a[0] if a else "origin/main")
     if files is None: return ["ALL"]
     folder, deps = {}, {}
-    for f in sorted(root.glob("pkg/*/package.blood")):
+    for f in sorted(root.glob("pkg/*/package.blood")) + sorted(root.glob("examples/*/package.blood")):
         names = re.findall(r'name: *"([a-z_0-9]+)"', f.read_text())
-        folder[names[0]] = f.parent.name; deps[names[0]] = set(names[1:])
+        folder[names[0]] = f"{f.parent.parent.name}/{f.parent.name}"; deps[names[0]] = set(names[1:])
     name = {v: k for k, v in folder.items()}
     hit = set()
     for f in files:
         p = f.split("/")
-        if p[0] == "pkg" and len(p) > 2:
-            if p[1] not in name: return ["ALL"]
-            hit.add(name[p[1]])
+        if p[0] in ("pkg", "examples") and len(p) > 2:
+            if "/".join(p[:2]) not in name: return ["ALL"]
+            hit.add(name["/".join(p[:2])])
         elif p[0] == "game": hit |= {"play", "live"}
         elif p[0] in ("vendor", "workspace.blood", "package.lock", ".gitmodules"): return ["ALL"]
     while True:
         more = {n for n, d in deps.items() if d & hit} - hit
         if not more: break
         hit |= more
-    return [f"pkg/{folder[n]}" for n in sorted(hit)]
+    return [folder[n] for n in sorted(hit)]
 
 print("\n".join(main()))

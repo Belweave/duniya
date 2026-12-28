@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Several agents share one machine, and it is somebody's desk. Heavy commands take turns: a few at once, the rest wait.
+
+  tools/turn.py COMMAND...    waits for a free place, runs COMMAND at low priority, gives the place back.
+                              Exit: the command's own.
+  tools/turn.py               says who is at work.
+
+Heavy: a build, a test run, a gate, planted faults, a picture, a film. tools/check.sh takes a place by itself for all it runs,
+and a command started inside a turn does not wait for a second one. The places belong to the machine, not to a checkout.
+A place is a file lock: whoever dies gives it back at once. DUNIYA_TURNS sets how many there are; 2 unless told otherwise.
+Planted faults: tools/turn_test.py.
+"""
+import fcntl, os, signal, subprocess, sys, time
+
+PLACES = int(os.environ.get("DUNIYA_TURNS", "2"))
+ROOM = os.environ.get("DUNIYA_TURN_DIR") or os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "duniya", "turns")
+NICE = 10
+
+
+def take():
+    """A place that nobody holds, or None. The lock lives as long as the file is open, and no child inherits it."""
+    for n in range(PLACES):
+        f = open(os.path.join(ROOM, str(n)), "a+")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            f.close()
+
+
+def at_work():
+    lines = []
+    for n in range(PLACES):
+        with open(os.path.join(ROOM, str(n)), "a+") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                f.seek(0)
+                lines.append(f.read().strip() or "starting")
+    return lines
+
+
+def main(command):
+    os.makedirs(ROOM, exist_ok=True)
+    if not command:
+        lines = at_work()
+        print(f"turn: {len(lines)} of {PLACES} places taken", *lines, sep="\n  ")
+        return 0
+    if os.environ.get("DUNIYA_TURN"):
+        os.execvp(command[0], command)
+    place = take()
+    if place is None:
+        print("turn: waiting for a place. At work:", *at_work(), sep="\n  ", file=sys.stderr, flush=True)
+        began = time.time()
+        while place is None:
+            time.sleep(1)
+            place = take()
+        print(f"turn: began after {time.time() - began:.0f} s", file=sys.stderr, flush=True)
+    place.truncate(0)
+    place.write(f"{os.getpid()} since {time.strftime('%H:%M')} in {os.getcwd()}: {' '.join(command)[:120]}\n")
+    place.flush()
+    child = subprocess.Popen(command, env={**os.environ, "DUNIYA_TURN": "1"},
+                             preexec_fn=lambda: os.nice(max(0, NICE - os.nice(0))))
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda n, _: child.send_signal(n))
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # the terminal has told the child too
+    code = child.wait()
+    return 128 - code if code < 0 else code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
