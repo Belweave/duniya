@@ -57,6 +57,7 @@ CAT = "a cat keeps its distance from one who walks, comes to one who stands stil
 STATUE = "a statue comes while nobody looks, and stands in the very tick somebody does"
 DRAWN = "everybody is drawn in their own colours, steps like the player, and is not smeared when they are put elsewhere"
 FREE = "six who hunt at once ask for no memory once they run, and the time of a tick is said"
+INSIDE = "a scene that begins inside a shot shows it from there, watched and from the first picture"
 FILM = "a scene has the first picture, glides, walks somebody, gives all back with no cut, and skipped it ends in the same world"
 LAMP = "a lamp goes with whoever carries it, a beacon turns, and neither is known to the world"
 FILE = "sounds of one's own are read when the level is made: one that is missing or broken is refused by its name"
@@ -220,7 +221,8 @@ PLANTS = [
     ("who looks is not known", K + "senses.blood", "wide, far, at(w.at.x, w.at.y + high, w.at.z)) { return true } }", "wide, far, at(w.at.x, w.at.y + high, w.at.z)) { return false } }", "pkg/stage", STATUE),
     ("one who is put elsewhere is smeared over the picture", S + "clad.blood", "if !again && s.next < s.was.len() { s.was[s.next] = .None }", "let _ = again", "pkg/stage", DRAWN),
     ("a scene that is skipped is broken off", K + "scene.blood", "{ p.control.skip() }", "{ p.control.skip(); p.runs = false; p.sent.clear() }", "pkg/stage", FILM),
-    ("the first picture is the player's", K + "scene.blood", "            p.control.eyes.now = 1.0\n", "", "pkg/stage", FILM),
+    ("the first picture is the player's", K + "scene.blood", "fov_y: wide * TO_RADIANS }, 0.0)\n            p.control.eyes.now = 1.0\n", "fov_y: wide * TO_RADIANS }, 0.0)\n", "pkg/stage", FILM),
+    ("the first picture is the player's, though a shot begins there", K + "scene.blood", "shot.stands_first(), 0.0)\n            p.control.eyes.now = 1.0\n", "shot.stands_first(), 0.0)\n", "pkg/stage", INSIDE),
     ("a lamp stays when who carries it goes", S + "moved.blood", "        if l.moves is .Carried { by } { who = r.carrier(by, t) }\n", "", "pkg/stage", LAMP),
     ("a sound that is not there is left out in silence", S + "own.blood", "catch { _ => fail NoPlace { why: \"the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder\" } }", "catch { _ => continue }", "pkg/stage", FILE),
     ("the game cannot turn a loop down", S + "own.blood", "to = std.f32.clamp(l.to, 0.0, 8.0)", "to = 1.0 + 0.0 * l.to", "pkg/stage", LOOP),
