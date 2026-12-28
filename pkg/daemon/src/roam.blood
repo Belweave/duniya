@@ -1,0 +1,140 @@
+/// `roam`: somebody goes everywhere in a game's own place, by the real hands and the real ticks, and says where they fell out of it and where they got stuck.
+/// The search is `stage.roams`; here it is a command, with the world taken back afterwards and a tape for each thing that was found.
+namespace daemon
+
+/// How many places a search goes on from, at most.
+pub type RoamPlaces = u64 where self >= 20 && self <= 20000
+
+/// One thing that was found.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct RoamFault {
+    /// Where the feet were last on something: the edge that was left, or the place itself.
+    pub at: daemon.At,
+    /// What was stood on there, by its name in `list`; empty where nobody can say.
+    pub on: str,
+    /// Which way they went, in degrees: 0 along +z, 90 along +x. Null for a place one is only stuck in.
+    pub went: Option<f64>,
+    /// They jumped: at a plain run it may not happen here.
+    pub jumped: bool,
+    /// How many times it happened near there, and for a trap how many places it is wide.
+    pub times: u64,
+    pub places: u64,
+    /// The tape that does it again, from the tick 0 of this level: `tape-run FILE` ends in it, and `look`, `film` and `rewind` show it.
+    pub tape: str,
+    pub ticks: u64,
+}
+
+/// Something that was stood on, and where on it one was highest.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct RoamHigh { pub on: str, pub at: daemon.At }
+
+/// What `roam` found.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct RoamDone {
+    /// Out of the level, and the game did not bring them back.
+    pub falls: Vec<daemon.RoamFault>,
+    /// Places that one gets into and not out of. A pit that is meant is one too: whoever made the level knows.
+    pub traps: Vec<daemon.RoamFault>,
+    /// Places where no way of the stick moves anybody.
+    pub stuck: Vec<daemon.RoamFault>,
+    /// How many places were reached, and from how many of them it was gone on. When the second is smaller the search ended early, and what lies beyond was not tried.
+    pub reached: u64,
+    pub gone_on: u64,
+    pub whole: bool,
+    /// How often the game itself put the player elsewhere: a fall it knows of, a guard, a door.
+    pub put_back: u64,
+    /// How many different states of gates, lifts and other things that go were met. 1: nothing was opened, and what is behind a shut gate was not seen.
+    pub states: u64,
+    /// The lowest and the highest place that was stood on, and the corners of all of them.
+    pub from: daemon.At,
+    pub to: daemon.At,
+    /// The highest eight things that were stood on. Is there a roof or the top of a wall among them that nobody should reach?
+    pub highest: Vec<daemon.RoamHigh>,
+    /// The ticks that were made for it. The world is back where it was.
+    pub ticks: u64,
+    pub hash: str,
+}
+
+/// What a search is, before its tapes are written.
+pub struct Roaming { pub done: daemon.RoamDone, pub tapes: Vec<(str, Vec<u8>)> }
+
+/// The name of a body, without the level's.
+priv fn called(s: daemon.Scene, b: phys.Body) -> str {
+    for r in s.names.rows() { if r.thing is .Body { body } && body == b { return r.name.clone() } }
+    ""
+}
+
+pub fn Scene.roam(mut s: daemon.Scene, places: u64, jumps: bool, uses: bool) -> daemon.Roaming needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.place.is_empty() || s.sessions.is_empty() || s.shown.is_empty() { fail not(.NoLevel, "`${s.level}` is no game's own place, and only there is a player with a game", "`load` in the folder of a game (`new` makes one)") }
+    if !s.waiting.is_empty() { fail not(.WorldKept, "${s.waiting.len()} edit(s) wait for the next tick, and a tape could not say what the search began with", "step 1") }
+    if !s.shown[0].has_person() { fail not(.NoPerson, "nobody walks in this game: its player is a thing, and the search goes on foot", "`tape-run` with a tape of your own, for the ways that thing can take") }
+    let level = s.place[0].level.clone()
+    let named = s.shown[0].room.named.clone()
+    let before = hash_now(mut s)?
+    let got = Stage.roam(s.sessions[0], mut s.world, level, named, stage.Roam { places, jumps, uses })?
+    let after = hash_now(mut s)?
+    if before != after { fail not(.HashDiffers, "the world was in state ${hash_text(before)} and is in state ${hash_text(after)} after the search was taken back", "report it; `load --replace` to go on") }
+    put_there(mut s)
+    let done = daemon.RoamDone {
+        falls: [], traps: [], stuck: [], reached: got.reached, gone_on: got.gone_on, whole: got.reached == got.gone_on, put_back: got.put_back, states: got.states
+        from: at_of(got.low), to: at_of(got.high), highest: [], ticks: got.ticks, hash: hash_text(after)
+    }
+    let stood = got.stood.clone()
+    stood.sort_by() { a, b => { let ((_, p), (_, q)) = (a, b); if p.y > q.y { .Less } else if p.y < q.y { .Greater } else { .Equal } } }
+    for i in 0..std.num.min(stood.len(), 8) { let (b, at) = stood[i]; done.highest.push(daemon.RoamHigh { on: called(s, b), at: at_of(at) }) }
+    let tapes: Vec<(str, Vec<u8>)> = []
+    let now = s.world.tick
+    for f in got.found {
+        let kind = match f.what { .Falls => "fall", .Trap => "trap", .Stuck => "stuck" }
+        let n = match f.what { .Falls => done.falls.len(), .Trap => done.traps.len(), .Stuck => done.stuck.len() }
+        // More than these nobody reads: the first are mended, and the search is made again.
+        if n >= 12 { continue }
+        let tape = s.tape.clone()
+        tape.truncate(now)
+        for h in f.hands { tape.push(h, []) catch { _ => fail stopped("a tape of the search could not be written") } }
+        let out = std.bytes.Bytes.with_capacity(128 + tape.len() * 6)
+        let images = [i.clone() for i in s.images if i.from_tick <= now]
+        world.TapeFile.encode(s.level, s.start, .None, images.view_of(), tape, mut out)
+        tapes.push(("$kind-${n + 1}.tape", out.into_vec()))
+        let row = daemon.RoamFault { at: at_of(f.last), on: called(s, f.on), went: if f.what is .Falls { .Some((f.way * 57.29578).round().to_f64()) } else { .None }, jumped: f.jumped, times: f.times, places: f.places, tape: "$kind-${n + 1}.tape", ticks: tape.len() }
+        match f.what { .Falls => done.falls.push(row), .Trap => done.traps.push(row), .Stuck => done.stuck.push(row) }
+    }
+    daemon.Roaming { done: move done, tapes: move tapes }
+}
+
+/// Go everywhere in a game's own place by itself, and say where one falls out of it, where one gets stuck, and how high one gets. It takes up to some minutes, and the daemon answers nobody else meanwhile.
+@derive(cmd.Command)
+@cmd.Command(area: .Judge,
+    when: "a level is made or changed, before anybody plays it: nobody finds every edge by hand. Also in the middle of a game, once a gate is open or the water is out: it begins from the world as it is",
+    when_not: "you want to know whether the level is good, or can be won: it has no goal, and what it calls a trap may be meant",
+    next: "tape-run look",
+    example: "roam",
+    errors: "no_world: the session holds no world, so load first; no_level: the session's world is not a game's own place; world_kept: an edit waits for the next tick, so step first; no_person: the game's player is a ball or a boat and nobody walks; outside_project: the folder is not inside the project; file_failed: a tape could not be written; hash_differs: the world did not come back as it was, a fault in the engine; sim_stopped: the game or the simulation refused a tick; daemon_only: the command was run outside the daemon, a fault in the front")
+pub struct Roam {
+    /// How many places to go on from, at most. A room is some hundred, a village some thousand.
+    @cmd.Command(unit: "places")
+    places: RoamPlaces = 1500,
+    /// Never jump: for a game in which nobody can.
+    no_jumps: bool = false,
+    /// Do nothing that is offered: leave gates and wheels as they are.
+    hands_off: bool = false,
+    /// Where the tapes go, from the project's folder: one for each thing that is found. Those of an earlier search there are replaced.
+    tapes: str = "out/roam",
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn roam(a: Roam) -> cmd.Did<daemon.RoamDone> needs { daemon.Worlds, daemon.Files } fails { cmd.Refusal } {
+    let got = Worlds.roam(a.places, !a.no_jumps, !a.hands_off)?
+    let daemon.Roaming { done, tapes } = move got
+    let out = done
+    for (name, bytes) in tapes { let _ = Files.write("${a.tapes}/$name", bytes, false)? }
+    for f in mut out.falls { f.tape = "${a.tapes}/${f.tape}" }
+    for f in mut out.traps { f.tape = "${a.tapes}/${f.tape}" }
+    for f in mut out.stuck { f.tape = "${a.tapes}/${f.tape}" }
+    let unchecked = cmd.Unchecked.of("it runs, jumps and does what is offered; it pushes no crate on purpose, solves nothing, and does not know what is meant")
+        .and("a guard who catches the player ends that way for it: what lies behind one was tried only as far as they let it")
+    let held = out.whole && out.to.x - out.from.x < 1.0 && out.to.z - out.from.z < 1.0
+    let unchecked = if held { unchecked.and("the level: nobody got a metre from where they stand. A scene may hold them now, so step until it is over and roam again; or they stand in something") } else { unchecked }
+    let unchecked = if out.whole { unchecked } else { unchecked.and("it ended after ${out.gone_on} of the ${out.reached} places it knew: say `--places` for more") }
+    cmd.Done.new(unchecked).with_proof("state-hash", "after", out.hash).answer(out)
+}

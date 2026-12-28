@@ -1,0 +1,104 @@
+/// A sky over a frame (dome.blood has what it is made from): it is seen where nothing is, it lights from every side, what is smooth mirrors it, and the
+/// fog can take its colour. It is a picture that is infinitely far off: a house does not keep it from what stands behind, so what is indoors
+/// is said by boxes (`Shut`), and what is close by hides it as it hides all light from around (`Ambient.hidden_within`).
+namespace gfx
+
+/// A sky on the chip, given back by `Frames.add_sky`.
+@derive(Copy, Eq, Show)
+pub struct SkyId { pub index: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Sky {
+    pub now: SkyId
+    /// Another that it turns into, and how far it has: dawn. While both are there each look at the sky is two.
+    pub next: Option<SkyId> = .None
+    pub part: f32 = 0.0
+    /// Radians about the upright, to the right as one looks up at it from below.
+    pub turn: f32 = 0.0
+    /// What its light is multiplied by.
+    pub bright: f32 = 1.0
+    /// How much of it is there, 0 to 1; of the rest are `Frame.sky` and the two colours of `Ambient`.
+    pub there: f32 = 1.0
+    /// How much of the light from around is its own, 0 to 1, in the open; the rest is `Ambient`'s. It is seen and mirrored all the same.
+    pub lights: f32 = 1.0
+    /// How much of the light that hangs in the fog has its colour, as one looks at it: 1 is haze that goes over into the sky behind it.
+    pub in_fog: f32 = 0.0
+}
+
+/// A box that shuts the sky out: a room, a tunnel, the space under a roof. In it the light from around is `Ambient`'s two colours, and what is smooth
+/// mirrors those. It lies about `centre`, turned by so many radians about the upright.
+@derive(Copy, Eq, Show)
+pub struct Shut {
+    pub centre: V3
+    pub half: V3
+    pub turn: f32 = 0.0
+    /// How much of the sky still comes in: a room with large windows has a fifth.
+    pub open: f32 = 0.0
+    /// Metres from its sides inward over which it goes over from one to the other: a doorway.
+    pub edge: f32 = 0.5
+}
+
+/// How many such boxes a frame can have. Every dot asks each of them.
+pub const SHUTS: u32 = 16
+
+fn Frame.domed(f: Frame) -> bool { f.dome is .Some(s) && s.there > 0.0 }
+
+/// What the shaders are told of it: which two copies, how far from the one to the other; its turn; how bright; the nine numbers; the boxes.
+fn put_sky(mut out: Vec<u8>, f: Frame, rounds: Vec<[Colour; 9]>, dots: u32) {
+    let s = f.dome ?? Sky { now: SkyId { index: 0 }, there: 0.0 }
+    let next = s.next ?? s.now
+    let part = if s.next is .Some(_) { std.f32.clamp(s.part, 0.0, 1.0) } else { 0.0 }
+    let (sin, cos) = core.maths.sin_cos(s.turn)
+    for x in [s.now.index.to_f32(), next.index.to_f32(), part, (levels_of(dots) - levels_of(SKY_LEAST)).to_f32(), sin, cos, s.bright, std.f32.clamp(s.there, 0.0, 1.0), std.f32.clamp(s.lights, 0.0, 1.0), std.f32.clamp(s.in_fog, 0.0, 1.0), f.shut.len().to_f32(), 0.0] { put(mut out, x) }
+    let there = f.domed()
+    for i in 0..9u64 {
+        let c = if there { between_colours(rounds[s.now.index.to_u64()][i], rounds[next.index.to_u64()][i], part).scale(s.bright) } else { rgb(0.0, 0.0, 0.0) }
+        put_colour(mut out, c, 0.0)
+    }
+    for i in 0..SHUTS.to_u64() {
+        if i >= f.shut.len() { for _ in 0..12u32 { put(mut out, 0.0) }; continue }
+        let b = f.shut[i]
+        let (bs, bc) = core.maths.sin_cos(b.turn)
+        put3(mut out, b.centre, std.f32.max(b.edge, 0.001))
+        put3(mut out, b.half, 1.0 - std.f32.clamp(b.open, 0.0, 1.0))
+        for x in [bs, bc, 0.0, 0.0] { put(mut out, x) }
+    }
+}
+fn between_colours(a: Colour, b: Colour, t: f32) -> Colour { rgb(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t) }
+
+/// Read by every shader that lights something. `sky_round` is what a dull surface has of all of it, `sky_to` what is seen one way, softer the rougher.
+const SKY_WGSL: str = "
+@group(0) @binding(9) var skies: texture_2d_array<f32>;
+@group(0) @binding(10) var sky_sampler: sampler;
+
+fn sky_turned(d: vec3<f32>) -> vec3<f32> { return vec3<f32>(d.x * g.sky_turn.y - d.z * g.sky_turn.x, d.y, d.x * g.sky_turn.x + d.z * g.sky_turn.y); }
+
+fn sky_round(way: vec3<f32>) -> vec3<f32> {
+    let n = sky_turned(way);
+    return max(g.sky_round[0].rgb + g.sky_round[1].rgb * n.y + g.sky_round[2].rgb * n.z + g.sky_round[3].rgb * n.x + g.sky_round[4].rgb * (n.x * n.y) + g.sky_round[5].rgb * (n.y * n.z)
+        + g.sky_round[6].rgb * (3.0 * n.z * n.z - 1.0) + g.sky_round[7].rgb * (n.x * n.z) + g.sky_round[8].rgb * (n.x * n.x - n.y * n.y), vec3<f32>(0.0));
+}
+
+fn sky_to(way: vec3<f32>, rough: f32) -> vec3<f32> {
+    let d = sky_turned(way);
+    let uv = vec2<f32>(0.5 - atan2(d.x, d.z) / (2.0 * PI), acos(clamp(d.y, -1.0, 1.0)) / PI);
+    // The last six copies are of the roughnesses 1/6 to 1. What is smoother lies between the sky itself and the first of them.
+    let k = rough * 6.0;
+    let level = select(g.sky_which.w - 1.0 + k, g.sky_which.w * k, k < 1.0);
+    var c = textureSampleLevel(skies, sky_sampler, uv, i32(g.sky_which.x), level).rgb;
+    if (g.sky_which.z > 0.0) { c = mix(c, textureSampleLevel(skies, sky_sampler, uv, i32(g.sky_which.y), level).rgb, g.sky_which.z); }
+    return c * g.sky_turn.z;
+}
+
+// How much of the sky gets to a place: all of it, but for the boxes that shut it out.
+fn sky_reaches(p: vec3<f32>) -> f32 {
+    var out = 1.0;
+    for (var i = 0u; i < u32(g.sky_more.z); i++) {
+        let b = g.shut[i];
+        let d = p - b.centre_edge.xyz;
+        let q = b.half_shuts.xyz - abs(vec3<f32>(d.x * b.turn.y - d.z * b.turn.x, d.y, d.x * b.turn.x + d.z * b.turn.y));
+        out = min(out, 1.0 - b.half_shuts.w * smoothstep(0.0, b.centre_edge.w, min(q.x, min(q.y, q.z))));
+    }
+    return out;
+}
+"

@@ -30,6 +30,8 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `asks.blood` | What a game's image is asked for: its place, and after each tick what it says. And a fresh world of an image, tried for some ticks in a second process |
 | `brought.blood` | Models of files: those of a game's own level (`kit.model`), read once with the level and kept beside it (`Said.models`), and those that a program brings (`Room.bring`) |
 | `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
+| `seen.blood`, `covers.blood`, `shaded.blood` | A game's own skies, surfaces and shaders: from its functions or its files to what the frame reads, once, before the place is made |
+| `lens.blood`, `sun.blood`, `mirrors.blood`, `swarms.blood` | In a picture: what the lens is held on, where the sun stands, which two mirrors matter most, and an effect's particles |
 | `roofs.blood` | Which pieces and brought models of a level keep rain and snow off: what is still, larger than a beam and over one's head |
 | `mood.blood` | The look of a light between what it is and what it turns into, and its smoke, rain and glare |
 | `bears.blood` | What a place asks of a frame beside what one bears, in words: `look`'s `TOO MUCH` |
@@ -37,6 +39,9 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `speech.blood` | The words of such a game over a picture, in the words of the device in the hand |
 | `app/` | The program that a game of one's own ships as (`duniya app`, `pkg/ship`); `app/page/` is the same on a page (`duniya page`, `pkg/page`) |
 | `handover.blood` | How smooth the way from play to a scene and back is |
+
+**The trial of people's ways** is in `trial_tests.blood`: levels made from a seed, people sent about in them through the real host, and counted. `carried_tests.blood` has a lift, a bridge, a barge and a leap,
+`creatures_tests.blood` two who are no guards. Planted faults: `python3 pkg/kit/tools/plant.py`.
 
 Nothing here reaches the world: it is handed a `Run` to read, so a tape has the same hashes drawn or not, heard or not.
 

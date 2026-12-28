@@ -73,6 +73,8 @@ priv fn way_to(s: daemon.Scene, goal: (f32, f32)) -> (f32, f32) {
 
 /// Where the player's camera looks: as the last tick of the tape has it, or as the walker faces.
 priv fn look_now(s: daemon.Scene) -> camera.Look {
+    // A game that has turned the player's look has the word.
+    if !s.shown.is_empty() && s.shown[0].say.looks is .Some(to) { return stage.look_to(to) }
     if s.world.tick > 0 && s.world.tick <= s.tape.len() {
         if s.tape.at(s.world.tick - 1).input(0).hands is .Some(h) { return camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } }
     }
@@ -88,7 +90,7 @@ priv fn player_now(s: daemon.Scene, goal: Option<(f32, f32)>, sounds: Vec<str>, 
     let degrees = look_now(s).yaw * 57.29578
     .Some(daemon.PlayerNow {
         at: at_of(phys.Vec3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z)), looks: (degrees * 10.0).to_i64().to_f64() / 10.0
-        prompt: match say.prompt { .Some(p) => "${stage.key_word(p.key, .Keys)}: ${p.does}", .None => "" }
+        prompt: match say.prompt { .Some(p) => "${stage.key_word(p.key, .Keys, s.shown[0].keys)}: ${p.does}", .None => "" }
         line: if say.left == 0 { "" } else if say.who.is_empty() { say.line.clone() } else { "${say.who}: ${say.line}" }
         arrived: match goal { .Some(g) => .Some(way_to(s, g).0 <= THERE), .None => .None }, sounds: sounds.clone(), told: told.clone()
     })
@@ -121,16 +123,25 @@ pub fn Steer.down(a: daemon.Steer, i: u64, was: u16) -> u16 {
 priv fn hands_of(s: daemon.Scene, a: daemon.Steer, pressed: u16, mut look: camera.Look, goal: Option<(f32, f32)>) -> sim.Input {
     let walks = a.walk
     let turn = a.turn
+    let slant: Option<f32> = .None
     if goal is .Some(g) && !s.world.walkers.is_empty() {
         let (far, way) = way_to(s, g)
         walks = if far > THERE { .Some(.Forward) } else { .None }
         if far > THERE {
-            if s.place.is_empty() { turn = std.num.clamp((core.maths.wrap_angle(way - s.world.walkers[0].facing) / 0.006).to_i32(), -127, 127) } else { look.yaw = way }
+            if s.place.is_empty() { turn = std.num.clamp((core.maths.wrap_angle(way - s.world.walkers[0].facing) / 0.006).to_i32(), -127, 127) }
+            // Where the view is turned by nothing, up on the stick is where it looks.
+            else if !s.shown.is_empty() && s.shown[0].view.round is .Some(held) { slant = .Some(core.maths.wrap_angle(held * kit.TO_RADIANS - way)); look.yaw = way } else { look.yaw = way }
         }
     }
     let plain = daemon.input_of(walks, if s.place.is_empty() { turn } else { 0 }, if s.place.is_empty() { a.jump } else { false })
     if s.place.is_empty() { return plain }
-    look = look.turned(0.0 - turn.to_f32() * 0.006, a.tilt.to_f32() * 0.006, -1.1, 0.75)
+    if slant is .Some(k) {
+        let (across, ahead) = core.maths.sin_cos(k)
+        plain.move_x = (127.0 * across).to_i32().to_i8()
+        plain.move_y = (127.0 * ahead).to_i32().to_i8()
+    }
+    let v = if s.shown.is_empty() { kit.View {} } else { s.shown[0].view }
+    look = look.turned(0.0 - turn.to_f32() * 0.006, a.tilt.to_f32() * 0.006, v.lowest * kit.TO_RADIANS, v.highest * kit.TO_RADIANS)
     let buttons: u16 = (if a.jump { 1u16 } else { 0 }) | pressed
     sim.Input { hands: .Some(sim.Hands { left: if a.soft { 255 } else { 0 }, right: if a.run { 255 } else { 0 }, buttons, yaw: sim.yaw_units(look.yaw), pitch: sim.pitch_units(look.pitch) }), ..plain }
 }
@@ -180,7 +191,7 @@ priv fn names_of(l: kit.Level, r: stage.Room) -> world.Names fails { cmd.Refusal
         let p: view kit.Piece = l.pieces[i]
         // What a model measures is known once its file was read.
         let h = if p.model is .Some(_) { r.props[i].half } else { phys.Vec3.new(p.half.x, p.half.y, p.half.z) }
-        let shape: world.Shape = match p.shape { .Box => .Box { half: h }, .Ball => .Sphere { radius: h.x }, .Pillar | .Turned { .. } => .Capsule { radius: h.x, half_height: std.f32.max(h.y - h.x, 0.01) }, _ => .Box { half: h } }
+        let shape: world.Shape = match p.shape { .Box => .Box { half: h }, .Ball => .Sphere { radius: h.x }, .Pillar | .Turned { .. } => .Drum { radius: h.x, half_height: h.y }, _ => .Box { half: h } }
         let c = p.stuff.colour
         let g = p.stuff.glow
         let name = "${l.name}/${if p.name.is_empty() { "piece-${i + 1}" } else { p.name }}"
@@ -200,7 +211,7 @@ priv fn refused_place(why: str) -> cmd.Refusal { not(.GameRefused, "the game's p
 
 /// The world of a place at tick 0 and what follows it.
 priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<sound.Clip>) -> (sim.World, world.Names, Vec<phys.Body>, stage.Run) fails { cmd.Refusal } {
-    let room = try { stage.placed(said.level, said.light, said.models)? } catch { stage.NoPlace { why } => fail refused_place(why) }
+    let room = try { stage.placed(said.level, said.light, said.models, said.seen)? } catch { stage.NoPlace { why } => fail refused_place(why) }
     room.own = own.clone()
     let names = names_of(said.level, room)?
     let named = room.named.clone()
@@ -229,6 +240,7 @@ pub struct LitSight {
     /// The same view for the small renderer: it says which dot is what, and is the picture itself where no deferred frame can be had.
     pub small: gfx.Scene
     pub say: kit.Say
+    pub keys: Vec<kit.Bind> = []
     /// The things as a report counts them, from the same camera.
     pub ask: sense.Ask
     pub player: u32
@@ -269,6 +281,7 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on_chip: u6
         // The player's own camera, as if it had stood there for long: the same tick gives the same picture whatever was looked at before.
         r.cam = camera.Follow {}
         r.handing = camera.Handing {}
+        r.view_before = r.view
         let seen = r.look(look, 1.0, sim.DT)
         if asked is .Some(c) {
             let d = c.target.sub(c.eye).unit()
@@ -302,5 +315,5 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on_chip: u6
     for t in s.shown[0].room.shelf.things { bodies.push(t.body) }
     let props = ["" for _ in 0..bodies.len()]
     for r in rows { if r.thing is .Body { body } { for i in 0..props.len() { if bodies[i] == body { props[i] = r.name.clone() } } } }
-    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, say: move say, ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, words: view.is_empty() }
+    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, say: move say, keys: s.shown[0].keys.clone(), ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, words: view.is_empty() }
 }

@@ -33,7 +33,20 @@ OTHERS = "a state is refused by a world whose shapes are made of other things, a
 WENT_BACK = "a world that went back past the making of a shape and took another way has the bytes of one that went that way at once"
 SAVED_OR_NOT = "the numbers of shapes do not depend on whether a state was saved in between, nor on the body being gone by the next"
 
+EDGES = "a mover that falls between two edges, or into a gutter of steep faces, stands there and does not hang: it walks along, steps out, and leaves it by a jump"
+CRATE = "a mover that comes down on a loose crate stands on it, light or heavy, though the crate gives under it and stands on nothing even"
+
+FLIGHTS = "a mover gets up and down every flight of stairs its gait allows, at a creep and at a walk, and is never held up at an edge"
+
 PLANTS = [
+    ("one who is slow looks no farther for a step than they go in a tick", "mover.blood", "if up is .None && wish < STEP_REACH &&", "if false && up is .None && wish < STEP_REACH &&",
+     FLIGHTS, "up: held up at"),
+    ("the step behind one who goes down lifts them back onto it", "mover.blood", " && held.x * along.x + held.z * along.z > 0.0 {", " {",
+     FLIGHTS, "down: to and fro for ever"),
+    ("a mover caught between two edges hangs there", "mover.blood", "if !near && (was_on_ground || rests) {", "if false && (was_on_ground || rests) {",
+     EDGES, "in the air at"),
+    ("a crate that gives under a mover never holds it", "mover.blood", "(rests || vel.y - velocity.y <= LAND_MAX_RISE)", "vel.y - velocity.y <= LAND_MAX_RISE",
+     CRATE, "ticks in the air"),
     ("a load that drops part of the state: the list of bodies is not made again", "state.blood",
      "    list_bodies(mut w)\n    w.clear_events()\n", "    w.clear_events()\n",
      "going back brings back the list of bodies and their handles", "assert w.bodies().len == 60"),
@@ -76,7 +89,7 @@ PLANTS = [
      "a sleeping body put in the air by set_pose hangs there asleep; put there by move_to it wakes and falls; waking one that is awake changes nothing", "assert w.is_awake(ball)?"),
     ("a load that takes bytes whose hash is wrong", "state.blood",
      "    if std.hash.xxh64(data[STATE_HEADER..], 0) != std.bytes.load_u64_le(data, 16) { fail .Broken }\n", "",
-     "bytes that are not a state are refused, and the world is as it was", "assert bad_load(mut w, torn) == Option.Some(BadState.Broken)"),
+     "bytes that are not a state are refused, and the world is as it was", "assert bad_load(mut w, one) == Option.Some(BadState.Broken)"),
     ("a whole world saved without what its shapes are made of", "state.blood",
      "    let table_at = out.len()\n    w.geometry.write_bytes(mut out)\n", "    let table_at = out.len()\n    out.push_u32_le(0)\n",
      "a whole world goes into another world value and steps the same", "returned error phys.BadState (tag 2)"),
@@ -135,7 +148,7 @@ PLANTS = [
      "                    body != ground && !loose\n", "                    body != ground && !loose && false\n",
      "a wall holds a mover that its ground carries into it, and the ground goes on under it", "assert rider.pos.x < 2.57"),
     ("a step is never tried", "mover.blood",
-     "            if got < wish - STEP_GAIN && ", "            if got < wish - 1000.0 && ",
+     "            if up is .Some(p) {\n                to = p\n", "            if up is .Some(p) && false {\n                to = p\n",
      STAIRS, "assert off(m.pos.y, 2.0 + FEET) < 0.001"),
     ("a step may be 2 cm higher than the gait says", "mover.blood",
      "- m.radius + gait.step_up + STEP_GAIN\n", "- m.radius + gait.step_up + STEP_GAIN + 0.02\n",

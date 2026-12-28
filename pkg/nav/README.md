@@ -31,9 +31,33 @@ let wish = mesh.steer(mut way, me, near, nav.Filter {})  // a direction, how har
 | `Filter` | What ground costs, what is forbidden, whether links count, and which `Doors` are shut |
 | `Mesh.bytes`, `hash`, `report`, `each_piece`, `each_leap` | For comparing and for drawing |
 | `Way.pack`, `unpack` | For a snapshot |
+| `Moment.of`, `is`, `search`, `plan`, `part`, `mark` | The mesh as it is now: told, asked, and a number that is another when anything of it is |
+| `Mesh.under`, `beside`, `aside`, `still_leads` | The ground one stands on; how much room there is on each side; where one lets somebody by; whether a way still runs over ground |
 
 **The mesh holds nothing that changes.** Any number of worlds and threads read one mesh. A door is a bit in a `Doors`, which belongs to a world's state.
 **No question asks for memory**, and none has a `needs` row. The answer never depends on what a `Search` was used for before.
+
+## What moves
+
+A `Moment` is a mesh of its own that is told what there is now:
+
+```blood
+let lift = s.mover(2)                                     // it rests at two places; what is given behind `only_at` is there only while it does
+s.only_at(lift, 0); s.box(..); s.only_at(lift, 1); s.box(..); s.stands_fixed()
+let m = nav.Moment.of(s, nav.Bake { walker, lives: true })?
+let search = m.search()
+let _ = m.is([1], [nav.Standing { half, at, turn }])       // the lift is at its first place, and a crate stands there
+let p = m.plan([1], me, on, goal, 0.5, nav.Filter {})      // .Walk, .Board, .Wait, .Ride or .Nowhere, and where to
+m.mesh.path(mut search, me, p.to, nav.Filter {}, mut way)  // `m.mesh` is asked as any mesh is
+```
+
+- **What stands about is cut out.** Only the tiles it stands in are made anew, from the voxels they were baked of, as upright rectangles. A crate that shuts a doorway shuts it: the way goes by
+  another door, or `Moment.part` says in no time that two places do not hang together. What trembles by less than 2 cm is not told anew.
+- **What moves is ground where it rests.** A tile is baked for every way that the movers in it can rest (up to 81), so the same space is head-room under a lift that is up and floor on it when it is down.
+  On its way it is something that stands about.
+- **It depends on what it was last told and on nothing before**, so it is no state: whoever goes back in time tells it again. A test holds it to that, and to asking for no memory.
+- `Filter.shun` keeps off places where one did not get on. `Bake.slack` lets the mesh come so much nearer to a wall than the walker's radius: without it a doorway that one just fits through
+  is shut in one place and open in another, as the voxels fall. From a deep edge it keeps all the same.
 
 ## What was measured
 
@@ -58,10 +82,11 @@ python3 pkg/nav/tools/plant.py                                            # plan
 
 - A walker keeps its whole radius from a deep edge. A place nearer to one is taken for the nearest ground on the mesh, and a short way from there is longer than
   the best: the 188 above.
-- **A jump is not prepared.** `steer` says when to press the button. If the way comes at the gap from the side or slowly, the walker may fall short.
-- Ways round crates are found on the way, not beforehand: a passage that is shut by crates is walked up to, and `lost` never says so. Whoever uses it notices that it does not get on.
+- **`steer` does not prepare a jump**, it says when to press the button. `mind.Legs` takes the run for it.
+- **A `Mesh` knows no crates**: a passage that they shut is walked up to, and `lost` never says so. A `Moment` does. At most 64 of its tiles can be cut at once; what stands in more is not known there.
 - A mesh is not read back from its bytes yet, and there is no command to bake or to draw one.
-- A broken wall or a fallen bridge is not known: the mesh does not change. Use a door for what opens and shuts.
+- A broken wall is not known. Use a door for what opens and shuts, and a mover for what comes and goes.
+- What stands about is known as a box, turned as it is turned. A person who stands is not cut out: `steer` goes round them.
 - Balls and capsules that stand fixed have to be given as boxes or triangles.
 - `phys` cannot list the shapes of its bodies, so a level tells `nav` its shapes a second time.
 - Large levels: a search looks at every piece between. The search by groups of pieces that Bones has was left there.

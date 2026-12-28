@@ -1,0 +1,304 @@
+/// WHERE CAN ONE FALL OUT OF A LEVEL, AND WHERE DOES ONE GET STUCK? A player of no taste goes everywhere the real way: real ticks, the real game, real hands
+/// on the stick. Each place that is reached is kept as a snapshot and gone on from in eight directions; where a way is barred, or ends in a drop, there is
+/// jumped as well; and where the game offers something, it is done. So nothing is guessed from the level's shape: what is reported did happen, and the
+/// hands that did it are given with it.
+///
+/// It knows of no goal and of no danger. A pit that is meant to be one is reported like any other; whoever made the level says which are.
+namespace stage
+
+/// How far a search goes. `places`: so many are gone on from, at most. `cell`: two places nearer than this are one, in metres. `deep`: whoever is so far
+/// under the lowest thing that stands still has fallen out.
+@derive(Copy, Show) pub struct Roam { places: u64 = 1500, cell: f32 = 0.7, deep: f32 = 4.0, jumps: bool = true, uses: bool = true }
+
+/// A place that was reached, and how: from which other one, with the stick which way, for how many ticks, and when the jump came (none for no jump).
+struct Spot {
+    key: (i32, i32, i32, u32)
+    at: phys.Vec3
+    from: u64
+    did: Did
+    /// The two halves there, until it has been gone on from.
+    kept: Vec<u8>
+    done: bool = false
+    /// The game took them elsewhere from here: that is a way out as well.
+    taken: bool = false
+    /// The furthest that any way got from it.
+    got: f32 = 0.0
+}
+/// What the hands did for a stretch of ticks: the stick held that way for `held` of them, and then let go.
+@derive(Copy, Eq) struct Did { way: u32 = 0, held: u32 = 0, ticks: u32 = 0, jump: Option<u32> = .None, press: u16 = 0, slant: Option<f32> = .None }
+
+/// Something to look at. `last`: where one stood last, on `on`; `way`: radians round, the way they went. `hands`: one input a tick, from the world the search began with.
+pub struct Found { what: Fault, last: phys.Vec3, at: phys.Vec3, on: phys.Body, way: f32, jumped: bool, times: u64 = 1, places: u64 = 0, hands: Vec<sim.Input> }
+@derive(Copy, Eq, Show) pub enum Fault {
+    /// Out of the level, and nothing brought them back.
+    Falls,
+    /// One gets there, and from there nowhere else.
+    Trap,
+    /// One stands there and no way of the stick moves them.
+    Stuck,
+}
+
+pub struct Roamed {
+    found: Vec<Found> = []
+    reached: u64 = 0
+    /// How many of the places were gone on from; the others were left when the search had gone as far as it was to.
+    gone_on: u64 = 0
+    ticks: u64 = 0
+    /// How often the game put the player elsewhere by itself: a fall it knows of, a guard, a door to another room.
+    put_back: u64 = 0
+    /// What was stood on, and where on it one was highest.
+    stood: Vec<(phys.Body, phys.Vec3)> = []
+    low: phys.Vec3 = phys.Vec3 {}
+    high: phys.Vec3 = phys.Vec3 {}
+    /// How many different states of the things that go there were: a gate shut and open is two.
+    states: u64 = 1
+}
+
+/// Faster than this in one tick nobody goes.
+const THROWN: f32 = 0.6
+/// Ticks the stick is held, before a jump, longest in the air, and longest that a gate is waited for.
+const HELD: u32 = 20
+const RUN_UP: u32 = 12
+const IN_AIR: u32 = 300
+const WAITS: u32 = 300
+/// Ticks one has to come to a stand; on ground that carries them they never do.
+const STOPS: u32 = 40
+/// A stretch that comes this far was not barred.
+const UNBARRED: f32 = 0.5
+/// As many states of what goes are told apart; all others are one.
+const STATES: u64 = 24
+
+/// What the hands hold in tick `i` of a stretch.
+fn Did.hand(d: Did, i: u32) -> sim.Input {
+    let yaw = d.way.to_f32() * 0.7853982
+    let on = i < d.held
+    let (x, y): (f32, f32) = if d.slant is .Some(k) { let (sn, cs) = core.maths.sin_cos(k - yaw); (sn, cs) } else { (0.0, 1.0) }
+    let buttons: u16 = (if d.jump == .Some(i) { kit.Key.Jump.bit().to_u16() } else { 0 }) | (if d.press != 0 && i == 1 { d.press } else { 0 })
+    sim.Input {
+        move_x: if on { host.rounded(x) } else { 0 }, move_y: if on { host.rounded(y) } else { 0 }
+        hands: .Some(sim.Hands { right: if on { 255 } else { 0 }, buttons, yaw: sim.yaw_units(yaw) })
+    }
+}
+
+struct Search {
+    plan: Roam
+    spots: Vec<Spot> = []
+    /// From, to.
+    ways: Vec<(u64, u64)> = []
+    known: std.Map<(i32, i32, i32, u32), u64> = std.Map<(i32, i32, i32, u32), u64>.new()
+    states: Vec<u64> = []
+    /// The things that go, and which of them never rest.
+    goes: Vec<phys.Body> = []
+    restless: Vec<bool> = []
+    lowest: f32 = 0.0
+    snap: sim.Snapshot = sim.Snapshot.new()
+    out: Roamed = Roamed {}
+}
+
+/// What came of a stretch.
+enum Went { Kept(u64), Fell, Back, Halted }
+
+fn feet(w: sim.World) -> phys.Vec3 { let m = w.walkers[0].mover; phys.Vec3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z) }
+fn apart(a: phys.Vec3, b: phys.Vec3) -> f32 { let (x, y, z) = (a.x - b.x, a.y - b.y, a.z - b.z); core.maths.sqrt(x * x + y * y + z * z) }
+fn cell_of(x: f32, wide: f32) -> i32 { (x / wide).floor().to_i32() }
+
+/// Whether everything that goes is at rest, but for what never is.
+fn Search.rests(s: Search, w: sim.World) -> bool {
+    for i in 0..s.goes.len() {
+        if s.restless[i] { continue }
+        let v = w.physics.linear_velocity(s.goes[i]) ?? phys.Vec3 {}
+        if v.x.abs() + v.y.abs() + v.z.abs() > 0.01 { return false }
+    }
+    true
+}
+/// A number for how the things that go stand, and the waters.
+fn Search.state(mut s: Search, w: sim.World) -> u32 {
+    let h: u64 = api.HASH_START
+    for i in 0..s.goes.len() {
+        if s.restless[i] { continue }
+        let p = w.physics.position(s.goes[i]) ?? phys.Vec3 {}
+        for x in [p.x, p.y, p.z] { h = api.mix(h, cell_of(x + 0.125, 0.25).to_u32().to_u64()) }
+    }
+    for i in 0..s.states.len() { if s.states[i] == h { return i.to_u32() } }
+    if s.states.len() >= STATES { return STATES.to_u32() }
+    s.states.push(h)
+    s.states.len().to_u32() - 1
+}
+
+/// Keeps where one stands now, if nobody was here before. Answers which place it is.
+fn Search.keep(mut s: Search, session: play.Session, mut world: sim.World, from: u64, did: Did) -> u64 needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused } {
+    let at = feet(world)
+    let key = (cell_of(at.x, s.plan.cell), cell_of(at.y + 0.1, 0.5), cell_of(at.z, s.plan.cell), s.state(world))
+    if (try s.known.get(key)) is .Ok(i) { return i }
+    session.snapshot(mut world, mut s.snap)?
+    let i = s.spots.len()
+    s.spots.push(Spot { key, at, from, did, kept: s.snap.bytes().to_vec() })
+    s.known.insert(key, i)
+    let ground = world.walkers[0].mover.ground
+    let new = true
+    for k in 0..s.out.stood.len() { let (b, top) = s.out.stood[k]; if b == ground { new = false; if at.y > top.y { s.out.stood[k] = (b, at) } } }
+    if new { s.out.stood.push((ground, at)) }
+    let (l, h) = (s.out.low, s.out.high)
+    s.out.low = if i == 0 { at } else { phys.Vec3.new(std.f32.min(l.x, at.x), std.f32.min(l.y, at.y), std.f32.min(l.z, at.z)) }
+    s.out.high = if i == 0 { at } else { phys.Vec3.new(std.f32.max(h.x, at.x), std.f32.max(h.y, at.y), std.f32.max(h.z, at.z)) }
+    i
+}
+
+/// One stretch from a place: the stick `way` round, with a jump or none, or a button and no stick.
+fn Search.stretch(mut s: Search, session: play.Session, mut w: sim.World, from: u64, begun: Did) -> Went needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused, core.Stale, sim.GameStopped, sim.BadSnapshot } {
+    session.restore(mut w, sim.Snapshot.from_bytes(s.spots[from].kept.view_of())?)?
+    let d = begun
+    let (last, on, was) = (feet(w), w.walkers[0].mover.ground, feet(w))
+    let (air, i, waited): (u32, u32, u32) = (0, 0, 0)
+    let least = if d.press != 0 { 8u32 } else { HELD + if d.jump is .Some(j) { j } else { 0 } }
+    let lets_go = d.press != 0
+    let gone = false
+    let after_fall: u32 = 0
+    let none: Vec<sim.Edit> = []
+    loop {
+        let grounded = w.walkers[0].mover.on_ground
+        if i >= least && grounded && !gone {
+            // Somebody at a run is not in a place yet: they come to a stand first, or their own speed takes them over the next edge whatever they do.
+            let v = w.walkers[0].mover.vel
+            let stands = v.x * v.x + v.z * v.z < 0.04 || i > least + STOPS
+            if stands && s.rests(w) { break }
+            waited += 1
+            if waited > WAITS {
+                for k in 0..s.goes.len() { let v = w.physics.linear_velocity(s.goes[k]) ?? phys.Vec3 {}; if v.x.abs() + v.y.abs() + v.z.abs() > 0.01 { s.restless[k] = true } }
+                break
+            }
+        }
+        if !lets_go { if i < least || !grounded { d.held = i + 1 } else { lets_go = true } }
+        session.step(mut w, sim.Record { inputs: [d.hand(i)], edits: none.view_of() })?
+        i += 1
+        s.out.ticks += 1
+        let now = feet(w)
+        let (x, z) = (now.x - was.x, now.z - was.z)
+        was = now
+        if x * x + z * z > THROWN * THROWN { s.out.put_back += 1; s.far(from, 100.0); s.spots[from].taken = true; return .Back }
+        if gone { after_fall += 1; if after_fall > 90 { break }; continue }
+        if w.walkers[0].mover.on_ground { last = now; on = w.walkers[0].mover.ground; air = 0 } else { air += 1 }
+        // In the air for so long and not falling: they hang on something, and no legs help them.
+        if air > IN_AIR && x * x + z * z < 0.000001 && w.walkers[0].mover.vel.y.abs() < 0.5 { d.ticks = i; s.fault(.Stuck, from, d, last, now, on); return .Halted }
+        if now.y < s.lowest - s.plan.deep || air > IN_AIR { gone = true }
+    }
+    d.ticks = i
+    if gone {
+        s.far(from, 100.0)
+        s.fault(.Falls, from, d, last, feet(w), on)
+        return .Fell
+    }
+    s.far(from, apart(feet(w), s.spots[from].at))
+    let to = s.keep(session, mut w, from, d)?
+    if to != from { s.ways.push((from, to)) }
+    .Kept(to)
+}
+fn Search.far(mut s: Search, from: u64, by: f32) { if by > s.spots[from].got { s.spots[from].got = by } }
+
+/// The hands from the beginning to a place, and `more` after it.
+fn Search.hands_to(s: Search, to: u64, more: Option<Did>) -> Vec<sim.Input> {
+    let dids: Vec<Did> = if more is .Some(d) { [d] } else { [] }
+    let i = to
+    while i != 0 { dids.push(s.spots[i].did); i = s.spots[i].from }
+    let out: Vec<sim.Input> = []
+    for k in 0..dids.len() { let d = dids[dids.len() - 1 - k]; for t in 0..d.ticks { out.push(d.hand(t)) } }
+    out
+}
+
+fn Search.fault(mut s: Search, what: Fault, from: u64, d: Did, last: phys.Vec3, at: phys.Vec3, on: phys.Body) {
+    for f in mut s.out.found { if f.what == what && apart(f.last, last) < 1.6 { f.times += 1; return } }
+    let hands = s.hands_to(from, .Some(d))
+    s.out.found.push(Found { what, last, at, on, way: d.way.to_f32() * 0.7853982, jumped: d.jump is .Some(_), hands: move hands })
+}
+
+/// Goes everywhere from the world as it is, and gives it back as it was. `goes`: the bodies that go where the game sends them.
+pub fn roams(session: play.Session, mut w: sim.World, level: kit.Level, named: Vec<phys.Body>, plan: Roam) -> Roamed needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused, core.Stale, sim.GameStopped, sim.BadSnapshot } {
+    let s = Search { plan }
+    let n: u64 = 0
+    s.lowest = 1000000.0
+    for p in level.pieces {
+        if p.kind is .Goes && !p.name.is_empty() && n < named.len() { s.goes.push(named[n]); s.restless.push(false) }
+        if !p.name.is_empty() { n += 1 }
+        if p.kind is .Still | .Goes { s.lowest = std.f32.min(s.lowest, p.at.y - p.half.y) }
+    }
+    let began = sim.Snapshot.new()
+    session.snapshot(mut w, mut began)?
+    let _ = s.keep(session, mut w, 0, Did {})?
+    let next: u64 = 0
+    while next < s.spots.len() && next < plan.places {
+        let i = next
+        next += 1
+        session.restore(mut w, sim.Snapshot.from_bytes(s.spots[i].kept.view_of())?)?
+        // A view that nothing turns: up on the stick is where it looks.
+        let slant: Option<f32> = if view_by(session, mut w) is .Some(v) && v.round is .Some(r) { .Some(r * kit.TO_RADIANS) } else { .None }
+        let offer: u16 = if said_by(session, mut w) is .Some(said) && said.prompt is .Some(p) && p.key.bit() < 65536 { p.key.bit().to_u16() } else { 0 }
+        for way in 0u32..8 {
+            let from = s.spots[i].at
+            let went = s.stretch(session, mut w, i, Did { way, slant })?
+            // Free ground tells nothing by a jump: only what bars the way, and what drops.
+            let plain = if went is .Kept(to) { let at = feet(w); apart(at, from) > UNBARRED && (at.y - from.y).abs() < 0.3 && to != i } else { false }
+            if plan.jumps && !plain { for j in [0u32, RUN_UP] { let _ = s.stretch(session, mut w, i, Did { way, slant, jump: .Some(j) })? } }
+        }
+        if plan.uses && offer != 0 { let _ = s.stretch(session, mut w, i, Did { press: offer })? }
+        s.spots[i].done = true
+        s.spots[i].kept = []
+        if s.spots[i].got < 0.25 { let (at, on) = (s.spots[i].at, w.walkers[0].mover.ground); let hands = s.hands_to(i, .None); s.out.found.push(Found { what: .Stuck, last: at, at, on, way: 0.0, jumped: false, hands: move hands }) }
+    }
+    s.out.gone_on = next
+    s.out.reached = s.spots.len()
+    s.out.states = s.states.len()
+    s.traps()
+    session.restore(mut w, began)?
+    std.mem.replace(mut s.out, Roamed {})
+}
+/// Groups of places that lead nowhere but to each other, though they are not where most of the level is: whoever gets in stays in.
+fn Search.traps(mut s: Search) {
+    let n = s.spots.len()
+    let (out, back): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([[] for _ in 0..n], [[] for _ in 0..n])
+    for (a, b) in s.ways { out[a].push(b); back[b].push(a) }
+    // Two passes, with a stack of our own: first in the order one is done with them, then against the ways.
+    let (seen, order): (Vec<bool>, Vec<u64>) = (Vec.filled(n, false), [])
+    for i in 0..n {
+        if seen[i] { continue }
+        seen[i] = true
+        let stack: Vec<(u64, u64)> = [(i, 0)]
+        while !stack.is_empty() {
+            let (a, k) = stack[stack.len() - 1]
+            if k < out[a].len() {
+                stack[stack.len() - 1] = (a, k + 1)
+                let b = out[a][k]
+                if !seen[b] { seen[b] = true; stack.push((b, 0)) }
+            } else { order.push(a); stack.pop() ?? (0, 0); () }
+        }
+    }
+    let group: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let sizes: Vec<u64> = []
+    for k in 0..n {
+        let i = order[n - 1 - k]
+        if group[i] != std.u64.MAX { continue }
+        let g = sizes.len()
+        sizes.push(0)
+        group[i] = g
+        let stack: Vec<u64> = [i]
+        while !stack.is_empty() {
+            let a = stack.pop() ?? 0
+            sizes[g] += 1
+            for b in back[a] { if group[b] == std.u64.MAX { group[b] = g; stack.push(b) } }
+        }
+    }
+    let leaves: Vec<bool> = Vec.filled(sizes.len(), false)
+    for i in 0..n {
+        if !s.spots[i].done || s.spots[i].taken { leaves[group[i]] = true }
+        for b in out[i] { if group[b] != group[i] { leaves[group[i]] = true } }
+    }
+    let largest: u64 = 0
+    for g in sizes { largest = std.num.max(largest, g) }
+    let told: Vec<bool> = Vec.filled(sizes.len(), false)
+    for i in 0..n {
+        let g = group[i]
+        if leaves[g] || told[g] || sizes[g] == largest || s.spots[i].got < 0.25 { continue }
+        told[g] = true
+        let hands = s.hands_to(i, .None)
+        s.out.found.push(Found { what: .Trap, last: s.spots[i].at, at: s.spots[i].at, on: phys.Body { handle: core.Handle { index: 0, generation: 0 } }, way: 0.0, jumped: false, places: sizes[g], hands: move hands })
+    }
+}

@@ -9,7 +9,7 @@ python3 make/props.py && python3 make/sounds.py    # the two models and the thre
 duniya play                                        # a window, with sound
 ```
 
-W A S D and the mouse, Shift to run, Q to go softly, F for the torch, E for what the words say, Enter to skip a scene.
+The mouse turns the camera and the body with it, W and S go there and back, A and D step to the side. Shift to run, Q to go softly, F for the torch, E for what the words say, Enter to skip a scene.
 
 | Folder | What is in it |
 |---|---|

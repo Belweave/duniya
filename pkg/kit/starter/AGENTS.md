@@ -9,12 +9,15 @@ changes, only this game's own code is built, in under a second or two.
 | File | What it says |
 |---|---|
 | `game/src/level.blood` | what is there: shapes and what they are made of, in metres. y is up, z ahead of where the player begins, and x to the side: who looks along +z has +x at the LEFT |
-| `game/src/light.blood` | the lamps, how dark the dark is, mist, rain, steam and smoke, how the picture is graded, and what of it changes when something happens |
+| `game/src/light.blood` | the lamps, the sky and the sun if you give it any, the lens, how dark the dark is, mist, rain, steam and smoke, how the picture is graded, and what of it changes when something happens |
+| `game/src/feel.blood` | how it feels in the hand: the camera, the keys, how the body goes. Decide it first |
 | `game/src/game.blood` | what happens, in every tick, sixty times a second |
 | `game/src/door.blood` | the names of what the engine calls. Nothing to change until you add a system |
 | `props/` | models of your own, if you bring any: see below |
+| `FEEL.md` | other feels, each to put in as it stands: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and the edges of a level |
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
+| `LOOKS.md` | a look of its own: a lens, a sky, a sun or a moon, mirrors, skin, surfaces and particles of your own, a cartoon. Nothing the game reads |
 | `app.json`, `app/icon.png` | the name and the icon of the finished app or page |
 
 ## The round
@@ -42,11 +45,15 @@ Change a file, then:
 - **See it from elsewhere:** `look --view from:4,3,-6:at:0,1,2`, `--view above`. **See everything in plain day:** `look --plain`.
 - **What can be put in:** `./duniya words` lists every shape, stuff, lamp and effect with what it is for; `./duniya words Lamp` says every field of one, in its
   unit. `RECIPES.md` shows the richest of them at work: read it before you dress a place.
+- **Is the level closed?** `./duniya roam` goes everywhere in it by itself, half a minute or so, and says where one falls out and where one gets stuck, each with a tape that does it again.
 - **When a look says `TOO MUCH`,** the place asks for more than a frame can bear; it says what of, and what to do.
 - **Everything else:** `./duniya guide`, and `./duniya NAME --help` for one command. Over MCP the same commands are tools (`.mcp.json` is there).
 
 Blood is a new language: do not write it from memory. `blood guide` is two pages, and the files here show all that a small game needs.
 A list has one item a line, with no comma needed at a line's end; a number for a length is written `2.0`, not `2`; a count becomes a length with `.to_f32()`, for there is no `as`.
+
+**The yard is nobody's game.** Its light, its camera, its coat and its keys are there so that something is; a game of yours that still has them after an hour is this one again. What the engine
+insists on is little: ticks, things and a picture.
 
 ## Six things, step by step
 
@@ -145,12 +152,14 @@ tried and how to look at it here. It is silent, wants a keyboard and a mouse or 
 [MORE.md](MORE.md) has each of these as pieces of code, in an order in which they can be put in. All are run by a test of the engine.
 
 - **Somebody else:** `people: [kit.person("guard", kit.at(..), 90.0)]` in the level; in `after`, `g.folk.begin(LEVEL, g.me)`, then `g.folk.goes(LEVEL, "guard", kit.at(..), 1.4)`.
-  They find the way round walls, crates, shut gates and each other. `step` and `look` say where each is and what they do.
+  They find the way round walls, crates, shut gates and each other. `g.folk.heads(..)` answers `.Goes`, `.There`, `.NoWay` or `.Waits`; `step` says where each is, what they do and why they do
+  not get there. `.goes().rests().rests_by(..)` behind a piece makes a lift of it that they wait for and ride.
 - **Clothes:** `player: kit.you().with(.Coat, kit.rgb(..)).with(.Hat, kit.rgb(..))` in the level, and the same words behind a `kit.person(..)`: coats, a raincoat with its hood up or
   down, a jacket, a skirt, hats, a scarf, a pack, boots. `./duniya words Wear` has them all.
 - **One who hunts:** `g.folk.hunts(LEVEL, "guard", GUARD)`, with a `kit.Hunter` of numbers: a round, how far and wide it sees, what it hears. It answers what he is doing and
-  whether he has caught the player. What follows is yours: `kit.puts(LEVEL, "player", ..)` sets somebody elsewhere at once.
-- **Asking the world:** `kit.between`, `kit.is_seen`, `kit.torch_shines_on`, `kit.lamp_shines_at`, `kit.depth_of`, `kit.stands_on`.
+  whether he has caught the player. What follows is yours: `kit.puts(LEVEL, "player", ..)` sets somebody elsewhere at once. For another kind of hunter copy `minds/hunter.blood` and change it.
+- **A mind that is no hunter's:** the parts are there for anybody: `kit.sees`, `g.folk.hears`, `kit.Gauge`, `g.folk.follows`, `.flees`, `.circles`, `.goes_round`. MORE.md has a cat made of them.
+- **Asking the world:** `kit.between`, `kit.is_seen`, `kit.TORCH.shines_on`, `kit.lamp_shines_at`, `kit.depth_of`, `kit.stands_on`.
 - **Water:** `pools: [kit.Pool { name: "pool", .. }]`, `kit.fills(LEVEL, "pool", height, seconds)`. What is light enough floats up with it. `look: kit.DARK_WATER` for a night.
   Nobody swims.
 - **Lamps that move:** `wire` and `sway` hang one and swing it; `.turns(24.0)`, `.carried("guard")` behind a lamp, or `g.say.moves(..)`. What is `.with("NAME")` goes along.
@@ -188,7 +197,7 @@ what of the file is not shown, and `.bumps(.Box)` is a choice of your own. A fil
 wrong unit is found). Up to 20,000 triangles for a thing and one or two materials; pictures of 1024 dots at most, larger ones are made smaller; clips baked to the bones, walking on the
 spot. Not packed with Draco or meshopt. `./duniya guide models` has all of it, with what does not come.
 
-`./duniya app` and `./duniya page` carry the models of the level. They want a file `props/credits.txt` that says who made each and on which terms it may be given away.
+`./duniya app` and `./duniya page` carry the models, pictures and skies that the game names. Each folder of them wants a `credits.txt`, as `props/credits.txt`, that says who made each and on which terms it may be given away.
 
 ## What is not there
 

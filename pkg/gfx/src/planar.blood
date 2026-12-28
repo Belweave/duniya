@@ -1,0 +1,329 @@
+/// A mirror that shows what the screen does not: for a flat thing that a frame names, a floor, a pool, a glass on a wall, the scene is drawn once more as
+/// it is seen from the other side of it. One or two at a time, at a part of the picture's size. It is drawn forward, in one pass, by the
+/// same functions that light everything else, and lies where the thing's own surface is smooth: its ripples lean it and its roughness blurs it.
+///
+/// Not in it: glass and what else is clear, particles, other mirrors, the wide edge of shadows and the shade of contact and corners.
+namespace gfx
+
+/// A flat piece that mirrors. `across` and `along` go from its middle to the middles of two of its sides, as a `Roof`'s do. Whatever surface lies in it, to
+/// some centimetres, and looks its way shows the mirror; which way that is, is the camera's side of it.
+@derive(Copy, Eq, Show)
+pub struct Mirror { pub centre: V3, pub across: V3, pub along: V3 }
+
+/// How many a frame can have.
+pub const MIRRORS: u32 = 2
+/// Copies of a mirror's picture, each half as wide as the one before: how rough a surface it can be on.
+const MIRROR_LEVELS: u32 = 5
+/// What lies less than this before the mirror is taken for the mirror itself.
+const MIRROR_SKIN: f32 = 0.004
+
+/// A mirror as one frame draws it: which way it looks, the camera behind it, and that camera's own depth.
+@derive(Copy)
+struct Behind { mirror: Mirror, way: V3, lens: Lens, still: [f32; 16], clipped: [f32; 16] }
+
+fn over(p: V3, way: V3) -> V3 { p.sub(way.scale(2.0 * p.dot(way))) }
+
+/// The mirrors that can be seen: with the camera on one side of them, and in the picture.
+fn find_mirrors(f: Frame, lens: Lens, mut out: Vec<Behind>) {
+    out.clear()
+    if !f.parts.mirrors { return }
+    for m in f.mirrors {
+        let up = m.along.cross(m.across)
+        if up.length() < 0.000001 { continue }
+        let way = up.unit()
+        let off = lens.eye.sub(m.centre).dot(way)
+        if off < 0.0 { way = way.scale(-1.0); off = 0.0 - off }
+        if off < MIRROR_SKIN || !lens.sees(m.centre, m.across.add(m.along).length()) { continue }
+        // The camera turned over. Its right hand stays its right hand, or every triangle would be seen from behind.
+        let eye = lens.eye.sub(way.scale(2.0 * off))
+        let (ahead, up2) = (over(lens.ahead, way), over(lens.up, way))
+        let side = ahead.cross(up2)
+        let l = Lens { eye, ahead, side, up: up2, ..lens }
+        let still = m4_mul(far_to_none(l.scale_x, l.scale_y, l.near), l.view())
+        // Depth is reckoned from the mirror on and not from the camera: what stands before it, on this side, is cut off. It is 1 in the mirror and falls behind it.
+        let most: f32 = 0.0001
+        for x in [-1.0f32, 1.0] { for y in [-1.0f32, 1.0] { most = std.f32.max(most, ahead.add(side.scale(x / l.scale_x)).add(up2.scale(y / l.scale_y)).dot(way)) } }
+        let k = 1.0 / most
+        let d = m.centre.dot(way) + MIRROR_SKIN
+        let clipped = still
+        for i in 0..3u64 { let (a, w) = ([ahead.x, ahead.y, ahead.z][i], [way.x, way.y, way.z][i]); clipped[i * 4 + 2] = a - k * w }
+        clipped[14] = 0.0 - ahead.dot(eye) + k * d
+        out.push(Behind { mirror: m, way, lens: l, still, clipped })
+        if out.len() == MIRRORS.to_u64() { break }
+    }
+}
+
+/// What the lighting is told of them.
+fn put_mirrors(mut out: Vec<u8>, all: Vec<Behind>, size: Size) {
+    for x in [all.len().to_f32(), (MIRROR_LEVELS - 1).to_f32(), size.height.to_f32(), 0.0] { put(mut out, x) }
+    for i in 0..MIRRORS.to_u64() {
+        if i >= all.len() { for _ in 0..32u32 { put(mut out, 0.0) }; continue }
+        let b: view Behind = all[i]
+        put_m4(mut out, b.still)
+        put3(mut out, b.mirror.centre, 0.0)
+        put3(mut out, b.mirror.across.scale(1.0 / std.f32.max(b.mirror.across.dot(b.mirror.across), 0.000001)), 0.0)
+        put3(mut out, b.mirror.along.scale(1.0 / std.f32.max(b.mirror.along.dot(b.mirror.along), 0.000001)), 0.0)
+        put3(mut out, b.way, 0.0)
+    }
+}
+
+/// Beside the lighting's functions: what a mirror shows at a place, laid over what was found otherwise.
+const PLANAR_WGSL: str = "
+@group(0) @binding(11) var planar: texture_2d_array<f32>;
+
+fn in_mirror(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32, around: vec3<f32>) -> vec3<f32> {
+    var out = around;
+    for (var i = 0u; i < u32(g.mirrors_how.x); i++) {
+        let m = g.mirrors[i];
+        let d = p - m.centre.xyz;
+        let inside = max(abs(dot(d, m.across.xyz)), abs(dot(d, m.along.xyz)));
+        // A surface that leans out of the mirror's own way, or that is rough, goes over to what it had.
+        let strength = (1.0 - smoothstep(0.03, 0.06, abs(dot(d, m.way.xyz)))) * (1.0 - smoothstep(0.995, 1.005, inside)) * smoothstep(0.6, 0.85, dot(n, m.way.xyz)) * (1.0 - smoothstep(0.5, 0.75, rough));
+        if (strength <= 0.0) { continue; }
+        let at = m.view_proj * vec4<f32>(p, 1.0);
+        let uv = vec2<f32>(at.x / at.w * 0.5 + 0.5, 0.5 - at.y / at.w * 0.5);
+        // How far behind the mirror lies what is seen in it; from there on along the way that this surface, with its ripples, throws one's look.
+        // The nearer of one dot and of some round it: at the foot of a wall a mean of both sides of it would look past the wall.
+        let far = max(min(textureSampleLevel(planar, smooth_sampler, uv, i32(i), 0.0).a, textureSampleLevel(planar, smooth_sampler, uv, i32(i), 2.0).a), 0.01);
+        let seen = m.view_proj * vec4<f32>(p + reflect(-v, n) * far, 1.0);
+        let there = clamp(vec2<f32>(seen.x / max(seen.w, 0.01) * 0.5 + 0.5, 0.5 - seen.y / max(seen.w, 0.01) * 0.5), vec2<f32>(0.001), vec2<f32>(0.999));
+        // As many dots of the mirror's picture as the cone covers that a surface so rough mirrors.
+        let wide = 1.2 * rough * rough * far / (at.w + far) * g.lens.y * g.mirrors_how.z * 0.5;
+        let c = textureSampleLevel(planar, sky_sampler, there, i32(i), clamp(log2(max(wide, 1.0)), 0.0, g.mirrors_how.y)).rgb;
+        out = mix(out, c, strength);
+    }
+    return out;
+}
+"
+
+/// The pass itself: a mesh as every mesh is, lit as clear things are, and beside its light how far beyond the mirror it is.
+const REFLECT_WGSL: str = "
+fn beyond(world: vec3<f32>) -> f32 {
+    let m = g.mirrors[u32(g.mirrors_how.w)];
+    let way = world - g.eye.xyz;
+    let k = dot(m.centre.xyz - g.eye.xyz, m.way.xyz) / max(dot(way, m.way.xyz), 0.0001);
+    return length(way) * clamp(1.0 - k, 0.0, 1.0);
+}
+// The fog of that way, thin and even: its cells are the camera's own.
+fn hazed(c: vec3<f32>, far: f32) -> vec3<f32> {
+    let kept = exp(-g.fog.w * min(far, g.fog.y));
+    var air = (g.from_above.rgb + g.from_below.rgb) * 0.5;
+    if (on(PART_SKY)) { air = mix(air, g.sky_round[0].rgb, g.sky_turn.w * max(g.sky_more.x, g.sky_more.y)); }
+    return c * kept + air * g.fog_colour.rgb * (1.0 - kept);
+}
+fn reflected(in: Seen, s: Surface, n: vec3<f32>) -> vec4<f32> {
+    let m = materials[in.material & 0xffffu];
+    thin_now = m.repeats.z;
+    flesh_of(m);
+    let l = lit_surface(in.world, n, s.base, s.rough, s.metal, in.clip.xy, in.clip.w);
+    let far = beyond(in.world);
+    return vec4<f32>(hazed(l.thrown + l.mirrored + m.glow.rgb * s.shine, far), far);
+}
+@fragment
+fn fs_reflect(in: Seen) -> @location(0) vec4<f32> {
+    let s = surface(in);
+    return reflected(in, s, s.normal);
+}
+@fragment
+fn fs_reflect_cut(in: Seen, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let s = surface(in);
+    if (s.alpha < bitcast<f32>(materials[in.material & 0xffffu].brought.z)) { discard; }
+    return reflected(in, s, select(-s.normal, s.normal, front));
+}
+@fragment
+fn fs_beyond(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    var c = g.sky.rgb;
+    let way = normalize((g.inv_view * vec4<f32>(view_at(pos.xy, 1.0), 0.0)).xyz);
+    if (on(PART_SKY)) { c = mix(c, sky_to(way, 0.0), g.sky_turn.w); }
+    c += star_seen(way);
+    return vec4<f32>(hazed(c, g.fog.y), 200.0);
+}
+"
+/// Halves a mirror's picture.
+const HALVE_WGSL: str = "
+@group(1) @binding(0) var larger: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+@fragment
+fn fs_halve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let s = 0.25 / vec2<f32>(textureDimensions(larger)) * 2.0;
+    let uv = pos.xy * 2.0 / vec2<f32>(textureDimensions(larger));
+    return (textureSampleLevel(larger, smooth_sampler, uv - s, 0.0) + textureSampleLevel(larger, smooth_sampler, uv + s, 0.0)
+        + textureSampleLevel(larger, smooth_sampler, uv + vec2<f32>(s.x, -s.y), 0.0) + textureSampleLevel(larger, smooth_sampler, uv + vec2<f32>(-s.x, s.y), 0.0)) * 0.25;
+}
+"
+
+fn Frame.is_mirrored(f: Frame) -> bool { f.parts.mirrors && !f.mirrors.is_empty() }
+
+/// How large a mirror's picture is: a part of what is reckoned, whole in its smallest copy.
+fn Frame.mirror_size(f: Frame, inner: Size) -> Size {
+    let part = std.f32.clamp(f.mirror_part, 0.1, 1.0)
+    let whole = 1u32 << MIRROR_LEVELS - 1
+    Size { width: std.num.max((inner.width.to_f32() * part).to_u32() / whole, 1) * whole, height: std.num.max((inner.height.to_f32() * part).to_u32() / whole, 1) * whole }
+}
+
+/// From the camera's own globals to those of the view behind a mirror: the same lamps, maps, sky and boxes, another camera and another size. Of the parts
+/// only the maps and the sky are on. The places are those of `Globals`, which frame_layout_tests.blood holds.
+///
+/// It looks elsewhere in its dots in each frame as the main view does, so that the upscale smooths the edges in a mirror too.
+fn view_behind(of: [u8], b: Behind, i: u64, size: Size, tile: u32, jitter: [f32; 2], mut out: Vec<u8>) {
+    out.clear()
+    out.push_bytes(of)
+    let l = b.lens
+    let at = AT_VIEW
+    let view = l.view()
+    let moved = b.clipped
+    for c in 0..4u64 {
+        moved[c * 4] -= 2.0 * jitter[0] / size.width.to_f32() * moved[c * 4 + 3]
+        moved[c * 4 + 1] += 2.0 * jitter[1] / size.height.to_f32() * moved[c * 4 + 3]
+    }
+    for m in 0..5u64 {
+        let one = match m { 0 => moved, 1 | 2 => b.still, 3 => view, _ => l.inv_view() }
+        for k in 0..16u64 { set_word(mut out, at + m * 64 + k * 4, one[k].to_bits()) }
+    }
+    let (w, h) = (size.width.to_f32(), size.height.to_f32())
+    let exposure = word(of, AT_JITTER + 8)
+    for (from, four) in [(AT_EYE, [l.eye.x.to_bits(), l.eye.y.to_bits(), l.eye.z.to_bits(), word(of, AT_EYE + 12)]), (AT_INNER, [w.to_bits(), h.to_bits(), (1.0 / w).to_bits(), (1.0 / h).to_bits()]), (AT_JITTER, [(0.0f32 - 2.0 * jitter[0] / w).to_bits(), (2.0f32 * jitter[1] / h).to_bits(), exposure, 0])
+        (AT_GRID, [(size.width + tile - 1) / tile, (size.height + tile - 1) / tile, word(of, AT_GRID + 8), tile]), (AT_COUNTS, [word(of, AT_COUNTS), word(of, AT_COUNTS + 4), word(of, AT_COUNTS + 8), word(of, AT_COUNTS + 12) & (PART_SHADOWS | PART_SKY)])
+        (AT_MIRRORS, [0u32, 0, 0, i.to_f32().to_bits()])
+        // Its haze is thin fog of its own (`hazed`), and there is none where the frame has none.
+        (AT_FOG, [word(of, AT_FOG), word(of, AT_FOG + 4), word(of, AT_FOG + 8), if word(of, AT_COUNTS + 12) & PART_FOG != 0 { word(of, AT_FOG + 12) } else { 0 }])] { for k in 0..4u64 { set_word(mut out, from + k * 4, four[k]) } }
+}
+fn set_word(mut out: Vec<u8>, at: u64, w: u32) { for i in 0..4u64 { out[at + i] = (w >> (8 * i.to_u32()) & 255).to_u8() } }
+
+/// Where in `Globals` what a camera is begins, and what else another view has of its own.
+const AT_VIEW: u64 = 0
+const AT_EYE: u64 = 336
+const AT_INNER: u64 = 352
+const AT_JITTER: u64 = 368
+const AT_GRID: u64 = 384
+const AT_COUNTS: u64 = 400
+const AT_FOG: u64 = 432
+const AT_MIRRORS: u64 = 2112
+
+/// The pipelines of it, made with the layer.
+@derive(Copy)
+struct PlanarWorks { reflect: bgpu.RenderPipeline, cut: bgpu.RenderPipeline, beyond: bgpu.RenderPipeline, halve: bgpu.RenderPipeline, layout: bgpu.BindGroupLayout }
+
+fn PlanarWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, l: LightLayouts, mut faults: Vec<str>) -> PlanarWorks needs { bgpu.Gpu, std.Log } {
+    let fragment = bgpu_types.ShaderStages.FRAGMENT
+    let layout = d.create_bind_group_layout(label: "mirror, halved", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }])
+    let module = module_of(d, "planar", [WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, SHADE_WGSL, SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, REFLECT_WGSL], mut faults)
+    let halves = module_of(d, "mirror, halved", [GLOBALS_WGSL, FULL_WGSL, HALVE_WGSL], mut faults)
+    let meshes = d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.mesh)])
+    let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) }
+    let tested = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.GreaterEqual) }
+    let to: Vec<Option<bgpu_types.ColorTargetState>> = [.Some(.{ format: LIGHT })]
+    PlanarWorks {
+        layout
+        reflect: d.create_render_pipeline(label: "planar", layout: .Some(meshes), vertex: .{ module: module, entry_point: "vs_mesh" }, fragment: .Some(.{ module: module, entry_point: "fs_reflect", targets: to.clone() }), primitive: .{ cull_mode: .Some(.Back) }, depth_stencil: .Some(nearer))
+        cut: d.create_render_pipeline(label: "planar, cut", layout: .Some(meshes), vertex: .{ module: module, entry_point: "vs_mesh" }, fragment: .Some(.{ module: module, entry_point: "fs_reflect_cut", targets: to.clone() }), depth_stencil: .Some(nearer))
+        beyond: d.create_render_pipeline(label: "planar, beyond", layout: .Some(meshes), vertex: .{ module: module, entry_point: "vs_full" }, fragment: .Some(.{ module: module, entry_point: "fs_beyond", targets: to.clone() }), depth_stencil: .Some(tested))
+        halve: d.create_render_pipeline(label: "mirror, halved", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(globals), .Some(layout)])), vertex: .{ module: halves, entry_point: "vs_full" }, fragment: .Some(.{ module: halves, entry_point: "fs_halve", targets: to }))
+    }
+}
+
+/// What a frame with mirrors draws on, as large as they are asked for.
+struct PlanarSheets {
+    size: Size
+    globals: Vec<bgpu.Buffer> = [], clusters_groups: Vec<bgpu.BindGroup> = [], lit_groups: Vec<bgpu.BindGroup> = []
+    depth: bgpu.TextureView
+    /// Of each mirror its picture and its copies one after another, and what each copy but the first is made from.
+    views: Vec<bgpu.TextureView> = [], halves: Vec<bgpu.BindGroup> = []
+    whole: bgpu.TextureView
+    made: Vec<bgpu.AnyResource> = []
+}
+
+fn PlanarSheets.new(d: bgpu.Device, w: Works, o: Goods, t: Sheets, size: Size) -> PlanarSheets needs { bgpu.Gpu, std.Log } {
+    let both = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING
+    let picture = d.create_texture(label: "planar", size: .{ width: size.width, height: size.height, depth_or_array_layers: MIRRORS }, mip_level_count: MIRROR_LEVELS, format: LIGHT, usage: both)
+    let depth = d.create_texture(label: "planar, depth", size: .{ width: size.width, height: size.height, depth_or_array_layers: 1 }, format: DEPTH, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    let grid = t.sizes.grid()
+    let p = PlanarSheets { size, depth: d.create_view(depth), whole: d.create_view(picture, dimension: .Some(.D2Array)) }
+    let groups: Vec<bgpu.BindGroup> = []
+    for m in 0..MIRRORS {
+        let globals = d.create_buffer(label: "globals, mirrored", size: FRAME_GLOBALS_BYTES, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+        let clusters = d.create_buffer(label: "clusters, mirrored", size: (grid[0] * grid[1] * grid[2]).to_u64() * 16, usage: bgpu_types.BufferUsages.STORAGE)
+        p.globals.push(globals)
+        p.clusters_groups.push(clusters_from(d, w, globals, clusters))
+        // What is drawn on cannot be looked at: in place of the mirrors stands the sky, and nothing asks for it.
+        p.lit_groups.push(lit_from(d, w, o, globals, clusters, t.mirror_view, o.skies_view, t.star_view))
+        for level in 0..MIRROR_LEVELS { p.views.push(d.create_view(picture, dimension: .Some(.D2), base_array_layer: m, array_layer_count: .Some(1), base_mip_level: level, mip_level_count: .Some(1))) }
+        for level in 1..MIRROR_LEVELS { p.halves.push(d.create_bind_group(label: "mirror, halved", layout: w.planar.layout, entries: [.{ binding: 0, resource: .TextureView(p.views[(m * MIRROR_LEVELS + level - 1).to_u64()]) }, .{ binding: 1, resource: .Sampler(w.smooth) }])) }
+        for x in [p.clusters_groups[m.to_u64()], p.lit_groups[m.to_u64()]] { groups.push(x) }
+        p.made.push(.Buffer(globals))
+        p.made.push(.Buffer(clusters))
+    }
+    let last = std.mem.take(mut p.made)
+    for x in groups { p.made.push(.BindGroup(x)) }
+    for x in p.halves { p.made.push(.BindGroup(x)) }
+    for x in p.views { p.made.push(.TextureView(x)) }
+    for x in [p.depth, p.whole] { p.made.push(.TextureView(x)) }
+    for x in [picture, depth] { p.made.push(.Texture(x)) }
+    for x in move last { p.made.push(move x) }
+    p
+}
+
+/// Makes room for a frame's mirrors, the first time it has any or when they are to be of another size. The main view then looks at them.
+fn Studio.want_mirrors(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if g.pack.behinds.is_empty() { return }
+    let o = g.stock()?
+    let .Some(t) = std.mem.replace(mut g.sheets, .None) else { return }
+    let size = f.mirror_size(t.sizes.inner)
+    let same = if t.planar is .Some(p) { p.size == size } else { false }
+    if !same {
+        // What is on its way still draws on the old ones.
+        let _ = try { s.device.poll()? }
+        s.device.drop(bgpu.AnyResource.BindGroup(t.lit_group))
+        let old = std.mem.replace(mut t.planar, .None)
+        if old is .Some(p) { for x in p.made { s.device.drop(x) } }
+        let p = PlanarSheets.new(s.device, s.works, o, t, size)
+        t.lit_group = lit_from(s.device, s.works, o, s.works.globals, t.clusters, t.mirror_view, p.whole, t.star_view)
+        t.planar = .Some(move p)
+    }
+    g.sheets = .Some(move t)
+    wrong(s.device, "making the pictures of the mirrors")?
+}
+
+/// Draws every mirror's picture and its copies. Before the lighting, which looks at them.
+fn Studio.record_mirrors(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, spans: [SolidSpan], own: Vec<OwnShader>) -> bool needs { bgpu.Gpu, std.Log } {
+    if k.behinds.is_empty() { return false }
+    let .Some(p) = t.planar else { return false }
+    let (w, many, tile) = (s.works, k.behinds.len(), t.sizes.tile)
+    let cells = ((p.size.width + tile - 1) / tile) * ((p.size.height + tile - 1) / tile) * t.sizes.slices
+    for i in 0..many {
+        s.put(p.globals[i], k.behind_globals[i])
+        let clusters = e.begin_compute_pass(label: "clusters, mirrored")
+        clusters.set_pipeline(w.clusters)
+        clusters.set_bind_group(0, p.clusters_groups[i])
+        clusters.dispatch_workgroups((cells + 63) / 64)
+        clusters.end(mut e)
+        let first = i * MIRROR_LEVELS.to_u64()
+        let pass = e.begin_render_pass(
+            label: "planar", color_attachments: [.Some(.{ view: p.views[first], ops: .{ load: .Clear(DARK) } })]
+            depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: .Clear(0.0f32) }) }), timestamp_writes: s.mark_part(14, i == 0, false)
+        )
+        pass.set_bind_group(0, p.lit_groups[i])
+        pass.set_bind_group(1, o.mesh_group)
+        pass.set_index_buffer(o.corners, .Uint32)
+        pass.set_pipeline(w.planar.reflect)
+        draw_runs(mut pass, k, spans, k.behind_runs[i])
+        for x in 0..own.len() {
+            let its = k.behind_shaded[i * 8 + x]
+            if its.to == its.from { continue }
+            if own[x].by.reflect is .Some(p) { pass.set_pipeline(p); draw_runs(mut pass, k, spans, its) }
+        }
+        if k.behind_cuts[i].to > k.behind_cuts[i].from { pass.set_pipeline(w.planar.cut); draw_runs(mut pass, k, spans, k.behind_cuts[i]) }
+        pass.set_pipeline(w.planar.beyond)
+        pass.draw(0..3)
+        pass.end(mut e)
+        for level in 1..MIRROR_LEVELS.to_u64() {
+            let halve = e.begin_render_pass(label: "mirror, halved", color_attachments: [.Some(.{ view: p.views[first + level], ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark_part(14, false, i + 1 == many && level + 1 == MIRROR_LEVELS.to_u64()))
+            halve.set_pipeline(w.planar.halve)
+            halve.set_bind_group(0, w.globals_group)
+            halve.set_bind_group(1, p.halves[i * (MIRROR_LEVELS - 1).to_u64() + level - 1])
+            halve.draw(0..3)
+            halve.end(mut e)
+        }
+    }
+    true
+}

@@ -21,13 +21,18 @@ WALKS = "a walker of the simulation walks every way of the gym to its end, up th
 JUMPS = "a walker jumps a gap and steps off a ledge where its way says so"
 DOORS = "ladders and doors do what the level says, and a door is no part of the mesh"
 SAME = "an answer does not depend on what was asked before, comes back from its bytes, and asks for no memory"
+DOORWAY = "a crate in a doorway shuts it, the way goes by the other door, and there is none when both are shut"
+LIFT = "a lift is ground where it rests and only then, and joins what it touches there"
+TOLD = "what a moment is hangs on what it is told and not on what was before, and telling it asks for no memory"
+BORDER = "a crate that lies over the border of two tiles, and is moved along it, leaves no way out that leads nowhere"
+WAITS = "who has to go up is told to wait where the lift will be, to get on, to stay on it, and to walk on"
 HEAD_ON = "two walkers of the simulation who meet head on pass, and neither stands"
 
 # (what the fault is, file, text to find, text to put, the test that must catch it, why it fails)
 PLANTS = [
     # the bytes
     ("the bake hangs on how many threads there are", "mesh.blood",
-     "    let across = nx.to_u64()\n", "    let across = nx.to_u64()\n    let how = Bake { error: if std.tasks.Tasks.width() > 1 { how.error } else { 1.0 }, ..how }\n",
+     "    let jobs = jobs_of(g)\n    std.tasks.par_for", "    let jobs = jobs_of(g)\n    let how = Bake { error: if std.tasks.Tasks.width() > 1 { how.error } else { 1.0 }, ..how }\n    std.tasks.par_for",
      BYTES, "one.view_of() == many.view_of()"),
     ("a height is rounded another way", "tile.blood", "* FINE + 0.5).to_u16()", "* FINE).to_u16()", BYTES, "assert m.hash() == GYM_MESH"),
     ("two ways of a piece are left out of the bytes", "mesh.blood",
@@ -57,6 +62,14 @@ PLANTS = [
     ("nobody is passed on purpose", "steer.blood", "        if first == near.len { return dir }\n", "        if first == near.len || true { return dir }\n", WALKS, "assert r.there"),
     ("things that are near are not seen", "steer.blood", "        } else { count += 1 }\n", "        } else { count += 0 }\n", HEAD_ON, "closest > 0.75"),
     ("a jump is not told", "steer.blood", "            wish.leave = t.kind\n", "", JUMPS, "assert r.there"),
+    # the mesh of a moment
+    ("what stands about is not cut out", "moment.blood", "if e.length_squared() < k.radius * k.radius { area[i] = 0; break }", "if e.length_squared() < 0.0 { area[i] = 0; break }", DOORWAY, "with a crate in the near doorway"),
+    ("the height of the ground is that of what was there before", "moment.blood", "            m.slots[s].ground = 0\n", "", TOLD, "bytes_of(m) == bytes_of(fresh)"),
+    ("to say what there is asks for memory", "moment.blood", "    let (kept, mark) = (0u64, 1u64)\n", "    let (kept, mark) = (0u64, 1u64)\n    let more: Vec<u8> = Vec.with_capacity<u8>(16)\n    more.push(1)\n", TOLD, "heap_budget_exceeded"),
+    ("two tiles with one crate over their border are one number, and that is nought", "moment.blood", "    let z = (h * 0xBF58476D1CE4E5B9 + 0x632BE59BD9B4E019) ^ x\n    z = (z ^ (z >> 31)) * 0x9E3779B97F4A7C15\n", "    let z = (h ^ x) * 0x9E3779B97F4A7C15\n", BORDER, "bounds_check in nav:nav.Moment.know"),
+    ("a lift is ground at all its places at once", "voxel.blood", "if of.mover != 0 && (at.len == 0 || at[(of.mover - 1).to_u64()] != of.rest) { continue }", "", LIFT, "m.mesh.nearest(top, 0.3, Filter {}).found()"),
+    ("one waits under the lift", "rides.blood", "priv const CLEAR: f32 = 0.25\n", "priv const CLEAR: f32 = -0.9\n", WAITS, "while it is up"),
+    ("one is sent onto a lift that is not there", "rides.blood", "Plan { next: if here { .Board } else { .Wait }", "Plan { next: if here || true { .Board } else { .Wait }", WAITS, "while it is up"),
     ("it never says that it is there", "steer.blood", "return Wish { there: !way.cut,", "return Wish { there: false,", WALKS, "assert r.there"),
 ]
 

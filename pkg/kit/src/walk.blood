@@ -1,0 +1,125 @@
+/// FROM THE HAND TO THE LEGS, in three parts that a game puts together, leaves out or writes itself:
+///
+///     let h = kit.hands(mut g.me)              // what the hand does in this tick
+///     let s = kit.by_look(h, PACE)             // what the body is to do about it: a style, or a `kit.Steps` you fill in
+///     kit.steps(s, PACE)                       // the legs do it
+///
+/// The styles are nothing but short functions from a hand to steps. Copy one into your game and change it when none of them is your game's.
+namespace kit
+
+/// What the player's hand does in this tick.
+@derive(Copy, Eq, Show) pub struct Hand {
+    /// The stick or the four keys: to the right and ahead, -1 to 1 each, and how far it is pushed, 0 to 1.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    push: f32 = 0.0
+    /// Where the player looks, in radians: round, and up.
+    yaw: f32 = 0.0
+    pitch: f32 = 0.0
+    /// The two triggers held (Q and Shift, unless the game has other keys), or a click of the left stick, which lasts until one stands.
+    soft: bool = false
+    fast: bool = false
+    /// The jump button went down in this tick.
+    jump: bool = false
+}
+
+/// Reads the hand, once in a tick and first: `kit.pressed` and `kit.held` answer by it.
+pub fn hands(mut m: Me) -> Hand needs { api.World } {
+    let c = api.World.controls()
+    m.was = m.buttons
+    m.buttons = c.buttons | (if c.left > 0.3 { Key.Soft.bit() } else { 0 }) | (if c.right > 0.3 { Key.Fast.bit() } else { 0 })
+    if c.buttons & Key.StickIn.bit() != 0 { m.running = true }
+    if c.move_x == 0.0 && c.move_y == 0.0 { m.running = false }
+    Hand {
+        x: c.move_x, y: c.move_y, push: std.f32.min((c.move_x * c.move_x + c.move_y * c.move_y).sqrt(), 1.0)
+        yaw: if c.known { c.yaw } else { api.World.walker(0).facing }, pitch: c.pitch, soft: c.left > 0.3, fast: m.running || c.right > 0.3
+        jump: pressed(m, .Jump)
+    }
+}
+
+/// Whether the button went down in this tick. A button that is held is pressed once.
+pub fn pressed(m: Me, key: Key) -> bool { m.buttons & key.bit() != 0 && m.was & key.bit() == 0 }
+/// Whether it is down.
+pub fn held(m: Me, key: Key) -> bool { m.buttons & key.bit() != 0 }
+
+/// What a body is to do in this tick. As born it stands, and keeps facing where it faces.
+@derive(Copy, Eq, Show) pub struct Steps {
+    /// The way over the ground, one metre long, and how fast, in metres a second.
+    way: V3 = V3 {}
+    speed: f32 = 0.0
+    /// Where it turns to, in radians, and how fast at most, in radians a second.
+    faces: Option<f32> = .None
+    quick: f32 = 8.0
+    /// It jumps, if it stands on something. The styles do so by the jump button; a game where nobody jumps gives that button no key, or says `jumps: false`.
+    jumps: bool = false
+}
+
+/// The way the stick is pushed, for a camera that looks along `yaw`.
+pub fn Hand.way(h: Hand, yaw: f32) -> V3 {
+    if h.push == 0.0 { return V3 {} }
+    let to = yaw - std.f32.atan2(h.x, h.y)
+    at(std.f32.sin(to), 0.0, std.f32.cos(to))
+}
+fn Hand.speed(h: Hand, p: Pace) -> f32 { h.push * if h.soft { p.aside } else if h.fast { p.run } else { p.walk } }
+
+/// THE BODY IS WHERE ONE LOOKS: it turns with the mouse, W goes ahead, A and D step sideways, S goes backwards and slower.
+pub fn by_look(h: Hand, p: Pace) -> Steps {
+    // Nobody runs backwards as they run ahead.
+    let back = if h.push > 0.0 { std.f32.max(0.0 - h.y / h.push, 0.0) } else { 0.0f32 }
+    Steps { way: h.way(h.yaw), speed: h.speed(p) * (1.0 - 0.4 * back), faces: .Some(h.yaw), quick: 2.5 * p.turn, jumps: h.jump }
+}
+
+/// THE CAMERA IS FREE and goes round one who stands: the body turns to where the stick says and goes there. Held softly it keeps facing where one looks.
+pub fn by_way(h: Hand, p: Pace) -> Steps needs { api.World } { by_screen(h, p, h.yaw) }
+
+/// The same for a camera that nobody turns: up on the stick is `yaw`, in radians, whatever the player looks at. For a view from above or from a wall.
+pub fn by_screen(h: Hand, p: Pace, yaw: f32) -> Steps needs { api.World } {
+    let v = api.World.walker(0).velocity
+    let way = h.way(yaw)
+    // At a run a turn takes longer.
+    let quick = p.turn / (1.0 + 0.35 * (v.x * v.x + v.z * v.z).sqrt())
+    Steps { way, speed: h.speed(p), faces: if h.push == 0.0 { .None } else if h.soft { .Some(h.yaw) } else { .Some(std.f32.atan2(way.x, way.z)) }, quick, jumps: h.jump }
+}
+
+/// AS ONE DRIVES: A and D turn the body, W and S go where it faces. Give the view `round: .Some(facing)` and the camera sits behind it.
+pub fn by_wheel(h: Hand, p: Pace) -> Steps needs { api.World } {
+    let me = api.World.walker(0)
+    let ahead = at(std.f32.sin(me.facing), 0.0, std.f32.cos(me.facing))
+    Steps { way: if h.y < 0.0 { ahead.scale(-1.0) } else { ahead }, speed: h.speed(p) * (if h.y < 0.0 { 0.6 } else { 1.0 }) * h.y.abs(), faces: .Some(me.facing - 0.5 * h.x), quick: 0.35 * p.turn * h.x.abs(), jumps: h.jump }
+}
+
+/// The player's legs do it. Once in a tick, before physics.
+pub fn steps(s: Steps, p: Pace) needs { api.World } { let c = scene.Control {}; steps_with(s, p, mut c) }
+
+/// The same, with what a scene wants of the figure mixed in, as much as it has of it.
+fn steps_with(s: Steps, p: Pace, mut scenes: scene.Control) needs { api.World } {
+    let me = api.World.walker(0)
+    let _ = api.World.set_gait(0, api.Gait { step_up: p.step, step_down: p.step + 0.05, slope: 0.75 })
+    let _ = api.World.set_depth(0, 0, api.Depth { name: api.name_of("ankles"), from: 0.1, back: 0.04, speed: 0.6 })
+    let most = s.quick * DT
+    let turn = if s.faces is .Some(to) { std.f32.clamp(round_of(to - me.facing), 0.0 - most, most) } else { 0.0 }
+    let top = std.f32.max(s.speed, p.walk)
+    if scenes.hands.now > 0.0 {
+        let asks = if s.speed > 0.0 { scene.Wish { x: s.way.x * s.speed, z: s.way.z * s.speed, turn } } else { scene.Wish {} }
+        let (w, _) = scenes.steer(scene.Body { x: me.at.x, z: me.at.z, vx: me.velocity.x, vz: me.velocity.z, facing: me.facing }, asks, DT)
+        let long = (w.x * w.x + w.z * w.z).sqrt()
+        go(0, me, if long > 0.0 { at(w.x / long, 0.0, w.z / long) } else { V3 {} }, long, std.f32.max(top, scenes.spot.speed), false, p)
+        let _ = api.World.face(0, me.facing + w.turn)
+        return
+    }
+    let jumps = s.jumps && me.ground != api.NO_BODY
+    if s.speed > 0.0 {
+        let (way, much) = past_people(me, s.way)
+        go(0, me, way, s.speed * much, top, jumps, p)
+    } else { go(0, me, V3 {}, 0.0, top, jumps, p) }
+    if turn != 0.0 { let _ = api.World.face(0, me.facing + turn) }
+}
+
+/// An angle as it is met the short way round.
+fn round_of(a: f32) -> f32 { let k = a - 6.2831855 * (a / 6.2831855 + 0.5).floor(); wrapped(k) }
+
+/// A place far off where the player looks: say `g.say.head = .Some(kit.far_ahead(h))` and the figure turns its head there, as far as a neck goes.
+pub fn far_ahead(h: Hand) -> V3 needs { api.World } {
+    let (me, level) = (api.World.walker(0).at, 10.0 * std.f32.cos(h.pitch))
+    at(me.x + level * std.f32.sin(h.yaw), me.y + 0.7 + 10.0 * std.f32.sin(h.pitch), me.z + level * std.f32.cos(h.yaw))
+}

@@ -1,0 +1,363 @@
+/// The camera as a lens: what is not at the distance it is set to is soft (`Focus`), and what moves while its shutter is open is drawn out
+/// along its way (`Shutter`). Both are plain numbers in a `Frame`. They come after the upscale and before the glare, so a light out of focus
+/// shines as wide as it is seen, and before the words, which nothing here touches. A frame that asks for neither has none of these passes and
+/// nothing of theirs on the chip: their pictures are made at the first frame that asks.
+namespace gfx
+
+/// Where the picture is sharp, and how fast it gets soft before and behind that. A real lens is said by two numbers: how far it is set, and
+/// how wide its opening is. With `open` 0, which is how it stands, all of the picture is sharp and nothing is reckoned.
+@derive(Copy, Eq, Show)
+pub struct Focus {
+    /// Metres ahead of the camera, along its axis, at which things are sharp.
+    pub at: f32 = 3.0
+    /// The opening's width in metres. 0.01 is a hint, 0.03 a portrait, 0.1 a model on a table. The same opening is softer the nearer the lens
+    /// is set and the longer it is (a small `fov_y`), as on a camera.
+    pub open: f32 = 0.0
+    /// So many metres before and behind `at` are as sharp as that. No glass does this; a game may want a face sharp from nose to ear.
+    pub sharp: f32 = 0.0
+    /// The widest a point is ever drawn, from its middle to its rim, as a part of the picture's height; at most `WIDEST_BLUR` holds.
+    pub most: f32 = 0.02
+}
+
+/// How long the shutter stays open for each picture, in seconds: for what the camera's own movement does to the picture, and for what things
+/// do by themselves. A film camera has 1/48 for both. 0 is none. After a cut there is none, whatever is asked.
+@derive(Copy, Eq, Show)
+pub struct Shutter {
+    pub camera: f32 = 0.0
+    pub things: f32 = 0.0
+    /// The longest a streak is ever drawn, from its middle to its end, as a part of the picture's height; at most `WIDEST_BLUR` holds.
+    pub most: f32 = 0.03
+}
+
+/// A blur may reach this many dots of what is reckoned: as wide as the tiles that say where there is any.
+const LENS_TILE: u32 = 32
+/// What the largest `most` comes to at 832 dots of height.
+pub const WIDEST_BLUR: f32 = 0.038
+
+/// How often a dot looks round itself: over the opening of the lens, and along a streak. With `Parts.fewer_looks` half as often.
+const FOCUS_LOOKS: u32 = 30
+const STREAK_LOOKS: u32 = 10
+
+pub fn Frame.is_soft(f: Frame) -> bool { f.parts.focus && f.focus.open > 0.0 && f.focus.at > 0.0 }
+pub fn Frame.is_streaked(f: Frame) -> bool { f.parts.streaks && (f.shutter.camera > 0.0 || f.shutter.things > 0.0) }
+
+/// The lens as the shaders have it: where it is set; how wide a point far off is drawn, as a part of the picture's height; what is sharp all
+/// the same; the widest. Then how much of the way between two pictures the shutter sees of the camera's movement and of the things'; the
+/// longest; nothing. `step` is the time between them, 0 if it says nothing.
+fn Frame.optics(f: Frame, lens: Lens, inner: Size, step: f32) -> [f32; 8] {
+    let widest = (LENS_TILE - 2).to_f32() / inner.height.to_f32()
+    let (o, s) = (f.focus, f.shutter)
+    let far = if f.is_soft() { o.open * lens.scale_y / (4.0 * std.f32.max(o.at, 0.05)) } else { 0.0 }
+    let each = if step > 0.0 && f.is_streaked() { 1.0 / step } else { 0.0 }
+    [o.at, far, std.f32.max(o.sharp, 0.0), std.f32.clamp(o.most, 0.0, widest), s.camera * each, s.things * each, std.f32.clamp(s.most, 0.0, widest), 0.0]
+}
+
+const OPTICS_WGSL: str = "
+@group(1) @binding(0) var seen: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+@group(1) @binding(2) var depth: texture_depth_2d;
+@group(1) @binding(3) var motion: texture_2d<f32>;
+@group(1) @binding(4) var tiles: texture_2d<f32>;
+@group(1) @binding(5) var soft: texture_2d<f32>;
+
+struct Passed { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex
+fn vs_optics(@builtin(vertex_index) i: u32) -> Passed {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return Passed(vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
+}
+
+fn dot_of(uv: vec2<f32>) -> vec2<i32> { return clamp(vec2<i32>(uv * g.inner.xy), vec2<i32>(0), vec2<i32>(g.inner.xy) - vec2<i32>(1)); }
+
+// How wide a point that many metres ahead is drawn, from its middle to its rim, as a part of the picture's height. Below 0 it lies before what is sharp.
+fn spread_at(ahead: f32) -> f32 {
+    let off = ahead - g.focus.x;
+    return sign(off) * min(g.focus.y * max(abs(off) - g.focus.z, 0.0) / max(ahead, 0.01), g.focus.w);
+}
+
+// Half of the way that what a dot shows goes while the shutter is open, as parts of the picture.
+fn streak_at(at: vec2<i32>, there: f32) -> vec2<f32> {
+    let all = textureLoad(motion, at, 0).xy;
+    var way = all * g.shutter.y;
+    if (g.shutter.x != g.shutter.y) {
+        // What of it is the camera's: where the same place would have been if it had stood still.
+        let v = view_at(vec2<f32>(at) + vec2<f32>(0.5), select(ahead_of(there), 1.0, there <= 0.0));
+        let place = g.inv_view * vec4<f32>(v, select(1.0, 0.0, there <= 0.0));
+        let old = g.view_proj_before * place;
+        let now = g.view_proj_still * place;
+        let of_camera = (old.xy / max(old.w, 0.0001) - now.xy / max(now.w, 0.0001)) * vec2<f32>(0.5, -0.5);
+        way = of_camera * g.shutter.x + (all - of_camera) * g.shutter.y;
+    }
+    way *= 0.5;
+    let long = length(way * vec2<f32>(g.inner.x * g.inner.w, 1.0));
+    return way * min(1.0, g.shutter.z / max(long, 0.000001));
+}
+
+// For each tile of 32 dots the longest streak in it and the widest point.
+@fragment
+fn fs_tiles(in: Passed) -> @location(0) vec4<f32> {
+    let corner = vec2<i32>(in.clip.xy) * LENS_TILE;
+    let most = vec2<i32>(g.inner.xy) - vec2<i32>(1);
+    var way = vec2<f32>(0.0);
+    var long = 0.0;
+    var wide = 0.0;
+    for (var y = 0; y < LENS_TILE; y += 2) {
+        for (var x = (y / 2) % 2; x < LENS_TILE; x += 2) {
+            let at = min(corner + vec2<i32>(x, y), most);
+            let there = textureLoad(depth, at, 0);
+            if (g.focus.y > 0.0) { wide = max(wide, abs(spread_at(ahead_of(there)))); }
+            if (g.shutter.x + g.shutter.y > 0.0) {
+                let one = streak_at(at, there);
+                let l = dot(one, one);
+                if (l > long) { long = l; way = one; }
+            }
+        }
+    }
+    return vec4<f32>(way, wide, 1.0);
+}
+
+// The same for the tile and its eight neighbours: from there a blur may reach into it.
+@fragment
+fn fs_near_tiles(in: Passed) -> @location(0) vec4<f32> {
+    let most = vec2<i32>(textureDimensions(tiles)) - vec2<i32>(1);
+    var out = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let one = textureLoad(tiles, clamp(vec2<i32>(in.clip.xy) + vec2<i32>(x, y), vec2<i32>(0), most), 0);
+            if (dot(one.xy, one.xy) > dot(out.xy, out.xy)) { out = vec4<f32>(one.xy, out.zw); }
+            out.z = max(out.z, one.z);
+        }
+    }
+    return out;
+}
+
+// Half as wide and high as what is shown: the light, and beside it how wide its point is drawn. A dot on an edge has light of both sides in it:
+// it goes with what lies before what is sharp, and else with the sharper side, or the light of a sharp lamp would be spread out with the wall behind it.
+@fragment
+fn fs_halve(in: Passed) -> @location(0) vec4<f32> {
+    let s = g.inner.zw * 0.75;
+    var before = 0.0;
+    var least = 1.0;
+    for (var i = 0; i < 5; i++) {
+        let o = select(vec2<f32>(0.0), vec2<f32>(f32(i & 1) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0), i < 4);
+        let one = spread_at(ahead_of(textureLoad(depth, dot_of(in.uv + o * s), 0)));
+        before = min(before, one);
+        least = min(least, abs(one));
+    }
+    return vec4<f32>(clamp(textureSampleLevel(seen, smooth_sampler, in.uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(60000.0)), select(least, before, before < 0.0));
+}
+
+// What the opening lets onto this dot: every point near it that is drawn wide enough to reach here. `a` is how much of it lies before what is sharp.
+@fragment
+fn fs_soft(in: Passed) -> @location(0) vec4<f32> {
+    let mine = textureLoad(seen, vec2<i32>(in.clip.xy), 0);
+    let high = 0.5 * g.shown.y;
+    let reach = textureSampleLevel(tiles, smooth_sampler, in.uv, 0.0).z;
+    if (reach * high < 0.6) { return vec4<f32>(mine.rgb, 0.0); }
+    let looks = select(FOCUS_LOOKS, FOCUS_LOOKS / 2u, on(PART_FEWER));
+    let size = vec2<f32>(textureDimensions(seen));
+    let shape = vec2<f32>(g.shown.y * g.shown.z, 1.0) * reach;
+    // Half of the way from one ring of looks to the next, in dots.
+    let blend = max(0.5 * reach * high / sqrt(f32(looks)), 0.5);
+    // A dot that is sharp itself is shown from the sharp picture. Here it holds what lies over it, or else what is soft round about, so that
+    // nothing of it gets into the soft dots beside it.
+    let is_sharp = abs(mine.a) * high < 0.5;
+    var sum = mine.rgb * select(1.0, 0.001, is_sharp);
+    var all = select(1.0, 0.001, is_sharp);
+    var before = 0.0;
+    // Nine dots beside one another look at nine sets of places, which the last step puts together.
+    let turn = f32((u32(in.clip.x) % 3u) * 3u + (u32(in.clip.y) % 3u)) / 9.0;
+    for (var i = 0u; i < looks; i++) {
+        let k = sqrt((f32(i) + 0.055 + turn) / f32(looks));
+        let a = f32(i) * 2.3999632 + turn * 6.2831853 * 0.618;
+        // One dot and never a mean of two: between something sharp and bright and a soft wall there would be one that is both.
+        let one = textureLoad(seen, clamp(vec2<i32>((in.uv + vec2<f32>(cos(a), sin(a)) * k * shape) * size), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1)), 0);
+        var wide = abs(one.a);
+        if (one.a > mine.a && !is_sharp) {
+            // What lies behind this dot shows past it as far as this dot, before what is sharp, is itself drawn wide; and else is hidden by it.
+            wide = select(min(wide, abs(mine.a) * 1.5), abs(mine.a), mine.a < 0.0);
+        }
+        let far = k * reach * high;
+        // What is sharp throws nothing round about.
+        let reaches = smoothstep(far - blend, far + blend, wide * high) * smoothstep(0.25, 0.75, wide * high);
+        if (is_sharp) {
+            let w = reaches * select(1.0, 100.0, one.a < 0.0);
+            sum += one.rgb * w;
+            all += w;
+        } else {
+            sum += mix(sum / all, one.rgb, reaches);
+            all += 1.0;
+        }
+        // A narrow point fills more of its own disc than of the widest there is here.
+        if (one.a < 0.0) { before += reaches * min(reach * reach / (one.a * one.a), 16.0); }
+    }
+    return vec4<f32>(sum / all, clamp(before / f32(looks), 0.0, 1.0));
+}
+
+// The sharp picture and the soft one, each where it belongs.
+@fragment
+fn fs_join(in: Passed) -> @location(0) vec4<f32> {
+    let sharp = textureSampleLevel(seen, smooth_sampler, in.uv, 0.0).rgb;
+    let reach = textureSampleLevel(tiles, smooth_sampler, in.uv, 0.0).z * g.shown.y;
+    if (reach < 0.6) { return vec4<f32>(sharp, 1.0); }
+    let s = 1.0 / vec2<f32>(textureDimensions(soft));
+    var near = vec4<f32>(0.0);
+    for (var i = 0; i < 9; i++) { near += textureSampleLevel(soft, smooth_sampler, in.uv + vec2<f32>(f32(i % 3 - 1), f32(i / 3 - 1)) * s, 0.0); }
+    near /= 9.0;
+    let mine = abs(spread_at(ahead_of(textureLoad(depth, dot_of(in.uv), 0)))) * g.shown.y;
+    return vec4<f32>(mix(sharp, near.rgb, max(smoothstep(0.5, 2.0, mine), near.a)), 1.0);
+}
+
+// Looks along the longest streak that can reach this dot, each counted as far as it is there while the shutter is open: what lies before this
+// dot goes over it as far as it moves itself, and what lies behind shows where this dot has moved on (McGuire and others, 2012).
+@fragment
+fn fs_streak(in: Passed) -> @location(0) vec4<f32> {
+    let mine = textureSampleLevel(seen, smooth_sampler, in.uv, 0.0).rgb;
+    let turn = grain(in.clip.xy);
+    // Read a little to the side, other for each dot: else the tiles' edges show.
+    let size = vec2<f32>(textureDimensions(tiles));
+    let way = textureLoad(tiles, clamp(vec2<i32>(in.uv * size + vec2<f32>(turn - 0.5, fract(turn * 7.13) - 0.5) * 0.7), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1)), 0).xy;
+    let long = length(way * g.shown.xy);
+    if (long < 0.6) { return vec4<f32>(mine, 1.0); }
+    let at = dot_of(in.uv);
+    let there = textureLoad(depth, at, 0);
+    let ahead = ahead_of(there);
+    let own = length(streak_at(at, there) * g.shown.xy);
+    let looks = select(STREAK_LOOKS, STREAK_LOOKS / 2u, on(PART_FEWER));
+    var all = 1.0 / max(own, 0.5);
+    var sum = mine * all;
+    for (var i = 0u; i < looks; i++) {
+        let k = (f32(i) + turn) / f32(looks) * 2.0 - 1.0;
+        let uv = in.uv + way * k;
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { continue; }
+        let one = dot_of(uv);
+        let its = textureLoad(depth, one, 0);
+        let its_own = length(streak_at(one, its) * g.shown.xy);
+        let far = abs(k) * long;
+        let nearer = clamp(0.5 + (ahead - ahead_of(its)) / (0.05 * ahead + 0.01), 0.0, 1.0);
+        let goes_over = clamp(1.0 - far / max(its_own, 0.01), 0.0, 1.0);
+        let moves_off = clamp(1.0 - far / max(own, 0.01), 0.0, 1.0);
+        let both = (1.0 - smoothstep(0.95 * its_own, 1.05 * its_own + 0.01, far)) * (1.0 - smoothstep(0.95 * own, 1.05 * own + 0.01, far));
+        let w = (nearer * goes_over + (1.0 - nearer) * moves_off + 2.0 * both);
+        sum += textureSampleLevel(seen, smooth_sampler, uv, 0.0).rgb * w;
+        all += w;
+    }
+    return vec4<f32>(sum / all, 1.0);
+}
+"
+
+/// The pipelines, made with the layer as all are.
+@derive(Copy)
+struct OpticsWorks { layout: bgpu.BindGroupLayout, tiles: bgpu.RenderPipeline, near_tiles: bgpu.RenderPipeline, halve: bgpu.RenderPipeline, soft: bgpu.RenderPipeline, join: bgpu.RenderPipeline, streak: bgpu.RenderPipeline }
+
+fn OpticsWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, mut faults: Vec<str>) -> OpticsWorks needs { bgpu.Gpu, std.Log } {
+    let fragment = bgpu_types.ShaderStages.FRAGMENT
+    let layout = d.create_bind_group_layout(label: "optics", entries: [
+        .{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }, .{ binding: 2, visibility: fragment, ty: depths() },
+        .{ binding: 3, visibility: fragment, ty: flat() }, .{ binding: 4, visibility: fragment, ty: flat() }, .{ binding: 5, visibility: fragment, ty: flat() },
+    ])
+    let module = module_of(d, "optics", [GLOBALS_WGSL, "const LENS_TILE: i32 = $LENS_TILE;\nconst FOCUS_LOOKS: u32 = ${FOCUS_LOOKS}u;\nconst STREAK_LOOKS: u32 = ${STREAK_LOOKS}u;\n", OPTICS_WGSL], mut faults)
+    let passes = d.create_pipeline_layout(bind_group_layouts: [.Some(globals), .Some(layout)])
+    let made: Vec<bgpu.RenderPipeline> = []
+    for (label, entry) in [("tiles", "fs_tiles"), ("tiles, near", "fs_near_tiles"), ("focus, halved", "fs_halve"), ("focus", "fs_soft"), ("focus, joined", "fs_join"), ("streaks", "fs_streak")] {
+        made.push(d.create_render_pipeline(
+            label: label.clone(), layout: .Some(passes)
+            vertex: .{ module: module, entry_point: "vs_optics" },
+            fragment: .Some(.{ module: module, entry_point: entry.clone(), targets: [.Some(.{ format: LIGHT })] }),
+        ))
+    }
+    OpticsWorks { layout, tiles: made[0], near_tiles: made[1], halve: made[2], soft: made[3], join: made[4], streak: made[5] }
+}
+
+/// What the passes write and read, as large as the picture. `[2]` is by turns, as our own upscale has two pictures.
+struct OpticsSheets {
+    tiles: bgpu.TextureView, near_tiles: bgpu.TextureView, half: bgpu.TextureView, soft: bgpu.TextureView
+    /// Where what is in focus is joined, and where the streaks go.
+    joined: bgpu.TextureView, streaked: bgpu.TextureView
+    tiles_from: bgpu.BindGroup, near_from: bgpu.BindGroup, soft_from: bgpu.BindGroup
+    halve_from: [bgpu.BindGroup; 2], join_from: [bgpu.BindGroup; 2], streak_from: [bgpu.BindGroup; 2]
+    streak_joined: bgpu.BindGroup
+    /// The last pass's and the glare's looks at `joined` and at `streaked`.
+    show: [bgpu.BindGroup; 2]
+    glare: [bgpu.BindGroup; 2]
+}
+
+fn OpticsSheets.new(d: bgpu.Device, w: Works, t: Sheets, mut made: Vec<bgpu.AnyResource>) -> OpticsSheets needs { bgpu.Gpu, std.Log } {
+    let (inner, output) = (t.sizes.inner, t.sizes.output)
+    let small = Size { width: (inner.width + LENS_TILE - 1) / LENS_TILE, height: (inner.height + LENS_TILE - 1) / LENS_TILE }
+    let halved = Size { width: std.num.max(output.width / 2, 1), height: std.num.max(output.height / 2, 1) }
+    let views: Vec<bgpu.TextureView> = []
+    let sheets: Vec<bgpu.Texture> = []
+    for size in [small, small, halved, halved, output, output] {
+        let one = d.create_texture(label: "optics", size: .{ width: size.width, height: size.height, depth_or_array_layers: 1 }, format: LIGHT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+        sheets.push(one)
+        views.push(d.create_view(one))
+    }
+    let groups: Vec<bgpu.BindGroup> = []
+    // What each looks at: the picture, the tiles, the soft one. A pass is never given what it writes.
+    for (seen, tiles, soft) in [
+        (t.light_view, t.light_view, t.light_view), (t.light_view, views[0], t.light_view), (views[2], views[1], t.light_view)
+        (t.shown_from[0], views[1], t.light_view), (t.shown_from[1], views[1], t.light_view)
+        (t.shown_from[0], views[1], views[3]), (t.shown_from[1], views[1], views[3]), (views[4], views[1], t.light_view)
+    ] {
+        groups.push(d.create_bind_group(label: "optics", layout: w.optics.layout, entries: [
+            .{ binding: 0, resource: .TextureView(seen) }, .{ binding: 1, resource: .Sampler(w.smooth) }, .{ binding: 2, resource: .TextureView(t.depth_view) },
+            .{ binding: 3, resource: .TextureView(t.motion_view) }, .{ binding: 4, resource: .TextureView(tiles) }, .{ binding: 5, resource: .TextureView(soft) },
+        ]))
+    }
+    let show = [shown_of(d, w, views[4], t.bloom_views[0]), shown_of(d, w, views[5], t.bloom_views[0])]
+    let glare = [bloom_from(d, w, views[4]), bloom_from(d, w, views[5])]
+    // In the order they can be let go of.
+    for x in groups { made.push(.BindGroup(x)) }
+    for x in show { made.push(.BindGroup(x)) }
+    for x in glare { made.push(.BindGroup(x)) }
+    for x in views { made.push(.TextureView(x)) }
+    for x in sheets { made.push(.Texture(x)) }
+    OpticsSheets {
+        tiles: views[0], near_tiles: views[1], half: views[2], soft: views[3], joined: views[4], streaked: views[5]
+        tiles_from: groups[0], near_from: groups[1], soft_from: groups[2], halve_from: [groups[3], groups[4]], streak_from: [groups[3], groups[4]], join_from: [groups[5], groups[6]], streak_joined: groups[7]
+        show, glare
+    }
+}
+
+/// Makes what a frame wants for the first time. Nothing of it is there for a game that never asks.
+fn Studio.want_optics(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if !f.is_soft() && !f.is_streaked() { return }
+    let .Some(t) = std.mem.replace(mut g.sheets, .None) else { return }
+    if t.optics is .None {
+        let made: Vec<bgpu.AnyResource> = []
+        t.optics = .Some(OpticsSheets.new(s.device, s.works, t, mut made))
+        // These name what the others are views of, so they go first.
+        made.append_move(std.mem.take(mut t.made))
+        t.made = move made
+    }
+    g.sheets = .Some(move t)
+    wrong(s.device, "making the pictures of the lens")?
+}
+
+fn Studio.lens_pass(s: Studio, mut e: bgpu.CommandEncoder, pipeline: bgpu.RenderPipeline, from: bgpu.BindGroup, to: bgpu.TextureView, first: bool, last: bool) needs { bgpu.Gpu, std.Log } {
+    let pass = e.begin_render_pass(label: "lens", color_attachments: [.Some(.{ view: to, ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark_part(13, first, last))
+    pass.set_pipeline(pipeline)
+    pass.set_bind_group(0, s.works.globals_group)
+    pass.set_bind_group(1, from)
+    pass.draw(0..3)
+    pass.end(mut e)
+}
+
+/// Records the passes a frame asks for. What comes of it: where the glare and the last pass look, or nothing if there was none.
+fn Studio.record_optics(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, f: Frame, turn: u64) -> Option<(bgpu.BindGroup, bgpu.BindGroup)> needs { bgpu.Gpu, std.Log } {
+    let .Some(o) = t.optics else { return .None }
+    let (soft, streaked, w) = (f.is_soft(), f.is_streaked(), s.works.optics)
+    if !soft && !streaked { return .None }
+    s.lens_pass(mut e, w.tiles, o.tiles_from, o.tiles, true, false)
+    s.lens_pass(mut e, w.near_tiles, o.near_from, o.near_tiles, false, false)
+    if soft {
+        s.lens_pass(mut e, w.halve, o.halve_from[turn], o.half, false, false)
+        s.lens_pass(mut e, w.soft, o.soft_from, o.soft, false, false)
+        s.lens_pass(mut e, w.join, o.join_from[turn], o.joined, false, !streaked)
+    }
+    if streaked { s.lens_pass(mut e, w.streak, if soft { o.streak_joined } else { o.streak_from[turn] }, o.streaked, false, true) }
+    let at: u64 = if streaked { 1 } else { 0 }
+    .Some((o.show[at], o.glare[at]))
+}

@@ -9,14 +9,14 @@ fn Sizes.stocked(s: Sizes, more: Sizes) -> Sizes {
         things: std.num.max(s.things, more.things), materials: std.num.max(s.materials, more.materials)
         skinned: std.num.max(s.skinned, more.skinned), bends: std.num.max(s.bends, more.bends), bones: std.num.max(s.bones, more.bones)
         // Pictures are what is dear: no more of them than are wanted.
-        images: more.images, image_dots: more.image_dots, large: more.large, large_dots: more.large_dots
+        images: more.images, image_dots: more.image_dots, large: more.large, large_dots: more.large_dots, skies: more.skies, sky_dots: more.sky_dots
         ..s
     }
 }
 /// Whether there is room for `more` already.
 fn Sizes.has_room(s: Sizes, more: Sizes) -> bool {
-    s.stocked(more) == Sizes { images: more.images, large: more.large, large_dots: more.large_dots, ..s } && more.image_dots == s.image_dots && more.images <= s.images
-        && more.large <= s.large && (more.large == 0 || more.large_dots == s.large_dots)
+    s.stocked(more) == Sizes { images: more.images, large: more.large, large_dots: more.large_dots, skies: more.skies, sky_dots: more.sky_dots, ..s } && more.image_dots == s.image_dots && more.images <= s.images
+        && more.large <= s.large && (more.large == 0 || more.large_dots == s.large_dots) && more.skies <= s.skies && (more.skies == 0 || more.sky_dots == s.sky_dots)
 }
 
 @derive(Copy)
@@ -32,8 +32,12 @@ struct Goods {
     work: bgpu.Buffer
     pictures: bgpu.Texture
     large: bgpu.Texture
+    skies: bgpu.Texture
+    skies_view: bgpu.TextureView
     mesh_group: bgpu.BindGroup
     skin_group: bgpu.BindGroup
+    /// The particle pools with the pictures some of them show.
+    pools_group: bgpu.BindGroup
     /// Of the pictures as colours and as numbers, and the same of the large ones.
     views: [bgpu.TextureView; 4]
 }
@@ -43,8 +47,8 @@ fn Goods.new(d: bgpu.Device, w: Works, s: Sizes) -> Goods needs { bgpu.Gpu, std.
     let points = d.create_buffer(label: "points", size: s.points.to_u64() * SOLID_POINT_BYTES, usage: storage)
     let corners = d.create_buffer(label: "corners", size: s.corners.to_u64() * 4, usage: bgpu_types.BufferUsages.INDEX | bgpu_types.BufferUsages.COPY_DST)
     let things = d.create_buffer(label: "things", size: s.things.to_u64() * THING_BYTES, usage: storage)
-    // Every thing once for the camera and once for each map.
-    let lists = d.create_buffer(label: "lists", size: s.things.to_u64() * (1 + s.shadows.to_u64()) * 4, usage: storage)
+    // Every thing once for the camera, once for each map of a lamp or of the far light, and once for each mirror.
+    let lists = d.create_buffer(label: "lists", size: s.things.to_u64() * (1 + s.shadows.to_u64() + MIRRORS.to_u64() + STAR_MAPS.to_u64()) * 4, usage: storage)
     let materials = d.create_buffer(label: "materials", size: s.materials.to_u64() * MATERIAL_BYTES, usage: storage)
     let skins = d.create_buffer(label: "skins", size: std.num.max(s.skinned, 1).to_u64() * SKIN_BYTES, usage: storage)
     let bones = d.create_buffer(label: "bones", size: std.num.max(s.bones, 1).to_u64() * BONE_BYTES, usage: storage)
@@ -52,16 +56,22 @@ fn Goods.new(d: bgpu.Device, w: Works, s: Sizes) -> Goods needs { bgpu.Gpu, std.
     let work = d.create_buffer(label: "bends, by workgroup", size: (if s.bends > 0 { s.points / BENT_AT_ONCE + s.bends } else { 1 }).to_u64() * 8, usage: storage)
     let pictures = picture_list(d, "pictures", s.images, s.image_dots)
     let large = picture_list(d, "large pictures", s.large, s.large_dots)
+    // Four bytes a dot, its brightness shared by its three colours; one dot when there is to be none.
+    let sky = if s.skies > 0 { s.sky_dots } else { 2 }
+    let skies = d.create_texture(label: "skies", size: .{ width: sky, height: sky / 2, depth_or_array_layers: std.num.max(s.skies, 1) }, mip_level_count: if s.skies > 0 { sky_levels(sky) } else { 1 }, format: .Rgb9e5Ufloat, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
     let views = [
         d.create_view(pictures, dimension: .Some(.D2Array), format: .Some(.Rgba8UnormSrgb)), d.create_view(pictures, dimension: .Some(.D2Array))
         d.create_view(large, dimension: .Some(.D2Array), format: .Some(.Rgba8UnormSrgb)), d.create_view(large, dimension: .Some(.D2Array))
     ]
     Goods {
-        points, corners, things, lists, materials, skins, bones, jobs, work, pictures, large, views
+        points, corners, things, lists, materials, skins, bones, jobs, work, pictures, large, views, skies, skies_view: d.create_view(skies, dimension: .Some(.D2Array))
         mesh_group: d.create_bind_group(label: "meshes", layout: w.mesh_layout, entries: [
             .{ binding: 0, resource: points.as_entire_binding() }, .{ binding: 1, resource: things.as_entire_binding() }, .{ binding: 2, resource: lists.as_entire_binding() },
             .{ binding: 3, resource: materials.as_entire_binding() }, .{ binding: 4, resource: .TextureView(views[0]) }, .{ binding: 5, resource: .TextureView(views[1]) },
             .{ binding: 6, resource: .Sampler(w.wrap) }, .{ binding: 7, resource: .TextureView(w.water_view) }, .{ binding: 8, resource: .TextureView(views[2]) }, .{ binding: 9, resource: .TextureView(views[3]) },
+        ])
+        pools_group: d.create_bind_group(label: "pools", layout: w.pools_layout, entries: [
+            .{ binding: 0, resource: w.pools.as_entire_binding() }, .{ binding: 1, resource: w.roofs.as_entire_binding() }, .{ binding: 2, resource: .TextureView(views[0]) }, .{ binding: 3, resource: .TextureView(views[2]) }, .{ binding: 4, resource: .Sampler(w.smooth) },
         ])
         skin_group: d.create_bind_group(label: "skin", layout: w.skin_layout, entries: [
             .{ binding: 0, resource: points.as_entire_binding() }, .{ binding: 1, resource: skins.as_entire_binding() }, .{ binding: 2, resource: bones.as_entire_binding() },
@@ -77,9 +87,10 @@ fn picture_list(d: bgpu.Device, label: str, many: u32, dots: u32) -> bgpu.Textur
 }
 
 fn Goods.drop(o: Goods, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
-    for x in [o.mesh_group, o.skin_group] { d.drop(bgpu.AnyResource.BindGroup(x)) }
+    for x in [o.mesh_group, o.skin_group, o.pools_group] { d.drop(bgpu.AnyResource.BindGroup(x)) }
+    d.drop(bgpu.AnyResource.TextureView(o.skies_view))
     for x in o.views { d.drop(bgpu.AnyResource.TextureView(x)) }
-    for x in [o.pictures, o.large] { d.drop(bgpu.AnyResource.Texture(x)) }
+    for x in [o.pictures, o.large, o.skies] { d.drop(bgpu.AnyResource.Texture(x)) }
     for x in [o.points, o.corners, o.things, o.lists, o.materials, o.skins, o.bones, o.jobs, o.work] { d.drop(bgpu.AnyResource.Buffer(x)) }
 }
 

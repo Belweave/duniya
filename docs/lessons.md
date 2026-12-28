@@ -35,6 +35,9 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **bbox3d stays on one thread under 256 awake bodies.** A test of its thread pool with a small world tests nothing unless you call `set_work_sizes(WorkSizes.LEAST)`.
 - **Text from a script is not text from a tape.** The direction of a look is rounded on its way to the tape, so the same tick drawn from each differs in its picture while every hash agrees. Compare pictures of two replays.
 
+- **A hash that folds two numbers with an exclusive or gives nought for two that are the same.** One crate over the border of two tiles was the same number to both, and what hung on it was taken for unchanged. Stir the first before the second comes in.
+- **A number of a box is no part of a state that is hashed.** A test kept one in its game's half, and had another hash in every run.
+
 ## Checks
 
 - **"It is seen" needs an amount.** A look said that the player was partly hidden and 0.0% of the picture, and the check on the first half passed: the camera stood where the player had been.
@@ -42,6 +45,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A planted fault can be caught by the wrong rule.** One went red because the shortened `PATH` had lost `grep`. Read why a check went red before you count it as proof.
 - **A table of planted faults must build the program it judges.** One used a program that was an hour old and lacked the rule under test, so a sound check looked blind.
 - **A runner of planted faults that is killed leaves its fault in the tree.** Read `git status` after it. Never `git add -A` while one runs.
+- **Ask the truth of somebody else.** Whether there is a way was asked of physics on a lattice and not of the mesh that was on trial. It found doorways that the mesh had shut by where its voxels fell.
+- **A word that never says anything looks like one with nothing to say.** `kit.stands_on` was always empty, because bodies are numbered from 1; it stood in a test that only called it.
 - **To prove that something is absent, first find it where it is present.** We searched a program for a word that was never in any program, so the rule could not fail.
 - **A check that leans on a tool that one machine lacks is a check that machine does not make.** Say `NOT CHECKED`, never pass in silence.
 - **A benchmark is not a gate.** One line about time held up 6,310 sound lines on a busy Mac.
@@ -112,3 +117,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **On a Mac no browser says that a key went up that was held with Command.** Let go of all keys when Command goes up, and when the focus goes.
 - **A scale that the developer tools make up does not reach `devicePixelContentBox`.** Start the browser with `--force-device-scale-factor` to test the canvas's dots.
 - **The browser's own words for a key change while it is held**: `a` becomes `A` with Shift. Remember a key by `code`, not by `key`.
+
+## A look
+
+- **A branch that is never taken still moves dots.** A shader's compiler orders its sums otherwise once more code stands beside them. If old pictures must hold to the dot, build the new thing into a second form of the shader and leave the first alone.
+- **A mirror's near plane needs a skin.** Cut off exactly at the surface, a pale strip showed at the foot of every wall that stands in it. Four millimetres took it away but for a line one dot high at the flattest angle.

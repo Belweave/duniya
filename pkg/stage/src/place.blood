@@ -19,13 +19,20 @@ fn ground_of(g: kit.Ground) -> Ground { match g { .Stone => .Stone, .Wood => .Wo
 
 /// The room at tick 0 with the player at the start. The same level gives the same world on every machine. The place of a prop is that of its piece.
 /// `models` are the files that the level names (`Said.models`), read by whoever has the game's folder: nothing is read here.
-pub fn placed(l: kit.Level, light: kit.Light, models: Vec<Carried> = []) -> Room fails { NoPlace } {
+pub fn placed(l: kit.Level, light: kit.Light, models: Vec<Carried> = [], seen: Vec<Seen> = []) -> Room fails { NoPlace } {
     if l.fault() is .Some(why) { fail NoPlace { why: "the level: $why" } }
     if light.fault() is .Some(why) { fail NoPlace { why: "the light: $why" } }
     if at_odds(l, light) is .Some(why) { fail NoPlace { why: "the level: $why" } }
     for p in light.lamps { if p.moves is .Carried { by } && by != "player" && kit.walker(l, by) == api.NO_WALKER { fail NoPlace { why: "the light: the lamp `${p.name}` is carried by `$by`, and the level has nobody called that" } } }
     let room = try { built(l, models)? } catch { NoPlace { why } => fail NoPlace { why }, _ => fail NoPlace { why: "the level: the physics refused a piece of it, too thin or too far away" } }
     room.light = light_of(light)
+    room.skies = skies_in(seen, light)
+    room.covers = covers_in(seen)
+    room.motes = motes_laid(room.covers, l.pieces.view_of())
+    let pictures = album_of(l.pieces.view_of()).images.to_u64() + small_pictures(room.covers)
+    if pictures > PICTURES { fail NoPlace { why: "the level: its pieces want $pictures pictures and there is room for $PICTURES: a paint of the game's own takes two, or three when it glows, and one of 1024 dots none of these" } }
+    // Whoever builds a place only to try it brings none: then none is up.
+    if room.skies.len() < light.skies.len() { room.light.takes_skies_down() }
     room.roofs = roofs_of(l, room.props)
     let me = room.world.walkers[0].mover
     if people_stuck(room, l) is .Some(why) { fail NoPlace { why } }
@@ -61,6 +68,7 @@ fn built(l: kit.Level, models: Vec<Carried>) -> Room fails { NoPlace, phys.Refus
         }
     }
     r.faces = [w.look for w in l.pools]
+    r.mirrors = [w.mirror for w in l.pools]
     for w in l.pools { let _ = r.world.add_water(sim.WaterVolume { low: p3(w.low), high: v(w.high.x, w.most ?? (w.high.y + 0.3), w.high.z), level: w.high.y, from: w.high.y, to: w.high.y })? }
     let me = r.world.add_walker(sim.Walker { mover: phys.Mover { half_height: TALL, radius: THICK, pos: v(l.start.x, l.start.y + FEET, l.start.z) }, facing: core.maths.wrap_angle(l.facing * kit.TO_RADIANS) })?
     r.world.set_player(me)?
@@ -85,14 +93,14 @@ fn across(a: f32) -> f32 { std.f32.clamp(a, 4.0, 60.0) }
 fn met_as(mut w: phys.World, body: phys.Body, p: kit.Piece, heard: bool) fails { phys.Refusal } {
     let (half, still) = (p3(p.half), !(p.kind is .Loose { .. } || p.kind is .Goes))
     let volume = match p.shape { .Ball => 4.1887902 * p.half.x * p.half.x * p.half.x, .Pillar => 6.2831853 * p.half.x * p.half.x * p.half.y, _ => 8.0 * p.half.x * p.half.y * p.half.z }
-    let of = phys.Material { sensor: p.kind is .Mark, density: if p.kind is .Loose { kg } { kg / volume } else { 1000.0 }, tells: heard && p.kind is .Loose { .. } }
+    let of = phys.Material { sensor: p.kind is .Mark, density: if p.kind is .Loose { kg } { kg / volume } else { 1000.0 }, friction: p.grip, restitution: p.bounce, tells: heard && p.kind is .Loose { .. } }
     match p.shape {
         .Ball => { let _ = w.add_sphere(body, p.half.x, of)? },
-        .Pillar => { let _ = w.add_hull(body, rim_of(p.half.x, p.half.y), of)? },
+        .Pillar => { let _ = w.add_hull(body, rim_of(p.half.x, p.half.y), of, if p.half.x > 0.6 { 2 * MOST_SIDES.to_u64() } else { phys.HULL_CORNERS })? },
         .Turned { rim } => {
             let points = rings_of(rim)
             // The hull's own volume is not known before it is there: its weight is put right by what it came to.
-            let _ = w.add_hull(body, points, phys.Material { density: if p.kind is .Loose { kg } { kg / hull_volume(rim) } else { 1000.0 }, ..of })?
+            let _ = w.add_hull(body, points, phys.Material { density: if p.kind is .Loose { kg } { kg / hull_volume(rim) } else { 1000.0 }, ..of }, if turned_sides(rim) > 10 { 128 } else { phys.HULL_CORNERS })?
         },
         .Pipe { path, thick, .. } => if still {
             if thick >= 0.03 { for i in 1..path.len() { let _ = w.add_capsule(body, p3(path[i - 1]), p3(path[i]), thick, of)? } }
@@ -114,17 +122,21 @@ fn outline(rim: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     if wide.1 - low.1 < 0.002 || high.1 - wide.1 < 0.002 { [low, high] } else { [low, wide, high] }
 }
 fn rings_of(rim: Vec<(f32, f32)>) -> Vec<phys.Vec3> {
-    let out: Vec<phys.Vec3> = []
-    for (r, y) in outline(rim) { for i in 0u32..10 {
-        let (s, c) = core.maths.sin_cos(i.to_f32() * core.maths.TAU / 10.0)
+    let (out, n): (Vec<phys.Vec3>, u32) = ([], turned_sides(rim))
+    for (r, y) in outline(rim) { for i in 0u32..n {
+        let (s, c) = core.maths.sin_cos(i.to_f32() * core.maths.TAU / n.to_f32())
         out.push(v(std.f32.max(r, 0.003) * s, y, std.f32.max(r, 0.003) * c))
     } }
     out
 }
-/// Of ten-sided slices.
+/// As many as fit in a solid with three rings.
+fn turned_sides(rim: Vec<(f32, f32)>) -> u32 { let wide: f32 = 0.0; for p in rim { wide = std.f32.max(wide, p.0) }; std.num.min(sides_of(wide), 24) }
+/// Of slices with that many sides.
 fn hull_volume(rim: Vec<(f32, f32)>) -> f32 {
+    let n = turned_sides(rim).to_f32()
+    let of_one = if n == 10.0 { 2.9389263 } else { 0.5 * n * core.maths.sin_cos(core.maths.TAU / n).0 }
     let (o, sum): (Vec<(f32, f32)>, f32) = (outline(rim), 0.0)
-    for i in 1..o.len() { let (a, b) = (std.f32.max(o[i - 1].0, 0.003), std.f32.max(o[i].0, 0.003)); sum += (o[i].1 - o[i - 1].1) * (a * a + a * b + b * b) / 3.0 * 2.9389263 }
+    for i in 1..o.len() { let (a, b) = (std.f32.max(o[i - 1].0, 0.003), std.f32.max(o[i].0, 0.003)); sum += (o[i].1 - o[i - 1].1) * (a * a + a * b + b * b) / 3.0 * of_one }
     std.f32.max(sum, 0.000001)
 }
 
@@ -140,16 +152,26 @@ fn at_odds(l: kit.Level, light: kit.Light) -> Option<str> {
         if !(light.lamps[k].moves is .Stays) && !(p.kind is .Air) { return .Some("$who goes with the lamp `${p.with}`, so it must be only seen: `.air()`. Else one would bump into it where it is not") }
         if light.lamps[k].sway > 0.0 && !(p.kind is .Air) { return .Some("$who swings with the lamp `${p.with}`, so it must be only seen: `.air()`. Else one would bump into it where it is not") }
     }
+    if kit.shaded_fault(l, light) is .Some(why) { return .Some(why) }
+    if kit.held_fault(l, light) is .Some(why) { return .Some(why) }
     let n = album_of(l.pieces.view_of()).images.to_u64()
     if n > PICTURES { return .Some("its pieces want $n pictures and there is room for $PICTURES: each pattern takes two, stripes take two, and every sign, window or painted picture that is not like another takes one") }
     .None
 }
 
-/// The corners of a round pillar's solid: ten to a rim are enough for one who walks round it.
+/// How many sides a round thing's solid has: ten are enough for one who walks round it, and one that is wide enough to stand on is met 8 mm inside of
+/// where it is seen, so that nobody falls through its edge. From 2.6 m on it is more, for a solid has 128 edges at most: 3 cm at ten metres.
+fn sides_of(radius: f32) -> u32 {
+    if radius <= 0.6 { return 10 }
+    std.num.clamp((core.maths.PI * core.maths.sqrt(radius / 0.016)).to_u32() + 1, 10, MOST_SIDES)
+}
+const MOST_SIDES: u32 = 40
+
+/// The corners of a round pillar's solid.
 fn rim_of(radius: f32, half: f32) -> Vec<phys.Vec3> {
-    let out: Vec<phys.Vec3> = []
-    for i in 0u32..10 {
-        let (s, c) = core.maths.sin_cos(i.to_f32() * core.maths.TAU / 10.0)
+    let (out, n): (Vec<phys.Vec3>, u32) = ([], sides_of(radius))
+    for i in 0u32..n {
+        let (s, c) = core.maths.sin_cos(i.to_f32() * core.maths.TAU / n.to_f32())
         for y in [0.0 - half, half] { out.push(v(radius * s, y, radius * c)) }
     }
     out
@@ -157,7 +179,7 @@ fn rim_of(radius: f32, half: f32) -> Vec<phys.Vec3> {
 
 /// A light as the frame, the ears and the small renderer read it.
 pub fn light_of(l: kit.Light) -> Light {
-    let out = Light { mood: mood_of(l.look), turns: [Turn { mood: mood_of(c.look), from: c.from, over: c.over } for c in l.changes], effects: l.effects.clone(), quality: l.quality, torch: l.torch }
+    let out = Light { mood: mood_of(l.look), turns: [Turn { mood: mood_of(c.look), from: c.from, over: c.over } for c in l.changes], effects: l.effects.clone(), focus: l.focus.clone(), shut: [shut_of(b) for b in l.indoors], mirror_part: l.mirror_part, skin: l.skin, sun_maps: l.sun_maps, shaders: shaders_of(l), everything: named_shader([s.name.clone() for s in l.shaders], l.everything), quality: l.quality, torch: l.torch }
     for p in l.lamps {
         let outer = std.f32.clamp(0.5 * p.wide * kit.TO_RADIANS, 0.03, 1.29)
         out.lamps.push(Hung {

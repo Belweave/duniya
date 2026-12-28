@@ -1,6 +1,27 @@
-# mind: what somebody sees, hears, remembers and does next
+# mind: how somebody gets about; and a hunter
 
-Tables of plain numbers. It moves nobody and knows no world: whoever uses it says who is there and what stands between. The parts are from
+Tables of plain numbers. It moves nobody and knows no world: whoever uses it says who is there and what stands between.
+
+**`Legs` is what the engine uses** ([`play`](../play/README.md#those-who-walk-by-themselves)): going somewhere for as long as it takes, for everybody in a game's level.
+
+```blood
+let l = mind.Legs {}                                                  // all that one who goes remembers, for the state
+let wish = l.go(mut trail, mind.Errand { me, who, goal, tick }, others)   // `trail`: a nav.Moment that was told what there is, and a Search
+l.trip                                                                // .Goes, .There, .NoWay or .Waits; `l.left` metres
+```
+
+- **There is no way** is said in the tick it is asked, before a step is taken, and taken back when there is one. They go as near as they get, unless told to stay.
+- **On the spot for a third of a second** something is in the way: they step back and come at it anew, then keep off that place for ten seconds and ask for another way, and when nothing helps they stand and say so.
+- **Two who meet** pass where there is room for both. Where there is not, the one with the higher number goes back along the way it came to where the other gets by. The player has the lowest.
+- **What moves is waited for**: beside where it will be, on it, and off again.
+- **A jump gets its run**: back in line with where it lands, then fast enough, or once more from the start.
+- The ground changed and the way still holds: it is asked for again after three quarters of a second, for there may be a shorter one. If it does not hold, at once.
+
+What people see, hear and want is not here but in the game's own words, [`pkg/kit`](../kit/README.md) (`senses.blood`, `ways.blood`, `hunter.blood`).
+
+## The hunter, the tree and the senses
+
+The rest of this package came before that. **No game uses it now**: a game's image may have no part of it. It stays for its trial of 10,000 ticks, which walks `nav`'s fixed mesh on many threads. The parts are from
 Bones ([COPIED.md](COPIED.md)); the hunter is ours.
 
 ```blood
@@ -48,12 +69,13 @@ The hashes are written in the test, so another kind of machine says by itself wh
 
 ## What it does not do
 
-- **Nobody has met it with a pad in the hand.** Whether being hunted by it is any good is not known. A game has it through [`kit`](../kit/README.md) (`kit.Hunter`).
+- **Legs are tried in the real world elsewhere**: 252 levels and 2,814 ways in `pkg/stage/src/trial_tests.blood`.
+- **Nobody has met the hunter with a pad in the hand.** What a game has is `kit.Hunter`, written anew in the game's words to do the same.
 - No cover, no posts, no two who agree on who goes where, no companion.
 - It sees one place of somebody, given by the game. Half hidden is not a thing it knows.
 - A sound through a wall is half as loud, however many walls there are: one ray asks.
 - It opens no doors: one that is shut is a wall to it unless the `Filter` says otherwise. Once one has opened it is told (`asks_again`).
 - What it does when it has caught somebody is the game's.
 - **Carried over a swap.** A game's state goes from one type to the next as text, by its fields' names, and a `Hunter` has arrays, which have no text form. So whoever keeps one keeps
-  its bytes as numbers with `HUNTER_FORM` beside them (`play` and `kit` do): any state type carries those. The numbers of its kind are handed in with every
+  its bytes as numbers with `HUNTER_FORM` beside them (`play` and `kit` do so with `Legs`): any state type carries those. The numbers of its kind are handed in with every
   `think`, so an edit of them holds from the next tick and nothing is forgotten. A `Hunter` that itself has other fields one day gets another form, and one of an older form begins anew where it stands.

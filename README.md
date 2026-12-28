@@ -119,7 +119,7 @@ Duniya is made for third-person story games, and not for open worlds. Multiplaye
 |---|---|
 | [`pkg/`](pkg/) | The engine, one package for each job |
 | [`game/`](game/) | The sample game |
-| [`examples/`](examples/) | A picture and a film with no game in them, the ramen stall; and a small whole game, the Pump House |
+| [`examples/`](examples/) | A picture and a film with no game in them, the ramen stall; and two small whole games that share an engine and nothing else: the Pump House, seen over a shoulder on a night of rain, and [Marble](examples/marble/), a glass ball on tables in the air at noon, with nobody in it |
 | [`docs/`](docs/) | [What works today](docs/status.md), [decisions](docs/decisions.md), [design](docs/design/), [lessons](docs/lessons.md) |
 | [`skills/duniya/`](skills/duniya/SKILL.md) | What an agent reads to set Duniya up and drive it |
 | [`tools/`](tools/) | The gate, the installer, and small programs that reproduce faults we reported |

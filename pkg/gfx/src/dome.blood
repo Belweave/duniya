@@ -1,0 +1,269 @@
+/// A sky as a picture of light, twice as wide as high (equirectangular): made by rule, or read from a Radiance `.hdr` file. What a surface makes
+/// of light from every side is worked out here, once, on the processor: for each roughness a smaller, softer copy, and nine numbers for what is
+/// dull. No chip is asked, so the same sky gives the same bytes everywhere.
+namespace gfx
+
+/// The picture, by rows from the top. Its middle is what one sees who looks along +z, its left and right rims meet behind them, and its right half is at
+/// their right, which is -x. Its light is linear and has no upper end but `SKY_MOST`.
+@derive(Eq)
+pub struct Dome { pub wide: u32, pub light: Vec<Colour> }
+
+/// The brightest a dot of a sky can be. A sun in a picture is brighter than this: its light is lost, so give the frame a `Sun` in its place.
+pub const SKY_MOST: f32 = 60000.0
+/// A sky is this wide at least. From there on down each copy is of another roughness.
+const SKY_LEAST: u32 = 256
+/// How many copies there are of growing roughness: 256 dots wide, and half as wide each time.
+const SKY_ROUGHS: u32 = 6
+/// Looks for one dot of a rough copy.
+const SKY_LOOKS: u32 = 48
+
+/// Where the dot at `u`, `v` of the picture is seen.
+fn way_of(u: f32, v: f32) -> V3 {
+    let (s, c) = core.maths.sin_cos((0.5 - u) * core.maths.TAU)
+    let (sp, cp) = core.maths.sin_cos(v * core.maths.PI)
+    v3(s * sp, cp, c * sp)
+}
+/// And back.
+fn place_on(d: V3) -> (f32, f32) {
+    (0.5 - core.maths.atan2(d.x, d.z) / core.maths.TAU, 0.5 - core.maths.atan2(d.y, std.f32.sqrt(d.x * d.x + d.z * d.z)) / core.maths.PI)
+}
+
+/// A sky by rule: `at` is given each way, one metre long, y up, and says what light comes from there.
+pub fn Dome.painted(wide: u32, at: (V3) -> Colour) -> Dome {
+    let light: Vec<Colour> = Vec.with_capacity(wide.to_u64() * (wide / 2).to_u64())
+    for y in 0..wide / 2 { for x in 0..wide { light.push(at(way_of((x.to_f32() + 0.5) / wide.to_f32(), (y.to_f32() + 0.5) / (wide / 2).to_f32()))) } }
+    Dome { wide, light }
+}
+
+/// Why it cannot be a sky, or `.None`.
+pub fn Dome.fault(d: Dome) -> Option<str> {
+    if d.wide < 8 || d.wide % 2 != 0 || d.light.len() != d.wide.to_u64() * (d.wide / 2).to_u64() { return .Some("a sky is twice as wide as high, and this one is ${d.wide} wide with ${d.light.len()} dots") }
+    for i in 0..d.light.len() {
+        let c = d.light[i]
+        if !(c.r >= 0.0 && c.g >= 0.0 && c.b >= 0.0 && c.r < 1.0e30 && c.g < 1.0e30 && c.b < 1.0e30) { return .Some("dot ${i % d.wide.to_u64()}, ${i / d.wide.to_u64()} of the sky is no light: ${c.r}, ${c.g}, ${c.b}") }
+    }
+    .None
+}
+
+fn mean4(a: Colour, b: Colour, c: Colour, d: Colour) -> Colour { rgb((a.r + b.r + c.r + d.r) * 0.25, (a.g + b.g + c.g + d.g) * 0.25, (a.b + b.b + c.b + d.b) * 0.25) }
+/// Between its dots, round the rims and to the poles.
+fn Dome.look(d: Dome, u: f32, v: f32) -> Colour {
+    let (w, h) = (d.wide.to_i64(), (d.wide / 2).to_i64())
+    let (x, y) = (u * w.to_f32() - 0.5, std.f32.clamp(v * h.to_f32() - 0.5, 0.0, (h - 1).to_f32()))
+    let (ix, iy) = (std.f32.floor(x), std.f32.floor(y))
+    let (fx, fy) = (x - ix, y - iy)
+    let (x0, y0) = (((ix.to_i64() % w) + w) % w, iy.to_i64())
+    let (x1, y1) = ((x0 + 1) % w, std.num.min(y0 + 1, h - 1))
+    let (a, b, c, e) = (d.light[(y0 * w + x0).to_u64()], d.light[(y0 * w + x1).to_u64()], d.light[(y1 * w + x0).to_u64()], d.light[(y1 * w + x1).to_u64()])
+    let (p, q, r, s) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy)
+    rgb(a.r * p + b.r * q + c.r * r + e.r * s, a.g * p + b.g * q + c.g * r + e.g * s, a.b * p + b.b * q + c.b * r + e.b * s)
+}
+/// Half as wide.
+fn Dome.halved(d: Dome) -> Dome {
+    let (w, half) = (d.wide.to_u64(), (d.wide / 2).to_u64())
+    let light: Vec<Colour> = Vec.with_capacity(half * half / 2)
+    for y in 0..half / 2 { for x in 0..half {
+        let at = y * 2 * w + x * 2
+        light.push(mean4(d.light[at], d.light[at + 1], d.light[at + w], d.light[at + w + 1]))
+    } }
+    Dome { wide: d.wide / 2, light }
+}
+/// The same sky at another width: a power of two for the chip.
+fn Dome.at_width(d: Dome, wide: u32) -> Dome {
+    let from = d.clone()
+    while from.wide >= wide * 2 && from.wide % 4 == 0 { from = from.halved() }
+    if from.wide == wide { return from }
+    let light: Vec<Colour> = Vec.with_capacity(wide.to_u64() * (wide / 2).to_u64())
+    for y in 0..wide / 2 { for x in 0..wide { light.push(from.look((x.to_f32() + 0.5) / wide.to_f32(), (y.to_f32() + 0.5) / (wide / 2).to_f32())) } }
+    Dome { wide, light }
+}
+/// No wider than that: for a file that is larger than anybody will see.
+pub fn Dome.at_most(d: Dome, wide: u32) -> Dome { if d.wide <= wide { d.clone() } else { d.at_width(wide) } }
+fn Dome.limited(move d: Dome) -> Dome {
+    for i in 0..d.light.len() { let c = d.light[i]; d.light[i] = rgb(std.f32.min(c.r, SKY_MOST), std.f32.min(c.g, SKY_MOST), std.f32.min(c.b, SKY_MOST)) }
+    d
+}
+
+/// The roughness that copy `i` of the soft ones is of.
+fn rough_of(i: u32) -> f32 { (i + 1).to_f32() / SKY_ROUGHS.to_f32() }
+
+/// What a surface of such roughness mirrors, seen from straight above it (Karis, 2013): looks strewn as its small facets lie, each at a copy as coarse as
+/// the looks are far apart, so that one bright dot is no swarm of them.
+fn Dome.soft(from: [Dome], wide: u32, rough: f32) -> Dome {
+    let a = rough * rough
+    let a2 = a * a
+    // The looks are the same for every dot but for the way it faces.
+    let ways: Vec<(V3, f32, u64)> = []
+    let dot_wide = 4.0 * core.maths.PI / (from[0].wide.to_f32() * (from[0].wide / 2).to_f32())
+    for i in 0..SKY_LOOKS {
+        let (x, y) = ((i.to_f32() + 0.5) / SKY_LOOKS.to_f32(), halton(i + 1, 2))
+        let cos = std.f32.sqrt((1.0 - y) / (1.0 + (a2 - 1.0) * y))
+        let (s, c) = core.maths.sin_cos(x * core.maths.TAU)
+        let sin = std.f32.sqrt(std.f32.max(1.0 - cos * cos, 0.0))
+        let h = v3(sin * c, sin * s, cos)
+        let l = v3(2.0 * cos * h.x, 2.0 * cos * h.y, 2.0 * cos * cos - 1.0)
+        if l.z <= 0.0 { continue }
+        let d = cos * cos * (a2 - 1.0) + 1.0
+        let part = a2 / (core.maths.PI * d * d) * 0.25
+        let each = 1.0 / (SKY_LOOKS.to_f32() * std.f32.max(part, 0.0001))
+        let level = std.f32.clamp(0.5 * std.f32.log2(each / dot_wide) + 1.0, 0.0, (from.len - 1).to_f32())
+        ways.push((l, l.z, level.to_u64()))
+    }
+    Dome.painted(wide, { (n: V3) -> Colour =>
+        let lean = if std.f32.abs(n.y) < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+        let t = lean.cross(n).unit()
+        let b = n.cross(t)
+        let (r, g, bl, all): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+        for (l, w, level) in ways {
+            let (u, v) = place_on(t.scale(l.x).add(b.scale(l.y)).add(n.scale(l.z)))
+            let c = from[level].look(u, v)
+            r += c.r * w
+            g += c.g * w
+            bl += c.b * w
+            all += w
+        }
+        rgb(r / all, g / all, bl / all)
+    })
+}
+
+/// What a dull surface has of all of it, for any way it faces, in nine numbers a colour (Ramamoorthi and Hanrahan, 2001), so that the light it throws
+/// back is its own colour times this. The shader's `sky_round` reads them in this order: 1, y, z, x, xy, yz, 3zz-1, xz, xx-yy.
+fn Dome.round(d: Dome) -> [Colour; 9] {
+    let out: [Colour; 9] = [Colour { r: 0.0, g: 0.0, b: 0.0 }; 9]
+    let small = d.at_width(64)
+    let (dot, sum) = (core.maths.TAU / 64.0 * core.maths.PI / 32.0, 0.0f32)
+    for y in 0u32..32 {
+        let area = dot * core.maths.sin_cos((y.to_f32() + 0.5) / 32.0 * core.maths.PI).0
+        for x in 0u32..64 {
+            let n = way_of((x.to_f32() + 0.5) / 64.0, (y.to_f32() + 0.5) / 32.0)
+            let c = small.light[(y * 64 + x).to_u64()]
+            sum += area
+            // Each one's own size squared, times what a dull surface leaves of it: 1, 2/3 and 1/4.
+            let parts = [0.0795775f32, 0.1591549 * n.y, 0.1591549 * n.z, 0.1591549 * n.x, 0.2984155 * n.x * n.y, 0.2984155 * n.y * n.z, 0.0248680 * (3.0 * n.z * n.z - 1.0), 0.2984155 * n.x * n.z, 0.0746039 * (n.x * n.x - n.y * n.y)]
+            for i in 0..9u64 { out[i] = rgb(out[i].r + c.r * parts[i] * area, out[i].g + c.g * parts[i] * area, out[i].b + c.b * parts[i] * area) }
+        }
+    }
+    // Rows of dots cover a ball a little unevenly: a sky of one light must come out as that light.
+    let k = 4.0 * core.maths.PI / sum
+    for i in 0..9u64 { out[i] = out[i].scale(k) }
+    out
+}
+
+/// Three numbers and what they share, in four bytes: how the chip keeps a sky. A half of a thousandth is lost.
+fn shared(c: Colour) -> u32 {
+    let most = std.f32.max(c.r, std.f32.max(c.g, c.b))
+    if most < 0.0000001 { return 0 }
+    let e = std.num.clamp(std.f32.floor(std.f32.log2(most)).to_i32() + 16, 0, 31)
+    let scale = std.f32.pow(2.0, (24 - e).to_f32())
+    if std.f32.floor(most * scale + 0.5) >= 512.0 { e = std.num.min(e + 1, 31); scale = std.f32.pow(2.0, (24 - e).to_f32()) }
+    nine(c.r, scale) | nine(c.g, scale) << 9 | nine(c.b, scale) << 18 | e.to_u32() << 27
+}
+fn nine(x: f32, scale: f32) -> u32 { std.num.min(std.f32.floor(std.f32.max(x, 0.0) * scale + 0.5).to_u32(), 511) }
+
+/// A sky as it goes to the chip: `wide` across, each copy half as wide as the one before, the last six of growing roughness; and its nine numbers.
+struct SkyBytes { levels: Vec<Vec<u8>>, round: [Colour; 9] }
+fn sky_levels(wide: u32) -> u32 { levels_of(wide) - levels_of(SKY_LEAST) + SKY_ROUGHS }
+
+fn Dome.packed(d: Dome, wide: u32) -> SkyBytes {
+    let sizes: Vec<Dome> = [d.at_width(wide).limited()]
+    while sizes[sizes.len() - 1].wide > 8 { sizes.push(sizes[sizes.len() - 1].halved()) }
+    let first = levels_of(wide) - levels_of(SKY_LEAST)
+    let levels: Vec<Vec<u8>> = []
+    for i in 0..sky_levels(wide) {
+        let one = if i < first { sizes[i.to_u64()].clone() } else { Dome.soft(sizes, wide >> i, rough_of(i - first)) }
+        let bytes: Vec<u8> = Vec.with_capacity(one.light.len() * 4)
+        for c in one.light { bytes.push_u32_le(shared(c)) }
+        levels.push(move bytes)
+    }
+    SkyBytes { levels: move levels, round: sizes[0].round() }
+}
+
+// ---- a file ---------------------------------------------------------------------------------
+
+/// The widest picture that is read: 32 million dots.
+const HDR_WIDEST: u32 = 8192
+
+fn no_sky<T>(why: str) -> T fails { GpuError } { fail GpuError { why: "the sky's picture $why" } }
+
+/// One line of the head, and where the next begins.
+fn line_at(b: [u8], from: u64) -> Option<(str, u64)> {
+    let i = from
+    while i < b.len && i < from + 512 { if b[i] == 10 { return match try std.text.from_utf8_slice(b[from..i]) { .Ok(s) => .Some((s, i + 1)), .Err(_) => .None } }; i += 1 }
+    .None
+}
+
+/// Reads a Radiance picture (`.hdr`, `#?RADIANCE`, `32-bit_rle_rgbe`), as sky pictures are given away. It must be twice as wide as high. What is broken is
+/// said in words, with the row, and nothing of it is guessed.
+pub fn Dome.read(b: [u8]) -> Dome fails { GpuError } {
+    let first = line_at(b, 0) ?? return no_sky("is no .hdr file")?
+    if !first.0.starts_with("#?") { return no_sky("is no .hdr file: it does not begin with #?RADIANCE")? }
+    let (at, strong): (u64, f32) = (first.1, 1.0)
+    let is_rgbe = false
+    loop {
+        let next = line_at(b, at) ?? return no_sky("ends inside its head")?
+        at = next.1
+        let line = next.0.trim()
+        if line.is_empty() { break }
+        if line.starts_with("FORMAT=") {
+            if line != "FORMAT=32-bit_rle_rgbe" { return no_sky("is written as ${line[7..line.len()]}, and only 32-bit_rle_rgbe is read")? }
+            is_rgbe = true
+        }
+        if line.starts_with("EXPOSURE=") { strong = strong * (try { std.num.parse_f32(line[9..line.len()].trim())? } catch { _ => return no_sky("has an EXPOSURE that is no number")? }) }
+    }
+    if !is_rgbe { return no_sky("does not say FORMAT=32-bit_rle_rgbe")? }
+    let size = line_at(b, at) ?? return no_sky("has no size")?
+    at = size.1
+    let words = [w.clone() for w in size.0.trim().split(" ") if !w.is_empty()]
+    if words.len() != 4 || words[0] != "-Y" || words[2] != "+X" { return no_sky("lies as `${size.0.trim()}`, and only `-Y HIGH +X WIDE` is read")? }
+    let (high, wide) = (try { std.num.parse_u64(words[1])? } catch { _ => 0u64 }, try { std.num.parse_u64(words[3])? } catch { _ => 0u64 })
+    if wide != high * 2 || wide < 8 || wide > HDR_WIDEST.to_u64() { return no_sky("is $wide by $high dots: it must be twice as wide as high, and at most $HDR_WIDEST wide")? }
+    if !(strong > 0.0 && strong < 1.0e20) { return no_sky("has an EXPOSURE of $strong")? }
+    let light: Vec<Colour> = Vec.with_capacity(wide * high)
+    let row: Vec<u8> = Vec.filled(wide * 4, 0u8)
+    for y in 0..high {
+        if at + 4 > b.len { return no_sky("ends at row $y of $high")? }
+        if wide < 32768 && b[at] == 2 && b[at + 1] == 2 && b[at + 2] & 128 == 0 {
+            if b[at + 2].to_u64() << 8 | b[at + 3].to_u64() != wide { return no_sky("has a row $y of another width")? }
+            at += 4
+            // Its four parts one after another, each packed.
+            for c in 0u64..4 {
+                let x: u64 = 0
+                while x < wide {
+                    if at + 1 >= b.len { return no_sky("ends inside row $y of $high")? }
+                    let n = b[at].to_u64()
+                    let same = n > 128
+                    let many = if same { n - 128 } else { n }
+                    if many == 0 || x + many > wide || (!same && at + 1 + many > b.len) { return no_sky("is broken in row $y of $high")? }
+                    for i in 0..many { row[(x + i) * 4 + c] = b[at + 1 + if same { 0u64 } else { i }] }
+                    at += 1 + if same { 1u64 } else { many }
+                    x += many
+                }
+            }
+        } else {
+            if at + wide * 4 > b.len { return no_sky("ends inside row $y of $high")? }
+            for i in 0..wide * 4 { row[i] = b[at + i] }
+            at += wide * 4
+        }
+        for x in 0..wide {
+            let e = row[x * 4 + 3]
+            let k = if e == 0 { 0.0f32 } else { std.f32.pow(2.0, e.to_f32() - 136.0) / strong }
+            light.push(if e == 0 { rgb(0.0, 0.0, 0.0) } else { rgb((row[x * 4].to_f32() + 0.5) * k, (row[x * 4 + 1].to_f32() + 0.5) * k, (row[x * 4 + 2].to_f32() + 0.5) * k) })
+        }
+    }
+    Dome { wide: wide.to_u32(), light: move light }
+}
+
+/// The same the other way: a sky as an `.hdr` file, its rows not packed. For tests, and for a sky by rule that somebody wants to see elsewhere.
+pub fn Dome.written(d: Dome) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${d.wide / 2} +X ${d.wide}\n")
+    for c in d.light {
+        let most = std.f32.max(c.r, std.f32.max(c.g, c.b))
+        if most < 1.0e-30 { for _ in 0..4u32 { out.push_byte(0) }; continue }
+        let e = std.f32.floor(std.f32.log2(most)) + 1.0
+        let k = 256.0 / std.f32.pow(2.0, e)
+        for x in [c.r, c.g, c.b] { out.push_byte(std.f32.clamp(std.f32.floor(x * k), 0.0, 255.0).to_u8()) }
+        out.push_byte(std.f32.clamp(e + 128.0, 0.0, 255.0).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

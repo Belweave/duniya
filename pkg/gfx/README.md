@@ -308,7 +308,7 @@ a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
 | `Thing` | One drawn thing: `solid`, `material` (its place in `Frame.materials`), `now`, `before`, `casts` (throws a shadow, default true). | above |
 | `Thing.still(solid, material, at)` | A thing that did not move. | above |
 | `Place` | `position`, `rotation`, `scale`. | `gfx.Place { position: gfx.v3(0.0, 1.0, 0.0), scale: gfx.v3(2.0, 1.0, 1.0) }` |
-| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `glow_picture` (where and in what colour it glows), `wet` 0, `water_size` 1 (0.1 for a model on a table), `porosity` 0.5, `thin` 0 (light on its back comes through: cloth, paper), `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1; and for what somebody brings `surface`, `cut` 0, `ends` ([below](#brought-surfaces)). | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
+| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `glow_picture` (where and in what colour it glows), `wet` 0, `water_size` 1 (0.1 for a model on a table), `porosity` 0.5, `thin` 0 (light on its back comes through: cloth, paper), `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1; for what somebody brings `surface`, `cut` 0, `ends` ([below](#brought-surfaces)); and `skin` 0, `inside`, `shader`, `own` ([below](#a-look-of-ones-own)). | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
 | `Lamp` | `id` (the same from frame to frame), `position`, `colour` (at one metre), `radius`, `kind`, `shadow`, `reach`, `in_fog` 1, `fast`, `contact` 0, `source` 0. | above |
 | `LampKind` | `.Round`, or `.Cone { towards, inner, outer }` in radians from its middle. | above |
 | `Shadow` | `.Never`, or `.Wanted(priority)`: a map if one is free, by priority and then by size on the picture. | `shadow: .Wanted(2)` |
@@ -320,15 +320,34 @@ a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
 | `Fog` | `density` (light lost a metre), `low_density` / `low_from` / `low_height` near the ground, `colour`, `boxes`, `near`, `far`, `fresh`. | `gfx.Fog { density: 0.012, low_density: 0.045 }` |
 | `FogBox` | More or less fog in a box: `centre`, `half`, `density` (may be below 0), `edge`. | `gfx.FogBox { centre: c, half: h, density: -0.02 }` |
 | `Pool` | A fixed number of particles, drawn from numbers alone: `look`, `within`, `count`, `weight`, `velocity`, `travelled`, `size`, `life`, `shutter`, `ground`, `colour`, `opacity`, `seed`, `glow`, `grows`, `spread`, `falls`, `sway`, `ragged`, `blinks`. Add `velocity * dt` to `travelled` each frame. | see `proof_place.blood` |
-| `PoolLook` | `.Drops` (streaks), `.Rings` (on the ground), `.Puffs` (soft and round), `.Flames`, `.Sparks`, `.Flakes` (snow, dust, fireflies). `pkg/scenery` has them ready as fire, smoke and so on. | `look: .Drops` |
+| `PoolLook` | `.Drops` (streaks), `.Rings` (on the ground), `.Puffs` (soft and round), `.Flames`, `.Sparks`, `.Flakes` (snow, dust, fireflies), `.Pictures` (each shows `Pool.picture`, may turn, and may be a film of `frames`). `pkg/scenery` has them ready as fire, smoke and so on. | `look: .Drops` |
 | `PoolWhere` | `.AroundCamera { half }`: the box goes with the camera and the drops do not. `.In { centre, half }`. `.From { centre, half }`: each is born there and goes its own way. | `within: .AroundCamera { half: gfx.v3(7.0, 5.0, 7.0) }` |
 | `Roof` | A flat piece that no drop, flake or ring is seen under: `centre`, and `across` and `along` from there to the middles of two sides. Held against the way each one fell, so wind drives rain in at the side. At most `ROOFS`, 48, in `Frame.roofs`. | `gfx.Roof { centre: c, across: gfx.v3(2.0, 0.0, 0.0), along: gfx.v3(0.0, 0.0, 1.5) }` |
 | `Bloom` | The glare round what is brighter than a picture can show: `strength` 0 (none), `from` 1, `wide` 0.65. | `gfx.Bloom { strength: 0.12 }` |
 | `Grade` | The last word on colour, before the tone curve: `contrast` 1, `saturation` 1, `shadows` and `lights` (tints), `vignette` 0, `grain` 0. | `gfx.Grade { contrast: 1.08, vignette: 0.25 }` |
-| `Parts` | `shadows`, `fog`, `reflections`, `settle`, `transparents`, `contact`, `soft_shadows`, `occlusion`, `bloom`: leave one out, for a quality setting or to time it. `fewer_looks` halves the looks into soft shadows and mirrors. | `parts: gfx.Parts { fog: false }` |
+| `Parts` | `shadows`, `fog`, `reflections`, `settle`, `transparents`, `contact`, `soft_shadows`, `occlusion`, `bloom`, `focus`, `streaks`, `mirrors`, `star`, `fine_star`: leave one out, for a quality setting or to time it. `fewer_looks` halves the looks into soft shadows and mirrors. | `parts: gfx.Parts { fog: false }` |
 | `Sizes.at_quality(step)`, `Parts.at_quality(step)` | Looks for time in fixed steps, `FULL_QUALITY` 3 to `LEAST_QUALITY` 0. What each step takes is in `src/quality.blood`. The sizes are for a new layer; the parts may change from frame to frame. | `gfx.Sizes {}.at_quality(1)` |
 | `costs(frames, at)`, `Cost` | What each part adds to a game's own frames, in ms of the chip. For a tool: it waits for every frame, and a chip with little to do slows its clock and then says too little. | `gfx.costs(160, { (i: u32) -> gfx.Frame => .. })?` |
 | `SHADOW_FADE` | Frames a shadow takes to come or go: 10. | |
+
+### A look of one's own
+
+All of it is off until a frame asks, and a frame that does not is drawn to the dot as if it were not there: the shaders that light have a second form for it (`src/lighters.blood`). How each works and what it cannot do is in
+[chapter 13](../../docs/design/13-rendering.md#18-the-look-is-the-games-d-174); [`pkg/looks`](../looks/README.md) draws each with and without, and times it.
+
+| Name | What it is | Example |
+|---|---|---|
+| `Frame.focus`, `Focus` | A lens: `at` metres, `open` metres wide (0: all is sharp), `sharp`, `most`. | `focus: gfx.Focus { at: 3.0, open: 0.03 }` |
+| `Frame.shutter`, `Shutter` | What moves is drawn out: `camera` and `things`, each as a part of the time between two frames, and `most`. | `shutter: gfx.Shutter { camera: 0.2, things: 0.5 }` |
+| `Dome`, `Frames.add_sky(d)`, `SkyId` | A picture of all that is around, twice as wide as high: `Dome.painted(wide, at)` from a function, `Dome.read(bytes)` from an `.hdr` file, `d.written()` back to one. `Sizes.skies` is the room for them. | `gfx.Dome.painted(256, { (way: gfx.V3) -> gfx.Colour => .. })` |
+| `Frame.dome`, `Sky` | The sky of a frame: `now`, `next` and `part` (one turns into another), `turn`, `bright`, `there`, `lights`, `in_fog`. | `dome: .Some(gfx.Sky { now: id })` |
+| `Frame.shut`, `Shut` | Boxes that keep the sky's light out: `centre`, `half`, `turn`, `open`, `edge`. At most `SHUTS`, 16. A room without one is as light as the open. | `shut: [gfx.Shut { centre: c, half: h }]` |
+| `Frame.star`, `Star` | One far light, a sun or a moon: `towards`, `colour`, `wide`, `shadows`, `reach`, `maps` 1 to 3, `dots`, `in_fog`, `contact`, `seen`. (`Sun` is the small renderer's.) | `star: .Some(gfx.Star { towards: up, colour: c })` |
+| `Frame.mirrors`, `Mirror` | Flat things in which one sees what the screen does not show: `centre`, `across`, `along`. At most `MIRRORS`, 2, each a scene drawn once more at `mirror_part` of the size. | `mirrors: [gfx.Mirror { centre: c, across: a, along: b }]` |
+| `Material.skin`, `Material.inside` | How far light goes in (1 a face, 3 wax) and what of it comes out again. | `skin: 1.0` |
+| `Shader`, `ShaderKind`, `Frames.shaders(all)` | WGSL of the caller's own, `.Surface` or `.Last`, at most `SHADERS`, 8. Compiled there and then. Gives back a sentence for each that is refused, with what is wrong and in which of its lines; none if all are good. | `gfx.Frames.shaders([mine])` |
+| `Material.shader`, `Material.own` | A surface by the caller's function, and four numbers for it. | `shader: .Some(gfx.ShaderId { index: 0 })` |
+| `Frame.last`, `Last` | The caller's last word over the picture, before words are drawn. | `last: .Some(gfx.Last { shader: id })` |
 
 ### Meshes and pictures
 
@@ -487,8 +506,8 @@ A home for tool programs outside engine packages would take those two away again
 
 In neither path: sound. Pictures and models from files come in through [`props`](../props/README.md).
 
-In the deferred path: a sun and its cascades, baked light and probes,
-the scattering of skin, hair, eyes, depth of field, open water, UI, ids of what is under a dot.
+In the deferred path: baked light and probes, a shadow for a lamp that shines to all sides, light that spreads under skin from dot to dot, hair, eyes, open water, UI,
+ids of what is under a dot, and shaders that move points.
 
 bgpu v0.1.3 traps on Metal when a bind group has fewer buffers than the one before it
 ([bgpu#11](https://github.com/Joseluk/bgpu/issues/11)). The lit group of `frames_bgpu.blood` steps round it: its clusters are

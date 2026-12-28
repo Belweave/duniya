@@ -343,6 +343,66 @@ test "a mover walks up stairs and down again with its feet on them all the way, 
     }
 }
 
+/// Numbers for the flights of stairs below, the same in every run.
+priv struct Flights { s: u64 }
+priv fn Flights.from(mut f: Flights, a: f32, b: f32) -> f32 {
+    f.s = f.s ^ (f.s >> 12)
+    f.s = f.s ^ (f.s << 25)
+    f.s = f.s ^ (f.s >> 27)
+    a + (b - a) * ((f.s >> 20) & 0xffff).to_f32() / 65535.0
+}
+
+/// One flight of seven steps, as steep and as wide as `seed` says, walked by a grown person who starts and stops as one does and keeps to a line across it.
+/// What went wrong, or nothing.
+priv fn walks_a_flight(seed: u64, down: bool) -> str fails { Refusal } {
+    let f = Flights { s: seed * 7919 + 104729 }
+    for _ in 0..5 { let _ = f.from(0.0, 1.0) }
+    let w = floored()?
+    let (rise, tread, wide) = (f.from(0.03, 0.335), f.from(0.24, 0.34), f.from(0.9, 1.4))
+    for i in 0u64..7 {
+        let top = rise * (i + 1).to_f32()
+        let _ = fixed(mut w, Vec3.new(0.0, 0.5 * top, tread * (i.to_f32() + 0.5)), Vec3.new(0.5 * wide, 0.5 * top, 0.5 * tread))?
+    }
+    let (high, end) = (rise * 7.0, tread * 7.0)
+    let _ = fixed(mut w, Vec3.new(0.0, 0.5 * high, end + 2.0), Vec3.new(3.0, 0.5 * high, 2.0))?
+    w.step(DT, 4)?
+    let gait = Gait { step_up: 0.35, step_down: 0.4, slope: 0.75 }
+    let aside = 0.5 * wide - 0.02
+    let foot = Vec3.new(f.from(-aside, aside), 0.87, -f.from(0.5, 1.2))
+    let head = Vec3.new(f.from(-aside, aside), high + 0.87, end + 0.5)
+    let (a, b) = if down { (head, foot) } else { (foot, head) }
+    let m = Mover { half_height: 0.55, radius: 0.32, pos: a }
+    for _ in 0..10 { let _ = go(mut m, mut w, still(), gait)? }
+    let speed = f.from(0.12, 2.0)
+    let (kept, since) = (m.pos, 0u64)
+    for tick in 0..6000u64 {
+        let (x, z) = (b.x - m.pos.x, b.z - m.pos.z)
+        if bbox3d.abs_f32(z) < 0.1 { return if off(m.pos.y, b.y) < 0.1 { "" } else { "at the wrong height" } }
+        let long = core.maths.sqrt(x * x + z * z)
+        let to = Vec3.new(x / long, 0.0, z / long)
+        let _ = m.carry(w, gait.stops_at)?
+        if m.on_ground {
+            m.vel = m.vel.scale(1.0 - 8.0 * DT)
+            let short = speed - (m.vel.x * to.x + m.vel.z * to.z)
+            if short > 0.0 { m.vel = m.vel.add(to.scale(bbox3d.min_f32(10.0 * speed * DT, short))) }
+        } else { m.vel.y = m.vel.y - FALL * DT }
+        let _ = m.travel(mut w, DT, gait)?
+        let gone = m.pos.sub(kept)
+        if gone.x * gone.x + gone.y * gone.y + gone.z * gone.z > 0.0025 { kept = m.pos; since = tick }
+        if tick - since > 40 { return "held up at ${m.pos.x}, ${m.pos.y - 0.87}, ${m.pos.z}" }
+    }
+    "to and fro for ever"
+}
+
+test "a mover gets up and down every flight of stairs its gait allows, at a creep and at a walk, and is never held up at an edge" {
+    for seed in 1u64..401 {
+        for down in [false, true] {
+            let wrong = walks_a_flight(seed, down)?
+            if !wrong.is_empty() { std.test.fail_msg("flight $seed, ${if down { "down" } else { "up" }}: $wrong") }
+        }
+    }
+}
+
 /// How high a mover gets that walks for two seconds against one step.
 priv fn climbs(rise: f32, gait: Gait, loose: bool) -> f32 fails { Refusal } {
     let w = floored()?
@@ -430,6 +490,52 @@ priv fn on_slope(angle: f32) -> Mover {
     let (s, c) = core.maths.sin_cos(angle)
     // The low ball of the capsule is its radius from the face.
     Mover { pos: Vec3.new(5.0 * c - 0.405 * s, 5.0 * s + 0.405 * c + 0.5, 0.0) }
+}
+
+test "a mover that falls between two edges, or into a gutter of steep faces, stands there and does not hang: it walks along, steps out, and leaves it by a jump" {
+    let gait = Gait {}
+    for gutter in [false, true] {
+        let w = floored()?
+        if gutter {
+            // Two faces of sixty degrees that meet in a line along z.
+            for s in [-1.0f32, 1.0] {
+                let b = w.add_body(BodyDef { position: Vec3.new(s * 1.0, 1.0, 0.0), rotation: Quat.about(Vec3.new(0.0, 0.0, 1.0), s * 1.0471976) })?
+                let _ = w.add_box(b, Vec3.new(2.0, 0.2, 5.0), Material {})?
+            }
+        } else { for s in [-1.0f32, 1.0] { let _ = fixed(mut w, Vec3.new(s * 1.25, 0.9, 0.0), Vec3.new(1.0, 0.9, 5.0))? } }
+        w.step(DT, 4)?
+        let m = Mover { pos: Vec3.new(0.02, 4.0, 0.0) }
+        let landings: u32 = 0
+        for _ in 0..200 { if go(mut m, mut w, still(), gait)?.landed { landings += 1 } }
+        let rests = m.pos
+        for _ in 0..60 { if go(mut m, mut w, still(), gait)?.landed { landings += 1 }; if !m.on_ground { std.test.fail_msg("gutter $gutter: in the air at ${m.pos}") } }
+        if landings != 1 || off(rests.y, m.pos.y) > 0.001 || off(rests.x, m.pos.x) > 0.001 { std.test.fail_msg("gutter $gutter: $landings landings, from $rests to ${m.pos}") }
+        for _ in 0..60 { let _ = go(mut m, mut w, Vec3.new(0.0, 0.0, 1.5), gait)? }
+        if m.pos.z < 1.3 || !m.on_ground { std.test.fail_msg("gutter $gutter: walking along it, at ${m.pos}") }
+        if !gutter {
+            for _ in 0..60 { let _ = go(mut m, mut w, Vec3.new(1.5, 0.0, 0.0), gait)? }
+            if m.pos.x < 0.6 || off(m.pos.y, 1.8 + FEET) > 0.01 { std.test.fail_msg("stepping out of the gap, at ${m.pos}") }
+            continue
+        }
+        m.leave_ground(w, true)?
+        m.vel.y = 5.0
+        for _ in 0..20 { let _ = go(mut m, mut w, still(), gait)? }
+        if m.pos.y < rests.y + 0.8 { std.test.fail_msg("a jump out of the gutter came to ${m.pos}") }
+    }
+}
+
+test "a mover that comes down on a loose crate stands on it, light or heavy, though the crate gives under it and stands on nothing even" {
+    let gait = Gait {}
+    for heavy in [40.0f32, 83.0, 280.0] { for lean in [0.0f32, 0.16, 0.24] { for up in [0.05f32, 0.4] {
+        let w = floored()?
+        let b = w.add_body(BodyDef { position: Vec3.new(0.0, 0.3, 0.0), rotation: Quat.about(Vec3.new(0.0, 1.0, 0.0), -0.21), kind: .Dynamic })?
+        let _ = w.add_box(b, Vec3.new(0.3, 0.3, 0.3), Material { density: heavy })?
+        w.step(DT, 4)?
+        let m = Mover { pos: Vec3.new(lean, 0.6 + FEET + up, 0.1) }
+        let hung: u32 = 0
+        for i in 0..240 { w.step(DT, 4)?; let _ = go(mut m, mut w, still(), gait)?; if i > 60 && !m.on_ground { hung += 1 } }
+        if hung != 0 { std.test.fail_msg("$heavy kg a cubic metre, $lean m out, from $up m: $hung ticks in the air, at ${m.pos}") }
+    } } }
 }
 
 test "a mover stands still on ground up to its gait's slope, and slides down what is steeper" {

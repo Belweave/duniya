@@ -9,7 +9,7 @@ fired holds the words given for it. Exit 1 if one survives. Each file is put bac
 """
 import os, re, subprocess, sys
 
-SRC, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN = "pkg/stage/src/run.blood", "pkg/stage/src/hand.blood", "pkg/stage/src/lit.blood", "pkg/stage/src/lamps.blood", "pkg/walk/src/words.blood", "pkg/stage/src/heard.blood", "pkg/stage/src/made.blood", "pkg/stage/src/listen.blood"
+SRC, EYES, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN = "pkg/stage/src/run.blood", "pkg/stage/src/eyes.blood", "pkg/stage/src/hand.blood", "pkg/stage/src/lit.blood", "pkg/stage/src/lamps.blood", "pkg/walk/src/words.blood", "pkg/stage/src/heard.blood", "pkg/stage/src/made.blood", "pkg/stage/src/listen.blood"
 ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 SAME = "the same hands give the same tape and the same hash at every tick, and the tape read back gives them again"
 TAPE = "what is on the tape is what the simulation got, bit for bit"
@@ -21,18 +21,18 @@ ALONE = "sim.step(mut r.room.world, sim.Game.none(), r.tape.at(r.room.world.tick
 # (what the fault is, text to find, text to put, what must catch it, words of the assert that fired); the lists after PLANTS are of the other files
 PLANTS = [
     ("a picture moves the walker a hair: the world depends on how often it is looked at",
-     "    let m = r.room.world.walkers[0].mover\n",
-     "    r.room.world.walkers[0].mover.pos = r.room.world.walkers[0].mover.pos.add(v(0.0001, 0.0, 0.0))\n    let m = r.room.world.walkers[0].mover\n",
+     "pub fn Run.look(mut r: Run, look: camera.Look, t: f32, seconds: f32) -> camera.Seen {\n",
+     "pub fn Run.look(mut r: Run, look: camera.Look, t: f32, seconds: f32) -> camera.Seen {\n    r.room.world.walkers[0].mover.pos.x = r.room.world.walkers[0].mover.pos.x + 0.0001\n",
      SAME, "again.hashes == a.run.hashes"),
     ("the simulation gets a look that is one step off the one on the tape",
      ALONE, "let off = r.tape.at(r.room.world.tick).input(0)\n        if off.hands is .Some(h) { let other = h; other.yaw = h.yaw ^ 1; off.hands = .Some(other) }\n        sim.step(mut r.room.world, sim.Game.none(), sim.Record { inputs: [off], edits: [] })?",
      TAPE, "a.run.room.world.input_of(0) == a.given"),
+]
+EYE = [
     ("the camera is told that nothing is ever in its way",
-     "look, seconds) { from, radius, along => free(r.room.world.physics, from, radius, along) }", "look, seconds) { _from, _radius, _along => 1.0f32 }",
-     CAMERA, "a.blocked > 200"),
+     "{ from, radius, along => free(r.room.world.physics, from, radius, along) }", "{ _from, _radius, _along => 1.0f32 }", CAMERA, "a.blocked > 200"),
     ("the camera asks with a ball a tenth of its size",
-     "look, seconds) { from, radius, along => free(r.room.world.physics, from, radius, along) }", "look, seconds) { from, radius, along => free(r.room.world.physics, from, 0.1 * radius, along) }",
-     CAMERA, "a.in_wall == 0"),
+     "{ from, radius, along => free(r.room.world.physics, from, radius, along) }", "{ from, radius, along => free(r.room.world.physics, from, 0.1 * radius, along) }", CAMERA, "a.in_wall == 0"),
 ]
 LOOP = [
     ("the loop catches up with a stop of the whole machine",
@@ -61,7 +61,7 @@ LIGHT = [
     ("the hand with the torch goes through a wall",
      "out.scale(free(p, chest, 0.07, camera.v3(out.x, out.y, out.z)))", "out", WALL, "the hand is through the wall"),
     ("the torch follows the look all the way round",
-     "0.0 - ARM, ARM)\n    let held", "-4.0, 4.0)\n    let held", WALL, "the torch looks to"),
+     "look.yaw - me.facing), 0.0 - arm, arm)", "look.yaw - me.facing), -4.0 + 0.0 * arm, 4.0)", WALL, "the torch looks to"),
 ]
 
 PAUSED = "a pause makes no tick, turns no look, and puts nothing on the tape: the world after it is that of one who never paused"
@@ -139,10 +139,10 @@ JUDGE = [
 
 def main():
     word = sys.argv[1] if len(sys.argv) > 1 else ""
-    files = {at: open(at).read() for at in (SRC, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN)}
+    files = {at: open(at).read() for at in (SRC, EYES, HAND, LIT, LAMPS, WORDS, HEARD, MADE, LISTEN)}
     survived = ran = 0
     try:
-        for at, name, find, put, test, words in [(SRC, *p) for p in PLANTS] + [(HAND, *p) for p in LOOP] + [(LIT, *p) for p in FRAME] + [(LAMPS, *p) for p in LIGHT] + [(HAND, *p) for p in MENU] + [(WORDS, *p) for p in SAID] + [(HEARD, *p) for p in SOUNDS] + [(MADE, *p) for p in CLIPS] + [(LISTEN, *p) for p in JUDGE]:
+        for at, name, find, put, test, words in [(SRC, *p) for p in PLANTS] + [(EYES, *p) for p in EYE] + [(HAND, *p) for p in LOOP] + [(LIT, *p) for p in FRAME] + [(LAMPS, *p) for p in LIGHT] + [(HAND, *p) for p in MENU] + [(WORDS, *p) for p in SAID] + [(HEARD, *p) for p in SOUNDS] + [(MADE, *p) for p in CLIPS] + [(LISTEN, *p) for p in JUDGE]:
             if word not in name: continue
             ran += 1
             whole = files[at]

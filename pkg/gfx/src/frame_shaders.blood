@@ -4,10 +4,16 @@ namespace gfx
 
 /// A shader's whole text: the structs, the switches' bits, the globals, and then `parts` in their order.
 pub fn frame_text(parts: [str]) -> str {
-    let out = "${FRAME_LAYOUT_WGSL}const PART_SHADOWS: u32 = ${PART_SHADOWS}u;\nconst PART_FOG: u32 = ${PART_FOG}u;\nconst PART_REFLECTIONS: u32 = ${PART_REFLECTIONS}u;\nconst PART_BEFORE: u32 = ${PART_BEFORE}u;\nconst PART_CONTACT: u32 = ${PART_CONTACT}u;\nconst PART_SOFT_SHADOWS: u32 = ${PART_SOFT_SHADOWS}u;\nconst PART_OCCLUSION: u32 = ${PART_OCCLUSION}u;\nconst PART_BLOOM: u32 = ${PART_BLOOM}u;\nconst PART_GRADE: u32 = ${PART_GRADE}u;\nconst PART_SETTLE: u32 = ${PART_SETTLE}u;\nconst PART_FEWER: u32 = ${PART_FEWER}u;\nconst PART_MIRRORED: u32 = ${PART_MIRRORED}u;\nconst NEAR_STEPS: u32 = ${NEAR_STEPS}u;\nconst WIDE_LOOKS: u32 = ${WIDE_LOOKS}u;\nconst WIDE_TAPS: u32 = ${WIDE_TAPS}u;\nconst MIRROR_LOOKS: u32 = ${MIRROR_LOOKS}u;\nconst POOL_SHIFT: u32 = ${POOL_SHIFT}u;\n"
+    let out = "${FRAME_LAYOUT_WGSL}const PART_SHADOWS: u32 = ${PART_SHADOWS}u;\nconst PART_FOG: u32 = ${PART_FOG}u;\nconst PART_REFLECTIONS: u32 = ${PART_REFLECTIONS}u;\nconst PART_BEFORE: u32 = ${PART_BEFORE}u;\nconst PART_CONTACT: u32 = ${PART_CONTACT}u;\nconst PART_SOFT_SHADOWS: u32 = ${PART_SOFT_SHADOWS}u;\nconst PART_OCCLUSION: u32 = ${PART_OCCLUSION}u;\nconst PART_BLOOM: u32 = ${PART_BLOOM}u;\nconst PART_GRADE: u32 = ${PART_GRADE}u;\nconst PART_SETTLE: u32 = ${PART_SETTLE}u;\nconst PART_FEWER: u32 = ${PART_FEWER}u;\nconst PART_SKY: u32 = ${PART_SKY}u;\nconst OWN_GLOW: f32 = ${OWN_GLOW};\nconst FLESH_DEEP: f32 = ${FLESH_DEEP};\nconst PART_MIRRORED: u32 = ${PART_MIRRORED}u;\nconst NEAR_STEPS: u32 = ${NEAR_STEPS}u;\nconst WIDE_LOOKS: u32 = ${WIDE_LOOKS}u;\nconst WIDE_TAPS: u32 = ${WIDE_TAPS}u;\nconst MIRROR_LOOKS: u32 = ${MIRROR_LOOKS}u;\nconst STAR_LOOKS: u32 = ${STAR_LOOKS}u;\nconst STAR_TAPS: u32 = ${STAR_TAPS}u;\nconst POOL_SHIFT: u32 = ${POOL_SHIFT}u;\n"
     for p in parts { out = "$out$p" }
     out
 }
+
+/// The passes that light have two forms, and this says which one a text is. The plain one is for every frame that asks for none of what came later (`Frame.is_wide`):
+/// what such a frame never reads is not in it, so it costs nothing and its picture stays the one it was, to the dot. A switch that is asked while the
+/// chip runs would do neither: the compiler orders its sums otherwise when there is more beside them.
+const PLAIN_FORM: str = "const WIDE: bool = false;\n"
+const WIDE_FORM: str = "const WIDE: bool = true;\n"
 
 /// What every shader but the shadow maps' begins with.
 const GLOBALS_WGSL: str = "
@@ -372,7 +378,16 @@ fn thrown(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, rough: f32,
 
 // THE PLACE FOR BAKED LIGHT. Light at a place that comes from the way `n` faces and no lamp of the frame gives. Probes and
 // lightmaps go here and nowhere else.
-fn ambient_at(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> { return mix(g.from_below.rgb, g.from_above.rgb, n.y * 0.5 + 0.5); }
+fn ambient_at(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let even = mix(g.from_below.rgb, g.from_above.rgb, n.y * 0.5 + 0.5);
+    if (!WIDE || !on(PART_SKY)) { return even; }
+    return mix(even, sky_round(n), g.sky_turn.w * g.sky_more.x * sky_reaches(p));
+}
+// The same for what a surface of that roughness mirrors, the way `r`.
+fn mirrored_at(p: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
+    if (!WIDE || !on(PART_SKY)) { return ambient_at(p, r); }
+    return mix(mix(g.from_below.rgb, g.from_above.rgb, r.y * 0.5 + 0.5), sky_to(r, rough), g.sky_turn.w * sky_reaches(p));
+}
 
 // How much a surface mirrors of light from all around, by roughness and by how flat it is seen (Karis's fit).
 fn mirrored(f0: vec3<f32>, rough: f32, nv: f32) -> vec3<f32> {
@@ -389,12 +404,25 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
     dot_now = px;
     out.thrown = ambient_at(p, n) * open_now * base * (1.0 - metal);
     if (thin_now > 0.0) { out.thrown += ambient_at(p, -n) * open_now * base * (thin_now * (1.0 - metal)); }
+    if (WIDE && skin_now > 0.0) { out.thrown += flesh_of_star(p, n, base) * (1.0 - metal); }
+    if (WIDE) {
+        let a = star_arrives(p, n);
+        if (a.light.x + a.light.y + a.light.z > 0.0) {
+            var got = thrown(n, v, a.towards, base, rough, metal) * a.light;
+            if (g.star_how.z > 0.0 && on(PART_CONTACT)) { got *= near_shade(p, n, a.towards, g.star_how.z); }
+            out.thrown += got;
+        } else if (thin_now > 0.0) {
+            let b = star_arrives(p, -n);
+            out.thrown += b.light * base * (thin_now * (1.0 - metal) * max(dot(-n, b.towards), 0.0) / PI);
+        }
+    }
     let words = cluster_of(px, ahead);
     for (var w = 0u; w < 4u; w++) {
         var bits = words[w];
         while (bits != 0u) {
             let i = w * 32u + firstTrailingBit(bits);
             bits &= bits - 1u;
+            if (WIDE && skin_now > 0.0) { out.thrown += flesh_of_lamp(lamps[i], p, n, base) * (1.0 - metal); }
             let a = arrives(lamps[i], p, n, 1.0);
             if (a.light.x + a.light.y + a.light.z > 0.0) {
                 var got = thrown(n, v, a.towards, base, rough, metal) * a.light;
@@ -410,7 +438,7 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
         }
     }
     let nv = max(dot(n, v), 0.0);
-    var around = ambient_at(p, reflect(-v, n)) * open_now;
+    var around = mirrored_at(p, reflect(-v, n), rough) * open_now;
     if (on(PART_REFLECTIONS)) {
         // The mirror is half as wide as the picture and has one ray a dot: four looks smooth what single rays leave ragged.
         let uv = px * g.inner.zw;
@@ -419,6 +447,7 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
             + textureSampleLevel(mirror, smooth_sampler, uv + vec2<f32>(-s.x, s.y), 0.0) + textureSampleLevel(mirror, smooth_sampler, uv + s, 0.0)) * 0.25;
         around = around * (1.0 - m.a) + m.rgb;
     }
+    if (WIDE && g.mirrors_how.x > 0.0) { around = in_mirror(p, n, v, rough, around); }
     out.mirrored = around * mirrored(mix(vec3<f32>(0.04), base, metal), rough, nv);
     return out;
 }
@@ -427,6 +456,18 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
 // is how much of it comes from lamps that turn fast.
 fn air_light(p: vec3<f32>, v: vec3<f32>, words: vec4<u32>) -> vec4<f32> {
     var sum = (g.from_above.rgb + g.from_below.rgb) * 0.5;
+    if (WIDE && on(PART_SKY)) {
+        let reaches = g.sky_turn.w * sky_reaches(p);
+        // Half of what comes from every side, half of what lies behind it as one looks: haze goes over into the sky.
+        sum = mix(sum, g.sky_round[0].rgb, reaches * g.sky_more.x);
+        if (g.sky_more.y > 0.0) { sum = mix(sum, 0.35 * g.sky_round[0].rgb + 0.65 * sky_to(-v, 0.6), reaches * g.sky_more.y); }
+    }
+    if (WIDE && g.star_colour.w > 0.0 && g.star_colour.x + g.star_colour.y + g.star_colour.z > 0.0) {
+        // What floats throws most of it on ahead: haze is bright round the sun.
+        let gg = 0.6;
+        let phase = (1.0 - gg * gg) / (4.0 * PI * pow(1.0 + gg * gg - 2.0 * gg * dot(-g.star_towards.xyz, v), 1.5));
+        sum += g.star_colour.rgb * (phase * g.star_colour.w * star_shadow(p, vec3<f32>(0.0), 0.0));
+    }
     var fast = 0.0;
     for (var w = 0u; w < 4u; w++) {
         var bits = words[w];
@@ -469,6 +510,8 @@ fn fs_lighting(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let depth = textureLoad(kept_depth, at, 0);
     var colour = g.sky.rgb;
     var ahead = 1000000.0;
+    if (WIDE && depth <= 0.0 && on(PART_SKY)) { colour = mix(colour, sky_to(normalize((g.inv_view * vec4<f32>(view_at(pos.xy, 1.0), 0.0)).xyz), 0.0), g.sky_turn.w); }
+    if (WIDE && depth <= 0.0) { colour += star_seen(normalize((g.inv_view * vec4<f32>(view_at(pos.xy, 1.0), 0.0)).xyz)); }
     if (depth > 0.0) {
         ahead = ahead_of(depth);
         let s = textureLoad(kept_surface, at, 0);
@@ -478,9 +521,12 @@ fn fs_lighting(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let base = textureLoad(kept_base, at, 0);
         let m = u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u);
         thin_now = materials[m].repeats.z;
+        if (WIDE) { flesh_of(materials[m]); }
         var body = base.rgb;
         // Where it shines, `base` holds the colour it shines in; what light falls on is the material's own colour.
         if (materials[m].pictures.z > 0u) { body = mix(body, materials[m].base.rgb, smoothstep(0.02, 0.2, base.a * base.a)); }
+        // A surface function of the game's own kept its light as a part of the strongest there is.
+        if (WIDE && materials[m].own_glow.w > 0.5) { body = base.rgb * (1.0 - smoothstep(0.02, 0.2, base.a * base.a * OWN_GLOW)); }
         let l = lit_surface(p, n, body, s.x, s.y, pos.xy, ahead);
         var glow = materials[m].glow.rgb;
         if (materials[m].pictures.z > 0u) { glow *= base.rgb * (base.a * base.a); }
@@ -614,12 +660,17 @@ fn vs_show(@builtin(vertex_index) i: u32) -> Shown {
     return Shown(vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
 }
 
+// What a place of the picture shows, from 0 to 1, with its glare and its grade.
+fn shown_light(uv: vec2<f32>) -> vec3<f32> {
+    var c = max(textureSampleLevel(light, smooth_sampler, uv, 0.0).rgb, vec3<f32>(0.0)) * g.jitter.z;
+    if (on(PART_BLOOM)) { c += textureSampleLevel(glare, smooth_sampler, uv * g.shown.xy / (4.0 * vec2<f32>(textureDimensions(glare))), 0.0).rgb * (g.bloom.x * g.bloom.w * g.jitter.z); }
+    if (on(PART_GRADE)) { c = graded(c, uv); }
+    return clamp(c * (2.51 * c + vec3<f32>(0.03)) / (c * (2.43 * c + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_tonemap(in: Shown) -> @location(0) vec4<f32> {
-    var c = max(textureSampleLevel(light, smooth_sampler, in.uv, 0.0).rgb, vec3<f32>(0.0)) * g.jitter.z;
-    if (on(PART_BLOOM)) { c += textureSampleLevel(glare, smooth_sampler, in.uv * g.shown.xy / (4.0 * vec2<f32>(textureDimensions(glare))), 0.0).rgb * (g.bloom.x * g.bloom.w * g.jitter.z); }
-    if (on(PART_GRADE)) { c = graded(c, in.uv); }
-    var shown = clamp(c * (2.51 * c + vec3<f32>(0.03)) / (c * (2.43 * c + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
+    var shown = shown_light(in.uv);
     if (on(PART_GRADE)) { shown = film(shown, in.clip.xy); }
     // Less than one step of a byte, so that slow gradients in the dark do not show as bands.
     return vec4<f32>(shown + vec3<f32>((grain(in.clip.xy) - 0.5) / 255.0 * (0.2 + 0.8 * shown.g)), 1.0);

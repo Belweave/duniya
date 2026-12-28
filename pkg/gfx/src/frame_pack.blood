@@ -77,6 +77,20 @@ pub struct FramePack {
     priv seconds_before: f32 = 0.0
     /// The meshes as this frame has them: a figure's points are now in one set and now in the other.
     pub spans: Vec<SolidSpan> = []
+    /// What a dull surface has of each sky that is there (`Dome.round`).
+    pub skies: Vec<[Colour; 9]> = []
+    /// The mirrors this frame looks into, what is seen in each, and the globals of the view behind it.
+    pub behinds: Vec<Behind> = []
+    pub behind_runs: [Runs; 2] = [Runs {}; 2]
+    pub behind_cuts: [Runs; 2] = [Runs {}; 2]
+    pub behind_globals: Vec<Vec<u8>> = []
+    /// Of the game's own shaders which can be drawn by; the things of each, in the picture and in the mirrors.
+    pub shaders: Vec<bool> = []
+    /// The far light's maps, and their matrices as the shadow pass is given them.
+    pub star: [StarBox; 3] = [NO_BOX; 3]
+    pub star_casts: Vec<u8> = []
+    pub shaded: [Runs; 8] = [Runs {}; 8]
+    pub behind_shaded: [Runs; 16] = [Runs {}; 16]
     pub bones: Vec<u8> = []
     pub jobs: Vec<u8> = []
     pub work: Vec<u8> = []
@@ -226,7 +240,7 @@ fn FramePack.triangles(k: FramePack, spans: [SolidSpan], r: Runs) -> u64 {
 /// Refuses what the sizes have no room for, and what names a mesh, a material or a picture that is not there.
 fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) fails { GpuError } {
     let s = k.sizes
-    for (what, has, most) in [("things", f.things.len(), s.things), ("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools), ("roofs", f.roofs.len(), ROOFS)] {
+    for (what, has, most) in [("things", f.things.len(), s.things), ("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools), ("roofs", f.roofs.len(), ROOFS), ("boxes that shut the sky out", f.shut.len(), SHUTS), ("mirrors", f.mirrors.len(), MIRRORS)] {
         if has > most.to_u64() { fail GpuError { why: "$has $what is over the budget of $most" } }
     }
     for i in 0..f.things.len() {
@@ -234,12 +248,17 @@ fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) 
         if t.solid.index.to_u64() >= spans.len() { fail GpuError { why: "thing $i names mesh ${t.solid.index} and there are ${spans.len()}" } }
         if t.material.to_u64() >= f.materials.len() { fail GpuError { why: "thing $i names material ${t.material} and there are ${f.materials.len()}" } }
     }
+    if f.last is .Some(l) && l.shader.index.to_u64() >= k.shaders.len() { fail GpuError { why: "the frame's last look names shader ${l.shader.index} and there are ${k.shaders.len()}" } }
     for i in 0..f.materials.len() {
+        if f.materials[i].shader is .Some(s) && s.index.to_u64() >= k.shaders.len() { fail GpuError { why: "material $i names shader ${s.index} and there are ${k.shaders.len()}" } }
         for named in [f.materials[i].picture, f.materials[i].detail, f.materials[i].glow_picture, f.materials[i].surface] {
             if named is .Some(p) && !p.is_there(images.small, images.large) { fail GpuError { why: if p.index >= LARGE { "material $i names large picture ${p.index - LARGE} and there are ${images.large}" } else { "material $i names picture ${p.index} and there are ${images.small}" } } }
         }
     }
+    if f.dome is .Some(d) { for named in [d.now, d.next ?? d.now] { if named.index.to_u64() >= k.skies.len() { fail GpuError { why: "the frame names sky ${named.index} and there are ${k.skies.len()}" } } } }
     for i in 0..f.pools.len() {
+        if f.pools[i].picture is .Some(p) && !p.is_there(images.small, images.large) { fail GpuError { why: "pool $i names picture ${p.index} and there are ${images.small} and ${images.large} large ones" } }
+        if f.pools[i].look is .Pictures && f.pools[i].picture is .None { fail GpuError { why: "pool $i is of pictures and names none" } }
         if f.pools[i].count >= 1 << POOL_SHIFT { fail GpuError { why: "pool $i has ${f.pools[i].count} particles; one pool holds fewer than ${1u32 << POOL_SHIFT}" } }
     }
     for i in 0..f.lamps.len() {
@@ -287,15 +306,30 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
         put3(mut k.things, v3(1.0 / std.f32.max(c.x * c.x, 0.000001), 1.0 / std.f32.max(c.y * c.y, 0.000001), 1.0 / std.f32.max(c.z * c.z, 0.000001)), 0.0)
         for x in [t.material, i.to_u32(), spans[t.solid.index.to_u64()].old, 0u32] { k.things.push_u32_le(x) }
     }
-    k.opaque = k.gather(f, { (i: u64) -> bool => f.is_whole(i) && ball_seen(f, spans, lens, i) })
+    let by: [bool; 8] = [false; 8]
+    for i in 0..std.num.min(k.shaders.len(), 8) { by[i] = k.shaders[i] }
+    k.opaque = k.gather(f, { (i: u64) -> bool => f.is_whole(i) && f.shaded_by(i, by) == 8 && ball_seen(f, spans, lens, i) })
+    for x in 0..8u64 { k.shaded[x] = if by[x] { k.gather(f, { (i: u64) -> bool => f.shaded_by(i, by) == x && ball_seen(f, spans, lens, i) }) } else { Runs {} } }
     k.cut = k.gather(f, { (i: u64) -> bool => f.is_cut(i) && ball_seen(f, spans, lens, i) })
     k.clear = if f.parts.transparents { k.gather(f, { (i: u64) -> bool => f.materials[f.things[i].material.to_u64()].clear > 0.0 && ball_seen(f, spans, lens, i) }) } else { Runs {} }
+    for x in 0..8u64 {
+        for i in k.shaded[x].from..k.shaded[x].to { k.packs.seen += k.runs[i].count }
+        k.packs.triangles += k.triangles(spans, k.shaded[x])
+    }
     for r in [k.opaque, k.cut, k.clear] {
         for i in r.from..r.to { k.packs.seen += k.runs[i].count }
         k.packs.triangles += k.triangles(spans, r)
     }
 
+    find_mirrors(f, lens, mut k.behinds)
+    for i in 0..k.behinds.len() {
+        let l = k.behinds[i].lens
+        k.behind_runs[i] = k.gather(f, { (j: u64) -> bool => f.is_whole(j) && f.shaded_by(j, by) == 8 && ball_seen(f, spans, l, j) })
+        for x in 0..8u64 { k.behind_shaded[i * 8 + x] = if by[x] { k.gather(f, { (j: u64) -> bool => f.shaded_by(j, by) == x && ball_seen(f, spans, l, j) }) } else { Runs {} } }
+        k.behind_cuts[i] = k.gather(f, { (j: u64) -> bool => f.is_cut(j) && ball_seen(f, spans, l, j) })
+    }
     k.pack_lamps(f, spans, lens, cut)
+    k.pack_star(f, spans, lens)
     // How fast the camera goes. A step in time that is none, or that is longer than a tenth of a second, says nothing of it.
     let step = f.seconds - k.seconds_before
     k.pack_rest(f, lens, if cut || step <= 0.0 || step > 0.1 { v3(0.0, 0.0, 0.0) } else { lens.eye.sub(was.eye).scale(1.0 / step) })
@@ -315,7 +349,7 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
     let grid = s.grid()
     let bits = (if f.parts.shadows { PART_SHADOWS } else { 0 }) | (if f.parts.fog { PART_FOG } else { 0 }) | (if f.parts.reflections { PART_REFLECTIONS } else { 0 }) | (if k.lit_before && !cut { PART_BEFORE } else { 0 })
         | (if f.parts.contact { PART_CONTACT } else { 0 }) | (if f.parts.soft_shadows { PART_SOFT_SHADOWS } else { 0 }) | (if f.hides() { PART_OCCLUSION } else { 0 }) | (if f.glares() { PART_BLOOM } else { 0 }) | (if f.graded() { PART_GRADE } else { 0 })
-        | (if f.settles() { PART_SETTLE } else { 0 }) | (if k.mirror_before && !cut { PART_MIRRORED } else { 0 }) | (if f.parts.fewer_looks { PART_FEWER } else { 0 })
+        | (if f.settles() { PART_SETTLE } else { 0 }) | (if k.mirror_before && !cut { PART_MIRRORED } else { 0 }) | (if f.parts.fewer_looks { PART_FEWER } else { 0 }) | (if f.domed() { PART_SKY } else { 0 })
     for x in [grid[0], grid[1], grid[2], s.tile, k.packs.lamps, f.fog.boxes.len().to_u32(), k.number, bits, s.fog[0], s.fog[1], s.fog[2], s.shadow_dots] { k.globals.push_u32_le(x) }
     for x in [f.fog.near, f.fog.far, if cut || !k.fog_before { 1.0 } else { f.fog.fresh }, f.fog.density, f.fog.low_density, f.fog.low_from, 1.0 / std.f32.max(f.fog.low_height, 0.01), MIRROR_FRESH] { put(mut k.globals, x) }
     for c in [f.fog.colour, f.ambient.from_above, f.ambient.from_below, f.sky] { put_colour(mut k.globals, c, 0.0) }
@@ -332,6 +366,16 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
     for c in [f.grade.shadows, f.grade.lights] { put_colour(mut k.globals, c, 0.0) }
     let (ow, oh) = (s.output.width.to_f32(), s.output.height.to_f32())
     for x in [ow, oh, 1.0 / ow, 1.0 / oh] { put(mut k.globals, x) }
+    for x in f.optics(lens, s.inner, if cut || step > 0.1 { 0.0 } else { step }) { put(mut k.globals, x) }
+    put_sky(mut k.globals, f, k.skies, s.sky_dots)
+    let behind = f.mirror_size(s.inner)
+    put_mirrors(mut k.globals, k.behinds, behind)
+    for x in (match f.last { .Some(l) => l.own, .None => [0.0f32; 4] }) { put(mut k.globals, x) }
+    put_star(mut k.globals, mut k.star_casts, f, k.star)
+    for i in 0..k.behinds.len() {
+        if k.behind_globals.len() <= i { k.behind_globals.push([]) }
+        view_behind(k.globals, k.behinds[i], i, behind, s.tile, jitter, mut k.behind_globals[i])
+    }
     // Its first frame after a cut has nothing in it yet: that one is not laid on.
     k.mirror_before = f.settles() && bits & PART_BEFORE != 0
     k.lit_before = f.parts.reflections
@@ -339,6 +383,23 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
     k.number = k.number.wrapping_add(1)
     k.spans = move spans
 }
+
+/// Whether a ball is in the picture, or in a mirror that is.
+fn FramePack.is_seen(k: FramePack, lens: Lens, centre: V3, radius: f32) -> bool {
+    if lens.sees(centre, radius) { return true }
+    for i in 0..k.behinds.len() { if k.behinds[i].lens.sees(centre, radius) { return true } }
+    false
+}
+
+/// Which of the game's own shaders draws a thing; 8 for none, or for one that could not be compiled.
+fn Frame.shaded_by(f: Frame, i: u64, by: [bool; 8]) -> u64 {
+    let m = f.materials[f.things[i].material.to_u64()]
+    let .Some(s) = m.shader else { return 8 }
+    if m.clear > 0.0 || m.cut > 0.0 || s.index >= 8 || !by[s.index.to_u64()] { 8 } else { s.index.to_u64() }
+}
+
+/// Whether anything in this frame is drawn by a shader of the game's own.
+fn FramePack.has_own(k: FramePack) -> bool { for i in 0..8u64 { if k.shaded[i].to > k.shaded[i].from { return true } }; false }
 
 /// Which of the three ways a thing is drawn: as it is, with holes, or clear.
 fn Frame.is_whole(f: Frame, i: u64) -> bool { let m = f.materials[f.things[i].material.to_u64()]; m.clear <= 0.0 && m.cut <= 0.0 }
@@ -364,7 +425,7 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
         let .Wanted(priority) = l.shadow else { continue }
         let .Cone { .. } = l.kind else { continue }
         let (centre, radius) = l.ball(true)
-        if !lens.sees(centre, radius) { continue }
+        if !k.is_seen(lens, centre, radius) { continue }
         k.asks.push(Asks { lamp: l.id, priority, size: radius / std.f32.max(centre.sub(lens.eye).length(), radius) })
     }
     k.packs.asked = k.asks.len().to_u32()
@@ -414,7 +475,7 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
     for i in 0..f.lamps.len() {
         let l = f.lamps[i]
         let (centre, radius) = l.ball(l.shadow is .Wanted(_))
-        if radius <= 0.0 || !lens.sees(centre, radius) { continue }
+        if radius <= 0.0 || !k.is_seen(lens, centre, radius) { continue }
         k.chosen.push((radius / std.f32.max(centre.sub(lens.eye).length(), 0.1), i.to_u32()))
     }
     while k.chosen.len() > LAMPS_AT_ONCE.to_u64() {
@@ -474,11 +535,16 @@ fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
     k.materials.clear()
     for m in f.materials {
         put_colour(mut k.materials, m.base, m.rough)
-        put_colour(mut k.materials, m.glow, m.metal)
-        for x in [m.wet, m.porosity, m.clear, m.bump, m.repeats, 1.0 / std.f32.max(m.water_size, 0.001), m.thin, 0.0] { put(mut k.materials, x) }
-        for named in [m.picture, m.detail, m.glow_picture] { k.materials.push_u32_le(match named { .Some(p) => p.index + 1, .None => 0 }) }
+        // By a shader of the game's own a surface says its light itself, as a part of the strongest there is, and it goes the way of a glow picture.
+        let own = if m.shader is .Some(s) && m.clear <= 0.0 && m.cut <= 0.0 { s.index.to_u64() < k.shaders.len() && k.shaders[s.index.to_u64()] } else { false }
+        put_colour(mut k.materials, if own { rgb(OWN_GLOW, OWN_GLOW, OWN_GLOW) } else { m.glow }, m.metal)
+        for x in [m.wet, m.porosity, m.clear, m.bump, m.repeats, 1.0 / std.f32.max(m.water_size, 0.001), m.thin, std.f32.max(m.skin, 0.0)] { put(mut k.materials, x) }
+        for named in [m.picture, m.detail] { k.materials.push_u32_le(match named { .Some(p) => p.index + 1, .None => 0 }) }
+        k.materials.push_u32_le(match m.glow_picture { .Some(p) => p.index + 1, .None => if own { 1 } else { 0 } })
         k.materials.push_u32_le(0)
         put_brought(mut k.materials, m)
+        for x in m.own { put(mut k.materials, x) }
+        put_colour(mut k.materials, m.glow, if own { 1.0 } else { 0.0 })
     }
     k.boxes.clear()
     for b in f.fog.boxes {
@@ -508,7 +574,7 @@ fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
             .From { centre, half } => (centre.sub(half), half, v3(0.0, 0.0, 0.0)),
         }
         let side = half.scale(2.0)
-        put3(mut k.pools, corner, match p.look { .Drops => 0.0, .Rings => 1.0, .Puffs => 2.0, .Flames => 3.0, .Sparks => 4.0, .Flakes => 5.0 })
+        put3(mut k.pools, corner, match p.look { .Drops => 0.0, .Rings => 1.0, .Puffs => 2.0, .Flames => 3.0, .Sparks => 4.0, .Flakes => 5.0, .Pictures => 6.0 })
         put3(mut k.pools, side, std.f32.max(p.life, 0.01))
         put3(mut k.pools, v3(wrapped(shift.x, side.x), wrapped(shift.y, side.y), wrapped(shift.z, side.z)), p.ground)
         // A drop's streak is what it moves across the picture while the shutter is open, and the camera moves too.
@@ -516,6 +582,6 @@ fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
         put_colour(mut k.pools, p.colour, p.opacity)
         for x in [p.size, there, std.f32.max(p.count.to_f32() * 0.1, 1.0), p.seed.to_f32()] { put(mut k.pools, x) }
         put_colour(mut k.pools, p.glow, 1.0 / std.f32.max(p.grows, 0.01))
-        for x in [p.spread, p.falls, p.sway, p.ragged, p.blinks, if p.within is .From { .. } { 1.0f32 } else { 0.0 }, leans(p.velocity.x, p.velocity.y), leans(p.velocity.z, p.velocity.y)] { put(mut k.pools, x) }
+        for x in [p.spread, p.falls, p.sway, p.ragged, p.blinks, if p.within is .From { .. } { 1.0f32 } else { 0.0 }, leans(p.velocity.x, p.velocity.y), leans(p.velocity.z, p.velocity.y), match p.picture { .Some(i) => (i.index + 1).to_f32(), .None => 0.0 }, std.num.max(p.frames, 1).to_f32(), p.spins, 0.0] { put(mut k.pools, x) }
     }
 }

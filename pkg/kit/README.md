@@ -20,14 +20,25 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `shapes.blood` | `lathe`, `bowl`, `pot`, `pipe`, `cable`, `cloth`, `face`, `boards`, `roof`; `mesh` and `painted` for a shape and a picture of your own |
 | `dress.blood` | things of several pieces, for `kit.add(mut all, ..)`: `sign`, `window`, `lantern`, `awning`, `post`; and `tube` |
 | `light.blood` | `Light`, `Lamp`, `Look` (air, rain, grade, glare), `Change` (what of it another value has when the game says so) |
-| `effects.blood` | `smoke`, `steam`, `fire`, `puff`, `sparks`, `dust`, `fireflies`, `mist`, for the light's `effects` |
+| `effects.blood` | `effect`, `Swarm`, `Shine`, `Haze`: particles of a game's own, for the light's `effects`; and `smoke`, `steam`, `fire`, `puff`, `sparks`, `dust`, `fireflies`, `mist`, which are such values and no more |
+| `sky.blood`, `sun.blood`, `lens.blood` | `skies` and `indoors`; the look's `sun` and `sun_maps`; `focus`: `holds_on`, `holds_at`, `holds_ahead` |
+| `own.blood`, `noise.blood` | `Own`: skies and paints by the game's functions, handed over by `makes`; `Dot`; `value`, `gradient`, `simplex`, `cells`, `layered`, `ridged_n`, `warped`, those with `_n` with no seam |
+| `shaders.blood` | `surface_shader`, `last_look`: WGSL of the game's own, `Piece.shaded`, `Light.everything` |
 | `say.blood` | `Say`: prompts, lines, sounds and dimmed lamps, as a part of the game's state |
-| `people.blood` | `Person`, `person(..)` in the level, and `you()`, the player; what they wear (`Wear`, `.with`, `.of`, `.dressed`; `NIGHT` is the player's who is told nothing); `Folk` in the state: `begin`, `goes`, `turns`, `hunts`, `noise`, `opens`, `forgets`; `Hunter`, a kind of hunter as numbers, and `Hunt`, what came of a tick of it; `puts` |
-| `ask.blood` | What a game asks the world: `between`, `is_clear`, `in_cone`, `is_seen`; the torch (`torch_on`, `torch_shines_on`, `torch_shines_at`); water (`fills`, `water_level`, `depth_of`, `stepped_in_water`, `stands_on`) |
+| `people.blood` | `Person`, `person(..)` in the level, and `you()`, the player; what they wear (`Wear`, `.with`, `.of`, `.dressed`; `NIGHT` is the player's who is told nothing); `Folk` in the state: `begin`, `noise`, `opens`, `forgets`, `says`; `puts` |
+| `ways.blood` | How they get about: `Folk.heads` (`Headed`: `.Goes`, `.There`, `.NoWay`, `.Waits`), `goes`, `follows`, `flees`, `circles`, `goes_round`, `turns`, `faces`, `looks_round`, `ground`; `Walk`, `Round`; and ground that moves: `.rests()`, `.rests_by(..)`, `.rests_swung(..)`, `.rests_turned(..)` |
+| `senses.blood` | What they see and hear, for any mind: `Eyes`, `sees`, `sees_person`, `sees_torchlight`, `player_sees`; `Folk.hears`; `Gauge`; `Trace` |
+| `hunter.blood` | One who hunts, whole, over those parts and nothing else: `Hunter`, `Hunting`, `hunt`. **Copy it and change it** (a new game has it in `minds/`); `Folk.hunts` runs it as it is |
+| `ask.blood` | What a game asks the world: `between`, `is_clear`, `in_cone`, `is_seen`; water (`fills`, `water_level`, `depth_of`, `stepped_in_water`, `stands_on`) |
 | `lamps.blood` | Lamps that move, beside those that swing on a wire (`light.blood`): `.turns`, `.carried`, `Say.moves`; `lamp_now`, `lamp_shines_at` |
 | `scene.blood` | `Scene`, a table of acts by the second (`after(1.0).looks(..)`), and `Playing`, how far one is |
 | `sounds.blood` | `sound(..)`, WAV files of the game's own: `.at`, `.on`, `.everywhere`, `.speech`; `Say.plays_own`, `Say.loud` |
-| `do.blood` | `walk`, `slide`, `swing`, `turns`, `turned_about`, `stands_in`, `away`, `pressed`, `throws`; and `game`, which puts into an image's table what is the same in every game |
+| `walk.blood` | From the hand to the legs in parts: `hands`, the styles `by_look`, `by_way`, `by_screen`, `by_wheel`, and `steps`. A game takes one, or fills in a `Steps` itself |
+| `view.blood` | `View`, the camera as plain numbers; `key` and `KEYS`; `feel`, the line in `door.blood` that hands both over |
+| `footing.blood` | Edges: `round_corners`, `keeps_off`, and `Footing`, which remembers where one stood well |
+| `body.blood` | A player who is no person: `becomes`; and what a game does with a loose thing: `pushes`, `speed_of`, `puts_piece`, `lies_in`, `hit` |
+| `torch.blood` | A torch in the hand, for a game that has one: `Torch`, `torch_by_hand`, `shines_at`, `shines_on` |
+| `do.blood` | `slide`, `swing`, `turns`, `turned_about`, `stands_in`, `away`, `pressed`, `throws`; and `game`, which puts into an image's table what is the same in every game |
 | `tools/yard/` | the worked example of all that: a guard on his round, a bottle to throw, a gate, a pool that drains, a scene at the start. A check and no game |
 | `starter/` | the new game, as `duniya new` copies it. `{{NAME}}` and its like are filled in then |
 
@@ -45,14 +56,18 @@ is what the surface is on the whole; its pattern only says where it is lighter, 
 **What is held.** `Level.fault` and `Light.fault` say in words what cannot be, and name the piece. What a game says (`Say`) is in its state, so it is in the
 hash and a tape says the same again. The light decides nothing: two lights over one level give the same world.
 
-**Who thinks for the people.** The image cannot: the mesh of the ground and the walls are the host's, and an image may have no part of the physics. So what
-one of them remembers lies in the game's state (`Folk`), as numbers that only the engine reads, and goes over to the host for a tick's thought and back
-([`play`](../play/README.md#those-who-walk-by-themselves)). A rewind, a tape, a snapshot and a swap have it with everything else. The numbers of a `Hunter` are not in it:
-they are handed over in every tick, so an edit of them holds from the next. A tick with six who hunt takes 22 to 30 us, physics and all, and asks for no
-memory (a quiet Apple M4, a release build: `blood test --release pkg/stage -k "six who hunt" --show-output`; an image built for a swap is slower and was not timed). Its lamps and its sounds are only shown and heard: no hash knows of them, but what a game says of them (`Say`) is state, as its words are.
+**Who thinks for the people.** The game. Its minds are its own code, in its own image, made of what is asked in `senses.blood` and said in `ways.blood`; the engine knows of no hunter. Only their legs are the host's: the
+mesh of the ground is there, and an image may have no part of the physics. So what one of them remembers of their way lies in the game's state (`Folk`), as numbers that only the engine reads, and goes over for a tick's
+step and back ([`play`](../play/README.md#those-who-walk-by-themselves)). A rewind, a tape, a snapshot and a swap have it with everything else. A tick with six who hunt takes 22 us, physics and all (23 before the
+hunter was a game's own code; six runs of each by turns), and asks for no memory (an Apple M4 with other work on it, a release build: `blood test --release pkg/stage -k "six who hunt" --show-output`; an image built for a swap is slower and
+was not timed). A game's lamps and sounds are only shown and heard: no hash knows of them, but what a game says of them (`Say`) is state, as its words are.
+
+**What is held of their ways.** `pkg/stage/src/trial_tests.blood` makes levels from a seed and sends people about in them through the real host; what there is of a way is asked of physics alone. In 252 levels and 2,814
+ways (Apple M4) everybody who could get there did, everybody who could not was told so within half a second, nobody fell and nobody walked where it is closed. 45 times somebody was on the spot for more than half a
+second, at most 1.6: where two squeeze by, and on some flights of stairs, where the mover is held up by something that was not found yet.
 
 **What people wear** is only drawn: `pkg/stage` sews it once when the place is made and bends it in every picture. No state holds it and no hash knows of it.
 
 **What a field costs.** `Say` and `Me` leave out of their text what was never said, so a game from before a word was added has the hashes it had.
 
-**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning.
+**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 7.

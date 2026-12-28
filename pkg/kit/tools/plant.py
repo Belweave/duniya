@@ -43,6 +43,18 @@ KNOWS = "somebody knows a model that stands, one that is loose and a gate that i
 LAWN = "nobody but the player walks on ground that is closed"
 GUARD = "a guard goes his round, sees the player in the open and not through the wall, runs them down, and it can all be taken back"
 LURED = "a noise lures a guard from his round, and he goes back to it"
+N, M = "pkg/nav/src/", "pkg/mind/src/"
+CORRIDOR = "a way once lost: two meet in a long corridor with room for one, and with a niche"
+FITS = "a way once lost: a doorway that one just fits through, wherever the voxels fall"
+SLIT = "a way once lost: through a slit that is narrower than it was thought by a hair, and is given up"
+EDGE = "a way once lost: along the edge of ground that is closed, and never over it"
+TRIED = "the trial of ways"
+LIFTED = "somebody waits for a lift, rides it up, gets off, and comes down with it again"
+NO_LIFT = "where the lift does not come they wait beside where it would, say for what, and nobody goes under it"
+BARGE = "a barge is a way across when the water has lifted it"
+LEAPS = "who may leap takes a run at a gap, from wherever they come, and lands; who may not says that there is no way"
+CAT = "a cat keeps its distance from one who walks, comes to one who stands still, and flees from a noise"
+STATUE = "a statue comes while nobody looks, and stands in the very tick somebody does"
 DRAWN = "everybody is drawn in their own colours, steps like the player, and is not smeared when they are put elsewhere"
 FREE = "six who hunt at once ask for no memory once they run, and the time of a tick is said"
 FILM = "a scene has the first picture, glides, walks somebody, gives all back with no cut, and skipped it ends in the same world"
@@ -56,6 +68,8 @@ ROUND = "a thing is turned about a line that lies level, round a hub that is not
 STOPS = "a guard goes past one stop of his round and stays at another, each as long as it was given"
 PRESS = "a step presses the torch and the scene's button for one tick, holds the one for doing things, and lets go first of what is down still"
 CLEARS = "a folder of the engine's own work is taken away whole, and nothing else can be"
+BALL = "the player is a ball: where it is they are, they stand in nothing's way, a wall is felt, a plate knows it, and put elsewhere it is there at rest"
+RIM = "what is round and wide is met where it is seen, all round its rim"
 NOTHING = "an answer that came to nothing is no refusal, and says so in its first line, in its JSON and after the way there and back"
 TEXT = "what somebody remembers goes over as text to another state, and a game with nobody has no text of them"
 KNEE = "no knee comes through a coat, a jacket or a skirt: at no phase of a walk or a run, on no stairs, in no crouch"
@@ -65,13 +79,61 @@ DRESSED = "a level that says nothing of its player has them in what is worn at n
 SEWN = "whatever one can wear is sewn in its colour, faces outwards, goes with bones that are there, and is not too dear"
 TICK = "the same tick hangs the same, whoever looked before, and what is worn is not known to the world or to the figure"
 LAST = "somebody wears what was said last, and what nobody said is a long coat"
+PIERS = "one who pushes at a wall aslant gets past its piers with round_corners, and is held by the first without it"
+STANDS = "round_corners leaves alone who stands before a wall or in a corner, and goes round a post"
+DROPS = "with keeps_off nobody walks or runs over an edge, they go along it; a jump takes them over, and without it so does a walk"
+BACK = "who fell is put back where they stood last, looking as they did, and the search has then no fall to report"
+SEARCH = "a search of a level finds the side it is open at, the pit nobody gets out of, and gives hands that do it again"
+CLOSED = "a level that is closed all round has nothing to find"
+STYLES = "one stick pushed to the right is four different things, by the style that a game picks"
+LEGS = "one who looks ahead and steps aside has the legs where they go and the head where they look; backwards they walk backwards; and where the body turns the legs are under it"
+PLANTED = "one who stands and looks round keeps the feet planted until it must step, and then has them under it"
+NOISE = "every noise is within its bounds, uses most of them, is smooth, and has no seam after its cells"
+SAME_AS = "every ready effect of kit is, in plain numbers, the one that scenery has: its particles, its lamp and its haze"
+PAINTED = "a paint is the colour, the slope, the roughness, the metal and the glow that its function says"
+UPRIGHT = "a picture from a file stands upright, whatever its shape, leans as its normal map says, and one that is none is refused by its name"
+SHARED = "pieces that wear one cover share it, its pictures lie behind the patterns and the clothes, and a level that wears none has the pictures it had"
+SKIES = "a look names a sky by its place, one turns into another through both, and a room is shut to it"
+HELD_ON = "the lens is held on what the light names, goes with it, and is pulled from one to the other as far as the game says"
+TWO = "of the flat things that mirror the two largest in the picture have it, on the side the eye is on, and a pool at the height its water has"
+SHADED = "a piece names a surface function, everything else has the one for all with its own colour, a look names the last word, and what is no such thing is refused in words"
+SUN = "the sun stands as high and as far round as its look says, goes along the sky from one look to the next, sets, and has its light's maps"
+F, R = K + "footing.blood", S + "roam.blood"
 PLANTS = [
+    ("who is a ball is left where they began", K + "body.blood", "    api.World.put_walker(0, at(r.v.x, r.v.y - WAIST, r.v.z).raw(), api.World.walker(0).facing)", "    true", "pkg/stage", BALL),
+    ("a push is told of no weight", K + "body.blood", "way.scale(api.World.mass(it).kg * DT)", "way.scale(DT)", "pkg/stage", BALL),
+    ("a plate that is turned is asked as if it lay straight", K + "body.blood", "    let q = turn_of(m.turn)\n    let d =", "    let q = api.UPRIGHT\n    let d =", "pkg/stage", BALL),
+    ("nobody is told how hard a thing was hit", K + "body.blood", "    let _ = api.World.tell(it, true)\n", "", "pkg/stage", BALL),
+    ("a thing that is put somewhere keeps its speed", K + "body.blood", " && api.World.set_velocity(it, V3 {}.raw(), V3 {}.raw())", "", "pkg/stage", BALL),
+    ("nothing gives a fall back, whatever was said of it", S + "place.blood", "restitution: p.bounce", "restitution: 0.0", "pkg/stage", BALL),
+    ("a thing that is put somewhere is drawn on its way there", S + "run.blood", "{ r.before.bodies[i] = b }", "{}", "pkg/stage", BALL),
+    ("a player whom the view leaves out is drawn", S + "draw.blood", "    if !person {} else if figure is", "    if figure is", "pkg/stage", BALL),
+    ("one falls through the edge of a round table", S + "place.blood", "    if radius <= 0.6 { return 10 }", "    if radius <= 4.0 { return 10 }", "pkg/stage", RIM),
+    ("nobody steps round what stands out far", F, "for i in 0..7 {", "for i in 0..0 {", "pkg/stage", PIERS),
+    ("one slides along a plain wall that they push straight at", F, "[0.3, 0.6, 0.9, 1.2]", "[0.3, 0.6, 1.0, 1.55]", "pkg/stage", STANDS),
+    ("an edge is seen when one is over it", F, "+ 0.11 * v * v", "+ 0.0 * v * v", "pkg/stage", DROPS),
+    ("a good place is one at the very edge", F, "    f.before = f.last\n    f.last = .Some(feet)\n", "    f.before = f.last\n    f.last = .Some(feet.add(at(0.0, 0.0, 9.0)))\n", "pkg/stage", BACK),
+    ("a search leaves the world where it ended", R, "    session.restore(mut w, began)?\n    std.mem", "    std.mem", "pkg/stage", SEARCH),
+    ("who is still at a run counts as standing at the edge", R, "v.x * v.x + v.z * v.z < 0.04 ||", "true ||", "pkg/stage", SEARCH),
+    ("a pit is no trap", R, "        if leaves[g] || told[g]", "        if true || told[g]", "pkg/stage", SEARCH),
+    ("the body does not turn with the look", K + "walk.blood", "faces: .Some(h.yaw), quick: 2.5 * p.turn", "faces: .None, quick: 2.5 * p.turn", "pkg/stage", PLANTED),
+    ("the head goes with the legs", S + "moving.blood", "asked.upper.twist = 0.0 - l.off", "asked.upper.twist = 0.0 * l.off", "pkg/stage", LEGS),
+    ("layered noise has a seam", K + "noise.blood", "        much = much * 0.5\n        wide = wide * 2.0\n        cells = cells * 2\n    }\n    if all > 0.0 { sum / all } else { 0.5 }\n}\n/// The same with sharp crests", "        much = much * 0.5\n        wide = wide * 2.0\n        cells = cells * 3\n    }\n    if all > 0.0 { sum / all } else { 0.5 }\n}\n/// The same with sharp crests", "pkg/kit", NOISE),
+    ("kit's fire is not scenery's", K + "effects.blood", "velocity: at(0.0, w * 1.3, 0.0)", "velocity: at(0.0, w * 1.2, 0.0)", "pkg/stage", SAME_AS),
+    ("a paint leans the other way", S + "covers.blood", "(dots[y * n + (x + n - 1) % n].high - dots[y * n + (x + 1) % n].high)", "(dots[y * n + (x + 1) % n].high - dots[y * n + (x + n - 1) % n].high)", "pkg/stage", PAINTED),
+    ("a picture from a file stands on its head", S + "covers.blood", "(h.to_u64() - 1 - i / w.to_u64()) * w.to_u64()", "(i / w.to_u64()) * w.to_u64()", "pkg/stage", UPRIGHT),
+    ("a cover's pictures are counted from the patterns on", S + "lit.blood", "clothes + if r.room.player is .Some(_) { CLOTHES.to_u32() } else { 0 }", "clothes", "pkg/stage", SHARED),
+    ("one sky turns into the other at once", S + "seen.blood", "{ out.b = b.a; out.part = t }", "{ out.a = b.a }", "pkg/stage", SKIES),
+    ("what lies behind the camera holds the lens", S + "lens.blood", "f.open * scenery.ease(0.05, 0.4, off)", "f.open", "pkg/stage", HELD_ON),
+    ("a mirror shows its far side", S + "mirrors.blood", "if eye.sub(at.position).dot(out) < 0.0 {", "if eye.sub(at.position).dot(out) > 0.0 {", "pkg/stage", TWO),
+    ("glass is drawn by a game's shader", S + "shaded.blood", "m.clear > 0.0 || m.cut > 0.0 ||", "m.cut > 0.0 ||", "pkg/stage", SHADED),
+    ("the sun shines from under the ground", S + "sun.blood", "let k = scenery.ease(-1.0, 1.0, s.high)", "let k: f32 = 1.0", "pkg/stage", SUN),
     ("every water has one look", S + "lit.blood", "s.faces + i.to_u32()", "s.faces", "pkg/stage", FACE),
     ("a lamp that waits burns until it is spoken of", S + "lamps.blood", "if l.waits { 0.0 } else { 1.0 }", "1.0", "pkg/stage", UNSAID),
     ("a cone ends in its own glass", S + "lamps.blood", "if radius <= OWN { return 1.0 }", "if radius > OWN { return free(p, camera.v3(at.x, at.y, at.z), 0.02, camera.v3(towards.x * radius, towards.y * radius, towards.z * radius)) }", "pkg/stage", GLASS),
     ("a wheel turns about its middle and not about its hub", K + "do.blood", "through.add(turned_by(q, p.at.sub(through))).raw()", "p.at.raw()", "pkg/stage", ROUND),
     ("a wheel turns the wrong way", K + "do.blood", "let k = std.f32.sin(half) / long", "let k = 0.0 - std.f32.sin(half) / long", "pkg/stage", ROUND),
-    ("a stop's own wait is not looked at", K + "people.blood", "if stop < k.waits_at.len() {", "if false {", "pkg/stage", STOPS),
+    ("a stop's own wait is not looked at", K + "hunter.blood", "if stop < k.waits_at.len() {", "if false {", "pkg/stage", STOPS),
     ("the torch's button stays down for the whole step", D + "place.blood", "i > first && b == USE", "i > first", "pkg/daemon", PRESS),
     ("a button that is still down is not let go first", D + "place.blood", "if late & b != 0 { 1 } else { 0 }", "0", "pkg/daemon", PRESS),
     ("any folder can be taken away", D + "files.blood", 'if !under(full, std.path.join(project, ".duniya")) || full == std.path.join(project, ".duniya") {', "if false {", "pkg/daemon", CLEARS),
@@ -122,24 +184,39 @@ PLANTS = [
     ("the picture is taken from where the player was", S + "run.blood", "    let _ = try sim.phase_snapshot(mut r.room.world)\n", "", "pkg/stage", THERE),
     ("a foot that is down goes along with the body", S + "gait.blood", "    let z = long * (0.5 - k)\n", "    let z = long * 0.4 * (0.5 - k)\n", "pkg/stage", FEET),
     ("somebody walks through a shut gate", P + "minds.blood", "f.doors.set(l.door, !l.shuts(", "f.doors.set(l.door, true || !l.shuts(", "pkg/stage", WAY),
-    ("what is loose is walked into", P + "minds.blood", "    for (b, r) in m.ground.loose {\n", "    for (b, r) in m.ground.loose {\n        if true { continue }\n", "pkg/stage", WAY),
-    ("nobody asks for a way again when a gate has opened", P + "minds.blood", "{ h.asks_again() }", "{}", "pkg/stage", WAY),
+    ("what is loose is walked into", P + "minds.blood", "    for i in 0..m.ground.things.len() { m.stands(", "    for i in 0..0u64 { m.stands(", "pkg/stage", WAY),
+    ("nobody asks for a way again when a gate has opened", M + "legs.blood", "    let changed = ground != l.ground\n", "    let changed = false\n", "pkg/stage", WAY),
     ("a model that stands is not known to who walks by", S + "others.blood", "            _ => for (m, h) in form.boxes() {", "            _ => for (m, h) in form.boxes() { if true { continue };", "pkg/stage", KNOWS),
     ("a gate that is a model is no door", S + "others.blood", "        .Goes if half.y >= 0.6", "        .Goes if half.y >= 60.0", "pkg/stage", KNOWS),
     ("a loose model falls in silence", S + "brought.blood", "tells: heard && p.kind is .Loose { .. }", "tells: false && heard", "pkg/stage", KNOWS),
     ("a model has no name for a sound to hang on", S + "brought.blood", "    r.piece_names.push(p.name.clone())\n", "", "pkg/stage", KNOWS),
     ("closed ground is open", P + "minds.blood", "i >= 64 || (shut >> i) & 1 == 0", "true", "pkg/stage", LAWN),
-    ("a guard sees through a wall", P + "minds.blood", "{ from, to => (try w.physics.ray(from, to.sub(from))) is .Ok(.None) }", "{ _from, _to => true }", "pkg/stage", GUARD),
-    ("what a guard remembers is not kept", K + "people.blood", "    for part in 0..api.PAGES { put_page(mut f.souls[i].mind, part, api.World.page(part)) }\n", "", "pkg/stage", GUARD),
-    ("a noise is heard for ever", P + "minds.blood", "m.lit.clear(); m.noises.clear()", "m.lit.clear()", "pkg/stage", LURED),
-    ("a thought asks for memory", P + "minds.blood", "    let hunted = ", "    let more: Vec<u8> = Vec.with_capacity<u8>(64)\n    more.push(1)\n    let hunted = ", "pkg/stage", FREE),
+    ("a guard sees through a wall", K + "senses.blood", "if v > 0.0 && is_clear(", "if v > 0.0 || is_clear(", "pkg/stage", GUARD),
+    ("what a guard remembers is not kept", K + "people.blood", "    f.souls[i].hunting = .Some(h)\n", "", "pkg/stage", GUARD),
+    ("the way somebody goes is not kept", K + "ways.blood", "    for part in 0..api.PAGES { put_page(mut f.souls[i].mind, part, api.World.page(part)) }\n", "", "pkg/stage", SLIT),
+    ("a noise is heard for ever", K + "people.blood", "    f.rings.clear()\n", "", "pkg/stage", LURED),
+    ("a step of somebody's way asks for memory", P + "minds.blood", "    let l = m.lent()\n", "    let l = m.lent()\n    let more: Vec<u8> = Vec.with_capacity<u8>(64)\n    more.push(1)\n", "pkg/stage", FREE),
+    ("of two who cannot pass nobody gives way", M + "legs.blood", "if e.who > o.who || waited > 150 {", "if false {", "pkg/stage", CORRIDOR),
+    ("a doorway is as wide as the voxels let it be", P + "minds.blood", "slack: 0.19 * ground.walker.radius", "slack: 0.0", "pkg/stage", FITS),
+    ("one who does not get on goes on pushing", M + "legs.blood", "    if e.tick - l.held <= ON_THE_SPOT { return w }\n", "    if e.tick - l.held <= ON_THE_SPOT || true { return w }\n", "pkg/stage", SLIT),
+    ("beside closed ground one stands on it", N + "mesh.blood", "    if q.found() { q } else { s }\n", "    if q.found() && false { q } else { s }\n", "pkg/stage", EDGE),
+    ("the world of the trial is another", M + "legs.blood", "priv const SEES_COMING: f32 = 5.0", "priv const SEES_COMING: f32 = 4.9", "pkg/stage", TRIED),
+    ("where a lift was in the tick before is where it is", P + "minds.blood", "fn Minds.begin(mut m: Minds) { m.told = false }", "fn Minds.begin(mut m: Minds) { if m.near.is_empty() { m.told = false } }", "pkg/stage", LIFTED),
+    ("a body's number names the next piece", K + "people.blood", "{ .Some(place - 1) }", "{ .Some(place % l.pieces.len()) }", "pkg/stage", LIFTED),
+    ("nobody says what they wait for", P + "minds.blood", "waits_for: if l.waits_for == 0 {", "waits_for: if true {", "pkg/stage", NO_LIFT),
+    ("a barge is no ground for the hand's breadth between it and the bank", S + "others.blood", "const HAND: f32 = 0.12", "const HAND: f32 = 0.0", "pkg/stage", BARGE),
+    ("one who was only to jump drops from a ledge", P + "minds.blood", "leap_deep: drops }", "leap_deep: 100.0 }", "pkg/stage", LEAPS),
+    ("one goes for a jump as slowly as they walk", M + "legs.blood", "l.runs = most(need * TO_SPARE, e.me.speed)", "l.runs = e.me.speed", "pkg/stage", LEAPS),
+    ("a cat is deaf", K + "senses.blood", "    if v < 0.03 { return .None }\n    if !is_clear", "    if v < 3.0 { return .None }\n    if !is_clear", "pkg/stage", CAT),
+    ("one runs from it past what one flees", K + "ways.blood", "if worth > best && level_between(p, from) > off + 0.3 {", "if 0.0 - worth > best {", "pkg/stage", CAT),
+    ("who looks is not known", K + "senses.blood", "wide, far, at(w.at.x, w.at.y + high, w.at.z)) { return true } }", "wide, far, at(w.at.x, w.at.y + high, w.at.z)) { return false } }", "pkg/stage", STATUE),
     ("one who is put elsewhere is smeared over the picture", S + "clad.blood", "if !again && s.next < s.was.len() { s.was[s.next] = .None }", "let _ = again", "pkg/stage", DRAWN),
     ("a scene that is skipped is broken off", K + "scene.blood", "{ p.control.skip() }", "{ p.control.skip(); p.runs = false; p.sent.clear() }", "pkg/stage", FILM),
     ("the first picture is the player's", K + "scene.blood", "            p.control.eyes.now = 1.0\n", "", "pkg/stage", FILM),
     ("a lamp stays when who carries it goes", S + "moved.blood", "        if l.moves is .Carried { by } { who = r.carrier(by, t) }\n", "", "pkg/stage", LAMP),
     ("a sound that is not there is left out in silence", S + "own.blood", "catch { _ => fail NoPlace { why: \"the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder\" } }", "catch { _ => continue }", "pkg/stage", FILE),
     ("the game cannot turn a loop down", S + "own.blood", "to = std.f32.clamp(l.to, 0.0, 8.0)", "to = 1.0 + 0.0 * l.to", "pkg/stage", LOOP),
-    ("a word that was never said is in the text of the state", K + "say.blood", "    @std.Json(omit_empty) torch: Option<bool>", "    torch: Option<bool>", "pkg/kit", TEXT),
+    ("a word that was never said is in the text of the state", K + "do.blood", "    @std.Json(omit_empty) torch: Option<bool>", "    torch: Option<bool>", "pkg/kit", TEXT),
     ("cloth can be made to lie there and be pushed", K + "shapes.blood", ".Cloth { .. } => if !(p.kind is .Air) {", ".Cloth { .. } => if false {", "pkg/kit", SHAPES),
     ("a lamp and an effect may have one name", K + "light.blood", "if !e.name.is_empty() && l.place_of(e.name) != .Some(EFFECTS_FROM + i) {", "if false {", "pkg/kit", BEGUN),
     ("an effect that waits begins by itself", S + "mood.blood", "if e.waits { 0.0 } else { 1.0 }", "1.0", "pkg/stage", WAITS),

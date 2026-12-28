@@ -1,0 +1,178 @@
+/// ONE WHO HUNTS, whole, as a game would write it: a round, eyes, ears, suspicion, a chase, a search, and home again. `g.folk.hunts(LEVEL, "guard", GUARD)` runs it.
+///
+/// COPY THIS FILE AND CHANGE IT when your hunter is to be another one: into `game/src/`, with `namespace game` below. A new game has such a copy in `minds/`. Then keep a `Hunting` in
+/// your state, call `hunt(mut g.folk, LEVEL, "guard", GUARD, mut g.hunting)`, and make of it what you like: the order of what it does, its states, all of it. It uses nothing but
+/// what every game can use (senses.blood, ways.blood), and nothing in the engine knows of it.
+namespace kit
+
+/// A kind of hunter, as numbers. Keep it as a constant: a swap that changes one changes it for whoever is there, and nobody forgets anything.
+@derive(Eq, Show) pub struct Hunter {
+    /// The places of the round, one after the other and then from the first again; none is to stand where the level put them. And how long at each.
+    round: Vec<kit.V3> = []
+    waits: f32 = 1.5
+    /// Another time for some of them, in the order of `round`: `[0.0, 0.0, 8.0]` goes past two and stays at the third. Those it has no number for have `waits`.
+    waits_at: Vec<f32> = []
+    /// Metres a second: on the round, looking for somebody, and after them. The player runs at 4.0.
+    walk: f32 = 1.35
+    search: f32 = 2.0
+    run: f32 = 3.5
+    /// How far it sees, how wide in degrees near by and at that distance, and within how many metres it notices from any side.
+    sees: f32 = 13.0
+    wide: f32 = 130.0
+    wide_far: f32 = 60.0
+    near: f32 = 1.1
+    /// From how many times as far it sees one whose torch is on.
+    lit: f32 = 1.7
+    /// How well it hears: 0 is deaf, 1 as people do, 2 from twice as far.
+    hears: f32 = 1.0
+    /// Seconds in full view until it is sure; until it is calm again; until it has forgotten whom it does not find; that it looks round.
+    notices: f32 = 0.7
+    calms: f32 = 9.0
+    forgets: f32 = 20.0
+    looks: f32 = 3.0
+    /// How near is caught, in metres from middle to middle.
+    catches: f32 = 1.1
+}
+
+/// How sure it is that somebody is there. It comes at other levels than it goes, so that nothing flickers.
+@derive(Copy, Eq, Show, std.Json) pub enum Mood { Calm, Curious, Alarmed }
+
+/// All that one hunter remembers, for the state.
+@derive(Copy, Eq, Show, std.Json) pub struct Hunting {
+    alert: kit.Gauge = kit.Gauge {}
+    mood: Mood = .Calm
+    /// Whom it is after: a walker's number, or `api.NO_WALKER` for a thing it heard.
+    @std.Json(omit_empty) after: Option<u32> = .None
+    /// The tick it last looked at them.
+    looked: u64 = 0
+    /// Where it last noticed them; and somebody or something else that it noticed.
+    last: kit.Trace = kit.Trace {}
+    other: kit.Trace = kit.Trace {}
+    /// How far it is with its search: 0 on the way there, then how much of a turn it has looked round.
+    there: bool = false
+    turned: f32 = 0.0
+    /// The place of its round, and how long it has stood there.
+    round: kit.Round = kit.Round {}
+}
+
+/// What came of a tick of hunting.
+@derive(Copy, Eq, Show) pub struct Hunt {
+    doing: kit.Doing = .Stands
+    /// It has the player in sight now.
+    sees: bool = false
+    /// It is after somebody or something, in sight or not.
+    after: bool = false
+    /// How sure it is that something is there, 0 to 1: at 1 it goes after them.
+    alert: f32 = 0.0
+    /// How far the player's feet are from its own, while it is after them.
+    far: f32 = 0.0
+    /// It has them: in sight, and within `catches`. What follows is the game's to say.
+    caught: bool = false
+}
+
+/// So many ticks after its last look at somebody it still has them in sight.
+const HOLDS: u64 = 12
+/// It looks for them so many seconds farther along the way they went.
+const LEADS: f32 = 0.4
+
+/// One tick of one hunter.
+pub fn hunt(mut folk: kit.Folk, l: kit.Level, name: str, k: Hunter, mut h: Hunting) -> Hunt needs { api.World } {
+    h.notice(folk, l, name, k)
+    let tick = api.World.tick()
+    let me = kit.person_now(l, name)
+    let known = h.after.is_some() && h.last.still(k.forgets) > 0.0
+    if !known { h.after = .None; h.there = false; h.turned = 0.0 }
+    let in_sight = known && h.looked > 0 && tick - h.looked <= HOLDS
+    // ---- what it does: the first of these that is so
+    let doing: kit.Doing = .Stands
+    if in_sight {
+        // After them, and close by it only turns.
+        doing = .Chases
+        h.there = false
+        h.turned = 0.0
+        if h.last.at.sub(kit.at(me.x, me.y - kit.MIDDLE, me.z)).length() <= 0.8 * k.catches { let _ = folk.turns(l, name, h.last.at) } else { let _ = folk.heads(l, name, h.last.at, kit.pace(k.run)) }
+    } else if known {
+        // To where it last knew them to be, and a little on; then once round; then it gives up.
+        doing = .Searches
+        if !h.there {
+            let on = folk.ground(l, name, h.last.at.add(h.last.going.scale(LEADS)), 1.0)
+            let way = folk.heads(l, name, if on.known && on.reached { kit.from_raw(on.at) } else { h.last.at }, kit.Walk { speed: k.search, near: 0.3 })
+            // As near as it gets is there too.
+            h.there = way.trip is .There || way.trip is .NoWay && folk.stands(l, name)
+        }
+        if h.there {
+            doing = .LooksRound
+            let turned = h.turned
+            if folk.looks_round(l, name, mut turned, k.looks) { h = Hunting { round: h.round } } else { h.turned = turned }
+        }
+    } else if !(h.mood is .Calm) && (h.last.still(k.forgets) > 0.0 || h.other.still(k.forgets) > 0.0) {
+        // Something was there: it stops and turns to it.
+        doing = .Wonders
+        let _ = folk.turns(l, name, if h.last.still(k.forgets) >= h.other.still(k.forgets) { h.last.at } else { h.other.at })
+    } else if k.round.is_empty() {
+        // To its post, and there it faces the way the level has it.
+        if kit.person_at(l, name) is .Some(i) {
+            let way = folk.heads(l, name, l.people[i].at, kit.pace(k.walk))
+            doing = if way.trip is .There { .Stands } else { .Walks }
+            if way.trip is .There { let _ = folk.faces(l, name, l.people[i].facing) }
+        }
+    } else {
+        let stop = h.round.stop.to_u64() % k.round.len()
+        let round = h.round
+        let way = folk.goes_round(l, name, mut round, k.round, if stop < k.waits_at.len() { k.waits_at[stop] } else { k.waits }, kit.pace(k.walk))
+        h.round = round
+        doing = if way.trip is .There { .Stands } else { .Walks }
+    }
+    folk.does(l, name, doing)
+    // ---- what came of it
+    let far = if h.after is .Some(who) && who != api.NO_WALKER { kit.from_raw(api.World.walker(who).at).sub(me).length() } else { 0.0 }
+    let sees = h.after.is_some() && h.looked > 0 && tick - h.looked <= HOLDS
+    Hunt { doing, sees, after: h.after is .Some(who) && who != api.NO_WALKER, alert: h.alert.level, far, caught: sees && doing is .Chases && far <= k.catches }
+}
+
+/// Eyes, then ears; then suspicion, once, by the clearest of all.
+fn Hunting.notice(mut h: Hunting, folk: kit.Folk, l: kit.Level, name: str, k: Hunter) needs { api.World } {
+    let tick = api.World.tick()
+    let eyes = kit.Eyes { far: k.sees, wide: k.wide, wide_far: k.wide_far, near: k.near }
+    let clear = 0.0f32
+    let whom: Option<u32> = .None
+    // Everybody who plays; it looks at the one it is after before it looks at others.
+    for seat in 0..api.World.seats() {
+        let s = api.World.seat(seat)
+        if !s.taken { continue }
+        let v = kit.sees_walker(kit.walker(l, name), eyes, s.walker, if folk.shines(s.walker) { k.lit } else { 1.0 })
+        if v <= 0.0 { continue }
+        if h.after == .Some(s.walker) { h.last = kit.seen_now(s.walker, 0.5 + 0.5 * v); h.looked = tick }
+        if v > clear || h.after == .Some(s.walker) { clear = v; whom = .Some(s.walker) }
+        if h.after == .Some(s.walker) { break }
+    }
+    if whom is .Some(w) && h.after != whom { h.other = kit.seen_now(w, 0.5 + 0.5 * clear) }
+    let (loud, heard): (f32, Option<u32>) = (0.0, .None)
+    for i in 0..folk.rings.len() {
+        let .Some(e) = folk.hears_one(l, name, k.hears, i) else { continue }
+        let t = kit.Trace { who: e.by, at: e.at, tick, sure: 0.5 * e.loud }
+        // A sound does not take the place of a look of the same tick.
+        if h.after == .Some(e.by) { if h.last.tick != tick { h.last = t } } else if h.other.tick != tick || h.other.sure < t.sure { h.other = t }
+        if e.once { h.alert.leaps(0.4 + 0.5 * e.loud) }
+        if e.loud > loud { loud = e.loud; heard = .Some(e.by) }
+    }
+    h.alert.fills(std.f32.max(clear, loud), k.notices, k.calms)
+    let v = h.alert.level
+    h.mood = match h.mood {
+        .Calm => if v >= 1.0 { .Alarmed } else if v > 0.35 { .Curious } else { .Calm },
+        .Curious => if v >= 1.0 { .Alarmed } else if v < 0.1 { .Calm } else { .Curious },
+        .Alarmed => if v < 0.45 { .Curious } else { .Alarmed },
+    }
+    // Whom to go after. One it sees draws it off one it has lost; a sound only calls one who is after nobody.
+    let in_sight = h.after.is_some() && h.looked > 0 && tick - h.looked <= HOLDS
+    if h.mood is .Alarmed && whom is .Some(w) && !in_sight {
+        h.after = whom
+        h.last = kit.seen_now(w, 0.5 + 0.5 * clear)
+        h.looked = tick
+        h.there = false
+    } else if !(h.mood is .Calm) && h.after.is_none() && heard is .Some(_) {
+        h.after = heard
+        h.last = h.other
+        h.there = false
+    }
+}

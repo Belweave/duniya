@@ -19,6 +19,8 @@ CROWD = "of 128 players a hunter looks at four in a tick, goes after the cleares
 SOUND = "a sound behind it brings a hunter to the place, and it gives up and goes home"
 MEMORY = "a memory keeps eight, lets the least sure go, and forgets"
 EARS = "ears, suspicion"
+GOES = "one who goes says that they are on their way, there, and in the very tick that there is no way; and that there is one again"
+LEGS = "legs come back from their bytes in every tick, and bytes that cannot be some are refused"
 
 # (what the fault is, file, text to find, text to put, the test that must catch it, why it fails)
 PLANTS = [
@@ -38,6 +40,12 @@ PLANTS = [
     ("it goes round things as if it ran", "hunter.blood", "nav.Me { speed: me.speed * push, ..me }", "me", SOUND, "metres < 6.8"),
     ("a thing that falls startles nobody", "hunter.blood", "        if n.at_once { h.alert.startle(v) }\n", "", "a thing that falls once is gone and looked for, and then home it goes; a step as short is not heeded", "nearest < 0.5"),
     ("one who is there keeps the numbers it was born with", "hunter.blood", "    h.alert.fall = k.habits.fall\n", "", "a hunter that is there already takes the numbers of its kind as they are now", "a.h.alert.level < 0.05"),
+    # legs
+    ("nobody says that there is no way", "legs.blood", "        l.next = .Nowhere\n        l.trip = .NoWay\n        // Something", "        l.next = .Nowhere\n        l.trip = .Goes\n        // Something", GOES, "turned <= 6"),
+    ("a way that opens again is not asked for", "legs.blood", "    let changed = ground != l.ground\n", "    let changed = ground != l.ground && !(l.trip is .NoWay)\n", GOES, "l.trip is .There && far(me.pos, p3(-4.0, -2.0)) < 0.6"),
+    ("one who is to stay goes as near as they get", "legs.blood", "if e.nearest && start.found()", "if start.found()", GOES, "push == 0.0"),
+    ("a step of the way asks for memory", "legs.blood", "    l.goal = e.goal\n    l.asked", "    let more: Vec<u8> = Vec.with_capacity<u8>(16)\n    more.push(1)\n    l.goal = e.goal\n    l.asked", GOES, "heap_budget_exceeded"),
+    ("a number of the legs is not given back", "legs.blood", "    l.gave = get_u64(data, mut at)\n", "    let _ = get_u64(data, mut at)\n", LEGS, "Option.Some(odd)"),
     # the parts
     ("a plan is not begun again when it was left", "tree.blood", "        if m.mem[s + 1] + 1 == now && m.mem[s] != 0 {", "        if m.mem[s] != 0 {", "a tree goes on from a mind that was kept, and one that is too large does nothing", "mut walked, 6, 8"),
     ("a tree with no room runs all the same", "tree.blood", "    if !t.fits() { return .Failed }\n", "", "a tree goes on from a mind that was kept, and one that is too large does nothing", "many.run(mut m, 3)"),

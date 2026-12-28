@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Every recipe of skills/duniya/references/recipes.md, put into a new yard as the page says, and each looked at.
+"""Every recipe of skills/duniya/references/recipes.md and looks.md, put into a new yard as the page says, and each looked at.
 
-  recipes.py [--keep DIR] [--each]
+  recipes.py [--keep DIR] [--each] [--page NAME]
     --keep DIR   the pictures go there, one named by each recipe (else to a scratch folder that is removed when all held)
+    --page NAME  only those of one page: recipes or looks
     --each       a yard for each recipe alone, which takes longer; without it all go into one yard, one after the other
 
 DUNIYA_BIN names a program that is built already; without it bin/duniya of this folder is taken. No window, no sound.
@@ -11,7 +12,7 @@ import json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-PAGE = ROOT / "skills/duniya/references/recipes.md"
+PAGES = [ROOT / "skills/duniya/references" / n for n in ("recipes.md", "looks.md")]
 PROGRAM = Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin/duniya")
 MAC = sys.platform == "darwin"
 red = []
@@ -23,9 +24,9 @@ def hold(what, is_so, more=""):
     return is_so
 
 
-def recipes():
+def recipes(page):
     """(name, [(file, place, code)], [command]) of each part of the page that has code."""
-    for part in re.split(r"^## ", PAGE.read_text(), flags=re.M)[1:]:
+    for part in re.split(r"^## ", page.read_text(), flags=re.M)[1:]:
         name = re.sub(r"[^a-z]+", "-", part.split("\n", 1)[0].lower()).strip("-")
         code = re.findall(r"^`(\w+\.blood)`, ([^\n]+):\n\n```blood\n(.*?)^```", part, re.M | re.S)
         if len(re.findall(r"^```blood", part, re.M)) != len(code): hold(f"each block of `{name}` says where it goes", False)
@@ -38,6 +39,11 @@ def put(old, place, code):
     after = {"into `let all`": "let all: Vec<kit.Piece> = [\n", "into `lamps`": "    lamps: [\n", "into `effects`": "    effects: [\n", "into `changes`": "    changes: [\n"}.get(place)
     if after: return old.replace(after, after + code, 1)
     if place == "above `kit.Level {`": return old.replace("    kit.Level {\n", code + "    kit.Level {\n", 1)
+    if place == "a new file": return code
+    if place == "into `LIGHT`": return old.replace("pub const LIGHT: kit.Light = kit.Light {\n", "pub const LIGHT: kit.Light = kit.Light {\n" + code, 1)
+    if place == "above `LIGHT`": return old.replace("pub const LIGHT: kit.Light", code + "pub const LIGHT: kit.Light", 1)
+    if place == "into the look": return old.replace("const NIGHT: kit.Look = kit.Look {\n", "const NIGHT: kit.Look = kit.Look {\n" + code, 1)
+    if place == "into `table`": return re.sub(r"(\nfn table\(.*?\n)\}\n", lambda m: m.group(1) + code + "}\n", old, count=1, flags=re.S)
     if place == "into `State`": return re.sub(r"(pub struct State \{\n.*?)\}\n", lambda m: m.group(1) + code + "}\n", old, count=1, flags=re.S)
     if place == "at the end of `happens`": return re.sub(r"(\nfn happens\(.*?\n)\}\n", lambda m: m.group(1) + code + "}\n", old, count=1, flags=re.S)
     return old
@@ -69,14 +75,17 @@ def main(a):
     if not hold("the maker of models builds", b.returncode == 0, b.stdout + b.stderr): return 1
     subprocess.run([base / "made", base / "models", "512"], capture_output=True)
     try:
-        at = None
-        for name, code, shell in recipes():
-            if at is None or "--each" in a: at = yard(name)
+        at, last = None, None
+        wanted = a[a.index("--page") + 1] if "--page" in a else ""
+        for page, name, code, shell in ((p, *r) for p in PAGES if wanted in ("", p.stem) for r in recipes(p)):
+            # A page has a yard of its own: the looks of the second stand in the light of none of the first.
+            if at is None or "--each" in a or page != last: at = yard(name)
+            last = page
             if at is None: return 1
             print(f"== {name}", flush=True)
             for file, place, block in code:
                 p = at / "game/src" / file
-                old = p.read_text(); new = put(old, place, block)
+                old = p.read_text() if p.is_file() else ""; new = put(old, place, block)
                 hold(f"a block goes into {file}, {place}", new != old)
                 p.write_text(new)
             s = do(at, "swap").get("result") or {}
@@ -92,7 +101,7 @@ def main(a):
                     hold("and asks no more than a frame bears", lit.get("asks") == [], lit.get("asks"))
                     shutil.copy2(lit["full"], kept / f"{name}{'' if looks == 1 else f'-{looks}'}.png")
             count += looks > 0
-        hold("the page has its recipes", count >= 8, count)
+        hold("the page has its recipes", count >= (6 if wanted == "looks" else 8), count)
     finally:
         for g in made: subprocess.run(["./duniya", "daemon-stop"], cwd=g, env=env, capture_output=True)
     if red: print(f"kept: {base}\nRED: {len(red)} did not hold: {red[0]}"); return 1

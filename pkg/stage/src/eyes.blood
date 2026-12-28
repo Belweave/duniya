@@ -1,0 +1,97 @@
+/// The camera of a game: from its `kit.View`, a value a tick, to a picture of any moment between two of them.
+namespace stage
+
+/// What the game says of the camera after the last tick, or nothing for one that leaves it alone.
+pub fn view_by(s: play.Session, mut w: sim.World) -> Option<kit.View> needs { api.Ask } {
+    let raw = s.ask(mut w, kit.ASKS_VIEW, 0) ?? api.NONE
+    if raw == api.NONE { return .None }
+    std.hot.try_box_into_inner<kit.View>(raw)
+}
+
+/// Takes up the game's view after a tick. One with a fault in it is not taken: the one before stays.
+pub fn Run.sees(mut r: Run, said: Option<kit.View>) {
+    r.view_before = r.view
+    r.view = match said { .Some(v) if v.fault() is .None => v, .Some(_) => r.view, .None => kit.View {} }
+}
+
+/// The game's keys, when its image is a new one: `raw` is what it answered. Keys with a fault in them are not taken.
+fn Run.takes_keys(mut r: Run, image: str, raw: u64) {
+    r.keys_from = image.clone()
+    let keys = if raw == api.NONE { [] } else { std.hot.try_box_into_inner<Vec<kit.Bind>>(raw) ?? [] }
+    r.keys = if kit.keys_fault(keys) is .None { keys } else { [] }
+}
+
+const DEGREE: f32 = kit.TO_RADIANS
+
+/// The place well inside the player that the camera hangs from, `t` of the way from the tick before to the last: as high in them as the camera's ball still fits.
+fn Run.inside_of(r: Run, t: f32) -> camera.V3 {
+    let m = r.room.world.walkers[0].mover
+    c3(seen_at(r.before, r.now, t).position).add(camera.v3(0.0, m.half_height + m.radius - r.cam.rig.ball - 0.03, 0.0))
+}
+
+fn glided(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn round_between(a: f32, b: f32, t: f32) -> f32 { a + core.maths.wrap_angle((b - a) * DEGREE) / DEGREE * t }
+fn way_between(a: kit.V3, b: kit.V3, t: f32) -> kit.V3 { a.add(b.sub(a).scale(t)) }
+
+/// The numbers of the view for this picture: those of the game, reached little by little when they were other ones.
+fn Run.glide(mut r: Run, seconds: f32) -> kit.View {
+    let to = r.view
+    let v = to
+    if r.glides is .Some(was) && !r.put && r.hurried == 0 && to.eases > 0.0 && seconds >= 0.0 {
+        let k = 1.0 - std.f32.exp(-0.6931472 * seconds / to.eases)
+        v.boom = glided(was.boom, to.boom, k)
+        v.shoulder = glided(was.shoulder, to.shoulder, k)
+        v.above = glided(was.above, to.above, k)
+        v.wide = glided(was.wide, to.wide, k)
+        v.lag = glided(was.lag, to.lag, k)
+        v.lag_up = glided(was.lag_up, to.lag_up, k)
+    }
+    r.glides = .Some(v)
+    v
+}
+
+/// Which way the camera looks when the player looks along `look`: the view may hold it to an angle of its own.
+fn Run.held_look(r: Run, look: camera.Look, t: f32) -> camera.Look {
+    let (a, b) = (r.view_before, r.view)
+    let out = look
+    if b.round is .Some(to) { out.yaw = core.maths.wrap_angle(round_between(a.round ?? to, to, t) * DEGREE) }
+    if b.up is .Some(to) { out.pitch = glided(a.up ?? to, to, t) * DEGREE }
+    out
+}
+
+/// The picture by the game's view alone, with no scene.
+fn Run.by_view(mut r: Run, look: camera.Look, t: f32, seconds: f32) -> camera.Seen {
+    let v = r.glide(seconds)
+    let looks = r.held_look(look, t)
+    let me = r.inside_of(t)
+    if v.stands is .Some(now) {
+        let was = if r.view_before.stands is .Some(w) && w.shot == now.shot && !r.put { w } else { now }
+        let aim = camera.aim(k3c(way_between(was.eye, now.eye, t)), k3c(way_between(was.at, now.at, t)), v.wide * DEGREE, looks.yaw)
+        // Back from here the camera that follows is there at once.
+        r.cam.began = false
+        let shot: Option<u32> = .Some(now.shot)
+        let cut = r.shot != shot
+        r.shot = shot
+        r.put = false
+        return camera.Seen { pose: aim.pose, away: aim.pose.eye.sub(me).length(), blocked: false, jumped: cut }
+    }
+    let back = r.shot is .Some(_)
+    r.shot = .None
+    let inside = if v.about is .Some(p) { k3c(way_between(r.view_before.about ?? p, p, t)) } else { me }
+    // Out of `r` while it asks `r`'s physics.
+    let cam = std.mem.replace(mut r.cam, camera.Follow {})
+    cam.rig.boom = v.boom
+    cam.rig.shoulder = v.shoulder
+    cam.rig.above = v.above
+    cam.rig.lag = v.lag
+    cam.rig.lag_up = v.lag_up
+    cam.rig.fov_y = v.wide * DEGREE
+    // After ticks that nobody saw the camera does not run after the walker: it is there.
+    let who = camera.Subject { inside, cut: r.hurried > 0 || r.put }
+    let seen = if v.through { cam.look(who, looks, seconds) { _from, _radius, _along => 1.0 } } else { cam.look(who, looks, seconds) { from, radius, along => free(r.room.world.physics, from, radius, along) } }
+    r.cam = move cam
+    r.put = false
+    if back { seen.jumped = true }
+    camera.Seen { away: seen.pose.eye.sub(me).length(), ..seen }
+}
+fn k3c(p: kit.V3) -> camera.V3 { camera.v3(p.x, p.y, p.z) }

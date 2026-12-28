@@ -47,6 +47,50 @@ fn a3(p: phys.Vec3) -> anim.V3 { anim.V3.new(p.x, p.y, p.z) }
     runs: bool = false
     /// Ticks in which something kept it from going as fast as it wants.
     held: u64 = 0
+    /// The legs may face another way than the body: by so much to the left, how the body faced and which way it went a tick ago, for how many ticks it has
+    /// gone aside, whether the legs go backwards, and whether they are stepping round under one who stands.
+    off: f32 = 0.0
+    body: f32 = 0.0
+    way: f32 = 0.0
+    aside: u32 = 0
+    back: bool = false
+    steps: bool = false
+}
+fn Legs.at(facing: f32) -> Legs { Legs { facing, body: facing, way: facing } }
+
+/// How fast legs turn under a body, in radians a second: of one who goes, and of one who stands.
+const LEGS_TURN: (f32, f32) = (7.0, 4.5)
+/// Further than this round one who stands does not turn on planted feet; and further than this the legs are never behind.
+const PLANTED: (f32, f32) = (0.95, 1.4)
+
+/// Where the legs face. A body that turns to where it goes has them under it. One that goes on facing elsewhere (it looks one way and steps another) lets
+/// them go where it goes, or go backwards; one that stands and turns leaves its feet where they are until it must step round. Nobody has to say which of
+/// these it is: it is seen from the way, the facing and how both change.
+fn Legs.under(mut l: Legs, me: sim.Walker) -> f32 {
+    let turned = anim.angle_between(me.facing, l.body)
+    l.body = me.facing
+    let (most, target): (f32, f32) = if me.wish_speed > 0.0 {
+        let way = core.maths.atan2(me.wish.x, me.wish.z)
+        let (d, was) = (anim.angle_between(way, me.facing), anim.angle_between(l.way, me.facing - turned))
+        // It turns towards where it goes: it will soon face there.
+        let comes = turned.abs() > 0.02 && turned * was > 0.0 && anim.angle_between(way, l.way).abs() < 0.5 * turned.abs()
+        l.aside = if comes || d.abs() < 0.05 { 0 } else { l.aside + 1 }
+        l.way = way
+        l.steps = false
+        l.back = d.abs() > if l.back { 1.45 } else { 1.75 }
+        (LEGS_TURN.0 * sim.DT, if l.aside < 3 { 0.0 } else if l.back { anim.angle_between(d, core.maths.PI) } else { d })
+    } else {
+        // Whoever stops gets the feet under them; one who turns on the spot later keeps them planted for a while.
+        if l.aside > 0 { l.steps = true }
+        l.aside = 0
+        l.way = me.facing
+        l.off = std.f32.clamp(l.off - turned, 0.0 - PLANTED.1, PLANTED.1)
+        if l.off.abs() > PLANTED.0 { l.steps = true }
+        (LEGS_TURN.1 * sim.DT, if l.steps { 0.0 } else { l.off })
+    }
+    l.off += std.f32.clamp(target - l.off, 0.0 - most, most)
+    if l.off == 0.0 { l.steps = false }
+    me.facing + l.off
 }
 
 /// What the figure of the walker at `who` is asked for after a tick. `brisk`: faster than this is a run.
@@ -58,32 +102,34 @@ fn Legs.asks(mut l: Legs, w: sim.World, who: u64, turn: f32, brisk: f32, landed:
     // One who has pushed at a wall for longer than a start takes is told that it goes no faster than it does: it stands there.
     let gets = me.mover.vel.x * me.wish.x + me.mover.vel.z * me.wish.z
     l.held = if me.wish_speed > 0.5 && gets < 0.4 * me.wish_speed { l.held + 1 } else { 0 }
-    let asked = told(w, who, anim.angle_between(me.facing, l.facing), turn, landed, if l.runs { EVERYDAY | RUNS } else { EVERYDAY })
-    asked.about = if l.runs { RUN_TURNS } else { WALK_TURNS }
+    let faces = l.under(me)
+    let asked = told(w, who, faces, anim.angle_between(faces, l.facing), turn, landed, if l.runs { EVERYDAY | RUNS } else { EVERYDAY })
+    asked.about = if l.off != 0.0 { 0 } else if l.runs { RUN_TURNS } else { WALK_TURNS }
+    asked.upper.twist = 0.0 - l.off
     if l.held > PUSHES { asked.drive.velocity = asked.model.velocity }
-    l.facing = me.facing
+    l.facing = faces
     asked
 }
 
-/// What the figure is told of the walker as the last tick left it.
-fn told(w: sim.World, who: u64, turned: f32, turn: f32, landed: f32, tags: u32) -> anim.Asked {
+/// What the figure is told of the walker as the last tick left it, with legs that face `faces`.
+fn told(w: sim.World, who: u64, faces: f32, turned: f32, turn: f32, landed: f32, tags: u32) -> anim.Asked {
     let me = w.walkers[who]
     let m = me.mover
     let wet = me.def.depths.at(me.depth_state)
     let wish = a3(me.wish).scale(me.wish_speed * wet.speed)
     // Which way it will face: one that turns goes on turning for a little, but not past where it goes. One that goes sideways
     // or backwards does not turn, and will not.
-    let ahead = me.facing
+    let ahead = faces
     if turned != 0.0 {
-        ahead = me.facing + 0.3 * turned * 60.0
+        ahead = faces + 0.3 * turned * 60.0
         if me.wish_speed > 0.0 {
-            let to = anim.angle_between(core.maths.atan2(me.wish.x, me.wish.z), me.facing)
-            if to * turned > 0.0 { ahead = me.facing + (if to > 0.0 { std.f32.min(to, 0.3 * turned * 60.0) } else { std.f32.max(to, 0.3 * turned * 60.0) }) }
+            let to = anim.angle_between(core.maths.atan2(me.wish.x, me.wish.z), faces)
+            if to * turned > 0.0 { ahead = faces + (if to > 0.0 { std.f32.min(to, 0.3 * turned * 60.0) } else { std.f32.max(to, 0.3 * turned * 60.0) }) }
         }
     }
     let ground = try { m.ground_velocity(w.physics)? } catch { _ => phys.Vec3 {} }
     anim.Asked {
-        model: anim.Model { at: anim.V3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z), velocity: anim.V3.new(m.vel.x, 0.0, m.vel.z), facing: me.facing }
+        model: anim.Model { at: anim.V3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z), velocity: anim.V3.new(m.vel.x, 0.0, m.vel.z), facing: faces }
         drive: anim.Drive { velocity: wish, facing: ahead }
         law: anim.Law { start: me.def.ground_accel * wet.accel, stop: me.def.friction, stop_speed: me.def.stop_speed, turn }
         footing: anim.Footing { grounded: m.on_ground, carried: if m.on_ground { a3(ground).scale(sim.DT) } else { anim.V3 {} }, landed, water: me.water }
@@ -142,16 +188,16 @@ pub fn figure_for(w: sim.World, clips: [u8]) -> Moving fails { NoPlace } {
 fn Moving.of(w: sim.World, move s: anim.Skeleton, move library: anim.Library) -> Moving {
     let matrix = anim.Matrix.build(library)
     let t = anim.Tuning {}
-    let figure = anim.Figure.new(library, matrix, s, t, told(w, 0, 0.0, 11.0, 0.0, EVERYDAY))
-    Moving { before: Shown.of(figure), now: Shown.of(figure), skeleton: move s, library: move library, matrix: move matrix, tuning: t, figure: move figure, pieces: pieces(), legs: Legs { facing: w.walkers[0].facing } }
+    let figure = anim.Figure.new(library, matrix, s, t, told(w, 0, w.walkers[0].facing, 0.0, 11.0, 0.0, EVERYDAY))
+    Moving { before: Shown.of(figure), now: Shown.of(figure), skeleton: move s, library: move library, matrix: move matrix, tuning: t, figure: move figure, pieces: pieces(), legs: Legs.at(w.walkers[0].facing) }
 }
 
 /// It stands where the walker is, as if it had always stood there: after the walker was put elsewhere.
 fn Moving.stand(mut m: Moving, w: sim.World) {
-    m.figure = anim.Figure.new(m.library, m.matrix, m.skeleton, m.tuning, told(w, 0, 0.0, m.turn, 0.0, EVERYDAY))
+    m.figure = anim.Figure.new(m.library, m.matrix, m.skeleton, m.tuning, told(w, 0, w.walkers[0].facing, 0.0, m.turn, 0.0, EVERYDAY))
     m.before = Shown.of(m.figure)
     m.now = Shown.of(m.figure)
-    m.legs = Legs { facing: w.walkers[0].facing }
+    m.legs = Legs.at(w.walkers[0].facing)
 }
 /// The same after the world was put to another tick: what was kept of the ticks before is forgotten too.
 pub fn Moving.settle(mut m: Moving, w: sim.World) {
@@ -165,7 +211,7 @@ fn Shown.of(f: anim.Figure) -> Shown { Shown { places: f.places.clone(), turns: 
 /// After each tick of the world.
 pub fn Moving.tick(mut m: Moving, w: sim.World, landed: f32) {
     let asked = m.legs.asks(w, 0, m.turn, m.brisk, landed)
-    asked.upper = m.upper
+    asked.upper.look = m.upper.look
     asked.room = room(w.physics, asked.model.at, m.figure.root)
     m.figure.tick(m.library, m.matrix, m.skeleton, m.tuning, asked) { at, reach => under(w.physics, at, reach) }
     m.before = std.mem.replace(mut m.now, Shown.of(m.figure))

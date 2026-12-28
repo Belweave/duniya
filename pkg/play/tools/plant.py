@@ -54,6 +54,8 @@ T_KEPT = "a made body is in the hash and the snapshot from the tick it is made i
 
 # name, what the fault is, file, text to find, text to put, test that catches it, case that catches it
 PLANTS = [
+    ("put-nowhere", "a body that could be put nowhere is said to be there", "pkg/play/src/made.blood",
+     "    if !s.knows(body) || !finite([at.x, at.y, at.z, long]) || std.f32.abs(long - 1.0) > 0.001 { return false }", "    if !s.knows(body) || !finite([at.x, at.y, at.z, long]) || std.f32.abs(long - 1.0) > 0.001 { return true }", T_MADE, None),
     ("tally-silent", "the game pushes a body and the tally holds nothing of it", STAGE,
      "if done { s.pushed(.Push, body, impulse) }", "if done && false { s.pushed(.Push, body, impulse) }",
      T_TALLY, None),

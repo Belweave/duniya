@@ -4,7 +4,7 @@ What the engine aims at: a baked base in the manner of The Last of Us Part II, a
 above it, and 60 frames a second on a MacBook Air M3, through bgpu with a small Metal side door. Every
 number in this chapter is an estimate unless it says that it was measured. Measurements are of December
 2026, on a MacBook Air M3 with bgpu v0.1.3 unless another machine is named. "The alley" is a test scene
-drawn to take them, a wet street at night, made of stand-ins throughout. The sources are in section 18.
+drawn to take them, a wet street at night, made of stand-ins throughout. The sources are in section 19.
 
 ## 1. The idea to hold on to
 
@@ -53,7 +53,7 @@ together measured 1.74 ms in the alley (980,000 triangles, seven lamps) and abou
 million triangles, 64 lights), so their two lines of 2.0 have room for real materials.
 
 **Built** (`pkg/gfx`, `Frames.draw`; its [README](../../pkg/gfx/README.md)): G-buffer, clusters and lighting, shadowed spots, fog, reflections, rain, splashes and
-glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); bloom and a grade, a picture for glow, light through thin things, a mirror that settles, fire, smoke, snow and the like, and quality in steps (D-166); surfaces with holes and glTF's materials, and figures bent on the chip (D-167); and the same frame in a window. Not built: the bake and its lookup, capsule shadows, morphs on the chip, the scattering of skin, hair and eyes, depth of field, motion blur, UI, sun cascades.
+glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); bloom and a grade, a picture for glow, light through thin things, a mirror that settles, fire, smoke, snow and the like, and quality in steps (D-166); surfaces with holes and glTF's materials, and figures bent on the chip (D-167); and the same frame in a window. the lens, skies, a far light, planar mirrors, light into skin and a game's own surfaces, particles and shaders (D-174, section 18). Not built: the bake and its lookup, capsule shadows, morphs on the chip, hair and eyes, UI.
 
 **Timed** (macOS 27.0.1, load 3.8 before and 4.0 after; 355,000 triangles, 51 lamps, 3 shadow maps, 9,960 particles): the whole frame
 **8.12 ms** of 12.7 (before D-159), the 99th of 100 frames 8.62. G-buffer and lighting 2.60 of 4.0, shadows 0.44 of 1.8, fog 0.55 of 0.9, reflections 0.33 of 0.9, transparents 0.66 of 0.7, the last pass 0.45 of 1.3, the upscale 2.94 of 3.1.
@@ -178,7 +178,7 @@ frame of 4 ms. So a count of late frames is only worth something with the frame 
 - **Hair**: cards with dithered alpha resolved by temporal anti-aliasing, adjusted normals, baked hair shadow.
 - **Cloth**: a sheen model for cotton and wool, an anisotropic one for silk.
 
-Skin, eyes and hair are where a character stops looking like a mannequin. None of the three is built.
+Skin, eyes and hair are where a character stops looking like a mannequin. Skin is built in a cheap form (section 18), eyes and hair are not.
 
 ### Wet surfaces (D-127)
 
@@ -361,8 +361,7 @@ At night there is no sun, many lamps that can be baked, and a few lights that mo
 - None of this can be judged against Bloodshot as installed: it takes no spot, and a flame is taken only as
   a glow that lights by chance hits, too dark when small (section 6).
 
-The far view is low LODs in a chunk's pack behind fog. There is no sky system: at night the sky is the
-fog's colour.
+The far view is low LODs in a chunk's pack behind fog. The sky is a picture or a game's own function (section 18).
 
 ## 12. Reflections
 
@@ -527,7 +526,68 @@ Presentation's share of the CPU and of memory. The tick's table and the whole me
 | Shadow maps | 0.2 GB | the alley's three maps: 12 MB |
 | Fog grids | 0.05 GB | the alley's grid: 25 MB |
 
-## 18. Sources
+## 18. The look is the game's (D-174)
+
+*Built in `pkg/gfx`, said by a game in `kit`, tried on one small stage in [`pkg/looks`](../../pkg/looks/README.md).*
+
+The rule for all of it: the engine gives the mechanism, every number and every choice is the game's, and what is ready-made is ordinary values over what a game can also say itself. A test holds each ready
+effect of `kit` to the same numbers as `scenery`'s, so a fire is no more than a list that one can copy.
+
+**What nobody asks for costs nothing, and changes nothing.** The passes that light (lighting, the fog's cells, clear things, particles) have two forms of one text (`src/lighters.blood`). The plain one draws every frame that asks for
+none of the below, and draws it as it did, to the dot. A switch asked while the chip runs did not do that: with the sky's code beside it, switched off, the compiler ordered its sums otherwise and dots moved by a step of a byte. The
+pictures of the lens, the mirrors and the far light's maps are made on the chip at the first frame that asks. Every pipeline is made with the layer; those of a game's own shaders when its place is made.
+
+| Part | How | What it does not do |
+|---|---|---|
+| **Lens** (`optics.blood`) | After the upscale, before the glare. A circle by the opening in metres and the distance it is set to; 30 looks at half the size, nine dots sharing nine sets; what is sharp throws nothing about. Streaks along the longest movement of a tile of 32 dots, the camera's part and the things' each by its own time | One gather for before and behind: at the rim of something soft that is near, what lies behind it is guessed. What is seen in a mirror or through glass is as sharp as the mirror and the glass |
+| **Sky** (`dome.blood`, `sky.blood`) | Twice as wide as high, from an `.hdr` file or a function. Worked out on the processor when the place is made: six copies of growing roughness for what mirrors, nine numbers for what is dull. Two at a time, one turning into the other | It is infinitely far off and goes through walls: boxes shut it out (`Shut`), softly from their sides inward. **What leaks:** a room with no box has the whole sky in it; near a doorway the box's edge does not know where the door is, so the wall beside it is as light as the opening; what is under a table has only `hidden_within`. A sun in the picture gives no shadow |
+| **Far light** (`star.blood`) | One to three boxes of shadow, set by whole dots, drawn again only when something in one moved. Its edge gets soft by how far off what throws it stands | Light on what is inside a wall thinner than two dots of its map. One such light |
+| **Planar mirror** (`planar.blood`) | The scene once more from behind the mirror, forward, with clusters of its own and depth reckoned from the mirror on. The surface's own ripples lean it, its roughness blurs it over five copies | Clear things, particles and other mirrors are not in it. At the flattest angle a line one dot high shows at the foot of a wall |
+| **Skin** (`flesh.blood`) | No pass of its own: light goes round the edge by a width for each colour, and through what is thin by the lamp's own map | The light of one wrinkle does not run into the next. A lamp without a map shines through nothing |
+| **Surfaces** | A game's function paints a picture when the place is made (`kit.OwnPaint`), colour, height, roughness, metal and glow, from noise in plain code; or PNG files. The sixteen patterns are of the same kind: a function that is given a place | A picture is square and repeats |
+| **Particles** | Every number of a pool, a picture of one's own that may turn and be a film | They do not meet anything |
+| **Shaders** (`own_shaders.blood`) | A surface function in a G-buffer pipeline of its own, and one more for mirrors; and a last look inside the tone map, which may ask depth, normal and colour anywhere. Eight in all. A fault is said with the game's own line and the thing is drawn without | What moves no points: a surface function cannot bend a mesh. Clear things and those with holes are not drawn by them. Where such a surface glows over a fifth of white, its glow is all it shows |
+
+**What it costs.** Apple M4, macOS 27.2, 1920x1200 from 1280x800, December 2026, by `tools/quiet.sh run pkg/looks/tools/looks.sh cost`: milliseconds of the chip, the middle of 36 frames with the part and of 36 without it, by turns. Two runs
+of the last lines were up to 1.0 apart; what lies between them is said as from and to.
+
+| Part | Adds | The frame with it | Without |
+|---|---|---|---|
+| Lens, one thing sharp | 2.4 | 10.8 | 8.4 |
+| Streaks: the camera turns / only things move | 2.2 / 1.3 | 9.3 / 8.9 | 7.2 / 7.6 |
+| Sky, seen, lighting and mirrored: at dusk / by day | 1.0 / 0.3 | 8.8 / 5.2 | 7.8 / 4.8 |
+| One sky half turned into another; or its colour in the fog as well | 1.1 | 8.8 | 7.7 |
+| Sun: three maps / one | 1.5 / 1.3 | 6.7 / 6.5 | 5.2 |
+| Moon through a cloth; sun in haze | 0.5; 0.8 | 4.8; 5.6 | 4.3; 4.9 |
+| Planar mirror: a pool / a glass on a wall | 0.3 / 0.2 | 9.6 / 7.8 | 9.3 / 7.6 |
+| Skin, a face that fills the picture | 0.5 | 6.1 | 5.6 |
+| A surface function on one wall | 0.2 | 9.0 | 8.8 |
+| A last look: ink / coarse dots | 0.3 / 0.5 | 9.1 / 9.2 | 8.8 |
+| **All of it in one picture** | **6.8 to 7.0** | **15.3** | 8.3 to 8.5 |
+
+| Quality | All of it: the middle, and the 99th of 100 | The same place with none of it |
+|---|---|---|
+| 3 | 15.9 to 16.3, 16.7 | 8.3 to 8.6, 9.1 |
+| 2 | 12.9 to 13.9, 15.1 to 16.7 | 7.2 to 7.6, 8.0 to 8.9 |
+| 1 | 8.1 to 8.9, 8.3 to 9.1 | 5.1 to 5.7, 5.3 to 5.9 |
+| 0 | 4.0 to 4.4, 4.2 to 4.6 | 3.4 to 3.5, 3.5 to 6.5 |
+
+The 99ths at quality 3 are of the second run alone: in the first something else was on the machine, and they were 18.4 and 17.0.
+
+A mirror's cost is that of what stands behind it: this court has few triangles, and a street in a glass will take more. What asks for none of it is as quick as before: the ramen stall 8.68 and 8.73 where the program before had 8.77 twice, the proof
+place 9.06 and 9.13 where it had 9.09 and 9.28.
+
+**What is to stand together.** Not all of it at full quality: on an Apple M4 that is over 13.5 ms and on an Apple M3 further over. The stall's 99th frame is 10.3 ms on the M3 and 9.0 here, so take these numbers a seventh higher there (a guess: **none of it is
+measured on an M3**). Beside a frame of ten milliseconds that leaves about three: a sky with a sun of one map and skin; or a lens with a mirror and a surface of one's own; streaks only for a moment. A place that is plainer than the
+stall has room for more. At quality 1 all of it fits.
+
+**On a page** all of it is there: the test yard's tape came to the hash of the Mac in Chrome 159 with no window, and its last picture was 0.6 of 255 apart in the mean. At 1920x1200 one frame followed the other in 16.7 ms, 17.6 for the 99th of 100, and in 8.1 with no rate to keep (Apple M4, December 2026, on a quiet machine). Two things differ. The upscale is our own, as
+everywhere but on Metal. And a browser tells of a shader's fault some frames later and does not say whose it was, so there the picture stops and the small renderer goes on; on the Mac the line is named. Find the fault there first.
+
+**A round lamp's shadow** is not built. It would be six maps, one for each side of a cube, drawn in every frame in which something near it moved, and six of the eight places for maps. Three cones' maps cost the proof place 1.1 ms, drawn and looked into softly, so six would be about 2.1 (reckoned from that, on the Apple M4; not measured). A lamp that hangs under a
+ceiling is a cone of 148 degrees, which has one map and leaves the ceiling dark; that is what to use.
+
+## 19. Sources
 
 - Iwanicki, "Lighting Technology of The Last of Us", SIGGRAPH 2013.
 - Doghramachi, "Lighting Technology of The Last of Us Part II"; Saraswat, "Low-Level Optimizations"; Kovalovs, "Volumetric Effects"; Brinck and Tang, "The Technical Art", all of The Last of Us Part II, SIGGRAPH 2020.
@@ -536,3 +596,4 @@ Presentation's share of the CPU and of memory. The tick's table and the whole me
 - O'Donnell, "Precomputed Global Illumination in Frostbite", GDC 2018.
 - Ubisoft, "Raytracing the world of Assassin's Creed Shadows", SIGGRAPH 2025.
 - Apple's sessions on Metal, MetalFX and ray tracing, WWDC 2019 to 2026.
+- McGuire and others, "A Reconstruction Filter for Plausible Motion Blur", 2012; Karis, "Real Shading in Unreal Engine 4", 2013; Ramamoorthi and Hanrahan, "An Efficient Representation for Irradiance Environment Maps", 2001; Worley, "A Cellular Texture Basis Function", 1996; Perlin, "Improving Noise", 2002.

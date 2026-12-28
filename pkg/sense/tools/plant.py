@@ -56,6 +56,7 @@ DEVICE = "one device, many looks: the same look again is the same picture, by th
 # For "try" the catcher is the try program's own plant to run, and the words are what its last line must hold when
 # the program is sound: the fault is caught when that line is no longer `try RED ... <words> ...` with exit 3.
 PLANTS = [
+    ("a drum has no ends for a ray", "rays.blood", "        first = std.f32.min(a, b)\n        last = std.f32.max(a, b)\n", "", "test", ENTERED, "is_at(enters(drum, lens, straight), 9.75)"),
     ("a ray is said to enter a ball at its far side", "rays.blood",
      "    let t = (0.0 - b - core.maths.sqrt(under)) / a\n    if t <= 0.0 { .None } else { .Some(t) }", "    let t = (0.0 - b + core.maths.sqrt(under)) / a\n    if t <= 0.0 { .None } else { .Some(t) }",
      "test", RAYS, "assert is_at(enters_ball(from, ahead, origin(), 1.0), 9.0)"),

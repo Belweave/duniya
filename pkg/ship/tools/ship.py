@@ -302,15 +302,15 @@ def with_models(app):
 
 
 def models_of_level(app, program):
-    """The models that the level of a game of one's own names (`kit.model`), as the program that was built says them, among the packs: each under
-    the path it has in the game's folder, with the `credits.txt` beside it."""
+    """The models, the pictures and the skies from files that the level and the light of a game of one's own name, as the program that was built says them,
+    among the packs: each under the path it has in the game's folder, with the `credits.txt` beside it."""
     r = run(program, "models")
-    if r.returncode: raise Refused(f"the program does not say which models its level has: {r.stderr.strip() or r.stdout.strip()}")
+    if r.returncode: raise Refused(f"the program does not say which files its level has: {r.stderr.strip() or r.stdout.strip()}")
     for name in [l[6:] for l in r.stdout.splitlines() if l.startswith("model ")]:
         file = app["folder"] / name
-        if not file.is_file(): raise Refused(f"the level has the model {name}, and it is not in {app['folder']}")
+        if not file.is_file(): raise Refused(f"the game names the file {name}, and it is not in {app['folder']}")
         if not (file.parent / "credits.txt").is_file():
-            raise Refused(f"nobody says where {name} is from: write {Path(name).parent / 'credits.txt'} beside it, a line for each model there with who made it and on which terms it may be given away. It goes into the app's Notices.txt")
+            raise Refused(f"nobody says where {name} is from: write {Path(name).parent / 'credits.txt'} beside it, a line for each file there with who made it and on which terms it may be given away. It goes into the app's Notices.txt")
         app["packs"].append({"file": name, "as": name, "credits": [str(Path(name).parent / "credits.txt")], "made_by": "whoever made the level"})
 
 

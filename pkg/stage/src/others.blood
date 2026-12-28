@@ -28,20 +28,24 @@ fn people_stuck(r: Room, l: kit.Level) -> Option<str> {
 }
 
 /// The level as one who walks by themselves knows it. What stands is ground and wall; an upright leaf that goes is a door; a closed mark and a pool are ground that
-/// can be shut; what is loose is gone round.
+/// can be shut; what is loose, or goes and is no ground, is gone round; and what rests somewhere is ground there and only while it is.
 fn ground_known(l: kit.Level, r: Room) -> play.Ground fails { phys.Refusal } {
     let props: view Vec<Prop> = r.props
     let model: u64 = 0
     let g = play.Ground { wanted: true, walker: nav.Walker { radius: THICK, height: 2.0 * (TALL + THICK), step: STEP, slope: 0.75 } }
+    // The widest and the deepest that anybody can: which of them each one takes is said when they are sent. They leave the ground as the player does.
+    for p in l.people { if p.jumps > 0.0 { g.walker.jump_far = std.f32.max(g.walker.jump_far, p.jumps + play.over_a_gap(THICK)) }; g.walker.drop = std.f32.max(g.walker.drop, p.drops) }
+    if g.walker.jump_far > 0.0 { let up = kit.Pace {}.jump; g.walker.jump_up = 0.8 * up * up / (2.0 * g.walker.gravity) }
     for i in 0..l.pieces.len() {
         let p: view kit.Piece = l.pieces[i]
         let (at, half, q) = (p3(p.at), p3(p.half), kit.turn_of(p.turn))
         let turn = phys.Quat { x: q.x, y: q.y, z: q.z, w: q.w }
         if p.model is .Some(_) {
-            if r.shelf.form_of(model) is .Some(form) { know_model(mut g, p, form, props[i].body, r.world.physics.position(props[i].body)?, turn) }
+            if r.shelf.form_of(model) is .Some(form) { know_model(mut g, l, p, form, props[i].body, r.world.physics.position(props[i].body)?, turn) }
             model += 1
             continue
         }
+        if !p.rests.is_empty() { carry(mut g, p, play.Thing { body: props[i].body, half, loose: !(p.kind is .Goes) }); continue }
         match p.kind {
             .Still => match p.shape {
                 .Box | .Rounded { .. } => g.shapes.box(half, at, turn, nav.WALK),
@@ -49,7 +53,7 @@ fn ground_known(l: kit.Level, r: Room) -> play.Ground fails { phys.Refusal } {
                 .Turned { rim } => {
                     let o = outline(rim)
                     for i in 1..o.len() {
-                        let (points, sides) = drum(std.f32.max(o[i - 1].0, 0.003), std.f32.max(o[i].0, 0.003), 0.5 * (o[i].1 - o[i - 1].1))
+                        let (points, sides) = drum(std.f32.max(o[i - 1].0, 0.003), std.f32.max(o[i].0, 0.003), 0.5 * (o[i].1 - o[i - 1].1), turned_sides(rim))
                         let middle = kit.turned_by(q, kit.at(0.0, 0.5 * (o[i].1 + o[i - 1].1), 0.0))
                         g.shapes.mesh(points, sides, at.add(p3(middle)), turn, nav.WALK, true)
                     }
@@ -64,36 +68,59 @@ fn ground_known(l: kit.Level, r: Room) -> play.Ground fails { phys.Refusal } {
                 } },
                 .Mesh { mesh } => g.shapes.mesh([p3(x) for x in mesh.points], mesh.corners, at, turn, nav.WALK, false),
                 .Cloth { .. } | .Face => {},
-                .Pillar => { let (points, sides) = drum(p.half.x, p.half.x, p.half.y); g.shapes.mesh(points, sides, at, turn, nav.WALK, true) },
+                .Pillar => { let (points, sides) = drum(p.half.x, p.half.x, p.half.y, sides_of(p.half.x)); g.shapes.mesh(points, sides, at, turn, nav.WALK, true) },
                 .Ball => { let (points, sides) = round(p.half.x); g.shapes.mesh(points, sides, at, turn, nav.WALK, true) },
             },
             .Goes => {
-                let wide = std.f32.max(p.half.x, p.half.z)
                 if p.half.y >= 0.6 && std.f32.min(p.half.x, p.half.z) <= 0.35 && p.turn.x == 0.0 && p.turn.z == 0.0 {
                     let door = g.shapes.door(at, v(p.half.x + THICK + 0.1, p.half.y + 0.4, p.half.z + THICK + 0.1), p.turn.y * kit.TO_RADIANS)
                     g.leaves.push(play.Leaf { body: props[i].body, half, at, turn, door })
-                } else { g.loose.push((props[i].body, wide)) }
+                } else { g.things.push(play.Thing { body: props[i].body, half, loose: false }) }
             },
-            .Loose { .. } => g.loose.push((props[i].body, if p.shape is .Box { core.maths.sqrt(p.half.x * p.half.x + p.half.z * p.half.z) * 0.9 } else { std.f32.max(p.half.x, p.half.z) })),
+            .Loose { kg } => if !brushed(l, kg) { g.things.push(play.Thing { body: props[i].body, half }) },
             .Mark => if p.ground is .Closed { g.closed.push(g.shapes.door(at, half, p.turn.y * kit.TO_RADIANS)) },
             .Air => {},
         }
     }
     for i in 0..l.pools.len() {
         let (low, high) = (l.pools[i].low, l.pools[i].high)
-        g.pools.push((i.to_u32(), g.shapes.door(p3(low.add(high).scale(0.5)), v(0.5 * (high.x - low.x), 0.5 * (high.y - low.y) + 0.1, 0.5 * (high.z - low.z)), 0.0)))
+        // Of the ground in it, what may ever lie deeper than they wade; a barge on the highest water does not.
+        let top = std.f32.max(low.y + 0.1, std.f32.max(high.y, l.pools[i].most ?? (high.y + 0.3)) - g.wades)
+        let (middle, half) = (kit.at(0.5 * (low.x + high.x), 0.5 * (low.y - 0.1 + top), 0.5 * (low.z + high.z)), v(0.5 * (high.x - low.x), 0.5 * (top - low.y + 0.1), 0.5 * (high.z - low.z)))
+        g.pools.push((i.to_u32(), g.shapes.door(p3(middle), half, 0.0)))
     }
     g
 }
 
 fn from_body(at: phys.Vec3, turn: kit.V3, m: phys.Vec3) -> phys.Vec3 { at.add(p3(kit.turned_by(kit.turn_of(turn), kit.at(m.x, m.y, m.z)))) }
 
+/// Whether they walk through a loose thing and push it before them, as the level says how heavy such a thing may be.
+fn brushed(l: kit.Level, kg: f32) -> bool { kg < l.brushes }
+/// A gap so wide between such a thing and what it lies against is stepped over, in metres.
+const HAND: f32 = 0.12
+/// A thing that is ground where it rests: it is in the mesh at each of these places, one at a time.
+fn carry(mut g: play.Ground, p: kit.Piece, t: play.Thing) {
+    let (m, first) = (g.shapes.mover(p.rests.len().to_u8()), g.rests.len().to_u32())
+    for k in 0..p.rests.len() {
+        let r = p.rests[k]
+        let turn = phys.Quat { x: r.turn.x, y: r.turn.y, z: r.turn.z, w: r.turn.w }
+        g.rests.push(play.Pose { at: p3(r.at), turn })
+        g.shapes.only_at(m, k.to_u8())
+        let off = kit.turned_by(api.Q4 { x: turn.x, y: turn.y, z: turn.z, w: turn.w }, kit.at(t.middle.x, t.middle.y, t.middle.z))
+        g.shapes.box(phys.Vec3.new(t.half.x + HAND, t.half.y, t.half.z + HAND), p3(r.at.add(off)), turn, nav.WALK)
+    }
+    g.shapes.stands_fixed()
+    // What floats is never quite still.
+    g.carriers.push(play.Carrier { thing: t, first, count: p.rests.len().to_u8(), slack: if t.loose { 0.2 } else { 0.05 } })
+}
+
 /// The same of a brought model, by the form that one bumps into. A hull is known by the box round it, so nobody walks close along its slant.
-fn know_model(mut g: play.Ground, p: kit.Piece, form: props.Form, body: phys.Body, at: phys.Vec3, turn: phys.Quat) {
+fn know_model(mut g: play.Ground, l: kit.Level, p: kit.Piece, form: props.Form, body: phys.Body, at: phys.Vec3, turn: phys.Quat) {
     let (middle, half) = form.box_round()
+    if !p.rests.is_empty() { carry(mut g, p, play.Thing { body, half, middle, loose: !(p.kind is .Goes) }); return }
     match p.kind {
         .Still => match form.shape {
-            .Post => { let (points, sides) = drum(form.half.x, form.half.x, form.half.y); g.shapes.mesh(points, sides, from_body(at, p.turn, form.middle), turn, nav.WALK, true) },
+            .Post => { let (points, sides) = drum(form.half.x, form.half.x, form.half.y, 10); g.shapes.mesh(points, sides, from_body(at, p.turn, form.middle), turn, nav.WALK, true) },
             .Triangles => {
                 g.shapes.mesh(form.points, form.corners, at, turn, nav.WALK, false)
                 if !form.backs.is_empty() { g.shapes.mesh(form.points, form.backs, at, turn, nav.WALK, false) }
@@ -104,22 +131,22 @@ fn know_model(mut g: play.Ground, p: kit.Piece, form: props.Form, body: phys.Bod
             let door = g.shapes.door(from_body(at, p.turn, middle), v(half.x + THICK + 0.1, half.y + 0.4, half.z + THICK + 0.1), p.turn.y * kit.TO_RADIANS)
             g.leaves.push(play.Leaf { body, half, at: from_body(at, p.turn, middle), turn, door, middle })
         },
-        .Goes => g.loose.push((body, std.f32.max(half.x, half.z))),
-        .Loose { .. } => g.loose.push((body, if form.shape is .Post { half.x } else { core.maths.sqrt(half.x * half.x + half.z * half.z) * 0.9 })),
+        .Goes => g.things.push(play.Thing { body, half, middle, loose: false }),
+        .Loose { kg } => if !brushed(l, kg) { g.things.push(play.Thing { body, half, middle }) },
         _ => {},
     }
 }
 
-/// The skin of an upright drum with ten sides, `under` wide below and `over` above: a pillar as physics has it.
-fn drum(under: f32, over: f32, half: f32) -> (Vec<phys.Vec3>, Vec<u32>) {
+/// The skin of an upright drum, `under` wide below and `over` above, with as many sides as physics gives it: where the one has ground the other has it too.
+fn drum(under: f32, over: f32, half: f32, n: u32) -> (Vec<phys.Vec3>, Vec<u32>) {
     let (points, sides): (Vec<phys.Vec3>, Vec<u32>) = ([v(0.0, 0.0 - half, 0.0), v(0.0, half, 0.0)], [])
-    for i in 0u32..10 {
-        let (s, c) = core.maths.sin_cos(i.to_f32() * core.maths.TAU / 10.0)
+    for i in 0u32..n {
+        let (s, c) = core.maths.sin_cos(i.to_f32() * core.maths.TAU / n.to_f32())
         points.push(v(under * s, 0.0 - half, under * c))
         points.push(v(over * s, half, over * c))
     }
-    for i in 0u32..10 {
-        let (a, b) = (2 + 2 * i, 2 + 2 * ((i + 1) % 10))
+    for i in 0u32..n {
+        let (a, b) = (2 + 2 * i, 2 + 2 * ((i + 1) % n))
         for k in [a, b, b + 1, a, b + 1, a + 1, 0, b, a, 1, a + 1, b + 1] { sides.push(k) }
     }
     (points, sides)
@@ -155,9 +182,11 @@ pub struct Other {
 
 /// Faster than this in one tick nobody goes: they were put there. Metres.
 const PUT: f32 = 0.6
+/// The same of a thing: what falls is faster than who walks.
+const LEAPS: f32 = 1.5
 fn was_put(a: sim.WalkerPose, b: sim.WalkerPose) -> bool { b.position.sub(a.position).length_squared() > PUT * PUT }
 
-fn stands_now(m: Moving, w: sim.World, who: u64) -> anim.Figure { anim.Figure.new(m.library, m.matrix, m.skeleton, m.tuning, told(w, who, 0.0, m.turn, 0.0, EVERYDAY)) }
+fn stands_now(m: Moving, w: sim.World, who: u64) -> anim.Figure { anim.Figure.new(m.library, m.matrix, m.skeleton, m.tuning, told(w, who, w.walkers[who].facing, 0.0, m.turn, 0.0, EVERYDAY)) }
 
 /// Everybody stands where they are, as if they always had. It makes the figures the first time.
 fn Run.others_settle(mut r: Run) {
@@ -168,7 +197,7 @@ fn Run.others_settle(mut r: Run) {
     for i in 0..r.room.people.len() {
         let figure = stands_now(m, r.room.world, i + 1)
         let puts = if i < was.len() { was[i].puts + 1 } else { 0 }
-        r.others.push(Other { before: Shown.of(figure), now: Shown.of(figure), figure: move figure, pieces: clothes(coat(), r.room.people[i]), legs: Legs { facing: r.room.world.walkers[i + 1].facing }, puts })
+        r.others.push(Other { before: Shown.of(figure), now: Shown.of(figure), figure: move figure, pieces: clothes(coat(), r.room.people[i]), legs: Legs.at(r.room.world.walkers[i + 1].facing), puts })
     }
 }
 
@@ -185,7 +214,7 @@ fn Run.others_follow(mut r: Run) {
                 others[i].figure = stands_now(m, w, i + 1)
                 others[i].before = Shown.of(others[i].figure)
                 others[i].now = Shown.of(others[i].figure)
-                others[i].legs = Legs { facing: w.walkers[i + 1].facing }
+                others[i].legs = Legs.at(w.walkers[i + 1].facing)
                 others[i].puts += 1
                 continue
             }

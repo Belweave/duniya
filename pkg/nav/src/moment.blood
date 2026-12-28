@@ -1,0 +1,578 @@
+/// The mesh as it is at a moment: a baked one, with what stands about cut out of it, and with the ground of what moves where that rests now.
+///
+/// A `Mesh` never changes. A `Moment` holds one of its own and cuts those tiles anew that something stands in, from the voxels they were made of
+/// (`Bake.lives`), into upright rectangles; the others stay as they were baked. What it is hangs only on what it was last told (`Moment.is`), never on what
+/// was there before, so it is no part of any state: whoever goes back in time tells it again. Nothing here asks for memory but `Moment.of`.
+namespace nav
+
+/// Something that stands about now, as a box: a crate, a gate on its way. Nobody walks through it, over it or under it but with their height to spare.
+@derive(Copy, Eq, Show)
+pub struct Standing {
+    pub half: phys.Vec3
+    pub at: phys.Vec3
+    pub turn: phys.Quat = phys.Quat {}
+    /// What of it is no higher than so many metres over the ground is stepped over. For a loose thing nothing is: it is pushed.
+    pub steps: f32 = 0.0
+}
+
+/// How many tiles can be cut anew at once; what stands in more of them than that is not known of there. And how many pieces, and ways out, each may have then.
+priv const CUT_TILES: u64 = 64
+priv const CUT_PIECES: u64 = 420
+priv const CUT_LINKS: u64 = 2600
+/// Room of a search for the labels that more pieces mean.
+priv const MORE_LABELS: u64 = 24000
+/// Of what a tile is baked for: so many ways for the movers in it to rest.
+priv const MOST_VARIANTS: u64 = 81
+
+/// A tile as it is while its movers rest in one of the ways they can.
+priv struct Variant { tile: Tile }
+/// Which movers a tile has to do with: `first..first + count` in `Moment.touch`. Its variants begin at `variant`; the first of them is the mesh's own.
+@derive(Copy) priv struct Moves { first: u32, count: u32, variant: u32 }
+/// A tile that is cut now, or room for one. While it is, `tile` holds the one that was baked, and the mesh has the cut one.
+priv struct Slot { tile: Tile, inner: Vec<Draft>, at: u32, key: u64, ground: u64 }
+priv struct Joint { join: Joins, at: u32, key: u64 }
+
+/// What `whole` was made for.
+@derive(Copy, Eq) priv struct Asked { mark: u64 = 0, doors: Doors = Doors {}, allow: u32 = 0 }
+
+pub struct Moment {
+    /// To be asked as any mesh is, with a `Search` of `Moment.search`.
+    pub mesh: Mesh
+    /// A number for what it is now: another one if anything of it is different.
+    pub mark: u64 = 0
+    variants: Vec<Variant> = []
+    moves: Vec<Moves> = []
+    /// `(mover, stride)`: a mover in a tile, and how far apart its places are among the variants.
+    touch: Vec<(u8, u32)> = []
+    slots: Vec<Slot> = []
+    joints: Vec<Joint> = []
+    slot_of: Vec<u32> = []
+    joint_of: Vec<u32> = []
+    want: Vec<u64> = []
+    /// Tiles from which something leaps, falls or is linked, wherever to.
+    leapers: Vec<u32> = []
+    pads: Vec<Pad> = []
+    // To work in.
+    area: Vec<u16> = []
+    rect: Vec<u16> = []
+    drafts: Vec<Draft> = []
+    count: Vec<u32> = []
+    /// Which pieces hang together on foot: a number for each, by its place counted through the tiles. Made when it is asked for.
+    base: Vec<u32> = []
+    whole: Vec<u32> = []
+    stack: Vec<u32> = []
+    whole_for: Asked = Asked {}
+    whole_is: bool = false
+}
+
+/// The moment in which nothing stands about and every mover is away. For a loader: `shapes` and `how` are what `bake_alone` takes. Without `how.lives`
+/// it can be told nothing.
+pub fn Moment.of(shapes: Shapes, how: Bake) -> Moment fails { NotBaked } {
+    let mesh = bake_alone(shapes, how)?
+    let n = mesh.tiles.len()
+    let m = Moment { mesh: move mesh }
+    for t in 0..n {
+        m.moves.push(Moves { first: 0, count: 0, variant: 0 })
+        for l in m.mesh.joins[t].link { if l.kind != WALK_LINK { m.leapers.push(t.to_u32()); break } }
+    }
+    m.slot_of = Vec.filled(n, NOWHERE)
+    m.joint_of = Vec.filled(n, NOWHERE)
+    m.want = Vec.filled(n, 0u64)
+    m.base = Vec.filled(n + 1, 0u32)
+    if how.lives {
+        m.bake_variants(shapes, how)
+        let most: u64 = 16
+        for t in m.mesh.tiles { most = std.num.max(most, t.cells.y.len()) }
+        for v in m.variants { most = std.num.max(most, v.tile.cells.y.len()) }
+        m.area = Vec.with_capacity<u16>(most)
+        m.rect = Vec.with_capacity<u16>(most)
+        m.drafts = Vec.with_capacity<Draft>(CUT_LINKS)
+        m.count = Vec.with_capacity<u32>(CUT_PIECES + 2048)
+        let columns: u64 = 0
+        let spans: u64 = 0
+        for t in m.mesh.tiles { columns = std.num.max(columns, t.col.len()); spans = std.num.max(spans, t.hi.len()) }
+        for v in m.variants { columns = std.num.max(columns, v.tile.col.len()); spans = std.num.max(spans, v.tile.hi.len()) }
+        for _ in 0..std.num.min(n, CUT_TILES) {
+            m.slots.push(Slot {
+                tile: Tile {
+                    vert: Vec.with_capacity<phys.Vec3>(CUT_PIECES * 4), poly: Vec.with_capacity<Poly>(CUT_PIECES), col: Vec.with_capacity<u16>(columns)
+                    lo: Vec.with_capacity<u16>(spans), hi: Vec.with_capacity<u16>(spans), cut: true
+                }
+                inner: Vec.with_capacity<Draft>(CUT_LINKS), at: NOWHERE, key: 0, ground: 0
+            })
+        }
+        let links = CUT_LINKS
+        for j in m.mesh.joins { links = std.num.max(links, j.link.len() + 400) }
+        for _ in 0..std.num.min(n, CUT_TILES * 3) { m.joints.push(Joint { join: Joins { wall: Vec.with_capacity<u8>(CUT_PIECES + 2048), first: Vec.with_capacity<u32>(CUT_PIECES + 2049), link: Vec.with_capacity<Link>(links) }, at: NOWHERE, key: 0 }) }
+    }
+    let pieces = m.mesh.pieces() + m.slots.len() * CUT_PIECES
+    m.whole = Vec.with_capacity<u32>(pieces)
+    m.stack = Vec.with_capacity<u32>(pieces)
+    m.count_pieces()
+    if how.lives { m.find_pads(shapes) }
+    m
+}
+
+/// The tiles as they are while something rests in them, for every way that all of it can.
+fn Moment.bake_variants(mut m: Moment, shapes: Shapes, how: Bake) {
+    let n = m.mesh.tiles.len()
+    if shapes.rests.is_empty() { return }
+    let g = m.mesh.grid
+    let soup = Soup.gather(shapes, g)
+    let states: Vec<u8> = Vec.filled(shapes.rests.len(), 0u8)
+    for t in 0..n {
+        let (first, ways) = (m.touch.len(), 1u64)
+        for v in 0..shapes.rests.len() {
+            let here = false
+            for k in soup.first[t].to_u64()..soup.first[t + 1].to_u64() { if shapes.things[soup.thing[soup.item[k].to_u64()].to_u64()].mover.to_u64() == v + 1 { here = true; break } }
+            let more = ways * (shapes.rests[v].to_u64() + 1)
+            // More movers than there is room for in one tile: the last of them are no ground there.
+            if !here || more > MOST_VARIANTS { continue }
+            m.touch.push((v.to_u8(), ways.to_u32()))
+            ways = more
+        }
+        m.moves[t] = Moves { first: first.to_u32(), count: (m.touch.len() - first).to_u32(), variant: m.variants.len().to_u32() }
+        for w in 1..ways {
+            for i in 0..states.len() { states[i] = 0 }
+            for k in first..m.touch.len() { let (v, stride) = m.touch[k]; states[v.to_u64()] = (w / stride.to_u64() % (shapes.rests[v.to_u64()].to_u64() + 1)).to_u8() }
+            let across = g.nx.to_u64()
+            m.variants.push(Variant { tile: build_tile(shapes, soup, t, g.ox + (t % across).to_f32() * g.side, g.oz + (t / across).to_f32() * g.side, how, states) })
+        }
+    }
+}
+
+/// A search with room for any way over it, whatever it is told.
+pub fn Moment.search(m: Moment) -> Search {
+    let nodes = m.mesh.link_base[m.mesh.tiles.len()].to_u64() + m.slots.len() * CUT_LINKS + 2
+    let room = m.mesh.links().to_u64() * LABELS_A_LINK + 64 + (if m.slots.is_empty() { 0 } else { MORE_LABELS })
+    Search {
+        head: Vec.filled(nodes, NOWHERE), stamp: Vec.filled(nodes, 0u32), pool: Vec.filled(room, Label {}), row: Vec.with_capacity<Portal>(room + 1),
+        heap: Vec.filled(room, Entry { f: 0.0, r: 0 }), polys: Vec.with_capacity<u32>(room), via: Vec.with_capacity<u32>(room),
+    }
+}
+
+/// One number of two, in that order. Two that are the same give no nought: a crate over a border is the same number to the tiles on both sides of it.
+@overflow(wrap) priv fn blend(h: u64, x: u64) -> u64 {
+    let z = (h * 0xBF58476D1CE4E5B9 + 0x632BE59BD9B4E019) ^ x
+    z = (z ^ (z >> 31)) * 0x9E3779B97F4A7C15
+    z ^ (z >> 29)
+}
+priv fn parts(x: f32, of: f32) -> f32 { (x * of).round() / of }
+/// Places to two centimetres and turns to a hundredth: what trembles is not cut anew in every tick.
+priv fn coarse(s: Standing) -> Standing {
+    let t = phys.Quat { x: parts(s.turn.x, 100.0), y: parts(s.turn.y, 100.0), z: parts(s.turn.z, 100.0), w: parts(s.turn.w, 100.0) }
+    let l = core.maths.sqrt(t.x * t.x + t.y * t.y + t.z * t.z + t.w * t.w)
+    Standing { at: v3(parts(s.at.x, 50.0), parts(s.at.y, 50.0), parts(s.at.z, 50.0)), turn: if l > 0.5 { phys.Quat { x: t.x / l, y: t.y / l, z: t.z / l, w: t.w / l } } else { phys.Quat {} }, ..s }
+}
+priv fn Standing.key(s: Standing) -> u64 {
+    let h: u64 = 17
+    for x in [s.half.x, s.half.y, s.half.z, s.at.x, s.at.y, s.at.z, s.turn.x, s.turn.y, s.turn.z, s.turn.w, s.steps] { h = blend(h, (x + 0.0).to_bits().to_u64()) }
+    h
+}
+/// Half of the upright box round it.
+priv fn Standing.reach(s: Standing) -> phys.Vec3 {
+    let (a, b, c) = (turned(s.turn, v3(s.half.x, 0.0, 0.0)), turned(s.turn, v3(0.0, s.half.y, 0.0)), turned(s.turn, v3(0.0, 0.0, s.half.z)))
+    v3(size(a.x) + size(b.x) + size(c.x), size(a.y) + size(b.y) + size(c.y), size(a.z) + size(b.z) + size(c.z))
+}
+
+/// Says what there is now: where each mover rests, from 1, or 0 for one that is on its way or gone; and what stands about, a mover on its way among it. True if
+/// anything is different from what it was last told.
+pub fn Moment.is(mut m: Moment, at: [u8], about: [Standing]) -> bool {
+    if m.slots.is_empty() { return false }
+    let n = m.mesh.tiles.len()
+    let k = m.mesh.how.walker
+    for t in 0..n {
+        let v = m.variant_of(t, at)
+        m.want[t] = if v == 0 { 0 } else { blend(3, v) }
+    }
+    for given in about {
+        let s = coarse(given)
+        let (r, key) = (s.reach(), s.key())
+        let c = Grid { pad: k.radius, ..m.mesh.grid }.cover(s.at.x - r.x, s.at.z - r.z, s.at.x + r.x, s.at.z + r.z)
+        for z in c.z0..c.z1 { for x in c.x0..c.x1 { let t = m.mesh.slot(x, z); m.want[t] = blend(m.want[t] + 1, key) } }
+    }
+    // The first so many of them: which these are must not hang on what was there before.
+    let (kept, mark) = (0u64, 1u64)
+    for t in 0..n {
+        if m.want[t] == 0 { continue }
+        kept += 1
+        if kept > m.slots.len() { m.want[t] = 0 } else { mark = blend(mark + t, m.want[t]) }
+    }
+    if mark == m.mark { return false }
+    m.mark = mark
+    m.whole_is = false
+    for i in 0..m.slots.len() { if m.slots[i].at != NOWHERE && m.want[m.slots[i].at.to_u64()] == 0 { m.put_back(i) } }
+    let free: u64 = 0
+    for t in 0..n {
+        if m.want[t] == 0 { continue }
+        let s = m.slot_of[t].to_u64()
+        if m.slot_of[t] == NOWHERE {
+            while m.slots[free].at != NOWHERE { free += 1 }
+            s = free
+            std.mem.swap(mut m.mesh.tiles[t], mut m.slots[s].tile)
+            m.slots[s].at = t.to_u32()
+            m.slots[s].key = 0
+            m.slots[s].ground = 0
+            m.slot_of[t] = s.to_u32()
+        }
+        if m.slots[s].key != m.want[t] { m.cut_tile(t, s, m.variant_of(t, at), about) }
+    }
+    m.join_anew()
+    m.count_pieces()
+    true
+}
+fn Moment.put_back(mut m: Moment, s: u64) {
+    let t = m.slots[s].at.to_u64()
+    std.mem.swap(mut m.mesh.tiles[t], mut m.slots[s].tile)
+    m.slots[s].at = NOWHERE
+    m.slot_of[t] = NOWHERE
+}
+fn Moment.variant_of(m: Moment, t: u64, at: [u8]) -> u64 {
+    let (w, q) = (0u64, m.moves[t])
+    for i in q.first..q.first + q.count { let (v, stride) = m.touch[i.to_u64()]; if v.to_u64() < at.len { w += at[v.to_u64()].to_u64() * stride.to_u64() } }
+    w
+}
+
+// ---- a tile cut anew
+
+fn Moment.cut_tile(mut m: Moment, t: u64, s: u64, variant: u64, about: [Standing]) {
+    // Out of `m` while it is made: all of them have their room and keep it.
+    let out = std.mem.replace(mut m.mesh.tiles[t], Tile {})
+    let inner = std.mem.take(mut m.slots[s].inner)
+    let area = std.mem.take(mut m.area)
+    let rect = std.mem.take(mut m.rect)
+    let whose = blend(5, variant) | 1
+    if variant == 0 { m.cut_from(mut out, m.slots[s].tile, t, m.slots[s].ground == whose, about, mut inner, mut area, mut rect) } else { m.cut_from(mut out, m.variants[m.moves[t].variant.to_u64() + variant - 1].tile, t, m.slots[s].ground == whose, about, mut inner, mut area, mut rect) }
+    m.mesh.tiles[t] = move out
+    m.slots[s].inner = move inner
+    m.area = move area
+    m.rect = move rect
+    m.slots[s].key = m.want[t]
+    m.slots[s].ground = whose
+}
+
+fn Moment.cut_from(m: Moment, mut out: Tile, from: Tile, t: u64, same_ground: bool, about: [Standing], mut inner: Vec<Draft>, mut area: Vec<u16>, mut rect: Vec<u16>) {
+    out.times = from.times
+    out.vert.clear()
+    out.poly.clear()
+    inner.clear()
+    if !same_ground {
+        out.base = from.base
+        out.col.clear(); out.lo.clear(); out.hi.clear()
+        for x in from.col { out.col.push(x) }
+        for x in from.lo { out.lo.push(x) }
+        for x in from.hi { out.hi.push(x) }
+    }
+    if from.cells.first.is_empty() { return }
+    let (n, cell) = ((m.mesh.how.tile * from.times).to_i32(), m.mesh.how.cell / from.times.to_f32())
+    let (hx, hz) = m.mesh.home(t)
+    let (ox, oz) = (m.mesh.grid.ox + hx.to_f32() * m.mesh.grid.side, m.mesh.grid.oz + hz.to_f32() * m.mesh.grid.side)
+    area.clear()
+    for a in from.cells.area { area.push(a) }
+    for s in about { take_out(from.cells, mut area, coarse(s), m.mesh.how.walker, ox, oz, cell, n) }
+    rect.clear()
+    for _ in 0..area.len() { rect.push(NONE16) }
+    // Rectangles, each as large as it gets from its first voxel in reading order: the wider way or the deeper way first.
+    for z in 0..n { for x in 0..n {
+        for i in from.cells.first[(z * n + x).to_u64()].to_u64()..from.cells.first[(z * n + x).to_u64() + 1].to_u64() {
+            if area[i] == 0 || rect[i] != NONE16 || out.poly.len() >= CUT_PIECES { continue }
+            let (a, b) = (grow(from.cells, area, rect, i, true), grow(from.cells, area, rect, i, false))
+            let (w, d) = if b.0 * b.1 > a.0 * a.1 { b } else { a }
+            let (lo, hi, row) = (FAR, -FAR, i)
+            let corner: [f32; 4] = [0.0; 4]
+            for v in 0..d {
+                let k = row
+                for u in 0..w {
+                    rect[k] = out.poly.len().to_u16()
+                    lo = least(lo, from.cells.y[k])
+                    hi = most(hi, from.cells.y[k])
+                    if u + 1 == w && v + 1 == d { corner[0] = from.cells.y[k] }
+                    if u + 1 == w && v == 0 { corner[1] = from.cells.y[k] }
+                    if u == 0 && v == 0 { corner[2] = from.cells.y[k] }
+                    if u == 0 && v + 1 == d { corner[3] = from.cells.y[k] }
+                    if u + 1 < w { k = from.cells.right[k].to_u64() }
+                }
+                if v + 1 < d { row = from.cells.down[row].to_u64() }
+            }
+            let (x0, z0, x1, z1) = (ox + x.to_f32() * cell, oz + z.to_f32() * cell, ox + (x + w.to_i32()).to_f32() * cell, oz + (z + d.to_i32()).to_f32() * cell)
+            let q = Poly { n: 4, area: (area[i] & 15).to_u8(), door: area[i] >> 4, mid: v3((x0 + x1) * 0.5, (lo + hi) * 0.5, (z0 + z1) * 0.5), lo: v3(x0, lo, z0), hi: v3(x1, hi, z1) }
+            let first = out.vert.len().to_u16()
+            for k in 0..4u64 { q.v[k] = first + k.to_u16() }
+            for k in 0..6u64 { q.beside[k] = NONE16 }
+            out.vert.push(v3(x1, corner[0], z1))
+            out.vert.push(v3(x1, corner[1], z0))
+            out.vert.push(v3(x0, corner[2], z0))
+            out.vert.push(v3(x0, corner[3], z1))
+            out.poly.push(q)
+        }
+    } }
+    // The ways between them: a stretch of voxels side by side whose neighbours are all of one piece.
+    for along_z in [true, false] { for line in 0..n {
+        let open: Option<(u16, u16, f32, i32, f32)> = .None
+        for s in 0..n + 1 {
+            let (x, z) = if along_z { (line, s) } else { (s, line) }
+            let at = (z * n + x).to_u64()
+            let met = 0u32
+            if s < n { for i in from.cells.first[at].to_u64()..from.cells.first[at + 1].to_u64() {
+                let j = if along_z { from.cells.right[i] } else { from.cells.down[i] }
+                if j < 0 || rect[i] == NONE16 || rect[j.to_u64()] == NONE16 || rect[i] == rect[j.to_u64()] { continue }
+                met += 1
+                let (p, q) = (rect[i], rect[j.to_u64()])
+                if open is .Some(o) && o.0 == p && o.1 == q && met == 1 { open = .Some((p, q, o.2, o.3, from.cells.y[i])); continue }
+                // Where storeys lie over each other each voxel is a way of its own.
+                if met == 1 { if open is .Some(o) { between_two(t, o, line, s, along_z, ox, oz, cell, mut inner) }; open = .Some((p, q, from.cells.y[i], s, from.cells.y[i])) } else { between_two(t, (p, q, from.cells.y[i], s, from.cells.y[i]), line, s + 1, along_z, ox, oz, cell, mut inner) }
+            } }
+            if met == 0 { if open is .Some(o) { between_two(t, o, line, s, along_z, ox, oz, cell, mut inner); open = .None } }
+        }
+    } }
+}
+/// The two ways, there and back, between the pieces of `o` over the stretch of a line of voxels from `o.3` to `end`.
+priv fn between_two(t: u64, o: (u16, u16, f32, i32, f32), line: i32, end: i32, along_z: bool, ox: f32, oz: f32, cell: f32, mut inner: Vec<Draft>) {
+    if inner.len() + 2 > CUT_LINKS { return }
+    let (p, q, y0, from, y1) = o
+    let (side, a, b) = ((line + 1).to_f32() * cell, from.to_f32() * cell, end.to_f32() * cell)
+    // `a` is on the right of who walks out.
+    let (r, l) = if along_z { (v3(ox + side, y1, oz + b), v3(ox + side, y0, oz + a)) } else { (v3(ox + a, y0, oz + side), v3(ox + b, y1, oz + side)) }
+    inner.push(Draft { poly: p.to_u64(), l: walk_link(make_ref(t, q.to_u64()), r, l) })
+    inner.push(Draft { poly: q.to_u64(), l: walk_link(make_ref(t, p.to_u64()), l, r) })
+}
+/// How wide and how deep a rectangle of one kind of ground from voxel `i` can be, as wide as it gets first or as deep.
+priv fn grow(c: Cells, area: [u16], rect: [u16], i: u64, wide_first: bool) -> (u32, u32) {
+    let (w, d) = (1u32, 1u32)
+    let k = i
+    while c.free(area, rect, i, c.next(k, wide_first)) { k = c.next(k, wide_first).to_u64(); w += 1 }
+    let row = i
+    loop {
+        let below = c.next(row, !wide_first)
+        if !c.free(area, rect, i, below) { break }
+        let (a, b, whole) = (row, below.to_u64(), true)
+        for _ in 1..w {
+            let (p, q) = (c.next(a, wide_first), c.next(b, wide_first))
+            // Side by side, and each under the one above it.
+            if !c.free(area, rect, i, q) || p < 0 || c.next(p.to_u64(), !wide_first) != q { whole = false; break }
+            a = p.to_u64()
+            b = q.to_u64()
+        }
+        if !whole { break }
+        d += 1
+        row = below.to_u64()
+    }
+    if wide_first { (w, d) } else { (d, w) }
+}
+fn Cells.next(c: Cells, k: u64, x: bool) -> i32 { if x { c.right[k] } else { c.down[k] } }
+/// Whether voxel `k` can go into one rectangle with `i`: the same ground, in none yet, and not a storey off.
+fn Cells.free(c: Cells, area: [u16], rect: [u16], i: u64, k: i32) -> bool { k >= 0 && area[k.to_u64()] == area[i] && rect[k.to_u64()] == NONE16 && size(c.y[k.to_u64()] - c.y[i]) < 1.0 }
+/// Takes away the ground from which a walker would stand in a thing.
+priv fn take_out(c: Cells, mut area: Vec<u16>, s: Standing, k: Walker, ox: f32, oz: f32, cell: f32, n: i32) {
+    let r = s.reach()
+    let (x0, x1) = (((s.at.x - r.x - k.radius - ox) / cell - 0.5).ceil(), ((s.at.x + r.x + k.radius - ox) / cell - 0.5).floor())
+    let (z0, z1) = (((s.at.z - r.z - k.radius - oz) / cell - 0.5).ceil(), ((s.at.z + r.z + k.radius - oz) / cell - 0.5).floor())
+    if x1 < 0.0 || z1 < 0.0 || x0 >= n.to_f32() || z0 >= n.to_f32() { return }
+    let back = phys.Quat { x: -s.turn.x, y: -s.turn.y, z: -s.turn.z, w: s.turn.w }
+    for z in most(z0, 0.0).to_i32()..least(z1 + 1.0, n.to_f32()).to_i32() { for x in most(x0, 0.0).to_i32()..least(x1 + 1.0, n.to_f32()).to_i32() {
+        for i in c.first[(z * n + x).to_u64()].to_u64()..c.first[(z * n + x).to_u64() + 1].to_u64() {
+            let y = c.y[i]
+            if area[i] == 0 || s.at.y - r.y >= y + k.height || s.at.y + r.y <= y + most(s.steps, 0.03) { continue }
+            // Balls one over the other, from the foot, or from what is stepped over, to the head.
+            let (from, to) = (y + least(s.steps + k.radius, k.height - k.radius), y + k.height - k.radius)
+            let turns = ((to - from) / 0.25).ceil().to_u32()
+            for q in 0..turns + 1 {
+                let h = if turns == 0 { from } else { from + (to - from) * q.to_f32() / turns.to_f32() }
+                let p = turned(back, v3(ox + (x.to_f32() + 0.5) * cell - s.at.x, h - s.at.y, oz + (z.to_f32() + 0.5) * cell - s.at.z))
+                let e = v3(most(size(p.x) - s.half.x, 0.0), most(size(p.y) - s.half.y, 0.0), most(size(p.z) - s.half.z, 0.0))
+                if e.length_squared() < k.radius * k.radius { area[i] = 0; break }
+            }
+        }
+    } }
+}
+
+// ---- the ways from tile to tile
+
+fn Moment.is_cut(m: Moment, t: u64) -> bool { m.slot_of[t] != NOWHERE }
+/// Every tile that is cut, or lies beside one, or leaps into one, has its ways out made anew.
+fn Moment.join_anew(mut m: Moment) {
+    let n = m.mesh.tiles.len()
+    // Given back first, so that there is room.
+    for i in 0..m.joints.len() {
+        if m.joints[i].at == NOWHERE { continue }
+        let t = m.joints[i].at.to_u64()
+        if m.joint_key(t) != 0 { continue }
+        std.mem.swap(mut m.mesh.joins[t], mut m.joints[i].join)
+        m.joints[i].at = NOWHERE
+        m.joint_of[t] = NOWHERE
+    }
+    let free: u64 = 0
+    for t in 0..n {
+        let key = m.joint_key(t)
+        if key == 0 { continue }
+        if m.joint_of[t] == NOWHERE {
+            while free < m.joints.len() && m.joints[free].at != NOWHERE { free += 1 }
+            if free == m.joints.len() { break }
+            std.mem.swap(mut m.mesh.joins[t], mut m.joints[free].join)
+            m.joints[free].at = t.to_u32()
+            m.joints[free].key = 0
+            m.joint_of[t] = free.to_u32()
+        }
+        let j = m.joint_of[t].to_u64()
+        if m.joints[j].key != key {
+            m.join_tile_anew(t, j)
+            m.joints[j].key = key
+        }
+    }
+    for t in 0..n { m.mesh.link_base[t + 1] = m.mesh.link_base[t] + m.mesh.joins[t].link.len().to_u32() }
+}
+/// A number for all that the ways out of a tile hang on; 0 if they are the ones that were baked.
+fn Moment.joint_key(m: Moment, t: u64) -> u64 {
+    let key = m.want[t]
+    let any = m.is_cut(t)
+    let (x, z) = m.mesh.home(t)
+    for s in 0..4u64 {
+        let (a, b) = (x + side_x(s), z + side_z(s))
+        if !m.mesh.grid.has(a, b) { continue }
+        let o = m.mesh.slot(a, b)
+        key = blend(key, m.want[o])
+        any = any || m.is_cut(o)
+    }
+    if m.leapers.contains(t.to_u32()) { for l in m.baked_joins(t).link { if l.kind != WALK_LINK { let o = tile_of(l.to); key = blend(key, m.want[o]); any = any || m.is_cut(o) } } }
+    if any { key | 1 } else { 0 }
+}
+/// The ways out of a tile as they were baked, wherever they lie now.
+fn Moment.baked_joins(m: Moment, t: u64) -> view Joins { if m.joint_of[t] == NOWHERE { m.mesh.joins[t] } else { m.joints[m.joint_of[t].to_u64()].join } }
+
+fn Moment.join_tile_anew(mut m: Moment, t: u64, j: u64) {
+    let out = std.mem.replace(mut m.mesh.joins[t], Joins {})
+    let drafts = std.mem.take(mut m.drafts)
+    let count = std.mem.take(mut m.count)
+    m.gather_joins(t, m.joints[j].join, mut out, mut drafts, mut count)
+    m.mesh.joins[t] = move out
+    m.drafts = move drafts
+    m.count = move count
+}
+fn Moment.gather_joins(m: Moment, t: u64, was: Joins, mut out: Joins, mut drafts: Vec<Draft>, mut count: Vec<u32>) {
+    let (cut, pieces, room) = (m.is_cut(t), m.mesh.tiles[t].poly.len(), out.link.cap())
+    drafts.clear()
+    if cut { for d in m.slots[m.slot_of[t].to_u64()].inner { drafts.push(d) } } else {
+        for p in 0..pieces { for k in was.first[p]..was.first[p + 1] { let l = was.link[k.to_u64()]; if l.kind == WALK_LINK && !m.is_cut(tile_of(l.to)) { m.draft(mut drafts, p, l) } } }
+    }
+    let (tx, tz) = m.mesh.home(t)
+    let (x0, z0, eps) = (m.mesh.grid.ox + tx.to_f32() * m.mesh.grid.side, m.mesh.grid.oz + tz.to_f32() * m.mesh.grid.side, m.mesh.how.cell * 0.05)
+    for s in 0..4u64 {
+        let (ax, az) = (tx + side_x(s), tz + side_z(s))
+        if !m.mesh.grid.has(ax, az) { continue }
+        let o = m.mesh.slot(ax, az)
+        if !cut && !m.is_cut(o) { continue }
+        for p in 0..pieces {
+            let q = m.mesh.tiles[t].poly[p]
+            for k in 0..q.n.to_u64() {
+                let (a, b) = m.mesh.side_ends(make_ref(t, p), k)
+                if border_side(a, b, x0, z0, m.mesh.grid.side, eps) == s { m.over_border(t, p, o, a, b, s, mut drafts) }
+            }
+        }
+    }
+    // What leaves the ground: from the piece that lies there now to the one where it lands now, if there are any.
+    if m.leapers.contains(t.to_u32()) { for p in 0..was.first.len() - 1 { for k in was.first[p]..was.first[p + 1] {
+        let l = was.link[k.to_u64()]
+        if l.kind == WALK_LINK { continue }
+        let (a, c) = (m.near_by(mix(l.a, l.b, 0.5)), m.near_by(mix(l.c, l.d, 0.5)))
+        if a.found() && c.found() && tile_of(a.poly) == t { m.draft(mut drafts, poly_of(a.poly), Link { to: c.poly, ..l }) }
+    } } }
+    while drafts.len() > room { let _ = try drafts.pop() }
+    // Put in the order of their pieces, as `sort_out` does.
+    out.first.clear()
+    out.link.clear()
+    out.wall.clear()
+    count.clear()
+    for _ in 0..pieces + 1 { out.first.push(0) }
+    for d in drafts { out.first[d.poly + 1] += 1 }
+    for p in 0..pieces { out.first[p + 1] += out.first[p] }
+    for p in 0..pieces { count.push(out.first[p]) }
+    if drafts.len() > 0 { for _ in 0..drafts.len() { out.link.push(drafts[0].l) } }
+    for d in drafts { out.link[count[d.poly].to_u64()] = d.l; count[d.poly] += 1 }
+    for p in 0..pieces {
+        let q = m.mesh.tiles[t].poly[p]
+        let wall: u8 = 0
+        for k in 0..q.n.to_u64() {
+            if q.beside[k] != NONE16 { continue }
+            let (a, b) = m.mesh.side_ends(make_ref(t, p), k)
+            let met = false
+            for i in out.first[p]..out.first[p + 1] { let l = out.link[i.to_u64()]; if l.kind == WALK_LINK && size(side_of(a, b, l.a)) < 0.01 && size(side_of(a, b, l.b)) < 0.01 { met = true; break } }
+            if !met { wall |= 1u8 << k.to_u8() }
+        }
+        out.wall.push(wall)
+    }
+}
+fn Moment.draft(m: Moment, mut drafts: Vec<Draft>, poly: u64, l: Link) { let _ = m; if drafts.len() < CUT_LINKS { drafts.push(Draft { poly, l }) } }
+fn Moment.near_by(m: Moment, p: phys.Vec3) -> Spot {
+    let s = m.mesh.nearest(p, 0.3, Filter {})
+    if s.found() && size(s.pos.y - p.y) < 0.3 { s } else { Spot {} }
+}
+/// The ways from side `a..b` of piece `p` over the border `s` into tile `o`. As in `join_tile`.
+fn Moment.over_border(m: Moment, t: u64, p: u64, o: u64, a: phys.Vec3, b: phys.Vec3, s: u64, mut drafts: Vec<Draft>) {
+    let g = m.mesh.grid
+    let (ox, oz) = m.mesh.home(o)
+    let (x0, z0, eps) = (g.ox + ox.to_f32() * g.side, g.oz + oz.to_f32() * g.side, m.mesh.how.cell * 0.05)
+    let (u, v) = if s % 2 == 0 { (a.z, b.z) } else { (a.x, b.x) }
+    for i in 0..m.mesh.tiles[o].poly.len() {
+        let q = m.mesh.tiles[o].poly[i]
+        // Far along the border: nothing to ask.
+        if (if s % 2 == 0 { q.lo.z } else { q.lo.x }) > most(u, v) || (if s % 2 == 0 { q.hi.z } else { q.hi.x }) < least(u, v) { continue }
+        for k in 0..q.n.to_u64() {
+            let (c, d) = m.mesh.side_ends(make_ref(o, i), k)
+            if border_side(c, d, x0, z0, g.side, eps) != (s + 2) % 4 { continue }
+            let (eu, ev) = if s % 2 == 0 { (c.z, d.z) } else { (c.x, d.x) }
+            let (lo, hi) = (most(least(eu, ev), least(u, v)), least(most(eu, ev), most(u, v)))
+            if hi - lo < m.mesh.how.cell * 0.5 { continue }
+            let (f, h) = ((lo - u) / (v - u), (hi - u) / (v - u))
+            let (r, l) = (mix(a, b, least(f, h)), mix(a, b, most(f, h)))
+            let mid = mix(r, l, 0.5)
+            let other = mix(c, d, ((lo + hi) * 0.5 - eu) / (ev - eu))
+            let (hx, hz) = (side_x(s).to_f32() * m.mesh.how.cell * 0.5, side_z(s).to_f32() * m.mesh.how.cell * 0.5)
+            let (y0, y1) = (m.mesh.top(mid.x - hx, mid.z - hz, mid.y), m.mesh.top(mid.x + hx, mid.z + hz, other.y))
+            if size(y0 - y1) > m.mesh.how.walker.step + 0.02 { continue }
+            m.draft(mut drafts, p, walk_link(make_ref(o, i), r, l))
+        }
+    }
+}
+
+// ---- what hangs together
+
+fn Moment.count_pieces(mut m: Moment) {
+    for t in 0..m.mesh.tiles.len() { m.base[t + 1] = m.base[t] + m.mesh.tiles[t].poly.len().to_u32() }
+    m.whole_is = false
+}
+/// Numbers the parts of the ground that hang together on foot, for one who may walk as `f` says. The same question again costs nothing.
+pub fn Moment.know(mut m: Moment, f: Filter) {
+    let of = Asked { mark: m.mark, doors: f.doors, allow: f.allow }
+    if m.whole_is && m.whole_for == of { return }
+    m.whole_is = true
+    m.whole_for = of
+    m.whole.clear()
+    let n = m.base[m.mesh.tiles.len()]
+    for _ in 0..n { m.whole.push(0) }
+    let part: u32 = 0
+    for t in 0..m.mesh.tiles.len() { for p in 0..m.mesh.tiles[t].poly.len() {
+        let i = m.base[t].to_u64() + p
+        if m.whole[i] != 0 || shut_to(m.mesh.tiles[t].poly[p], f) { continue }
+        part += 1
+        m.whole[i] = part
+        m.stack.clear()
+        m.stack.push(make_ref(t, p))
+        while m.stack.len() > 0 {
+            let r = m.stack[m.stack.len() - 1]
+            let _ = try m.stack.pop()
+            let (u, q) = (tile_of(r), poly_of(r))
+            for k in m.mesh.joins[u].first[q]..m.mesh.joins[u].first[q + 1] {
+                let l = m.mesh.joins[u].link[k.to_u64()]
+                let e = m.base[tile_of(l.to)].to_u64() + poly_of(l.to)
+                if l.kind != WALK_LINK || m.whole[e] != 0 || shut_to(m.mesh.tiles[tile_of(l.to)].poly[poly_of(l.to)], f) { continue }
+                m.whole[e] = part
+                m.stack.push(l.to)
+            }
+        }
+    } }
+}
+priv fn shut_to(p: Poly, f: Filter) -> bool { (f.allow >> p.area.to_u32()) & 1 == 0 || !f.doors.is_open(p.door) }
+/// Which part a place on the mesh belongs to, after `know`. 0: none, as in a doorway that is shut.
+pub fn Moment.part(m: Moment, s: Spot) -> u32 { if m.mesh.holds(s) && m.whole_is { m.whole[m.base[tile_of(s.poly)].to_u64() + poly_of(s.poly)] } else { 0 } }
+/// The ground nearest to a place in one part, after `know`.
+pub fn Moment.nearest_in(m: Moment, p: phys.Vec3, reach: f32, f: Filter, part: u32) -> Spot { m.mesh.nearest_of(p, reach, f) { r => m.whole[m.base[tile_of(r)].to_u64() + poly_of(r)] == part } }

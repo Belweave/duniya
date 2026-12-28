@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Somebody else in a new game, played: the worked example in pkg/kit/tools/yard, and every piece of code of a new folder's MORE.md. No window, no sound.
+"""Somebody else in a new game, played: the worked example in pkg/kit/tools/yard, and every piece of code of a new folder's MORE.md and FEEL.md. No window, no sound.
 
-  life.py [--keep DIR] [--only yard|pages|pad]
+  life.py [--keep DIR] [--only yard|pages|pad|feel]
     --keep DIR   the games, answers and pictures stay there (else in a scratch folder that is removed when all held)
-    --only       one of the three parts
+    --only       one of the four parts
 
-The program is DUNIYA_BIN, or bin/duniya of this checkout. The three parts need nothing of each other and run side by side. The last line is GREEN or RED.
+The program is DUNIYA_BIN, or bin/duniya of this checkout. The four parts need nothing of each other and run side by side. The last line is GREEN or RED.
 Exit: 0 all held, 1 not, 2 it could not be begun."""
 import json, math, os, random, re, shlex, shutil, struct, subprocess, sys, tempfile, threading, wave
 from pathlib import Path
@@ -71,8 +71,14 @@ def sounds(folder):
     (folder / "CREDITS.txt").write_text("Made by rule in pkg/kit/tools/life.py: nobody recorded them.\n")
 
 
-def yard(g):
+def of_the_yard(g):
+    """The worked example's own files in place of the new game's."""
+    for f in (g.at / "game/src").glob("*.blood"): f.unlink()
     for f in (YARD / "game/src").glob("*.blood"): shutil.copy2(f, g.at / "game/src" / f.name)
+
+
+def yard(g):
+    of_the_yard(g)
     # A sound that is not there is refused by its name, and nothing is begun.
     g.do("load", want="game_refused")
     sounds(g.at / "sounds")
@@ -194,7 +200,7 @@ def piece(g):
     """Every piece of MORE.md, put in in its order as the page says, each taken by a swap and seen to do what it says."""
     page = (g.at / "MORE.md").read_text()
     code = re.findall(r"^```blood\n(.*?)^```", page, re.M | re.S)
-    if not g.hold("the page has its eighteen pieces of code", len(code) == 18, len(code)): return
+    if not g.hold("the page has its twenty-eight pieces of code", len(code) == 28, len(code)): return
     behind = lambda mark: lambda new: lambda old: old.replace(mark, mark + new, 1)
     before = lambda mark: lambda new: lambda old: old.replace(mark, new + mark, 1)
     instead = lambda line: lambda new: lambda old: re.sub(line, lambda _: new, old, count=1, flags=re.M)
@@ -224,7 +230,7 @@ def piece(g):
     g.hold("with the gate open the trough fills, and the tub floats up in it", high > low + 0.35, (low, high))
     # ---- a scene, and sounds
     sounds(g.at / "sounds")
-    put((10, "game", above), (11, "game", state), (12, "game", instead(r"^    kit\.walk\(mut g\.me, PACE\)\n")), (13, "door", instead(r"^    fn fresh\(.*\n")), (14, "door", table), (15, "level", level), (16, "game", end_of("after")))
+    put((10, "game", above), (11, "game", state), (12, "feel", instead(r"^    kit\.steps\(steps, PACE\)\n")), (13, "door", instead(r"^    fn fresh\(.*\n")), (14, "door", table), (15, "level", level), (16, "game", end_of("after")))
     g.edit("game.blood", lambda t: t.replace("sees: 0.5, hears: 0.0", "sees: 9.0")); g.taken("restarted")
     s = g.do("step 60"); g.hold("the scene is on, and says its line", s["player"]["line"] == "They lock up at ten.", s["player"])
     g.do("step 330"); s = g.do("step 90 --walk forward"); g.hold("then the player walks", any(m["name"].endswith("/player") for m in s["moved"]), s["moved"])
@@ -232,7 +238,7 @@ def piece(g):
     # ---- the questions of the page's table, as a game would ask them
     asks = """    let from = kit.player()
     let _ = kit.between(LEVEL, from, kit.at(0.0, 1.0, 20.0))
-    let _ = kit.is_seen(from, kit.ahead(), 60.0, 12.0, kit.at(0.0, 1.0, 0.0)) || kit.torch_on(g.me) || kit.torch_shines_on(g.me, LEVEL, "gate") || kit.torch_shines_at(g.me, from)
+    let _ = kit.is_seen(from, kit.ahead(), 60.0, 12.0, kit.at(0.0, 1.0, 0.0)) || kit.torch_on(g.me) || kit.TORCH.shines_on(LEVEL, "gate") || kit.TORCH.shines_at(from)
     let _ = kit.lamp_shines_at(LEVEL, LIGHT, g.say, "lantern", from) || kit.stepped_in_water(LEVEL, "player") is .In
     if kit.depth_of(LEVEL, "player") > 9.0 || kit.stands_on(LEVEL, "player") == "gate" || kit.piece_now(LEVEL, "gate").y > 90.0 || kit.person_now(LEVEL, "guard").y > 90.0 { g.out = !g.out }
     g.folk.noise(kit.at(4.0, 0.0, 4.0), 0.1)
@@ -249,10 +255,42 @@ def piece(g):
     then = g.do("look")
     g.hold("the player is dressed anew where they stood, and is another in the picture", first["hash"] != then["hash"] and (then.get("lit") or {}).get("player", "seen") in ("seen", "partly-hidden") and math.dist([was[k] for k in "xz"], [g.do("show player")["position"][k] for k in "xz"]) < 0.3, then.get("lit"))
 
+    # ---- a lift, and one who is sent where there is no way
+    put((18, "level", pieces), (19, "game", state), (20, "game", end_of("happens")), (21, "game", instead(r"^    if g\.folk\.goes\(.*\n"))); g.taken("restarted")
+    did, high = [], 0.0
+    for _ in range(60):
+        s = g.do("step 40"); p = who(s, "porter"); did.append(p.get("way", "")); high = max(high, p["at"]["y"])
+        if high > 2.3 and p["at"]["y"] < 0.3: break
+    g.hold("the porter waits for the lift, rides it up, and comes down with it", high > 2.3 and p["at"]["y"] < 0.3 and any("waits for `lift`" in d for d in did), (high, p, did[:12]))
+    # A lift that never comes down to him: he stands beside it and says so.
+    g.edit("game.blood", lambda t: t.replace("{ !g.out } else { kit.person_now(LEVEL, \"porter\").y > 2.0 }", "{ true } else { true }")); g.taken("kept")
+    for _ in range(40):
+        p = who(g.do("step 40"), "porter")
+        if "waits for `lift`" in p.get("way", "") and p["at"]["y"] < 0.3: break
+    g.hold("where it does not come he waits, and it is said for what", "waits for `lift`" in p.get("way", ""), p)
+    # ---- a mind of one's own
+    put((22, "level", behind("        people: [\n")), (23, "game", above), (24, "game", state), (25, "game", end_of("after"))); g.taken("restarted")
+    did = []
+    for k in range(24):
+        if k == 12: g.edit("game.blood", lambda t: t.replace("    g.cat.lives(", "    if api.World.tick() % 300 == 0 { g.folk.noise(kit.player(), 14.0) }\n    g.cat.lives(", 1)); g.taken("kept")
+        did.append(who(g.do("step 60"), "cat")["does"])
+    g.hold("the cat comes near to who stands still, and flees when something bangs", any("comes near" in d for d in did) and any("flees" in d for d in did[12:]), did)
+    # ---- the hunter out of `minds`, his world held against that of the kit's own
+    ends = []
+    for copied in (False, True):
+        if copied:
+            shutil.copy2(g.at / "minds/hunter.blood", g.at / "game/src/hunter.blood")
+            put((26, "game", state), (27, "game", instead(r"^    let guard = g\.folk\.hunts\(.*\n")))
+            g.edit("game.blood", lambda t: t.replace("const GUARD: kit.Hunter = kit.Hunter {", "const GUARD: Hunter = Hunter {"))
+        g.do("load --replace")
+        for _ in range(8): s = g.do("step 60 --to -3.0,2.0")
+        ends.append([(p["name"], p["at"], p["does"].split(",")[0]) for p in s["people"]] + [s["player"]["at"]])
+    g.hold("the hunter that was copied does what he did", ends[0] == ends[1], ends)
+
 
 def pad(g):
     """The window's own loop with no window, by a pad script: the scene watched, and skipped; then a walk in. The same world, and its tape plays again."""
-    for f in (YARD / "game/src").glob("*.blood"): shutil.copy2(f, g.at / "game/src" / f.name)
+    of_the_yard(g)
     sounds(g.at / "sounds")
     ends = []
     for name, script in (("watched", "480\n60 left=0,1\n20\n"), ("skipped", "40\n4 east\n436\n60 left=0,1\n20\n")):
@@ -263,6 +301,49 @@ def pad(g):
         g.hold(f"{name} by the pad, its tape plays again to its hash", s.get("same_as_saved") is True and s["ticks"] >= 560, s)
         ends.append(g.do(f"rewind --to 470 --session {name}").get("hash"))
     g.hold("who skipped is in the world of who watched", ends[0] == ends[1] and ends[0], ends)
+
+
+def feel(g):
+    """Every feel of FEEL.md in the same yard, one after another, each begun anew: the same hand on the stick, and another thing each time."""
+    code = re.findall(r"^```blood\n(.*?)^```", (g.at / "FEEL.md").read_text(), re.M | re.S)
+    if not g.hold("the page has its twelve pieces of code", len(code) == 12, len(code)): return
+    born = (g.at / "game/src/feel.blood").read_text()
+    def feels(name, *of):
+        text = born
+        for n in of:
+            for fn in ("view", "moves"):
+                if f"fn {fn}(" in code[n]: text = re.sub(r"(^///[^\n]*\n)*^fn " + fn + r"\(.*?(\}\n(?=\n|\Z))", lambda _: code[n], text, count=1, flags=re.M | re.S)
+        (g.at / "game/src/feel.blood").write_text(text); g.hold(f"{name}: is written otherwise", (text != born) == bool(of)); g.do("load --replace")
+        look = g.do("look"); a = g.do("step 1")["player"]["at"]; b = g.do("step 60 --walk right")["player"]["at"]; g.do("load --replace"); g.do("step 1"); c = g.do("step 60 --walk forward")["player"]["at"]
+        return look, (b["x"] - a["x"], b["z"] - a["z"]), (c["x"] - a["x"], c["z"] - a["z"])
+    drawn = lambda l: ((l.get("lit") or {}).get("player") or "seen")
+    g.do("load")
+    l, right, ahead = feels("as it is born")
+    g.hold("over the shoulder: seen, and right is a step to the side", drawn(l) != "not-there" and right[0] < -1.0 and abs(right[1]) < 0.4 and ahead[1] > 1.0, (drawn(l), right, ahead))
+    l, right, ahead = feels("through their eyes", 0)
+    g.hold("through their eyes: nobody is on the picture, and they go as they look", (drawn(l) not in ("seen", "partly-hidden") or not l.get("lit")) and right[0] < -1.0, (drawn(l), right))
+    l, right, ahead = feels("from above", 1, 2)
+    g.hold("from above: up on the stick is up in the picture", ahead[1] > 1.0 and right[0] < -1.0 and drawn(l) != "not-there", (drawn(l), right, ahead))
+    l, right, ahead = feels("cameras on walls", 3, 4)
+    g.hold("a camera on the wall: ahead is away from it, aslant over the yard", ahead[0] < -0.5 and ahead[1] > 0.3, (right, ahead))
+    l, right, ahead = feels("driven", 5, 6)
+    g.hold("driven: the stick to the side goes nowhere", math.hypot(*right) < 0.1 and ahead[1] > 0.6, (right, ahead))
+    g.edit("game.blood", lambda t: t.replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n    breath: f32 = 0.0,\n    footing: kit.Footing = kit.Footing {},\n"))
+    l, right, ahead = feels("a body of its own", 7)
+    g.do("load --replace"); g.do("step 1"); a = g.do("step 1")["player"]["at"]; b = g.do("step 60 --walk forward --jump")["player"]["at"]
+    g.hold("a body of its own: the stick alone goes nowhere, a press throws it", math.hypot(*ahead) < 0.05 and b["z"] - a["z"] > 1.5, (ahead, a, b))
+    # ---- nobody: a marble in the same yard, and then it is as it was
+    files = {f: (g.at / "game/src" / f).read_text() for f in ("level.blood", "game.blood")}
+    g.edit("level.blood", lambda t: t.replace("    let all: Vec<kit.Piece> = [\n", "    let all: Vec<kit.Piece> = [\n" + code[8], 1))
+    g.edit("game.blood", lambda t: re.sub(r"^fn after\(.*\n", 'fn after(mut _g: State) needs { api.World } { let _ = kit.becomes(LEVEL, "marble") }\n', t, flags=re.M))
+    l, right, ahead = feels("nobody at all", 9, 10)
+    g.hold("a marble: it is what is steered, nobody is drawn, and it rolls on when it is let go", drawn(l) == "not-drawn" and right[0] < -1.0 and ahead[1] > 1.0, (drawn(l), right, ahead))
+    a = g.do("show marble"); g.do("step 60"); b = g.do("show marble"); at = g.do("show player")["position"]
+    g.hold("the player is where the marble is", b["position"]["z"] - a["position"]["z"] > 0.3 and max(abs(at[k] - b["position"][k]) for k in "xyz") < 0.02, (a["position"], b["position"], at))
+    for f, t in files.items(): (g.at / "game/src" / f).write_text(t)
+    # ---- edges: the yard as it came is closed; with a wall gone it is not; and with the footing nobody is lost
+    (g.at / "game/src/feel.blood").write_text(born); g.edit("game.blood", lambda t: re.sub(r"^fn after\(.*\n", lambda _: "fn after(mut g: State) needs { api.World } {\n" + code[11] + "}\n", t, flags=re.M)); g.do("load --replace")
+    r = g.do("roam --places 900"); g.hold("the yard is closed all round", r.get("falls") == [] and r.get("traps") == [] and r.get("stuck") == [] and r.get("reached", 0) > 100, r)
 
 
 def half(base, name, f):
@@ -279,7 +360,7 @@ def main(a):
     base = Path(a[a.index("--keep") + 1]).resolve() if "--keep" in a else Path(tempfile.mkdtemp(prefix="duniya-life-", dir=os.environ.get("XDG_CACHE_HOME") or None)).resolve()
     base.mkdir(parents=True, exist_ok=True)
     only = a[a.index("--only") + 1] if "--only" in a else ""
-    todo = [(n, f) for n, f in (("yard", yard), ("pages", piece), ("pad", pad)) if not only or n == only]
+    todo = [(n, f) for n, f in (("yard", yard), ("pages", piece), ("pad", pad), ("feel", feel)) if not only or n == only]
     for n, _ in todo:
         if (base / n).exists(): shutil.rmtree(base / n)
     runs = [threading.Thread(target=half, args=(base, n, f)) for n, f in todo]

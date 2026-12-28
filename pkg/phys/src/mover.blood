@@ -86,6 +86,11 @@ priv const ON_PLANE: f32 = 0.002
 priv const WALL_NORMAL_Y: f32 = 0.05
 /// Of a step that is blocked: how much farther it has to get by stepping up, in metres.
 priv const STEP_GAIN: f32 = 0.001
+/// How far ahead a step is looked for by one that goes less than that in a tick: who has just come to a stop before a step touches it with their side, and the ball that
+/// looks for the ground, which is thinner, does not meet its edge before they are this far over it.
+priv const STEP_REACH: f32 = 2.0 * PROBE_THINNER
+/// One that wants to go less than this in a tick stands, and one that was held back by less was not held, in metres.
+priv const STANDS: f32 = 0.0001
 /// How many times a move asks what it touches and tries again.
 priv const MOVE_ROUNDS: u64 = 5
 /// bbox3d's `solve_planes` gives up after this many turns: it does when planes face one another.
@@ -95,6 +100,12 @@ priv const SOLVER_TURNS: u32 = 20
 priv const HELD_SLACK: f32 = 2.0 * bbox3d.LINEAR_SLOP + 0.0001
 /// Of how far a loose body that gave way is inside the mover, the part it is backed out by in one move.
 priv const BACK_OUT: f32 = 0.2
+
+/// How far a mover tries to fall that may be caught between what it touches, and is, if it gets no further than this part of it: that is what `solve_planes` leaves.
+priv const TRIES_TO_FALL: f32 = 0.05
+priv const CAUGHT: f32 = 0.12
+/// One that fell further than this in a tick is falling, and is not asked: a first tick of a fall is longer.
+priv const FALLS: f32 = 0.002
 
 priv const UP: bbox3d.Vec3 = bbox3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
 
@@ -247,6 +258,22 @@ priv fn footing(w: World, m: Mover, from: bbox3d.Pos, raise: f32, reach: f32, hi
     .Some(Footing { body: body, normal: surface, y: y })
 }
 
+/// Between two edges, or in a gutter of two steep faces, no single thing is ground, and yet nobody falls there. Such a mover stands: on what faces up most of
+/// what it touches, or it would hang there in the air for good, and could neither walk nor jump. Asked where there is no other footing; it tries to fall, and sees.
+priv fn wedged(w: World, m: Mover, mut planes: Vec<bbox3d.CollisionPlane>, mut touches: Vec<Touch>, gait: Gait) -> Option<Footing> fails { bbox3d.WorldError } {
+    let falls = m
+    falls.on_ground = false
+    let here = at(m.pos)
+    let down = bbox3d.Vec3.new(0.0, -TRIES_TO_FALL, 0.0)
+    let slid = slide(w, falls, mut planes, mut touches, here, down, down, gait)?
+    if slid.to.sub(here).length() > CAUGHT * TRIES_TO_FALL { return .None }
+    let best: Option<u64> = .None
+    let most = WALL_NORMAL_Y
+    for i in 0..touches.len() { if planes[i].push > 0.0 && touches[i].normal.y > most { most = touches[i].normal.y; best = .Some(i) } }
+    let .Some(i) = best else { return .None }
+    .Some(Footing { body: w.inner.shape_body(touches[i].shape)?, normal: UP, y: m.pos.y })
+}
+
 // ---- the move
 
 /// Where a slide ended and what is left of the velocity.
@@ -374,11 +401,20 @@ priv fn travelled(mut m: Mover, mut w: World, mut planes: Vec<bbox3d.CollisionPl
     if was_on_ground {
         let wish = level_length(along)
         let stepped = false
-        if wish > STEP_GAIN {
+        if wish > STANDS {
             let gone = slid.to.sub(from)
             let got = (gone.x * along.x + gone.z * along.z) / wish
-            if got < wish - STEP_GAIN && step_up(w, m, mut planes, mut touches, from, bbox3d.Vec3.new(along.x, 0.0, along.z), got, gait)? is .Some(up) {
-                to = up
+            let up: Option<bbox3d.Pos> = .None
+            if got < wish - STEP_GAIN { up = step_up(w, m, mut planes, mut touches, from, bbox3d.Vec3.new(along.x, 0.0, along.z), got, gait)? }
+            // Who is slow looks farther, straight into what held them. That is for a step only: it is no way to go faster along a wall.
+            let held = bbox3d.Vec3.new(along.x - gone.x, 0.0, along.z - gone.z)
+            // Who goes down is pushed on by the step behind them, and that is not held.
+            if up is .None && wish < STEP_REACH && level_length(held) > STANDS && held.x * along.x + held.z * along.z > 0.0 {
+                up = step_up(w, m, mut planes, mut touches, from, held.scale(STEP_REACH / level_length(held)), 0.0, gait)?
+                if up is .Some(p) && p.y < from.y + STEP_REACH { up = .None }
+            }
+            if up is .Some(p) {
+                to = p
                 stepped = true
             }
         }
@@ -392,7 +428,7 @@ priv fn travelled(mut m: Mover, mut w: World, mut planes: Vec<bbox3d.CollisionPl
         m.vel = from_v3(slowed_on_steep(planes, slid.vel, vel, dt, gait))
     }
     m.pos = from_at(to)
-    settle(mut m, w, from, vel, ground_vel, mut out, gait)?
+    settle(mut m, w, mut planes, mut touches, from, vel, ground_vel, mut out, gait)?
     out
 }
 
@@ -409,16 +445,21 @@ priv fn slowed_on_steep(planes: [bbox3d.CollisionPlane], left: bbox3d.Vec3, want
 }
 
 /// Puts the mover onto the ground there is for it, or into the air.
-priv fn settle(mut m: Mover, w: World, from: bbox3d.Pos, vel: bbox3d.Vec3, ground_vel: bbox3d.Vec3, mut out: Travelled, gait: Gait) fails { bbox3d.WorldError } {
+priv fn settle(mut m: Mover, w: World, mut planes: Vec<bbox3d.CollisionPlane>, mut touches: Vec<Touch>, from: bbox3d.Pos, vel: bbox3d.Vec3, ground_vel: bbox3d.Vec3, mut out: Travelled, gait: Gait) fails { bbox3d.WorldError } {
     let was_on_ground = m.on_ground
     let raise = if was_on_ground { bbox3d.min_f32(gait.step_up, 2.0 * m.half_height) } else { 0.5 * m.radius }
     let feet = m.pos.y - m.half_height - m.radius
     let found = footing(w, m, at(m.pos), raise, if was_on_ground { gait.step_down } else { LAND_REACH }, feet + gait.step_up + STEP_GAIN, gait)?
+    // Whoever falls as they should is not caught, and is not asked.
+    let rests = !was_on_ground && vel.y < 0.0 && at(m.pos).sub(from).length() < FALLS
+    let near = if found is .Some(f) { was_on_ground || f.y - m.pos.y <= LAND_REACH } else { false }
+    if !near && (was_on_ground || rests) { found = wedged(w, m, mut planes, mut touches, gait)? }
     let held = false
     if found is .Some(foot) {
         let id = body_of(foot.body)
         let velocity = w.inner.world_point_velocity(foot.body, bbox3d.Pos.new(m.pos.x, feet, m.pos.z))?
-        held = was_on_ground || (foot.y - m.pos.y <= LAND_REACH && vel.y - velocity.y <= LAND_MAX_RISE)
+        // A crate that gives under them goes down a little faster than they fall, in every tick: whoever rests on it has landed all the same.
+        held = was_on_ground || (foot.y - m.pos.y <= LAND_REACH && (rests || vel.y - velocity.y <= LAND_MAX_RISE))
         if held {
             let rise = foot.y - m.pos.y
             if rise > 0.0 {

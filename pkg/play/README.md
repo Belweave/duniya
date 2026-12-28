@@ -97,12 +97,14 @@ and a whole call from the game 67 ns on the M3.
 
 ## Those who walk by themselves
 
-`minds.blood` serves `api.World.think` and its kin. The stage holds a mesh of the level's ground (`Setup.ground`, baked in `start_on`: 11 to 16 ms with the rest of the start, for a yard of 20 by 20 m on a
-quiet Apple M4), the doors in it, and room to think in; it holds nothing that a tick leaves behind. What somebody remembers is lent by the game, eight pages of fourteen words, thought with, and taken back.
+`minds.blood` serves `api.World.go`, `lend`, `page` and `footing`: the legs of everybody in a level but the player. What they see, hear and want is the game's own code ([`kit`](../kit/README.md)). The stage holds
+a mesh of the level's ground (`Setup.ground`, baked in `start_on`: with the rest of the start 31 ms for a yard of 20 by 20 m on a busy Apple M4), the doors in it, and room to go in; it holds nothing that a tick
+leaves behind. What somebody remembers of their way is lent by the game, six pages of fourteen words, gone with, and taken back.
 
-- **A door is shut while its leaf stands in the doorway**: that is asked of the leaf's body, not of the game. When a door changes, whoever has a way asks for it anew.
-- What was said to be heard (`noise`) or hunted (`prey`) in one call of a tick is over at the next, so nothing of it is state.
-- A memory of another form (`mind.HUNTER_FORM`) is one who begins anew where they stand.
+- **What there is, is looked at once in each call of a tick**: where every crate, gate and lift stands, what the game has made, and who is there. The mesh is told (`nav.Moment.is`), and cuts anew what changed.
+- **A door is shut while its leaf stands in the doorway**: that is asked of the leaf's body, not of the game. An open leaf stands somewhere too, and is gone round.
+- **What moves is ground where it rests** (`Ground.carriers`), when it is there to 5 cm and 2 degrees; what floats to 20 cm and 8.
+- A memory of another form (`mind.LEGS_FORM`) is one who begins anew where they stand.
 - A rehearsal has the same ground: `rehearse_on`.
 
 ## Names

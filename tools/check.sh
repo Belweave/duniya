@@ -116,6 +116,8 @@ tests() {
         echo "testing:" $what
     fi
     out=$(blood test $what 2>&1); code=$?
+    # What failed, with its reason: a machine that is thrown away afterwards leaves nothing else.
+    echo "$out" | grep -A6 -E "^ +fail cases|^refused " | cut -c1-600 | head -60
     echo "$out" | tail -5
     line=$(echo "$out" | grep -E 'executed=[0-9]+ ' | tail -1)
     [ -n "$line" ] || { echo "no count line from blood test"; return 1; }

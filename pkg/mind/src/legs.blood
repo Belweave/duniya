@@ -1,0 +1,416 @@
+/// Going somewhere, for as long as it takes: the way, what stands in it, who comes the other way, and what moves and has to be waited for. `Legs` is all that
+/// one who goes remembers of it. It knows no world: the ground is a `nav.Moment` that somebody has told what there is.
+namespace mind
+
+/// How it stands with a way.
+@derive(Copy, Eq, Show)
+pub enum Trip {
+    /// They are there.
+    There,
+    /// They are on their way.
+    Goes,
+    /// They stand, or ride, until something comes: a lift, or somebody who is in the way.
+    Waits,
+    /// There is no way now. It is said at once, and again otherwise as soon as there is one.
+    NoWay,
+}
+
+@derive(Copy, Eq, Show) priv enum RunUp { None, Back, Runs }
+
+/// What one who goes remembers from tick to tick.
+@derive(Copy, Eq, Show)
+pub struct Legs {
+    pub trip: Trip = Trip.Goes
+    /// Metres that are left.
+    pub left: f32 = 0.0
+    /// The mover that is waited for or ridden, counted from 1; 0 for none.
+    pub waits_for: u8 = 0
+    pub way: nav.Way = nav.Way {}
+    next: nav.Next = nav.Next.Nowhere
+    /// What was asked and when, and what the ground was then.
+    goal: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    asked: u64 = 0
+    ground: u64 = 0
+    lost: bool = false
+    /// Where they last got on, and when; how often they did not since they last came half a metre on, and where that was.
+    held_at: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    held: u64 = 0
+    tries: u32 = 0
+    tried_at: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// They stand until then, for nothing helped.
+    rests: u64 = 0
+    /// They step back until then, that way, to come at it anew: what held them is often passed from half a metre farther back.
+    backs: u64 = 0
+    back: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Where they did not get on, until when that is remembered.
+    shun: [phys.Vec3; 3] = [phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 3]
+    shun_until: [u64; 3] = [0; 3]
+    /// Where they came from, a metre and a quarter apart, the newest first.
+    trail: [phys.Vec3; 8] = [phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 8]
+    steps: u32 = 0
+    /// Whom they let by, counted from 1; where they stand for it; since when; and whether that one was near since.
+    gives_to: u32 = 0
+    aside: phys.Vec3 = phys.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    gave: u64 = 0
+    met: bool = false
+    /// Since when somebody stands in the way.
+    blocked: u64 = 0
+    /// Of a jump: on the way to where the run begins, or running.
+    run_up: RunUp = RunUp.None
+    /// How fast they go for it, in metres a second, until they have landed; 0: as fast as they were told to.
+    pub runs: f32 = 0.0
+}
+
+/// What one who goes is told of the ground, beside the mesh: the same for all who go in one tick.
+pub struct Trail {
+    pub ground: nav.Moment
+    pub search: nav.Search
+    /// Where each mover rests now, from 1; 0 on its way.
+    pub at: Vec<u8> = []
+}
+/// Who goes, where to, and how.
+@derive(Copy)
+pub struct Errand {
+    pub me: nav.Me
+    /// Its own number. Of two who cannot pass, the one with the higher number gives way.
+    pub who: u32 = 0
+    /// The mover it stands on, counted from 1; 0 for none.
+    pub on: u8 = 0
+    pub goal: phys.Vec3
+    /// How far from the goal they may end and be there.
+    pub near: f32 = 0.5
+    /// Where there is no way they go as near as they get. If not, they stay where they are.
+    pub nearest: bool = true
+    pub filter: nav.Filter = nav.Filter { links: false }
+    pub tick: u64
+    /// How fast it leaves the ground when it jumps, and how it falls.
+    pub jump: f32 = 4.2
+    pub gravity: f32 = 10.0
+}
+
+/// Not more than one question for a way in so many ticks; and where the ground changed and the way still holds, one in so many.
+priv const ASK_EVERY: u64 = 6
+priv const ASK_IDLY: u64 = 45
+/// So many ticks on the spot and something is in the way: a third of a second.
+priv const ON_THE_SPOT: u64 = 18
+/// How long a place is remembered where they did not get on, and how long they stand when nothing helps, in ticks.
+priv const REMEMBERS: u64 = 600
+priv const GIVES_UP_FOR: u64 = 120
+priv const STEPS_BACK: u64 = 16
+/// How near somebody has to come to be somebody who comes the other way; and from how far one who is to give way sees that they come, where it is narrow.
+priv const MEETS: f32 = 1.9
+priv const SEES_COMING: f32 = 5.0
+
+/// One tick of going. What comes out is for a walker, as a stick is.
+pub fn Legs.go(mut l: Legs, mut t: Trail, e: Errand, others: [nav.Near]) -> nav.Wish {
+    let me = e.me
+    let f = e.filter
+    f.shuns = 0
+    for i in 0..3u64 { if l.shun_until[i] > e.tick { f.shun[f.shuns.to_u64()] = l.shun[i]; f.shuns += 1 } }
+    // In the air it holds on to where it lands.
+    if !me.on_ground && (l.asked == 0 || far(e.goal, l.goal) > 0.25) { l.trip = .Goes; l.left = far(e.goal, me.pos) }
+    if !me.on_ground { return if l.way.count > 0 && l.next is .Walk { t.ground.mesh.steer(mut l.way, me, others, f) } else { nav.Wish {} } }
+    if l.steps == 0 || flat(me.pos, l.trail[0]) > 1.25 {
+        for i in 1..8u64 { l.trail[8 - i] = l.trail[7 - i] }
+        l.trail[0] = me.pos
+        l.steps = std.num.min(l.steps + 1, 8)
+    }
+    if l.gives_to != 0 { if l.lets_by(mut t, e, others, f) is .Some(w) { return w } }
+    // Another ground is also another floor under one's feet: who has got onto a lift stays there.
+    let ground = t.ground.mark ^ (f.doors.first() << 1) ^ (e.on.to_u64() << 56)
+    let new = l.asked == 0 || far(e.goal, l.goal) > most(0.25, 0.12 * far(e.goal, me.pos))
+    let changed = ground != l.ground
+    if new { l.tries = 0; l.rests = 0; l.held = e.tick; l.held_at = me.pos; l.tried_at = me.pos; l.blocked = 0 }
+    if l.rests > e.tick && !changed { return nav.Wish {} }
+    if l.rests != 0 && l.rests <= e.tick { l.rests = 0; l.tries = 0; l.lost = true }
+    let since = e.tick - l.asked
+    let ask = new || (l.lost && since >= ASK_EVERY) || (changed && (since >= ASK_IDLY || (since >= ASK_EVERY && (!(l.trip is .Goes) || !t.ground.mesh.still_leads(l.way, me.pos, f)))))
+    if ask { l.asks(mut t, e, f, ground, new || l.lost) }
+    if l.next is .Ride || l.way.count == 0 { l.stays(e); return nav.Wish {} }
+    if l.backs > e.tick {
+        l.held = e.tick
+        // Not off the ground, and not into anybody.
+        let on = t.ground.mesh.nearest(me.pos, 0.3, f)
+        if on.found() && t.ground.mesh.ray(on, me.pos.add(l.back.scale(0.3)), f).t >= 1.0 { return nav.Wish { dir: l.back, push: 0.8 } }
+        l.backs = 0
+    }
+    // Who is there stays there, and does not dance about the very spot.
+    l.runs = 0.0
+    if l.way.at < l.way.count && l.way.turns[l.way.at.to_u64()].kind == nav.JUMP && l.way.at + 1 < l.way.count { if l.takes_a_run(t, e, f) is .Some(w) { return w } } else { l.run_up = .None }
+    if l.trip is .There && flat(me.pos, e.goal) <= e.near + 0.25 { l.stays(e); return nav.Wish {} }
+    let w = t.ground.mesh.steer(mut l.way, me, others, f)
+    if w.lost { l.lost = true }
+    if !(l.next is .Nowhere) { l.left = if l.next is .Walk { length_left(l.way, me.pos) } else { l.left } }
+    if w.there {
+        l.stays(e)
+        match l.next { .Walk => { l.trip = .There; l.left = 0.0 }, .Wait => l.trip = .Waits, _ => {} }
+        return nav.Wish {}
+    }
+    if l.trip is .There { l.trip = .Goes }
+    if l.in_the_way(t, w, e, others, f) is .Some(o) { return l.meets(mut t, e, o, w, others, f) }
+    l.blocked = 0
+    let w = l.gets_on(e, w, others)
+    // Held up by somebody close by, they stand and wait; that is no walking.
+    let close = false
+    if w.push < 0.15 { for o in others { let d = flat(o.pos, me.pos); if o.who != nav.NOBODY && o.who != e.who && d < me.radius + o.radius + 0.6 && size(o.pos.y - me.pos.y) < 1.2 { close = true } } }
+    if l.next is .Walk && (l.trip is .Goes || l.trip is .Waits) && l.rests <= e.tick { l.trip = if close { .Waits } else { .Goes } }
+    w
+}
+
+/// How far back the run for a jump begins, at best and at least, and from how near the edge it is thought of.
+priv const RUNS_UP: [f32; 4] = [2.2, 1.7, 1.3, 1.0]
+priv const THINKS_OF_IT: f32 = 2.6
+/// Of the speed that a jump wants, so much more is run; and with so much of it one jumps.
+priv const TO_SPARE: f32 = 1.12
+priv const ENOUGH: f32 = 0.92
+/// The run and the jump: back in line with where it lands, then straight at it, and off the ground at the edge, if they are fast enough by then. If not, once more. None: not near
+/// enough yet.
+fn Legs.takes_a_run(mut l: Legs, t: Trail, e: Errand, f: nav.Filter) -> Option<nav.Wish> {
+    let (from, to, me) = (l.way.turns[l.way.at.to_u64()].pos, l.way.turns[l.way.at.to_u64() + 1].pos, e.me.pos)
+    let gap = flat(from, to)
+    if flat(me, from) > THINKS_OF_IT || gap < 0.05 { l.run_up = .None; return .None }
+    let d = phys.Vec3.new((to.x - from.x) / gap, 0.0, (to.z - from.z) / gap)
+    let up = to.y - from.y
+    let air = (e.jump + core.maths.sqrt(most(e.jump * e.jump - 2.0 * e.gravity * up, 0.0))) / e.gravity
+    let need = gap / most(air, 0.05)
+    l.runs = most(need * TO_SPARE, e.me.speed)
+    // How far they are before the edge, and how far beside the line.
+    let before = (from.x - me.x) * d.x + (from.z - me.z) * d.z
+    let beside = size((from.x - me.x) * d.z - (from.z - me.z) * d.x)
+    if l.run_up is .None { l.run_up = if beside < 0.2 && before > 1.2 { .Runs } else { .Back } }
+    if l.run_up is .Back {
+        let on = t.ground.mesh.under(from, 0.4, f)
+        let start = from
+        for back in RUNS_UP { let p = from.sub(d.scale(back)); if on.found() && t.ground.mesh.ray(on, p, f).t >= 1.0 { start = p; break } }
+        if flat(me, start) < 0.2 || beside < 0.12 && before >= flat(start, from) - 0.1 { l.run_up = .Runs } else {
+            l.runs = 0.0
+            let g = flat(me, start)
+            return .Some(l.gets_on(e, nav.Wish { dir: phys.Vec3.new((start.x - me.x) / g, 0.0, (start.z - me.z) / g), push: least(most(g / (e.me.speed * 0.3), 0.3), 1.0) }, []))
+        }
+    }
+    let fast = e.me.vel.x * d.x + e.me.vel.z * d.z
+    // In this tick or the next they are at the edge.
+    if before <= most(fast / core.TICKS_PER_SECOND.to_f32(), 0.02) + 0.03 {
+        l.run_up = .None
+        if fast < need * ENOUGH {
+            l.tries += 1
+            if l.tries > 3 { l.tries = 0; l.shuns(from, e.tick); l.lost = true }
+            l.run_up = .Back
+            return .Some(nav.Wish {})
+        }
+        l.way.at += 1
+        l.stays(e)
+        return .Some(nav.Wish { dir: d, push: 1.0, leave: nav.JUMP })
+    }
+    // At a place past the edge, so that they come into the line and do not slow down.
+    let (x, z) = (from.x + d.x * 0.6 - me.x, from.z + d.z * 0.6 - me.z)
+    let g = most(core.maths.sqrt(x * x + z * z), 0.001)
+    .Some(l.gets_on(e, nav.Wish { dir: phys.Vec3.new(x / g, 0.0, z / g), push: 1.0 }, []))
+}
+
+/// Standing is no failing.
+fn Legs.stays(mut l: Legs, e: Errand) { l.held = e.tick; l.held_at = e.me.pos; l.blocked = 0 }
+
+priv fn flat(a: phys.Vec3, b: phys.Vec3) -> f32 { core.maths.sqrt((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)) }
+priv fn length_left(w: nav.Way, me: phys.Vec3) -> f32 {
+    let (sum, at) = (0.0f32, me)
+    for i in w.at.to_u64()..w.count.to_u64() { sum += far(at, w.turns[i].pos); at = w.turns[i].pos }
+    sum
+}
+
+/// Asks for the way there: on foot, over what moves, or none.
+fn Legs.asks(mut l: Legs, mut t: Trail, e: Errand, f: nav.Filter, ground: u64, anew: bool) {
+    let was_nowhere = l.trip is .NoWay && l.next is .Nowhere && !anew
+    l.goal = e.goal
+    l.asked = e.tick
+    l.ground = ground
+    l.lost = false
+    l.waits_for = 0
+    let p = t.ground.plan(t.at, e.me.pos, e.on, e.goal, e.near, f)
+    let start = t.ground.start_for(e.me.pos, e.goal, e.near, f)
+    if !(p.next is .Walk) && f.links && start.found() {
+        // One who leaps may get there where nobody walks.
+        let end = t.ground.mesh.nearest(e.goal, e.near + 0.05, f)
+        t.ground.mesh.path_between(mut t.search, start, end, f, mut l.way)
+        if l.way.found() { l.next = .Walk; l.trip = .Goes; l.left = l.way.length; return }
+    }
+    l.next = p.next
+    if p.next is .Nowhere || (p.next is .Walk && !start.found()) {
+        l.next = .Nowhere
+        l.trip = .NoWay
+        // Something moved somewhere, and there is none still: they stay by the place they chose, and do not pace between two that are as near.
+        if was_nowhere && (l.way.count == 0 || t.ground.mesh.still_leads(l.way, e.me.pos, f)) { l.left = far(e.me.pos, e.goal); return }
+        l.way = nav.Way {}
+        if e.nearest && start.found() { t.ground.mesh.path_between(mut t.search, start, t.ground.mesh.nearest(e.goal, nav.SNAP, f), f, mut l.way) }
+        l.left = far(e.me.pos, e.goal)
+        return
+    }
+    if !(p.next is .Walk) { l.left = p.left; l.waits_for = p.mover + 1 }
+    l.trip = if p.next is .Ride { .Waits } else { .Goes }
+    if p.next is .Ride { l.way = nav.Way {}; return }
+    let end = t.ground.mesh.nearest(p.to, 0.6, f)
+    t.ground.mesh.path_between(mut t.search, start, end, f, mut l.way)
+    if l.way.count == 0 || l.way.partial { l.next = .Nowhere; l.trip = .NoWay }
+}
+
+/// Counts how long they are on the spot, and learns from it: that place is kept off for a while, and another way is asked for. When that does not help either they
+/// stand still and say so, and try again later.
+fn Legs.gets_on(mut l: Legs, e: Errand, w: nav.Wish, others: [nav.Near]) -> nav.Wish {
+    if flat(e.me.pos, l.held_at) > 0.12 || w.push < 0.1 { l.held = e.tick; l.held_at = e.me.pos }
+    if flat(e.me.pos, l.tried_at) > 0.6 { l.tries = 0; l.tried_at = e.me.pos }
+    if e.tick - l.held <= ON_THE_SPOT { return w }
+    l.held = e.tick
+    // Close enough, and somebody or something is on the very place.
+    if l.next is .Walk && flat(e.me.pos, e.goal) <= e.near && size(e.me.pos.y - e.goal.y) < 1.2 { l.trip = .There; l.left = 0.0; return nav.Wish {} }
+    // As near as they get to where there is no way is where they do not get on.
+    if l.next is .Nowhere { l.way = nav.Way {}; return nav.Wish {} }
+    l.tries += 1
+    if l.tries <= 2 { l.backs = e.tick + STEPS_BACK * l.tries.to_u64(); l.back = w.dir.scale(-1.0); return w }
+    l.shuns(e.me.pos.add(w.dir.scale(e.me.radius + 0.15)), e.tick)
+    l.lost = true
+    if l.tries >= 5 {
+        l.rests = e.tick + GIVES_UP_FOR
+        let person = false
+        for o in others { if o.who != nav.NOBODY && flat(o.pos, e.me.pos) < e.me.radius + o.radius + 0.4 && size(o.pos.y - e.me.pos.y) < 1.2 && flat(o.pos, e.me.pos) > 0.0 { person = true } }
+        l.trip = if person { .Waits } else { .NoWay }
+        return nav.Wish {}
+    }
+    w
+}
+priv fn size(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+fn Legs.shuns(mut l: Legs, at: phys.Vec3, tick: u64) {
+    let oldest: u64 = 0
+    for i in 0..3u64 { if l.shun_until[i] < l.shun_until[oldest] { oldest = i } }
+    l.shun[oldest] = at
+    l.shun_until[oldest] = tick + REMEMBERS
+}
+
+/// Somebody who comes or stands before them, near by.
+fn Legs.in_the_way(l: Legs, t: Trail, w: nav.Wish, e: Errand, others: [nav.Near], f: nav.Filter) -> Option<nav.Near> {
+    let _ = l
+    let (best, near): (Option<nav.Near>, f32) = (.None, SEES_COMING)
+    if w.push < 0.05 { return .None }
+    for o in others {
+        let d = flat(o.pos, e.me.pos)
+        if o.who == nav.NOBODY || o.who == e.who || !(d < near) || size(o.pos.y - e.me.pos.y) > 1.2 { continue }
+        let ahead = ((o.pos.x - e.me.pos.x) * w.dir.x + (o.pos.z - e.me.pos.z) * w.dir.z) / most(d, 0.001)
+        // One who goes the same way is followed, not met.
+        let comes = 0.0 - (o.vel.x * w.dir.x + o.vel.z * w.dir.z)
+        if ahead < 0.55 || comes < -0.35 { continue }
+        if d > MEETS {
+            // From farther off only one who comes straight at them, whom they are to let by, and with nothing but ground between.
+            if e.who < o.who || ahead < 0.93 || comes < 0.35 { continue }
+            let on = t.ground.mesh.nearest(e.me.pos, 0.5, f)
+            if !on.found() || t.ground.mesh.ray(on, o.pos, f).t < 1.0 { continue }
+        }
+        near = d
+        best = .Some(o)
+    }
+    best
+}
+/// Two who meet: where there is room they pass, and that is `steer`'s. Where there is not, one goes back to where the other gets by.
+fn Legs.meets(mut l: Legs, mut t: Trail, e: Errand, o: nav.Near, w: nav.Wish, others: [nav.Near], f: nav.Filter) -> nav.Wish {
+    let need = e.me.radius + o.radius + 0.04
+    let (left, right) = t.ground.mesh.beside(o.pos, w.dir, 1.5, f)
+    let still = o.vel.x * o.vel.x + o.vel.z * o.vel.z < 0.09
+    // By one who stands on one side of them; by one who comes, if each keeps to a side.
+    if most(left, right) >= need || (!still && left + right >= need + 0.05) { l.blocked = 0; return l.gets_on(e, w, others) }
+    if l.blocked == 0 { l.blocked = e.tick }
+    let waited = e.tick - l.blocked
+    // The one with the higher number, at once; and the other one if that did not help.
+    if e.who > o.who || waited > 150 {
+        let s = t.ground.mesh.aside(e.me.pos, l.trail[..l.steps.to_u64()], need + 0.06, f)
+        if s.found() {
+            l.gives_to = o.who + 1
+            l.aside = s.pos
+            l.gave = e.tick
+            l.met = false
+            t.ground.mesh.path(mut t.search, e.me.pos, s.pos, f, mut l.way)
+            l.stays(e)
+            return nav.Wish {}
+        }
+    }
+    let gap = flat(o.pos, e.me.pos) - e.me.radius - o.radius
+    if gap > 0.35 { return l.gets_on(e, w, others) }
+    // Breast to breast nobody pushes.
+    l.held = e.tick
+    l.trip = .Waits
+    if waited > 180 && waited % 180 == 1 { l.shuns(o.pos, e.tick); l.lost = true }
+    nav.Wish {}
+}
+/// Stands aside until the other is by. None: that is over, and the way goes on.
+fn Legs.lets_by(mut l: Legs, mut t: Trail, e: Errand, others: [nav.Near], f: nav.Filter) -> Option<nav.Wish> {
+    let near = 100.0f32
+    let away = true
+    for o in others { if o.who + 1 == l.gives_to && o.who != nav.NOBODY {
+        near = flat(o.pos, e.me.pos)
+        away = o.vel.x * (o.pos.x - e.me.pos.x) + o.vel.z * (o.pos.z - e.me.pos.z) > 0.1
+    } }
+    if near < 1.7 { l.met = true }
+    let gone = e.tick - l.gave
+    if (l.met && near > 1.3 && away && flat(e.me.pos, l.aside) < 0.4) || near > 6.0 || gone > 600 || t.ground.mark == 0 {
+        l.gives_to = 0
+        l.lost = true
+        l.asked = 0
+        return .None
+    }
+    l.trip = .Waits
+    l.stays(e)
+    if l.way.count == 0 { return .Some(nav.Wish {}) }
+    let w = t.ground.mesh.steer(mut l.way, e.me, others, f)
+    // Shoved off it: the way there is asked for again.
+    if w.lost && e.tick - l.asked >= ASK_EVERY { l.asked = e.tick; t.ground.mesh.path(mut t.search, e.me.pos, l.aside, f, mut l.way) }
+    .Some(if w.there { nav.Wish {} } else { w })
+}
+
+// ---- as bytes
+
+/// The number of the form that `Legs.pack` writes. Whoever keeps the bytes for longer than a program runs keeps this beside them, and lets one of another form begin anew.
+pub const LEGS_FORM: u64 = 101
+pub const LEGS_BYTES: u64 = nav.WAY_BYTES + 312
+pub fn Legs.pack(l: Legs, mut out: std.bytes.Bytes) {
+    l.way.pack(mut out)
+    let trip = match l.trip { .There => 0u32, .Goes => 1, .Waits => 2, .NoWay => 3 }
+    let next = match l.next { .Walk => 0u32, .Board => 1, .Wait => 2, .Ride => 3, .Nowhere => 4 }
+    for x in [trip, next, l.waits_for.to_u32(), (if l.lost { 1u32 } else { 0 }) | (if l.met { 2u32 } else { 0 }), l.tries, l.gives_to, l.steps, match l.run_up { .None => 0u32, .Back => 1, .Runs => 2 }] { out.push_u32_le(x) }
+    put(mut out, l.left)
+    put(mut out, l.runs)
+    for p in [l.goal, l.held_at, l.tried_at, l.shun[0], l.shun[1], l.shun[2], l.aside, l.back] { put3(mut out, p) }
+    for p in l.trail { put3(mut out, p) }
+    for x in [l.asked, l.ground, l.held, l.rests, l.shun_until[0], l.shun_until[1], l.shun_until[2], l.gave, l.blocked, l.backs] { out.push_u64_le(x) }
+}
+/// What `pack` wrote at the beginning of `data`; none if the bytes are too few or cannot be one.
+pub fn Legs.unpack(data: [u8]) -> Option<Legs> {
+    if data.len < LEGS_BYTES { return .None }
+    let .Some(way) = nav.Way.unpack(data) else { return .None }
+    let at = nav.WAY_BYTES
+    let l = Legs { way: way }
+    l.trip = match get_u32(data, mut at) { 0 => Trip.There, 1 => Trip.Goes, 2 => Trip.Waits, 3 => Trip.NoWay, _ => return .None }
+    l.next = match get_u32(data, mut at) { 0 => nav.Next.Walk, 1 => nav.Next.Board, 2 => nav.Next.Wait, 3 => nav.Next.Ride, 4 => nav.Next.Nowhere, _ => return .None }
+    l.waits_for = (get_u32(data, mut at) & 255).to_u8()
+    let bits = get_u32(data, mut at)
+    l.lost = bits & 1 != 0
+    l.met = bits & 2 != 0
+    l.tries = get_u32(data, mut at)
+    l.gives_to = get_u32(data, mut at)
+    l.steps = std.num.min(get_u32(data, mut at), 8)
+    l.run_up = match get_u32(data, mut at) { 1 => .Back, 2 => .Runs, _ => .None }
+    l.left = get(data, mut at)
+    l.runs = get(data, mut at)
+    l.goal = get3(data, mut at)
+    l.held_at = get3(data, mut at)
+    l.tried_at = get3(data, mut at)
+    for i in 0..3u64 { l.shun[i] = get3(data, mut at) }
+    l.aside = get3(data, mut at)
+    l.back = get3(data, mut at)
+    for i in 0..8u64 { l.trail[i] = get3(data, mut at) }
+    l.asked = get_u64(data, mut at)
+    l.ground = get_u64(data, mut at)
+    l.held = get_u64(data, mut at)
+    l.rests = get_u64(data, mut at)
+    for i in 0..3u64 { l.shun_until[i] = get_u64(data, mut at) }
+    l.gave = get_u64(data, mut at)
+    l.blocked = get_u64(data, mut at)
+    l.backs = get_u64(data, mut at)
+    .Some(l)
+}

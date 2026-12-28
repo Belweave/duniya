@@ -1,0 +1,234 @@
+/// Ways over ground that moves: a lift, a ferry, a bridge that turns. Where the mesh of the moment has no way, this says which mover to go to, to wait for, to stand on
+/// and to leave. It walks nowhere: it names the next place, and `Mesh.path` goes there.
+namespace nav
+
+/// A mover at one of its places: where one stands on it, and up to four places beside it where one gets on and off, all of them clear of it wherever it rests.
+@derive(Copy, Eq, Show)
+struct Pad { mover: u8 = 0, rest: u8 = 0, at: phys.Vec3 = phys.Vec3 {}, found: bool = false, lands: [phys.Vec3; 4] = [phys.Vec3 {}; 4], count: u8 = 0, lo: phys.Vec3 = phys.Vec3 {}, hi: phys.Vec3 = phys.Vec3 {} }
+/// Pads past these are no ways.
+priv const PADS: u64 = 48
+/// So far beside a mover one waits, in metres past one's own radius.
+priv const CLEAR: f32 = 0.25
+
+/// Finds the pads: for each mover at each of its places, as a loader has time to.
+fn Moment.find_pads(mut m: Moment, shapes: Shapes) {
+    let at: Vec<u8> = Vec.filled(shapes.rests.len(), 0u8)
+    let f = Filter { links: false }
+    for v in 0..shapes.rests.len() { for r in 0..shapes.rests[v] {
+        let p = Pad { mover: v.to_u8(), rest: r }
+        let (lo, hi) = (v3(FAR, FAR, FAR), v3(-FAR, -FAR, -FAR))
+        for t in shapes.things { if t.mover.to_u64() == v + 1 && t.rest == r + 1 { lo = lowest(lo, t.lo); hi = highest(hi, t.hi) } }
+        p.lo = lo
+        p.hi = hi
+        at[v] = r + 1
+        let _ = m.is(at, [])
+        let middle = v3((lo.x + hi.x) * 0.5, hi.y, (lo.z + hi.z) * 0.5)
+        let on = m.mesh.nearest(middle, 1.2, f)
+        if on.found() && size(on.pos.y - hi.y) < 0.6 {
+            p.at = on.pos
+            p.found = true
+            // Straight away from its middle, along its sides first and then between.
+            let ways: [phys.Vec3; 32] = [phys.Vec3 {}; 32]
+            let n: u64 = 0
+            for k in 0u32..16 {
+                let turn = [0u32, 4, 8, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15][k.to_u64()]
+                let (s, c) = core.maths.sin_cos(turn.to_f32() * core.maths.TAU / 16.0)
+                let gone: f32 = 0.2
+                while gone < 40.0 && on.pos.x + s * gone > lo.x && on.pos.x + s * gone < hi.x && on.pos.z + c * gone > lo.z && on.pos.z + c * gone < hi.z { gone += 0.1 }
+                gone += m.mesh.how.walker.radius + CLEAR
+                let to = v3(on.pos.x + s * gone, on.pos.y, on.pos.z + c * gone)
+                let q = m.mesh.ray(on, to, f)
+                if q.t >= 1.0 && q.at.found() { ways[n] = q.at.pos; n += 1 }
+            }
+            // Of these, those that are ground and out of its way wherever it is.
+            at[v] = 0
+            let _ = m.is(at, [])
+            for k in 0..n {
+                let w = ways[k]
+                let s = m.mesh.nearest(w, 0.2, f)
+                if p.count == 4 || !s.found() || size(s.pos.y - w.y) > 0.3 { continue }
+                let near = false
+                for i in 0..p.count { if flat(p.lands[i.to_u64()], w) < 0.8 { near = true } }
+                for t in shapes.things { if t.mover.to_u64() == v + 1 && w.x > t.lo.x - 0.3 && w.x < t.hi.x + 0.3 && w.z > t.lo.z - 0.3 && w.z < t.hi.z + 0.3 && t.lo.y < w.y + m.mesh.how.walker.height && t.hi.y > w.y - 0.3 { near = true } }
+                if near { continue }
+                p.lands[p.count.to_u64()] = s.pos
+                p.count += 1
+            }
+        }
+        at[v] = 0
+        if m.pads.len() < PADS { m.pads.push(p) }
+    } }
+    let _ = m.is(at, [])
+}
+
+/// What to do next on a way.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// There is a way on foot, now, to `to`.
+    Walk,
+    /// The mover rests there: go onto it, to `to`.
+    Board,
+    /// It is not there: go to `to`, beside where it will be, and wait.
+    Wait,
+    /// One is on it: stay until it is where one gets off.
+    Ride,
+    /// There is none, and nothing that would come.
+    Nowhere,
+}
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    pub next: Next = Next.Nowhere
+    pub to: phys.Vec3 = phys.Vec3 {}
+    /// Of `Board`, `Wait` and `Ride`: the mover.
+    pub mover: u8 = 0
+    /// Metres to the goal, as the crow flies from place to place. 0 on foot: there the way itself says it.
+    pub left: f32 = 0.0
+}
+
+/// How one gets from `me` to `goal`, both at the feet, when the movers are at `at` as `Moment.is` was told, and `on` is the mover one stands on, counted from 1, or
+/// 0. `near` is how far from `goal` one may end and be there. For one who stays on the ground (`Filter.links` is not asked).
+pub fn Moment.plan(mut m: Moment, at: [u8], me: phys.Vec3, on: u8, goal: phys.Vec3, near: f32, f: Filter) -> Plan {
+    m.know(f)
+    let start = m.start_for(me, goal, near, f)
+    let mine = m.part(start)
+    if mine != 0 {
+        let g = m.nearest_in(goal, near + 0.05, f, mine)
+        if g.found() && size(g.pos.y - goal.y) < 1.2 { return Plan { next: .Walk, to: g.pos } }
+    }
+    if m.pads.is_empty() { return Plan {} }
+    // The parts from which one gets to the goal, and the pads it lies on.
+    let end = m.mesh.nearest(goal, near + 0.05, f)
+    let last = if end.found() && size(end.pos.y - goal.y) < 1.2 { m.part(end) } else { 0 }
+    let n = m.pads.len()
+    let (cost, from, land, done): ([f32; 48], [u8; 48], [phys.Vec3; 48], [bool; 48]) = ([FAR; 48], [255; 48], [phys.Vec3 {}; 48], [false; 48])
+    let parts: [[u32; 4]; 48] = [[0; 4]; 48]
+    for i in 0..n { for k in 0..m.pads[i].count.to_u64() { parts[i][k] = m.part(m.mesh.nearest(m.pads[i].lands[k], 0.5, f)) } }
+    for i in 0..n {
+        let p = m.pads[i]
+        if !p.found { continue }
+        if on == p.mover + 1 { cost[i] = far(me, p.at) * 0.5; land[i] = me; continue }
+        if mine == 0 { continue }
+        for k in 0..p.count.to_u64() {
+            let c = far(me, p.lands[k]) + far(p.lands[k], p.at)
+            if parts[i][k] == mine && c < cost[i] { cost[i] = c; land[i] = p.lands[k] }
+        }
+    }
+    let (best, ends) = (FAR, 255u8)
+    for _ in 0..n {
+        let (i, least_cost) = (n, FAR)
+        for k in 0..n { if !done[k] && cost[k] < least_cost { least_cost = cost[k]; i = k } }
+        if i == n || least_cost >= best { break }
+        done[i] = true
+        let p = m.pads[i]
+        // Here it is, or there one gets off for it.
+        if goal.x > p.lo.x && goal.x < p.hi.x && goal.z > p.lo.z && goal.z < p.hi.z && size(goal.y - p.at.y) < 0.6 && least_cost + far(p.at, goal) < best { best = least_cost + far(p.at, goal); ends = i.to_u8() }
+        for k in 0..p.count.to_u64() {
+            if parts[i][k] == 0 { continue }
+            let c = least_cost + far(p.at, p.lands[k])
+            if last != 0 && parts[i][k] == last && c + far(p.lands[k], goal) < best { best = c + far(p.lands[k], goal); ends = i.to_u8() }
+            for q in 0..n {
+                if done[q] || !m.pads[q].found || m.pads[q].mover == p.mover { continue }
+                for h in 0..m.pads[q].count.to_u64() {
+                    let e = c + far(p.lands[k], m.pads[q].lands[h]) + far(m.pads[q].lands[h], m.pads[q].at)
+                    if parts[q][h] == parts[i][k] && e < cost[q] { cost[q] = e; from[q] = i.to_u8(); land[q] = m.pads[q].lands[h] }
+                }
+            }
+        }
+        // Or it goes on with one to another of its places. Two metres more, for one has to wait.
+        for q in 0..n {
+            let e = least_cost + far(p.at, m.pads[q].at) + 2.0
+            if q != i && !done[q] && m.pads[q].found && m.pads[q].mover == p.mover && e < cost[q] { cost[q] = e; from[q] = i.to_u8() }
+        }
+    }
+    if ends == 255 { return Plan {} }
+    let (first, second) = (ends.to_u64(), 255u8)
+    while from[first] != 255 { second = first.to_u8(); first = from[first].to_u64() }
+    let p = m.pads[first]
+    let here = p.mover.to_u64() < at.len && at[p.mover.to_u64()] == p.rest + 1
+    let it = Plan { mover: p.mover, left: best, to: p.at }
+    if on == p.mover + 1 {
+        // On it already. Where it rests and one gets off here, the way on is on foot, but for that to another mover.
+        if here && second != 255 && m.pads[second.to_u64()].mover != p.mover { return m.towards_pad(at, second.to_u64(), land[second.to_u64()], best) }
+        return Plan { next: .Ride, ..it }
+    }
+    m.towards_pad(at, first, land[first], best)
+}
+fn Moment.towards_pad(m: Moment, at: [u8], i: u64, land: phys.Vec3, left: f32) -> Plan {
+    let p = m.pads[i]
+    let here = p.mover.to_u64() < at.len && at[p.mover.to_u64()] == p.rest + 1
+    Plan { next: if here { .Board } else { .Wait }, to: if here { p.at } else { land }, mover: p.mover, left }
+}
+
+/// How far from the mesh somebody's feet may be to stand on it, over the ground and in height.
+priv const FEET_OFF: f32 = 0.6
+priv const FEET_UP: f32 = 0.5
+/// The ground one stands on: of several parts as near, as beside a crate that one leans on, the one from which one gets to `goal`.
+pub fn Moment.start_for(m: Moment, me: phys.Vec3, goal: phys.Vec3, near: f32, f: Filter) -> Spot {
+    let s = m.mesh.under(me, FEET_OFF, f)
+    if !s.found() || size(s.pos.y - me.y) > FEET_UP { return Spot {} }
+    let end = m.mesh.nearest(goal, near + 0.05, f)
+    if end.found() && m.part(end) != 0 && m.part(end) != m.part(s) {
+        let q = m.nearest_in(me, 0.35, f, m.part(end))
+        if q.found() && size(q.pos.y - me.y) < 0.3 { return q }
+    }
+    s
+}
+
+/// Whether what is left of a way, from `me` on, still runs over ground.
+pub fn Mesh.still_leads(m: Mesh, way: Way, me: phys.Vec3, f: Filter) -> bool {
+    let on = m.under(me, FEET_OFF, f)
+    if !on.found() || way.count == 0 { return false }
+    for i in way.at.to_u64()..way.count.to_u64() {
+        let t = way.turns[i]
+        if i > way.at.to_u64() && way.turns[i - 1].kind != WALK_LINK { on = m.nearest(t.pos, FEET_OFF, f); if !on.found() { return false }; continue }
+        let s = m.ray(on, t.pos, f)
+        // Corners lie on the very edge of the ground: a hand's width before one is near enough.
+        if s.t < 1.0 && flat(s.at.pos, t.pos) > 0.12 { return false }
+        on = m.under(t.pos, 0.3, f)
+        if !on.found() { return false }
+    }
+    true
+}
+/// How much room there is beside a place, to its left and to its right as one goes along `dir`, up to `most_wide`.
+pub fn Mesh.beside(m: Mesh, at: phys.Vec3, dir: phys.Vec3, most_wide: f32, f: Filter) -> (f32, f32) {
+    let on = m.nearest(at, FEET_OFF, f)
+    if !on.found() { return (0.0, 0.0) }
+    let (x, z) = (dir.z * most_wide, dir.x * most_wide)
+    (m.ray(on, v3(on.pos.x + x, on.pos.y, on.pos.z - z), f).t * most_wide, m.ray(on, v3(on.pos.x - x, on.pos.y, on.pos.z + z), f).t * most_wide)
+}
+/// Where one lets somebody by who comes from ahead: a place back along the way that one came, `trail` from the newest place to the oldest, off all of it. In the open a good
+/// step aside, for nobody knows which way the other turns there; or a niche that is `aside` metres deep, if that is nearer by a few steps. None: not found.
+pub fn Mesh.aside(m: Mesh, me: phys.Vec3, trail: [phys.Vec3], aside: f32, f: Filter) -> Spot {
+    let (open, far_open) = m.beside_trail(me, trail, aside + 0.6, f)
+    let (niche, far_niche) = m.beside_trail(me, trail, aside, f)
+    if open.found() && far_open < far_niche + 2.5 { open } else { niche }
+}
+fn Mesh.beside_trail(m: Mesh, me: phys.Vec3, trail: [phys.Vec3], aside: f32, f: Filter) -> (Spot, f32) {
+    let (a, gone) = (me, 0.0f32)
+    for k in 0..trail.len {
+        let b = trail[k]
+        let long = flat(a, b)
+        if long > 0.05 {
+            let d = v3((b.x - a.x) / long, 0.0, (b.z - a.z) / long)
+            let along: f32 = 0.0
+            while along <= long {
+                let p = mix(a, b, along / long)
+                let on = m.nearest(p, FEET_OFF, f)
+                if on.found() { for off in [aside, aside + 0.3] { for s in [1.0f32, -1.0] {
+                    let q = m.ray(on, v3(p.x + d.z * off * s, on.pos.y, p.z - d.x * off * s), f)
+                    if q.t >= 0.999 && q.at.found() && off_the_way(me, trail, q.at.pos) > aside - 0.05 { return (q.at, gone + along) }
+                } } }
+                along += 0.3
+            }
+        }
+        gone += long
+        a = b
+    }
+    (Spot {}, FAR)
+}
+/// How far a place is from the way one came.
+priv fn off_the_way(me: phys.Vec3, trail: [phys.Vec3], p: phys.Vec3) -> f32 {
+    let (best, a) = (FAR, me)
+    for b in trail { best = least(best, flat(nearest_on(p, a, b), p)); a = b }
+    best
+}

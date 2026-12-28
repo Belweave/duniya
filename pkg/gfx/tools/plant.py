@@ -107,7 +107,25 @@ F_JUMP = "flames, sparks and smoke have no jump from frame to frame, and are the
 F_LAYOUT = "every number of a frame lies where the shader's own structs say it does, and each struct is as long as it is packed"
 
 # (what the fault is, file, text to find, text to put, "test", "run" or "frame.sh", what must catch it, words its failure must hold)
+L_LENS = "a small light out of focus is as wide as its lens says, in focus it is itself, and a wider opening makes it wider"
+L_STREAK = "what moves is drawn out by as far as it goes while the shutter is open, the camera's part and the things' each by their own number"
+L_SKY = "a sky lights what is dull by all of it, is mirrored by what is smooth, is seen behind, turns, dims, and is shut out by a box"
+L_ROUND = "what a dull surface has of a sky is what all of it comes to, and each softer copy of an even sky is that sky"
+L_HDR = "a sky's file is read as it was written, packed or not, and one that is broken is refused in words that say where"
+L_BEHIND = "a thing is where its image stands behind the mirror, a place on the mirror is where it is, the other way round, and what is before the mirror is cut off"
+L_GLASS = "a mirror shows a light that stands behind the camera, in its place, the more blurred the rougher it is, and no other surface shows it"
+L_OWN = "a shader with a fault is refused with its own line and what is wrong there, and what names it is drawn as if it did not"
+L_LAST = "the last look is given the dot's colour, its place, how far it is and which way it faces, and has the last word but for the words"
+L_PLAIN = "a frame that asks for none of what came later is drawn in the plain form, whose text has none of it, and each of those things asks for the wide one"
+L_BOXES = "the boxes of a far light hold all that the camera sees up to its reach, have one size whichever way one looks, and go on by whole dots"
+L_STAR = "a far light lights what faces it by its colour, what stands in its way throws a shadow, wider the further off it stands and the wider the light, and a map is drawn again only when something moved"
+L_STAR_MORE = "a far light stands in the fog with its shadow, comes through what is thin, is in a mirror, and is seen in the sky where it stands"
+L_THIN = "light comes through what is thin and not through what is thick, in the colour of what is inside"
+L_FLESH = "light goes further round what it enters, red further than blue, no brighter where it falls straight, and what does not say so has none of it"
+L_PICTURE = "a particle of a picture shows it upright and as large as it says, only where the picture is, turns when told, and goes through a film in its life"
+
 PLANTS = [
+    ("a drum's lower end is seen from inside", "mesh.blood", "else { [a, a + 1, first + across] }", "else { [a, first + across, a + 1] }", "test", WINDING, "assert turn.dot(na.add(nb).add(nc)) > 0.0"),
     ("words: they are drawn before the picture and not after it", "frames_bgpu.blood",
      "    show.draw(0..3)\n    s.works.brush.draw(mut show, to.words, words)\n", "    s.works.brush.draw(mut show, to.words, words)\n    show.set_pipeline(to.tonemap)\n    show.set_bind_group(0, s.works.globals_group)\n    show.set_bind_group(1, t.shown_groups[turn])\n    show.draw(0..3)\n",
      "test", W_FRAME, "the furthest byte is"),
@@ -320,8 +338,8 @@ PLANTS = [
     ("frame: glass has no colour", "frame_shaders.blood",
      'seen * s.base * through', 'seen * through',
      "test", F_GLASS, 'assert glass[0] > 0.45'),
-    ("frame: glass writes no depth", "frames_bgpu.blood",
-     '        primitive: solid, depth_stencil: .Some(nearer),\n    )\n    let laid', '        primitive: solid, depth_stencil: .Some(tested),\n    )\n    let laid',
+    ("frame: glass writes no depth", "lighters.blood",
+     '        primitive: solid, depth_stencil: .Some(nearer),\n    )\n    let particles', '        primitive: solid, depth_stencil: .Some(tested),\n    )\n    let particles',
      "test", F_GLASS, 'assert with == clean'),
     ("frame: a pool's particles are switched off, not faded", "particles.blood",
      '(p.more.y - f32(i)) / p.more.z, 0.0, 1.0)', '(p.more.y - f32(i)) / 0.001, 0.0, 1.0)',
@@ -500,7 +518,7 @@ PLANTS = [
      "let b = arrives(lamps[i], p, -n, 1.0);", "let b = arrives(lamps[i], p, n, 1.0);",
      "test", F_THIN, "by hand"),
     ("frame: a thin sheet gives on the light whatever way it falls", "frame_shaders.blood",
-     "max(dot(-n, b.towards), 0.0) / PI);", "1.0 / PI);",
+     "let b = arrives(lamps[i], p, -n, 1.0);\n                out.thrown += b.light * base * (thin_now * (1.0 - metal) * max(dot(-n, b.towards), 0.0) / PI);", "let b = arrives(lamps[i], p, -n, 1.0);\n                out.thrown += b.light * base * (thin_now * (1.0 - metal) * 1.0 / PI);",
      "test", F_THIN, "by hand"),
     # Pools that are born in a place, sway and blink.
     ("frame: what is born falls twice as fast as it is told", "particles.blood",
@@ -533,6 +551,70 @@ PLANTS = [
     ("frame: a ring asks where its drop was", "particles.blood",
      "select(place.y, p.shift.w, look > 0.5 && look < 1.5)", "select(p.corner.y, p.corner.y, look > 0.5)",
      "test", F_RING, "under a roof"),
+    # What came with the look: the lens, skies, the far light, planar mirrors, flesh, pictures of particles, a game's own shaders.
+    ("look: what is sharp throws its light over what is soft", "optics.blood",
+     " * smoothstep(0.25, 0.75, wide * high);", ";",
+     "test", L_LENS, "set to its ten metres"),
+    ("look: the camera's movement counts as the things'", "optics.blood",
+     "of_camera * g.shutter.x + (all - of_camera) * g.shutter.y", "all * g.shutter.y",
+     "test", L_STREAK, "only things are to be drawn out"),
+    ("look: a box does not shut the sky out", "sky.blood",
+     "1.0 - b.half_shuts.w * smoothstep", "1.0 - 0.0 * smoothstep",
+     "test", L_SKY, "in a box that shuts the sky out"),
+    ("look: a sky lies mirrored", "sky.blood",
+     "0.5 - atan2(d.x, d.z)", "0.5 + atan2(d.x, d.z)",
+     "test", L_SKY, "a mirror turned to the light"),
+    ("look: a dull surface has too much of the sky's sides", "dome.blood",
+     "0.1591549 * n.y", "0.2387324 * n.y",
+     "test", L_ROUND, "and by hand"),
+    ("look: a sky of any shape is taken", "dome.blood",
+     "wide != high * 2 || ", "",
+     "test", L_HDR, "is 20 by 8 dots"),
+    ("look: what stands behind a mirror is seen in it", "planar.blood",
+     "+ k * d\n", "+ k * (d - 1.0)\n",
+     "test", L_BEHIND, "before the mirror a thing is drawn"),
+    ("look: a mirror lies on what is before it too", "planar.blood",
+     "(1.0 - smoothstep(0.03, 0.06, abs(dot(d, m.way.xyz))))", "1.0",
+     "test", L_GLASS, "at) < 0.01"),
+    ("look: a mirror is as sharp on a rough surface", "planar.blood",
+     "let wide = 1.2 * rough * rough", "let wide = 0.0 * rough * rough",
+     "test", L_GLASS, "in a rough mirror"),
+    ("look: a fault is said with the line of the whole text", "own_shaders.blood",
+     '"line ${line - first}"', '"line $line"',
+     "test", L_OWN, "does not say `line 3`"),
+    ("look: what names a refused shader is not drawn", "frame_pack.blood",
+     "{ by[i] = k.shaders[i] }", "{ by[i] = true }",
+     "test", L_OWN, "the picture is another"),
+    ("look: the last look has the whole picture's light and not the dot's", "own_shaders.blood",
+     "let made = last_look(at, shown);", "let made = last_look(at, shown * 0.5);",
+     "test", L_LAST, "on the wall it answers"),
+    ("look: every frame is drawn in the wide form", "lighters.blood",
+     "-> bool { f.domed() ||", "-> bool { true || f.domed() ||",
+     "test", L_PLAIN, "!f.is_wide()"),
+    ("look: the plain form asks for the sky", "frame_shaders.blood",
+     "if (!WIDE || !on(PART_SKY)) { return even; }", "if (!on(PART_SKY)) { return even; }",
+     "test", L_PLAIN, "in the plain form too"),
+    ("look: a far light's box follows the camera by less than a dot", "star.blood",
+     "std.f32.floor(c.dot(side) / dot) * dot", "c.dot(side)",
+     "test", L_BOXES, "went on by"),
+    ("look: a far light's map is drawn in every frame", "star.blood",
+     "if b.shows == k.star[at].shows {", "if false {",
+     "test", L_STAR, "nothing moved and"),
+    ("look: a far light's shadow is as sharp from any height", "star.blood",
+     "* wide * 0.5 / dot_wide, 1.5, 90.0)", "* 0.0 / dot_wide, 1.5, 90.0)",
+     "test", L_STAR, "the shadow's edge is"),
+    ("look: a far light shines through a roof into the fog", "star.blood",
+     "if (loose < 0.5) { return textureSampleCompareLevel(star_maps, shadow_sampler, at.xy, i, at.z + bias); }", "if (loose < 0.5) { return 1.0; }",
+     "test", L_STAR_MORE, "under a board"),
+    ("look: flesh of any thickness lets light through", "flesh.blood",
+     "exp(-vec3<f32>(max(metres, 0.0))", "exp(-vec3<f32>(0.0)",
+     "test", L_THIN, "through 6 mm"),
+    ("look: light does not go round the edge", "flesh.blood",
+     "let w = inside_now * (0.5 * skin_now);", "let w = inside_now * 0.0;",
+     "test", L_FLESH, "times the red"),
+    ("look: a particle's picture has no holes", "particles.blood",
+     "        a *= c.a;\n", "",
+     "test", L_PICTURE, "the light is"),
     # The steps of quality, and what the parts cost.
     ("quality: a lower step is enlarged past what the scaler takes", "quality.blood",
      "side_at(s.output.width, 1.0 / ENLARGED_AT_MOST)", "1",

@@ -175,8 +175,8 @@ def make(manifest, out, half=None):
     app = read(manifest)
     half = Path(half).resolve() if half else app["half"] and (app["folder"] / app["half"]).resolve()
     ws, used, the_id = workspace(app, half)
-    # A level says which models it has only when it runs: the same program is made for this machine and asked. Only a level that has one waits for that.
-    if app["program"] != app["folder"] and any("kit.model(" in f.read_text() for f in half.glob("*.blood")):
+    # A level says which files it has only when it runs: the same program is made for this machine and asked. Only a game that names one waits for that.
+    if app["program"] != app["folder"] and any(re.search(r"kit\.model\(|\.(glb|png|hdr)\b", f.read_text()) for f in half.glob("*.blood")):
         build(ws, app["entry"], SCRATCH / "asked")
         ship.models_of_level(app, SCRATCH / "asked")
     notices = ship.notices(app, used)

@@ -1,0 +1,117 @@
+/// EDGES. Three parts for a game that wants them, each alone:
+///
+///     let s = kit.by_look(h, PACE).round_corners()     // one who pushes at a wall aslant slides past what stands out of it, and is not held by it
+///     let s = s.keeps_off(1.0)                          // one who walks stops at a drop of more than a metre, or goes along it; a jump from there still takes them over
+///
+///     g.footing.minds()                                 // in `after`: remembers where one stood well
+///     if g.footing.fell(6.0) { g.footing.puts_back(LEVEL, mut g.say) }      // and what a fall is, is yours to say: this, a life less, the beginning, a new world below
+///
+/// `duniya roam` finds the edges of a level that need one of them. A game about falling wants none.
+namespace kit
+
+/// A walker's half width and half height, and the ball that feels ahead: a little less than they are, so that a wall one slides along is not in the way.
+const WIDE: f32 = 0.3
+const TALL: f32 = 0.9
+const FEELS: f32 = 0.24
+/// The ways that are tried past what is in the way, in radians to each side, the nearest first.
+const ASIDE: [f32; 4] = [0.3, 0.6, 0.9, 1.2]
+
+/// What stands there that one cannot step up on: the way out of its face. Loose things are pushed, and are not in the way.
+fn bar(from: V3, way: V3, far: f32) -> Option<V3> needs { api.World } {
+    // From behind one's middle: a ball that begins in a wall meets nothing.
+    let back = 0.04f32
+    for y in [0.37 + FEELS - TALL, 0.3] {
+        let hit = api.World.ball(at(from.x - back * way.x, from.y + y, from.z - back * way.z).raw(), FEELS, way.scale(far + back).raw(), api.Asking { loose: false })
+        if hit.known && hit.normal.y < 0.6 { return .Some(from_raw(hit.normal)) }
+    }
+    .None
+}
+fn is_barred(from: V3, way: V3, far: f32) -> bool needs { api.World } { bar(from, way, far) is .Some(_) }
+fn is_drop(me: api.Walker, way: V3, far: f32, deep: f32) -> bool needs { api.World } {
+    !api.World.ray(at(me.at.x + far * way.x, me.at.y, me.at.z + far * way.z).raw(), at(0.0, 0.0 - TALL - deep, 0.0).raw(), api.Asking {}).known
+}
+fn aside(way: V3, by: f32) -> V3 { let (s, c) = (std.f32.sin(by), std.f32.cos(by)); at(way.x * c + way.z * s, 0.0, way.z * c - way.x * s) }
+
+/// Past a pier, a post, the end of a wall: where the way is barred and a way beside it is not, one takes that, and is as much slower as it is further. What stands
+/// out no more than 0.4 m is stepped round. Straight at a wall, and in a corner, one still stands. It is for walking: in the air it does nothing.
+pub fn Steps.round_corners(s: Steps) -> Steps needs { api.World } {
+    let me = api.World.walker(0)
+    let from = from_raw(me.at)
+    let far = 0.45 + 0.05 * s.speed
+    if s.speed <= 0.0 || me.ground == api.NO_BODY || !is_barred(from, s.way, far) { return s }
+    for a in ASIDE {
+        let (l, r) = (is_barred(from, aside(s.way, a), far), is_barred(from, aside(s.way, 0.0 - a), far))
+        if l && r { continue }
+        // Both ways are as good: it is a post, and the way one goes already is the one that is meant.
+        let to = if !l && (r || me.velocity.x * (aside(s.way, a).x - s.way.x) + me.velocity.z * (aside(s.way, a).z - s.way.z) >= 0.0) { a } else { 0.0 - a }
+        return Steps { way: aside(s.way, to), speed: s.speed * std.f32.max(std.f32.cos(a), 0.35), ..s }
+    }
+    // No way ahead is free. Is there one a step to the side, past the face of what one stands before?
+    for i in 0..7 {
+        for side in [1.0f32, -1.0] {
+            let along = aside(s.way, side * 0.2 * i.to_f32())
+            let .Some(face) = bar(from, along, far) else { continue }
+            if face.x * along.x + face.z * along.z > -0.94 { continue }
+            let out = aside(along, side * 1.5707964)
+            for o in [0.2f32, 0.42] {
+                if !is_barred(from, out, o) && !is_barred(from.add(out.scale(o)), along, far + 0.3) { return Steps { way: out, speed: 0.6 * s.speed, ..s } }
+            }
+        }
+    }
+    s
+}
+
+/// Nobody walks over an edge that is deeper than so many metres: they go along it, or stop. A jump from where they stopped still takes them over, and one who is in
+/// the air already falls. They stop as far from it as they are fast, so nobody takes a run at a gap: a game of long jumps leaves this out.
+pub fn Steps.keeps_off(s: Steps, deep: f32) -> Steps needs { api.World } {
+    let me = api.World.walker(0)
+    if me.ground == api.NO_BODY { return s }
+    // As far ahead as a stop takes from the speed that one has.
+    let v = (me.velocity.x * me.velocity.x + me.velocity.z * me.velocity.z).sqrt()
+    let far = WIDE + 0.05 + 0.11 * v * v
+    if s.speed <= 0.0 { return s }
+    if !is_drop(me, s.way, far, deep) { return s }
+    for a in ASIDE {
+        for b in [a, 0.0 - a] { if !is_drop(me, aside(s.way, b), far, deep) { return Steps { way: aside(s.way, b), speed: s.speed * std.f32.cos(a), ..s } } }
+    }
+    Steps { speed: 0.0, ..s }
+}
+
+/// Where the player stood well, last and before that. In your state: `footing: kit.Footing = kit.Footing {}`.
+@derive(Eq, Show, std.Json) pub struct Footing {
+    last: Option<V3> = .None
+    before: Option<V3> = .None
+    /// Which way they looked there, in degrees.
+    round: f32 = 0.0
+}
+
+/// Once in a tick, in `after`. A place is a good one when one stands there on what is still, with ground on all four sides.
+pub fn Footing.minds(mut f: Footing) needs { api.World } {
+    let me = api.World.walker(0)
+    if me.ground == api.NO_BODY || me.water > 0.5 { return }
+    let feet = at(me.at.x, me.at.y - TALL, me.at.z)
+    if f.last is .Some(p) { if feet.sub(p).length() < 1.0 { return } }
+    let still = api.World.velocity(me.ground)
+    if still.known && from_raw(still.v).length() > 0.01 { return }
+    for (x, z) in [(0.6f32, 0.0f32), (-0.6, 0.0), (0.0, 0.6), (0.0, -0.6)] {
+        let hit = api.World.ray(at(me.at.x + x, me.at.y, me.at.z + z).raw(), at(0.0, 0.0 - TALL - 0.35, 0.0).raw(), api.Asking { loose: false })
+        if !hit.known || hit.normal.y < 0.8 { return }
+    }
+    f.before = f.last
+    f.last = .Some(feet)
+    let c = api.World.controls()
+    f.round = (if c.known { c.yaw } else { me.facing }) / TO_RADIANS
+}
+/// They are in the air, and more than so many metres under where they stood last.
+pub fn Footing.fell(f: Footing, deep: f32) -> bool needs { api.World } {
+    let me = api.World.walker(0)
+    let .Some(p) = f.last else { return false }
+    me.ground == api.NO_BODY && me.at.y - TALL < p.y - deep
+}
+/// Back to where they stood last, looking as they did. Called again before they stood anywhere else, it is the place before.
+pub fn Footing.puts_back(mut f: Footing, l: Level, mut say: Say) needs { api.World } {
+    let .Some(p) = f.last else { return }
+    let _ = puts(l, "player", p, f.round)
+    say.looks = .Some(Gaze { round: f.round })
+    if f.before is .Some(_) { f.last = f.before; f.before = .None }
+}

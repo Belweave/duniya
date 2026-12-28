@@ -31,12 +31,19 @@ cd ../my-game
 flickers, a door that opens when somebody steps before it, a line of words, a sound, a picture looked at and an app). It is short, and a test of the engine
 runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./duniya look`. Nothing of the engine is built for it, so it takes a second or two.
 
-**`MORE.md` beside it has the rest as pieces of code to put in:** other people who find their way, one who hunts by sight and sound, questions to the world, water that rises
+**Decide first how it feels, and do not take the yard's feel for the engine's.** `game/src/feel.blood` holds the camera, the keys and the walk, and `FEEL.md` has six others to put in as they
+stand: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all. A game that keeps the yard's camera, coat and light is the yard again.
+When a level stands, `./duniya roam` goes everywhere in it by itself and says where one falls out and where one gets stuck.
+
+**`MORE.md` beside it has the rest as pieces of code to put in:** other people who find their way, wait for a lift and say when there is none, one who hunts by sight and sound (and a copy of him to change), minds of your own, questions to the world, water that rises
 and drains, lamps that turn, are carried or are sent about, a scene with no cut, sounds from WAV files, and how the player and others are dressed (`player: kit.you().with(.Coat, ..)`). `step` and `look` say of each person where they are and what they do;
 `step 60 --torch`, `--skip`, `--soft` press F, Enter and Q.
 
 **To make it rich, read that folder's `RECIPES.md`** ([references/recipes.md](references/recipes.md) here): a lit sign and its puddle, lanterns that sway, steam,
 an awning, a tube of light, fire, a power cut, a picture and a shape of your own. A new yard and a street at night are the same words.
+
+**To make it look like no other, read `LOOKS.md`** ([references/looks.md](references/looks.md) here): a lens, a sky, a sun or a moon, pools and glasses that mirror, light in faces, surfaces and particles
+painted by your own functions, and a whole picture as a cartoon or a print. All of it is off until the game asks, and costs nothing until then.
 
 - `./duniya words` lists every shape, stuff, lamp and effect; `./duniya words Look` says every number of one. Ask it before you guess a name.
 - `look` gives a small picture, and `--cut NAME` a part of it at full size. Ask for cuts, not for whole large pictures: they fill your memory.
