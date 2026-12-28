@@ -108,7 +108,9 @@ TEST BOX, and **nobody has listened to it**: every sound is a stand-in made in c
 | A step | The figure puts a foot down (`anim.Figure.down`) that was up for five ticks or more. The faster the walker goes the louder: 0.42 at a walk, 1.25 at a run. Four kinds of ground, four sounds of each: stone; wood, on a crate; metal, on the moving floor; water, in the pool. The capsule has no feet and makes none |
 | A landing | The world says that the walker came down faster than 1.5 m/s |
 | The gate | It moves: louder and higher the faster it goes |
-| A hum | At each lamp, always |
+| A hum | At each lamp that asks for one; here all five do |
+
+This room asks for all of it. A game has none of it until its level and its light say so.
 
 `pkg/stage/src/heard.blood` looks at the `Run` after each tick and changes a `sound.Mixer`; it is given the run to read and cannot write to it, so a tape has the same hashes heard or not.
 The ears are on the walker's head and turned as the camera is; while a scene has the picture they go with it. A ray from them to each sound finds a wall between. The low room and

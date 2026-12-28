@@ -98,8 +98,16 @@ HELD_ON = "the lens is held on what the light names, goes with it, and is pulled
 TWO = "of the flat things that mirror the two largest in the picture have it, on the side the eye is on, and a pool at the height its water has"
 SHADED = "a piece names a surface function, everything else has the one for all with its own colour, a look names the last word, and what is no such thing is refused in words"
 SUN = "the sun stands as high and as far round as its look says, goes along the sky from one look to the next, sets, and has its light's maps"
+MEANT = "silence is no fault in a level that asks for no sound, and is one where a lamp should hum"
+QUIET = "a level is silent until it asks: nothing that goes groans, no lamp hums and no foot is heard, and each is as loud as was said"
 F, R = K + "footing.blood", S + "roam.blood"
 PLANTS = [
+    ("all that goes groans, asked or not", S + "place.blood", "p.kind is .Goes && p.groan > 0.0 { r.groans.push((r.named.len(), p.groan)) }", "p.kind is .Goes { r.groans.push((r.named.len(), 1.0f32)) }", "pkg/stage", QUIET),
+    ("silence that was meant is called a fault", S + "listen.blood", "(e.expects() || !line.starts_with(\"SILENT\"))", "true", "pkg/stage", MEANT),
+    ("every lamp hums", S + "heard.blood", "if hung[i].hum <= 0.0 { h.lamps.push(sound.Voice {}); continue }", "", "pkg/stage", QUIET),
+    ("feet are heard in a level that asks for none", S + "place.blood", "    r.steps = l.steps\n", "", "pkg/stage", QUIET),
+    ("a gate groans no louder than another", S + "heard.blood", "GROAN * g.loud *", "GROAN *", "pkg/stage", QUIET),
+    ("everybody else is heard where no steps are wanted", S + "others.blood", "    if r.room.steps <= 0.0 { return }\n", "", "pkg/stage", DRAWN),
     ("who is a ball is left where they began", K + "body.blood", "    api.World.put_walker(0, at(r.v.x, r.v.y - WAIST, r.v.z).raw(), api.World.walker(0).facing)", "    true", "pkg/stage", BALL),
     ("a push is told of no weight", K + "body.blood", "way.scale(api.World.mass(it).kg * DT)", "way.scale(DT)", "pkg/stage", BALL),
     ("a plate that is turned is asked as if it lay straight", K + "body.blood", "    let q = turn_of(m.turn)\n    let d =", "    let q = api.UPRIGHT\n    let d =", "pkg/stage", BALL),

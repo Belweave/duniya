@@ -120,7 +120,7 @@ its own that grows: `kit.turned_about(LEVEL, "fan", HUB, kit.at(0.0, 0.0, 1.0), 
 In `light.blood`, into the list under `lamps`. In a hand, `at` does not count, and `to` is which way it shines, seen from `at`: here ahead and a little down.
 
 ```blood
-        kit.Lamp { name: "hand", at: kit.at(0.0, 0.0, 0.0), to: .Some(kit.at(0.0, -0.45, 1.0)), colour: kit.rgb(22.0, 13.0, 5.0), wide: 130.0, soft: 0.9, reach: 10.0, hum: 0.0, glass: 0.07 }.carried("guard")
+        kit.Lamp { name: "hand", at: kit.at(0.0, 0.0, 0.0), to: .Some(kit.at(0.0, -0.45, 1.0)), colour: kit.rgb(22.0, 13.0, 5.0), wide: 130.0, soft: 0.9, reach: 10.0, glass: 0.07 }.carried("guard")
 ```
 
 `wire: 1.2, sway: 6.0` hangs one on 1.2 m of wire and swings it by 6 degrees; `.turns(24.0)` turns a cone by 24 degrees a second. The game puts one elsewhere with

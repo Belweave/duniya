@@ -125,8 +125,9 @@ fn after(mut g: State) needs { api.World } { g.near_door = kit.stands_in(LEVEL, 
     }
 ```
 
-Sounds are made by rule: `.Click`, `.Thud`, `.Chime`, `.Drip`, `.Creak`, `.Hiss`. Steps, landings, the hum of lamps and the groan of what goes are there by
-themselves. You cannot hear them: `./duniya listen` says what the last seconds sound like, by numbers and with a picture.
+Sounds are made by rule: `.Click`, `.Thud`, `.Chime`, `.Drip`, `.Creak`, `.Hiss`. Nothing else is heard unless the
+game asks: `steps: 1.0` in the level for feet, `.goes().groans(0.6)` for a gate, `hum: 0.5` in a lamp, and files of your own (`MORE.md`). Ask for few: what goes on all
+the time wears on whoever plays. You cannot hear them: `./duniya listen` says what the last seconds sound like, by numbers and with a picture.
 
 **6. Look at it, and keep it.**
 
@@ -136,7 +137,7 @@ themselves. You cannot hear them: `./duniya listen` says what the last seconds s
 ./duniya step 240 --use-it
 ./duniya step 560 --to 0,14.8
 ./duniya look --cut back-door
-./duniya listen --ticks 120
+./duniya listen --ticks 560
 ./duniya film out/walk.mp4 --ticks 180
 ./duniya tape-save tapes/first.tape
 ./duniya app
