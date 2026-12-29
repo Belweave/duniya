@@ -1,0 +1,105 @@
+/// The parts of a level's models as the game moves them (`kit.model_parts`), from its words after a tick to how each is drawn between two; and how wet a model is.
+/// All of it is only drawn: it is asked for anew after each tick, and no hash knows of it.
+namespace stage
+
+/// What the game says of its models' parts after the last tick; nothing for one that moves none.
+pub fn parts_by(s: play.Session, mut w: sim.World) -> Vec<kit.ModelPart> needs { api.Ask } {
+    let raw = s.ask(mut w, kit.ASKS_PARTS, 0) ?? api.NONE
+    if raw == api.NONE { return [] }
+    std.hot.try_box_into_inner<Vec<kit.ModelPart>>(raw) ?? []
+}
+
+/// How the parts of each model are moved: a list for each thing of the shelf, in the order of its parts. Empty when nobody moves any.
+pub struct Shifted { before: Vec<Vec<props.Shift>> = [], now: Vec<Vec<props.Shift>> = [], wrong: Vec<str> = [] }
+
+/// Takes up the game's words after a tick. What cannot be done is left out, and `wrong` says why.
+pub fn Run.moves_parts(mut r: Run, said: Vec<kit.ModelPart>) {
+    r.parts.before = std.mem.take(mut r.parts.now)
+    r.parts.wrong.clear()
+    if said.is_empty() { return }
+    r.parts.now = [Vec.filled(t.parts.len(), props.AT_REST) for t in r.room.shelf.things]
+    // Those of one model mostly come one after another.
+    let (whose, thing): (str, Option<u64>) = ("", .None)
+    for p in said {
+        if whose != p.of || whose.is_empty() { whose = p.of.clone(); thing = r.model_called(p.of) }
+        let .Some(i) = thing else { r.wrong_part("the game moves the part `${p.name}` of `${p.of}`, and the level has no model of that name"); continue }
+        let names: view Vec<str> = r.room.shelf.things[i].part_names
+        let at: Option<u64> = .None
+        for n in 0..names.len() { if names[n] == p.name { at = .Some(n) } }
+        let .Some(n) = at else {
+            let has = if names.is_empty() { "its line in the level names none that move" } else { "its line in the level says that these move: ${std.text.join(names, ", ")}" }
+            r.wrong_part("the game moves the part `${p.name}` of `${p.of}`, and $has. Write `.parts([\"${p.name}\"])` there, by a name that the file has")
+            continue
+        }
+        if p.fault() is .Some(why) { r.wrong_part(why); continue }
+        r.parts.now[i][n] = props.Shift { turn: gfx.Quat { x: p.turn.x, y: p.turn.y, z: p.turn.z, w: p.turn.w }, by: k3(p.by), through: if p.through is .Some(h) { .Some(k3(h)) } else { .None }, own: p.own }
+    }
+}
+fn Run.wrong_part(mut r: Run, why: str) { if r.parts.wrong.len() < 4 && !r.parts.wrong.contains(why) { r.parts.wrong.push(why.clone()) } }
+/// The thing of the shelf that a piece of this name is.
+fn Run.model_called(r: Run, name: str) -> Option<u64> {
+    for i in 0..r.room.piece_names.len() { if r.room.piece_names[i] == name { return r.room.model_of(r.room.props[i].body) } }
+    .None
+}
+
+/// How they are `t` of the way from the tick before to the last. One of which nothing was said before was at rest.
+fn Run.parts_at(r: Run, t: f32) -> Vec<Vec<props.Shift>> {
+    if r.parts.now.is_empty() && r.parts.before.is_empty() { return [] }
+    [[shift_in(r.parts.before, i, n).towards(shift_in(r.parts.now, i, n), t) for n in 0..r.room.shelf.things[i].parts.len()] for i in 0..r.room.shelf.things.len()]
+}
+
+fn shift_in(all: Vec<Vec<props.Shift>>, i: u64, n: u64) -> props.Shift { if i < all.len() && n < all[i].len() { all[i][n] } else { props.AT_REST } }
+
+// ---- how wet a model is ---------------------------------------------------------------------
+
+/// How wet the rain makes what stands in it, as it does the people (`stuffs`).
+fn damp_in(rain: f32) -> f32 { 0.45 * scenery.ease(0.0, 0.3, rain) }
+
+/// Whether rain falls on the top of a thing: no roof is over it, and it is in no box that shuts the sky out.
+fn Room.rained_on(r: Room, top: gfx.V3) -> bool {
+    for o in r.roofs {
+        let (d, side) = (top.sub(o.centre), o.across.x * o.along.z - o.across.z * o.along.x)
+        if side.abs() < 0.000001 { continue }
+        let (a, b) = ((d.x * o.along.z - d.z * o.along.x) / side, (o.across.x * d.z - o.across.z * d.x) / side)
+        if a.abs() <= 1.0 && b.abs() <= 1.0 && o.centre.y + a * o.across.y + b * o.along.y > top.y { return false }
+    }
+    for s in r.light.shut {
+        let d = gfx.Quat.about(UPRIGHT, 0.0 - s.turn).turn(top.sub(s.centre))
+        if d.x.abs() <= s.half.x && d.y.abs() <= s.half.y && d.z.abs() <= s.half.z { return false }
+    }
+    true
+}
+
+/// What the light and the level say of the brought models' surfaces, beside what their files do: how wet they are, and how far light goes into them. Two of one file
+/// that are not alike in it have materials of their own.
+fn Stage.finish_brought(mut s: Stage, r: Room) {
+    let own: Vec<(u32, u64, u32)> = []
+    let damp = damp_in(r.light.mood.rain)
+    for n in 0..std.num.min(r.modelled.len(), s.brought.len()) {
+        let p: view kit.Piece = r.modelled[n]
+        let .Some(m) = p.model else { continue }
+        let k: view props.Look = r.shelf.files[r.shelf.things[n].file].look
+        // Where the level has it: whatever moves it later, it is not dried by a roof it goes under.
+        let rain = if damp > 0.0 && r.rained_on(k3(p.at).add(gfx.v3(0.0, k.size.y * m.scale, 0.0))) { damp } else { 0.0 }
+        for i in 0..s.brought[n].len() {
+            let from = s.brought[n][i].material
+            let of = s.brought[n][i].of.to_u64()
+            let g = s.materials[from.to_u64()]
+            let wet = m.wet ?? { if g.clear > 0.0 { 0.0 } else { rain * k.soaks[of].takes } }
+            for (name, w) in m.wets { if k.material_names[of] == name { wet = w } }
+            if wet <= 0.0 && p.stuff.skin <= 0.0 { continue }
+            let key = key_from("$wet ${p.stuff.skin} ${p.stuff.inside}")
+            let have: Option<u32> = .None
+            for (a, b, c) in own { if a == from && b == key { have = .Some(c) } }
+            let mine = have ?? {
+                // Water on a thing one can walk round lies as finely as on somebody's coat, and not in puddles of a street.
+                let x = gfx.Material { wet, water_size: 0.1, porosity: k.soaks[of].drinks, ..g }
+                if p.stuff.skin > 0.0 { x.skin = p.stuff.skin; x.inside = c_of(p.stuff.inside) }
+                let made = s.material(x)
+                own.push((from, key, made))
+                made
+            }
+            s.brought[n][i].material = mine
+        }
+    }
+}

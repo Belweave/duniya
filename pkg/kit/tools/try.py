@@ -149,7 +149,7 @@ def models(g, engine, quick):
     # The player still stands where the page left them, in the alley.
     g.do("load --replace"); a = g.do("look --cut keeper"); is_lit(g, a)
     if MAC: hold("the keeper is on a picture", len((a.get("result", {}).get("lit") or {}).get("cuts", [])) == 1)
-    first = g.result("step 240 --to chest --run")
+    first = g.result("step 240 --to chest --hold run")
     after = g.result("show chest")["position"]
     g.do("tape-save tapes/models.tape"); g.do("session-new models")
     t = g.result("tape-run tapes/models.tape --session models"); hold("a tape with models comes to the same hash", t.get("same_as_saved") is True and t["hash"] == first["hash"], t)
@@ -183,14 +183,14 @@ def twice(g):
     s = g.result("swap"); hold("a changed lamp is taken and the world stays", s.get("how") == "kept" and s["image"] != s["image_before"] and s["tick"] == 90, s.get("line"))
     b = is_lit(g, g.do("look"))
     if MAC: hold("the picture is another one", a["lit"]["full"] != b["lit"]["full"] and Path(a["lit"]["full"]).read_bytes() != Path(b["lit"]["full"]).read_bytes())
-    asked = lambda: next((f["value"] for f in g.result("game-state me")["fields"] if f["name"] == "torch"), "false")
-    g.do("step 1 --torch"); on = asked(); g.do("step 5 --torch"); off = asked(); g.do("step 2 --torch"); again = asked()
-    hold("each --torch is one press, also straight after another", (on, off, again) == ("true", "false", "true"), (on, off, again))
-    g.do("step 2 --torch"); g.do("game-state no-such-field", "no_thing")
+    asked = lambda: next((f["value"] for f in g.result("game-state")["fields"] if f["name"] == "torch"), "false")
+    g.do("step 1 --press torch"); on = asked(); g.do("step 5 --press torch"); off = asked(); g.do("step 2 --press torch"); again = asked()
+    hold("each --press is one press, also straight after another", (on, off, again) == ("true", "false", "true"), (on, off, again))
+    g.do("step 2 --press torch"); g.do("game-state no-such-field", "no_thing")
     at = g.result("show player")["position"]
     low = g.do(f"move player --to {at['x']},{at['y'] - 0.87},{at['z']}", "edit_refused")
     hold("who would be put into the ground is not, and the right height is said", "in the ground" in low["error"]["what"] and g.result("show player")["position"] == at, low.get("error"))
-    g.do("step 200 --walk forward --run")
+    g.do("step 200 --walk forward --hold run")
     end = g.result("step 60")
     g.do("tape-save tapes/one.tape"); g.do("session-new again")
     again = g.result("tape-run tapes/one.tape --session again")

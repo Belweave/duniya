@@ -8,12 +8,12 @@ Every tick goes the same way, and each step of it can be yours:
 
 | Step | The part | Or your own |
 |---|---|---|
-| What the hand does | `kit.hands(mut g.me)` gives a `kit.Hand`: the stick, where one looks, soft, fast, jump | `kit.pressed(g.me, .Use)`, `kit.held(..)` for any button |
-| What the body is to do | `kit.by_look`, `by_way`, `by_screen`, `by_wheel`: each a few lines in the engine's `pkg/kit/src/walk.blood`, to copy and change | any `kit.Steps { way, speed, faces, quick, jumps }` |
+| What the hands do | `HANDS` names it and says which keys do it; `kit.hand(HANDS, 0)` reads it | `hand.pressed("use")`, `hand.down("run")`, `hand.axis(..)`, `hand.stick(..)` for any name of yours |
+| What the body is to do | a `kit.Go`, from `hand.go("walk")`, and `kit.by_look`, `by_way`, `by_screen`, `by_wheel`: each a few lines in the engine's `pkg/kit/src/walk.blood`, to copy and change | any `kit.Steps { way, speed, faces, quick, jumps }` |
 | Edges | `.round_corners()` past piers and posts, `.keeps_off(1.0)` off drops | leave them out: a game about falling wants neither |
 | The legs | `kit.steps(steps, PACE)`: weight, start and stop are the numbers of `kit.Pace` | `start: 40.0, stop: 40.0, push: 60.0` turns on a coin; `start: 2.0, stop: 0.4` is ice |
 | The picture | a `kit.View`, anew in every tick | other numbers when something happens: it glides to them |
-| The keys | `KEYS` | any key for any of them, two for one, none for what nobody does here |
+| The keys | the lines `kit.by(..)` of `HANDS` | any key for any of them, several for one; an action that nobody does here goes out of `does` |
 | The pad shakes, the head turns | nothing, until you say `g.say.rumbles = .Some(kit.Rumble {})`, `g.say.head = .Some(kit.far_ahead(hand))` | |
 
 Each piece below takes the place of the function of the same name in `feel.blood`, whole. `./duniya swap`, then `./duniya step 60 --walk right` and `./duniya look`.
@@ -35,9 +35,10 @@ fn view(_g: State) -> kit.View needs { api.World } { kit.View { boom: 17.0, shou
 ```
 
 ```blood
-fn moves(mut g: State) needs { api.World } {
-    let hand = kit.hands(mut g.me)
-    kit.steps(kit.by_screen(hand, PACE, 0.0).round_corners().keeps_off(1.0), PACE)
+fn moves(mut _g: State) needs { api.World } {
+    let hand = kit.hand(HANDS, 0)
+    let go = kit.Go { fast: hand.down("run"), soft: hand.down("softly"), jump: hand.pressed("jump"), ..hand.go("walk") }
+    kit.steps(kit.by_screen(go, PACE, 0.0).round_corners().keeps_off(1.0), PACE)
 }
 ```
 
@@ -55,10 +56,10 @@ fn view(_g: State) -> kit.View needs { api.World } { kit.View { stands: .Some(ca
 ```
 
 ```blood
-fn moves(mut g: State) needs { api.World } {
-    let hand = kit.hands(mut g.me)
+fn moves(mut _g: State) needs { api.World } {
+    let hand = kit.hand(HANDS, 0)
     let c = camera()
-    kit.steps(kit.by_screen(hand, PACE, std.f32.atan2(c.at.x - c.eye.x, c.at.z - c.eye.z)).round_corners(), PACE)
+    kit.steps(kit.by_screen(hand.go("walk"), PACE, std.f32.atan2(c.at.x - c.eye.x, c.at.z - c.eye.z)).round_corners(), PACE)
 }
 ```
 
@@ -71,7 +72,7 @@ fn view(_g: State) -> kit.View needs { api.World } { kit.View { boom: 5.0, shoul
 ```
 
 ```blood
-fn moves(mut g: State) needs { api.World } { kit.steps(kit.by_wheel(kit.hands(mut g.me), PACE), kit.Pace { start: 2.0, stop: 1.2, turn: 5.0, ..PACE }) }
+fn moves(mut _g: State) needs { api.World } { kit.steps(kit.by_wheel(kit.hand(HANDS, 0).go("walk"), PACE), kit.Pace { start: 2.0, stop: 1.2, turn: 5.0, ..PACE }) }
 ```
 
 ## A body of your own
@@ -81,12 +82,13 @@ None of the styles: this one goes nowhere by the stick alone. A press of the jum
 
 ```blood
 fn moves(mut g: State) needs { api.World } {
-    let hand = kit.hands(mut g.me)
-    let way = hand.way(hand.yaw)
-    if hand.jump && g.breath <= 0.0 && hand.push > 0.3 { g.breath = 0.9; g.say.rumbles = .Some(kit.Rumble { strong: 0.3 }) }
+    let hand = kit.hand(HANDS, 0)
+    let go = hand.go("walk")
+    let way = go.way(go.yaw)
+    if hand.pressed("jump") && g.breath <= 0.0 && go.push > 0.3 { g.breath = 0.9; g.say.rumbles = .Some(kit.Rumble { strong: 0.3 }) }
     g.breath = std.f32.max(g.breath - 1.0 / 60.0, 0.0)
     let bursts = g.breath > 0.65
-    kit.steps(kit.Steps { way, speed: if bursts { 12.0 } else { 0.0 }, faces: if hand.push > 0.0 { .Some(std.f32.atan2(way.x, way.z)) } else { .None }, quick: 20.0 }, kit.Pace { start: 30.0, stop: 9.0, push: 90.0, ..PACE })
+    kit.steps(kit.Steps { way, speed: if bursts { 12.0 } else { 0.0 }, faces: if go.push > 0.0 { .Some(std.f32.atan2(way.x, way.z)) } else { .None }, quick: 20.0 }, kit.Pace { start: 30.0, stop: 9.0, push: 90.0, ..PACE })
 }
 ```
 
@@ -105,10 +107,10 @@ fn view(_g: State) -> kit.View needs { api.World } { kit.View { boom: 14.0, shou
 ```
 
 ```blood
-fn moves(mut g: State) needs { api.World } {
-    let hand = kit.hands(mut g.me)
+fn moves(mut _g: State) needs { api.World } {
+    let go = kit.hand(HANDS, 0).go("walk")
     let v = kit.speed_of(LEVEL, "marble")
-    let _ = kit.pushes(LEVEL, "marble", hand.way(0.0).scale(8.0 * hand.push).sub(kit.at(v.x, 0.0, v.z).scale(0.7)))
+    let _ = kit.pushes(LEVEL, "marble", go.way(0.0).scale(8.0 * go.push).sub(kit.at(v.x, 0.0, v.z).scale(0.7)))
 }
 ```
 
@@ -136,16 +138,54 @@ fn view(g: State) -> kit.View needs { api.World } {
 }
 ```
 
-**Some players get sick of it.** `steady` is theirs: 0 is all of it, 1 none, here and in every shot of a scene. A field of `State`, a key in `KEYS`, and at the end of `moves` what it does:
+**Some players get sick of it.** `steady` is theirs: 0 is all of it, 1 none, here and in every shot of a scene. A field of `State`, an action in `does`, a line for it in the way of the keys, and at the end of `moves` what it does:
 
 ```blood
     steady: f32 = 0.0,
 ```
 
 ```blood
-    kit.key("H", .Other),
+    kit.button("steady")
 ```
 
 ```blood
-    if kit.pressed(g.me, .Other) { g.steady = if g.steady < 1.0 { 1.0 } else { 0.0 } }
+    kit.by("steady", "H")
 ```
+
+```blood
+    if hand.pressed("steady") { g.steady = if g.steady < 1.0 { 1.0 } else { 0.0 } }
+```
+
+## Other hands
+
+The names in `HANDS` are yours, and so is how many there are. `kit.button` is down or not, `kit.axis` goes from -1 to 1, `kit.stick` is two of them, `kit.look` a stick that turns the look. An input that
+does two things, one that is none, and an action that nothing does are refused by `load`, `swap` and every other command, with the names.
+
+**Two at one screen.** Each half of the keyboard is a way, and a pad is one, so all three are free for whoever presses something of theirs first: they sit down at the lowest free seat, and `seats` says how many there are.
+
+```text
+pub const HANDS: kit.Hands = kit.Hands {
+    does: [kit.axis("steer"), kit.button("gas"), kit.button("horn")]
+    ways: [
+        kit.way("left keys", [kit.by("steer", "A D"), kit.by("gas", "W"), kit.by("horn", "Q")])
+        kit.way("arrows", [kit.by("steer", "Left Right"), kit.by("gas", "Up"), kit.by("horn", "Enter")])
+        kit.way("pad", [kit.by("steer", "pad.lstick.x"), kit.by("gas", "pad.rt"), kit.by("horn", "pad.west")])
+    ]
+    seats: 2
+}
+```
+
+`for seat in 0u32..2 { let h = kit.hand(HANDS, seat); if h.here { .. h.axis("steer") .. } }` drives both. `h.here` is false while nobody sits there, and while their pad is pulled out: the next pad that comes finds the
+seat again. `g.say.shuts_seats()` lets nobody new sit down, `g.say.frees_seat(1)` sends one away. A person of the level has a seat with `kit.person(..).at_seat(1)`, and then `h.go("walk")` moves them.
+`./duniya step 60 --seat 1 --push steer:1 --hold gas` is the second one.
+
+**The mouse as a pointer.** Say `g.say.frees_pointer()` in every tick in which it is free; without, it is caught and turns the look. `hand.pointer(0)` is where it is, with `.pressed`, `.down` and `.wheel`, and
+`p.on(LEVEL)` is the name of the piece under it, `p.at_height(0.0)` where it meets the ground. The ray lies on the tape: a click hits the same thing in any window. `./duniya step 1 --point gate --click`.
+
+**Letters.** `g.say.wants_letters()` in every tick in which one writes; then `if hand.types(mut g.name, 12) { .. }` keeps the line and says when Enter was pressed. The keys do nothing else meanwhile.
+`./duniya step 30 --letters "Ada\n"`.
+
+**Keys of the player's own.** Keep `mine: Vec<kit.Rebound> = []` in `State` and say `g.say.hands = g.mine.clone()` in every tick. `g.say.hears_input(0)` asks for the next key or button, `hand.heard()` is its name, and
+`HANDS.rebinds(mut g.mine, "keys", "jump", key)` puts it in or says why not. The menu for it is yours.
+
+**When in the tick.** `hand.ago("jump")` is how many ticks before the end of this one it went down, 0.4 for one not half a tick old: for a game that judges a beat.

@@ -42,6 +42,18 @@ R_DOLL = "a figure in the room plays its first clip"
 R_TAPE = "a tape with a pushed model plays again"
 R_MARK = "the room without models is the room it was"
 R_FRAME = "the deferred frame takes the brought models"
+PARTS, S_PARTS = "pkg/props/src/parts", "pkg/stage/src/parts"
+P_WHOLE = "a model whose parts nobody moves is one solid"
+P_WHEEL = "a wheel that rolls and is steered"
+P_HANGS = "a part that hangs on a part goes with it"
+P_BONES = "a file with a clip is drawn by bones, and its parts"
+P_NAMES = "a part that is not in the file is refused"
+P_SHARE = "things that move the same parts share their solids"
+P_GAME = "a wheel that a game rolls is drawn rolled"
+P_SAID = "a part or a model that is not there is said in words"
+RAIN = "rain wets a model under the open sky"
+TOLD = "a swap says which parts of which model"
+LONG = "an animal, which has a skeleton and is longer"
 # (what the fault is, package, file, text to find, text to put, what must catch it)
 PLANTS = [
     ("roughness is taken from red", "props", LOOK, "[p.rgba[i * 4 + 1].to_f32() / 255.0 * k.rough", "[p.rgba[i * 4].to_f32() / 255.0 * k.rough", CRATE),
@@ -95,7 +107,7 @@ PLANTS = [
     ("a turn goes the long way round", "props", FIGURE, "let side: f32 = if dot < 0.0 { -1.0 }", "let side: f32 = if dot < -9.0 { -1.0 }", EVEN),
     ("a figure's ball is that of its rest", "props", FIGURE, "b.reach * std.f32.max(w.x.length()", "0.3 * b.reach * std.f32.max(w.x.length()", REST),
     ("held out arms stop who walks by", "props", SHAPE, "b.jointed && d.y", "false && d.y", POST),
-    ("two figures share their bones", "props", DRAW, "[s.files[t.file].look.own(files[t.file], mut to) for t in s.things]", "[files[t.file].clone() for t in s.things]", POST),
+    ("two figures share their bones", "props", DRAW, "out.push(s.files[t.file].look.own(laid[w], mut to)); break", "out.push(laid[w].clone()); break", POST),
     ("a figure has no place in the frame before", "gfx", SKIN, "spans[i].old = if !had { 0 }", "spans[i].old = if had || !had { 0 }", WHOLE),
     ("the frame before's points are the ones that are written", "gfx", SKIN, "let set: u32 = if had { 1 - was.set } else { 0 }", "let set: u32 = 0", WHOLE),
     ("a figure's shadow stays as it was", "gfx", PACK, "if spans[k.runs[r].solid.to_u64()].from > 0 { shows", "if false { shows", STOOD + "|" + WHOLE),
@@ -104,8 +116,29 @@ PLANTS = [
     ("the second bone is not looked at", "gfx", SKIN, "bones[which.x] * share.x + bones[which.y] * share.y", "bones[which.x] * share.x + bones[which.x] * share.y", SHARED),
     ("a figure's normals stay as they were modelled", "gfx", SKIN, "fold(vec3<f32>(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n)))", "fold(n)", WHOLE),
     ("a figure that nobody bent is drawn", "gfx", SKIN, "        if !bent { fail", "        if false { fail", NONE),
-    ("a figure in the room is a tick ahead", "walk", "pkg/stage/src/lit", "r.room.world.tick.to_f32() - 1.0 + t)", "r.room.world.tick.to_f32())", R_DOLL),
+    ("a figure in the room is a tick ahead", "walk", "pkg/stage/src/lit", "r.room.world.tick.to_f32() - 1.0 + t, shifts)", "r.room.world.tick.to_f32(), shifts)", R_DOLL),
     ("brought models are not told where they were", "walk", WITH, "position: g3(part_way(was.position, now.position, t))", "position: g3(part_way(was.position, was.position, t))", R_FRAME),
+    ("part: every part is a piece of every solid", "props", PARTS, "s.corners > 0 && k.part_over(parts, s.node) == p.to_u32()", "s.corners > 0", P_WHOLE),
+    ("part: its corners are those of the whole", "props", PARTS, "(from.corners[i].to_u64() - p + base)", "(from.corners[i].to_u64())", P_WHOLE),
+    ("part: it turns about the model's foot", "props", PARTS, "s.through ?? t.at)", "s.through ?? gfx.v3(0.0, 0.0, 0.0))", P_WHEEL),
+    ("part: its own axes are the model's", "props", PARTS, "    if !s.own { return s.turn }", "    if true { return s.turn }", P_WHEEL),
+    ("part: scale is forgotten", "props", PARTS, "at.rotation.turn(m.to.scale(at.scale.x))", "at.rotation.turn(m.to)", P_WHEEL),
+    ("part: what hangs on it stays behind", "props", PARTS, "let base = if over == 0 {", "let base = if over < 99 {", P_HANGS),
+    ("part: a bone's part leaves out how its parent stands", "props", PARTS, "back.then(does).then(over).then(place)", "does.then(place)", P_BONES),
+    ("part: one of four alike is taken", "props", PARTS, "if found.len() == 1 { return", "if found.len() >= 1 { return", P_NAMES),
+    ("part: every thing has solids of its own", "props", DRAW, "if !out.any({ w => w.0 == i && w.1 == p })", "if true", P_SHARE),
+    ("part: there is no room for the pieces", "props", DRAW, "out.solids += f.look.apart(parts).len()", "out.solids += f.look.solids.len()", P_SHARE),
+    ("part: it is a tick behind", "stage", S_PARTS, "towards(shift_in(r.parts.now, i, n), t)", "towards(shift_in(r.parts.now, i, n), 0.0)", P_GAME),
+    ("part: where it was in the picture before is not told", "stage", "pkg/stage/src/lit", "before: s.was[s.next] ?? now, casts", "before: now, casts", P_GAME),
+    ("part: a wrong name is passed over in silence", "stage", S_PARTS, "{ if r.parts.wrong.len() < 4 &&", "{ if false &&", P_SAID),
+    ("part: what is no number is drawn", "stage", S_PARTS, "if p.fault() is .Some(why) {", "if p.fault() is .Some(why) && why.is_empty() {", P_SAID),
+    ("wet: a roof keeps nothing dry", "stage", S_PARTS, "if a.abs() <= 1.0 && b.abs() <= 1.0 &&", "if false &&", RAIN),
+    ("wet: the game's word for a material is not heard", "stage", S_PARTS, "for (name, w) in m.wets { if", "for (name, w) in m.wets { if false &&", RAIN),
+    ("wet: two of one file are wet alike", "stage", S_PARTS, "s.brought[n][i].material = mine", "s.materials[from.to_u64()] = s.materials[mine.to_u64()]", RAIN),
+    ("long: an animal is its rest's triangles", "props", SHAPE, "(asked is .ByRule && b.jointed) { return b.long", "(asked is .ByRule && false) { return b.long", LONG),
+    ("long: its slab is as wide as it is long", "props", SHAPE, "let half = std.f32.max(if along_x { wide_x } else { wide_z }, r)", "let half = r", LONG),
+    ("swap: the parts a game moves are not told", "stage", "pkg/stage/src/took", 'if p.model is .Some(m) { for n in m.parts {', 'if p.model is .Some(m) && m.parts.is_empty() { for n in m.parts {', TOLD),
+    ("swap: what of a model is another is not told", "stage", "pkg/stage/src/took", 'if x == "model" {', 'if x == "mode" {', TOLD),
     ("a log does not say with which models", "walk", WITH, '["${f.hash} ${f.name}" for f in r.shelf.files]', "[]", R_MARK),
 ]
 

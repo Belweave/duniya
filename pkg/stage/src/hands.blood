@@ -1,5 +1,7 @@
 /// From what the player's hands do to one record of the tape. The look is turned as often as there are pictures; the record is
 /// cut once a tick, and there everything is rounded, once: the simulation gets what the tape holds and nothing else.
+///
+/// A game's `kit.Hands` are made ready once (`bound`). In every picture each way is felt (`felt`), and what came of it is kept by the seat it belongs to (`seats.blood`).
 namespace stage
 
 /// How the room answers to the hands. A game's own numbers are in its `kit.View` (`Touch.by`).
@@ -16,32 +18,13 @@ pub struct Touch {
     lowest: f32 = -1.1
     highest: f32 = 0.75
 }
-
-/// The key of the system that a word of `kit.key` means; none for a button of the mouse.
-fn key_named(word: str) -> Option<host.Key> {
-    match word {
-        "Space" => .Some(.Space), "Enter" => .Some(.Enter), "Tab" => .Some(.Tab), "Backspace" => .Some(.Backspace), "Shift" => .Some(.Shift), "Control" => .Some(.Control), "Alt" => .Some(.Alt)
-        "Left" => .Some(.Left), "Right" => .Some(.Right), "Up" => .Some(.Up), "Down" => .Some(.Down), "Click" | "RightClick" | "MiddleClick" => .None
-        _ => if word.len() == 1 { .Some(.Char(std.bytes.of_str(word)[0])) } else { .None }
-    }
-}
-fn click_named(word: str) -> u8 { match word { "Click" => host.Button.Left.bit(), "RightClick" => host.Button.Right.bit(), "MiddleClick" => host.Button.Middle.bit(), _ => 0 } }
-
-/// What a key is for, as the loop asks it: the key or the click, and what it does.
-@derive(Copy) pub struct Bound { key: Option<host.Key>, click: u8, does: kit.Key }
-/// The game's list of keys, made ready once.
-pub fn bound(keys: Vec<kit.Bind>) -> Vec<Bound> { [Bound { key: key_named(k.key), click: click_named(k.key), does: k.does } for k in keys] }
-
-/// Whether something that does this is held, or was between two ticks.
-fn is_on(b: Vec<Bound>, i: host.Input, does: kit.Key) -> bool {
-    for k in b {
-        if k.does != does { continue }
-        if k.key is .Some(key) { if i.is_active(key) { return true } }
-        if k.click != 0 && (i.buttons | i.buttons_pressed) & k.click != 0 { return true }
-    }
-    false
-}
-fn axis(b: Vec<Bound>, i: host.Input, less: kit.Key, more: kit.Key) -> f32 { (if is_on(b, i, more) { 1.0f32 } else { 0.0 }) - (if is_on(b, i, less) { 1.0f32 } else { 0.0 }) }
+/// A key on the look is a stick pushed so far.
+const KEYS_TURN: f32 = 0.7
+const KEYS_TILT: f32 = 0.5
+/// A trigger is a button from here on.
+const TRIGGER_DOWN: f32 = 0.3
+/// The wheel on an axis: so many lines in one tick are all the way.
+const WHEEL_ALL: f32 = 4.0
 
 /// How the hands turn the look, by the game's view.
 pub fn Touch.by(move t: Touch, v: kit.View) -> Touch {
@@ -53,30 +36,220 @@ pub fn Touch.by(move t: Touch, v: kit.View) -> Touch {
     t.highest = v.highest * kit.TO_RADIANS
     t
 }
-
-/// The look after `seconds` with the hands as they are. `turned` is how far a held mouse went.
-pub fn look_on(touch: Touch, b: Vec<Bound>, look: camera.Look, pad: host.PadState, keys: host.Input, turned: host.Stick, seconds: f32) -> camera.Look {
-    let s = pad.right.shaped(touch.look_feel)
-    let x = s.x + axis(b, keys, .LookLeft, .LookRight) * 0.7
-    let y = s.y + axis(b, keys, .LookDown, .LookUp) * 0.5
-    look.turned(x * touch.turn * seconds + turned.x * touch.mouse, y * touch.tilt * seconds - turned.y * touch.mouse_up, touch.lowest, touch.highest)
+/// The look after `seconds` with a stick held so, and a mouse that went so far.
+fn Touch.turns(t: Touch, look: camera.Look, by: host.Stick, mouse: host.Stick, seconds: f32) -> camera.Look {
+    look.turned(by.x * t.turn * seconds + mouse.x * t.mouse, by.y * t.tilt * seconds - mouse.y * t.mouse_up, t.lowest, t.highest)
 }
 
-/// One tick's record. `keys` is settled: a tap between two ticks is in this one and not in the next.
-pub fn record_of(touch: Touch, b: Vec<Bound>, look: camera.Look, pad: host.PadState, mut keys: host.Input) -> sim.Input {
-    let go = pad.left.shaped(touch.move_feel)
-    let by_keys = host.Stick { x: axis(b, keys, .Leftwards, .Rightwards), y: axis(b, keys, .Backwards, .Forwards) }.shaped(host.Feel { dead: 0.0, full: 1.0 })
-    if go.x == 0.0 && go.y == 0.0 { go = by_keys }
-    let at = pad.right.shaped(touch.look_feel)
-    let buttons = pad.buttons
-    for k in b { let bit = k.does.bit(); if bit < 65536 && is_on(b, keys, k.does) { buttons = buttons | bit.to_u16() } }
-    let (run, aside) = (is_on(b, keys, .Fast), is_on(b, keys, .Soft))
-    keys.settle()
-    sim.Input {
-        move_x: host.rounded(go.x), move_y: host.rounded(go.y)
-        hands: .Some(sim.Hands {
-            look_x: host.rounded(at.x), look_y: host.rounded(at.y), left: if aside { 255 } else { host.rounded_trigger(pad.left_trigger) }, right: if run { 255 } else { host.rounded_trigger(pad.right_trigger) }
-            buttons, yaw: sim.yaw_units(look.yaw), pitch: sim.pitch_units(look.pitch)
-        })
+/// Where an input comes from, by one of the names in `kit.INPUTS`.
+@derive(Copy, Eq) pub enum Source { Key(host.Key), Click(u8), WheelUp, WheelDown, Pad(u16), LeftTrigger, RightTrigger, Mouse, Wheel, LeftStick, RightStick, Cross, LeftX, LeftY, RightX, RightY }
+fn source_of(word: str) -> Option<Source> {
+    if host.key_named(word) is .Some(k) { return .Some(.Key(k)) }
+    .Some(match word {
+        "Click" => .Click(host.Button.Left.bit()), "RightClick" => .Click(host.Button.Right.bit()), "MiddleClick" => .Click(host.Button.Middle.bit()), "WheelUp" => .WheelUp, "WheelDown" => .WheelDown
+        "pad.south" => .Pad(1), "pad.east" => .Pad(2), "pad.west" => .Pad(4), "pad.north" => .Pad(8), "pad.lb" => .Pad(16), "pad.rb" => .Pad(32), "pad.l3" => .Pad(64), "pad.r3" => .Pad(128)
+        "pad.up" => .Pad(256), "pad.down" => .Pad(512), "pad.left" => .Pad(1024), "pad.right" => .Pad(2048), "pad.options" => .Pad(8192), "pad.lt" => .LeftTrigger, "pad.rt" => .RightTrigger
+        "mouse" => .Mouse, "wheel" => .Wheel, "pad.lstick" => .LeftStick, "pad.rstick" => .RightStick, "pad.cross" => .Cross
+        "pad.lstick.x" => .LeftX, "pad.lstick.y" => .LeftY, "pad.rstick.x" => .RightX, "pad.rstick.y" => .RightY
+        _ => return .None
+    })
+}
+
+/// A line of a way: what kind of thing it does and where that lies in the record, and what does it.
+struct Line { kind: kit.ActionKind, slot: u64, by: Vec<Source> }
+struct BoundWay { name: str, keys: bool = false, pad: bool = false, mouse: bool = false, lines: Vec<Line> = [] }
+/// A game's hands made ready.
+pub struct Bound {
+    seats: u64 = 1
+    ways: Vec<BoundWay> = []
+    /// The game has a use for Tab, which else lets the mouse go.
+    takes_tab: bool = false
+    /// The mouse turns where somebody looks.
+    by_mouse: bool = false
+}
+pub fn bound(h: kit.Hands) -> Bound {
+    let out = Bound { seats: h.seats.to_u64() }
+    for w in h.ways {
+        let way = BoundWay { name: w.name.clone() }
+        for b in w.by {
+            let .Some((kind, slot)) = h.slot(b.act) else { continue }
+            let line = Line { kind, slot, by: [] }
+            for word in b.words() {
+                let .Some(s) = source_of(word) else { continue }
+                line.by.push(s)
+                if kit.is_of_pad(word) { way.pad = true } else { way.keys = true }
+                if s is .Mouse | .Click(_) | .Wheel | .WheelUp | .WheelDown { way.mouse = true }
+                if s is .Mouse { out.by_mouse = true }
+                if s == Source.Key(.Tab) { out.takes_tab = true }
+            }
+            way.lines.push(line)
+        }
+        out.ways.push(way)
+    }
+    out
+}
+
+/// What one way's hands do at a picture, or all the ways' of a game for one.
+@derive(Copy) struct Felt {
+    down: u64 = 0
+    /// Went down since the last tick, also when it is up again.
+    went: u64 = 0
+    axes: [f32; 16] = [0.0; 16]
+    /// How the look is pushed, and whether the mouse turns it.
+    look: host.Stick = host.Stick {}
+    mouse: bool = false
+    /// How long ago the first four that went went, in seconds; below 0 where nobody says.
+    ages: [Aged; 4] = [Aged {}; 4]
+}
+@derive(Copy) struct Aged { slot: u8 = 255, ago: f32 = -1.0 }
+/// What there is to feel: a pad, the keyboard and the mouse, and how far the wheel went. With `plain` a stick is as it says and not shaped: it was shaped before.
+struct Reach { pad: host.PadState = host.PadState {}, keys: Option<host.Input> = .None, notch: i32 = 0, plain: bool = false }
+
+fn Reach.stick(x: Reach, s: Source, feel: host.Feel) -> host.Stick {
+    let raw = match s { .LeftStick => x.pad.left, .RightStick => x.pad.right, .LeftX => host.Stick { x: x.pad.left.x }, .LeftY => host.Stick { y: x.pad.left.y }, .RightX => host.Stick { x: x.pad.right.x }, .RightY => host.Stick { y: x.pad.right.y }, _ => host.Stick {} }
+    if x.plain { raw } else { raw.shaped(feel) }
+}
+/// Whether an input is down, whether it went down, and how long ago.
+fn Reach.press(x: Reach, s: Source) -> (bool, bool, f32) {
+    let p = x.pad
+    match s {
+        .Pad(bit) => return (p.buttons & bit != 0, false, -1.0)
+        .LeftTrigger => return (p.left_trigger > TRIGGER_DOWN, false, -1.0)
+        .RightTrigger => return (p.right_trigger > TRIGGER_DOWN, false, -1.0)
+        _ => {}
+    }
+    let .Some(k) = x.keys else { return (false, false, -1.0) }
+    match s {
+        .Key(key) => {
+            let age: f32 = -1.0
+            for (of, ago) in k.key_ages { if of == key { age = ago } }
+            (k.is_held(key), k.was_pressed(key), age)
+        }
+        .Click(bit) => {
+            let age: f32 = -1.0
+            for (of, ago) in k.button_ages { if of == bit { age = ago } }
+            (k.buttons & bit != 0, k.buttons_pressed & bit != 0, age)
+        }
+        .WheelUp => (false, x.notch > 0, -1.0)
+        .WheelDown => (false, x.notch < 0, -1.0)
+        _ => (false, false, -1.0)
     }
 }
+fn Reach.on(x: Reach, s: Source) -> f32 { let (down, went, _) = x.press(s); if down || went { 1.0 } else { 0.0 } }
+
+/// How far an axis is by one line of it.
+fn Reach.along(x: Reach, by: Vec<Source>, feel: host.Feel) -> f32 {
+    if by.len() == 2 { return x.on(by[1]) - x.on(by[0]) }
+    match by[0] {
+        .LeftX | .RightX => x.stick(by[0], feel).x
+        .LeftY | .RightY => x.stick(by[0], feel).y
+        .LeftTrigger => std.f32.clamp(x.pad.left_trigger, 0.0, 1.0)
+        .RightTrigger => std.f32.clamp(x.pad.right_trigger, 0.0, 1.0)
+        .Wheel => if x.keys is .Some(k) { std.f32.clamp(k.scrolled / WHEEL_ALL, -1.0, 1.0) } else { 0.0 }
+        _ => x.on(by[0])
+    }
+}
+/// How far a stick is pushed by one line of it: up, left, down, right, or a whole stick.
+fn Reach.pushed(x: Reach, by: Vec<Source>, feel: host.Feel) -> host.Stick {
+    let four: Vec<Source> = if by.len() == 4 { by.clone() } else if by[0] is .Cross { [Source.Pad(256), .Pad(1024), .Pad(512), .Pad(2048)] } else { return x.stick(by[0], feel) }
+    let s = host.Stick { x: x.on(four[3]) - x.on(four[1]), y: x.on(four[0]) - x.on(four[2]) }
+    s.shaped(host.Feel { dead: 0.0, full: 1.0 })
+}
+
+/// Feels one way. Of two lines for one axis the one that is pushed further counts.
+fn BoundWay.felt(w: BoundWay, touch: Touch, x: Reach, mut out: Felt) {
+    for l in w.lines {
+        if l.by.is_empty() { continue }
+        match l.kind {
+            .Button => for s in l.by {
+                let (down, went, age) = x.press(s)
+                let bit = 1u64 << l.slot
+                if down { out.down = out.down | bit }
+                if went {
+                    out.went = out.went | bit
+                    if age >= 0.0 { for k in 0..4 { if out.ages[k].slot == l.slot.to_u8() { break }; if out.ages[k].slot == 255 { out.ages[k] = Aged { slot: l.slot.to_u8(), ago: age }; break } } }
+                }
+            }
+            .Axis => { let v = x.along(l.by, touch.move_feel); if v.abs() > out.axes[l.slot].abs() { out.axes[l.slot] = v } }
+            .Stick => {
+                let s = x.pushed(l.by, touch.move_feel)
+                let (a, b) = (out.axes[l.slot], out.axes[l.slot + 1])
+                if s.x * s.x + s.y * s.y > a * a + b * b { out.axes[l.slot] = s.x; out.axes[l.slot + 1] = s.y }
+            }
+            .Look => {
+                if l.by[0] is .Mouse { out.mouse = x.keys is .Some(_); continue }
+                let s = x.pushed(l.by, touch.look_feel)
+                if l.by.len() == 4 || l.by[0] is .Cross { s = host.Stick { x: s.x * KEYS_TURN, y: s.y * KEYS_TILT } }
+                out.look = host.Stick { x: out.look.x + s.x, y: out.look.y + s.y }
+                out.axes[l.slot] = std.f32.clamp(out.look.x, -1.0, 1.0)
+                out.axes[l.slot + 1] = std.f32.clamp(out.look.y, -1.0, 1.0)
+            }
+        }
+    }
+}
+/// Whether anything of it is pushed far enough to be meant.
+fn Felt.leans(f: Felt) -> bool { for a in f.axes { if a.abs() > 0.5 { return true } }; false }
+fn rounded_axes(a: [f32; 16]) -> [i8; 16] { let out: [i8; 16] = [0; 16]; for i in 0..16 { out[i] = host.rounded(a[i]) }; out }
+
+// ---- a record of the time before games named their actions ----------------------------------
+
+/// A record in the form that names no action, as a game's hands hear it: the pad that made it, or that the keys stood for, does what the game says a pad does. Its own numbers stay beside
+/// that. `before` is the record of the tick before. One in the game's words is as it is.
+pub fn heard(b: Bound, now: sim.Input, before: sim.Input) -> sim.Input {
+    let .Some(h) = now.hands else { return now }
+    if now.acts is .Some(_) || b.ways.is_empty() { return now }
+    let f = b.old_felt(now)
+    let was = if before.hands is .Some(_) { b.old_felt(before).down } else { 0 }
+    sim.Input { acts: .Some(sim.Acts { down: f.down, pressed: f.down & ~was, axes: rounded_axes(f.axes), yaw: h.yaw, pitch: h.pitch }), ..now }
+}
+fn Bound.old_felt(b: Bound, i: sim.Input) -> Felt {
+    let h = i.hands ?? sim.Hands {}
+    let part = 1.0f32 / 127.0
+    let pad = host.PadState { there: true, buttons: h.buttons, left_trigger: h.left.to_f32() / 255.0, right_trigger: h.right.to_f32() / 255.0
+        left: host.Stick { x: i.move_x.to_f32() * part, y: i.move_y.to_f32() * part }, right: host.Stick { x: h.look_x.to_f32() * part, y: h.look_y.to_f32() * part } }
+    let out = Felt {}
+    for w in b.ways { w.felt(Touch {}, Reach { pad, plain: true }, mut out) }
+    out
+}
+
+/// The records of a tick of a tape, each action where the game that runs now has it. `words` is what the tape says of them there (`sim.Tape.words_at`).
+pub fn as_named(inputs: [sim.Input], words: str, hands: kit.Hands) -> Vec<sim.Input> {
+    let out = inputs.to_vec()
+    if words.is_empty() || words == hands.text() { return out }
+    let were = kit.acts_of(words)
+    for i in mut out { i = renamed(i, were, hands.does) }
+    out
+}
+
+/// A record in the words of one set of hands, for a game that has another now: each action is found again by its name and its kind, and what there is no more is left out.
+pub fn renamed(i: sim.Input, from: [kit.Action], to: [kit.Action]) -> sim.Input {
+    let .Some(a) = i.acts else { return i }
+    let out = sim.Acts { down: 0, pressed: 0, axes: [0; 16], when: [0; 4], ..a }
+    let (buttons, axes): (u64, u64) = (0, 0)
+    for k in 0..to.len {
+        let t: view kit.Action = to[k]
+        let wide: u64 = match t.kind { .Button => 0, .Axis => 1, _ => 2 }
+        if kit.slot_among(from, t.name) is .Some((kind, at)) && kind == t.kind {
+            if wide == 0 {
+                out.down = out.down | ((a.down >> at & 1) << buttons)
+                out.pressed = out.pressed | ((a.pressed >> at & 1) << buttons)
+            }
+            for n in 0..wide { if axes + n < 16 && at + n < 16 { out.axes[axes + n] = a.axes[at + n] } }
+        }
+        if wide == 0 { buttons += 1 } else { axes += wide }
+    }
+    // The times go with their presses, in the new order.
+    let place: u64 = 0
+    for bit in 0u64..64 {
+        if out.pressed >> bit & 1 == 0 || place >= 4 { continue }
+        for old in 0u64..64 {
+            if a.pressed >> old & 1 == 0 || button_at(from, old) != button_at(to, bit) { continue }
+            let nth = std.u64.popcount(a.pressed & ((1u64 << old) - 1))
+            if nth < 4 { out.when[place] = a.when[nth] }
+        }
+        place += 1
+    }
+    sim.Input { acts: .Some(out), ..i }
+}
+/// The place among the actions of the button of a bit; no button has the length of the list, and that is no other's.
+fn button_at(does: [kit.Action], bit: u64) -> str { let n: u64 = 0; for k in 0..does.len { if does[k].kind is .Button { if n == bit { return does[k].name.clone() }; n += 1 } }; "" }

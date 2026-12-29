@@ -1,0 +1,230 @@
+/// The one window of an iPhone, through UIKit, found at run time as AppKit is on a Mac: a view whose own layer is Metal's, the display's own beat, the
+/// edges that the phone keeps for itself, and being put away.
+///
+/// UIKit wants the program's first thread and never gives it back (`UIApplicationMain`), and a game's loop never returns either. So the loop runs inside one
+/// call that UIKit makes (`duniyaPlays:`), and `Phone.next` turns UIKit's own run loop once a frame until the display asks for a picture: touches, turning
+/// and leaving are told in there. While the game is put away the display asks for nothing, the call does not come back, and nothing is drawn, for a phone
+/// ends a program that uses the chip when it is not seen.
+namespace host
+
+/// What a phone's window needs of the system.
+pub extern service PhoneSystem {
+    @target(os: "macos") fn open_library(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn find(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @c_symbol("duniya_host_phone_layer") fn layer() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("duniya_host_phone_yes") fn yes() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("duniya_host_phone_edges") fn edges() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("duniya_host_phone_scene") fn scene() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>
+    @c_symbol("duniya_host_phone_plays") fn plays() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("duniya_host_phone_beat") fn beat() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @indirect fn look_up(f: u64, name: std.ffi.CStr) -> u64
+    @indirect fn plain(f: u64) -> u64
+    @indirect fn tell(f: u64, x: u64)
+    @indirect fn drop_pool(f: u64, pool: u64)
+    @indirect fn new_class(f: u64, parent: u64, name: std.ffi.CStr, extra: u64) -> u64
+    @indirect fn add_method(f: u64, class: u64, selector: u64, procedure: u64, types: std.ffi.CStr) -> i32
+    @indirect fn add_protocol(f: u64, class: u64, protocol: u64) -> i32
+    @indirect fn class_of_object(f: u64, object: u64) -> u64
+    @indirect fn main_of_application(f: u64, count: i32, words: u64, principal: u64, delegate: u64) -> i32
+    @indirect fn turn(f: u64, mode: u64, seconds: f64, one: bool) -> i32
+    @indirect fn leave(f: u64, code: i32)
+    @indirect fn length(f: u64, text: u64) -> u64
+    @indirect fn write(f: u64, to: i32, text: u64, bytes: u64) -> i64
+    // Messages, by what they take and give.
+    @indirect fn get(f: u64, to: u64, selector: u64) -> u64
+    @indirect fn get_f64(f: u64, to: u64, selector: u64) -> f64
+    @indirect fn get_area(f: u64, to: u64, selector: u64) -> Area
+    @indirect fn get_with(f: u64, to: u64, selector: u64, x: u64) -> u64
+    @indirect fn get_with_two(f: u64, to: u64, selector: u64, x: u64, y: u64) -> u64
+    @indirect fn set_f64(f: u64, to: u64, selector: u64, x: f64)
+    @indirect fn set_rate(f: u64, to: u64, selector: u64, least: f32, most: f32, liked: f32)
+    @indirect fn text(f: u64, to: u64, selector: u64, name: std.ffi.CStr) -> u64
+    @indirect fn later(f: u64, to: u64, selector: u64, what: u64, with: u64, seconds: f64)
+}
+
+/// How much of each side of the picture is not for what has to be read or touched: the notch or the island, the round corners, the line at the bottom.
+/// In dots; nothing on a Mac and on a page.
+@derive(Copy, Eq, Show) pub struct Edges { pub top: u32 = 0, pub left: u32 = 0, pub bottom: u32 = 0, pub right: u32 = 0 }
+
+@derive(Copy) struct Phone {
+    send: u64 = 0
+    register: u64 = 0
+    class_of: u64 = 0
+    app: u64 = 0
+    view_: u64 = 0
+    link: u64 = 0
+    mode: u64 = 0
+    turn: u64 = 0
+    /// When the display last asked for a picture, by its own clock.
+    last: f64 = 0.0
+    /// All that had happened was told: the next question is that of a new frame, and waits for the display.
+    told: bool = true
+    width: u32 = 0
+    height: u32 = 0
+}
+
+const SCENE: std.ffi.CStr = c"DuniyaPhoneScene"
+const APP: std.ffi.CStr = c"DuniyaPhoneApp"
+const VIEW: std.ffi.CStr = c"DuniyaPhoneView"
+const HOLDER: std.ffi.CStr = c"DuniyaPhoneHolder"
+/// `UIRectEdgeAll`: a swipe from an edge is the game's the first time, and the phone's the second.
+const ALL_EDGES: u64 = 15
+/// `UIApplicationStateBackground`.
+const AWAY: u64 = 2
+/// Pictures a second. The tick is a 60th, and more pictures than that would only warm the phone.
+const RATE: f32 = 60.0
+
+fn phone_symbol(name: std.ffi.CStr) -> u64 needs { PhoneSystem } {
+    // `RTLD_DEFAULT`: in everything that is loaded.
+    if std.os.target() is std.os.Os.MacOs { return PhoneSystem.find(-2, name) }
+    0
+}
+
+/// What sends messages, or nothing where there is no UIKit: on every Mac.
+fn Phone.found() -> Phone needs { PhoneSystem } {
+    if std.os.target() is std.os.Os.MacOs {
+        if PhoneSystem.open_library(OBJC, 2) == 0 || PhoneSystem.open_library(c"/System/Library/Frameworks/UIKit.framework/UIKit", 2) == 0 || PhoneSystem.open_library(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore", 2) == 0 { return Phone {} }
+    }
+    Phone { send: phone_symbol(c"objc_msgSend"), register: phone_symbol(c"sel_registerName"), class_of: phone_symbol(c"objc_getClass") }
+}
+
+fn Phone.is_there(p: Phone) -> bool { p.send != 0 }
+fn Phone.selector(p: Phone, name: std.ffi.CStr) -> u64 needs { PhoneSystem } { PhoneSystem.look_up(p.register, name) }
+fn Phone.class(p: Phone, name: std.ffi.CStr) -> u64 needs { PhoneSystem } { PhoneSystem.look_up(p.class_of, name) }
+fn Phone.get(p: Phone, to: u64, name: std.ffi.CStr) -> u64 needs { PhoneSystem } { PhoneSystem.get(p.send, to, p.selector(name)) }
+fn Phone.get_with(p: Phone, to: u64, name: std.ffi.CStr, x: u64) -> u64 needs { PhoneSystem } { PhoneSystem.get_with(p.send, to, p.selector(name), x) }
+fn Phone.words(p: Phone, t: std.ffi.CStr) -> u64 needs { PhoneSystem } { PhoneSystem.text(p.send, p.class(c"NSString"), p.selector(c"stringWithUTF8String:"), t) }
+
+/// A class of ours below one of UIKit's, with what it answers. UIKit refuses a delegate that does not say by a protocol that it is one.
+fn Phone.new_class(p: Phone, parent: std.ffi.CStr, name: std.ffi.CStr, protocol: std.ffi.CStr, methods: Vec<(std.ffi.CStr, u64, std.ffi.CStr)>) -> u64 needs { PhoneSystem } {
+    let class = PhoneSystem.new_class(phone_symbol(c"objc_allocateClassPair"), p.class(parent), name, 0)
+    for m in methods { let _ = PhoneSystem.add_method(phone_symbol(c"class_addMethod"), class, p.selector(m.0), m.1, m.2) }
+    let says = PhoneSystem.look_up(phone_symbol(c"objc_getProtocol"), protocol)
+    if says != 0 { let _ = PhoneSystem.add_protocol(phone_symbol(c"class_addProtocol"), class, says) }
+    PhoneSystem.tell(phone_symbol(c"objc_registerClassPair"), class)
+    class
+}
+
+/// Gives the program to UIKit, which calls `game` when there is a screen to play on, and never comes back but where there is no UIKit. `count` and `words` are
+/// what the system began the program with. `game` is the address of a function of C's kind with nothing to take, that gives one more than the code to
+/// end with: 0 is what a function of Blood gives that stopped in its middle, and then the program ends with 70.
+/// The app's Info.plist must name `DuniyaPhoneScene` as the class of its scene's delegate.
+pub fn on_phone(count: i32, words: u64, game: u64) -> i32 needs { PhoneSystem } {
+    let p = Phone.found()
+    if !p.is_there() { return 2 }
+    let pool = PhoneSystem.plain(phone_symbol(c"objc_autoreleasePoolPush"))
+    let _ = p.new_class(c"UIResponder", SCENE, c"UIWindowSceneDelegate", [(c"scene:willConnectToSession:options:", PhoneSystem.scene().raw(), c"v@:@@@"), (c"duniyaPlays:", PhoneSystem.plays().raw(), c"v@:@"), (c"duniyaGame", game, c"i@:")])
+    let _ = p.new_class(c"UIResponder", APP, c"UIApplicationDelegate", [])
+    let view_ = p.new_class(c"UIView", VIEW, c"", [])
+    // What a class itself answers is a method of the class of that class.
+    let _ = PhoneSystem.add_method(phone_symbol(c"class_addMethod"), PhoneSystem.class_of_object(phone_symbol(c"object_getClass"), view_), p.selector(c"layerClass"), PhoneSystem.layer().raw(), c"#@:")
+    let _ = p.new_class(c"UIViewController", HOLDER, c"", [(c"prefersStatusBarHidden", PhoneSystem.yes().raw(), c"B@:"), (c"prefersHomeIndicatorAutoHidden", PhoneSystem.yes().raw(), c"B@:"), (c"preferredScreenEdgesDeferringSystemGestures", PhoneSystem.edges().raw(), c"Q@:"), (c"duniyaBeat:", PhoneSystem.beat().raw(), c"v@:@")])
+    let name = p.get(p.words(APP), c"retain")
+    PhoneSystem.drop_pool(phone_symbol(c"objc_autoreleasePoolPop"), pool)
+    PhoneSystem.main_of_application(phone_symbol(c"UIApplicationMain"), count, words, 0, name)
+}
+
+@c_fn("duniya_host_phone_yes") pub fn phone_says_yes(_to: u64, _selector: u64) -> u64 { 1 }
+@c_fn("duniya_host_phone_edges") pub fn phone_defers(_to: u64, _selector: u64) -> u64 { ALL_EDGES }
+@c_fn("duniya_host_phone_layer") pub fn phone_layer(_to: u64, _selector: u64) -> u64 {
+    if std.os.target() is std.os.Os.MacOs { provide { std.Unsafe } { provide { PhoneSystem } { return Phone.found().class(c"CAMetalLayer") } } }
+    0
+}
+
+/// There is a screen. The game begins from the run loop and not from in here: UIKit takes a program for hung whose beginning does not end.
+@c_fn("duniya_host_phone_scene") pub fn phone_scene(to: u64, _selector: u64, _scene: u64, _session: u64, _options: u64) {
+    if std.os.target() is std.os.Os.MacOs { provide { std.Unsafe } { provide { PhoneSystem } {
+        let p = Phone.found()
+        PhoneSystem.later(p.send, to, p.selector(c"performSelector:withObject:afterDelay:"), p.selector(c"duniyaPlays:"), 0, 0.0)
+    } } }
+}
+
+@c_fn("duniya_host_phone_plays") pub fn phone_plays(to: u64, _selector: u64, _with: u64) {
+    if std.os.target() is std.os.Os.MacOs { provide { std.Unsafe } { provide { PhoneSystem } {
+        let code = (Phone.found().get(to, c"duniyaGame") & 0xFFFF_FFFF).to_i32()
+        if code == 0 { says_what_stopped() }
+        PhoneSystem.leave(phone_symbol(c"exit"), if code == 0 { 70 } else { code - 1 })
+    } } }
+}
+
+/// A program of Blood that stops in its middle says why. A library does not: it keeps the words for whoever called it, and that is the phone.
+fn says_what_stopped() needs { PhoneSystem } {
+    let said = phone_symbol(c"blood_last_trap_msg")
+    if said == 0 { return }
+    let text = PhoneSystem.plain(said)
+    let (write, length) = (phone_symbol(c"write"), phone_symbol(c"strlen"))
+    if text != 0 { let _ = PhoneSystem.write(write, 2, text, PhoneSystem.length(length, text)) }
+}
+
+/// The display asks for a picture: the turn of the run loop that waits for it is over.
+@c_fn("duniya_host_phone_beat") pub fn phone_beat(_to: u64, _selector: u64, _link: u64) {
+    if std.os.target() is std.os.Os.MacOs { provide { std.Unsafe } { provide { PhoneSystem } { PhoneSystem.tell(phone_symbol(c"CFRunLoopStop"), PhoneSystem.plain(phone_symbol(c"CFRunLoopGetCurrent"))) } } }
+}
+
+/// The window on the phone's screen. `on_phone` must have called whoever asks.
+fn Phone.open(mut p: Phone) needs { PhoneSystem } fails { Error } {
+    let pool = PhoneSystem.plain(phone_symbol(c"objc_autoreleasePoolPush"))
+    defer PhoneSystem.drop_pool(phone_symbol(c"objc_autoreleasePoolPop"), pool)
+    p.app = p.get(p.class(c"UIApplication"), c"sharedApplication")
+    let scene = p.get(p.get(p.get(p.app, c"connectedScenes"), c"allObjects"), c"firstObject")
+    if scene == 0 { fail Error { why: "no window: the phone has given this program no screen (host.on_phone begins it)" } }
+    let window = p.get_with(p.get(p.class(c"UIWindow"), c"alloc"), c"initWithWindowScene:", scene)
+    let holder = p.get(p.class(HOLDER), c"new")
+    p.view_ = p.get(p.class(VIEW), c"new")
+    let _ = p.get_with(holder, c"setView:", p.view_)
+    let _ = p.get_with(window, c"setRootViewController:", holder)
+    let _ = p.get(window, c"makeKeyAndVisible")
+    PhoneSystem.set_f64(p.send, p.view_, p.selector(c"setContentScaleFactor:"), PhoneSystem.get_f64(p.send, p.get(scene, c"screen"), p.selector(c"nativeScale")))
+    // The game says when it is over; nobody touches a phone for a while who plays with a pad.
+    let _ = p.get_with(p.app, c"setIdleTimerDisabled:", 1)
+    p.mode = p.get(p.words(c"kCFRunLoopDefaultMode"), c"retain")
+    p.turn = phone_symbol(c"CFRunLoopRunInMode")
+    p.link = p.get(p.get_two(p.class(c"CADisplayLink"), c"displayLinkWithTarget:selector:", holder, p.selector(c"duniyaBeat:")), c"retain")
+    PhoneSystem.set_rate(p.send, p.link, p.selector(c"setPreferredFrameRateRange:"), RATE, RATE, RATE)
+    // The one mode that is turned. "Common modes" would be known by its constant's address and not by its name.
+    let _ = p.get_two(p.link, c"addToRunLoop:forMode:", p.get(p.class(c"NSRunLoop"), c"mainRunLoop"), p.mode)
+    let (width, height) = p.dots()
+    p.width = width
+    p.height = height
+}
+fn Phone.get_two(p: Phone, to: u64, name: std.ffi.CStr, x: u64, y: u64) -> u64 needs { PhoneSystem } { PhoneSystem.get_with_two(p.send, to, p.selector(name), x, y) }
+
+fn Phone.scale(p: Phone) -> f64 needs { PhoneSystem } { PhoneSystem.get_f64(p.send, p.view_, p.selector(c"contentScaleFactor")) }
+fn Phone.dots(p: Phone) -> (u32, u32) needs { PhoneSystem } {
+    let (r, scale) = (PhoneSystem.get_area(p.send, p.view_, p.selector(c"bounds")), p.scale())
+    (in_dots(r.width, scale), in_dots(r.height, scale))
+}
+
+/// `UIEdgeInsets` are four numbers: top, left, bottom, right.
+fn Phone.kept_edges(p: Phone) -> Edges needs { PhoneSystem } {
+    if p.view_ == 0 { return Edges {} }
+    let (e, scale) = (PhoneSystem.get_area(p.send, p.view_, p.selector(c"safeAreaInsets")), p.scale())
+    Edges { top: in_dots(e.x, scale), left: in_dots(e.y, scale), bottom: in_dots(e.width, scale), right: in_dots(e.height, scale) }
+}
+fn in_dots(points: f64, scale: f64) -> u32 { (points * scale + 0.5).to_u32() }
+
+/// What happened since the frame before, one thing at a time. The first question of a frame waits for the display.
+fn Phone.next(mut p: Phone) -> Option<Event> needs { PhoneSystem } {
+    let pool = PhoneSystem.plain(phone_symbol(c"objc_autoreleasePoolPush"))
+    defer PhoneSystem.drop_pool(phone_symbol(c"objc_autoreleasePoolPop"), pool)
+    if p.told { p.told = false; p.waits() }
+    let (width, height) = p.dots()
+    if width != p.width || height != p.height {
+        p.width = width
+        p.height = height
+        return .Some(.Resized { width, height })
+    }
+    p.told = true
+    .None
+}
+
+/// Turns UIKit's run loop until the display asks for a picture of a game that is seen.
+fn Phone.waits(mut p: Phone) needs { PhoneSystem } {
+    loop {
+        let _ = PhoneSystem.turn(p.turn, p.mode, 0.25, false)
+        let now = PhoneSystem.get_f64(p.send, p.link, p.selector(c"timestamp"))
+        if now != p.last && p.get(p.app, c"applicationState") != AWAY { p.last = now; break () }
+    }
+}
+
+fn Phone.close(p: Phone) needs { PhoneSystem } { let _ = p.get(p.link, c"invalidate") }

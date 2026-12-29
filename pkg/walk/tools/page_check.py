@@ -29,7 +29,7 @@ OUT, PROOF, PAGE, TWIN = ROOT / "pkg/walk/out", ROOT / "out/page-proof", ROOT / 
 SIZE = (1280, 800)
 DENSE = ["--force-device-scale-factor=1.5"]  # then the canvas is 1920x1200, as the window is
 # A pad that nobody holds. `script` is [looks, left x, left y, right x, right y, right trigger, south]..., sixty looks a second.
-PAD = """window.pad = null; navigator.getGamepads = () => [window.pad && { connected: true, mapping: 'standard', timestamp: 1, axes: pad.axes, buttons: Array.from({ length: 17 }, (_, i) => ({ value: pad.down?.[i] ?? 0, pressed: !!pad.down?.[i] })) }]
+PAD = """window.pad = null; navigator.getGamepads = () => [window.pad && { id: 'made up', connected: true, mapping: 'standard', timestamp: 1, axes: pad.axes, buttons: Array.from({ length: 17 }, (_, i) => ({ value: pad.down?.[i] ?? 0, pressed: !!pad.down?.[i] })) }]
 window.follow = (script, again) => { const from = performance.now(), all = script.reduce((a, s) => a + s[0], 0); Object.defineProperty(window, 'pad', { get() {
   let n = (performance.now() - from) * 0.06; if (again) n %= all; for (const [looks, x, y, rx, ry, rt, south] of script) { if (n < looks) return { axes: [x, -y, rx, -ry], down: { 7: rt, 0: south } }; n -= looks } return null } }) }
 """

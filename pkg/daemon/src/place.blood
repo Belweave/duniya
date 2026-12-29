@@ -15,8 +15,10 @@ pub struct PlayerNow {
     pub at: daemon.At,
     /// Which way the camera looks, in degrees: 0 is along +z, 90 along +x.
     pub looks: f64,
-    /// The prompt that is on the picture now, as `KEY: what it does`; empty for none. `step --use-it` presses E.
+    /// The prompt that is on the picture now, as `KEY: what it does`; empty for none.
     pub prompt: str,
+    /// The game's own name for what the prompt offers: `step --press NAME` does it. Empty for none.
+    pub press: str,
     /// The line of words that is on the picture now; empty for none.
     pub line: str,
     /// The lines that came up in these ticks, each as `tick N: WORDS`, also those that have gone again; six at most.
@@ -26,23 +28,6 @@ pub struct PlayerNow {
     /// The sounds the game started in these ticks, each as `tick N NAME`, eight at most. Steps and what the level lets groan are not among them: `listen` has all.
     pub sounds: Vec<str>,
 }
-
-/// What the player's hands hold for the ticks of one `step`.
-pub struct Steer {
-    pub walk: Option<daemon.Walk> = .None
-    /// Steps of 0.006 radians a tick.
-    pub turn: i32 = 0
-    pub tilt: i32 = 0
-    pub jump: bool = false
-    pub run: bool = false
-    pub use_: bool = false
-    pub torch: bool = false
-    pub skip: bool = false
-    pub soft: bool = false
-    /// A place to walk to, straight: a thing's name, or X,Z.
-    pub to: str = ""
-}
-pub fn Steer.asks(s: daemon.Steer) -> bool { s.walk is .Some(_) || s.turn != 0 || s.tilt != 0 || s.jump || s.run || s.use_ || s.torch || s.skip || s.soft || !s.to.is_empty() }
 
 /// How near `--to` comes, in metres over the ground.
 priv const THERE: f32 = 0.35
@@ -65,8 +50,8 @@ priv fn goal_of(s: daemon.Scene, to: str) -> Option<(f32, f32)> fails { cmd.Refu
     .Some((at.x, at.z))
 }
 
-priv fn way_to(s: daemon.Scene, goal: (f32, f32)) -> (f32, f32) {
-    let me = s.world.walkers[0].mover.pos
+priv fn way_to(s: daemon.Scene, goal: (f32, f32), seat: u32) -> (f32, f32) {
+    let me = s.world.walkers[walker_of(s, seat)].mover.pos
     let (x, z) = (goal.0 - me.x, goal.1 - me.z)
     (core.maths.sqrt(x * x + z * z), core.maths.atan2(x, z))
 }
@@ -76,74 +61,25 @@ priv fn look_now(s: daemon.Scene) -> camera.Look {
     // A game that has turned the player's look has the word.
     if !s.shown.is_empty() && s.shown[0].say.looks is .Some(to) { return stage.look_to(to) }
     if s.world.tick > 0 && s.world.tick <= s.tape.len() {
-        if s.tape.at(s.world.tick - 1).input(0).hands is .Some(h) { return camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } }
+        if stage.look_in(s.tape.at(s.world.tick - 1).input(0)) is .Some(l) { return l }
     }
     if s.turned is .Some(l) { return l }
     camera.Look { yaw: if s.world.walkers.is_empty() { 0.0 } else { s.world.walkers[0].facing }, pitch: 0.0 }
 }
 
 /// The player's part of a step's answer.
-priv fn player_now(s: daemon.Scene, goal: Option<(f32, f32)>, sounds: Vec<str>, told: Vec<str>) -> Option<daemon.PlayerNow> {
+priv fn player_now(s: daemon.Scene, seat: u32, goal: Option<(f32, f32)>, sounds: Vec<str>, told: Vec<str>) -> Option<daemon.PlayerNow> {
     if s.shown.is_empty() { return .None }
-    let m = s.world.walkers[0].mover
+    let m = s.world.walkers[walker_of(s, seat)].mover
     let say: view kit.Say = s.shown[0].say
-    let degrees = look_now(s).yaw * 57.29578
+    let degrees = look_of(s, seat).yaw * 57.29578
     .Some(daemon.PlayerNow {
         at: at_of(phys.Vec3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z)), looks: (degrees * 10.0).to_i64().to_f64() / 10.0
-        prompt: match say.prompt { .Some(p) => "${stage.key_word(p.key, .Keys, s.shown[0].keys)}: ${p.does}", .None => "" }
+        prompt: match say.prompt { .Some(p) => "${s.shown[0].in_hand().word(p.key, 0, "")}: ${p.does}", .None => "" }
+        press: match say.prompt { .Some(p) => p.key.clone(), .None => "" }
         line: if say.left == 0 { "" } else if say.who.is_empty() { say.line.clone() } else { "${say.who}: ${say.line}" }
-        arrived: match goal { .Some(g) => .Some(way_to(s, g).0 <= THERE), .None => .None }, sounds: sounds.clone(), told: told.clone()
+        arrived: match goal { .Some(g) => .Some(way_to(s, g, seat).0 <= THERE), .None => .None }, sounds: sounds.clone(), told: told.clone()
     })
-}
-
-/// The buttons that were down in the last tick of the tape: one that is down still is not pressed by being held.
-priv fn down_now(s: daemon.Scene) -> u16 {
-    if s.world.tick > 0 && s.world.tick <= s.tape.len() && s.tape.at(s.world.tick - 1).input(0).hands is .Some(h) { h.buttons } else { 0 }
-}
-priv const USE: u16 = 4
-priv const TORCH: u16 = 128
-priv const SKIP: u16 = 2
-/// The buttons a step presses once.
-pub fn Steer.presses(a: daemon.Steer) -> u16 { (if a.use_ { USE } else { 0 }) | (if a.torch { TORCH } else { 0 }) | (if a.skip { SKIP } else { 0 }) }
-/// Which of them are down in the step's tick `i`: the torch's and the scene's for the first tick only, the one for doing things as long as the step is. One that `was` down when
-/// the step began is let go for a tick first, or its press would be none.
-pub fn Steer.down(a: daemon.Steer, i: u64, was: u16) -> u16 {
-    let asked = a.presses()
-    let late = asked & was
-    let out: u16 = 0
-    for b in [USE, TORCH, SKIP] {
-        if asked & b == 0 { continue }
-        let first: u64 = if late & b != 0 { 1 } else { 0 }
-        if i == first || i > first && b == USE { out = out | b }
-    }
-    out
-}
-
-/// One tick's input from what is held. In a game's own place the stick is the player's, as the camera looks; in the gym it is as the walker faces.
-priv fn hands_of(s: daemon.Scene, a: daemon.Steer, pressed: u16, mut look: camera.Look, goal: Option<(f32, f32)>) -> sim.Input {
-    let walks = a.walk
-    let turn = a.turn
-    let slant: Option<f32> = .None
-    if goal is .Some(g) && !s.world.walkers.is_empty() {
-        let (far, way) = way_to(s, g)
-        walks = if far > THERE { .Some(.Forward) } else { .None }
-        if far > THERE {
-            if s.place.is_empty() { turn = std.num.clamp((core.maths.wrap_angle(way - s.world.walkers[0].facing) / 0.006).to_i32(), -127, 127) }
-            // Where the view is turned by nothing, up on the stick is where it looks.
-            else if !s.shown.is_empty() && s.shown[0].view.round is .Some(held) { slant = .Some(core.maths.wrap_angle(held * kit.TO_RADIANS - way)); look.yaw = way } else { look.yaw = way }
-        }
-    }
-    let plain = daemon.input_of(walks, if s.place.is_empty() { turn } else { 0 }, if s.place.is_empty() { a.jump } else { false })
-    if s.place.is_empty() { return plain }
-    if slant is .Some(k) {
-        let (across, ahead) = core.maths.sin_cos(k)
-        plain.move_x = (127.0 * across).to_i32().to_i8()
-        plain.move_y = (127.0 * ahead).to_i32().to_i8()
-    }
-    let v = if s.shown.is_empty() { kit.View {} } else { s.shown[0].view }
-    look = look.turned(0.0 - turn.to_f32() * 0.006, a.tilt.to_f32() * 0.006, v.lowest * kit.TO_RADIANS, v.highest * kit.TO_RADIANS)
-    let buttons: u16 = (if a.jump { 1u16 } else { 0 }) | pressed
-    sim.Input { hands: .Some(sim.Hands { left: if a.soft { 255 } else { 0 }, right: if a.run { 255 } else { 0 }, buttons, yaw: sim.yaw_units(look.yaw), pitch: sim.pitch_units(look.pitch) }), ..plain }
 }
 
 /// A world that holds nothing, to stand where one was lent out.
@@ -211,7 +147,7 @@ priv fn refused_place(why: str) -> cmd.Refusal { not(.GameRefused, "the game's p
 
 /// The world of a place at tick 0 and what follows it.
 priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<sound.Clip>) -> (sim.World, world.Names, Vec<phys.Body>, stage.Run) fails { cmd.Refusal } {
-    let room = try { stage.placed(said.level, said.light, said.models, said.seen)? } catch { stage.NoPlace { why } => fail refused_place(why) }
+    let room = try { stage.placed(said.level, said.light, said.models, said.seen, said.hands.seats)? } catch { stage.NoPlace { why } => fail refused_place(why) }
     room.own = own.clone()
     room.screen = said.screen.clone()
     let names = names_of(said.level, room)?
@@ -220,6 +156,7 @@ priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<sound.Clip>) -> (sim
     let .Some(got) = move began else { fail stopped("the place could not be begun") }
     let run = got
     run.figure = .Some(try { stage.figure_for(run.room.world, clips)? } catch { stage.NoPlace { why } => fail refused_place(why) })
+    run.holds("", said.hands)
     run.keeps = true
     run.frame = frame_of(OnScreen {})
     let world = no_world()?
@@ -265,6 +202,8 @@ pub struct LitSight {
     pub light: Option<daemon.DrawnWith> = .None
     /// The words are on it: it is what the player sees, and not from somewhere else.
     pub words: bool
+    /// What the game wants of the parts of its models that cannot be (`stage.Shifted`).
+    pub wrong: Vec<str> = []
 }
 
 pub fn Scene.is_place(s: daemon.Scene) -> bool { !s.place.is_empty() }
@@ -335,5 +274,5 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
     for t in s.shown[0].room.shelf.things { bodies.push(t.body) }
     let props = ["" for _ in 0..bodies.len()]
     for r in rows { if r.thing is .Body { body } { for i in 0..props.len() { if bodies[i] == body { props[i] = r.name.clone() } } } }
-    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, laid: move laid, screen: s.shown[0].room.screen.clone(), size, device: on.device(), ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, cut_short, light: s.drawn_with(), words: view.is_empty() }
+    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, laid: move laid, screen: s.shown[0].room.screen.clone(), size, device: on.device(), ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, cut_short, light: s.drawn_with(), words: view.is_empty(), wrong: s.shown[0].parts.wrong.clone() }
 }

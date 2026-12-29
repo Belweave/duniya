@@ -17,7 +17,17 @@ duniya step 60 --walk forward
 duniya step 30 --jump
 ```
 
-In a game of your own also `--run`, `--turn` and `--tilt` for the camera, `--use-it` for what a prompt offers, and `--to NAME` or `--to X,Z` to walk there, straight.
+In a game of your own also `--turn` and `--tilt` for the camera, `--to NAME` or `--to X,Z` to walk there, straight, and whatever the game's own hands do, by the names it gave them (`HANDS` in `feel.blood`):
+
+```sh
+./duniya step 60 --hold run --walk forward
+./duniya step 10 --press use
+./duniya step 30 --seat 1 --push "steer=-1,gas=1"
+./duniya step 1 --point gate --click
+./duniya step 8 --letters "Mia\n"
+```
+
+`--press` goes down once, `--hold` for all of the ticks, `--push` puts an axis from -1 to 1 or a stick (`go=0,1`). `--point` takes a place on the picture (`0.5,0.4`) or a thing that is seen, and `--letters` a letter a tick, both only while the game asks for them.
 
 The stick is the game's own: `forward` is up on it, and where that leads is said by the game's `feel.blood`. `--to` knows a camera that nothing turns.
 

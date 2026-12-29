@@ -14,7 +14,7 @@ A `kit.Part` is one of these, and any of them goes into any other. `./duniya wor
 |---|---|
 | `kit.words("Open it", LETTERS)` | words in an `Ink`: face, size, colour, `edge` round the letters, `shade` behind them, `slant`, `apart`. `.within(400.0)` breaks them into lines |
 | `kit.number(g.left, 1, LETTERS)` | a number whose digits are all equally wide, so that it does not shake. `kit.clock_text(seconds)` for a clock |
-| `kit.cap(.Use, LETTERS)` | what is written on the key or the button of the device that was used last |
+| `kit.cap("use", LETTERS)` | what is written on the key or the button that does that action, on the device that was used last; `kit.cap_of("use", 1, LETTERS)` for the second player |
 | `kit.bar(part, long, thick, tone, back)`, `kit.upright_bar(..)`, `kit.ring(part, wide, thick, tone, back)`, `kit.disc(wide, tone)` | how much of something there is, 0 to 1 |
 | `kit.lines([kit.point(0.0, 0.0), ..], thick, tone)`, `kit.picture("art/map.png", wide, tone)` | a drawing in strokes; a picture of your own |
 | `kit.row(gap, [..])`, `kit.column(gap, [..])`, `kit.pile([..])`, `kit.space(wide, high)`, `kit.rest()` | beside, below and over each other; room, and what is left of the room |
@@ -40,7 +40,7 @@ arrow), `thread` draws a line from it to its thing, `off_player: .Some(20.0)` ke
 ## When the game is stopped
 
 Escape, or the pad's Menu, stops the game: no tick runs, and the tape does not know of it. Then `f.paused` is `.Some(at)`, and what you hand over is the menu: its `marks`, and in `menu` one `kit.Entry` for each thing one can
-choose: `.GoesOn`, `.Leaves`, or `.Presses(.Other)`, which is a button of the game's pressed in the next tick, so that starting again or a torch is a choice as well. `at` is the one that is chosen now.
+choose: `.GoesOn`, `.Leaves`, or `.Presses("torch")`, which is an action of the game's pressed in the next tick, so that starting again or a torch is a choice as well. `at` is the one that is chosen now.
 With an empty `menu` Escape stops and goes on.
 
 ## Before the first click
@@ -100,12 +100,12 @@ fn screen(g: State, f: kit.Frame) -> kit.Screen needs { api.World } {
     ]).seen(title))) } else if !g.opened { out.marks.push(goal("find the way out")) }
     if g.say.left > 0 { out.marks.push(line(g.say)) }
     // It comes as one comes nearer: how far it is seen is a number like any other.
-    if !g.opened { let near = std.f32.clamp((2.7 - kit.away(LEVEL, "gate")) / 0.5, 0.0, 1.0); if near > 0.0 { out.marks.push(prompt(.Use, "Open the gate", kit.at(-0.75, 1.55, 6.1)).seen(near)) } }
+    if !g.opened { let near = std.f32.clamp((2.7 - kit.away(LEVEL, "gate")) / 0.5, 0.0, 1.0); if near > 0.0 { out.marks.push(prompt("use", "Open the gate", kit.at(-0.75, 1.55, 6.1)).seen(near)) } }
     out
 }
 
 /// The key in a thin ring that is as long as its name, what it does, and a hairline to the place it is about.
-fn prompt(key: kit.Key, does: str, place: kit.V3) -> kit.Mark {
+fn prompt(key: str, does: str, place: kit.V3) -> kit.Mark {
     let ring = kit.cap(key, kit.Ink { size: 23.0, ..LETTERS }).on(kit.Plate { tone: kit.CLEAR, round: 1000.0, pad: 11.0, pad_high: 5.0, edge: HAIR, edge_tone: BONE })
     kit.Mark {
         own_x: 0.0, own_y: 0.5, right: 96.0, down: -58.0, off_player: .Some(26.0)
@@ -133,7 +133,7 @@ fn pause(at: u32) -> kit.Screen {
             kit.lines([kit.point(0.0, 0.0), kit.point(70.0, 0.0)], HAIR, BONE).seen(if on { 1.0 } else { 0.0 })
             kit.words(entries[i].0, kit.Ink { size: 46.0, face: if on { ITALIC } else { UPRIGHT }, ..LETTERS }).seen(if on { 1.0 } else { 0.6 })
         ]))
-        menu.push(entries[i].1)
+        menu.push(entries[i].1.clone())
     }
     kit.Screen { menu, marks: [kit.over_all("veil", kit.space(0.0, 0.0).on(kit.Plate { tone: DUSK.thin(0.7) })), kit.Mark { covers: true, ..kit.on_screen("menu", 0.62, 0.52, kit.column(10.0, rows).lies(.Start)) }] }
 }
@@ -220,7 +220,7 @@ fn pause(at: u32) -> kit.Screen {
         // The one that is chosen is gone over with a marker.
         let marker = kit.Plate { tone: if on { YELLOW } else { kit.CLEAR }, pad: 20.0, pad_high: 2.0, rough: 4.0, torn: true, seed: 3 }
         rows.push(kit.words(entries[i].0, hand(54.0, BLACK)).on(marker).turned(if on { -2.0 } else { 0.0 }))
-        menu.push(entries[i].1)
+        menu.push(entries[i].1.clone())
     }
     kit.Screen { menu, marks: [kit.over_all("veil", kit.space(0.0, 0.0).on(kit.Plate { tone: BLUE.thin(0.55) })), kit.Mark { turn: 2.0, covers: true, ..kit.on_screen("menu", 0.5, 0.5, kit.column(6.0, rows).on(kit.Plate { pad: 70.0, pad_high: 50.0, ..SHEET })) }] }
 }

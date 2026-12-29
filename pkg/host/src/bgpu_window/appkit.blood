@@ -214,7 +214,7 @@ pub fn heard_of(library: u64, event: u64) -> u64 needs { AppKit } {
 }
 
 /// `width` and `height` are the last ones known.
-fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32) -> Option<Event> needs { AppKit } {
+fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32, mut typed: u32, mut ago: f32) -> Option<Event> needs { AppKit } {
     let s = Sender.new(library)
     let pool = s.open_pool()
     s.sort_events()
@@ -224,6 +224,12 @@ fn next_appkit_event(library: u64, view_: u64, width: u32, height: u32) -> Optio
     while found is .None && s.get(events, c"count") != 0 {
         let first = AppKit.get_at(s.send, events, s.selector(c"objectAtIndex:"), 0)
         found = if first == s.get(window, c"delegate") { .Some(.CloseRequested) } else { s.event_of(window, first) }
+        if found is .Some(.Key { .. }) | .Some(.MouseButton { .. }) {
+            // Both count the seconds since the machine began.
+            let now = s.get_f64(s.get(s.class_of(c"NSProcessInfo"), c"processInfo"), c"systemUptime")
+            ago = std.f64.clamp(now - s.get_f64(first, c"timestamp"), 0.0, 1.0).to_f32()
+            typed = s.typed_by(first)
+        }
         // The array is what keeps it.
         s.set(events, c"removeObjectAtIndex:", 0)
     }
@@ -276,6 +282,33 @@ priv fn Sender.event_of(s: Sender, window: u64, event: u64) -> Option<Event> nee
     }
 }
 priv const POINTS_OF_LINE: f64 = 10.0
+
+/// What a key that went down wrote. A dead key writes nothing here, and the letter after it comes without its accent: that would take the system's text input
+/// (`NSTextInputClient`), which wants a view of our own.
+priv fn Sender.typed_by(s: Sender, event: u64) -> u32 needs { AppKit } {
+    if s.get(event, c"type") != KEY_DOWN || s.get(event, c"modifierFlags") & 0x4_0000 != 0 { return 0 }
+    let text = s.get(event, c"characters")
+    let n = s.get(text, c"length")
+    if n == 0 { return 0 }
+    let at = s.selector(c"characterAtIndex:")
+    let first = (AppKit.get_at(s.send, text, at, 0) & 0xFFFF).to_u32()
+    appkit_typed(first, if n > 1 { (AppKit.get_at(s.send, text, at, 1) & 0xFFFF).to_u32() } else { 0 })
+}
+priv fn appkit_typed(first: u32, second: u32) -> u32 {
+    match first {
+        0x7F | 8 => 8, 13 | 3 => 13, 9 => 9
+        0xF728 => 0x110000, 0xF702 => 0x110001, 0xF703 => 0x110002, 0xF700 => 0x110003, 0xF701 => 0x110004, 0xF729 => 0x110005, 0xF72B => 0x110006
+        _ => if first < 32 || first >= 0xF700 && first <= 0xF8FF { 0 } else if first >= 0xD800 && first < 0xDC00 {
+            if second >= 0xDC00 && second < 0xE000 { 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00) } else { 0 }
+        } else if first >= 0xDC00 && first < 0xE000 { 0 } else { first }
+    }
+}
+
+test "what a key writes on macOS: a letter, one of two halves, and the keys that edit" {
+    assert appkit_typed(0x61, 0) == 0x61 && appkit_typed(0xE9, 0) == 0xE9 && appkit_typed(0xD83C, 0xDFC1) == 0x1F3C1
+    assert appkit_typed(0x7F, 0) == 8 && appkit_typed(13, 0) == 13 && appkit_typed(0xF702, 0) == 0x110001 && appkit_typed(0xF72B, 0) == 0x110006
+    assert appkit_typed(0x1B, 0) == 0 && appkit_typed(0xF704, 0) == 0 && appkit_typed(0xD83C, 0) == 0 && appkit_typed(0xDFC1, 0) == 0
+}
 
 /// Where the mouse was, in pixels from the top left of the part to draw in, and whether that is in it.
 priv fn Sender.place_of(s: Sender, window: u64, event: u64) -> (f32, f32, bool) needs { AppKit } {

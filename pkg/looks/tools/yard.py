@@ -85,8 +85,8 @@ def main(a):
         if red: return 1
         looked("look", "player")
         for name, view in VIEWS.items(): looked(f"look --view {view}", name)
-        do("step 2 --use-it"); do("step 20"); looked(f"look --view {VIEWS['pool']}", "print"); do("step 2 --use-it"); do("step 20")
-        do("step 2 --torch"); do("step 240"); looked("look", "night"); looked(f"look --view {VIEWS['pool']}", "night-pool")
+        do("step 2 --press print"); do("step 20"); looked(f"look --view {VIEWS['pool']}", "print"); do("step 2 --press print"); do("step 20")
+        do("step 2 --press day"); do("step 240"); looked("look", "night"); looked(f"look --view {VIEWS['pool']}", "night-pool")
         do("tape-save tapes/looks.tape")
         do("session-new again"); r = do("tape-run tapes/looks.tape --session again --replace")
         hold("the tape plays again to the same hash", r.get("same_as_saved") is True, r)

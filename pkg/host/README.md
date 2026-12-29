@@ -70,6 +70,10 @@ is always told, so none stays held. The code is `src/app_menu.blood`.
 the page gives what `package.blood` names: [`pkg/page`](../page/README.md) does. There is one window then, and its size is the page's.
 Sound is `Speakers.Page` there, below.
 
+**On an iPhone** (run on Apple's simulator only). `host.on_phone(count, words, game)` gives the program's first thread to UIKit, which calls `game` when there is a screen; in there the same `Window`, `run` and `run_frames`
+work. There is one window, as large as the screen; `Window.next` waits for the display once a frame, and for as long as the game is put away. `Frame.edges` says how many dots of each side the phone covers or keeps
+for itself: nothing on a Mac and on a page. The code is `src/phone.blood`; [`pkg/phone`](../phone/README.md) makes the app. No finger is read yet.
+
 ## Gamepad
 
 ```blood
@@ -88,11 +92,13 @@ if frame.pad.is_down(.South) { frame.rumble = .Some(host.Rumble { strong: 0.6, s
 | `rounded(x)`, `rounded_trigger(x)` | -127 to 127, and 0 to 255. | `host.rounded(1.0) == 127` |
 | `Frame.pad`, `Frame.pad_change` | The pad, and `.Plugged`, `.Unplugged` or `.Same` since the frame before. | `if frame.pad_change is .Unplugged { .. }` |
 | `Frame.rumble` | Set it to shake the pad once: `Rumble { strong, weak, seconds }`. | above |
-| `PadScript` | A stand-in pad from text, for tests and runs with no hardware: `parse(text)`, `len()`, `at(look)`, `hold(looks, state)`. | `PadScript.parse("60 left=0,1 south")?.at(3)` |
+| `PadScript` | Stand-in hands from text, for tests and runs with no hardware: pads (`pad2.south` for the second), keys (`key=W`), the pointer (`mouse=0.5,0.25 click`), letters (`type=Mia`), a pad pulled out (`gone`). `parse(text)`, `len()`, `at(look)`, `hold(looks, state)`; `play(look, mut frame)` puts all of a look into a frame. The words are at the top of `script.blood`. | `PadScript.parse("60 left=0,1 south")?.at(3)` |
 | `Gamepads.open()`, `read()`, `shake(r)`, `why()` | The system's pads. `run` does this for you. Off macOS `why()` says "no gamepad here: ..." and `read()` is no pad. | `pads.read()` |
+| `Frame.pads`, `PadOne` | Every pad that is there, each with an `id` of its own while it is plugged in and the `kind` of its make, by which one that comes back is known. | `for p in frame.pads { .. p.state .. }` |
+| `Gamepads.all(mut out)`, `shake_one(id, r)` | The same without the loop, and a rumble for one of them. | `pads.all(mut frame.pads)` |
 | `Loop.take_pad(state)` | What `run` calls once a frame; a test calls it with a script. | `l.take_pad(script.at(n))` |
 
-The pad that was used last is the one read. It is looked at once a frame: a press shorter than a frame is not seen.
+`Frame.pad` is the pad that was used last; `Frame.pads` has them all. It is looked at once a frame: a press shorter than a frame is not seen.
 
 **Holding the pointer** (macOS). Set `frame.hold_pointer = true` and from the next frame the pointer is hidden and kept in
 the window, and `frame.turned` is how far the mouse went since the frame before, without end. `frame.pointer_held` says
@@ -147,6 +153,7 @@ let tick = i.summary(host.Bindings.usual())      // move_y == 1; the changes are
 | `Button` | `.Left .Right .Middle`; `bit()` is 1, 2, 4. | `host.Button.Left.bit()` |
 | `Event` | `.CloseAsked`, `.Resized { width, height }`, `.Key { key, down }`, `.PointerMoved { x, y }`, `.Button { button, down }`, `.Scrolled(lines)`. | above |
 | `Input` | What is held (`held`, `buttons`, `pointer_x/y`) and what changed since the last settle (`pressed`, `released`, `buttons_pressed`, `buttons_released`, `look_dx/dy`, `scrolled`), `close_asked`, `events`. | above |
+| `Input.typed`, `key_ages`, `button_ages` | The letters written since the last settle, by their Unicode numbers, and the keys that edit from `TYPED_KEYS` on (8, 9 and 13 as they are); and how many seconds before it was told each press came, where the system says so. | `for c in frame.input.typed { .. }` |
 | `Input.take(event)` | Folds one event in. The system's repeats of a held key are not changes. | above |
 | `Input.settle()` | Forgets the changes, keeps what is held. | `frame.input.settle()` |
 | `take_press` | Of one key: did it go down since the last settle? That press is then forgotten. For what a frame does by itself, as frames may come faster than ticks. | `if i.take_press(.Tab) { .. }` |
@@ -181,6 +188,8 @@ to the whole way it went, to the quarter dot.
 ## Not here
 
 Game meaning for keys, the 60 Hz tick, text, mixing ([`sound`](../sound/README.md) does it), more than one window or gamepad, gamepads off macOS.
+**Letters, what is missing:** a key is taken by the letter it writes by itself. Dead keys (´ then e), the Mac's input methods for Chinese, Japanese and Korean, and its accent list want the window to be an `NSTextInputClient`, which it is not; a page has what the browser gives as one letter. Linux and Windows
+tell neither letters nor the time of a press yet.
 **Not tried by a person yet:** a real pad in the hand, its rumble, the held pointer, and the menu: Command-Q, the Dock's Quit, a log-out,
 Hide and full screen. The reading of a pad is tested through Apple's own framework with a controller made in memory; a rumble's pattern is
 made by the system in a test and played on nothing. The menu is tested through AppKit with no window: a Command-Q made in memory goes

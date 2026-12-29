@@ -1,7 +1,7 @@
 # A copy, to be deleted
 
 These six `.blood` files are `vendor/bgpu/pkg/bgpu-window` at tag `bgpu-native-v0.1.3` (commit `1602855`),
-MIT, copyright José García (see `LICENSE` beside this file). Three things differ from the vendored files:
+MIT, copyright José García (see `LICENSE` beside this file). Four things differ from the vendored files:
 
 1. The namespace line: `namespace bgpu_window` is `namespace host.bgpu_window`, because two packages in one
    workspace may not declare the same name.
@@ -16,6 +16,9 @@ MIT, copyright José García (see `LICENSE` beside this file). Three things diff
    goes down with Command goes to the program's menu (`performKeyEquivalent:`) and not to the window. The vendored one gives every
    key of a window to the program alone, so a menu's keys never work and Command-Q arrives as Q. `heard_of` beside it is for
    `src/menu_tests.blood`. The menu itself is not here: `src/app_menu.blood`.
+
+4. `lib.blood`, `appkit.blood`, `web.blood`: an event more, `Typed`, for what a key wrote, and `Window.last_was`, how long ago an event was (from AppKit's own time of the
+   event). The page tells both by its numbers 7 and the fourth of each event. The other systems say neither.
 
 Nothing else was changed. `package.blood` is not copied (its `ffi`
 symbols are in `pkg/host/package.blood`), nor is `web.js`: on a page `pkg/page/web/page.js` answers in its

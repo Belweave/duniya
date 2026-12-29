@@ -50,6 +50,7 @@ pub enum Not {
     NoPerson,
     NoShots,
     NoShot,
+    NoAction,
 }
 
 pub fn Not.code(n: daemon.Not) -> str {
@@ -75,6 +76,7 @@ pub fn Not.code(n: daemon.Not) -> str {
         .NoPerson => "no_person",
         .NoShots => "no_shots",
         .NoShot => "no_shot",
+        .NoAction => "no_action",
     }
 }
 
@@ -154,8 +156,10 @@ priv fn tick_both(mut s: daemon.Scene, record: sim.Record) needs { daemon.Stage 
         try { sim.step(mut s.world, no_game(), record)? } catch { _ => fail stopped("the physics refused the tick") }
         return
     }
-    Stage.step(s.sessions[0], mut s.world, record)?
-    took_up(mut s, record.input(0))
+    let inputs = heard_at(s, s.world.tick, record)
+    Stage.step(s.sessions[0], mut s.world, sim.Record { inputs: inputs.view_of(), edits: record.edits })?
+    if Stage.missed(s.sessions[0]) is .Some(m) && !s.shown.is_empty() { fail stopped(stage.missed_why(s.shown[0].hands, m)) }
+    took_up(mut s, if inputs.is_empty() { sim.Input {} } else { inputs[0] })
 }
 
 /// Keeps a snapshot for `rewind` when the tick is one of those kept.
@@ -192,8 +196,7 @@ priv fn seek(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { cmd.Re
     while s.world.tick < to {
         settle_image(mut s)?
         let record = s.tape.at(s.world.tick)
-        Stage.step(s.sessions[0], mut s.world, record)?
-        took_up(mut s, record.input(0))
+        tick_both(mut s, record)?
         Stage.note(mut s.replays[0], s.sessions[0], mut s.world)?
     }
 }
@@ -696,8 +699,9 @@ priv fn built(level: str, plan: daemon.GamePlan, first: Option<str>) -> daemon.S
 }
 
 priv fn scene_of(level: str, move fresh: sim.World, move names: world.Names, plan: daemon.GamePlan) -> daemon.Scene {
+    let tape = sim.Tape.with_seats(0, std.num.max(fresh.seats.len(), 1).to_u32())
     daemon.Scene {
-        level: level.clone(), world: fresh, names, tape: sim.Tape.new(),
+        level: level.clone(), world: fresh, names, tape,
         rewind: sim.Rewind.new(SNAP_EVERY, SNAP_KEEP), waiting: [], before_edits: sim.Snapshot.new(),
         start: 0, marks: [], scratch: sim.Snapshot.new(), trial: sim.Snapshot.new(),
         sessions: [], replays: [], images: [], plan: plan.clone(), held: [], last: [],
@@ -852,7 +856,7 @@ priv fn find(s: daemon.Scene, asked: str) -> world.Named fails { cmd.Refusal } {
     fail not(.NoThing, "no thing is called `$name` in this world; it holds ${rows.len()}, among them ${std.text.join(some, ", ")}", "list")
 }
 
-/// What the game remembers, as text. `only` is a field, or a way to one: `me`, `folk.souls`.
+/// What the game remembers, as text. `only` is a field, or a way to one: `say`, `folk.souls`.
 pub fn Scene.state(s: daemon.Scene, only: str) -> daemon.StateNow needs { daemon.Stage } fails { cmd.Refusal } {
     if s.sessions.is_empty() { fail not(.NoGame, "this world has no game half, and so nothing that a game remembers", "list says what is in the world") }
     let text = Stage.text(s.sessions[0])?
@@ -1030,7 +1034,7 @@ priv fn recover(mut s: daemon.Scene, good: u64, why: str) -> cmd.Refusal needs {
 
 /// One tick: the tape's own record when the world stands behind the tape's end, a new record
 /// otherwise. Answers whether it was replayed.
-priv fn tick_once(mut s: daemon.Scene, input: sim.Input) -> bool needs { daemon.Stage } fails { cmd.Refusal } {
+priv fn tick_once(mut s: daemon.Scene, inputs: [sim.Input]) -> bool needs { daemon.Stage } fails { cmd.Refusal } {
     let good = s.world.tick
     let replay = good < s.tape.len()
     if replay {
@@ -1040,10 +1044,13 @@ priv fn tick_once(mut s: daemon.Scene, input: sim.Input) -> bool needs { daemon.
     } else {
         // The waiting edits are already in the world; the tape gets them as this tick's edits.
         let none: Vec<sim.Edit> = []
-        try { tick_both(mut s, sim.Record { inputs: [input], edits: none.view_of() })? } catch {
+        try { tick_both(mut s, sim.Record { inputs, edits: none.view_of() })? } catch {
             r => fail recover(mut s, good, "the physics or the game said no (${r.what})"),
         }
-        try { s.tape.push(input, s.waiting.view_of())? } catch { _ => fail recover(mut s, good, "the tick could not be written into the tape") }
+        try {
+            if !s.shown.is_empty() { s.tape.speaks(good, s.shown[0].hands.text())? }
+            s.tape.push_all(inputs, s.waiting.view_of())?
+        } catch { _ => fail recover(mut s, good, "the tick could not be written into the tape") }
         s.waiting.clear()
     }
     try { note(mut s)? } catch { _ => fail recover(mut s, good, "the world's state could not be read after it") }
@@ -1056,7 +1063,8 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
     let from = s.world.tick
     let steer = hold.asks()
     let goal = goal_of(s, hold.to)?
-    let look = look_now(s)
+    let look = look_of(s, hold.seat)
+    let grasp = grasp_of(mut s, hold, look, n)?
     let (sounds, told_lines): (Vec<str>, Vec<str>) = ([], [])
     let line = if s.shown.is_empty() { "" } else { s.shown[0].say.line.clone() }
     let rows = all_things(s)
@@ -1069,11 +1077,11 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
     let replayed: u64 = 0
     s.last.clear()
     if !s.sessions.is_empty() { Stage.forget(s.sessions[0]) }
-    let was = down_now(s)
-    if n == 1 && hold.presses() & was != 0 && !s.shown.is_empty() { told_lines.push("NOT PRESSED: the button was still down from the tick before, and one tick cannot let it go and press it. `step 2` can") }
+    let before_step = hands_before(s)
+    if n == 1 && (grasp.press | grasp.hold) & down_in(before_step, hold.seat) != 0 { told_lines.push("NOT PRESSED: the button was still down from the tick before, and one tick cannot let it go and press it. `step 2` can") }
     for i in 0..n {
-        let input = hands_of(s, hold, hold.down(i, was), mut look, goal)
-        if tick_once(mut s, input)? { replayed = replayed + 1 }
+        let inputs = hands_of(s, hold, grasp, i, before_step, mut look, goal)
+        if tick_once(mut s, inputs.view_of())? { replayed = replayed + 1 }
         if !s.shown.is_empty() { for c in s.shown[0].say.cues { if sounds.len() < 8 { sounds.push("tick ${s.world.tick} ${stage.noise_word(c.noise)}") } } }
         if !s.shown.is_empty() { for c in s.shown[0].say.own { if sounds.len() < 8 && c.sound < s.shown[0].room.sounds.len() { sounds.push("tick ${s.world.tick} ${s.shown[0].room.sounds[c.sound].name}") } } }
         if !s.shown.is_empty() && s.shown[0].say.line != line {
@@ -1119,7 +1127,7 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
     s.last.push(LastTold { from, to: s.world.tick, told })
     daemon.Stepped {
         from_tick: from, to_tick: s.world.tick, hash: hash_text(hash), replayed,
-        edits_recorded: if replayed < n { edits } else { 0 }, dropped_ticks: dropped, same_as_first, moved, made, game, player: player_now(s, goal, sounds, told_lines), people: people_now(s),
+        edits_recorded: if replayed < n { edits } else { 0 }, dropped_ticks: dropped, same_as_first, moved, made, game, player: player_now(s, hold.seat, goal, sounds, told_lines), people: people_now(s),
         awake: s.world.physics.awake_bodies(),
     }
 }

@@ -47,12 +47,12 @@ What goes wrong is a `props.Refused`: `file`, `code`, `what`, `next`. Print `tex
 ```sh
 blood test pkg/props                             # on models made in code (src/made.blood): nobody's is needed
 python3 pkg/props/tools/plant.py                 # planted faults, each of which a test must catch (in a copy)
-blood build --release props.maker.main -o made && ./made DIR 1024      # eleven GLB files to play with: crate, barrel, lantern, plant, table, a figure, ..
+blood build --release props.maker.main -o made && ./made DIR 1024      # twelve GLB files to play with: crate, barrel, lantern, plant, table, a figure, a cart, ..
 ```
 
 ## What the frame is given
 
-One solid a material, whatever the tree of nodes was, and glTF's own meaning:
+One solid a material, whatever the tree of nodes was (but for parts that move), and glTF's own meaning:
 
 | In the file | In the frame |
 |---|---|
@@ -100,11 +100,26 @@ it, and no hash of the world knows of it. A clip goes round. Between keys a turn
 **It stays where its line puts it.** A clip that walks on the spot walks on the spot; to have it go somewhere, move its body (`phys.World.set_target`, with a kinematic one of your own) as fast as its feet go. One whose clip
 carries its hips along goes along, and is back at the beginning when the clip is. It holds its feet to no ground: for the player's own figure there is [`anim`](../anim/README.md).
 
+## A part that moves
+
+Whoever puts a model into a level can name parts of it, `parts: ["wheel_fl", "steer"]` in its `Put`, and each frame say how each is away from its place: a `Shift`, a turn and a move. `shelf.places` gives the place of each
+piece for `gfx.Thing`, with all that a part hangs on. The turn is about the axes of the model at rest, whatever turns the file's tree has, or about the part's own (`own`); about its origin, or `through` another place. A
+name that is not in the file is refused with those that are; `front/wheel` tells two of one name apart.
+
+**What nobody moves costs what it did.** A solid remembers which node each stretch of its triangles is of, and only a thing that names parts has them apart: one solid a material for each part that wears it, shared by all
+things that name the same ones. So ten karts are drawn in as many calls as one. In a file with a clip nothing comes apart: the part's bone is moved, after the clip has had its say, and a bone of a skin is a part too.
+
+It is a picture. The shape one bumps into is that of the rest, no tick reads a `Shift` and no hash knows of it.
+
+**Water.** `Look.soaks` says of each material how much rain stays on it and how much it darkens, by how rough and how metal it is; `Look.material_names` what the file calls it. Whoever draws it says how much it rains.
+
 ## What it is to bump into
 
-`shape` names it: `.Box`, `.Hull` (tight over all of it, no hollows), `.Hulls` (one for each body that hangs together), `.Triangles` (only for what never moves), `.Post` (an upright capsule). `.ByRule` chooses, and `shelf.line(i)` says what and why:
+`shape` names it: `.Box`, `.Hull` (tight over all of it, no hollows), `.Hulls` (one for each body that hangs together), `.Triangles` (only for what never moves), `.Post` (an upright capsule), `.Long` (a slab with round ends, for what is longer than tall). `.ByRule` chooses, and `shelf.line(i)` says what and why:
 
-0. What has a skeleton and stands upright is a post, a third as wide as it is tall: arms that are held out stop nobody.
+0. What has a skeleton and stands upright is a post, a third as wide as it is tall: arms that are held out stop nobody. What has one and is longer than tall, an animal, is a slab with
+   round ends from the ground to its back, as long and as wide as all of its skin but the last three in a hundred at each end: a tail's tip and a snout stop nobody. It is never its
+   triangles: those would stay in the pose of its rest.
 1. What fills 92 in 100 of its box is a box.
 2. One body, or bodies that fill three quarters of the skin over them all, is one hull. But what stands for good and is hollow, or open so that nobody can tell, is its triangles.
 3. Else: a hull for each body, sixteen at most, if it is loose; its triangles, 8,000 at most, if it stands.

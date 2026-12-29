@@ -67,7 +67,8 @@ UNSAID = "a lamp that waits is dark from the first picture on, until the game sa
 GLASS = "a cone goes out through the glass it is in, and ends at the wall behind that"
 ROUND = "a thing is turned about a line that lies level, round a hub that is not its middle"
 STOPS = "a guard goes past one stop of his round and stays at another, each as long as it was given"
-PRESS = "a step presses the torch and the scene's button for one tick, holds the one for doing things, and lets go first of what is down still"
+PRESS = "a step presses a button for one tick, holds another for all, and lets go first of what is down still"
+ASKS = "a game that asks nothing of the hands has no word of them in its state"
 CLEARS = "a folder of the engine's own work is taken away whole, and nothing else can be"
 BALL = "the player is a ball: where it is they are, they stand in nothing's way, a wall is felt, a plate knows it, and put elsewhere it is there at rest"
 RIM = "what is round and wide is met where it is seen, all round its rim"
@@ -102,7 +103,12 @@ SUN = "the sun stands as high and as far round as its look says, goes along the 
 MEANT = "silence is no fault in a level that asks for no sound, and is one where a lamp should hum"
 QUIET = "a level is silent until it asks: nothing that goes groans, no lamp hums and no foot is heard, and each is as loud as was said"
 F, R = K + "footing.blood", S + "roam.blood"
+NONE = "hands that are none are refused with the action, the input and what there is"
+LIES = "an action lies behind those of its kind before it, and a line of a tape gives the same places"
 PLANTS = [
+    ("two actions on one key are taken", K + "hands.blood", "            for other in h.ways[w].by[b].words() { if overlap(other, word) {", "            for other in h.ways[w].by[b].words() { if false {", "pkg/kit", NONE),
+    ("an action that no key does is taken", K + "hands.blood", "        if !done { return .Some(\"nothing does", "        if false { return .Some(\"nothing does", "pkg/kit", NONE),
+    ("an action lies where it stands in the list, whatever is before it", K + "hands.blood", "pub fn acts_of(text: str) -> Vec<Action> {\n", "pub fn acts_of(text: str) -> Vec<Action> {\n    if text.len() > 0 { return [] }\n", "pkg/kit", LIES),
     ("all that goes groans, asked or not", S + "place.blood", "p.kind is .Goes && p.groan > 0.0 { r.groans.push((r.named.len(), p.groan)) }", "p.kind is .Goes { r.groans.push((r.named.len(), 1.0f32)) }", "pkg/stage", QUIET),
     ("silence that was meant is called a fault", S + "listen.blood", "(e.expects() || !line.starts_with(\"SILENT\"))", "true", "pkg/stage", MEANT),
     ("every lamp hums", S + "heard.blood", "for l in room.light.lamps { if l.hum > 0.0 && !h.unmade.contains(.Hum) { h.unmade.push(.Hum) } }", "h.unmade.push(.Hum); for i in 0..room.light.lamps.len() { h.lamps[i] = m.play(m.add(hum_sound()), sound.Play { looped: true }) }", "pkg/stage", QUIET),
@@ -143,8 +149,8 @@ PLANTS = [
     ("a wheel turns about its middle and not about its hub", K + "do.blood", "through.add(turned_by(q, p.at.sub(through))).raw()", "p.at.raw()", "pkg/stage", ROUND),
     ("a wheel turns the wrong way", K + "do.blood", "let k = std.f32.sin(half) / long", "let k = 0.0 - std.f32.sin(half) / long", "pkg/stage", ROUND),
     ("a stop's own wait is not looked at", K + "hunter.blood", "if stop < k.waits_at.len() {", "if false {", "pkg/stage", STOPS),
-    ("the torch's button stays down for the whole step", D + "place.blood", "i > first && b == USE", "i > first", "pkg/daemon", PRESS),
-    ("a button that is still down is not let go first", D + "place.blood", "if late & b != 0 { 1 } else { 0 }", "0", "pkg/daemon", PRESS),
+    ("a button that is pressed stays down for the whole step", D + "hands.blood", "late | hold } else { hold }", "late | hold } else { asked }", "pkg/daemon", PRESS),
+    ("a button that is still down is not let go first", D + "hands.blood", "if i == 0 { asked & ~late }", "if i == 0 { asked }", "pkg/daemon", PRESS),
     ("any folder can be taken away", D + "files.blood", 'if !under(full, std.path.join(project, ".duniya")) || full == std.path.join(project, ".duniya") {', "if false {", "pkg/daemon", CLEARS),
     ("an answer that came to nothing says ok", "pkg/cmd/src/receipt.blood", 'if done.nothing_done { "NOTHING DONE by" } else { "ok" }', '"ok"', "pkg/cmd", NOTHING),
     ("that it came to nothing is lost on the way", "pkg/cmd/src/receipt.blood", "b.as_bool() ?? false", "false", "pkg/cmd", NOTHING),
@@ -226,7 +232,7 @@ PLANTS = [
     ("a lamp stays when who carries it goes", S + "moved.blood", "        if l.moves is .Carried { by } { who = r.carrier(by, t) }\n", "", "pkg/stage", LAMP),
     ("a sound that is not there is left out in silence", S + "own.blood", "catch { _ => fail NoPlace { why: \"the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder\" } }", "catch { _ => continue }", "pkg/stage", FILE),
     ("the game cannot turn a loop down", S + "own.blood", "to = std.f32.clamp(l.to, 0.0, 8.0)", "to = 1.0 + 0.0 * l.to", "pkg/stage", LOOP),
-    ("a word that was never said is in the text of the state", K + "do.blood", "    @std.Json(omit_empty) torch: Option<bool>", "    torch: Option<bool>", "pkg/kit", TEXT),
+    ("a word that was never said is in the text of the state", K + "say.blood", "    @std.Json(omit_empty) letters: Option<bool>", "    letters: Option<bool>", "pkg/kit", ASKS),
     ("cloth can be made to lie there and be pushed", K + "shapes.blood", ".Cloth { .. } => if !(p.kind is .Air) {", ".Cloth { .. } => if false {", "pkg/kit", SHAPES),
     ("a lamp and an effect may have one name", K + "light.blood", "if !e.name.is_empty() && l.place_of(e.name) != .Some(EFFECTS_FROM + i) {", "if false {", "pkg/kit", BEGUN),
     ("an effect that waits begins by itself", S + "mood.blood", "if e.waits { 0.0 } else { 1.0 }", "1.0", "pkg/stage", WAITS),
@@ -268,6 +274,7 @@ def main(a):
         name, at, find, put = p[:4]
         whole = open(at).read()
         if whole.count(find) != 1: print(f"NOT PLANTED: {name}: its text is there {whole.count(find)} times"); survived += 1; continue
+        if os.environ.get("PLANT_STALE"): continue
         try:
             open(at, "w").write(whole.replace(find, put))
             if trial:

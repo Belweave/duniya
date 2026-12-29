@@ -15,6 +15,8 @@ pub enum Shape {
     Triangles,
     /// An upright capsule as tall as it is and a third as wide: a person, whatever their arms do.
     Post,
+    /// What `Post` is for something longer than tall, an animal on its feet: a slab with round ends from the ground to its back, as long and as wide as most of it is.
+    Long,
 }
 
 /// The rule's numbers. A skin or a box that is so full of the thing is as good as it.
@@ -26,6 +28,9 @@ pub const TRIANGLES_BY_RULE: u64 = 8000
 pub const TRIANGLES_AT_MOST: u64 = 50000
 /// Nothing is thinner than this to bump into, in metres.
 const THINNEST: f32 = 0.02
+/// So much of a long thing's skin sticks out of its slab at each end and at each side: a tail's tip, a snout, an ear. And at the top, where it is a head.
+const STICKS_OUT: f32 = 0.03
+const HEAD_OVER: f32 = 0.06
 
 /// What a model is made of for the world, about the middle of its foot: found once a file.
 pub struct Bulk {
@@ -221,7 +226,8 @@ fn hundredths(x: f32) -> str { "${(x * 100.0 + 0.5).to_i64()} in 100" }
 /// The form of a model `scale` times as large, `loose` or standing for good. Fails with what is wrong and what to do.
 ///
 /// THE RULE, in its order:
-/// 0. What has a skeleton and is nearly as tall as it is wide, or taller, is a post: arms that are held out stop nobody.
+/// 0. What has a skeleton and is nearly as tall as it is wide, or taller, is a post: arms that are held out stop nobody. What has one and is longer is a slab with
+///    round ends: it never is its triangles, for those stay in the pose of its rest while it moves.
 /// 1. A thing that fills 92 in 100 of its box is a box.
 /// 2. What is one body, or whose bodies fill three quarters of the skin over all of them, is one hull; but one that stands for good and is
 ///    hollow (its triangles hold less than three quarters of the skin), or open, so that nobody can tell, is its triangles.
@@ -239,6 +245,7 @@ fn Form.chosen(b: Bulk, asked: Shape, loose: bool, scale: f32) -> Form fails { U
         let tall = std.f32.max(half.y, r)
         return Form { shape: .Post, half: phys.Vec3.new(r, tall, r), middle: phys.Vec3.new(0.5 * (low.x + high.x), low.y + tall, 0.5 * (low.z + high.z)), volume: core.maths.PI * r * r * (2.0 * (tall - r) + 4.0 / 3.0 * r), why: if asked is .Post { "an upright capsule, as asked" } else { "an upright capsule: it has a skeleton, and what it holds out stops nobody" } }
     }
+    if asked is .Long || (asked is .ByRule && b.jointed) { return b.long(scale, asked is .Long) }
     match asked {
         .Box => { as_box.why = "a box, as asked"; return as_box }
         .Triangles => {
@@ -286,6 +293,50 @@ fn Form.chosen(b: Bulk, asked: Shape, loose: bool, scale: f32) -> Form fails { U
     if parts.len() > 0 && parts.len() <= HULLS_AT_MOST { return Form { shape: .Hulls, volume: inside, why: "${parts.len()} hulls, one a body: they fill ${hundredths(inside / skin)} of the hull over all of them$left", hulls: move parts } }
     one_hull(all, skin, "a hull over all of it, room between its ${b.bodies.len()} bodies and all: more than $HULLS_AT_MOST would be too many")
 }
+/// Between which two places along an axis most of the skin lies: `below` and `above` of its area are left outside. By the middles of its triangles.
+fn Bulk.most_of(b: Bulk, along: (phys.Vec3) -> f32, below: f32, above: f32) -> (f32, f32) {
+    let all: Vec<(f32, f32)> = []
+    let area: f64 = 0.0
+    for t in 0..b.corners.len() / 3 {
+        let (p, q, r) = (b.points[b.corners[t * 3].to_u64()], b.points[b.corners[t * 3 + 1].to_u64()], b.points[b.corners[t * 3 + 2].to_u64()])
+        let (u, v) = (q.sub(p), r.sub(p))
+        let n = phys.Vec3.new(u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x)
+        let a = 0.5 * core.maths.sqrt(n.length_squared())
+        area += a.to_f64()
+        all.push((along(p.add(q).add(r).scale(1.0 / 3.0)), a))
+    }
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    let (low, high, sum): (Option<f32>, f32, f64) = (.None, 0.0, 0.0)
+    for (x, a) in all {
+        sum += a.to_f64()
+        if low is .None && sum >= area * below.to_f64() { low = .Some(x) }
+        high = x
+        if sum >= area * (1.0 - above).to_f64() { break }
+    }
+    (low ?? 0.0, high)
+}
+/// A slab with round ends for something longer than tall, from the ground to its back.
+fn Bulk.long(b: Bulk, scale: f32, asked: bool) -> Form {
+    let (x, z) = (b.most_of({ p => p.x }, STICKS_OUT, STICKS_OUT), b.most_of({ p => p.z }, STICKS_OUT, STICKS_OUT))
+    let top = scale * b.most_of({ p => p.y }, 0.0, HEAD_OVER).1
+    let (wide_x, wide_z) = (0.5 * scale * (x.1 - x.0), 0.5 * scale * (z.1 - z.0))
+    let along_x = wide_x > wide_z
+    let r = std.f32.max(if along_x { wide_z } else { wide_x }, 0.5 * THINNEST)
+    let half = std.f32.max(if along_x { wide_x } else { wide_z }, r)
+    let (mx, mz, low) = (0.5 * scale * (x.0 + x.1), 0.5 * scale * (z.0 + z.1), scale * b.low.y)
+    let high = std.f32.max(top, low + THINNEST)
+    let points: Vec<phys.Vec3> = []
+    // Two half rounds of six corners each, and the straight sides between them.
+    for i in 0u32..12 {
+        let (s, c) = core.maths.sin_cos((i % 6).to_f32() * core.maths.PI / 5.0)
+        let end: f32 = if i < 6 { 1.0 } else { -1.0 }
+        let (l, w) = (end * (half - r + r * s), end * r * c)
+        for y in [low, high] { points.push(if along_x { phys.Vec3.new(mx + l, y, mz + w) } else { phys.Vec3.new(mx + w, y, mz + l) }) }
+    }
+    let size = "${hundredth(2.0 * r)} wide, ${hundredth(2.0 * half)} long and ${hundredth(high - low)} high"
+    Form { shape: .Long, volume: volume_of(points), hulls: [points], why: if asked { "a slab with round ends, as asked, $size" } else { "a slab with round ends, $size: it has a skeleton and is longer than tall, and the tips of it stop nobody" } }
+}
+fn hundredth(x: f32) -> str { "${(x * 100.0).round() / 100.0}" }
 fn one_hull(points: [phys.Vec3], volume: f32, why: str) -> Form { Form { shape: .Hull, hulls: [points.to_vec()], volume, why: why.clone() } }
 /// A shape that cannot be had, and what to do.
 @derive(Eq, Show) pub struct Unfit { pub why: str, pub next: str }

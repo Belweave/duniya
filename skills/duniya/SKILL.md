@@ -31,15 +31,15 @@ cd ../my-game
 flickers, a door that opens when somebody steps before it, a line of words, a sound, a picture looked at and an app). It is short, and a test of the engine
 runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./duniya look`. Nothing of the engine is built for it, so it takes a second or two.
 
-**Decide first how it feels, and do not take the yard's feel for the engine's.** `game/src/feel.blood` holds the camera, the keys and the walk, and `FEEL.md` has six others to put in as they
-stand: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and somebody's hand on the camera, for a game that wants one. A game that keeps the yard's camera, coat and light is the yard again.
+**Decide first how it feels, and do not take the yard's feel for the engine's.** `game/src/feel.blood` holds the camera, what the hands do and the walk, and `FEEL.md` has six others to put in as they
+stand: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and somebody's hand on the camera, for a game that wants one. Its part "Other hands" has two at one screen, a pointer that clicks on things of the world, letters that are typed, and a key that the player chooses. A game that keeps the yard's camera, coat and light is the yard again.
 **Decide as early what its words look like.** The engine puts nothing on the screen: the prompt, a line, a bar, the menu are a few functions of the game's own in its `words.blood`, and `WORDS.md` shows two games' worth of them that have nothing in common. A game that keeps the yard's words is the yard again.
 When a level stands, `./duniya roam` goes everywhere in it by itself and says where one falls out and where one gets stuck.
 When a scene stands, step until it is over and `./duniya shots` says what is wrong with its camera: you cannot see a jerk in a still. To have it cut by hand in a film studio and back as code: `take`, `cut`, `cut-back` ([commands](references/commands.md)).
 
 **`MORE.md` beside it has the rest as pieces of code to put in:** other people who find their way, wait for a lift and say when there is none, one who hunts by sight and sound (and a copy of him to change), minds of your own, questions to the world, water that rises
 and drains, lamps that turn, are carried or are sent about, a scene with no cut, a camera that somebody holds, sounds from WAV files, and how the player and others are dressed (`player: kit.you().with(.Coat, ..)`). `step` and `look` say of each person where they are and what they do;
-`step 60 --torch`, `--skip`, `--soft` press F, Enter and Q.
+`step 60 --press torch`, `--press skip`, `--hold softly` press what the game itself calls so: the names are in its `HANDS`, in `feel.blood`, and a wrong one is answered with those there are.
 
 **To make it rich, read that folder's `RECIPES.md`** ([references/recipes.md](references/recipes.md) here): a lit sign and its puddle, lanterns that sway, steam,
 an awning, a tube of light, fire, a power cut, a picture and a shape of your own. A new yard and a street at night are the same words.
@@ -62,7 +62,7 @@ painted by your own functions, and a whole picture as a cartoon or a print. All 
 ```
 
 Then `./duniya swap`, and `./duniya look --cut barrel`. `./duniya show barrel` says how large it is, what one bumps into and why, and what of the file is not shown. A figure with clips
-moves on the spot with `.plays("idle")`. What comes well out of a model maker: one binary `.glb`, metres, y up, front along +z, named by what it is, 200 to 20,000
+moves on the spot with `.plays("idle")`; the game turns a wheel, a lid or a turret by its name in the file (`.parts`, `kit.model_part`: the recipe "A part of a model that moves"). What comes well out of a model maker: one binary `.glb`, metres, y up, front along +z, named by what it is, 200 to 20,000
 triangles, one or two materials, pictures of 1024 dots, no Draco or meshopt. `./duniya guide models` has the rest. Ask whose a model is before it goes into anything others get.
 
 Start your agent's client in the new folder and it finds the MCP server there by itself (`.mcp.json`).

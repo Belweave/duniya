@@ -3,6 +3,8 @@
 // it is. A browser runs it twice: as the page's, and once more where sound is made, for which only `registerProcessor` below is there.
 
 const KEYS = ['Escape', 'Enter', ' ', 'Tab', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Shift', 'Control', 'Alt']
+/** What the keys that edit write: `host.TYPED_KEYS`. */
+const EDITS = { Backspace: 8, Tab: 9, Enter: 13, Delete: 0x110000, ArrowLeft: 0x110001, ArrowRight: 0x110002, ArrowUp: 0x110003, ArrowDown: 0x110004, Home: 0x110005, End: 0x110006 }
 /** Where a pad of the browser's `standard` mapping has the buttons of `PadButton`, in that order. */
 const PAD = [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 9, 8]
 
@@ -57,7 +59,9 @@ function canvasOf(host, parent, begins, waits) {
   const number = e => { const i = KEYS.indexOf(e.key); return i >= 0 ? i : /^[a-z0-9]$/i.test(e.key) ? 256 + e.key.toUpperCase().charCodeAt(0) : 1024 + e.keyCode }
   // Whatever is down goes up: what is let go while the page does not hear it would stay down for ever.
   const release = () => { for (const e of down.values()) events.push(e); down.clear(); went = [0, 0] }
-  const press = (what, kind, n) => { if (!down.has(what)) { down.set(what, [kind, n, 0]); events.push([kind, n, 1]) } }
+  const press = (what, kind, n, when) => { if (!down.has(what)) { down.set(what, [kind, n, 0]); events.push([kind, n, 1, when]) } }
+  // What a key writes: a letter by its number, or a key that edits, by the numbers of `host.TYPED_KEYS`.
+  const typed = e => { const i = EDITS[e.key]; const n = i ?? ([...e.key].length === 1 ? e.key.codePointAt(0) : 0); if (n) events.push([7, n, 0, e.timeStamp]) }
   const lift = what => { if (down.has(what)) { events.push(down.get(what)); down.delete(what) } }
   const at = e => [4, e.offsetX * canvas.width / canvas.clientWidth, e.offsetY * canvas.height / canvas.clientHeight]
   const resized = entries => {
@@ -72,9 +76,9 @@ function canvasOf(host, parent, begins, waits) {
       canvas.dataset.rawHandle = 1
       canvas.setAttribute('aria-label', host.text(title, length))
       // A key with Command or Control is the browser's. macOS never says that a key went up that was held with Command.
-      on(canvas, 'keydown', e => { if (e.metaKey || e.ctrlKey && e.key !== 'Control' || e.key === 'Tab' && e.shiftKey) return; press(e.code, 3, number(e)); if (number(e) < 1024) e.preventDefault() })
+      on(canvas, 'keydown', e => { if (e.metaKey || e.ctrlKey && e.key !== 'Control' || e.key === 'Tab' && e.shiftKey) return; press(e.code, 3, number(e), e.timeStamp); typed(e); if (number(e) < 1024) e.preventDefault() })
       on(canvas, 'keyup', e => { if (e.key === 'Meta') release(); else lift(e.code) })
-      on(canvas, 'mousedown', e => { take(); events.push(at(e)); press(e.button, 5, e.button); e.preventDefault() })
+      on(canvas, 'mousedown', e => { take(); events.push(at(e)); press(e.button, 5, e.button, e.timeStamp); e.preventDefault() })
       // The first click or key is where it begins for the player. A button that the game's own front has is one too.
       on(window, 'mousedown', e => { begins(); if (e.target !== canvas && e.target.closest?.('#front')) { take(); e.preventDefault() } })
       on(window, 'keydown', e => { if (!['Meta', 'Control', 'Alt', 'Shift'].includes(e.key)) begins() })
@@ -99,7 +103,7 @@ function canvasOf(host, parent, begins, waits) {
       const e = size ?? events.shift()
       size = undefined
       if (!e) return 0
-      new Float64Array(host.program.memory.buffer, to >>> 0, 3).set(e)
+      new Float64Array(host.program.memory.buffer, to >>> 0, 4).set([e[0], e[1], e[2], e[3] ? Math.max(0, performance.now() - e[3]) / 1000 : 0])
       return 1
     },
     duniya_host_pointer: (_, want, to) => {
@@ -233,17 +237,27 @@ async function comeLater(later, sizes, take) {
 }
 
 const padNow = () => navigator.getGamepads?.().filter(p => p?.connected && p.mapping === 'standard').sort((a, b) => b.timestamp - a.timestamp)[0]
+const numbers = p => [p.axes[0], -p.axes[1], p.axes[2], -p.axes[3], p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0, PAD.reduce((all, from, i) => all | (p.buttons[from]?.pressed ? 1 << i : 0), 0)]
 const pads = (host, begins) => ({
+  duniya_host_pad_at: (place, to) => {
+    const p = document.hasFocus() && navigator.getGamepads?.()[place]
+    if (!p?.connected || p.mapping !== 'standard') return 0
+    const all = numbers(p)
+    if (all[6]) begins()
+    const make = [...p.id].reduce((all, c) => Math.imul(all, 31) + c.codePointAt(0) >>> 0, 7)
+    new Float64Array(host.program.memory.buffer, to >>> 0, 8).set([...all, make])
+    return 1
+  },
   duniya_host_pad: to => {
     const p = document.hasFocus() && padNow()
     if (!p) return 0
-    const bits = PAD.reduce((all, from, i) => all | (p.buttons[from]?.pressed ? 1 << i : 0), 0)
-    if (bits) begins()
-    new Float64Array(host.program.memory.buffer, to >>> 0, 7).set([p.axes[0], -p.axes[1], p.axes[2], -p.axes[3], p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0, bits])
+    const all = numbers(p)
+    if (all[6]) begins()
+    new Float64Array(host.program.memory.buffer, to >>> 0, 7).set(all)
     return 1
   },
-  duniya_host_shake: (strongMagnitude, weakMagnitude, seconds) => {
-    const by = padNow()?.vibrationActuator
+  duniya_host_shake: (strongMagnitude, weakMagnitude, seconds, place) => {
+    const by = (place < 0 ? padNow() : navigator.getGamepads?.()[place])?.vibrationActuator
     by?.playEffect?.('dual-rumble', { duration: seconds * 1000, strongMagnitude, weakMagnitude }).catch(() => {})
     return by?.playEffect ? 1 : 0
   },

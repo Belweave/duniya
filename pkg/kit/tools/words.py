@@ -69,8 +69,8 @@ def main(a):
                 do("step 524 --turn 2"); f = do(f"film out/{name}-round.mp4 --ticks 524").get("file") or at / f"out/{name}-round.mp4"
                 hold("the film is there", Path(at / f).is_file(), f)
                 if Path(at / f).is_file(): shutil.copy2(at / f, kept / f"{name}-round.mp4")
-                do("rewind --to 530"); step("step 100 --use-it --fresh")
-            else: step("step 100 --use-it")
+                do("rewind --to 530"); step("step 100 --press use --fresh")
+            else: step("step 100 --press use")
             for tail, size in SCREENS.items(): look(f"line{tail}", f" --screen {size}")
         finally: subprocess.run(["./duniya", "daemon-stop"], cwd=at, env=env, capture_output=True)
         return told, hashes

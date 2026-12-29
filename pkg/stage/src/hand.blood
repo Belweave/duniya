@@ -13,8 +13,14 @@ const KEEP_EVERY: u64 = 1800
 /// What is kept from one picture to the next.
 pub struct Hand {
     touch: Touch = Touch {}
-    priv bound: Vec<Bound> = []
-    priv keys: Vec<kit.Bind> = []
+    /// The game's hands with the player's own lines in them, made ready, and who holds what of them.
+    hands: kit.Hands = kit.Hands {}
+    priv hands_of: kit.Hands = kit.Hands {}
+    priv mine: Vec<kit.Rebound> = []
+    priv bound: Bound = Bound {}
+    seats: Seats = Seats {}
+    /// The camera of the last picture and its size: a click is meant for what was seen.
+    priv aimed: Option<(gfx.Lens, gfx.Size)> = .None
     look: camera.Look = camera.Look {}
     /// Why the run cannot go on; empty while it can.
     broke: str = ""
@@ -29,15 +35,15 @@ pub struct Hand {
     pause: text.Pause = text.Pause {}
     /// What the menu can choose from in a room of the engine's own, which no game speaks for.
     menu: Vec<kit.Entry> = []
-    /// The button that an entry of the menu stands for (`kit.Entry.Presses`): down in the next tick's record.
-    priv presses: u32 = 0
     /// How long the last picture counted for, in seconds; it goes on in the menu.
     seconds: f32 = 0.0
     /// The player chose to leave: the loop ends, and `broke` stays empty.
     leaves: bool = false
     device: Device = .Keys
-    /// Buttons that were down when the menu closed: they were for the menu, and the world hears of them once they have been let go.
-    priv mute: u32 = 0
+    /// The same for a screen's caps, with the hands and who sits with what.
+    holds: Grips = Grips {}
+    /// Buttons that were down when the menu closed, in a room of the engine's own: they were for the menu, and the world hears of them once they have been let go.
+    priv mute: u16 = 0
     /// The pad's buttons and its stick, one picture ago.
     priv pad_was: host.PadState = host.PadState {}
 }
@@ -50,24 +56,31 @@ pub struct Looked { pub seen: camera.Seen, pub t: f32 }
 /// The ticks that are due by `now`, in nanoseconds of the caller's clock, and the look for the picture between the last two. The look
 /// turns with every picture, the world only with a tick. `tick` makes one of the record it is given, and answers why if it could
 /// not: then there is no picture, and `h.broke` says why. There is none either once the player left by the menu.
-pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, sim.Input) -> Option<Stopped>) -> Option<Looked> {
+pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, [sim.Input]) -> Option<Stopped>) -> Option<Looked> {
+    let made = h.turns(mut r, mut frame, now, tick)
+    h.regrips()
+    if made is .Some(l) { h.aimed = .Some((camera_of(l.seen.pose).lens(frame.size), frame.size)) }
+    made
+}
+fn Hand.turns(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, [sim.Input]) -> Option<Stopped>) -> Option<Looked> {
     r.waits = frame.waits
+    let own = !r.room.speaks
+    if !own && (h.hands_of != r.hands || h.mine != r.say.hands) { h.binds(r.hands, r.say.hands) }
     let pressed = h.pressed(frame)
     h.device = h.held_last(frame)
     h.pad_was = frame.pad
     let goes_on = false
-    let own = !r.room.speaks
     match h.pause.step(pressed, if own { h.menu.len() } else { r.screen.menu.len() }) {
         .Entry(n) => match (if own { h.menu[n] } else { r.screen.menu[n] }) {
             .Leaves => { h.leaves = true; return .None },
             .GoesOn => { goes_on = true },
-            .Presses(k) => { goes_on = true; h.presses = k.bit() },
+            .Presses(name) => { goes_on = true; if h.hands.slot(name) is .Some((.Button, bit)) { h.seats.presses = 1u64 << bit } },
         },
         .GoOn => { goes_on = true },
         _ => {},
     }
     // Whatever is down now was for the menu.
-    if goes_on { h.mute = std.u32.MAX; frame.input.settle(); r.frame.paused = .None }
+    if goes_on { h.mute = std.u16.MAX; h.seats.mute(); frame.input.settle(); r.frame.paused = .None }
     let seconds = std.num.min(now - (h.last ?? now), LONGEST).to_f32() * 0.000000001
     h.seconds = seconds
     if h.pause.on {
@@ -79,32 +92,31 @@ pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick:
         let t = h.owed / sim.DT
         return .Some(Looked { seen: r.look(h.look, t, 0.0), t })
     }
-    if h.bound.is_empty() || h.keys != r.keys {
-        h.keys = r.keys.clone()
-        h.bound = bound(if h.keys.is_empty() { kit.KEYS } else { h.keys })
-    }
+    let ask = asked_by(r.say)
     // Tab lets the pointer go, in a game that has no other use for it.
-    let tab = false
-    for b in h.bound { if b.key == .Some(.Tab) { tab = true } }
-    if !tab && frame.input.take_press(.Tab) { h.held = !h.held }
+    if !h.bound.takes_tab && !ask.letters && ask.hears is .None && frame.input.take_press(.Tab) { h.held = !h.held }
     // The capsule or the figure: only what is drawn, and only in the engine's own rooms.
     let upper = !r.room.speaks && frame.pad.is_down(.North)
     if !r.room.speaks && frame.input.take_press(.Char(67)) || (upper && !h.upper) { h.capsule = !h.capsule }
     h.upper = upper
-    if r.room.speaks { h.touch = Touch {}.by(r.view) }
-    // A game that the mouse does not turn does not take it: on a page that would be a click asked for in vain, on a Mac an arrow that is gone.
-    frame.hold_pointer = h.held && (h.touch.mouse != 0.0 || h.touch.mouse_up != 0.0)
+    if !own { h.touch = Touch {}.by(r.view) }
+    // A game that the mouse does not turn does not take it: on a page that would be a click asked for in vain, on a Mac an arrow that is gone. Nor does one that points with it now.
+    let turns = (h.touch.mouse != 0.0 || h.touch.mouse_up != 0.0) && (own || h.bound.by_mouse)
+    let free = r.say.pointer == .Some(true)
+    frame.hold_pointer = h.held && turns && !free
     h.last = .Some(now)
-    h.look = r.turned(h.look, look_on(h.touch, h.bound, h.look, frame.pad, frame.input, frame.turned, seconds))
+    if own { h.look = r.turned(h.look, look_on(h.touch, h.look, frame.pad, frame.input, frame.turned, seconds)) } else { h.feels(r, ask, mut frame, now, seconds) }
     h.owed += seconds
     while h.owed >= sim.DT {
         h.owed -= sim.DT
-        if tick(mut r, h.record(mut frame)) is .Some(e) {
+        let made: Vec<sim.Input> = if own { [h.record(mut frame)] } else { h.cuts(r, mut frame, now, free) }
+        if tick(mut r, made.view_of()) is .Some(e) {
             h.broke = e.why.clone()
             return .None
         }
-        if r.say.looks is .Some(to) { h.look = look_to(to) }
-        if r.say.rumbles is .Some(s) { frame.rumble = .Some(host.Rumble { strong: std.f32.clamp(s.strong, 0.0, 1.0), weak: std.f32.clamp(s.weak, 0.0, 1.0), seconds: std.f32.clamp(s.seconds, 0.0, 5.0) }) }
+        if r.say.looks is .Some(to) { h.look = look_to(to); if !h.seats.seats.is_empty() { h.seats.seats[0].look = h.look } }
+        if r.say.rumbles is .Some(s) { h.shakes(mut frame, 0, s) }
+        for s in r.say.seat_rumbles { h.shakes(mut frame, s.seat.to_u64(), s.rumble) }
         if !r.room.speaks && r.landed > 3.5 { frame.rumble = .Some(host.Rumble { strong: std.f32.min(0.12 * r.landed, 1.0), weak: 0.2, seconds: 0.12 }) }
         // What the player skips of a scene is made at once.
         if r.hurries() { h.owed += sim.DT }
@@ -116,22 +128,70 @@ pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick:
 /// Where a game turns the player's look, from degrees (`kit.Say.looks`).
 pub fn look_to(to: kit.Gaze) -> camera.Look { camera.Look { yaw: core.maths.wrap_angle(to.round * kit.TO_RADIANS), pitch: std.f32.clamp(to.up, -89.0, 89.0) * kit.TO_RADIANS } }
 
-/// One tick's record, without the buttons that were for the menu.
-fn Hand.record(mut h: Hand, mut frame: host.Frame) -> sim.Input {
-    let input = record_of(h.touch, h.bound, h.look, frame.pad, mut frame.input)
-    if h.mute != 0 && input.hands is .Some(x) {
-        h.mute = h.mute & x.buttons.to_u32()
-        let heard = x
-        heard.buttons = x.buttons & ~h.mute.to_u16()
-        input.hands = .Some(heard)
+/// Makes the game's hands ready, with the player's own lines in them if those are any good.
+fn Hand.binds(mut h: Hand, hands: kit.Hands, mine: Vec<kit.Rebound>) {
+    h.hands_of = hands.clone()
+    h.mine = mine.clone()
+    let with = hands.with(mine)
+    h.hands = if mine.is_empty() || kit.hands_fault(with) is .None { with } else { hands.clone() }
+    h.bound = bound(h.hands)
+    h.seats.fit(h.bound.seats, h.look)
+    h.holds = Grips { hands: h.hands.clone(), device: h.device }
+}
+/// The hands at one picture, and where each seat looks after it.
+fn Hand.feels(mut h: Hand, r: Run, ask: Wanted, mut frame: host.Frame, now: u64, seconds: f32) {
+    h.seats.fit(h.bound.seats, h.look)
+    h.seats.writes(ask, mut frame.input.typed)
+    let were = [s.look for s in h.seats.seats]
+    if !were.is_empty() { h.seats.seats[0].look = h.look; were[0] = h.look }
+    let faces: Vec<f32> = [r.faces_of(i) for i in 0..h.bound.seats]
+    h.seats.feel(h.bound, h.touch, ask, frame, now, seconds, faces)
+    // A scene that has the picture has the look too. One who sat down just now looks where their walker does.
+    for i in 0..were.len() { if h.seats.seats[i].by is .Some(_) { h.seats.seats[i].look = r.turned(were[i], h.seats.seats[i].look) } }
+    if !were.is_empty() { h.look = h.seats.seats[0].look }
+}
+/// Where the walker of a seat faces.
+fn Run.faces_of(r: Run, seat: u64) -> f32 {
+    let w = r.room.world
+    if seat < w.seats.len() && w.seats[seat].handle.index.to_u64() < w.walkers.len() { w.walkers[w.seats[seat].handle.index.to_u64()].facing } else if w.walkers.is_empty() { 0.0 } else { w.walkers[0].facing }
+}
+/// One tick's record, a seat each.
+fn Hand.cuts(mut h: Hand, r: Run, mut frame: host.Frame, now: u64, free: bool) -> Vec<sim.Input> {
+    let point: Option<sim.Point> = if free && !frame.pointer_held && h.aimed is .Some((lens, size)) { h.seats.pointer(frame.input, size, lens) } else { .None }
+    let end = now - std.num.min((h.owed * 1.0e9).to_u64(), now)
+    let out = h.seats.cut(h.bound, end, point, r.say.letters == .Some(true))
+    // The axes and what is held go on; what happened once was in this tick.
+    let typed = std.mem.take(mut frame.input.typed)
+    frame.input.settle()
+    frame.input.typed = typed
+    out
+}
+/// Shakes the pad of a seat, or in a game for one the pad that was used last.
+fn Hand.shakes(h: Hand, mut frame: host.Frame, seat: u64, s: kit.Rumble) {
+    let r = host.Rumble { strong: std.f32.clamp(s.strong, 0.0, 1.0), weak: std.f32.clamp(s.weak, 0.0, 1.0), seconds: std.f32.clamp(s.seconds, 0.0, 5.0) }
+    if h.bound.seats <= 1 { frame.rumble = .Some(r) } else if h.seats.pad_of(seat) is .Some(id) { frame.rumbles.push((id, r)) }
+}
+/// What is in whose hands now, for what is written on the caps of a screen. Nothing is made anew while that stays.
+fn Hand.regrips(mut h: Hand) {
+    h.holds.device = h.device
+    if h.bound.seats <= 1 { return }
+    for i in 0..h.seats.seats.len() {
+        if i >= h.holds.ways.len() { h.holds.ways.push("") }
+        match h.seats.seats[i].by {
+            .Some(t) => { if h.holds.ways[i] != h.bound.ways[t.way].name { h.holds.ways[i] = h.bound.ways[t.way].name.clone() } }
+            .None => { if !h.holds.ways[i].is_empty() { h.holds.ways[i] = "" } }
+        }
     }
-    if h.presses != 0 && input.hands is .Some(x) {
+}
+
+/// One tick's record in a room of the engine's own, without the buttons that were for the menu.
+fn Hand.record(mut h: Hand, mut frame: host.Frame) -> sim.Input {
+    let input = record_of(h.touch, h.look, frame.pad, mut frame.input)
+    if h.mute != 0 && input.hands is .Some(x) {
+        h.mute = h.mute & x.buttons
         let heard = x
-        heard.buttons = x.buttons | (h.presses & 0xffff).to_u16()
-        if h.presses & 65536 != 0 { heard.left = 255 }
-        if h.presses & 131072 != 0 { heard.right = 255 }
+        heard.buttons = x.buttons & ~h.mute
         input.hands = .Some(heard)
-        h.presses = 0
     }
     input
 }
@@ -162,12 +222,12 @@ fn Hand.held_last(h: Hand, frame: host.Frame) -> Device {
 }
 
 /// `turn`, and the picture for the small renderer.
-pub fn Hand.frame(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, sim.Input) -> Option<Stopped>) -> host.Next {
+pub fn Hand.frame(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, [sim.Input]) -> Option<Stopped>) -> host.Next {
     match h.turn(mut r, mut frame, now, tick) { .Some(l) => host.Next.Show(r.shown(l.seen, l.t, h.capsule)), .None => host.Next.Quit }
 }
 
 /// `turn`, and the picture for the deferred frame.
-pub fn Hand.frame_lit(mut h: Hand, mut s: Stage, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, sim.Input) -> Option<Stopped>) -> host.NextFrame {
+pub fn Hand.frame_lit(mut h: Hand, mut s: Stage, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, [sim.Input]) -> Option<Stopped>) -> host.NextFrame {
     match h.turn(mut r, mut frame, now, tick) { .Some(l) => host.NextFrame.Show(s.frame(r, l.seen, h.look, l.t, h.capsule, Corner { text: r.room.label.clone() })), .None => host.NextFrame.Quit }
 }
 

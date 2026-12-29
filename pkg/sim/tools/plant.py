@@ -37,6 +37,8 @@ MIDDLE = "water and depths are in the state: going back into the middle of a ris
 BYTES = "every number of a water and of a depth is in the bytes, and one that is not a number is refused by its name"
 GO = "people come and go by the tape: a seat is left, its walker stands still, and another sits down in it"
 SITS = "who sits where is in the snapshot: going back brings it back, and what cannot be is refused and changes nothing"
+HELD = "what is held costs one byte a tick and what happened is over in the next"
+WORDED = "what the hands did in the game's words is read back as it was after any other, and said in no other way"
 MANY_TAPE = "a tape of many goes to bytes and back, record for record, and one of one seat is what it always was"
 CHANGED = "what an input changed is read back as it was, for every part of it, and said in no other way"
 BENT = "a tape of many that is cut, bent or says what cannot be is refused, and what is taken is the only way to say it"
@@ -396,8 +398,13 @@ PLANTS = [
      "    let others = w.has_others()\n", "    let others = w.has_others() || w.seats.len() > 1\n",
      "a world with room for many and one player has the bytes of a world for one", "assert a == b && a[7] == '3'"),
     ("a tape writes what changed since the start and not since the last tick", "tape.blood",
-     "            put_change(mut out, was[i], now[i])\n            was[i] = now[i]\n", "            put_change(mut out, was[i], now[i])\n",
+     "put_change(mut out, was[i], now[i]) }\n            was[i] = now[i]\n", "put_change(mut out, was[i], now[i]) }\n",
      MANY_TAPE, "returned error sim.BadTape"),
+    ("a press is written as if it were held: the next tick has to say that it is over", "tape.blood",
+     "        if acts { for i in 0..now.len { was[i] = was[i].rest() } }\n", "", HELD, "returned error sim.BadTape"),
+    ("a letter that was typed is typed for ever", "acts.blood", "pressed: 0, when: [0; 4], said: 0, ..a", "pressed: 0, when: [0; 4], ..a", HELD, "press.rest() == hold"),
+    ("the ray of a point loses where it begins", "acts.blood", "            if a.from != b.from { what = what | 16 }\n", "", WORDED, ""),
+    ("a letter of an action's kind is no part of what the tape says", "tape.blood", "    t.words.push(Words { from, text: text.clone() })\n", "", "a tape in the game's words says what they are and from when, and is read back", ""),
     ("a part of an input that changed is not written", "change.blood",
      "        if a.left != b.left || a.right != b.right { what = what | 16 }\n", "",
      "what an input changed is read back as it was, for every part of it, and said in no other way", "assert take_change(out.view_of(), mut at, a)? == b"),

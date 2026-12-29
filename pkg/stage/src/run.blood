@@ -34,15 +34,19 @@ pub struct Run {
     /// What the game says can be read and heard after the last tick, and how bright it has each lamp: after the tick before, and after the last.
     say: kit.Say = kit.Say {}
     say_before: kit.Say = kit.Say {}
+    /// How the game has the parts of its models (`parts.blood`).
+    parts: Shifted = Shifted {}
     /// The camera as the game has it, after the tick before and after the last, and its numbers on their way there (`eyes.blood`).
     view: kit.View = kit.View {}
     view_before: kit.View = kit.View {}
     priv glides: Option<kit.View> = .None
     /// Which camera on a wall the last picture was taken with.
     priv shot: Option<u32> = .None
-    /// The game's keys; none: `kit.KEYS`.
-    keys: Vec<kit.Bind> = []
-    priv keys_from: str = "no image yet"
+    /// The game's hands (`kit.feel`), and the same made ready.
+    hands: kit.Hands = kit.Hands {}
+    bound: Bound = Bound {}
+    priv hands_from: str = "no image yet"
+    priv asks_scenes: bool = false
     /// What stands on the game's screen after the last tick and after the tick before (`screen.blood`), and for what picture it was asked.
     screen: kit.Screen = kit.Screen {}
     screen_before: kit.Screen = kit.Screen {}
@@ -75,6 +79,7 @@ pub struct Stopped { why: str }
 
 pub fn Run.start(move room: Room) -> Run fails { phys.Refusal } {
     let r = Run { room }
+    r.tape = sim.Tape.with_seats(0, r.room.world.seats.len().to_u32())
     r.tape.made_for(r.room.world.physics.shapes())
     sim.phase_snapshot(mut r.room.world)?
     r.settle()
@@ -82,12 +87,16 @@ pub fn Run.start(move room: Room) -> Run fails { phys.Refusal } {
 }
 
 /// One tick. The record goes on the tape first, and what the world is given is read back from there.
-pub fn Run.tick(mut r: Run, input: sim.Input, session: play.Session) needs { api.Ask } fails { Stopped } {
+pub fn Run.tick(mut r: Run, input: sim.Input, session: play.Session) needs { api.Ask } fails { Stopped } { r.ticks([input], session)? }
+/// The same with a record a seat.
+pub fn Run.ticks(mut r: Run, given: [sim.Input], session: play.Session) needs { api.Ask } fails { Stopped } {
+    let inputs = r.hears(given, session)?
     r.with_figure { mut m, mut w => m.numbers(mut w, session) }
     let edits = std.mem.take(mut r.edits)
+    if (try r.tape.push_all(inputs, edits)) is .Err(why) { fail Stopped { why: "tick ${r.room.world.tick}: the tape cannot hold what the hands did: $why" } }
     try {
-        r.tape.push(input, edits)?
         session.step(mut r.room.world, r.tape.at(r.room.world.tick))?
+        if session.missed() is .Some(m) { fail Stopped { why: "tick ${r.room.world.tick}: ${missed_why(r.hands, m)}" } }
         session.snapshot(mut r.room.world, mut r.snap)?
         r.was_seen = r.seen
         r.seen = scene.View.of({ i => session.ask(mut r.room.world, "view", i) })
@@ -96,12 +105,32 @@ pub fn Run.tick(mut r: Run, input: sim.Input, session: play.Session) needs { api
         if r.room.speaks { r.asks_what_is_seen(session) }
         if !r.room.people.is_empty() { r.folk = folk_by(session, mut r.room.world) }
     } catch {
+        Stopped { why } => fail Stopped { why },
         sim.GameStopped { tick, code } => fail Stopped { why: "the game stopped tick $tick with its code $code" },
         sim.Nan { field, index } => fail Stopped { why: "tick ${r.room.world.tick}: $field of number $index is not a number" },
         api.Refused { why } => fail Stopped { why: "tick ${r.room.world.tick}: the game's half could not be packed: $why" },
-        _ => fail Stopped { why: "tick ${r.room.world.tick}: the tape, the physics world or a walker refused" },
+        _ => fail Stopped { why: "tick ${r.room.world.tick}: the physics world or a walker refused" },
     }
     r.after_tick()
+}
+
+/// The records as the image that runs now hears them: those of the time before games named their actions in its words, and those made with another image's hands with each action in its new
+/// place. The tape is told whose words it is in.
+fn Run.hears(mut r: Run, given: [sim.Input], session: play.Session) -> Vec<sim.Input> needs { api.Ask } fails { Stopped } {
+    let out = given.to_vec()
+    if !r.room.speaks { return out }
+    if r.hands_from != session.id() {
+        let was = r.hands.does.clone()
+        let raw = session.ask(mut r.room.world, kit.ASKS_HANDS, 0) ?? api.NONE
+        r.takes_hands(session.id(), raw)
+        // The rest of what an image is asked for once is asked after the tick (`asks_what_is_seen`).
+        r.asks_scenes = true
+        if !was.is_empty() && was != r.hands.does { for i in mut out { i = renamed(i, was, r.hands.does) } }
+    }
+    let n = r.tape.len()
+    for i in 0..out.len() { out[i] = heard(r.bound, out[i], if n > 0 { r.tape.at(n - 1).input(i) } else { sim.Input {} }) }
+    try { r.tape.speaks(n, r.hands.text())? } catch { _ => fail Stopped { why: "the names of the game's actions are too long for a tape" } }
+    out
 }
 
 fn Run.asks_what_is_seen(mut r: Run, session: play.Session) needs { api.Ask } {
@@ -109,10 +138,12 @@ fn Run.asks_what_is_seen(mut r: Run, session: play.Session) needs { api.Ask } {
     r.sees(view_by(session, mut r.room.world))
     let now = screen_by(session, mut r.room.world, r.frame)
     r.takes_screen(move now)
+    r.moves_parts(parts_by(session, mut r.room.world))
     // Out of `r` while it is asked with `r`'s world.
-    if r.keys_from != session.id() {
-        let raw = session.ask(mut r.room.world, kit.ASKS_KEYS, 0) ?? api.NONE
-        r.takes_keys(session.id(), raw)
+    if r.hands_from != session.id() || r.asks_scenes {
+        r.asks_scenes = false
+        let raw = session.ask(mut r.room.world, kit.ASKS_HANDS, 0) ?? api.NONE
+        r.takes_hands(session.id(), raw)
         let scenes = session.ask(mut r.room.world, kit.ASKS_SCENES, 0) ?? api.NONE
         r.takes_scenes(scenes)
     }
@@ -159,8 +190,14 @@ pub fn Run.took(mut r: Run, input: sim.Input) {
 }
 
 fn Run.looks_by(mut r: Run, input: sim.Input) {
-    if input.hands is .Some(h) { r.looked = camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() } }
+    if look_in(input) is .Some(l) { r.looked = l }
     if r.say.looks is .Some(to) { r.looked = look_to(to) }
+}
+
+/// Where the player looked in a tick.
+pub fn look_in(i: sim.Input) -> Option<camera.Look> {
+    if i.acts is .Some(a) && !a.away { return .Some(camera.Look { yaw: a.yaw_radians(), pitch: a.pitch_radians() }) }
+    if i.hands is .Some(h) { .Some(camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() }) } else { .None }
 }
 
 /// What is seen takes up the world as the last tick left it: where everything was and is, and the figure.

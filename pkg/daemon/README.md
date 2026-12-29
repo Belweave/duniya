@@ -160,7 +160,9 @@ game back: a game begins at tick 0 with its world, and one that came in half way
 **What the game remembers.** `game-state` reads the game's own state as it writes itself down, field by field, a long one cut; `game-state folk.souls.0` goes further in. It reads and
 changes nothing.
 
-**A button of a step.** `--torch` and `--skip` are down for one tick, `--use-it` for all of them. One that is still down from the tick before is let go for a tick first. A `move` that
+**The hands of a step** (`hands.blood`). `--press NAME` is down for one tick, `--hold NAME` for all of them, `--push NAME=X` puts an axis and `NAME=X,Y` a stick, `--seat N` says whose; the names are the game's own, and one it has not is
+refused (`no_action`) with those it has. One that is still down from the tick before is let go for a tick first. `--point` is a place on the picture or a thing by its name, and its ray is made by the camera of that tick; `--letters` gives a letter a tick. Both are
+refused while the game asks for none, which it says in its first tick: right after `load`, step once. In a game for more than one a step sits a seat down that it moves; pointing and typing leave it empty, as at the desk. A `move` that
 would put somebody's feet into the ground is refused with the height that is right.
 
 **A swap that is refused** is an answer and no error, with what was wrong in it. Its first line is `NOTHING DONE by swap`, its JSON has `"nothing_done":true`, and the program ends with 1.

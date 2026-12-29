@@ -66,6 +66,9 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A comparison with not-a-number is false.** `d > limit` passed while the thing was nowhere. Ask `!(d < limit)`.
 - **Delete the old picture before you draw the new one.** After a failed shader the old file was judged as the new.
 - **A picture and its reference come from one run, with one setup, and lie in one folder under one name.** Two rooms once seemed far apart because one had a wet floor and the other another exposure.
+- **A field that a copy leaves out is a default nobody asked for.** Two functions made a new `Said` of an old one, field by field, and forgot the new field: every game was for one player, and all 486 tests passed, for each looked at one half. A game for two, played whole, found it in its first run. Copy with `..old`.
+- **A program that only a game builds is checked by no `blood check`.** The app and the page are put together when a game is shipped. They had not compiled since the record changed, and everything else was green.
+- **Planted faults change the tree that others read.** A game built beside them took one of the faults in and failed for a reason that was not in the code. Nothing else runs in that checkout meanwhile. `PLANT_STALE=1` changes nothing and says which plants no longer find their text.
 
 ## Scripts on two systems
 
@@ -82,6 +85,14 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **Answering "cancel" to `applicationShouldTerminate:` also cancels a log-out.** Take the quit event yourself, answer it with no error, and end the program from its own loop.
 - **AppKit can be tested with no window.** Key events made in memory go through the real menu, and a made quit event goes through `dispatchRawAppleEvent:`.
 - **An icon needs a second drawing for 32 and 16 dots.** macOS wants those two sizes as `ic05` and `ic04`, in `ARGB`.
+
+## A program on an iPhone
+
+- **A library of Blood that traps gives 0 and says nothing**, and 0 is also what a run that went well gives. Ask `blood_last_trap_msg`, and hold a program by its last line.
+- **Apple's simulator calls its chip the second family and draws with the Mac's.** It has fewer limits than any phone in use and more than it says, so what it lacks is not what a phone lacks, and a picture that is right there says nothing of a phone's chip. What it says it lacks may work in one stage and not in another: shadows were right on walls and always dark on rain, whose light is reckoned in the vertex stage.
+- **A constant of CoreFoundation is known by its address.** A display link added for a mode spelt `kCFRunLoopCommonModes` went to a new mode of that name, which nobody turns: no error, and no picture. The default mode may be spelt.
+- **UIKit ends a program whose scene's delegate has the right methods and not the protocol.** A class made while the program runs takes the protocol by `class_addProtocol`.
+- **A Mac reaches phones that are not on its cable.** A tool that takes "the phone that is there" would have put an app on one in somebody's pocket. Ask for its name, and for the cable.
 
 ## Measuring
 
@@ -114,6 +125,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **Motion counts everything that carries a thing**, or the last pass smears it.
 - **Limit a light as one colour, by its strongest part.** Limited colour by colour, oak turned green.
 - **A missing value must look wrong on purpose**, not quietly plain.
+- **A wheel in a film can seem to roll backwards and be right.** At thirty pictures a second five spokes at 5 m/s go 68 of their 72 degrees from one to the next. Before you look for a fault, count the degrees a picture; then take fewer spokes or less speed.
+- **A field that is said to hold for a thing wants a test that goes through the door.** `Stuff.skin` was documented for models and reached none: the list it was looked for in never had a model in it.
 - **Draw once before the first tick.** The first picture of a game crashed, and only the window's own frames showed it.
 - **With rays, store the true answer of a shadow even on a face that is turned away.** Its neighbours read it, and an edge got white dots.
 - **One normal for the ray and for the sum.** Two gave dark specks.
@@ -166,3 +179,5 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A page asked a game for its files only if it named a model or a picture.** Marble brought letters and nothing else, so its page stopped at the first picture, while the app, the look and the film were well. A new kind of file is tried in every way that a game goes out.
 - **An app's picture of itself had no words, and nobody had missed them.** It is drawn beside the window's own way, and what the window learnt it had not. It was seen only because the picture was held beside `look`'s of the same tick.
 - **A tape plays the image that made it.** A picture looked at over an old tape shows the old words. Load anew after a change of what is only seen.
+- **Brave gives a page other samples than it played.** It changes what a page reads of its own sound, against fingerprinting: a plain 0.25 comes back as 0.24987, with none of our code in the page. So `tools/check.sh --only heard` is RED on a machine whose only browser is Brave, on `main` as well. It is held in Chromium (`DUNIYA_BROWSER`).
+- **A click aimed by `look`'s report missed, and the page was blamed.** The report's picture is not the size of the plain one: divide by the `width` and `height` that it gives, or say the thing's name (`step --point NAME`).

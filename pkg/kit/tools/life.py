@@ -87,7 +87,7 @@ def yard(g):
     s = g.do("step 90"); g.hold("a line is told on the way", s["player"]["line"] == "One man, and one lantern.", s["player"])
     s = g.do("step 450"); watched = s["hash"]
     g.hold("the scene walked the player to the spot", far(s["player"]["at"], -0.6, -8.6) < 0.2, s["player"]["at"])
-    g.do("session-new skipped"); g.do("load --session skipped"); g.do("step 60 --session skipped"); g.do("step 2 --skip --session skipped")
+    g.do("session-new skipped"); g.do("load --session skipped"); g.do("step 60 --session skipped"); g.do("step 2 --press skip --session skipped")
     g.hold("skipped, the world is that of who watched", g.do("step 478 --session skipped")["hash"] == watched); g.do("session-drop skipped")
     # ---- past him unseen, behind the plaster wall
     play_past(g)
@@ -108,7 +108,7 @@ def play_past(g):
         if p["at"]["x"] > 4.5 and p["at"]["z"] > -2.5: break
     g.hold("he walks his round", "walks" in who(s, "guard")["does"], s.get("people"))
     for to, n in (("0,-6.5", 150), ("-2.4,-1.2", 330)):
-        for _ in range(n // 30): s = g.do(f"step 30 --to {to} --soft"); seen.append(who(s, "guard")["alert"])
+        for _ in range(n // 30): s = g.do(f"step 30 --to {to} --hold softly"); seen.append(who(s, "guard")["alert"])
     g.hold("they came behind the plaster wall unseen", far(s["player"]["at"], -2.4, -1.2) < 0.5 and max(seen) < 1.0 and not s["player"]["told"], (s["player"], max(seen)))
     return s
 
@@ -120,17 +120,17 @@ def seen_and_lost(g):
         if who(g.do("step 15"), "guard")["at"]["z"] > 4.5: break
     g.do("step 240 --to 0,-5.0")
     for k in range(160):
-        s = g.do("step 15 --torch" if k == 0 else "step 15"); did.append(who(s, "guard")["does"])
+        s = g.do("step 15 --press torch" if k == 0 else "step 15"); did.append(who(s, "guard")["does"])
         whistled = whistled or any("whistle" in x for x in s["player"]["sounds"])
         if "chases" in did[-1]: break
     g.hold("he notices the torch from afar, whistles, and goes after them", "chases" in did[-1] and whistled, did[-4:])
-    g.do("step 1 --torch")
+    g.do("step 1 --press torch")
     # He hears a runner through the wall as well, and goes to where he heard them last: so far away while they run, and softly where they hide.
     way = [(0.8, -7.0), (4.8, -8.9), (8.2, -9.2), (8.2, -11.2), (6.8, -11.3)]
     for k in range(160):
         at = s["player"]["at"]
         while len(way) > 1 and far(at, *way[0]) < 0.6: way.pop(0)
-        s = g.do(f"step 10 {'--run' if len(way) > 1 else '--soft'} --to {way[0][0]},{way[0][1]}"); did.append(who(s, "guard")["does"])
+        s = g.do(f"step 10 {'--hold run' if len(way) > 1 else '--hold softly'} --to {way[0][0]},{way[0][1]}"); did.append(who(s, "guard")["does"])
         if len(did) > 12 and (did[-1].startswith("stands") or did[-1].startswith("walks")): break
     kinds = {w for d in did for w in ("chases", "searches", "looks round") if w in d}
     g.hold("he loses them, searches where he last knew them to be, looks round, and goes back to his round", kinds == {"chases", "searches", "looks round"} and did[-1].startswith("walks") and not s["player"]["line"], (sorted(kinds), did[-3:]))
@@ -147,12 +147,12 @@ def caught(g):
 
 def lured(g):
     """The bottle is thrown against the wall of the court while he passes behind it: he leaves his round and comes to look."""
-    for to in ("5.0,-10.8", "5.0,-8.8"): s = g.do(f"step 420 --to {to} --soft")
+    for to in ("5.0,-10.8", "5.0,-8.8"): s = g.do(f"step 420 --to {to} --hold softly")
     g.hold("the prompt says what can be done", s["player"]["prompt"].endswith("Throw the bottle"), s["player"])
     for _ in range(140):
         s = g.do("step 15"); p = who(s, "guard")
         if abs(p["at"]["x"] - 4.5) < 1.5 and p["at"]["z"] < -3.0: break
-    s = g.do("step 60 --use-it"); did = [who(s, "guard")["does"]]
+    s = g.do("step 60 --press use"); did = [who(s, "guard")["does"]]
     for _ in range(20):
         s = g.do("step 15"); did.append(who(s, "guard")["does"])
         if "chases" in did[-1]: break
@@ -173,13 +173,13 @@ def water(g):
     for to in ("0,-5", "-0.5,3.4", "1.6,9.6"): g.do(f"step 400 --to {to}")
     s = g.do("step 1"); high = g.do("show crate")["position"]["y"]
     g.hold("the wheel offers to let the water out", s["player"]["prompt"].endswith("Let the water out"), s["player"])
-    g.do("step 5 --use-it"); g.do("step 480"); low = g.do("show crate")["position"]["y"]
+    g.do("step 5 --press use"); g.do("step 480"); low = g.do("show crate")["position"]["y"]
     g.hold("the pool drains and the crate lies on its bottom", high > -0.7 and low < -1.3, (high, low))
     for to in ("2.4,8.3", "5.6,8.3", "6.2,5.0"): s = g.do(f"step 330 --to {to}")
     g.hold("on the bottom the plate is trodden on", s["player"]["at"]["y"] < -1.6 and any("Something heavy" in t for t in s["player"]["told"]), s["player"])
     for to in ("5.6,8.3", "2.2,8.3", "1.6,9.6"): g.do(f"step 330 --to {to}")
     g.hold("the gate is up", g.do("show gate")["position"]["y"] > 4.0)
-    g.do("step 5 --use-it"); g.do("step 600"); again = g.do("show crate")["position"]["y"]
+    g.do("step 5 --press use"); g.do("step 600"); again = g.do("show crate")["position"]["y"]
     g.hold("filled again, the crate has floated up", abs(again - high) < 0.15, (high, again))
     blind(g, False)
 
@@ -226,7 +226,7 @@ def piece(g):
     g.do("step 60"); low = g.do("show tub")["position"]["y"]
     # He would have them on the way to the gate: another future, in which he is blind.
     g.edit("game.blood", lambda t: t.replace("sees: 9.0", "sees: 0.5, hears: 0.0")); g.taken("kept")
-    g.do("step 420 --to 0,4.6"); g.do("step 20 --use-it"); g.do("step 420"); high = g.do("show tub")["position"]["y"]
+    g.do("step 420 --to 0,4.6"); g.do("step 20 --press use"); g.do("step 420"); high = g.do("show tub")["position"]["y"]
     g.hold("with the gate open the trough fills, and the tub floats up in it", high > low + 0.35, (low, high))
     # ---- a scene, and sounds
     sounds(g.at / "sounds")
@@ -238,7 +238,7 @@ def piece(g):
     # ---- the questions of the page's table, as a game would ask them
     asks = """    let from = kit.player()
     let _ = kit.between(LEVEL, from, kit.at(0.0, 1.0, 20.0))
-    let _ = kit.is_seen(from, kit.ahead(), 60.0, 12.0, kit.at(0.0, 1.0, 0.0)) || kit.torch_on(g.me) || kit.TORCH.shines_on(LEVEL, "gate") || kit.TORCH.shines_at(from)
+    let _ = kit.is_seen(from, kit.ahead(), 60.0, 12.0, kit.at(0.0, 1.0, 0.0)) || g.torch || kit.TORCH.shines_on(LEVEL, "gate") || kit.TORCH.shines_at(from)
     let _ = kit.lamp_shines_at(LEVEL, LIGHT, g.say, "lantern", from) || kit.stepped_in_water(LEVEL, "player") is .In
     if kit.depth_of(LEVEL, "player") > 9.0 || kit.stands_on(LEVEL, "player") == "gate" || kit.piece_now(LEVEL, "gate").y > 90.0 || kit.person_now(LEVEL, "guard").y > 90.0 { g.out = !g.out }
     g.folk.noise(kit.at(4.0, 0.0, 4.0), 0.1)
@@ -315,7 +315,7 @@ def pad(g):
 def feel(g):
     """Every feel of FEEL.md in the same yard, one after another, each begun anew: the same hand on the stick, and another thing each time."""
     code = re.findall(r"^```blood\n(.*?)^```", (g.at / "FEEL.md").read_text(), re.M | re.S)
-    if not g.hold("the page has its sixteen pieces of code", len(code) == 16, len(code)): return
+    if not g.hold("the page has its seventeen pieces of code", len(code) == 17, len(code)): return
     born = (g.at / "game/src/feel.blood").read_text()
     def feels(name, *of):
         text = born
@@ -339,7 +339,7 @@ def feel(g):
     g.hold("driven: the stick to the side goes nowhere", math.hypot(*right) < 0.1 and ahead[1] > 0.6, (right, ahead))
     g.edit("game.blood", lambda t: t.replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n    breath: f32 = 0.0,\n    footing: kit.Footing = kit.Footing {},\n"))
     l, right, ahead = feels("a body of its own", 7)
-    g.do("load --replace"); g.do("step 1"); a = g.do("step 1")["player"]["at"]; b = g.do("step 60 --walk forward --jump")["player"]["at"]
+    g.do("load --replace"); g.do("step 1"); a = g.do("step 1")["player"]["at"]; b = g.do("step 60 --walk forward --press jump")["player"]["at"]
     g.hold("a body of its own: the stick alone goes nowhere, a press throws it", math.hypot(*ahead) < 0.05 and b["z"] - a["z"] > 1.5, (ahead, a, b))
     # ---- nobody: a marble in the same yard, and then it is as it was
     held(g, code)
@@ -363,7 +363,7 @@ def held(g, code):
     for hand in (False, True):
         g.edit("game.blood", lambda t: t.replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n" + code[13], 1)) if not hand else None
         text = re.sub(r"^fn view\(.*?(\}\n(?=\n|\Z))", lambda _: code[12] if hand else code[12].replace("held: .Some(kit.Held { by: .Shoulder, sway: kit.Sway { steps: 0.8 } })", "held: .None"), was, count=1, flags=re.M | re.S)
-        text = text.replace('kit.key("Enter", .Back)\n', 'kit.key("Enter", .Back)\n' + code[14]); text = re.sub(r"(\nfn moves\(.*?\n)\}\n", lambda m: m.group(1) + code[15] + "}\n", text, count=1, flags=re.S)
+        text = text.replace('kit.button("skip")]\n', 'kit.button("skip"), ' + code[14].strip() + ']\n', 1).replace('kit.by("skip", "Enter")', 'kit.by("skip", "Enter"), ' + code[15].strip(), 1); text = re.sub(r"(\nfn moves\(.*?\n)\}\n", lambda m: m.group(1) + code[16] + "}\n", text, count=1, flags=re.S)
         feel.write_text(text); g.do("load --replace")
         def eye(): at = g.do("look")["report"]["camera"]["again"]; return at, g.do(f"look --plain --view {at}")["hash"]
         s = g.do("step 90 --walk forward"); a = g.do("look")["hash"]; again = g.do("look")["hash"]; was_seen = eye()

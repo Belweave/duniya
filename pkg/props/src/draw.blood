@@ -10,9 +10,9 @@ pub struct Store {
     pub bent: Vec<gfx.SolidId> = []
 }
 
-/// A piece of a file: a solid of one material.
+/// A piece of a file: a solid of one material. `of` is that material's place in `Look.materials`. `part`: 0, or which of the parts that move it is of, from 1 on.
 @derive(Copy, Eq, Show)
-pub struct Piece { pub solid: gfx.SolidId, pub material: u32 }
+pub struct Piece { pub solid: gfx.SolidId, pub material: u32, pub of: u32 = 0, pub part: u32 = 0 }
 
 /// The id of the next picture of a size in a list.
 fn next_id(images: [gfx.Image], large: bool) -> gfx.ImageId {
@@ -22,7 +22,9 @@ fn next_id(images: [gfx.Image], large: bool) -> gfx.ImageId {
 }
 
 /// Puts a model's solids, pictures and materials behind what is in the store. Gives its pieces.
-pub fn Look.stock(k: Look, mut to: Store) -> Vec<Piece> {
+pub fn Look.stock(k: Look, mut to: Store) -> Vec<Piece> { let first = k.dress(mut to); k.lay(first, [], mut to) }
+/// Its pictures and its materials alone. Gives the place of the first material.
+fn Look.dress(k: Look, mut to: Store) -> u64 {
     let ids: Vec<gfx.ImageId> = []
     for p in k.pictures {
         ids.push(next_id(to.images, p.large))
@@ -36,10 +38,15 @@ pub fn Look.stock(k: Look, mut to: Store) -> Vec<Piece> {
         if w.glow is .Some(n) { m.glow_picture = .Some(ids[n]) }
         to.materials.push(m)
     }
+    first
+}
+/// Its solids alone, with those of `parts` by themselves. `first` is what `dress` gave.
+fn Look.lay(k: Look, first: u64, parts: [u32], mut to: Store) -> Vec<Piece> {
     let out: Vec<Piece> = []
-    for i in 0..k.solids.len() {
-        out.push(Piece { solid: gfx.SolidId { index: to.solids.len().to_u32() }, material: (first + k.of[i]).to_u32() })
-        to.solids.push(k.solids[i].clone())
+    let apart = !parts.is_empty() && k.motion is .None
+    for (i, part) in k.apart(parts) {
+        out.push(Piece { solid: gfx.SolidId { index: to.solids.len().to_u32() }, material: (first + k.of[i]).to_u32(), of: k.of[i].to_u32(), part })
+        to.solids.push(if apart { k.taken_out(i, parts, part) } else { k.solids[i].clone() })
     }
     out
 }
@@ -48,30 +55,64 @@ pub fn Look.own(k: Look, pieces: [Piece], mut to: Store) -> Vec<Piece> {
     if k.motion is .None { return pieces.to_vec() }
     let out: Vec<Piece> = []
     for p in pieces {
-        out.push(Piece { solid: gfx.SolidId { index: (to.solids.len() + to.bent.len()).to_u32() }, material: p.material })
+        out.push(Piece { solid: gfx.SolidId { index: (to.solids.len() + to.bent.len()).to_u32() }, ..p })
         to.bent.push(p.solid)
     }
     out
 }
-/// How a figure's pieces stand at the tick `now`: for `gfx.Frame.bends`. Nothing for what is stiff.
-pub fn Look.bends(k: Look, pieces: [Piece], playing: Option<Playing>, now: f32, mut out: Vec<gfx.Bend>) {
+/// How a figure's pieces stand at the tick `now`: for `gfx.Frame.bends`. Nothing for what is stiff. `parts` of it are moved by `shifts` beside what its clip does.
+pub fn Look.bends(k: Look, pieces: [Piece], playing: Option<Playing>, now: f32, mut out: Vec<gfx.Bend>, parts: [u32] = [], shifts: [Shift] = []) {
     let .Some(m) = k.motion else { return }
     let pose = Pose {}
-    m.pose(playing, now, mut pose)
+    m.pose_by(playing, now, mut pose) { i, over, place =>
+        for n in 0..std.num.min(parts.len, shifts.len) { if parts[n].to_u64() == i && shifts[n] != AT_REST { return shifts[n].bends(k.twigs[i], over, place, m.foot) } }
+        place
+    }
     for p in pieces { out.push(gfx.Bend { solid: p.solid, bones: pose.bones.clone(), centre: pose.centre, radius: pose.radius }) }
 }
 
+/// The ways in which a file is wanted: whole, and once more for each other choice of parts that move. A figure is one either way: its bones move its parts.
+fn Shelf.ways(s: Shelf) -> Vec<(u64, Vec<u32>)> {
+    let out: Vec<(u64, Vec<u32>)> = []
+    for i in 0..s.files.len() {
+        let first = out.len()
+        for t in s.things { if t.file == i { let p = s.apart(t); if !out.any({ w => w.0 == i && w.1 == p }) { out.push((i, p)) } } }
+        if out.len() == first { out.push((i, [])) }
+    }
+    out
+}
+fn Shelf.apart(s: Shelf, t: Standing) -> Vec<u32> { if s.files[t.file].look.motion is .Some(_) { [] } else { t.parts.clone() } }
+
 /// Puts all of a shelf behind what is in the store, each file once. Gives the pieces of each thing of `things`.
 pub fn Shelf.stock(s: Shelf, mut to: Store) -> Vec<Vec<Piece>> {
-    let files: Vec<Vec<Piece>> = []
-    for f in s.files { files.push(f.look.stock(mut to)) }
-    [s.files[t.file].look.own(files[t.file], mut to) for t in s.things]
-}
-/// How every figure of the shelf stands at the tick `now`. `pieces` is what `stock` gave.
-pub fn Shelf.bends(s: Shelf, pieces: Vec<Vec<Piece>>, now: f32) -> Vec<gfx.Bend> {
-    let out: Vec<gfx.Bend> = []
-    for i in 0..s.things.len() { s.files[s.things[i].file].look.bends(pieces[i], s.things[i].playing, now, mut out) }
+    let firsts = [f.look.dress(mut to) for f in s.files]
+    let ways = s.ways()
+    let laid = [s.files[f].look.lay(firsts[f], p, mut to) for (f, p) in ways]
+    let out: Vec<Vec<Piece>> = []
+    for t in s.things {
+        let mine = s.apart(t)
+        for w in 0..ways.len() { if ways[w].0 == t.file && ways[w].1 == mine { out.push(s.files[t.file].look.own(laid[w], mut to)); break } }
+    }
     out
+}
+/// How every figure of the shelf stands at the tick `now`. `pieces` is what `stock` gave; `shifts` how the parts of each thing are moved, if anybody moves any.
+pub fn Shelf.bends(s: Shelf, pieces: Vec<Vec<Piece>>, now: f32, shifts: Vec<Vec<Shift>> = []) -> Vec<gfx.Bend> {
+    let out: Vec<gfx.Bend> = []
+    for i in 0..s.things.len() {
+        let t: view Standing = s.things[i]
+        let its: Vec<Shift> = if i < shifts.len() { [x.in_file(t.scale) for x in shifts[i]] } else { [] }
+        s.files[t.file].look.bends(pieces[i], t.playing, now, mut out, t.parts, its)
+    }
+    out
+}
+/// Where each piece of a stiff thing is, whose body is at `at`: its parts as they are moved. Every piece has its place in `out`, in their order.
+pub fn Shelf.places(s: Shelf, thing: u64, pieces: [Piece], at: gfx.Place, shifts: [Shift], mut out: Vec<gfx.Place>) {
+    out.clear()
+    let t: view Standing = s.things[thing]
+    let k: view Look = s.files[t.file].look
+    if t.parts.is_empty() || shifts.is_empty() || k.motion is .Some(_) { for _ in 0..pieces.len { out.push(at) }; return }
+    let moved = k.moved(t.parts, shifts, t.scale)
+    for p in pieces { out.push(if p.part == 0 { at } else { moved[p.part.to_u64() - 1].place(at) }) }
 }
 
 /// Puts a store on the chip. The `Frames` in reach must be new: what is put there first has the first number.
@@ -88,14 +129,15 @@ pub fn Shelf.room(s: Shelf, z: gfx.Sizes) -> gfx.Sizes {
     out.images += n.small
     out.large += n.large
     out.large_dots = s.budget.dots.large
-    for f in s.files {
-        out.solids += f.look.solids.len().to_u32()
-        out.materials += f.look.materials.len().to_u32()
+    for f in s.files { out.materials += f.look.materials.len().to_u32() }
+    for (i, parts) in s.ways() {
+        let f: view Kept = s.files[i]
+        out.solids += f.look.apart(parts).len().to_u32()
         for x in f.look.solids { out.points += x.points.len().to_u32(); out.corners += x.corners.len().to_u32(); out.skinned += x.joints.len().to_u32() }
     }
     for t in s.things {
         let k = s.files[t.file].look
-        out.things += k.solids.len().to_u32()
+        out.things += k.apart(s.apart(t)).len().to_u32()
         // A figure has points of its own, twice.
         if k.motion is .Some(m) { for x in k.solids { out.solids += 1; out.points += 2 * x.points.len().to_u32(); out.bends += 1; out.bones += m.bone_count() } }
     }

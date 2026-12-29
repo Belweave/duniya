@@ -13,7 +13,9 @@ pub extern service PadSystem {
     /// On a page: the pad that was used last. Four numbers of the sticks, right and up, two of the triggers, and the buttons as
     /// `PadState.buttons` has them. Answers 0 with no pad.
     @target(os: "wasm") fn on_page(mut what: [f64]) -> u32 = "duniya_host_pad"
-    @target(os: "wasm") fn shake_on_page(strong: f64, weak: f64, seconds: f64) -> u32 = "duniya_host_shake"
+    @target(os: "wasm") fn shake_on_page(strong: f64, weak: f64, seconds: f64, pad: i32) -> u32 = "duniya_host_shake"
+    /// The pad at a place of the browser's list, the same seven numbers, then one for its make. Answers 0 where there is none.
+    @target(os: "wasm") fn one_on_page(place: u32, mut what: [f64]) -> u32 = "duniya_host_pad_at"
     @indirect fn look_up(f: u64, name: std.ffi.CStr) -> u64
     @indirect fn plain(f: u64) -> u64
     @indirect fn drop_pool(f: u64, pool: u64)
@@ -41,9 +43,8 @@ pub struct Gamepads {
     priv class_of: u64 = 0
     priv push_pool: u64 = 0
     priv pop_pool: u64 = 0
-    /// The haptic engine, and the pad it is of: made when a rumble is first asked of a pad.
-    priv engine: u64 = 0
-    priv engine_of: u64 = 0
+    /// The haptic engines, each with the pad it is of: made when a rumble is first asked of a pad.
+    priv engines: Vec<(u64, u64)> = []
 }
 
 const OBJC: std.ffi.CStr = c"/usr/lib/libobjc.A.dylib"
@@ -103,16 +104,43 @@ pub fn Gamepads.read(g: Gamepads) -> PadState needs { PadSystem } {
     if std.os.target() is .Wasm {
         let what: [f64; 7] = [0.0; 7]
         if PadSystem.on_page(mut what) == 0 { return PadState {} }
-        return PadState {
-            there: true, left: Stick { x: what[0].to_f32(), y: what[1].to_f32() }, right: Stick { x: what[2].to_f32(), y: what[3].to_f32() },
-            left_trigger: what[4].to_f32(), right_trigger: what[5].to_f32(), buttons: what[6].to_u16(),
-        }
+        return page_pad(what)
     }
     if g.send == 0 { return PadState {} }
     let pool = PadSystem.plain(g.push_pool)
     let state = g.state_of(g.controller())
     PadSystem.drop_pool(g.pop_pool, pool)
     state
+}
+
+fn page_pad(what: [f64]) -> PadState {
+    PadState {
+        there: true, left: Stick { x: what[0].to_f32(), y: what[1].to_f32() }, right: Stick { x: what[2].to_f32(), y: what[3].to_f32() },
+        left_trigger: what[4].to_f32(), right_trigger: what[5].to_f32(), buttons: what[6].to_u16(),
+    }
+}
+/// How many places a browser's list of pads has.
+const PAGE_PADS: u32 = 4
+
+/// Every pad there is now, into `out`.
+pub fn Gamepads.all(g: Gamepads, mut out: Vec<PadOne>) needs { PadSystem } {
+    out.clear()
+    if std.os.target() is .Wasm {
+        for i in 0..PAGE_PADS {
+            let what: [f64; 8] = [0.0; 8]
+            if PadSystem.one_on_page(i, mut what) != 0 { out.push(PadOne { id: i.to_u64() + 1, kind: what[7].to_u64(), state: page_pad(what[0..7]) }) }
+        }
+        return
+    }
+    if g.send == 0 { return }
+    let pool = PadSystem.plain(g.push_pool)
+    let list = g.get(g.class(c"GCController"), c"controllers")
+    for i in 0..g.get(list, c"count") {
+        let c = PadSystem.get_with(g.send, list, PadSystem.look_up(g.register, c"objectAtIndex:"), i)
+        let state = g.state_of(c)
+        if state.there { out.push(PadOne { id: c, kind: g.get(g.get(c, c"vendorName"), c"hash"), state }) }
+    }
+    PadSystem.drop_pool(g.pop_pool, pool)
 }
 
 fn Gamepads.state_of(g: Gamepads, controller: u64) -> PadState needs { PadSystem } {
@@ -136,31 +164,49 @@ fn Gamepads.state_of(g: Gamepads, controller: u64) -> PadState needs { PadSystem
     p
 }
 
-/// Shakes the pad once. Whether the system took it: false with no pad, or for one that cannot shake. A second one is added
+/// Shakes the pad that was used last, once. Whether the system took it: false with no pad, or for one that cannot shake. A second one is added
 /// to the first; one with no strength or no length does nothing.
-pub fn Gamepads.shake(mut g: Gamepads, r: Rumble) -> bool needs { PadSystem } {
+pub fn Gamepads.shake(mut g: Gamepads, r: Rumble) -> bool needs { PadSystem } { g.shakes(.None, r) }
+/// The same of one of `all`, by its number.
+pub fn Gamepads.shake_one(mut g: Gamepads, id: u64, r: Rumble) -> bool needs { PadSystem } { g.shakes(.Some(id), r) }
+
+fn Gamepads.shakes(mut g: Gamepads, which: Option<u64>, r: Rumble) -> bool needs { PadSystem } {
     if !(r.seconds > 0.0) || !(r.strong > 0.0 || r.weak > 0.0) { return false }
-    if std.os.target() is .Wasm { return PadSystem.shake_on_page(between(r.strong, 0.0, 1.0).to_f64(), between(r.weak, 0.0, 1.0).to_f64(), between(r.seconds, 0.0, 5.0).to_f64()) != 0 }
+    if std.os.target() is .Wasm {
+        let place = match which { .Some(id) => id.to_i32() - 1, .None => -1 }
+        return PadSystem.shake_on_page(between(r.strong, 0.0, 1.0).to_f64(), between(r.weak, 0.0, 1.0).to_f64(), between(r.seconds, 0.0, 5.0).to_f64(), place) != 0
+    }
     if g.send == 0 { return false }
     let pool = PadSystem.plain(g.push_pool)
-    let c = g.controller()
-    if c != g.engine_of { g.new_engine(c) }
-    let took = g.engine != 0 && g.play(r)
+    // One that was pulled out since is no object any more: only what is in the list now is spoken to.
+    let c = match which { .Some(id) => if g.has(id) { id } else { 0 }, .None => g.controller() }
+    let took = c != 0 && g.play(g.engine_for(c), r)
     // One that stopped by itself (the pad slept) is made again the next time.
-    if !took { g.new_engine(0) }
+    if !took { g.forget_engine(c) }
     PadSystem.drop_pool(g.pop_pool, pool)
     took
 }
+fn Gamepads.has(g: Gamepads, controller: u64) -> bool needs { PadSystem } {
+    let list = g.get(g.class(c"GCController"), c"controllers")
+    for i in 0..g.get(list, c"count") { if PadSystem.get_with(g.send, list, PadSystem.look_up(g.register, c"objectAtIndex:"), i) == controller { return true } }
+    false
+}
 
-/// Gives the engine there was back and makes one for the controller, if it is one that can shake.
-fn Gamepads.new_engine(mut g: Gamepads, controller: u64) needs { PadSystem } {
-    if g.engine != 0 { let _ = g.get(g.engine, c"release") }
-    g.engine = 0
-    g.engine_of = controller
+fn Gamepads.forget_engine(mut g: Gamepads, controller: u64) needs { PadSystem } {
+    for i in 0..g.engines.len() { if g.engines[i].0 == controller && g.engines[i].1 != 0 { let _ = g.get(g.engines[i].1, c"release") } }
+    g.engines.retain { e => e.0 != controller }
+}
+/// The engine of a controller, made now if there is none and the controller is one that can shake.
+fn Gamepads.engine_for(mut g: Gamepads, controller: u64) -> u64 needs { PadSystem } {
+    for (of, engine) in g.engines { if of == controller { return engine } }
+    // Those of pads that are gone go too.
+    for i in 0..g.engines.len() { let of = g.engines[g.engines.len() - 1 - i].0; if !g.has(of) { g.forget_engine(of); break } }
     let haptics = g.get(controller, c"haptics")
-    if haptics == 0 { return }
+    if haptics == 0 { return 0 }
     // Not ours until it is kept: `create` is not one of the names that give an object away.
-    g.engine = g.get(PadSystem.get_with(g.send, haptics, PadSystem.look_up(g.register, c"createEngineWithLocality:"), g.words(c"Default")), c"retain")
+    let engine = g.get(PadSystem.get_with(g.send, haptics, PadSystem.look_up(g.register, c"createEngineWithLocality:"), g.words(c"Default")), c"retain")
+    if engine != 0 { g.engines.push((controller, engine)) }
+    engine
 }
 
 fn Gamepads.words(g: Gamepads, t: std.ffi.CStr) -> u64 needs { PadSystem } {
@@ -184,9 +230,10 @@ fn Gamepads.pattern(g: Gamepads, r: Rumble) -> u64 needs { PadSystem } {
     g.get(PadSystem.get_with_three(g.send, g.get(g.class(c"CHHapticPattern"), c"alloc"), PadSystem.look_up(g.register, c"initWithEvents:parameters:error:"), events, none, 0), c"autorelease")
 }
 
-fn Gamepads.play(g: Gamepads, r: Rumble) -> bool needs { PadSystem } {
+fn Gamepads.play(g: Gamepads, engine: u64, r: Rumble) -> bool needs { PadSystem } {
+    if engine == 0 { return false }
     // Starting one that runs does nothing.
-    if PadSystem.get_with(g.send, g.engine, PadSystem.look_up(g.register, c"startAndReturnError:"), 0) & 0xFF == 0 { return false }
-    let player = PadSystem.get_with_two(g.send, g.engine, PadSystem.look_up(g.register, c"createPlayerWithPattern:error:"), g.pattern(r), 0)
+    if PadSystem.get_with(g.send, engine, PadSystem.look_up(g.register, c"startAndReturnError:"), 0) & 0xFF == 0 { return false }
+    let player = PadSystem.get_with_two(g.send, engine, PadSystem.look_up(g.register, c"createPlayerWithPattern:error:"), g.pattern(r), 0)
     player != 0 && PadSystem.start(g.send, player, PadSystem.look_up(g.register, c"startAtTime:error:"), 0.0, 0) & 0xFF != 0
 }

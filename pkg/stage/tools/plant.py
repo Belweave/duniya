@@ -34,6 +34,14 @@ FALLS = "a light falls on a piece when it falls on some of it: set in a wall, fl
 IN_HAND = "what is in somebody's hand and has a name is refused, for the game would be told of where it is not; with no name it goes along"
 CUT = "one who hunts walks a round past a gap whose bridge does not come: there is no way, and it goes on to the next stop; when the bridge is there it goes over"
 
+TWO = "two sit down at one keyboard by a press of their own half, and each has their own hands from then on"
+PADS = "a pad that is pulled out leaves its seat waiting, and finds it again, or another pad does; the keyboard does not take it"
+SHUT = "a third finds no free seat, a seat that is freed can be taken again, and while they are shut nobody sits down"
+TIMES = "a press between two pictures is in the record once, with the time it came, and a key that is held is pressed once"
+TYPED = "letters are one a tick in their order, the keys do nothing meanwhile, and the Enter that ends the word is no press of the game's"
+RAY = "a click has the same place of the picture and the same ray in a small window and in a large one, and the ray meets what is seen there"
+OLD_HANDS = "a record that names no action is heard as the game's pad, and one in the words of other hands by its names"
+
 OFF = "a prompt keeps off the player while the camera goes all the way round, and never jumps where it is seen"
 RIM = "a mark whose place is out of sight stays at the rim, points there, or goes"
 SAFE = "corners and shares are those of the safe picture, on every screen, and what is large is kept inside"
@@ -70,11 +78,26 @@ PLANTS = [
     ("who is behind and taller than one's eyes is pointed to at the top", "speech.blood", "(x, y - std.f32.min(deep, 0.0) * within.h * 6.0)", "(x, y)", BEHIND, "dots above the foot"),
     ("a phone's notch is not kept clear of", "speech.blood", "w.canvas.safe = safe\n", "w.canvas.safe = text.rect(0.0, 0.0, size.width.to_f32(), size.height.to_f32())\n", SAFE, "dots at the left"),
     ("what stands on the screen is laid out anew in every picture", "speech.blood", "    let lens: Option<gfx.Lens> = if w.sight.camera", "    let more: Vec<f32> = Vec.with_capacity<f32>(4)\n    more.push(1.0)\n    let lens: Option<gfx.Lens> = if w.sight.camera", QUIET, "heap_budget_exceeded"),
-    ("a choice of the game's presses nothing", "hand.blood", "goes_on = true; h.presses = k.bit()", "goes_on = true; h.presses = 0", MENU, "the ticks' buttons are"),
+    ("a choice of the game's presses nothing", "hand.blood", "{ h.seats.presses = 1u64 << bit }", "{ h.seats.presses = 0 }", MENU, "the ticks' buttons are"),
+    ("the press that sits one down acts at once", "seats.blood", "a.seats[i] = Seated { by: .Some(t), kind, look, mute: std.u64.MAX }", "a.seats[i] = Seated { by: .Some(t), kind, look }", TWO, "a[0].pressed == 0"),
+    ("the second to come has the first one's seat", "seats.blood", "if a.seats[i].by is .None && free is .None { free = .Some(i) }", "if free is .None { free = .Some(i) }", TWO, "!b[1].away"),
+    ("who sits down looks along +z", "seats.blood", "camera.Look { yaw: if i < faces.len() { faces[i] } else { 0.0 } }", "camera.Look {}", TWO, "look_of(1).yaw"),
+    ("a pad that comes back has the first seat that waits", "seats.blood", "(!same || s.kind == p.kind)", "true", PADS, "back[0].away"),
+    ("a pad that comes back presses what it holds", "seats.blood", "s.lost = false; s.kind = p.kind; s.mute = std.u64.MAX", "s.lost = false; s.kind = p.kind", PADS, "back[1].pressed == 0"),
+    ("somebody sits down while the seats are shut", "seats.blood", "    if shut { return waits }\n", "", SHUT, "t.taps(.Up)[0].away"),
+    ("a press is said to have come at the end of its tick", "seats.blood", "s.times.push((slot, now - std.num.min((ago * 1.0e9).to_u64(), now)))", "s.times.push((slot, now))", TIMES, "ticks before the end"),
+    ("a press is pressed in every tick it is held", "seats.blood", "            r.pressed = s.went\n", "            r.pressed = s.went | s.held\n", TIMES, "b.pressed == 0"),
+    ("the keys go on doing their work while one types", "seats.blood", "if closed || ask.letters { .None } else { .Some(frame.input.clone()) }", "if closed { .None } else { .Some(frame.input.clone()) }", TYPED, "first.axes[1] == 0"),
+    ("the Enter that ends a word is pressed in the game", "seats.blood", "    if a.silent && !closed && !ask.letters { a.mute() }\n", "", TYPED, "after.pressed == 0"),
+    ("letters come all but the first of a picture", "seats.blood", "{ a.letters = a.letters[1..a.letters.len()].to_vec() }", "{ a.letters.clear() }", TYPED, "the letters on the ticks"),
+    ("a click's ray goes where the camera looks", "seats.blood", "point_at(x, y, down, down, 0, size,", "point_at(0.5, 0.5, down, down, 0, size,", RAY, "the ray goes by the crate"),
+    ("an action of another image's hands is found by its place", "hands.blood", "if kit.slot_among(from, t.name) is .Some((kind, at)) && kind == t.kind {", "if kit.slot_among(to, t.name) is .Some((kind, at)) && kind == t.kind {", OLD_HANDS, "by its names it is"),
+    ("a tape of before is heard without its triggers", "hands.blood", "right_trigger: h.right.to_f32() / 255.0", "right_trigger: 0.0", OLD_HANDS, "one.down == 33"),
     ("a loop that comes late begins at its beginning", "own.blood", "        let at = gone.to_u64()\n", "        let at = 0 * gone.to_u64()\n", COMES_LATE, "off one that was there"),
     ("a loop that comes late counts the time it was held for", "heard.blood", "std.num.max(m.now - h.own.held_at, sound.PAUSE_RUNS) - sound.PAUSE_RUNS }", "0 }", COMES_LATE, "held meanwhile"),
     ("a bell that comes far too late is rung", "own.blood", "const STILL: u64 = 9600", "const STILL: u64 = 96000", COMES_LATE, "far too late"),
-    ("every game takes the mouse", "hand.blood", "h.held && (h.touch.mouse != 0.0 || h.touch.mouse_up != 0.0)", "h.held", MOUSE, "it is taken"),
+    ("a game whose hands never look with the mouse takes it", "hand.blood", " && (own || h.bound.by_mouse)", "", MOUSE, "it is taken"),
+    ("every game takes the mouse", "hand.blood", "frame.hold_pointer = h.held && turns && !free", "frame.hold_pointer = h.held", MOUSE, "it is taken"),
     ("a loop on somebody who is not there yet is all round", "own.blood", "if at is .None && s.heard is .On { .. } { at = .Some(phys.Vec3 {}) }", "", ON, "it is not at a place"),
     ("a lamp is meant by its place in a list", "took.blood", "if r.meant.is_empty() { return said }", "if true { return said }", NAMED, "r.dims[2]"),
     ("a shader is not seen to be another", "brought.blood", "if s.seen.is_empty() && s.light.shaders.is_empty() && s.screen.mark == 0 { return s.mark() }", "if s.seen.is_empty() { return s.mark() }", GOES_ON, "chip_mark"),

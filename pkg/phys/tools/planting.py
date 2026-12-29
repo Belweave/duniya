@@ -50,6 +50,9 @@ def main(package, src, plants):
             ran += 1
             continue
         ran += 1
+        # PLANT_STALE=1 changes nothing and runs nothing: it says which plants no longer find their text.
+        if os.environ.get("PLANT_STALE"):
+            continue
         try:
             open(path, "w").write(clean.replace(find, put))
             out = run_test(package, test)
@@ -64,5 +67,8 @@ def main(package, src, plants):
             survived += 1
             how = "the test did not fail" if not failed else f"the test failed, but not by `{why}`"
             print(f"SURVIVED {what}\n       expected: {test}\n       {how}\n" + "\n".join("       | " + l for l in out.splitlines() if not l.lstrip().startswith("#"))[-3000:])
+    if os.environ.get("PLANT_STALE"):
+        print(f"nothing was planted: {ran - survived} of {ran} find their text")
+        sys.exit(1 if survived else 0)
     print(f"planted={ran} caught={ran - survived} survived={survived}")
     sys.exit(1 if survived or ran == 0 else 0)

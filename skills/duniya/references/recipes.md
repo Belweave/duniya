@@ -232,7 +232,7 @@ light file has it.
 
 ```sh
 ./duniya step 420 --to 0,4.6
-./duniya step 60 --use-it
+./duniya step 60 --hold use
 ./duniya look
 ./duniya step 260
 ./duniya look
@@ -277,6 +277,54 @@ The place is where its foot stands. `show` says how large it is, what one bumps 
 well out of a model maker: one binary `.glb`, metres, y up, front along +z, up to 20,000 triangles, one or two materials, pictures of 1024 dots. An app and a page carry it, and
 want `props/credits.txt` that says whose it is. A file you wrote again is taken by the next `swap`. A scene that is lit for made shapes suits a model as well: hang a lamp near it, for
 metal and glass show what they mirror.
+
+## A part of a model that moves
+
+The wheels of a kart, a lid, a propeller, a turret. The level says which parts of the file the game moves, by the names they have there, and after each tick the game hands over how each one is.
+Here is a cart, `props/cart.glb`, that goes to and fro on wheels that roll, with a turret that looks round.
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.model("props/cart.glb", kit.at(-4.6, 0.0, -1.0)).named("cart").goes().parts(["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr", "turret"])
+```
+
+`game.blood`, into `State`:
+
+```blood
+    /// How far the cart has gone, in metres.
+    gone: f32 = 0.0,
+```
+
+`game.blood`, at the end of `happens`:
+
+```blood
+    let was = g.gone
+    g.gone = 1.5 * (api.World.tick().to_f32() * 0.02).sin()
+    if g.gone != was { let _ = api.World.set_target(kit.body(LEVEL, "cart"), kit.at(-4.6, 0.0, g.gone - 1.0).raw(), api.UPRIGHT) }
+```
+
+`door.blood`, into `table`:
+
+```blood
+    kit.model_parts<State>(mut t) { g =>
+        // A wheel of 15 cm has turned by the way over its radius.
+        let roll = kit.at(g.gone / 0.15 / kit.TO_RADIANS, 0.0, 0.0)
+        let out = [kit.model_part("cart", w).turned(roll) for w in ["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"]]
+        out.push(kit.model_part("cart", "turret").turned(kit.at(0.0, 60.0 * g.gone, 0.0)))
+        out
+    }
+```
+
+```sh
+./duniya step 40
+./duniya show cart
+./duniya look --view from:-2.6,1.3,1.6:at:-4.6,0.4,-0.2
+```
+
+Degrees are about the model's own x, y and z: y is up and z is where its front is. A front wheel is `.turned(kit.at(roll, steer, 0.0))`. A steering wheel on a slanted column is
+`.turned(kit.at(0.0, steer, 0.0)).by_its_own()`: about the axes that the part has in the file. `show` says where each part turns; one whose origin lies elsewhere than its hinge is told
+`.through(kit.at(..))`. It is a picture and nothing else: what one bumps into stays as it was, and no state and no tape holds it. A name that the file does not have is refused with those it has.
 
 ## When it is too much
 

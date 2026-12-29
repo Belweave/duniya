@@ -10,12 +10,12 @@ changes, only this game's own code is built, in under a second or two.
 |---|---|
 | `game/src/level.blood` | what is there: shapes and what they are made of, in metres. y is up, z ahead of where the player begins, and x to the side: who looks along +z has +x at the LEFT |
 | `game/src/light.blood` | the lamps, the sky and the sun if you give it any, the lens, how dark the dark is, mist, rain, steam and smoke, how the picture is graded, and what of it changes when something happens |
-| `game/src/feel.blood` | how it feels in the hand: the camera, the keys, how the body goes. Decide it first |
+| `game/src/feel.blood` | how it feels in the hand: the camera, what the hands do and which keys do it, how the body goes. Decide it first |
 | `game/src/game.blood` | what happens, in every tick, sixty times a second |
 | `game/src/words.blood` | what stands on the screen: the prompt, a line, what there is to do, the menu when the game is stopped. The engine puts nothing there. `WORDS.md` first |
 | `game/src/door.blood` | the names of what the engine calls. Nothing to change until you add a system |
 | `props/` | models of your own, if you bring any: see below |
-| `FEEL.md` | other feels, each to put in as it stands: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and the edges of a level |
+| `FEEL.md` | other feels, each to put in as it stands: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; the edges of a level; two players at one screen, the mouse as a pointer, letters, keys of the player's own |
 | `WORDS.md` | what words can be made of and where they can stand, and two games' worth of it that nobody would take for one another |
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `FILM.md` | a scene filmed for a film studio, cut there by hand, and brought back as code |
@@ -44,7 +44,7 @@ Change a file, then:
 - **`swap` says what it took,** part by part: `new: light (the lamp `high` has another colour); the same: level, sounds, ..`. If what you changed is not in it, it was not saved. `look` says whose light it drew.
 - **A refusal changes nothing** and says what to mend: the compiler's words, with the file and the line.
 - **What does the game think?** `game-state` says every field of `State` as it is now, `game-state NAME` one of them.
-- **Go somewhere:** `step 400 --to gate`, or `--to 2.5,-1`. It goes straight and does not walk round things, and the camera turns that way too. **Do what a prompt says:** `step 30 --use-it`.
+- **Go somewhere:** `step 400 --to gate`, or `--to 2.5,-1`. It goes straight and does not walk round things, and the camera turns that way too. **Do what a prompt says:** `step 30 --press use`.
 - **Go back:** `rewind --to 0`, then `step` makes the same ticks again. A `step` with an input starts another future.
 - **The words are on every look.** Under `ON THE SCREEN` stands what cannot be read or is in the way. On another screen: `look --screen 1170x2532`; with a pad: `--pad`; with the menu open: `--menu 0`.
 - **See it from elsewhere:** `look --view from:4,3,-6:at:0,1,2`, `--view above`. **See everything in plain day:** `look --plain`.
@@ -139,7 +139,7 @@ the time wears on whoever plays. You cannot hear them: `./duniya listen` says wh
 ```sh
 ./duniya swap
 ./duniya step 460 --to 0,4.6
-./duniya step 240 --use-it
+./duniya step 240 --press use
 ./duniya step 560 --to 0,14.8
 ./duniya look --cut back-door
 ./duniya listen --ticks 560
@@ -160,7 +160,7 @@ there what the hands do. While it loads the page shows a plain line; `"page": { 
 
 [MORE.md](MORE.md) has each of these as pieces of code, in an order in which they can be put in. All are run by a test of the engine.
 
-- **Somebody else:** `people: [kit.person("guard", kit.at(..), 90.0)]` in the level; in `after`, `g.folk.begin(LEVEL, g.me)`, then `g.folk.goes(LEVEL, "guard", kit.at(..), 1.4)`.
+- **Somebody else:** `people: [kit.person("guard", kit.at(..), 90.0)]` in the level; in `after`, `g.folk.begin(LEVEL, g.torch)`, then `g.folk.goes(LEVEL, "guard", kit.at(..), 1.4)`.
   They find the way round walls, crates, shut gates and each other. `g.folk.heads(..)` answers `.Goes`, `.There`, `.NoWay` or `.Waits`; `step` says where each is, what they do and why they do
   not get there. `.goes().rests().rests_by(..)` behind a piece makes a lift of it that they wait for and ride.
 - **Clothes:** `player: kit.you().with(.Coat, kit.rgb(..)).with(.Hat, kit.rgb(..))` in the level, and the same words behind a `kit.person(..)`: coats, a raincoat with its hood up or
@@ -175,7 +175,7 @@ there what the hands do. While it loads the page shows a plain line; `"page": { 
 - **A scene:** a `kit.Scene` of acts by the second, played by `g.playing.plays(..)`. It gives the picture back with no cut, and Enter skips it.
 - **Sounds of your own:** WAV files in `sounds/`, named in the level: once at a place, or a loop at a place, on a thing, or everywhere.
 
-`step 60 --torch`, `--skip` and `--soft` press F, Enter and Q for you: the first two once, Q as long as the step is.
+`step 60 --press torch` presses what does the action `torch` once, `--hold softly` holds it as long as the step is; both take several names, `--press jump,use`. The names are those of `HANDS` in `feel.blood`.
 
 Every picture stays in `.duniya/looks`, some megabytes each. It is yours to empty.
 

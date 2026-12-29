@@ -13,7 +13,9 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 |---|---|
 | `room.blood` | `Room`: the world, its boxes with their skins and what a foot on them sounds like, the bodies a game may name, the light, how it rings |
 | `run.blood` | `Run`: a room being played. A record a tick in, the hash of every tick, and a camera's look out. No window, no clock, no file |
-| `hands.blood`, `hand.blood` | From a pad, keys and a mouse to one record of the tape a tick; and THE loop, a picture at a time, with the pause menu |
+| `hands.blood`, `seats.blood` | From pads, keys and a mouse to one record a seat a tick, in the words of the game's own `HANDS`: `Bound` has each at its place, `Seats` knows who took which way and which pad left its seat; `as_named` and `renamed` read a tape that was made with other hands, `heard` one of the time before games named their actions; its bytes stay |
+| `own_hands.blood` | The hands in the engine's own rooms, which no game speaks for |
+| `hand.blood` | THE loop, a picture at a time, with the pause menu |
 | `bench.blood` | The same loop while the game is being made: edits of its sources are taken as they come; in a window or with none |
 | `log.blood` | What a session leaves beside its tape |
 | `body.blood`, `moving.blood`, `look.blood` | The figure: its skeleton, the capsules that the grey room and the small renderer draw on it, what it is told of the walker, where it looks |
@@ -29,6 +31,7 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `place.blood` | From a game's own level and light (`kit`) to a `Room`; how unsteady a lamp is |
 | `asks.blood` | What a game's image is asked for: its place, and after each tick what it says. And a fresh world of an image, tried for some ticks in a second process |
 | `brought.blood` | Models of files: those of a game's own level (`kit.model`), read once with the level and kept beside it (`Said.models`), and those that a program brings (`Room.bring`) |
+| `parts.blood` | The parts of a level's models as the game moves them, from its words after a tick to a picture between two; and how wet rain makes a model |
 | `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
 | `seen.blood`, `covers.blood`, `shaded.blood` | A game's own skies, surfaces and shaders: from its functions or its files to what the frame reads, once, before the place is made |
 | `shots.blood`, `held.blood`, `reader.blood` | A camera that somebody holds ([`pkg/grip`](../grip/README.md)): the shots of a scene, worked out once; whoever follows somebody and the hand on the view, a tick at a time; and what is wrong with a move, in words |

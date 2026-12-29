@@ -10,21 +10,24 @@
 ///
 /// The file, little-endian. Version 2 is of a tape that says its world, version 1 of one that does
 /// not. Versions 3 and 4 are the same two for a tape with a gamepad's worth of input (`Hands`) in at
-/// least one record, and 5 and 6 the same two for a tape of more seats than one, with hands or without. All six are read, and
-/// a tape has one encoding: one of one seat is the bytes it always was.
+/// least one record, and 5 and 6 the same two for a tape of more seats than one, with hands or without. Versions 7 and 8 are the same two
+/// for a tape in the game's own words (`Acts`, `Tape.speaks`), of one seat or many. All eight are read, and a tape has one encoding: one
+/// with none of those words is the bytes it always was.
 ///
-///     0   "DUNTAPE1" to "DUNTAPE6"        the last byte is the version
+///     0   "DUNTAPE1" to "DUNTAPE8"        the last byte is the version
 ///     8   u32 ticks
 ///     12  u32 edits
-///     16  u32 shapes, u64 their hash      versions 2, 4 and 6 only (`phys.Shapes`)
-///     ..  u32 seats                       versions 5 and 6 only, 2 or more
+///     16  u32 shapes, u64 their hash      versions 2, 4, 6 and 8 only (`phys.Shapes`)
+///     ..  u32 seats                       versions 5 and 6 only, 2 or more; versions 7 and 8, 1 or more
+///     ..  count of words                  versions 7 and 8 only: then for each the tick it holds from, a count too, the count of its bytes
+///         and those: what the game calls its actions, which the simulation does not read
 ///     ..  ticks x 4 bytes                 move_x i8, move_y i8, buttons u8, turn i8
 ///         or, versions 3 and 4,
 ///     ..  ticks x 15 bytes                the same 4, u8 whether there are hands, look_x i8, look_y i8, left u8,
 ///                                         right u8, buttons u16, yaw u16, pitch i16; zeros if there are none
 ///         or, versions 5 and 6, for each tick only what is other than in the tick before (at first all are at rest):
 ///     ..  count of seats that changed, then for each, the lowest first: its number, a count too, and what changed
-///         (change.blood). A tick in which 128 seats hold what they held is one byte.
+///         (change.blood; versions 7 and 8: acts.blood). A tick in which 128 seats hold what they held is one byte.
 ///     ..  edits x 29 bytes                tick u32, kind u8, index u32, generation u32, x y z w as f32 bits
 ///
 /// Edits are in the order they are applied: by tick, and within a tick as they were given. `tick`
@@ -93,10 +96,13 @@ pub struct Input {
     /// A gamepad's worth, if the host has one to give. The move is then counted from where the camera looks and not
     /// from the walker's facing, and input turns no walker: which way it faces is the game's to say.
     pub hands: Option<Hands> = .None
+    /// What the hands did in the words of the game (acts.blood), or none when nobody is at this seat. The simulation does nothing by itself with
+    /// it: what moves whom is all the game's. The rest of an input is what came before there was this, and what a room without a game has.
+    pub acts: Option<Acts> = .None
 }
 
-/// Whether a tape takes it: it has no button that means nothing.
-pub fn Input.is_known(i: Input) -> bool { i.buttons & ~KNOWN_BUTTONS == 0 }
+/// Whether a tape takes it: it has no button that means nothing, and says what it says in the one way there is.
+pub fn Input.is_known(i: Input) -> bool { i.buttons & ~KNOWN_BUTTONS == 0 && (match i.acts { .Some(a) => a.is_known(), .None => true }) }
 
 /// What a command from outside does to the world.
 @derive(Copy, Eq, Show)
@@ -151,8 +157,12 @@ pub enum BadTape {
 /// The most inputs that a file of many seats may hold, ticks times seats: 128 seats for two hours and a half. A few bytes can say
 /// that 100,000 seats held still for a year.
 pub const INPUTS_MOST: u64 = 1 << 26
+/// The most of them that are taken into memory, about a gigabyte and a half: a tick in which every seat does what it did takes no room.
+pub const INPUTS_KEPT: u64 = 1 << 23
+/// The most bytes that one saying of what the actions are called may have.
+pub const WORDS_MOST: u64 = 8192
 
-/// The byte after it is the version: 1 to 6.
+/// The byte after it is the version: 1 to 8.
 priv const TAPE_MAGIC: [u8; 7] = b"DUNTAPE"
 priv const TAPE_HEADER: u64 = 16
 /// Of version 2, which has twelve bytes of shapes more.
@@ -171,14 +181,18 @@ priv const EDIT_LEAVE_SEAT: u8 = 6
 pub struct Tape {
     /// How many inputs a record has.
     priv seats: u32
-    /// Those of a tick lie together, by seat.
+    /// Those of a tick lie together, by seat. One that is as the tick before it has none of its own: `places` says where each tick's are.
     priv inputs: Vec<Input>
+    priv places: Vec<u32>
     priv edits: Vec<Edit>
     /// Where the edits of each tick begin in `edits`, and one more entry for where they end.
     priv starts: Vec<u32>
     /// What the shapes of its world were made of when it began, if it says so.
     priv shapes: Option<phys.Shapes>
+    /// What the game calls its actions, and from which tick on: another one after a swap that changed them.
+    priv words: Vec<Words>
 }
+@derive(Eq, Show) pub struct Words { pub from: u64, pub text: str }
 
 pub fn Tape.new() -> Tape { Tape.with_capacity(0) }
 
@@ -189,12 +203,29 @@ pub fn Tape.with_capacity(ticks: u64) -> Tape { Tape.with_seats(ticks, 1) }
 pub fn Tape.with_seats(ticks: u64, seats: u32) -> Tape requires seats > 0 {
     let starts: Vec<u32> = Vec.with_capacity<u32>(ticks + 1)
     starts.push(0)
-    Tape { seats: seats, inputs: Vec.with_capacity<Input>(ticks * seats.to_u64()), edits: [], starts: move starts, shapes: .None }
+    Tape { seats: seats, inputs: Vec.with_capacity<Input>(ticks * seats.to_u64()), places: Vec.with_capacity<u32>(ticks), edits: [], starts: move starts, shapes: .None, words: [] }
 }
 
 /// Says which world the tape is of. Call it with the world as it is before the first tick:
 /// `tape.made_for(w.physics.shapes())`.
 pub fn Tape.made_for(mut t: Tape, shapes: phys.Shapes) { t.shapes = .Some(shapes) }
+
+/// Says what the game calls its actions, for every record from `from` on: whoever plays the tape on a game that names them in another order finds
+/// them by their names. The text is the host's own; the same as was said last says nothing new. Of a tick it was said of before the new one counts.
+pub fn Tape.speaks(mut t: Tape, from: u64, text: str) fails { BadTape } {
+    if text.len() > WORDS_MOST { fail .TooLarge }
+    while t.words.len() > 0 && t.words[t.words.len() - 1].from >= from { t.words.truncate(t.words.len() - 1) }
+    let last = t.words.len()
+    if (text.is_empty() && last == 0) || (last > 0 && t.words[last - 1].text == text) { return }
+    t.words.push(Words { from, text: text.clone() })
+}
+/// What they were called at a tick; nothing if nobody said.
+pub fn Tape.words_at(t: Tape, tick: u64) -> str {
+    let out = ""
+    for w in t.words { if w.from <= tick { out = w.text.clone() } }
+    out
+}
+pub fn Tape.words(t: Tape) -> Vec<Words> { t.words.clone() }
 
 /// What the tape says of its world's shapes, if anything.
 pub fn Tape.shapes(t: Tape) -> Option<phys.Shapes> { t.shapes }
@@ -242,15 +273,24 @@ pub fn Tape.push(mut t: Tape, input: Input, edits: [Edit]) fails { BadTape } { t
 /// Appends the record of the next tick: an input a seat, from seat 0, and the seats it has none for at rest.
 pub fn Tape.push_all(mut t: Tape, inputs: [Input], edits: [Edit]) fails { BadTape } {
     if inputs.len > t.seats.to_u64() { fail .NoSuchSeat }
-    for i in inputs { if i.buttons & ~KNOWN_BUTTONS != 0 { fail .UnknownButton } }
+    for i in inputs { if !i.is_known() { fail .UnknownButton } }
     for e in edits {
         if !e.is_finite() { fail .NotFinite }
         if e.seat_past(t.seats) { fail .NoSuchSeat }
     }
-    for i in inputs { t.inputs.push(i) }
-    for _ in inputs.len..t.seats.to_u64() { t.inputs.push(Input {}) }
+    if t.places.len() == 0 || !t.is_as_before(inputs) {
+        t.places.push(t.inputs.len().to_u32())
+        for i in inputs { t.inputs.push(i) }
+        for _ in inputs.len..t.seats.to_u64() { t.inputs.push(Input {}) }
+    } else { t.places.push(t.places[t.places.len() - 1]) }
     for e in edits { t.edits.push(e) }
     t.starts.push(t.edits.len().to_u32())
+}
+
+priv fn Tape.is_as_before(t: Tape, inputs: [Input]) -> bool {
+    let from = t.places[t.places.len() - 1].to_u64()
+    for i in 0..t.seats.to_u64() { if t.inputs[from + i] != (if i < inputs.len { inputs[i] } else { Input {} }) { return false } }
+    true
 }
 
 /// Keeps the first `ticks` records and forgets the rest, with their edits. A tape that is not
@@ -258,14 +298,17 @@ pub fn Tape.push_all(mut t: Tape, inputs: [Input], edits: [Edit]) fails { BadTap
 pub fn Tape.truncate(mut t: Tape, ticks: u64) {
     if ticks >= t.len() { return }
     t.edits.truncate(t.starts[ticks].to_u64())
-    t.inputs.truncate(ticks * t.seats.to_u64())
+    t.places.truncate(ticks)
+    t.inputs.truncate(if ticks == 0 { 0 } else { t.places[ticks - 1].to_u64() + t.seats.to_u64() })
     t.starts.truncate(ticks + 1)
+    while t.words.len() > 0 && t.words[t.words.len() - 1].from > ticks { t.words.truncate(t.words.len() - 1) }
 }
 
 /// The record of a tick, counted from 0: the record that `step` reads when `World.tick` is `tick`.
 pub fn Tape.at(t: Tape, tick: u64) -> Record from { t } requires tick < t.len() {
     let seats = t.seats.to_u64()
-    Record { inputs: t.inputs.view_of()[tick * seats..(tick + 1) * seats], edits: t.edits.view_of()[t.starts[tick].to_u64()..t.starts[tick + 1].to_u64()] }
+    let from = t.places[tick].to_u64()
+    Record { inputs: t.inputs.view_of()[from..from + seats], edits: t.edits.view_of()[t.starts[tick].to_u64()..t.starts[tick + 1].to_u64()] }
 }
 
 priv fn push_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(x.to_bits()) }
@@ -313,25 +356,35 @@ priv fn load_hands(data: [u8], at: u64) -> Option<Hands> fails { BadTape } {
     .None
 }
 
-/// Of each tick the seats that do something else than in the one before, for a tape of many.
-priv fn put_changes(mut out: std.bytes.Bytes, t: Tape) {
+/// Whether a record of it has `Acts`, or it says what they are called.
+pub fn Tape.has_acts(t: Tape) -> bool {
+    if t.words.len() > 0 { return true }
+    for i in t.inputs { if i.acts is .Some(_) { return true } }
+    false
+}
+
+/// Of each tick the seats that do something else than in the one before, for a tape of many or one with `Acts`.
+priv fn put_changes(mut out: std.bytes.Bytes, t: Tape, acts: bool) {
     let was: Vec<Input> = Vec.filled<Input>(t.seats.to_u64(), Input {})
     for tick in 0..t.len() {
         let now = t.at(tick).inputs
         let changed: u32 = 0
+        // What happened once is over by itself.
+        if acts { for i in 0..now.len { was[i] = was[i].rest() } }
         for i in 0..now.len { if now[i] != was[i] { changed += 1 } }
         put_count(mut out, changed)
         for i in 0..now.len {
             if now[i] == was[i] { continue }
             put_count(mut out, i.to_u32())
-            put_change(mut out, was[i], now[i])
+            if acts { put_acts(mut out, was[i], now[i]) } else { put_change(mut out, was[i], now[i]) }
             was[i] = now[i]
         }
     }
 }
 
 /// Reads what `put_changes` wrote for the next tick, after `was`, and appends its inputs; `was` is then those.
-priv fn take_changes(data: [u8], mut at: u64, mut was: Vec<Input>, mut inputs: Vec<Input>) fails { BadTape } {
+priv fn take_changes(data: [u8], mut at: u64, mut was: Vec<Input>, mut t: Tape, acts: bool) fails { BadTape } {
+    if acts { for i in 0..was.len() { was[i] = was[i].rest() } }
     let changed = take_count(data, mut at)?.to_u64()
     if changed > was.len() { fail .NoSuchSeat }
     let least: u64 = 0
@@ -339,20 +392,24 @@ priv fn take_changes(data: [u8], mut at: u64, mut was: Vec<Input>, mut inputs: V
         let seat = take_count(data, mut at)?.to_u64()
         if seat >= was.len() { fail .NoSuchSeat }
         if seat < least { fail .NotCanonical }
-        let now = take_change(data, mut at, was[seat])?
+        let now = if acts { take_acts(data, mut at, was[seat])? } else { take_change(data, mut at, was[seat])? }
         if now == was[seat] { fail .NotCanonical }
         was[seat] = now
         least = seat + 1
     }
-    for i in was { inputs.push(i) }
+    if t.places.len() > 0 && t.is_as_before(was) { t.places.push(t.places[t.places.len() - 1]); return }
+    if t.inputs.len() + was.len() > INPUTS_KEPT { fail .TooLarge }
+    t.places.push(t.inputs.len().to_u32())
+    for i in was { t.inputs.push(i) }
 }
 
 /// Appends the tape as the bytes of its file.
 pub fn Tape.encode(t: Tape, mut out: std.bytes.Bytes) {
-    let many = t.seats > 1
+    let acts = t.has_acts()
+    let many = t.seats > 1 || acts
     let hands = !many && t.has_hands()
     out.push_bytes(TAPE_MAGIC)
-    out.push_byte((if many { '5' } else if hands { '3' } else { '1' }) + (if t.shapes is .None { 0 } else { 1 }))
+    out.push_byte((if acts { '7' } else if many { '5' } else if hands { '3' } else { '1' }) + (if t.shapes is .None { 0 } else { 1 }))
     out.push_u32_le(t.len().to_u32())
     out.push_u32_le(t.edits.len().to_u32())
     if t.shapes is .Some(shapes) {
@@ -361,9 +418,18 @@ pub fn Tape.encode(t: Tape, mut out: std.bytes.Bytes) {
     }
     if many {
         out.push_u32_le(t.seats)
-        put_changes(mut out, t)
+        if acts {
+            put_count(mut out, t.words.len().to_u32())
+            for w in t.words {
+                put_count(mut out, w.from.to_u32())
+                put_count(mut out, w.text.len().to_u32())
+                out.push_bytes(std.bytes.of_str(w.text))
+            }
+        }
+        put_changes(mut out, t, acts)
     } else {
-        for i in t.inputs {
+        for tick in 0..t.len() {
+            let i = t.at(tick).input(0)
             out.push_byte(i.move_x.to_u8())
             out.push_byte(i.move_y.to_u8())
             out.push_byte(i.buttons)
@@ -388,8 +454,8 @@ pub fn Tape.encode(t: Tape, mut out: std.bytes.Bytes) {
 pub fn Tape.parse(data: [u8]) -> Tape fails { BadTape } {
     if data.len < TAPE_HEADER { fail .TooShort }
     for i in 0..7u64 { if data[i] != TAPE_MAGIC[i] { fail .WrongMagic } }
-    if data[7] < '1' || data[7] > '6' { fail .OtherVersion }
-    let says_world = data[7] == '2' || data[7] == '4' || data[7] == '6'
+    if data[7] < '1' || data[7] > '8' { fail .OtherVersion }
+    let says_world = data[7] == '2' || data[7] == '4' || data[7] == '6' || data[7] == '8'
     let header = if says_world { TAPE_HEADER_2 } else { TAPE_HEADER }
     if data[7] >= '5' { return parse_many(data, header, says_world)? }
     let hands = data[7] >= '3'
@@ -398,12 +464,15 @@ pub fn Tape.parse(data: [u8]) -> Tape fails { BadTape } {
     let ticks = std.bytes.load_u32_le(data, 8).to_u64()
     let edits = std.bytes.load_u32_le(data, 12).to_u64()
     if data.len != header + each * ticks + EDIT_BYTES * edits { fail .WrongLength }
-    let t = Tape { seats: 1, inputs: Vec.with_capacity<Input>(ticks), edits: Vec.with_capacity<Edit>(edits), starts: Vec.with_capacity<u32>(ticks + 1), shapes: shapes_of(data, says_world) }
+    let t = Tape { seats: 1, inputs: [], places: Vec.with_capacity<u32>(ticks), edits: Vec.with_capacity<Edit>(edits), starts: Vec.with_capacity<u32>(ticks + 1), shapes: shapes_of(data, says_world), words: [] }
     for i in 0..ticks {
         let at = header + each * i
         let buttons = data[at + 2]
         if buttons & ~KNOWN_BUTTONS != 0 { fail .UnknownButton }
-        t.inputs.push(Input { move_x: data[at].to_i8(), move_y: data[at + 1].to_i8(), buttons: buttons, turn: data[at + 3].to_i8(), hands: if hands { load_hands(data, at + 4)? } else { .None } })
+        let i = Input { move_x: data[at].to_i8(), move_y: data[at + 1].to_i8(), buttons: buttons, turn: data[at + 3].to_i8(), hands: if hands { load_hands(data, at + 4)? } else { .None } }
+        if t.places.len() > 0 && t.is_as_before([i]) { t.places.push(t.places[t.places.len() - 1]); continue }
+        t.places.push(t.inputs.len().to_u32())
+        t.inputs.push(i)
     }
     // One with none in any record has a shorter encoding, and one encoding is all it has.
     if hands && !t.has_hands() { fail .NotCanonical }
@@ -415,24 +484,42 @@ priv fn shapes_of(data: [u8], says_world: bool) -> Option<phys.Shapes> {
     if says_world { .Some(phys.Shapes { count: std.bytes.load_u32_le(data, 16), hash: std.bytes.load_u64_le(data, 20) }) } else { .None }
 }
 
-/// A tape of more seats than one: versions 5 and 6.
+/// A tape of more seats than one, or in the game's own words: versions 5 to 8.
 priv fn parse_many(data: [u8], header: u64, says_world: bool) -> Tape fails { BadTape } {
     if data.len < header + 4 { fail .TooShort }
     let ticks = std.bytes.load_u32_le(data, 8).to_u64()
     let edits = std.bytes.load_u32_le(data, 12).to_u64()
     let seats = std.bytes.load_u32_le(data, header)
-    // One of one seat has a version of its own.
-    if seats < 2 { fail .NotCanonical }
+    let acts = data[7] >= '7'
+    // One of one seat in the old words has a version of its own.
+    if seats < (if acts { 1 } else { 2 }) { fail .NotCanonical }
     if std.num.max(ticks, 1) * seats.to_u64() > INPUTS_MOST { fail .TooLarge }
     let at = header + 4
     // A tick is a byte at least, so nothing is taken for a length that the bytes do not bear out.
     if data.len - at < ticks + EDIT_BYTES * edits { fail .WrongLength }
-    let t = Tape { seats: seats, inputs: Vec.with_capacity<Input>(ticks * seats.to_u64()), edits: Vec.with_capacity<Edit>(edits), starts: Vec.with_capacity<u32>(ticks + 1), shapes: shapes_of(data, says_world) }
+    let t = Tape { seats: seats, inputs: [], places: Vec.with_capacity<u32>(ticks), edits: Vec.with_capacity<Edit>(edits), starts: Vec.with_capacity<u32>(ticks + 1), shapes: shapes_of(data, says_world), words: [] }
+    if acts { take_words(mut t, data, mut at, ticks)? }
     let was: Vec<Input> = Vec.filled<Input>(seats.to_u64(), Input {})
-    for _ in 0..ticks { take_changes(data, mut at, mut was, mut t.inputs)? }
+    for _ in 0..ticks { take_changes(data, mut at, mut was, mut t, acts)? }
+    // With nothing in the game's words it has a shorter way to be written.
+    if acts && !t.has_acts() { fail .NotCanonical }
     if data.len - at != EDIT_BYTES * edits { fail .WrongLength }
     take_edits(mut t, data, at, ticks, edits)?
     t
+}
+
+/// What the actions are called, and from which ticks on: later and later, and each other than the one before.
+priv fn take_words(mut t: Tape, data: [u8], mut at: u64, ticks: u64) fails { BadTape } {
+    for i in 0..take_count(data, mut at)?.to_u64() {
+        let from = take_count(data, mut at)?.to_u64()
+        let long = take_count(data, mut at)?.to_u64()
+        if long > WORDS_MOST { fail .TooLarge }
+        if data.len - at < long { fail .TooShort }
+        let text: str = try { data[at..at + long].to_str()? } catch { _ => fail BadTape.NotCanonical }
+        at += long
+        if from > ticks || (i > 0 && t.words[i - 1].from >= from) || (i > 0 && t.words[i - 1].text == text) || (i == 0 && text.is_empty()) { fail .NotCanonical }
+        t.words.push(Words { from, text })
+    }
 }
 
 /// The edits, which are the rest of the file from `base`, for a tape that has none yet.
@@ -478,7 +565,7 @@ priv fn take_edits(mut t: Tape, data: [u8], base: u64, ticks: u64, edits: u64) f
 
 /// The hash of the tape's file, so that two machines can say they read the same tape.
 pub fn Tape.hash(t: Tape) -> u64 {
-    let out = std.bytes.Bytes.with_capacity(TAPE_HEADER_2 + (if t.seats > 1 { t.len() } else { INPUT_BYTES_HANDS * t.len() }) + EDIT_BYTES * t.edits.len())
+    let out = std.bytes.Bytes.with_capacity(TAPE_HEADER_2 + (if t.seats > 1 || t.has_acts() { t.len() } else { INPUT_BYTES_HANDS * t.len() }) + EDIT_BYTES * t.edits.len())
     t.encode(mut out)
     std.hash.xxh64(out.view_of(), 0)
 }

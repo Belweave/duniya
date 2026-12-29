@@ -12,7 +12,7 @@
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
 #   tools/check.sh --only NAME  one step by its short name (clock, pages, vendor, check, tests, bits, program,
-#                               lint, one, world, games, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, heard, plants): for working on that step and for planting a
+#                               lint, one, world, games, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, heard, phone, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
@@ -219,6 +219,10 @@ stranger() {
         out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B "pkg/kit/tools/$one.py" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "GREEN: "*|"NOT RUN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     done
+    # Two at one screen, one by half a keyboard and one by a pad, a click on a thing, a name typed, a key of one's own, all by one tape (D-182).
+    # Planted fault: a place that forgets how many its game is for (`hands: s.hands.clone()` taken out of pkg/stage/src/brought.blood).
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/two.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     # Faults that builders of real games met, as they met them: what a receipt says is what is there. Planted fault: `speaks_now(mut s)` at the end of `draws_by` taken out.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/faults.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
@@ -274,6 +278,10 @@ ship() {
 page() {
     out=$(pkg/walk/tools/page.sh 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E '^(NOT HELD|RED|REFUSED|NOT RUN)' | head -20; return 1 ;; esac
+    # What the hands do reaches a game in a page (D-182): letters, half a keyboard beside a pad, a click on a thing, a key of one's own.
+    # Planted fault: `events.push(at(e))` taken out of `mousemove` and `mousedown` in pkg/page/web/page.js: RED, the pointer was not heard.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/two.py --page 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
 }
 
 # What is heard of a page (pkg/page/README.md, Sound): the samples of a tape against `duniya listen`, and a small game that is played into a loudspeaker that is none.
@@ -282,6 +290,20 @@ heard() {
     for make in props sounds; do python3 -B "examples/pump-house/make/$make.py" >/dev/null || return 1; done
     out=$(python3 -B pkg/page/tools/sound_check.py all 2>&1); code=$?; echo "$out" | tail -1
     [ "$code" = 0 ] || [ "$code" = 3 ] || { echo "$out" | grep -v '^HELD' | head -20; return 1; }
+}
+
+# Six programs are built for it, so before a merge only when something under a phone's window or picture changed, or nobody can tell.
+phone_changed() {
+    base=$(git merge-base origin/main HEAD 2>/dev/null) || return 0
+    paths="pkg/phone pkg/stage/app pkg/host pkg/gfx pkg/ship pkg/page/tools vendor workspace.blood"
+    ! git diff --quiet "$base" -- $paths || [ -n "$(git ls-files -o --exclude-standard -- $paths)" ]
+}
+
+# The same on an iPhone (pkg/phone, D-184): the gym and two whole games to the Mac's hashes on Apple's simulator, the picture beside the Mac's, the app in its window; and all of
+# it linked for a phone itself, which nothing here asks. A Mac without the simulator is told so and not failed. Planted faults: pkg/phone/tools/plant.py, and in each run a crate moved by a unit.
+phone() {
+    out=$(python3 -B pkg/phone/tools/try.py 2>&1); code=$?; last=$(echo "$out" | tail -1); echo "$last"
+    case "$code:$last" in "0:GREEN: "*|"3:NOT RUN: "*) ;; *) echo "$out" | grep -vE '^(made| )' | tail -20; return 1 ;; esac
 }
 
 step clock   "the world has no hidden clock"           no_hidden_clock
@@ -333,6 +355,9 @@ else left_out page "--full: it wants the figure's clips and a browser (pkg/walk/
 if [ "$(uname)" != Darwin ]; then left_out heard "nobody has run it on another system"
 elif [ "$level" = full ] || [ "$only" = heard ]; then step heard "a page is heard as a Mac hears its game" heard
 else left_out heard "--full: it makes four pages and plays them in a browser (pkg/page/tools/sound_check.py)"; fi
+if [ "$(uname)" != Darwin ]; then left_out phone "an app for a phone is made on macOS only"
+elif [ "$level" = full ] || [ "$only" = phone ] || { [ -z "$only" ] && phone_changed; }; then step phone "the same on an iPhone's simulator" phone
+else left_out phone "nothing that a phone's program is made with changed since origin/main"; fi
 [ "$level" = full ] || left_out "the judging of times" "a benchmark: --full, on a quiet machine"
 # Each package proves that its own checks can fail. A fault that survives is a failure here.
 planted() {

@@ -25,9 +25,9 @@ struct Spot {
     got: f32 = 0.0
 }
 /// What the hands did for a stretch of ticks: the stick held that way for `held` of them, and then let go.
-@derive(Copy, Eq) struct Did { way: u32 = 0, held: u32 = 0, ticks: u32 = 0, jump: Option<u32> = .None, press: u16 = 0, slant: Option<f32> = .None }
+@derive(Copy, Eq) struct Did { way: u32 = 0, held: u32 = 0, ticks: u32 = 0, jump: Option<u32> = .None, press: u64 = 0, slant: Option<f32> = .None }
 
-/// Something to look at. `last`: where one stood last, on `on`; `way`: radians round, the way they went. `hands`: one input a tick, from the world the search began with.
+/// Something to look at. `last`: where one stood last, on `on`; `way`: radians round, the way they went. `hands`: one input a tick, from the world the search began legs.
 pub struct Found { what: Fault, last: phys.Vec3, at: phys.Vec3, on: phys.Body, way: f32, jumped: bool, times: u64 = 1, places: u64 = 0, hands: Vec<sim.Input> }
 @derive(Copy, Eq, Show) pub enum Fault {
     /// Out of the level, and nothing brought them back.
@@ -68,20 +68,35 @@ const UNBARRED: f32 = 0.5
 /// As many states of what goes are told apart; all others are one.
 const STATES: u64 = 24
 
+/// Which of a game's actions a search goes with: its first stick that is no look, a button that is called a jump, and one that is called a run. A game that has other
+/// words has none of them, and its places are gone to without.
+@derive(Copy) struct Goes { stick: Option<u64> = .None, jump: u64 = 0, run: u64 = 0 }
+fn legs_of(h: kit.Hands) -> Goes {
+    let out = Goes {}
+    for a in h.does {
+        let .Some((kind, at)) = h.slot(a.name) else { continue }
+        let word = a.name
+        if kind is .Stick && out.stick is .None { out.stick = .Some(at) }
+        if kind is .Button && out.jump == 0 && (word == "jump" || word == "hop" || word == "leap") { out.jump = 1u64 << at }
+        if kind is .Button && out.run == 0 && (word == "run" || word == "fast" || word == "sprint") { out.run = 1u64 << at }
+    }
+    out
+}
 /// What the hands hold in tick `i` of a stretch.
-fn Did.hand(d: Did, i: u32) -> sim.Input {
+fn Did.hand(d: Did, i: u32, legs: Goes) -> sim.Input {
     let yaw = d.way.to_f32() * 0.7853982
     let on = i < d.held
     let (x, y): (f32, f32) = if d.slant is .Some(k) { let (sn, cs) = core.maths.sin_cos(k - yaw); (sn, cs) } else { (0.0, 1.0) }
-    let buttons: u16 = (if d.jump == .Some(i) { kit.Key.Jump.bit().to_u16() } else { 0 }) | (if d.press != 0 && i == 1 { d.press } else { 0 })
-    sim.Input {
-        move_x: if on { host.rounded(x) } else { 0 }, move_y: if on { host.rounded(y) } else { 0 }
-        hands: .Some(sim.Hands { right: if on { 255 } else { 0 }, buttons, yaw: sim.yaw_units(yaw) })
-    }
+    let pressed = (if d.jump == .Some(i) { legs.jump } else { 0 }) | (if i == 1 { d.press } else { 0 })
+    let out = sim.Acts { down: pressed | if on { legs.run } else { 0 }, pressed, yaw: sim.yaw_units(yaw) }
+    if i == 0 && on { out.pressed = out.pressed | legs.run }
+    if on && legs.stick is .Some(s) { out.axes[s] = host.rounded(x); out.axes[s + 1] = host.rounded(y) }
+    sim.Input { acts: .Some(out) }
 }
 
 struct Search {
     plan: Roam
+    legs: Goes = Goes {}
     spots: Vec<Spot> = []
     /// From, to.
     ways: Vec<(u64, u64)> = []
@@ -169,7 +184,7 @@ fn Search.stretch(mut s: Search, session: play.Session, mut w: sim.World, from: 
             }
         }
         if !lets_go { if i < least || !grounded { d.held = i + 1 } else { lets_go = true } }
-        session.step(mut w, sim.Record { inputs: [d.hand(i)], edits: none.view_of() })?
+        session.step(mut w, sim.Record { inputs: [d.hand(i, s.legs)], edits: none.view_of() })?
         i += 1
         s.out.ticks += 1
         let now = feet(w)
@@ -201,7 +216,7 @@ fn Search.hands_to(s: Search, to: u64, more: Option<Did>) -> Vec<sim.Input> {
     let i = to
     while i != 0 { dids.push(s.spots[i].did); i = s.spots[i].from }
     let out: Vec<sim.Input> = []
-    for k in 0..dids.len() { let d = dids[dids.len() - 1 - k]; for t in 0..d.ticks { out.push(d.hand(t)) } }
+    for k in 0..dids.len() { let d = dids[dids.len() - 1 - k]; for t in 0..d.ticks { out.push(d.hand(t, s.legs)) } }
     out
 }
 
@@ -212,8 +227,8 @@ fn Search.fault(mut s: Search, what: Fault, from: u64, d: Did, last: phys.Vec3, 
 }
 
 /// Goes everywhere from the world as it is, and gives it back as it was. `goes`: the bodies that go where the game sends them.
-pub fn roams(session: play.Session, mut w: sim.World, level: kit.Level, named: Vec<phys.Body>, plan: Roam) -> Roamed needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused, core.Stale, sim.GameStopped, sim.BadSnapshot } {
-    let s = Search { plan }
+pub fn roams(session: play.Session, mut w: sim.World, level: kit.Level, hands: kit.Hands, named: Vec<phys.Body>, plan: Roam) -> Roamed needs { api.Ask } fails { sim.Nan, phys.Refusal, api.Refused, core.Stale, sim.GameStopped, sim.BadSnapshot } {
+    let s = Search { plan, legs: legs_of(hands) }
     let n: u64 = 0
     s.lowest = 1000000.0
     for p in level.pieces {
@@ -231,13 +246,13 @@ pub fn roams(session: play.Session, mut w: sim.World, level: kit.Level, named: V
         session.restore(mut w, sim.Snapshot.from_bytes(s.spots[i].kept.view_of())?)?
         // A view that nothing turns: up on the stick is where it looks.
         let slant: Option<f32> = if view_by(session, mut w) is .Some(v) && v.round is .Some(r) { .Some(r * kit.TO_RADIANS) } else { .None }
-        let offer: u16 = if said_by(session, mut w) is .Some(said) && said.prompt is .Some(p) && p.key.bit() < 65536 { p.key.bit().to_u16() } else { 0 }
+        let offer: u64 = if said_by(session, mut w) is .Some(said) && said.prompt is .Some(p) && hands.slot(p.key) is .Some((.Button, at)) { 1u64 << at } else { 0 }
         for way in 0u32..8 {
             let from = s.spots[i].at
             let went = s.stretch(session, mut w, i, Did { way, slant })?
             // Free ground tells nothing by a jump: only what bars the way, and what drops.
             let plain = if went is .Kept(to) { let at = feet(w); apart(at, from) > UNBARRED && (at.y - from.y).abs() < 0.3 && to != i } else { false }
-            if plan.jumps && !plain { for j in [0u32, RUN_UP] { let _ = s.stretch(session, mut w, i, Did { way, slant, jump: .Some(j) })? } }
+            if plan.jumps && s.legs.jump != 0 && !plain { for j in [0u32, RUN_UP] { let _ = s.stretch(session, mut w, i, Did { way, slant, jump: .Some(j) })? } }
         }
         if plan.uses && offer != 0 { let _ = s.stretch(session, mut w, i, Did { press: offer })? }
         s.spots[i].done = true

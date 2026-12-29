@@ -1,0 +1,136 @@
+/// What a player's hands did in the game's own words (acts.blood), on a tape and between players.
+namespace sim
+
+priv const FINGER: Point = Point { there: true, x: 30000, y: 65535, from: [1024, -2048, 2147483647], yaw: 65535, pitch: -16384 }
+
+/// Inputs that differ in every part of the form, one after another.
+priv fn some_acts() -> Vec<Input> {
+    let full = Acts { down: 1u64 << 63 | 5, pressed: 1u64 << 63, axes: [-127, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9], yaw: 65530, pitch: 100, when: [17, 0, 0, 0], said: 0x10FFFF }
+    let two = [Point {}; 4]
+    two[0] = FINGER
+    two[3] = Point { down: 1, pressed: 1, wheel: -3, ..FINGER }
+    let out: Vec<Input> = [Input {}, Input { acts: .Some(Acts {}) }, Input { acts: .Some(full) }, Input { acts: .Some(Acts { points: two, ..full }) }, Input { move_y: 9, hands: .Some(Hands { yaw: 5 }), acts: .Some(full) }, Input { hands: .Some(Hands {}) }]
+    for a in [Acts { down: 1 }, Acts { down: 1, pressed: 1 }, Acts { pressed: 2 }, Acts { axes: [0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, Acts { yaw: 3 }, Acts { yaw: 32768 }, Acts { away: true }, Acts { away: true, said: 9 }, Acts { pitch: -9 }, Acts { said: 97 }, Acts { down: 3, pressed: 3, when: [0, 1, 0, 0] }] { out.push(Input { acts: .Some(a) }) }
+    for p in [FINGER, Point { there: true }, Point { down: 2, ..FINGER }, Point { down: 2, pressed: 2, ..FINGER }, Point { pressed: 4, ..FINGER }, Point { wheel: 1, ..FINGER }, Point { x: 0, ..FINGER }, Point { y: 1, ..FINGER }, Point { from: [1024, -2048, -2147483648], ..FINGER }, Point { yaw: 1, ..FINGER }, Point { pitch: 16384, ..FINGER }] {
+        let points = [Point {}; 4]
+        points[1] = p
+        out.push(Input { acts: .Some(Acts { points: points }) })
+    }
+    out
+}
+
+test "what the hands did in the game's words is read back as it was after any other, and said in no other way" {
+    let some = some_acts()
+    for a in some { assert a.is_known() }
+    for a in some {
+        for b in some {
+            let out = std.bytes.Bytes.new()
+            put_acts(mut out, a, b)
+            assert out.len() <= ACTS_MOST
+            let at: u64 = 0
+            assert take_acts(out.view_of(), mut at, a)? == b && at == out.len()
+            assert (a.rest() == b) == (out.view_of()[0] == 0)
+            for n in 0..out.len() {
+                let p: u64 = 0
+                assert (try take_acts(out.view_of()[..n], mut p, a)) == Result.Err(BadTape.TooShort)
+            }
+            // One byte bent: refused, or another input whose only form it is.
+            for n in 0..out.len() {
+                for v in [0u8, 1, 2, 5, 16, 32, 64, 127, 128, 255] {
+                    let bent = out.view_of().to_vec()
+                    bent[n] = v
+                    let p: u64 = 0
+                    let got: Option<Input> = try { take_acts(bent, mut p, a)? }
+                    let .Some(other) = got else { continue }
+                    let again = std.bytes.Bytes.new()
+                    put_acts(mut again, a, other)
+                    assert other.is_known() && again.view_of() == bent.view_of()[..p]
+                }
+            }
+        }
+    }
+}
+
+test "what is held costs one byte a tick and what happened is over in the next" {
+    let hold = Input { acts: .Some(Acts { down: 3, axes: [100; 16], yaw: 9 }) }
+    let press = Input { acts: .Some(Acts { down: 3, pressed: 2, said: 65, axes: [100; 16], yaw: 9 }) }
+    assert press.rest() == hold && hold.rest() == hold
+    let (one, many) = (Tape.new(), Tape.new())
+    one.push(hold, [])?
+    for _ in 0..1001u64 { many.push(hold, [])? }
+    assert written(many).len() == written(one).len() + 1000 && many.inputs.len() == 1
+    let t = Tape.new()
+    for i in [press, hold, press, press] { t.push(i, [])? }
+    let back = Tape.parse(written(t))?
+    assert back.at(1).input(0) == hold && back.at(2).input(0) == press && back.at(3).input(0) == press
+}
+
+priv fn written(t: Tape) -> Vec<u8> { let b = std.bytes.Bytes.new(); t.encode(mut b); b.view_of().to_vec() }
+
+test "a tape in the game's words says what they are and from when, and is read back" {
+    for seats in [1u32, 3] {
+        let t = Tape.with_seats(0, seats)
+        t.speaks(0, "jump,fire")?
+        t.speaks(0, "jump,use")?
+        for i in some_acts() { t.push(i, [Edit.LeaveSeat { seat: 0 }])? }
+        t.speaks(5, "jump,use")?
+        t.speaks(7, "use")?
+        let bytes = written(t)
+        assert bytes[7] == '7'
+        let back = Tape.parse(bytes)?
+        assert written(back) == bytes && back.len() == t.len() && back.words() == t.words() && back.words().len() == 2
+        assert back.words_at(6) == "jump,use" && back.words_at(7) == "use" && back.edit_count() == t.edit_count()
+        for i in 0..t.len() { assert back.at(i).inputs == t.at(i).inputs }
+        // Cut before the tick from which they were called otherwise, the tape does not say it.
+        t.truncate(6)
+        assert t.words().len() == 1 && Tape.parse(written(t))?.len() == 6
+        for n in 0..bytes.len() { assert (try Tape.parse(bytes.view_of()[..n])) is .Err(_) }
+        let s: u64 = 5
+        for _ in 0..2000u64 {
+            let r = sim.testworld.split_mix(mut s)
+            let bad = bytes.clone()
+            bad[r % bad.len()] = (r >> 40).to_u8()
+            if (try Tape.parse(bad)) is .Ok(other) { assert written(other) == bad }
+        }
+    }
+}
+
+test "a tape with none of the game's words is the bytes it always was, and an input that says a thing twice is not taken" {
+    let t = Tape.new()
+    t.push(Input { move_y: 3 }, [])?
+    assert written(t)[7] == '1' && written(t).len() == 20 && !t.has_acts()
+    assert (try t.push(Input { acts: .Some(Acts { when: [1, 0, 0, 0] }) }, [])) == Result.Err(BadTape.UnknownButton)
+    let ghost = [Point {}; 4]
+    ghost[0] = Point { x: 1 }
+    assert (try t.push(Input { acts: .Some(Acts { points: ghost }) }, [])) == Result.Err(BadTape.UnknownButton) && t.len() == 1
+    // A version for the game's words with none in it has a shorter form.
+    let two = Tape.with_seats(0, 2)
+    two.push(Input { move_y: 3 }, [])?
+    let bytes = written(two)
+    assert bytes[7] == '5'
+    bytes[7] = '7'
+    bytes.insert(20, 0)?
+    assert (try Tape.parse(bytes)) is .Err(_)
+}
+
+test "a tick that is as the one before takes no room in memory, also after the tape was cut" {
+    let t = Tape.with_seats(0, 2)
+    for i in 0..10u64 { t.push_all([Input { move_x: (i / 5).to_i8() }], [])? }
+    assert t.inputs.len() == 4
+    t.truncate(3)
+    assert t.inputs.len() == 2
+    t.push_all([Input {}, Input { turn: 1 }], [])?
+    t.push_all([], [])?
+    assert t.inputs.len() == 6 && t.at(3).input(1).turn == 1 && t.at(4).input(1) == Input {} && t.at(2).input(0) == Input {}
+    t.truncate(0)
+    assert t.inputs.len() == 0 && t.len() == 0
+}
+
+test "the simulation moves nobody by the game's words" {
+    let b = sim.testworld.build(true)?
+    let w = b.world
+    let acts = Input { acts: .Some(Acts { down: 255, pressed: 255, axes: [127; 16], yaw: 9000 }) }
+    step(mut w, Game.none(), Record { inputs: [acts], edits: [] })?
+    let i = w.walker_index(b.player)?
+    assert w.walkers[i].wish_speed == 0.0 && !w.walkers[i].wants_jump && w.input_of(0) == acts
+}

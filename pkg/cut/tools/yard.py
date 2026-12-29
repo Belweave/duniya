@@ -53,7 +53,7 @@ def written(at, still=False, shots=SHOTS):
     game = put(put(game, "/// All that this game remembers.", shots + "/// All that this game remembers."), "    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n    playing: kit.Playing = kit.Playing {},\n")
     if not still: door = put(door, "State { State {} }", "State { State { playing: kit.opening(OPENING) } }")
     door = put(door, "{ g => g.say.clone() }\n", "{ g => g.say.clone() }\n    kit.scene<State>(mut t) { g => g.playing.control }\n    kit.scenes(mut t, [OPENING])\n")
-    feel = put(feel, "    kit.steps(steps, PACE)\n", ("    if api.World.tick() == 60 { g.playing.begins() }\n" if still else "") + "    g.playing.plays(OPENING, g.me, steps, PACE, mut g.say)\n")
+    feel = put(feel, "    kit.steps(steps, PACE)\n", ("    if api.World.tick() == 60 { g.playing.begins() }\n" if still else "") + "    g.playing.plays(OPENING, hand.pressed(\"skip\"), steps, PACE, mut g.say)\n")
     if still:
         # Wet stone ripples by the clock too, and whoever stands there breathes: they stand behind every camera.
         level = re.sub(r"\bwet: [0-9.]+", "wet: 0.0", (new / "level.blood").read_text())

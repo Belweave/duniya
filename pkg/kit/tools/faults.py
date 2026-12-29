@@ -163,7 +163,7 @@ def round_(g):
 
 /// All that this game remembers.""", 1).replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n    folk: kit.Folk = kit.Folk {},\n    lift: f32 = 1.0,\n    down: bool = false,\n    stops: Vec<u32> = [],\n    want: str = \"\",\n", 1)
         .replace("    kit.slide(mut g.gate,", '    kit.slide(mut g.lift, LEVEL, "lift", !g.down, kit.at(0.0, 2.26, 0.0), 2.0)\n    kit.slide(mut g.gate,', 1).replace(AFTER, """fn after(mut g: State) needs { api.World } {
-    g.folk.begin(LEVEL, g.me)
+    g.folk.begin(LEVEL, g.torch)
     let _ = g.folk.hunts(LEVEL, "guard", GUARD)
     if g.folk.souls[0].hunting is .Some(h) { if g.stops.is_empty() || g.stops[g.stops.len() - 1] != h.round.stop { g.stops.push(h.round.stop) } }
     if g.folk.souls[0].way is .Some(w) { if w.trip is .NoWay { g.want = w.waits_for(LEVEL) } }

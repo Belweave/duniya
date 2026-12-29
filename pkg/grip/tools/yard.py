@@ -40,7 +40,7 @@ const SHOWN: kit.Scene = kit.Scene {{ name: "shown", acts: [
 '''
     game = game.replace("/// All that this game remembers.", scene + "/// All that this game remembers.").replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n    playing: kit.Playing = kit.Playing {},\n").replace("opened: bool = false", "opened: bool = true")
     door = door.replace("State { State {} }", "State { State { playing: kit.opening(SHOWN) } }").replace("{ g => g.say.clone() }\n", "{ g => g.say.clone() }\n    kit.scene<State>(mut t) { g => g.playing.control }\n    kit.scenes(mut t, [SHOWN])\n")
-    feel = feel.replace("    kit.steps(steps, PACE)\n", "    g.playing.plays(SHOWN, g.me, steps, PACE, mut g.say)\n").replace("wide: 57.0 }", f"wide: 57.0, steady: {1.0 if steady else 0.0} }}")
+    feel = feel.replace("    kit.steps(steps, PACE)\n", "    g.playing.plays(SHOWN, hand.pressed(\"skip\"), steps, PACE, mut g.say)\n").replace("wide: 57.0 }", f"wide: 57.0, steady: {1.0 if steady else 0.0} }}")
     level = re.sub(r"start: kit\.at\([^)]*\), facing: [\d.]+", "start: kit.at(0.0, 0.0, 1.8), facing: 0.0", level)
     for n, t in (("game", game), ("door", door), ("feel", feel), ("level", level)): f(n).write_text(t)
     return ticks

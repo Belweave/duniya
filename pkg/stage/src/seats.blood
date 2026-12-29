@@ -1,0 +1,278 @@
+/// Who holds what: the seats at one screen, each with a way of the keyboard or a pad, what its hands did since the last tick, and where it looks.
+///
+/// A game for one has one seat, always taken, and all its ways are that player's. In one for more, each way of keys and each way of each pad is free until something of it is pressed; then it
+/// sits down at the lowest free seat. That first press only sits down. A pad that is pulled out leaves its seat waiting, and one that is plugged in finds it.
+namespace stage
+
+/// What holds a seat: a way, and which pad it is on.
+@derive(Copy, Eq) struct Taker { way: u64, pad: Option<u64> = .None }
+
+struct Seated {
+    by: Option<Taker> = .None
+    /// The make of its pad, and that it is gone and waited for.
+    kind: u64 = 0
+    lost: bool = false
+    look: camera.Look = camera.Look {}
+    /// What is down, what went down since the last tick and when, and how the axes are.
+    held: u64 = 0
+    went: u64 = 0
+    times: Vec<(u8, u64)> = []
+    axes: [f32; 16] = [0.0; 16]
+    /// What was down when a menu closed, or when they sat down: heard once it was let go.
+    mute: u64 = 0
+}
+/// A way that nobody holds, as it was in the picture before.
+@derive(Copy) struct Idle { of: Taker, down: u64, leans: bool }
+
+/// Everybody at the screen.
+pub struct Seats {
+    seats: Vec<Seated> = []
+    priv idle: Vec<Idle> = []
+    /// The pads of the picture before.
+    priv pads: Vec<u64> = []
+    /// Letters that wait for a tick, and the lines of the wheel that no tick had yet, for a button and for the pointer.
+    priv letters: Vec<u32> = []
+    priv notches: f32 = 0.0
+    /// The buttons of the mouse that went down since the last tick, for the pointer.
+    priv clicked: u8 = 0
+    priv lines: f32 = 0.0
+    /// The input that a game asked for (`kit.Say.hears`), by its place in `kit.INPUTS`, and which seat asked.
+    priv heard: Option<(u64, u64)> = .None
+    /// It was asked in the picture before too, and the pads' inputs that were down then.
+    priv asking: bool = false
+    priv asked_down: u64 = 0
+    /// The hands did nothing for the game in the picture before: the keyboard wrote, or an input was asked for.
+    priv silent: bool = false
+    /// The bit that an entry of the menu presses in the next tick.
+    priv presses: u64 = 0
+}
+
+/// What the game asks of the hands now (`kit.Say`).
+struct Wanted { letters: bool = false, hears: Option<u64> = .None, shut: bool = false, leaves: Vec<u32> = [] }
+fn asked_by(s: kit.Say) -> Wanted { Wanted { letters: s.letters == .Some(true), hears: match s.hears { .Some(n) => .Some(n.to_u64()), .None => .None }, shut: s.shut == .Some(true), leaves: s.leaves.clone() } }
+
+fn Seats.fit(mut a: Seats, n: u64, look: camera.Look) {
+    while a.seats.len() < n { a.seats.push(Seated { look }) }
+    a.seats.truncate(n)
+}
+/// Whatever is down now was for somebody else.
+fn Seats.mute(mut a: Seats) {
+    for s in mut a.seats { s.mute = std.u64.MAX; s.went = 0; s.times.clear() }
+    for i in mut a.idle { i.down = std.u64.MAX; i.leans = true }
+    a.letters.clear()
+    a.clicked = 0
+}
+fn Seats.holder(a: Seats, t: Taker) -> Option<u64> { for i in 0..a.seats.len() { if a.seats[i].by == .Some(t) && !a.seats[i].lost { return .Some(i) } }; .None }
+
+/// The look of a seat, and the pad it holds.
+pub fn Seats.look_of(a: Seats, seat: u64) -> camera.Look { if seat < a.seats.len() { a.seats[seat].look } else { camera.Look {} } }
+pub fn Seats.pad_of(a: Seats, seat: u64) -> Option<u64> { if seat < a.seats.len() && !a.seats[seat].lost && a.seats[seat].by is .Some(t) { t.pad } else { .None } }
+
+/// One picture: what every way does now goes to whoever holds it. `now` is the time of the picture in nanoseconds, `faces` where a seat's walker faces, for one who sits down.
+fn Seats.feel(mut a: Seats, b: Bound, touch: Touch, ask: Wanted, frame: host.Frame, now: u64, seconds: f32, faces: Vec<f32>) {
+    a.gather(ask, frame)
+    // A notch of the wheel is one press; the rest of a quick turn is for the next pictures.
+    a.notches = std.f32.clamp(a.notches + frame.input.scrolled, -5.0, 5.0)
+    let notch: i32 = if a.notches >= 1.0 { 1 } else if a.notches <= -1.0 { -1 } else { 0 }
+    a.notches -= notch.to_f32()
+    let closed = ask.hears is .Some(_) || a.heard is .Some(_)
+    // What ends a word or was the answer is still down, and is no press for the game.
+    if a.silent && !closed && !ask.letters { a.mute() }
+    a.silent = closed || ask.letters
+    // While the keyboard writes, its keys do nothing else; while an input is asked for, nothing does.
+    let keys: Option<host.Input> = if closed || ask.letters { .None } else { .Some(frame.input.clone()) }
+    if b.seats <= 1 {
+        let f = Felt {}
+        if !closed { let x = Reach { pad: frame.pad, keys, notch }; for w in b.ways { w.felt(touch, x, mut f) } }
+        a.seats[0].by = .Some(Taker { way: 0 })
+        a.seats[0].takes(f, touch, frame.turned, now, seconds)
+        return
+    }
+    for n in ask.leaves { if n.to_u64() < a.seats.len() { a.frees(n.to_u64()) } }
+    let pads: Vec<host.PadOne> = if frame.pads.is_empty() && frame.pad.there { [host.PadOne { id: 1, kind: 1, state: frame.pad }] } else { frame.pads.clone() }
+    a.match_pads(pads)
+    let idle: Vec<Idle> = []
+    for w in 0..b.ways.len() {
+        let way: view BoundWay = b.ways[w]
+        let by: Vec<Taker> = if way.pad { [Taker { way: w, pad: .Some(p.id) } for p in pads] } else { [Taker { way: w }] }
+        for t in by {
+            let state = host.PadState {}
+            for p in pads { if t.pad == .Some(p.id) { state = p.state } }
+            let f = Felt {}
+            if !closed { way.felt(touch, Reach { pad: state, keys: if way.keys { keys.clone() } else { .None }, notch }, mut f) }
+            if a.holder(t) is .Some(i) { a.seats[i].takes(f, touch, frame.turned, now, seconds); continue }
+            let was = Idle { of: t, down: 0, leans: false }
+            for i in a.idle { if i.of == t { was = i } }
+            let comes = (f.down & ~was.down) | f.went != 0 && was.down != std.u64.MAX || f.leans() && !was.leans
+            let place: Option<u64> = if comes { a.place_for(t, ask.shut) } else { .None }
+            if place is .Some(i) {
+                let kind: u64 = 0
+                for p in pads { if t.pad == .Some(p.id) { kind = p.kind } }
+                let look = if a.seats[i].lost { a.seats[i].look } else { camera.Look { yaw: if i < faces.len() { faces[i] } else { 0.0 } } }
+                a.seats[i] = Seated { by: .Some(t), kind, look, mute: std.u64.MAX }
+                a.seats[i].takes(f, touch, host.Stick {}, now, seconds)
+            } else { idle.push(Idle { of: t, down: if was.down == std.u64.MAX && f.down != 0 { std.u64.MAX } else { f.down }, leans: f.leans() }) }
+        }
+    }
+    a.idle = idle
+}
+/// Letters, clicks and the wheel since the picture before, for the ticks; and the input that was asked for.
+fn Seats.gather(mut a: Seats, ask: Wanted, frame: host.Frame) {
+    a.clicked = a.clicked | frame.input.buttons_pressed
+    if !ask.letters { a.letters.clear() }
+    if ask.hears is .None { a.asking = false }
+    if a.heard is .Some(_) { return }
+    let .Some(seat) = ask.hears else { return }
+    let (k, pads) = (Reach { pad: frame.pad, keys: .Some(frame.input.clone()), notch: if frame.input.scrolled >= 0.5 { 1 } else if frame.input.scrolled <= -0.5 { -1 } else { 0 } }, frame.pads.clone())
+    for i in 0..kit.INPUTS.len() {
+        let .Some(s) = source_of(kit.INPUTS[i]) else { continue }
+        if s is .Mouse | .Wheel | .LeftStick | .RightStick | .Cross | .LeftX | .LeftY | .RightX | .RightY { continue }
+        let (down, went, _) = k.press(s)
+        if s is .Pad(_) | .LeftTrigger | .RightTrigger {
+            for p in pads { if (Reach { pad: p.state }).press(s).0 { down = true } }
+            // One that was down when it was asked is not the answer.
+            // A pad has fewer than 64, and they lie one behind the other: each has a bit of its own.
+            let place = 1u64 << (i % 64)
+            if down && a.asked_down & place == 0 { went = true }
+            a.asked_down = if down { a.asked_down | place } else { a.asked_down & ~place }
+            if !a.asking { went = false }
+        }
+        if went && a.asking { a.heard = .Some((seat, i)); break }
+    }
+    a.asking = true
+}
+/// The first in a queue for letters of this picture. A picture that makes no tick keeps them.
+fn Seats.writes(mut a: Seats, ask: Wanted, mut typed: Vec<u32>) {
+    if ask.letters { for c in typed { if a.letters.len() < 64 { a.letters.push(c) } } }
+    typed.clear()
+}
+
+/// A seat whose pad is no longer there waits; one that was plugged in since the picture before takes the seat that waits for its like, or else any.
+fn Seats.match_pads(mut a: Seats, pads: Vec<host.PadOne>) {
+    for s in mut a.seats {
+        if s.by is .Some(t) && t.pad is .Some(id) {
+            let there = false
+            for p in pads { if p.id == id { there = true } }
+            if !there && !s.lost { s.lost = true; s.held = 0; s.went = 0; s.times.clear(); s.axes = [0.0; 16] }
+        }
+    }
+    for p in pads {
+        if a.pads.contains(p.id) { continue }
+        let of: Option<u64> = .None
+        for same in [true, false] {
+            if of is .Some(_) { break }
+            for s in a.seats { if of is .None && s.lost && (!same || s.kind == p.kind) && s.by is .Some(t) { of = t.pad } }
+        }
+        if of is .None { continue }
+        // Two who shared the pad have it again together.
+        for s in mut a.seats { if s.lost && s.by is .Some(t) && t.pad == of { s.by = .Some(Taker { way: t.way, pad: .Some(p.id) }); s.lost = false; s.kind = p.kind; s.mute = std.u64.MAX } }
+    }
+    a.pads = [p.id for p in pads]
+}
+/// The seat for one who comes: a pad has one that waits for a pad first, else the lowest that is free, else one that waits. None while they are shut, but for one that waits.
+fn Seats.place_for(a: Seats, t: Taker, shut: bool) -> Option<u64> {
+    let (free, waits): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..a.seats.len() {
+        if a.seats[i].by is .None && free is .None { free = .Some(i) }
+        if a.seats[i].lost && waits is .None { waits = .Some(i) }
+    }
+    if shut { return waits }
+    if t.pad is .Some(_) { if waits is .Some(_) { waits } else { free } } else if free is .Some(_) { free } else { waits }
+}
+fn Seats.frees(mut a: Seats, seat: u64) {
+    if a.seats[seat].by is .Some(t) { a.idle.push(Idle { of: t, down: std.u64.MAX, leans: true }) }
+    a.seats[seat] = Seated {}
+}
+
+fn Seated.takes(mut s: Seated, f: Felt, touch: Touch, mouse: host.Stick, now: u64, seconds: f32) {
+    // A key that was let go and is down again is heard.
+    let fresh = f.went | (f.down & ~s.held)
+    if s.mute != 0 { let still = s.mute & (f.down | f.went); fresh = fresh & ~s.mute; s.mute = still & f.down }
+    for x in f.ages {
+        let (slot, ago) = (x.slot, x.ago)
+        if slot == 255 || ago < 0.0 { continue }
+        let bit = 1u64 << slot.to_u64()
+        if fresh & bit != 0 && s.went & bit == 0 { s.times.push((slot, now - std.num.min((ago * 1.0e9).to_u64(), now))) }
+    }
+    s.went = s.went | fresh
+    s.held = f.down & ~s.mute
+    s.axes = f.axes
+    s.look = touch.turns(s.look, f.look, if f.mouse { mouse } else { host.Stick {} }, seconds)
+}
+
+/// The record of one tick, a seat each. `end` is the time the tick ends at, and `point` the pointer as it is now, for the seat that has the mouse.
+fn Seats.cut(mut a: Seats, b: Bound, end: u64, point: Option<sim.Point>, typed: bool) -> Vec<sim.Input> {
+    let out: Vec<sim.Input> = []
+    let mouse: u64 = 0
+    for i in 0..a.seats.len() { if b.seats > 1 && a.seats[i].by is .Some(t) && !a.seats[i].lost && b.ways[t.way].mouse { mouse = i; break } }
+    let said: u32 = if a.heard is .Some((_, place)) { kit.HEARD_FROM + place.to_u32() } else if typed && !a.letters.is_empty() { a.letters[0] } else { 0 }
+    let said_to: u64 = if a.heard is .Some((seat, _)) { seat } else { 0 }
+    if a.heard is .Some(_) { a.heard = .None; a.asking = false } else if said != 0 { a.letters = a.letters[1..a.letters.len()].to_vec() }
+    let presses: u64 = 0
+    for i in 0..a.seats.len() { let n = a.seats.len() - 1 - i; if a.seats[n].by is .Some(_) && !a.seats[n].lost { presses = n } }
+    let by_menu = a.presses
+    let i: u64 = 0
+    for s in mut a.seats {
+        let here = s.by is .Some(_) && !s.lost
+        let r = sim.Acts { away: !here }
+        if here {
+            r.down = s.held | s.went
+            r.pressed = s.went
+            r.axes = rounded_axes(s.axes)
+            r.yaw = sim.yaw_units(s.look.yaw)
+            r.pitch = sim.pitch_units(s.look.pitch)
+        }
+        if i == presses { r.down = r.down | by_menu; r.pressed = r.pressed | by_menu }
+        for (slot, at) in s.times {
+            let bit = 1u64 << slot.to_u64()
+            if r.pressed & bit == 0 { continue }
+            let nth = std.u64.popcount(r.pressed & (bit - 1))
+            if nth < 4 { r.when[nth] = sim.when_of((end.to_i64() - at.to_i64()).to_f32() * 0.00000006) }
+        }
+        s.went = 0
+        s.times.clear()
+        if i == mouse && point is .Some(p) { r.points[0] = p }
+        if i == said_to { r.said = said }
+        out.push(if r == (sim.Acts { away: true }) { sim.Input {} } else { sim.Input { acts: .Some(r) } })
+        i += 1
+    }
+    a.presses = 0
+    a.clicked = 0
+    out
+}
+
+/// The pointer on the picture `lens` was taken with: where it is, what of it went down, and its ray. None outside the picture.
+fn Seats.pointer(mut a: Seats, i: host.Input, size: gfx.Size, lens: gfx.Lens) -> Option<sim.Point> {
+    if !i.pointer_known || size.dots() == 0 { return .None }
+    let (x, y) = (i.pointer_x / size.width.to_f32(), i.pointer_y / size.height.to_f32())
+    if x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 { return .None }
+    a.lines += i.scrolled
+    let whole = std.f32.clamp(a.lines, -100.0, 100.0).to_i32()
+    a.lines -= whole.to_f32()
+    .Some(point_at(x, y, (i.buttons | a.clicked) & 7, a.clicked & 7, whole.to_i8(), size, lens))
+}
+fn parts_of(v: f32) -> i32 { (std.f32.clamp(v, -100000.0, 100000.0) * sim.FROM_PARTS).round().to_i32() }
+/// A point of the record at a share of the picture, with the ray that the camera makes of it.
+pub fn point_at(x: f32, y: f32, down: u8, pressed: u8, wheel: i8, size: gfx.Size, lens: gfx.Lens) -> sim.Point {
+    let along = lens.through(size, x * size.width.to_f32(), y * size.height.to_f32()).unit()
+    sim.Point { there: true, down, pressed, wheel, x: (x * 65535.0 + 0.5).to_u32().to_u16(), y: (y * 65535.0 + 0.5).to_u32().to_u16(), from: [parts_of(lens.eye.x), parts_of(lens.eye.y), parts_of(lens.eye.z)]
+        yaw: sim.yaw_units(core.maths.atan2(along.x, along.z)), pitch: sim.pitch_units(core.maths.atan2(along.y, core.maths.sqrt(along.x * along.x + along.z * along.z))) }
+}
+
+/// The camera of a picture from the player's own view with this look, as if it had stood there for long: what `duniya look` shows.
+fn Run.own_camera(mut r: Run, look: camera.Look) -> gfx.Camera {
+    r.cam = camera.Follow {}
+    r.handing = camera.Handing {}
+    r.view_before = r.view
+    camera_of(r.look(look, 1.0, sim.DT).pose)
+}
+/// Where a place of the world is on that picture, as shares of it. None for one that is behind the camera.
+pub fn Run.on_picture(mut r: Run, look: camera.Look, at: phys.Vec3, size: gfx.Size) -> Option<(f32, f32)> {
+    let .Some(s) = r.own_camera(look).project(size, gfx.v3(at.x, at.y, at.z)) else { return .None }
+    .Some((s.x / size.width.to_f32(), s.y / size.height.to_f32()))
+}
+/// A pointer there, with its left button going down or not.
+pub fn Run.pointed(mut r: Run, look: camera.Look, x: f32, y: f32, click: bool, size: gfx.Size) -> sim.Point {
+    let down: u8 = if click { 1 } else { 0 }
+    point_at(x, y, down, down, 0, size, r.own_camera(look).lens(size))
+}

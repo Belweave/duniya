@@ -25,7 +25,7 @@ And `after`, whole. Whoever nothing is said of stands still.
 
 ```blood
 fn after(mut g: State) needs { api.World } {
-    g.folk.begin(LEVEL, g.me)                     // first: who can be seen, and what can be heard
+    g.folk.begin(LEVEL, g.torch)                     // first: who can be seen, and what can be heard
     if g.folk.goes(LEVEL, "porter", if g.out { kit.at(3.0, 0.0, 4.5) } else { kit.at(3.0, 0.0, -6.5) }, 1.3) { g.out = !g.out }
 }
 ```
@@ -76,7 +76,7 @@ In `happens` or `after`. A place is `kit.at(..)`; distances in metres, angles in
 |---|---|
 | `kit.between(LEVEL, from, to)` | the first thing on the way: `.at`, `.far`, `.what`; or `.None` |
 | `kit.is_seen(from, towards, 60.0, 12.0, place)` | whether a place is in a cone, with nothing between |
-| `kit.torch_on(g.me)`, `kit.TORCH.shines_on(LEVEL, "gate")`, `kit.TORCH.shines_at(place)` | whether the player's torch is on; what its light would fall on |
+| `kit.TORCH.shines_on(LEVEL, "gate")`, `kit.TORCH.shines_at(place)` | what the light of the player's torch would fall on: ask while `g.torch` |
 | `kit.lamp_shines_at(LEVEL, LIGHT, g.say, "lantern", kit.player())` | whether a lamp's light falls there; what is `.with` the lamp is not in its way |
 | `kit.lamp_shines_on(LEVEL, LIGHT, g.say, "lantern", "gate")` | whether some of it falls on a piece: its middle, a side or a corner. Of a model, on what stands over its foot |
 | `kit.stands_in(LEVEL, "bush")` | whether the player stands in a mark, or in a piece that is `.air()` |
@@ -150,7 +150,7 @@ A field of `State`, and in `moves` of `feel.blood` this line in place of `kit.st
 ```
 
 ```blood
-    g.playing.plays(OPENING, g.me, steps, PACE, mut g.say)
+    g.playing.plays(OPENING, hand.pressed("skip"), steps, PACE, mut g.say)
 ```
 
 In `door.blood`, `fresh` so that it is on from the very first picture, and a line into `table`:

@@ -64,7 +64,7 @@ def main(a):
         for x, z in ROUND:
             do(f"step 330 --to {x},{z}"); p = do("show player").get("position", {})
             hold(f"one can walk to {x},{z}", abs(p.get("x", 99) - x) < 0.4 and abs(p.get("z", 99) - z) < 0.4, p)
-        said = do("step 40 --use-it").get("player", {})
+        said = do("step 40 --press lift").get("player", {})
         hold("the lid is lifted: a line, a hiss", said.get("line") != "" and any("hiss" in s for s in said.get("sounds", [])), said)
         film = do("film out/walk.mp4 --ticks 600")
         # How long a frame takes is judged by --times alone: beside other work it says nothing, and a gate must not be red for that.

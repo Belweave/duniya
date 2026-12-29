@@ -207,6 +207,8 @@ tape.encode(mut file)
 |---|---|
 | `Input` | `move_x`, `move_y` (-127 to 127; y is forwards), `buttons` (`BUTTON_JUMP`), `turn` (steps of `TURN_STEP`), `hands` |
 | `Input.hands`, `Hands` | a gamepad's worth, if the host has one: `look_x`, `look_y`, the triggers `left`, `right`, `buttons` (16 bits, the game's to name), and where the camera looks, `yaw` and `pitch` in units of `LOOK_STEP`. With it the move is counted from the camera, right is its right, and input turns no walker. `yaw_units(radians)`, `pitch_units(radians)`, `yaw_radians()`, `pitch_radians()` |
+| `Input.acts`, `Acts` | **what a game of today has instead of all that**: its own actions. `down` and `pressed` (64 buttons, one bit each in the order the game named them), `axes` (16), where the seat looks, `said` (one letter), `when` (how long before the end of the tick the first four presses came, in 64ths), `points` (4 pointers or fingers: a share of the picture, buttons, wheel, and the ray that the host's camera made), `away` (nobody sits here, and the pointer speaks all the same). `.None` is a seat with nobody at it |
+| `Input.rest()` | what a hand does that goes on as it is: what is held, and nothing that happens once. A tape writes the difference to this, and `pkg/net` guesses it |
 | `Edit.SetBodyPosition { body, position }` | puts a body somewhere; rotation and velocity stay. A sleeping body stays asleep where it is put, in the air too |
 | `Edit.SetBodyPosition { body, position, wake: true }` | the same, and the body wakes: put in the air, it falls. What a hand that moves a thing wants |
 | `Edit.PushBody { body, impulse }` | an impulse through its centre of mass |
@@ -215,6 +217,7 @@ tape.encode(mut file)
 | `Tape.with_seats(ticks, seats)`, `Tape.seats()` | the same for so many |
 | `Tape.push(input, edits)` | the record of the next tick; refuses a float that is not finite and an unknown button. The input is seat 0's |
 | `Tape.push_all(inputs, edits)` | the same with an input for each seat; those it has none for are at rest |
+| `Tape.speaks(from, text)`, `Tape.words_at(tick)` | what the game calls its actions from a tick on, so that a tape finds them again by name when the game has put them in another order. The simulation does not read it |
 | `Tape.at(tick)` | the `Record` (`inputs`, `edits`) that `step` reads when `World.tick` is `tick`. `record.input(seat)` is one of them |
 | `put_change(mut out, was, now)`, `take_change(data, mut at, was)` | an input as what changed since another, 1 to 15 bytes: how a tape of many is written, and what `pkg/net` sends |
 | `Tape.len()`, `Tape.edit_count()` | |
@@ -225,19 +228,20 @@ tape.encode(mut file)
 
 The file, little-endian: `DUNTAPE1`, u32 ticks, u32 edits, or `DUNTAPE2` with 12 bytes of shapes after them for a tape that says its world (`DUNTAPE3` and `4` are the same two for a tape with `hands`, 15 bytes a tick); then 4 bytes a tick, 29 bytes an
 edit (tick, kind, handle, four floats as bits). A tape for more than one player is `DUNTAPE5`, or `6` if it says its world: it has u32 seats
-more, and of each tick only the seats whose input is another than in the tick before. A tape for one is the bytes it always was. A tape has exactly one encoding; anything else is
+more, and of each tick only the seats whose input is another than in the tick before. A tape for one is the bytes it always was. `DUNTAPE7` and `8` are the same two for a tape with `Acts`, for one seat or many: a byte for each tick in which nothing changed, and after a seat's number one byte
+that says what did (`src/acts.blood`). A tape has exactly one encoding; anything else is
 refused. The layout is at the top of `src/tape.blood`. An edit that wakes is kind 4, added after
 the first tapes were recorded, and the two for seats are 5 and 6: a tape without one is the bytes it always was.
 
 A minute of tape, with players who change what they do about once a second and of whom half turn a camera for half of the time:
 
-| Players | File | In memory |
-|---|---|---|
-| 1 | 16 KB | 58 KB |
-| 8 | 52 KB | 0.5 MB |
-| 128 | 753 KB | 7.4 MB |
+| Players | File, `Hands` | File, `Acts` | In memory |
+|---|---|---|---|
+| 1 | 16 KB | 4 KB | 19 KB |
+| 8 | 52 KB | 41 KB | 4.6 MB |
+| 128 | 753 KB | 612 KB | 77 MB |
 
-A tick in which nobody changed anything is one byte. In memory every input is there in full, 16 bytes each; a match of hours for 128 would be
+A tick in which nobody changed anything is one byte, and none in memory. In a tick in which somebody did, every seat's input is there in full, 168 bytes each, most of them the four points; a match of hours for many would be
 written away in pieces, which is not built.
 
 ## Snapshot and hash

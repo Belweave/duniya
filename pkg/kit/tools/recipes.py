@@ -67,7 +67,7 @@ def main(a):
         made.append(base / name)
         # The files the recipe of a model names, made in code: nobody's are needed.
         (base / name / "props").mkdir()
-        for own, of in (("keeper", "figure"), ("chest", "crate")): shutil.copy(base / f"models/{of}.glb", base / name / f"props/{own}.glb")
+        for own, of in (("keeper", "figure"), ("chest", "crate"), ("cart", "cart")): shutil.copy(base / f"models/{of}.glb", base / name / f"props/{own}.glb")
         hold("it loads", do(base / name, "load").get("ok"))
         return base / name
 

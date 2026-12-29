@@ -50,7 +50,7 @@ def played(base):
     do(g, "session-new again"); s = do(g, "tape-run tapes/shot.tape --session again")
     hold("its tape comes to its hash in another session", s.get("same_as_saved") is True, s)
     do(g, "rewind --to 200 --session again"); hold("and shows the same picture there", eye(g, " --session again") == seen)
-    do(g, "session-new skipped"); do(g, "load --session skipped"); do(g, "step 60 --session skipped"); do(g, "step 2 --skip --session skipped")
+    do(g, "session-new skipped"); do(g, "load --session skipped"); do(g, "step 60 --session skipped"); do(g, "step 2 --press skip --session skipped")
     hold("who skips it is in the world of who watched it", do(g, f"step {end - 61} --session skipped")["hash"] == watched)
     # The same world with nobody holding it.
     written(g, "past-the-gate", steady=True); do(g, "load --replace"); do(g, "step 200"); bare = eye(g); s = do(g, f"step {end - 199}")

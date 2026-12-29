@@ -98,6 +98,7 @@ the seats, the snapshot and the tape. The hashes would stay a tool for tests.
   says in which is not designed.
 - Nobody joins a match that runs. A snapshot could be sent; it is not.
 - Nobody is held back to keep all clocks together: who runs ahead goes back more often than the others, until `ahead` stops them.
+- **A pointer and letters go over the line as all inputs do**, but a guess never has a press, a letter or a turn of the wheel in it twice (`sim.Input.rest`).
 - Edits do not travel. A world is changed by inputs and by the game.
 - Nobody has played with it. Whether 200 ms feels bearable is not known.
 - With a hot image as the game half it was tried for two players and 120 ticks (`pkg/play/src/net_tests.blood`), and its cost was not measured: an image packs itself as text.

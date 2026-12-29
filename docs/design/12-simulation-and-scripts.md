@@ -7,6 +7,7 @@
   As built the tape also holds what commands change (`move`, `push`): an edit is done to the
   world at once and written into the tape with the next tick, and a replay applies it at the
   start of that tick. A recording and its replay give the same hash.
+- **A record has the game's own words** (D-182): a bit for each button and a number for each axis that the game named, where the seat looks, a letter, when a press came, and pointers with their rays. The simulation reads none of it: who is moved by it is the game's to say.
 - **A tick knows a list of players** (D-163). A world is made with so many seats, 1 or 128; a record has an input for each, and the seats are
   steered in their order. People join and drop out by a record on the tape. A walker in no seat is moved by the game. A world
   in which nobody sits but in the first seat has the tape, the snapshot and the hashes it had when a tick knew one player.

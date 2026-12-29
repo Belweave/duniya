@@ -71,6 +71,9 @@ pub service World {
     fn seats() -> u32                            // how many players there is room for
     fn seat(place: u32) -> Seat                  // Seat { taken, walker }: who sits there
     fn controls_of(seat: u32) -> Controls        // the same as `controls`, of any seat
+    fn acts(seat: u32) -> Acts                   // what those hands do in the game's own words: a bit for each button it named, a number for each axis, a letter, when a press came
+    fn point(seat: u32, n: u32) -> Point         // the pointer (0) or a finger: where on the picture, its buttons, and the ray into the world
+    fn no_action(name: Name, kind: u32)          // the game asked for an action it never named: the host stops the tick and says so
     fn steer(walker: u32, wish: V3, part: f32, jump: bool) -> bool   // what a walker wants in this tick, in place of the input's
     fn face(walker: u32, facing: f32) -> bool
     fn ray(from: V3, along: V3, who: Asking) -> Hit
@@ -130,6 +133,8 @@ for i in 0..api.World.seats() {
     if s.taken { act(mut g, s.walker, api.World.controls_of(i)) }
 }
 ```
+
+`Acts` and `Point` are numbers with no names on purpose: [`kit`](../kit/README.md) has the names (`kit.hand(HANDS, 0).pressed("jump")`), and a game made with it asks for neither.
 
 There are no joints and no meshes in it: a game makes boxes, balls and capsules, one shape a body. **No operation fails.** A
 body is a number the host gave out; a number that names no body (never given out, or the body

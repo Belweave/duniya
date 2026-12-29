@@ -3,7 +3,7 @@
 namespace host
 
 /// What a window needs of the system. A program's `main` provides it: `provide { host.System } { .. }`.
-pub bundle System = { host.bgpu_window.System, PadSystem, PointerSystem, MenuSystem }
+pub bundle System = { host.bgpu_window.System, PadSystem, PointerSystem, MenuSystem, PhoneSystem }
 
 /// There is no window, or it stopped, and why in words.
 @derive(Eq, Show)
@@ -22,37 +22,61 @@ pub struct WindowOptions {
 
 /// An open window. Close it with `close`, after the `Gpu` that presents to it is gone.
 pub linear struct Window {
-    priv inner: host.bgpu_window.Window
+    /// None on a phone, whose one window is `phone`.
+    priv inner: Option<host.bgpu_window.Window>
     priv menu: AppMenu
+    priv phone: Phone = Phone {}
 }
 
-/// Opens a window and shows it. On macOS this must be the program's first thread.
+/// Opens a window and shows it. On macOS this must be the program's first thread. A phone has one, as large as its screen, for whoever `on_phone` calls.
 pub fn Window.open(options: WindowOptions) -> Window needs { System } fails { Error } {
+    let phone = Phone.found()
+    if phone.is_there() {
+        phone.open()?
+        return Window { inner: .None, menu: AppMenu {}, phone }
+    }
     let inner = try { host.bgpu_window.Window.open(title: options.title.clone(), width: options.width, height: options.height, takes_focus: options.takes_focus)? } catch {
         host.bgpu_window.Error { message } => fail Error { why: "no window: $message" }
     }
-    let w = Window { inner, menu: AppMenu.open() }
+    let w = Window { inner: .Some(move inner), menu: AppMenu.open() }
     w.menu.may_fill(w.view_of())
     move w
 }
 
 /// What `gfx.Gpu.Bgpu` takes to present to this window.
-pub fn Window.target(w: Window) -> gfx.Target { .Window(w.inner.handle()) }
+pub fn Window.target(w: Window) -> gfx.Target {
+    .Window(match w.inner { .Some(x) => x.handle(), .None => bgpu_core.WindowHandle { display: .Some(.UiKit), window: .UiKit { ui_view: w.phone.view_ } } })
+}
 
 /// AppKit's view or the number of a page's canvas, or zero on another system.
-fn Window.view_of(w: Window) -> u64 { match w.inner.handle().window { .AppKit { ns_view } => ns_view, .Web { id } => id.to_u64(), _ => 0 } }
+fn Window.view_of(w: Window) -> u64 {
+    let .Some(inner) = w.inner else { return 0 }
+    match inner.handle().window { .AppKit { ns_view } => ns_view, .Web { id } => id.to_u64(), _ => 0 }
+}
 
 /// The size of the part to draw in, in dots: nothing while the window is put away.
 pub fn Window.size(w: Window) -> gfx.Size {
-    let (width, height) = w.inner.size()
+    let (width, height) = match w.inner { .Some(x) => x.size(), .None => (w.phone.width, w.phone.height) }
     gfx.Size { width, height }
 }
 
-/// The next thing that happened, or `.None` if nothing else did. It does not wait. Quitting the program is `.CloseAsked`, as
-/// closing the window is.
+/// What of the picture the phone covers or keeps for itself, now. Nothing elsewhere.
+pub fn Window.edges(w: Window) -> Edges needs { System } { w.phone.kept_edges() }
+
+/// The next thing that happened, or `.None` if nothing else did. It does not wait, but on a phone the first question of a frame waits until the display
+/// asks for a picture, and while the game is put away. Quitting the program is `.CloseAsked`, as closing the window is.
 pub fn Window.next(mut w: Window) -> Option<Event> needs { System } {
-    let .Some(e) = w.inner.next_event() else { return w.menu.next() }
-    .Some(event_of(e))
+    if w.phone.is_there() { return w.phone.next() }
+    // Out of the window while it is asked, for what is in an `Option` can only be looked at there.
+    match move std.mem.replace(mut w.inner, .None) {
+        .Some(inner) => {
+            let e = inner.next_event()
+            // What it is put in the place of is nothing.
+            if move std.mem.replace(mut w.inner, .Some(move inner)) is .Some(none) { none.close() }
+            match e { .Some(x) => .Some(event_of(x)), .None => w.menu.next() }
+        }
+        .None => .None,
+    }
 }
 
 /// What the window package said, in this package's own plain words. It needs no window, so it is tested without one.
@@ -64,8 +88,12 @@ fn event_of(e: host.bgpu_window.Event) -> Event {
         .MouseMoved { x, y } => Event.PointerMoved { x, y },
         .MouseButton { button, pressed } => Event.Button { button: match button { .Left => Button.Left, .Right => Button.Right, .Middle => Button.Middle }, down: pressed },
         .Scrolled(lines) => Event.Scrolled(lines),
+        .Typed(code) => Event.Typed(code),
     }
 }
+
+/// How many seconds before `next` answered the thing happened that it told of; 0 where the system does not say.
+pub fn Window.last_was(w: Window) -> f32 { match w.inner { .Some(x) => x.last_was(), .None => 0.0 } }
 
 fn key_of(k: host.bgpu_window.Key) -> Key {
     match k {
@@ -79,6 +107,6 @@ fn key_of(k: host.bgpu_window.Key) -> Key {
 
 /// Closes the window. The `Gpu` layer that presents to it must be gone first: leave its `provide` before this.
 pub fn Window.close(move w: Window) needs { System } {
-    let Window { inner, .. } = move w
-    inner.close()
+    let Window { inner, phone, .. } = move w
+    match move inner { .Some(x) => x.close(), .None => phone.close() }
 }

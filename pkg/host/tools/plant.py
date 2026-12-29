@@ -36,8 +36,16 @@ SAME_LOOP = "the deferred path has the same loop: numbered, sized, skipped with 
 NOT_ITSELF = "the system is told not to end the program itself: the loop does"
 MENU = "the menu has Hide, full screen and Quit, each with the key that every program of macOS has for it"
 
+TIME = "the time a press came goes with the next event and no other, and a settle forgets it with the letters"
+SCRIPT = "a script has keys, a pointer, letters and a second pad, and each reaches the frame as a window would tell it, once"
+
 # (what the fault is, file, text to find, text to put, what must catch it, words the assert that fired must hold)
 PLANTS = [
+    ("the time of one press is given to the next as well", "input.blood",
+     "let ago = std.mem.take(mut i.ago)", "let ago = i.ago", TIME, "i.key_ages == "),
+    ("letters stay after they were used", "input.blood", "    i.typed.clear()\n", "", TIME, "i.typed.is_empty()"),
+    ("a script types its word again in every look", "script.blood", "    if since == 0 && now.looks > 0 {", "    if now.looks > 0 {", SCRIPT, "f.input.typed.is_empty()"),
+    ("a script's second pad is the first one", "script.blood", "PadOne { id: i + 1, kind: i + 1, state }", "PadOne { id: 1, kind: 1, state }", SCRIPT, "f.pads[0].id != f.pads[1].id"),
     ("an input change dropped: a key that came up is no longer in pressed", "input.blood",
      "                i.held = without(i.held, key)\n", "                i.held = without(i.held, key)\n                i.pressed = without(i.pressed, key)\n",
      TAP, "assert i.pressed == [W]"),
@@ -63,7 +71,7 @@ PLANTS = [
      "                i.buttons = i.buttons & (7 - bit)\n", "                i.buttons = 0\n",
      BUTTON, "assert i.buttons == 4"),
     ("a new size is counted as input", "input.blood",
-     "    if !(e is .CloseAsked) && !(e is .Resized { .. }) { i.events += 1 }\n", "    if !(e is .CloseAsked) { i.events += 1 }\n",
+     "    if !(e is .CloseAsked) && !(e is .Resized { .. }) && !(e is .Ago(_)) { i.events += 1 }\n", "    if !(e is .CloseAsked) { i.events += 1 }\n",
      CLOSE, "assert i.close_asked && i.events == 0"),
     ("a summary drops a key that was tapped between two ticks", "input.blood",
      "pub fn Input.is_active(i: Input, key: Key) -> bool { has(i.held, key) || has(i.pressed, key) }", "pub fn Input.is_active(i: Input, key: Key) -> bool { has(i.held, key) }",
@@ -199,6 +207,8 @@ def main():
         path = SRC + name
         clean = open(path).read()
         ran += 1
+        if os.environ.get("PLANT_STALE") and clean.count(find) == 1:
+            continue
         if clean.count(find) != 1:
             print(f"STALE  {what}: the text to change occurs {clean.count(find)} times in {name}")
             survived += 1

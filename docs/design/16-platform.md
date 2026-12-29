@@ -76,6 +76,7 @@ Rules for the door:
   with one line changed, because Blood 0.0.24 refuses the vendored one ([bgpu#8](https://github.com/Joseluk/bgpu/issues/8));
   `pkg/host/src/bgpu_window/COPIED.md` says how to drop the copy.
 - Controllers: Apple's GameController framework on macOS, the browser's own on a page. Nothing on Linux and Windows.
+- Each pad is told by itself, and the time a press came with it, on macOS. Letters come from the key alone: dead keys and input methods need an `NSTextInputClient`, which is not built.
 - Input is sampled into the tape once per tick. Raw look deltas are also given to presentation for late latching.
 
 ## 5. Sound device
