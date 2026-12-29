@@ -1,16 +1,18 @@
 /// A game of one's own on a page. The program is `pkg/stage/app`'s, part for part; what differs is what lies under it: files that were fetched, the
-/// page's clock and its voice, one canvas for a window, no loudspeaker, and a chip that tells of its errors only later.
+/// page's clock and its voice, one canvas for a window, the browser's loudspeaker, and a chip that tells of its errors only later.
 namespace stage_page
 
-/// Called by `pkg/page/web/page.js`. Its words are the file `words`: those of `ship.asked`, and `keep` to hand the session over at the end.
+/// Called by `pkg/page/web/page.js`. Its words are the file `words`: those of `ship.asked`, and `keep` to hand the session over at the end,
+/// `listen=FROM` to keep what a tape sounds like from that tick on.
 @export("duniya_start") pub fn start() -> u32 {
     provide { std.Unsafe } { provide { std.sys.MemFs, page.Browser, page.Clock, page.Stdio, std.sys.Env.Empty, ship.Linked, api.Ask, play.Line, host.System } {
         let began = std.sys.Clock.now()
         let words = try { page.unpack("/packs")?; std.sys.Fs.read_text("/packs/words")? } catch { _ => { std.sys.Stdio.eprintln("STOPPED the files could not be unpacked"); return 2 } }
         let all = [w.clone() for w in words.split(" ") if !w.is_empty()]
         // A visitor's session is kept nowhere, so it is not written either.
-        let keeps = all.contains("keep")
-        let a = try { ship.asked([w.clone() for w in all if w != "keep"])? } catch { ship.NotUnderstood { word } => { std.sys.Stdio.eprintln("STOPPED '$word' is not understood"); return 2 } }
+        let (keeps, listens): (bool, Option<u64>) = (all.contains("keep"), .None)
+        for w in all { if w.starts_with("listen=") { listens = try std.num.parse_u64(w[7..w.len()]) } }
+        let a = try { ship.asked([w.clone() for w in all if w != "keep" && !w.starts_with("listen=")])? } catch { ship.NotUnderstood { word } => { std.sys.Stdio.eprintln("STOPPED '$word' is not understood"); return 2 } }
         let j = ship.Journal.new(ship.Place { packs: "/packs", saves: if keeps || !a.plays() { "/kept" } else { "" } })
         j.say("${built.APP.name} ${built.APP.version} half=${built.APP.half}")
         let begun = try { provide { props.Files.Folder("/packs") } { stage_app.begin(j)? } } catch { stage_app.Stop { why } => return stage_app.stopped(mut j, why).to_u32() }
@@ -19,8 +21,10 @@ namespace stage_page
         j.say("ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
 
         if !a.plays() {
-            let done = try stage_app.unseen(a, mut j, mut r, s, level, start)
+            let done = if stage_page.heard.CAN_BE && listens is .Some(from) { try stage_app.listened(a, from, mut j, mut r, s, start) } else { try stage_app.unseen(a, mut j, mut r, s, level, start) }
             if done is .Err(e) { s.close(); return stage_app.stopped(mut j, e.why).to_u32() }
+            // A visitor's first picture: nobody has clicked yet.
+            r.waits = a.replay.is_empty()
             if a.first { if (try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage_app.sizes(), gfx.How {}) } { stage_app.first(mut j, mut r, s)? } }) is .Err(e) { s.close(); return stage_app.stopped(mut j, "the frame is not drawn: ${e.why}").to_u32() } }
             s.close()
             page.hand_over("/kept")
@@ -30,10 +34,14 @@ namespace stage_page
         let window = try { host.Window.open(title: built.APP.name, width: stage_app.WINDOW.width, height: stage_app.WINDOW.height, takes_focus: true)? } catch { host.Error { why } => return stage_app.stopped(mut j, why).to_u32() }
         let h = stage.Hand.new()
         h.look = camera.Look { yaw: r.room.world.walkers[0].facing }
-        // A page has no loudspeaker yet: nothing is mixed and nothing is made for it.
         let mixer = std.sync.Mutex.new(sound.Mixer.new())
-        let aloud = stage.Aloud.new(mixer, r.room, false)
-        let ran = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage_app.sizes(), gfx.How { to: window.target() }) } { in_canvas(mut j, mut window, mut h, mut aloud, mixer, mut r, s, began)? } }
+        // Nothing is made or mixed until its game asks for a sound, and one that cannot ask has none of this in its page.
+        let aloud = if stage_page.heard.CAN_BE { stage.Aloud.if_asked(mixer, r.room) } else { stage.Aloud {} }
+        let ran = provide { host.OnPage, host.PageSound.Browser, host.Speakers.Page } {
+            let ran = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage_app.sizes(), gfx.How { to: window.target() }) } { in_canvas(mut j, mut window, mut h, mut aloud, mixer, mut r, s, began)? } }
+            if stage_page.heard.CAN_BE { aloud.ends(mixer); if aloud.on { let _ = host.feed(mixer) } }
+            ran
+        }
         window.close()
         let _ = std.sync.Mutex.into_inner(move mixer)
         s.close()
@@ -49,17 +57,35 @@ namespace stage_page
     } }
 }
 
+/// Sound, once a frame: what has come meanwhile is read a piece further, what the loudspeaker wants is mixed, and what is wrong with it is said when it changes.
+struct Sounding { files: u32, coming: stage.Coming = stage.Coming {}, missed: u64 = 0, silent: str = "", opened: bool = false }
+fn Sounding.new() -> Sounding needs { page.Browser } { Sounding { files: page.files() } }
+fn Sounding.goes(mut x: Sounding, mut j: ship.Journal, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, r: stage.Run) needs { page.Browser, host.Speakers, std.sys.Fs, std.sys.Stdio } {
+    // Nothing was asked for yet. The loudspeaker is opened all the same, or the first noise would be over before it is there.
+    if !aloud.on { if !x.opened { x.opened = true; let _ = host.Speakers.state() }; return }
+    if page.came(mut x.files) is .Some(f) { let why = x.coming.take(r.room, f.0, f.1); if !why.is_empty() { j.say("NOTE a sound is not heard: ${live.one_line(why)}") } }
+    let why = x.coming.goes(mut aloud, mixer, r.room)
+    if !why.is_empty() { j.say("NOTE a sound is not heard: ${live.one_line(why)}") }
+    aloud.makes(mixer, r.room)
+    let _ = host.feed(mixer)
+    let (now, silent) = (host.Speakers.state(), host.Speakers.silent() ?? "")
+    if now.missed != x.missed { x.missed = now.missed; j.say("sound missed=${now.missed} ahead=${now.ahead}") }
+    if silent != x.silent { if !silent.is_empty() { j.say("NOTE the game is silent: ${live.one_line(silent)}") }; x.silent = silent }
+}
+
 /// `stage_app.in_window`, which keeps no session, and which also ends when the browser says that a part of the frame was refused: a chip's error
 /// does not reach Blood there, and the picture would only stay black.
-fn in_canvas(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: stage.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, page.Browser, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+fn in_canvas(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: stage.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, host.Speakers, page.Browser, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
     let lit = stage.Stage.new(r)
     lit.put()?
     j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
-    let words = stage.Speech.new()
+    let (words, sounding) = (stage.Speech.new(), Sounding.new())
     host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
         if page.chip_errors() > 0 { return host.NextFrame.Quit }
         match stage_app.turn(mut j, mut h, mut aloud, mixer, mut r, s, mut frame, began) {
             .Some(l) => {
+                // Before anything that waits for the chip.
+                if stage_page.heard.CAN_BE { sounding.goes(mut j, mut aloud, mixer, r) }
                 let why = words.over_lit(mut r, s, l, h, frame.size)
                 if !why.is_empty() { j.say("STOPPED $why"); return host.NextFrame.Quit }
                 host.NextFrame.Show(lit.frame(r, l.seen, h.look, l.t, h.capsule, stage.Corner {}))

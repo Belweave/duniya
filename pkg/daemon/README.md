@@ -104,7 +104,7 @@ always had.
 | `look [--view VIEW] [--cut NAME] [--plain] ..` | in a game's own place what the player sees, lit, small, with full-size cuts; else a picture of what can move. And a report counted from its dots |
 | `swap` | the game's sources as they are now, from the next tick on |
 | `tape-save FILE [--outside]` | the tape as a file |
-| `tape-run FILE [--until TICK] [--every N] [--anew] [--replace] [--outside]` | a tape replayed in this session; with `--anew` only its inputs, on the game as it is in its sources now |
+| `tape-run FILE [--until TICK] [--every N] [--anew] [--replace] [--light tape\|now] [--outside]` | a tape replayed in this session, drawn with the light of the tape's last image or with the present one; with `--anew` only its inputs, on the game as it is in its sources now |
 | `probe [--ticks N]` | how fast this world steps here, once; the ticks are taken back |
 | `measure [--rounds N] [--ticks N]` | the same, repeated, and one line added to `metrics/step.jsonl` |
 
@@ -118,7 +118,13 @@ needs the whole registry.
 `stage` makes a world of them. Beside the world a `stage.Run` follows it, tick by tick, for all that is only seen: the figure, the torch, the words, how bright the
 lamps are. It is lent the world for that and gives it back; none of it is in a hash or on a tape. After a rewind the figure stands where the walker is and walks on
 from there. `swap` asks the new image for its place first: with another light the world goes on under it; with another level the place is begun anew, after a fresh
-world of it has run 30 ticks in a second process, and the old tape is kept under `.duniya/tapes/`. The deferred frame has a device of its own, made at the first lit look.
+world of it has run 30 ticks in a second process, and the old tape is kept under `.duniya/tapes/`. The deferred frame has a device of its own, made at the first lit look. What a lit look says is counted from the picture that it saved: the brightness from its colours, and what is seen and what hides it from how far away each of its dots is (`sense.read_drawn`). The same tick gives the same lit picture again, but not after going back: the world and the camera are the same there, and the player's figure begins its step anew.
+What is on the chip alone (shaders, pictures of a stuff) is put there again and the world goes on.
+
+**Whose light** (`src/drawn.blood`). A tick is computed by the image that its tape names; what is drawn is one light for the whole session, that of the newest image. So `rewind` to
+a tick before a swap shows it in the light of now. `look`, `film`, `rewind`, `take` and `tape-run` answer `light`: `image`, `ticks_by`, and `newer` when the sources were
+changed since. `swap` answers `took`, a row for each part of the game: `new` and what of it, `same`, or `not taken` and why. A lamp that the running code speaks of is
+meant by its name in the light that is drawn.
 
 **What a receipt's numbers are called.** `step` answers `moved` (the things that ended more
 than a centimetre from where they began, each with `distance_m`), `awake` (the bodies the
@@ -250,8 +256,8 @@ else a view `sense.view_showing` found by trying. It is left out when nothing is
 
 `swap` is one blocking call between two ticks: `play.Session.swap` builds the game's sources
 as they are now, rehearses the new image in a second process on a copy of both halves, and
-takes it. The receipt's `line` is `how=kept`, `how=carried rows=N` or
-`how=refused stage=... why=...`, with the times of the build, the rehearsal and the whole
+takes it. The receipt's `line` is `how=kept` or `how=carried rows=N`, each followed by what is
+new, what was NOT TAKEN and what is the same, or `how=refused stage=... why=...`, with the times of the build, the rehearsal and the whole
 call in milliseconds, the image's id (a hash of the sources it was built from) and
 `runs_from_tick`. A refusal changes nothing and is a receipt, not an error: `ok` is true,
 `how` is `refused`, and the exit status is 0. Sources that were built before are not built
@@ -302,6 +308,10 @@ a note: the level, how many ticks were replayed and the state hash. A world with
 is replayed on the images its tape names, each from its tick. `status` does not wake a
 session. Three things do not come back: edits that had not been stepped, a world's place
 behind the end of its tape (it comes back at the end), and the test box's counter.
+
+A tape that this engine cannot play (another engine or another `kit` made it, or the file is damaged) is set aside before
+the answer goes out, as `.duniya/tapes/<session>-unread-<hash>.tape`, and that receipt names the file. The session then holds no world,
+and what this daemon writes when it ends goes over nothing. A tape of more than 64 MB is not read at all.
 
 ## What ends a daemon
 

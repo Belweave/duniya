@@ -68,7 +68,7 @@ is always told, so none stays held. The code is `src/app_menu.blood`.
 
 **On a page.** Built for WebAssembly the same `Window`, `run` and `run_frames` work on a canvas, with keys, mouse, a held mouse and a pad, if
 the page gives what `package.blood` names: [`pkg/page`](../page/README.md) does. There is one window then, and its size is the page's.
-`Speakers` has no layer there yet.
+Sound is `Speakers.Page` there, below.
 
 ## Gamepad
 
@@ -109,6 +109,19 @@ provide { std.tasks.PoolTasks, host.SoundSystem, host.RingMemory, host.Speakers.
     std.tasks.Task.join_ok(move feeder)
 } }
 ```
+
+On a page the game's frame feeds the loudspeaker itself, once and before anything that waits, and `keep_fed` is not used: a page has no thread for it.
+
+```blood
+provide { host.OnPage, host.PageSound.Browser, host.Speakers.Page } {
+    // in each frame, when its ticks are made:
+    let _ = host.feed(mixer)
+}
+```
+
+`Speakers.Page` keeps 60 ms ready, 25 more after each stretch that was missed (160 at most), and 10 less after each 20 seconds in which nothing was; `state().ahead` says how
+much it is now, in frames. Before the first click or key, and while the system has taken the loudspeaker, the time passes in the mixer and nothing is handed over.
+`PageSound` is a service of its own, so the rule is tested on a Mac with a page that is made up (`sound_page_tests.blood`).
 
 | Name | What it is | Example |
 |---|---|---|

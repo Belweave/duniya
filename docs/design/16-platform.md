@@ -102,7 +102,7 @@ game runs and the machine is warm, and what happens when headphones are plugged 
 | macOS | CoreAudio's default output unit, found at run time | Built |
 | Linux | PipeWire, with ALSA as the fallback | Not built. `Speakers.System` fails with words, and a game goes on without sound |
 | Windows | WASAPI | Not built |
-| A browser | An `AudioContext` with a worklet that takes blocks of samples, begun by the first click | Not built: a page is silent |
+| A browser | An `AudioContext` with a worklet that takes what each frame mixed, begun by the first click or key | Built: `Speakers.Page`. A page has no thread that could feed it, so the game's frame does, and 60 ms are kept ready, more after a miss |
 
 **`Speakers.IfAny`** is what a game asks for: the machine's sound if it can be had, and nothing if not, with the reason in words, for a game goes on without it. It can
 also open the device and give it zeros whatever is played, which is how the grey room was tried on a machine that has to stay silent: in 25

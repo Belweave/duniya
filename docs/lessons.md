@@ -29,6 +29,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **Build the game's code from a folder of its own.** The same edit built in 0.34 s alone and in 1.9 s as a member of the large workspace (MacBook Air M3).
 - **Two programs that assemble a game in one scratch folder break each other.** Give each its own.
 
+- **What runs and what is seen are two images.** After a rewind over a swap the old image computes the tick, and its light was drawn with it, under a receipt that said ok. Name the image behind every picture, and say of each part of a swap whether it was taken.
+
 ## The same bits everywhere
 
 - **Of two numbers that are equal on paper, which is the smaller hangs on the last digit of a sine.** A reader named the one frame here and the next one there. Let numbers that differ by a thousand-millionth be one, and take the first.
@@ -139,6 +141,10 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A scale that the developer tools make up does not reach `devicePixelContentBox`.** Start the browser with `--force-device-scale-factor` to test the canvas's dots.
 - **The browser's own words for a key change while it is held**: `a` becomes `A` with Shift. Remember a key by `code`, not by `key`.
 
+- **A page keeps only the last answer of `getEntriesByType` if you put it into a table by name.** A check looked blind for that: a file that was asked for twice counted as asked for late. Keep the first.
+- **A layer's own state is made by a call and not by a literal** (Blood 0.0.25: `unsupported construct: layer_step`). Write `Shared.new_mutex<T>(made())`.
+- **Whatever a tab is given to play must be cut with a fade before it is judged**, or the judge finds the scissors.
+
 ## Sound
 
 - **A bus turned down to nothing still rings in the room.** Each voice goes into the reverb by itself, past its bus: a stem that was to be silent had the ring of all the others.
@@ -146,6 +152,11 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 ## A look
 
 - **A branch that is never taken still moves dots.** A shader's compiler orders its sums otherwise once more code stands beside them. If old pictures must hold to the dot, build the new thing into a second form of the shader and leave the first alone.
+- **One slot for two things loses one of them.** A surface of a game's own shader sends its light where a glow's picture goes, so every sign was white under a shader for everything. When a slot is taken over, multiply in what was there.
+- **A cone reaches farther at its rim than along its middle.** The ball that says which tiles a lamp touches was as large as its reach, and the light on the ground ended in steps of 64 dots. The numbers were right; only the picture showed it.
+- **A thing's middle is the one place of it where no light comes.** It lies in its own body, in the wall it hangs on or in the ground it stands on. Ask for its sides.
+- **Count from the picture that is shown.** A lit look's numbers were taken from a second, plain picture in which every piece was the box round it. It said 132 of 255 of a night that was 32, and "wholly behind" of things in plain sight.
+- **What cannot be read must not be written over.** A daemon that could not play a session's tape wrote its own 80 bytes in its place when it ended.
 - **A mirror's near plane needs a skin.** Cut off exactly at the surface, a pale strip showed at the foot of every wall that stands in it. Four millimetres took it away but for a line one dot high at the flattest angle.
 - **An arrow was a hairline on the chip and an arrow in the test.** The software painter and the shader both cut a tail that is wider than its plate, each to another box. A twin only holds what its picture has in it: every new shape goes into the picture that both draw.
 - **A judge that reckons with upright boxes finds fault with everything that is turned.** Two rows of a card at three degrees "lay over each other". Ask places of the picture whether they lie in both, and keep the boxes for finding out quickly that nothing touches.

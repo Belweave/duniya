@@ -50,7 +50,11 @@ pub struct Heard {
     /// Every sound that began, if they are to be kept: it grows, so no game asks for it.
     pub keeps: bool = false
     pub began: Vec<Began> = []
+    /// What is still to be made of the engine's own sounds, the last one first.
+    unmade: Vec<Unmade> = []
 }
+/// A sound of the engine's own that a room can ask for. Each is made by formula, which takes some milliseconds in a browser.
+@derive(Copy, Eq) enum Unmade { Step(Ground, u64), Landing, Groan, Hum, Noise(kit.Noise) }
 
 /// A foot that was up for less than this did not take a step: a clip that changes under it lifts it for a tick or two.
 const LIFTED: u64 = 5
@@ -76,26 +80,57 @@ fn loudness_at(speed: f32) -> f32 {
     LOUD[LOUD.len - 1].1
 }
 
-/// Makes every sound and starts the lamps that hum. A lamp that does not has no voice, only its place in the list. All the memory that hearing takes is asked for here.
+/// Whether a room asks from its beginning for anything to be heard. One that does not may still do so later, with a noise its game says (`kit.Noise`).
+pub fn Room.is_heard(r: Room) -> bool {
+    for l in r.light.lamps { if l.hum > 0.0 { return true } }
+    r.steps > 0.0 || !r.groans.is_empty() || !r.sounds.is_empty()
+}
+
+/// Makes every sound that the room can ask for and starts what goes on from the beginning. All the memory that hearing takes is asked for here.
 pub fn Heard.new(mut m: sound.Mixer, room: Room) -> Heard {
-    let h = Heard {}
-    for g in GROUNDS { for i in 0..VARIANTS { h.steps.push(m.add(step_sound(g, i))) } }
-    h.landing = m.add(landing_sound())
-    h.groan = m.add(groan_sound())
-    h.hum = m.add(hum_sound())
-    if room.speaks { for n in NOISES { h.noises.push(m.add(noise_sound(n))) } }
+    let h = Heard.begun(mut m, room)
+    while h.makes(mut m, room) {}
+    h
+}
+
+/// The same with the engine's own sounds still to be made, by `makes`, one a picture: on a page nobody waits for them.
+fn Heard.begun(mut m: sound.Mixer, room: Room) -> Heard {
+    let h = Heard { steps: Vec.filled(GROUNDS.len * VARIANTS, sound.Sound {}), lamps: Vec.filled(room.light.lamps.len(), sound.Voice {}) }
+    for l in room.light.lamps { if l.hum > 0.0 && !h.unmade.contains(.Hum) { h.unmade.push(.Hum) } }
+    if room.speaks { for n in NOISES { h.noises.push(sound.Sound {}); h.unmade.push(.Noise(n)) } }
+    if !room.groans.is_empty() { h.unmade.push(.Groan) }
+    if room.steps > 0.0 {
+        h.unmade.push(.Landing)
+        for g in GROUNDS { for i in 0..VARIANTS { h.unmade.push(.Step(g, i)) } }
+    }
     h.own_begins(mut m, room)
     m.outside = room.outside
     m.zones = room.zones.clone()
-    let hung = room.light.lamps
     for (place, loud) in room.groans { h.gates.push(Gate { place, loud }) }
+    h
+}
+/// Makes the next one. False when all are there.
+fn Heard.makes(mut h: Heard, mut m: sound.Mixer, room: Room) -> bool {
+    let what = h.unmade.pop() catch { _ => return false }
+    match what {
+        .Step(g, i) => { h.steps[g.index() * VARIANTS + i] = m.add(step_sound(g, i)) },
+        .Landing => { h.landing = m.add(landing_sound()) },
+        .Groan => { h.groan = m.add(groan_sound()) },
+        .Noise(n) => { h.noises[noise_place(n)] = m.add(noise_sound(n)) },
+        .Hum => { h.hum = m.add(hum_sound()); h.lamps_hum(mut m, room) },
+    }
+    true
+}
+/// Starts the lamps that hum. One that does not has no voice, only its place in the list.
+fn Heard.lamps_hum(mut h: Heard, mut m: sound.Mixer, room: Room) {
+    let hung = room.light.lamps
     for i in 0..hung.len() {
-        if hung[i].hum <= 0.0 { h.lamps.push(sound.Voice {}); continue }
+        if hung[i].hum <= 0.0 { continue }
         let at = sound.Vec3.new(hung[i].at.x, hung[i].at.y, hung[i].at.z)
         // Each begins at another place of the round and is a hair off the others in pitch, or five of them would be one.
-        h.lamps.push(m.play(h.hum, sound.Play { bus: sound.AMBIENCE, gain: HUM * hung[i].hum, looped: true, priority: 30.0, from: 0.37 * (i + 1).to_f32(), pitch: 1.0 + 0.004 * i.to_f32(), fade_in: 0.4, place: .Some(sound.Place { pos: at, near: 1.2, far: 24.0, reverb: 0.4 }) }))
+        h.lamps[i] = m.play(h.hum, sound.Play { bus: sound.AMBIENCE, gain: HUM * hung[i].hum, looped: true, priority: 30.0, from: 0.37 * (i + 1).to_f32(), pitch: 1.0 + 0.004 * i.to_f32(), fade_in: 0.4, place: .Some(sound.Place { pos: at, near: 1.2, far: 24.0, reverb: 0.4 }) })
+        if h.held { m.pause(h.lamps[i], true) }
     }
-    h
 }
 
 /// The feet of the figure after a tick: whether each stands, and where its heel is.
@@ -142,6 +177,8 @@ fn Heard.tick_with(mut h: Heard, mut m: sound.Mixer, r: Run, feet: Option<Feet>)
     h.gate_moves(mut m, r, tick)
     if !h.noises.is_empty() { for c in r.say.cues {
         let (at, gain) = (p3(c.at), std.f32.clamp(c.gain, 0.0, 4.0))
+        // One that the game says before its turn has come is made at once.
+        while h.noises[noise_place(c.noise)].id == 0 && h.makes(mut m, r.room) {}
         h.play_once(mut m, h.noises[noise_place(c.noise)], at, gain)
         h.note(tick, .Noise(c.noise), at, gain)
     } }
@@ -237,6 +274,8 @@ pub fn Heard.fade(mut h: Heard, mut m: sound.Mixer, held: bool, seconds: f32) {
     if held && h.level == 0.0 && !h.held { h.hold(mut m, true) }
 }
 fn Heard.hold(mut h: Heard, mut m: sound.Mixer, on: bool) {
+    // The loops stand still meanwhile, and one that arrives meanwhile is to go on with them.
+    if on { h.own.held_at = m.now } else { h.own.from += std.num.max(m.now - h.own.held_at, sound.PAUSE_RUNS) - sound.PAUSE_RUNS }
     h.held = on
     for x in h.lamps { m.pause(x, on) }
     for x in h.own.loops { m.pause(x, on) }
@@ -245,7 +284,7 @@ fn Heard.hold(mut h: Heard, mut m: sound.Mixer, on: bool) {
 }
 
 /// The same for a room that is played by hand: the mixer is held for each change, for a thread of its own feeds the loudspeaker from it.
-pub struct Aloud { heard: Heard = Heard {}, on: bool = false, last: Option<u64> = .None }
+pub struct Aloud { heard: Heard = Heard {}, on: bool = false, last: Option<u64> = .None, waits: bool = false }
 
 /// `on`: it is to be heard. If not, nothing is made and nothing is worked out; `a.on = false` later if there turns out to be no loudspeaker.
 pub fn Aloud.new(mixer: std.sync.Mutex<sound.Mixer>, room: Room, on: bool) -> Aloud {
@@ -254,8 +293,21 @@ pub fn Aloud.new(mixer: std.sync.Mutex<sound.Mixer>, room: Room, on: bool) -> Al
     mixer.with { mut m => a.heard = Heard.new(mut m, room) }
     a
 }
+/// The same for a page, where nobody waits for what is not heard yet. A room that asks for nothing (`Room.is_heard`) has nothing made and nothing worked out
+/// until its game says the first noise; for the others the sounds are made by `makes`.
+pub fn Aloud.if_asked(mixer: std.sync.Mutex<sound.Mixer>, room: Room) -> Aloud {
+    if !room.is_heard() { return Aloud { waits: true } }
+    let a = Aloud { on: true }
+    mixer.with { mut m => a.heard = Heard.begun(mut m, room) }
+    a
+}
+/// Once a picture: makes one of the engine's own sounds that is still to be made.
+pub fn Aloud.makes(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, room: Room) {
+    if a.on && !a.heard.unmade.is_empty() { mixer.with { mut m => let _ = a.heard.makes(mut m, room) } }
+}
 /// After each tick. What the player skips of a scene is not heard, as it is not seen.
 pub fn Aloud.tick(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, r: Run) {
+    if a.waits && !r.say.cues.is_empty() { a = Aloud { on: true }; mixer.with { mut m => a.heard = Heard.begun(mut m, r.room) } }
     if a.on && !r.seen.hurry { mixer.with { mut m => a.heard.tick(mut m, r) } }
 }
 /// For each picture. `now` is the caller's clock, in nanoseconds; while the menu is open the room is held.

@@ -24,6 +24,7 @@ KEPT = "a world that has ticks is not dropped without --replace, and a tape runs
 PATHS = "a file's path stays inside the project unless the command says otherwise, and the receipt shows it whole"
 TRIALS = "probe and measure take their ticks back, and measure keeps one line with the machine and the version"
 WAKES = "a session kept by one daemon is made again by replay on its first use, and that receipt says so"
+ASIDE = "the tape of a session that cannot be made again is handed on once, and is set aside under a name of its own"
 FRAME = "the frame the last tick wrote can be reached from a session, and the game half comes from one place"
 TOLD = "the report names each system and thing by its own name, most first, says who did nothing, and counts what it leaves out"
 LEFT = "a world whose game was left out stays without it: in step, after rewind, on its tape, in the next daemon; and swap says how to have it back"
@@ -168,7 +169,7 @@ PLANTS = [
      "buttons: if jump { sim.BUTTON_JUMP } else { 0 }", "buttons: 0",
      "test", REPLAY),
     ("world: a tape stopped half way loses its rest", "scene.blood",
-     "    if !anew { s.images = move images }\n    let run:", "    if !anew { s.images = move images }\n    if end < s.tape.len() { s.world.tick = 0; s.tape = sim.Tape.new() }\n    let run:",
+     "    if lit is .Err(refusal) { s.close(); fail refusal }\n    let run:", "    if lit is .Err(refusal) { s.close(); fail refusal }\n    if end < s.tape.len() { s.world.tick = 0; s.tape = sim.Tape.new() }\n    let run:",
      "test", REPLAY),
     ("world: tape-run leaves the hash between out of its list", "scene.blood",
      "        if every > 0 && s.world.tick % every == 0 && s.world.tick < end {", "        if every > 0 && s.world.tick % (every * 2) == 0 && s.world.tick < end {",
@@ -243,7 +244,7 @@ PLANTS = [
      "        } else if !k.seat.kept.is_empty() {", "        } else {",
      "test", WAKES),
     ("world: a kept session is made again without a word", "serve.blood",
-     "    let notes = std.sync.Shared.with_mutex(engine) { mut st => st.take_notes() }", "    let notes: Vec<str> = []",
+     "mut st => (st.take_notes(), st.take_unread()) }", "mut st => (Vec<str>.new(), st.take_unread()) }",
      "test", WAKES),
     ("world: the note of a waking is on every receipt after it", "engine.blood",
      "pub fn State.take_notes(mut s: daemon.State) -> Vec<str> { std.mem.take(mut s.notes) }", "pub fn State.take_notes(mut s: daemon.State) -> Vec<str> { s.notes.clone() }",
@@ -257,6 +258,12 @@ PLANTS = [
     ("world: what was kept and is no tape is said to be a world", "seat.blood",
      "could NOT be made again; it now holds no world.", "was made again.",
      "test", WAKES),
+    ("world: a tape that cannot be played here is lost without a word", "seat.blood",
+     "            st.unread.push(daemon.KeptSession { name, bytes: data })\n", "            let _ = data\n",
+     "test", ASIDE),
+    ("world: tapes that are set aside are written over one another", "files.blood",
+     "-unread-${daemon.file_hash(k.bytes.view_of())[3..11]}$TAPE_END", "-unread$TAPE_END",
+     "test", ASIDE),
     ("world: the frame of one session is handed out for another", "seat.blood",
      "        if k.name == session && !k.seat.scenes.is_empty() { return .Some(f(k.seat.scenes[0].frame())) }", "        if !k.seat.scenes.is_empty() { return .Some(f(k.seat.scenes[0].frame())) }",
      "test", FRAME),

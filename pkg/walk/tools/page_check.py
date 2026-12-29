@@ -153,12 +153,13 @@ def inputs(browser):
         t = Tab(browser, s.url + "test.html", WATCH + PAD)
         t.until("window.gaps?.length > 20", 60)
         rest = lambda: time.sleep(0.35)
+        front = t.eval("document.querySelector('#front p').checkVisibility()")
         t.key("w", True); time.sleep(0.5); t.key("w", False); rest()
-        hint = t.eval("!document.querySelector('#hint').hidden")
+        gone = not t.eval("document.querySelector('#front p').checkVisibility()")
         t.mouse("mousePressed", 600, 400, button="left", clickCount=1); t.mouse("mouseReleased", 600, 400, button="left", clickCount=1)
         t.until("document.pointerLockElement !== null", 5)
         time.sleep(0.1)  # the page is told of it a moment later
-        held(hint and t.eval("document.querySelector('#hint').hidden"), "input: the hint is there until the mouse is held, and then not")
+        held(front and gone, "input: the page's front is there until the first key, and then not")
         t.key("w", True); time.sleep(0.1)
         for i in range(1, 11): t.mouse("mouseMoved", 600 + 20 * i, 400 + 5 * i); time.sleep(0.02)
         time.sleep(0.1); t.key("w", False); rest()
@@ -284,7 +285,7 @@ def times():
 
 
 def memory(seconds=130):
-    grab = "(make => { WebAssembly.instantiate = async (...a) => { const r = await make(...a); window.program = r.instance; return r } })(WebAssembly.instantiate)\n"
+    grab = "(make => { WebAssembly.instantiate = async (...a) => { const r = await make(...a); window.program = r.instance ?? r; return r } })(WebAssembly.instantiate)\n"
     with Browser(DENSE) as b, Server(PAGE) as s:
         t = Tab(b, s.url, WATCH.replace("gaps.push(now - since)", "gaps[0] = (gaps[0] || 0) + 1").replace("busy.push(now - since)", "0") + PAD + grab)
         t.until("window.gaps?.[0] > 60", 60); t.eval(f"follow({json.dumps(pad_script('round'))}, true)")

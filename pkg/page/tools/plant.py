@@ -2,6 +2,8 @@
 """Plants one fault at a time and shows that the check named for it catches it (AGENTS.md rule 3). From the repository's root:
 
   python3 pkg/page/tools/plant.py                        faults in copies of a folder with a program made by hand, each caught by its rule of page.py; no build, a second
+  python3 pkg/page/tools/plant.py --heard TONE MARBLE [WORD]   faults in the sound and the front of two finished pages, each caught in a real browser by its line of
+                                                         sound_check.py (its small game, which `--make-tone DIR` leaves) or front_check.py
   python3 pkg/page/tools/plant.py --page DIR --twin PROGRAM [built]   faults in copies of a finished page, each caught in a real browser by its line of
                                                          pkg/walk/tools/page_check.py; and two that want a build of their own (`built`: only these)
 
@@ -26,7 +28,10 @@ def by_hand(asks="duniya_page_now", gives=("duniya_start", "memory", "blood_allo
 
 def in_folder(work):
     (work / "pack.bin").write_bytes(b"what a pack holds")
-    app = {"name": "By hand", "identifier": "x.by-hand", "folder": work, "page": {"hint": "Click"}, "packs": [{"file": "pack.bin"}]}
+    # Twenty samples of nothing, packed: one frame of one slice.
+    whole = b"qoaf" + (20).to_bytes(4, "big") + b"\1\0\xbb\x80" + (20).to_bytes(2, "big") + (32).to_bytes(2, "big") + bytes(24)
+    (work / "bell.qoa").write_bytes(whole)
+    app = {"name": "By hand", "identifier": "x.by-hand", "folder": work, "page": {}, "packs": [{"file": "pack.bin"}, {"file": "bell.wav", "sound": True, "later": True, "packed": work / "bell.qoa"}]}
     names = {}
     def lay(program=by_hand()):
         names.update(page.lay(app, program, "the terms", work / "page")); return work / "page"
@@ -45,6 +50,7 @@ def in_folder(work):
     def other(name, data): return lambda: (lay() / name).write_bytes(data)
     def without(what): return lambda: (lay() / names[what]).unlink()
     def same_name(): f = lay() / names["pack pack.bin"]; f.write_bytes(b"what b pack holds")
+    def short(): (work / "bell.qoa").write_bytes(whole[:-8]); lay(); (work / "bell.qoa").write_bytes(whole)
     def linked(): f = lay() / names["pack pack.bin"]; f.unlink(); f.symlink_to(work / "pack.bin")
     PLANTS = [
         ("a file nobody listed", "files", other("left-over.js", b"x")),
@@ -52,7 +58,9 @@ def in_folder(work):
         ("no licence notices", "files", without("notices.txt")),
         ("a pack that is a link to a file outside", "files", linked),
         ("a file that is of another build than its name", "names", same_name),
-        ("the page waits for more bytes than there are", "sizes", change("index.html", script(lambda t: t.replace('"sizes": {', '"sizes": {', 1).replace(': 17}', ': 18}')))),
+        ("the page waits for more bytes than there are", "sizes", change("index.html", script(lambda t: t.replace('"sizes": {', '"sizes": {', 1).replace(': 17,', ': 18,')))),
+        ("a sound that is cut short", "sounds", short),
+        ("a sound that the level names and nobody brings", "sounds", change("index.html", script(lambda t: t.replace('"sounds": ["bell.wav"]', '"sounds": ["bell.wav", "rain.wav"]')))),
         ("a place of the machine it was made on, in the program", "paths", lambda: lay(by_hand(says=b"/Users/somebody/x"))),
         ("our JavaScript asks another server", "elsewhere", change("our JavaScript", lambda b: b + b"\nfetch('https://cdn.example/x.js')")),
         ("a script is loaded from an address with no scheme", "elsewhere", change("index.html", lambda b: b.replace(b"<style>", b'<script src="//cdn.example/x.js"></script><style>'))),
@@ -61,6 +69,7 @@ def in_folder(work):
         ("our JavaScript fetches from the server's root", "root", change("our JavaScript", lambda b: b + b"\nfetch('/packs/more.bin')")),
         ("a program that can run a compiler", "making", lambda: lay(by_hand(says=b"--emit"))),
         ("the browser is not told to refuse other servers", "policy", change("index.html", lambda b: b.replace(b"connect-src 'self'", b"connect-src *"))),
+        ("a front with a program in it", "front", change("index.html", lambda b: b.replace(b'<div id="front">', b'<div id="front"><script>1</script>'))),
         ("a script that the seal is not of", "policy", change("index.html", lambda b: b.replace(b"play({ Host", b"console.log(1)\nplay({ Host"))),
         ("the program asks for what the page does not give", "asks", lambda: lay(by_hand(asks="duniya_page_touch"))),
         ("the program does not give what the page calls", "asks", lambda: lay(by_hand(gives=("memory", "blood_alloc", "blood_free")))),
@@ -76,6 +85,35 @@ def in_folder(work):
 
 
 CHECK = ["python3", "pkg/walk/tools/page_check.py"]
+# Of sound and of the front, each with the check that must catch it: what the fault is, text of page.js to find, text to put, the check and its part, words of its line.
+HEARD = [
+    ("sound stops where it is when there is no more of it", "const GLIDE = 128", "const GLIDE = 1", "sound_check.py order", "eight gaps in a tone"),
+    ("it glides from nothing and not from where it was", "2 * past[kept - 2 + side & mask] - past[back + side & mask]", "0 * past[back + side & mask]", "sound_check.py order", "eight gaps in a tone"),
+    ("a piece begins with its second sample", "this.parts.shift(); this.at = 0 }\n        if", "this.parts.shift(); this.at = 1 }\n        if", "sound_check.py order", "numbered samples"),
+    ("a stretch that was missed is not counted", "&& !this.ends) this.missed++", "&& !this.ends) this.missed += 0", "sound_check.py live", "300 ms late"),
+    ("a page that is hidden runs dry", "document.hidden ? 'rest' : 'go on'", "'go on'", "sound_check.py live", "hidden, the page falls silent"),
+    ("the loudspeaker is not woken by a click", "['mousedown', 'pointerup', 'keydown']", "['keydown']", "sound_check.py live", "did not come to be"),
+    ("a loudspeaker that died is not told of", "lose('the loudspeaker was lost')", "0", "sound_check.py broken", "a loudspeaker that dies"),
+    ("all sounds are waited for", "[module, ...Object.keys(packs)]", "[module, ...Object.keys(packs), ...Object.keys(later)]", "sound_check.py live", "of the two sounds that the level names"),
+    ("the mouse is asked for by every game", "if (wants && !locked())", "if (!locked())", "front_check.py", "is not asked for the mouse"),
+    ("the words stay over the game", "=== 'ready') now('playing')", "=== 'ready') now('ready')", "front_check.py", "takes the words away"),
+]
+
+
+def heard_in_browser(tone, none, work, only=""):
+    def go(case):
+        n, (what, old, new, check, words) = case; copies = []
+        for name, at in (("tone", tone), ("none", none)):
+            copy = work / f"{name}-{n}"; shutil.copytree(at, copy); f = next(copy.glob("page.*.js")); was = f.read_text()
+            if was.count(old) != 1: return what, f"the text to change is there {was.count(old)} times", False
+            f.write_text(was.replace(old, new)); copies.append(copy)
+        script, *part = check.split()
+        how = ["--mouse", copies[0], "--none", copies[1]] if script == "front_check.py" else [*part, "--tone", copies[0]]
+        r = subprocess.run([sys.executable, "-B", ROOT / "pkg/page/tools" / script, *how], capture_output=True, text=True)
+        return what, words, any(l.startswith("NOT HELD") and words in l for l in r.stdout.splitlines())
+    with ThreadPoolExecutor(2) as pool: yield from pool.map(go, enumerate(c for c in HEARD if only in c[0]))
+
+
 # What the fault is, text of page.js to find, text to put, the part of the check, words of the line that must not hold.
 SCRIPT = [
     ("a key stays down when the focus goes", "on(window, 'blur', release)", "", "input", "D is let go when the focus goes"),
@@ -126,7 +164,7 @@ def in_browser(at, twin, work, only_built):
 def main(a):
     work = Path(tempfile.mkdtemp(prefix="duniya-page-plant-")).resolve(); n = got = 0
     try:
-        for what, by, ok in (in_browser(Path(a[1]).resolve(), a[3], work, a[4:] == ["built"]) if a[:1] == ["--page"] and a[2:3] == ["--twin"] else in_folder(work)):
+        for what, by, ok in (heard_in_browser(Path(a[1]).resolve(), Path(a[2]).resolve(), work, *a[3:]) if a[:1] == ["--heard"] and len(a) in (3, 4) else in_browser(Path(a[1]).resolve(), a[3], work, a[4:] == ["built"]) if a[:1] == ["--page"] and a[2:3] == ["--twin"] else in_folder(work)):
             if not what.startswith("nothing"): n += 1; got += ok
             elif not ok: n += 1  # a check that is never content catches nothing
             print(f"{'caught  ' if ok else 'SURVIVED'} {what} [{by}]", flush=True)

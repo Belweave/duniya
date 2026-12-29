@@ -188,6 +188,95 @@ test "a loop is heard from the first tick, the game turns it down, one that is p
     for f in heard.findings { std.test.fail_msg(f) }
 }
 
+/// What the ears get in half a second of a loop that is on `name`, by one who stands `far` metres from the player. The ears are made as the daemon makes them for `listen`:
+/// while somebody else has the world, so that the room they are given is empty.
+fn heard_on(name: str, turned: f32) -> (f32, f32) fails { NoPlace, phys.Refusal, core.PoolFull, core.Stale } {
+    let l = kit.Level { sounds: [kit.sound("purr", "sounds/purr.wav").on(name)], ..guarded() }
+    let room = placed(l, kit.Light {})?
+    room.own = [read_wav(300.0, 1.0)]
+    room.own[0].looped(SEAM)
+    let r = Run.start(move room)?
+    let away = sim.World.new(phys.World.new(phys.WorldDef { fixed_bodies: 1, moving_bodies: 1 })?, 1, 1)
+    std.mem.swap(mut away, mut r.room.world)
+    let e = Ear.new(r.room, 1, 60)
+    std.mem.swap(mut away, mut r.room.world)
+    for _ in 0u64..60 {
+        r.room.world.tick += 1
+        r.heed(.Some(kit.Say {}))
+        e.tick(r, r.look(camera.Look { yaw: turned }, 1.0, sim.DT))
+    }
+    let c = e.clip("a test")
+    let (left, right) = (0.0f32, 0.0f32)
+    for i in 0..c.frames() { left += c.l[i] * c.l[i]; right += c.r[i] * c.r[i] }
+    (left, right)
+}
+test "a loop on somebody, on the player and on a thing is where they are, also when the ears are made while the daemon has the world" {
+    for name in ["cook", "crate", "player"] {
+        let (one, other) = (heard_on(name, 0.0)?, heard_on(name, 3.1415927)?)
+        if one.0 + one.1 <= 0.0 { std.test.fail_msg("on `$name` nothing is heard") }
+        // One who turns round hears it on the other side; what is on nobody is the same on both sides whichever way one looks.
+        if name != "player" && (one.0 > one.1) == (other.0 > other.1) { std.test.fail_msg("on `$name` it is not at a place: ${one} and turned round ${other}") }
+    }
+}
+
+/// Two seconds of a level's three sounds, of which those named in `late` come after 40 ticks, packed and a piece at a time; `bell` is played at tick `rung`. The game is
+/// held after the first tick of `held` and before the second.
+fn come_late(late: Vec<str>, rung: u64, held: (u64, u64)) -> Vec<f32> needs { std.test.Asserts } fails { NoPlace, phys.Refusal, core.PoolFull, core.Stale } {
+    let room = placed(loud_yard(), kit.Light {})?
+    let all = [("hiss", a_wav(300.0, 0.7)), ("bell", a_wav(900.0, 0.4)), ("purr", a_wav(100.0, 0.5))]
+    for i in 0..3u64 { room.own.push(if late.contains(all[i].0) { sound.Clip {} } else { fitted(room.sounds[i], if sound.wav_decode("a", all[i].1) is .Ok(c) { c.clone() } else { sound.Clip {} }) }) }
+    let r = Run.start(move room)?
+    let (mixer, coming) = (std.sync.Mutex.new(sound.Mixer.new()), Coming {})
+    let a = Aloud.new(mixer, r.room, true)
+    let out: Vec<f32> = []
+    for i in 0u64..120 {
+        r.room.world.tick += 1
+        let s = kit.Say {}
+        if i == rung { s.plays_near(loud_yard(), "bell", 1.0) }
+        r.heed(.Some(move s))
+        if i == 40 { for n in late { for x in all { if x.0 == n { let why = coming.take(r.room, "$n.wav", x.1.clone()); if !why.is_empty() { std.test.fail_msg(why) } } } } }
+        let why = coming.goes(mut a, mixer, r.room)
+        if !why.is_empty() { std.test.fail_msg(why) }
+        a.tick(mixer, r)
+        a.look(mixer, r, Looked { seen: r.look(camera.Look { yaw: 3.14 }, 1.0, sim.DT), t: 1.0 }, i > held.0 && i < held.1, i * 16_666_667)
+        let part: Vec<f32> = Vec.filled(1600, 0.0f32)
+        mixer.with { mut m => m.render(mut part) }
+        for x in part { out.push(x) }
+    }
+    let _ = std.sync.Mutex.into_inner(move mixer)
+    move out
+}
+/// How far two stretches of samples are apart at most, from tick 100 on.
+fn apart_at_end(a: Vec<f32>, b: Vec<f32>) -> f32 { let d: f32 = 0.0; for i in 100 * 1600..a.len() { d = std.f32.max(d, (a[i] - b[i]).abs()) }; d }
+
+test "a sound that comes while the game is played: a loop comes in where it would have been, one that is played once is heard if it is hardly late, and not if it is" {
+    let there = come_late([], 200, (0, 0))?
+    let peak: f32 = 0.0
+    for x in there[160000..192000] { peak = std.f32.max(peak, x.abs()) }
+    let d = apart_at_end(there, come_late(["hiss", "purr"], 200, (0, 0))?)
+    if peak < 0.01 || d > peak * 0.02 { std.test.fail_msg("a loop that came late is $d off one that was there, whose peak is $peak") }
+    // Also when the game was held while it came, and before it came.
+    for held in [(20u64, 60u64), (1, 34)] {
+        let e = apart_at_end(come_late([], 200, held)?, come_late(["hiss", "purr"], 200, held)?)
+        if e > peak * 0.02 { std.test.fail_msg("held meanwhile it is $e off") }
+    }
+    // Rung a sixth of a second before it came, and half a second.
+    let (quiet, soon, long_ago) = (come_late(["bell"], 200, (0, 0))?, come_late(["bell"], 32, (0, 0))?, come_late(["bell"], 10, (0, 0))?)
+    let (a, b) = (0.0f32, 0.0f32)
+    for i in 0..quiet.len() { a = std.f32.max(a, (soon[i] - quiet[i]).abs()); b = std.f32.max(b, (long_ago[i] - quiet[i]).abs()) }
+    if a < 0.05 || b != 0.0 { std.test.fail_msg("a bell that came a little late is $a loud, and one that came far too late $b") }
+}
+
+test "the mouse is taken only in a game that it turns the look of, and let go when that changes" {
+    let (h, r) = (Hand.new(), Run.start(placed(guarded(), kit.Light {})?)?)
+    let frame = host.Frame { number: 0, size: gfx.Size { width: 640, height: 400 }, input: host.Input.new(), seen: .None }
+    for (v, holds) in [(kit.View {}, true), (kit.View { mouse: 0.0, mouse_up: 0.0 }, false), (kit.View { mouse: 0.0 }, true)] {
+        r.view = v
+        let _ = h.turn(mut r, mut frame, 0) { mut _run, _input => .None }
+        if frame.hold_pointer != holds { std.test.fail_msg("with ${v.mouse} and ${v.mouse_up} degrees a point it is ${if holds { "not " } else { "" }}taken") }
+    }
+}
+
 test "the torch in the picture is as the game says, and as the button where no game speaks" {
     let l = Torch {}
     l.tick(presses(.RightStick), false, .None)

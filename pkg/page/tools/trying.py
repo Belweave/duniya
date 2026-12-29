@@ -29,6 +29,8 @@ def testing(folder, words, files=None):
     html, files = (Path(folder) / "index.html").read_text(), files or {}
     what = json.loads(PLAY.search(html).group(1))
     what["words"] = words
+    # A tape waits for no picture, so what would come after the first is there from the start.
+    if words.startswith("replay="): what["packs"].update(what.pop("later", {}))
     for n, data in files.items(): what["packs"][n] = n; what["sizes"][n] = len(data)
     html = html.replace(page.policy(html), "{policy}")
     html = PLAY.sub(lambda _: "play({ Host, ..." + json.dumps(what) + " }).then(d => { window.done = d })", html)

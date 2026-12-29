@@ -22,7 +22,7 @@ that it got a canvas. A program cannot reach a browser without JavaScript, so th
 | File | What it is |
 |---|---|
 | `bgpu.js` | bgpu's own half of WebGPU, taken from `vendor/bgpu` as it is |
-| [`web/page.js`](web/page.js) | ours: the canvas and its size, keys, mouse and pad, the files, the time, and a sentence when something is missing |
+| [`web/page.js`](web/page.js) | ours: the canvas and its size, keys, mouse and pad, the loudspeaker and the player on the browser's sound thread, the files, the time, and a sentence when something is missing |
 
 No package, no framework, nothing of another server. [`web/index.html`](web/index.html) is the page around the canvas; `page.py` fills it.
 
@@ -33,16 +33,56 @@ No package, no framework, nothing of another server. [`web/index.html`](web/inde
 | `page.hand_over(folder)` | gives the files that the program made back to the page |
 | `page.chip_errors()` | how many errors the graphics chip has told the page of. In a browser they reach Blood in no other way |
 
-`host` asks the page for three things more, in its own files: how far a held mouse went, the pad, and to shake it.
+`host` asks the page for four things more, in its own files: how far a held mouse went, the pad, to shake it, and to play samples.
 
 ## What a game brings
 
-The `app.json` it ships with (`pkg/ship`), and in it `page`: a folder with a package of its own, the `entry` and the `hint` a player sees
-until the mouse is held. The entry is an exported function with the wiring of `main`, for Blood lets only such a function provide layers;
+The `app.json` it ships with (`pkg/ship`), and in it `page`: a folder with a package of its own and the `entry`, and what stands before the game (below). The entry is an exported function with the wiring of `main`, for Blood lets only such a function provide layers;
 `pkg/walk/app/page` is one, of 66 lines. The game half is linked in by the same door as in an app (`ship.Linked`), and has the same id.
 
 **A scene with no game in it** says `"half": null`, brings a program of its own and a page package, and is asked for no id: `examples/ramen` is one.
 `tools/demos.py` makes the pages of [duniya.belweave.com/demos](https://duniya.belweave.com/demos/), and tries each.
+
+## What stands before the game
+
+**Words** before the first click are the game's own marks, as all its words are: `kit.Frame.waits` is true on a page until somebody clicks, presses a key or a button of a pad. The page puts nothing over a game.
+
+**Before the first picture** nothing can be drawn by the game. There the page has one plain line, how much has come, and what the game brings: `"front": "page/front.html"` in `page` is a piece of HTML of its
+own with its `<style>`. It lies over the whole page from the first moment and is gone when the game begins.
+
+A front has these to go by: `body[data-now=...]` is `loading`, `ready` when the first picture is there, `playing` and `over`; `--loaded` goes from 0 to 1. `#says` is the page's own
+line (how much has come, or why it cannot be played) and `#notices` the link in the corner: both can be given another look or place. Clicks go through it to the game, except
+where it says `pointer-events: auto`: a button there begins the game as a click on it does. It is no program and fetches nothing, so pictures and letters are inside it as
+`data:`, and `page.py` refuses what is not.
+
+The mouse is taken at a click only while the mouse turns the look (`mouse` or `mouse_up` in the game's `kit.View` is not 0), and not asked for otherwise.
+
+## Sound
+
+**The way of a sample.** The game's frame mixes in Blood (`host.feed`, `Speakers.Page` in [`pkg/host`](../host/README.md#sound)) and hands the samples over in one piece; a player in `page.js`, which the
+browser runs once more on its sound thread, plays them in order. It knows of no voice. When it has none it goes on with the wave as it came, turned about its last sample, and
+glides to nothing over 128 frames, and in again when there are more: nothing steps. What it had to do without is counted, and the console says so: `sound missed=11392 ahead=4080`.
+
+| When | What happens |
+|---|---|
+| Before the first click or key | a browser lets nothing be heard. The time passes in the mixer, so a loop is where it would have been and not all begins at once |
+| A frame is late | up to about 60 ms nobody hears it. Later there is a gap that glides, and more is kept ready afterwards |
+| The page is hidden | it glides out, the loudspeaker rests, and it goes on from there |
+| No loudspeaker, or it dies | the game plays on and the console says why. The next click after ten seconds tries again |
+| The game has only noises that it plays (`g.say.plays`) | nothing is made or mixed until the first of them |
+| No word in the game's sources asks for a sound | the mixer is not in its page, and no loudspeaker is opened |
+
+**What it costs a visitor.** The sound makes a new game's program 7.20 MB from 7.09, and 46 KB more to fetch, gzipped (Blood 0.0.25). A game that can ask for none has 7.13, 18 KB more. Its own sounds come on top.
+
+**The files.** `page.py` asks the level which sounds it names, packs them ([QOA](../sound/README.md), a fifth of a 16-bit WAV) and lays them one behind the other in one file, which is fetched when the first picture is
+there. Each is given to the game as soon as it is there, and read a piece a picture. What the level wants `first` (`kit.sound(..).first()`) lies in a file of its own, fetched before it. So no sound lies on the server by itself, which the terms of some makers of sounds ask for. Packing changes a sound a little: 61 dB under a bell, but only 17 under rain, for noise packs worst; `"whole": ["sounds/rain.wav"]` in `page`
+sends that one as it is. A page whose sound is missing or cut short is refused.
+
+```sh
+python3 pkg/page/tools/sound_check.py all              # order, a tape against `duniya listen`, played, broken, silent; it makes three pages first
+python3 pkg/page/tools/sound_check.py live --tone DIR  # one part, on a page that is made
+```
+Every check gives the browser a loudspeaker that is none (`sinkId: none`), so nothing is ever heard of it.
 
 ## Size and speed
 
@@ -58,7 +98,17 @@ it, best of four:
 
 At 1920×1200 the page showed 60 frames a second, its own work 0.6 ms of each at the median. With no rate to hold to, a frame followed the last after 5.5 ms at the
 median and 17.6 for the 99th of 100. That is a browser with no window: what a display adds is not in it. The first picture was asked for 0.5 s after the address was opened, 1.2 s over a line of
-25 Mbit/s, and 0.1 s at a second visit, which fetches one kilobyte. 
+25 Mbit/s, and 0.1 s at a second visit, which fetches one kilobyte.
+
+**The start.** The program is compiled while it comes, a browser keeps it for the next visit, the pipelines are made side by side, and the engine's own sounds are made after the first picture. When the first
+picture was asked for, before that and now, in ms (Apple M4, Chrome 159 with no window, a server on the same machine, Blood 0.0.25, median of three):
+
+| Page | A new visitor | One who comes back |
+|---|---|---|
+| A new game | 755, now 657 | 595, now 558 |
+| Marble | 556, now 548 | 532, now 460 |
+| The Pump House | 1020, now 924 | 869, now 755 |
+
 **Memory.** In seven minutes of walking round, 25,000 frames, what the page and the chip's process hold did not grow. The program's went from 57 to 72 MB: that is no
 page's doing but the game's, which keeps about 450 bytes for each tick, more than its tape and its hashes are, and natively it does the same. So an hour would
 take some 100 MB. Who holds them has not been looked for.
@@ -72,6 +122,8 @@ take some 100 MB. Who holds them has not been looked for.
 | files | only what the page lists is there, all of it, and no link |
 | names | each file but `index.html` and `notices.txt` has its own hash in its name, so a server may let a browser keep it for ever |
 | sizes | the page knows how long each file is, and says so when one comes in part |
+| sounds | every sound that the level names is there, and whole |
+| front | what stands before the game is no program |
 | paths | nothing names a place of the machine it was made on |
 | elsewhere | neither the page nor its JavaScript names another server |
 | root | every file is asked for from beside the page, never from the server's root, so the folder may lie under any path |
@@ -115,8 +167,5 @@ Firefox was at hand.
 
 ## Not here
 
-- **Sound.** Its place: `pkg/sound` mixes with no device, so what is missing is a `Speakers` layer for wasm and, in `page.js`, an `AudioContext` with a small
-  worklet that takes blocks of samples. A browser lets sound begin only from a click or a key, and the click that takes the mouse is one.
-  Until then the sounds of a game are left out of its page (`page.py`, `stage.sounds_of`), so nobody waits for what they cannot hear.
 - Touch, phones, saving, and playing with others.
 - A folder is served uncompressed by the plainest servers (`python3 -m http.server`): then all of it is sent.

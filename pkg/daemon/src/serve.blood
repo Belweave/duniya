@@ -151,6 +151,7 @@ priv fn answer_request(
     machine: str,
     fronts: u64,
     run: (move daemon.Request) -> daemon.Ran,
+    aside: (daemon.KeptSession) -> str,
 ) -> daemon.Answer needs { std.sys.Clock } {
     let session = if req.session.is_empty() { MAIN } else { req.session.clone() }
     let names = std.sync.Shared.with_mutex(engine) { mut st => st.names() }
@@ -165,7 +166,8 @@ priv fn answer_request(
     std.sync.Shared.with_mutex(engine) { mut st => st.enter(session, now, fronts) }
     let began = daemon.begin()
     let ran = run(move req)
-    let notes = std.sync.Shared.with_mutex(engine) { mut st => st.take_notes() }
+    let (notes, unread) = std.sync.Shared.with_mutex(engine) { mut st => (st.take_notes(), st.take_unread()) }
+    for k in unread { notes.push(aside(k)) }
     // The session is said back in `given`: a call that named none was answered in `main`.
     let in_session = ran is .Turn { in_session: true, .. }
     let receipt = daemon.Ran.receipt_noting(move ran, machine, began, move notes)
@@ -186,7 +188,7 @@ pub fn answer_line(
     run: (move daemon.Request) -> daemon.Ran,
 ) -> daemon.Answer needs { std.sys.Clock } {
     match daemon.Request.from_line(line) {
-        .Ok(req) => answer_request(move req, engine, machine, fronts, run),
+        .Ok(req) => answer_request(move req, engine, machine, fronts, run) { k => "the tape of `${k.name}`, ${k.bytes.len()} bytes, was not written anywhere: nobody serves a port here" },
         .Err(what) => not_a_request(machine, what),
     }
 }
@@ -249,6 +251,7 @@ priv fn answer_inbox(
     now: u64,
     run: (move daemon.Request) -> daemon.Ran,
     pause: (daemon.Request) -> bool,
+    aside: (daemon.KeptSession) -> str,
 ) -> bool needs { std.sys.Clock } {
     let n = conn.inbox.len()
     let paused = false
@@ -261,7 +264,7 @@ priv fn answer_inbox(
                     paused = true
                     break at
                 }
-                answer_request(move req, engine, machine, fronts, run)
+                answer_request(move req, engine, machine, fronts, run, aside)
             },
             .Err(what) => not_a_request(machine, what),
         }
@@ -292,11 +295,12 @@ pub fn Serving.run(
     pause: (daemon.Request) -> bool,
 ) -> daemon.Went needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let listener = s.port.listener()
+    let paths = s.port.paths()
     // Lines that waited while `run` was away are answered first: no readiness event comes for them.
     for fd in s.conns.keys() {
         let .Some(c) = s.conns.remove(fd) else { continue }
         let conn = c
-        let paused = answer_inbox(mut conn, engine, s.machine, s.conns.len() + 1, s.limits, now_ms(), run, pause)
+        let paused = answer_inbox(mut conn, engine, s.machine, s.conns.len() + 1, s.limits, now_ms(), run, pause) { k => daemon.set_aside(paths, k) }
         let open = flush(mut s.poll, fd, mut conn)
         if open || paused {
             s.conns.insert(fd, move conn)
@@ -345,7 +349,7 @@ pub fn Serving.run(
                     .Moved(_) => {
                         s.last_ms = now_ms()
                         // Once a request waits, the lines of the other fronts wait behind it, in their inboxes.
-                        if !pausing { paused = answer_inbox(mut conn, engine, s.machine, s.conns.len() + 1, s.limits, s.last_ms, run, pause) }
+                        if !pausing { paused = answer_inbox(mut conn, engine, s.machine, s.conns.len() + 1, s.limits, s.last_ms, run, pause) { k => daemon.set_aside(paths, k) } }
                         flush(mut s.poll, fd, mut conn) || paused
                     },
                     .Blocked => true,

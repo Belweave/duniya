@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes the demos of https://duniya.belweave.com/demos/: each a folder that any web server can show, in out/demos/NAME. `site/build.ts` takes them from there.
 
-  demos.py [NAME ...]        makes all of them, or those that are named, and tries each in a browser with no window
+  demos.py [NAME ...]        makes all of them but the last two, or those that are named, and tries each in a browser with no window
   demos.py --pictures ...    the same, and lays what each draws first at site/demos/NAME.webp and NAME-small.webp, for the page that lists them
 
 ramen-stall     examples/ramen, looked at by hand
@@ -10,8 +10,9 @@ pump-house      examples/pump-house, a whole game; its models and sounds are mad
 street-corner   pkg/kit/tools/corner, put into a new game
 first-yard      what `duniya new` gives, as it is
 low-tide        a whole game whose code is not in this repository: the folder `lantern-lock` in the folder that DUNIYA_GAMES names
-home-by-dinner  the same, `dad-game`. Each has a tape of this version of the engine in `tapes`, which is played to the end in the browser. Without
-                DUNIYA_GAMES both are left as they are, and that is said. Their pictures at site/demos were chosen by hand: --pictures leaves them
+home-by-dinner  the same, `dad-game`. Both are finished, and are brought to a new engine only now and then: they are made only when they are named and
+                DUNIYA_GAMES is set. Each needs a tape of this version of the engine in `tapes`, which is played to the end in the browser, and a page
+                carries its game's sounds now: they must be free to be given away. Their pictures at site/demos were chosen by hand: --pictures leaves them
 Wants bin/duniya, wasm-ld and a browser; for pictures also cwebp. No window, no sound. Exit: 0 made and tried, 1 one does not play, 2 not made."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -27,7 +28,7 @@ DEMOS = {
     "low-tide": ("Low Tide at the Lantern Lock", None),
     "home-by-dinner": ("Home by Dinner", None),
 }
-# Those from outside: the folder in DUNIYA_GAMES, the tape in it, and what a player sees until the mouse is held.
+# Those from outside: the folder in DUNIYA_GAMES, the tape in it, and what a player reads before the first click: these two have no mark of their own for that yet (`kit.Frame.waits`).
 OUTSIDE = {"low-tide": ("lantern-lock", "tapes/whole.tape", "Click to look around with the mouse. Escape lets it go again."), "home-by-dinner": ("dad-game", "tapes/whole-game.tape", "Click to begin. Escape lets the mouse go again.")}
 
 
@@ -50,14 +51,16 @@ def manifest(name, base):
     else: run(ROOT / "bin/duniya", "new", name, cwd=base)
     for f in level.glob("*.blood") if level else []: shutil.copy2(f, at / "game/src" / f.name)
     app = json.loads((at / "app.json").read_text())
-    if name in OUTSIDE: app["page"] = {"hint": OUTSIDE[name][2]}
+    if name in OUTSIDE:
+        app["page"] = {"front": "front.html"}
+        (at / "front.html").write_text(f"<style>body[data-now=loading] #front {{ display: none }} #front p {{ position: absolute; bottom: 2em; width: 100%; text-align: center; text-shadow: 0 0 8px #000 }}</style><p>{OUTSIDE[name][2]}</p>")
     (at / "app.json").write_text(json.dumps({**app, "name": title, "identifier": f"com.belweave.duniya.{name}"}, indent=2))
     return at / "app.json"
 
 
 def main(a):
     pictures = "--pictures" in a
-    names = [n for n in a if n != "--pictures"] or list(DEMOS)
+    names = [n for n in a if n != "--pictures"] or [n for n in DEMOS if n not in OUTSIDE]
     if any(n not in DEMOS for n in names): print(__doc__); return 2
     if "DUNIYA_GAMES" not in os.environ and (left := [n for n in names if n in OUTSIDE]):
         print(f"left as they are, for DUNIYA_GAMES names no folder: {' '.join(left)}"); names = [n for n in names if n not in left]

@@ -777,7 +777,7 @@ grep -q '^pub const PUSH: f32 = 3.5$' "$G/game/src/game.blood" || { echo "MISMAT
 cmp -s "$ROOT/game/src/game.blood" "$G/game/src/game.blood" && { echo "MISMATCH: the scratch copy of the game was not changed"; bad=$((bad + 1)); }
 LOAD=$(uptime | sed 's/.*load average[s]*: *//')
 grun swap --session swapped --json
-status_is 0; want '"how":"kept","line":"how=kept"'; want '"tick":100,"runs_from_tick":101'; want '"rows_before":96,"rows":96'
+status_is 0; want '"how":"kept","line":"how=kept new: code (image '; want ', from tick 101 on); the same: state"'; want '"tick":100,"runs_from_tick":101'; want '"rows_before":96,"rows":96'
 want '"changed":[{"thing":"swapped/game/swaps","from":0,"to":1}]'; want '"kind":"game-image","path":"swapped/game@tick/100"'
 IMAGE1=$(pick "r['result']['image']")
 differ "the image that ran and the image that now runs" "$IMAGE0" "$IMAGE1"
@@ -833,7 +833,7 @@ same "tick 200, after a swap that was refused" "$S200" "$(pick "r['result']['has
 # A swap that changes the type of the game's state carries every row over.
 sed -e 's/^pub const PUSH: f32 = 3.5 oops$/pub const PUSH: f32 = 3.5/' -e 's/^    knocks: u64 = 0,$/    knocks: u64 = 0, bonus: u64 = 0,/' "$G/game/src/game.blood" > "$G/game.new" && mv "$G/game.new" "$G/game/src/game.blood"
 grun swap --session swapped --json
-status_is 0; want '"how":"carried","line":"how=carried rows=96"'; want '"tick":200,"runs_from_tick":201'; want '"rows_before":96,"rows":96'
+status_is 0; want '"how":"carried","line":"how=carried rows=96 new: code (image '; want 'state (96 rows were carried over into its new form)"'; want '"tick":200,"runs_from_tick":201'; want '"rows_before":96,"rows":96'
 IMAGE2=$(pick "r['result']['image']")
 grun step 50 --session swapped --json
 status_is 0; want '"to_tick":250'

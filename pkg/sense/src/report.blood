@@ -194,7 +194,65 @@ fn side_words(r: Reach, size: gfx.Size) -> str {
 }
 
 /// Reads a picture of these things, taken with this camera. `chip` is who drew it.
-pub fn read(things: Vec<Thing>, view: View, camera: gfx.Camera, picture: gfx.Picture, chip: str) -> Report {
+pub fn read(things: Vec<Thing>, view: View, camera: gfx.Camera, picture: gfx.Picture, chip: str) -> Report { read_as(things, view, camera, picture, chip, false) }
+
+/// The number of what is seen and is none of the things: water, grass, what a game made itself.
+pub const NO_THING: u32 = 0xFFFF_FFFE
+/// So much round its shape is still a thing's: the picture's depth has steps, and a figure is wider than the capsule that stands for it.
+const ROUND_A_THING: f32 = 0.03
+const ROUND_A_FIGURE: f32 = 0.3
+
+/// The same of a picture that was drawn by somebody else, and drawn better: with meshes, where a `Thing` has only the box round it. `colour` is that picture, and `ahead` how many
+/// metres ahead of the camera the first solid surface is at each of its dots, 0 for none. What is seen at a dot is the smallest thing that such a surface lies in, so that a hollow
+/// thing, a large one with holes in it and one that is clear hide nothing by their boxes. Every number of the light is of that picture.
+pub fn read_drawn(things: Vec<Thing>, view: View, camera: gfx.Camera, size: gfx.Size, colour: Vec<u8>, ahead: Vec<f32>, chip: str) -> Seen requires ahead.len() == size.dots() && colour.len() == size.dots() * 4 {
+    let lens = camera.lens(size)
+    let (w, h) = (size.width.to_u64(), size.height.to_u64())
+    let ids: Vec<u32> = [if a > 0.0 { NO_THING } else { gfx.NOTHING } for a in ahead]
+    // The size of what a dot was given to so far.
+    let sizes: Vec<f32> = Vec.filled(ids.len(), 1.0e30)
+    let all = solids(things)
+    // Figures last: they are wider than the capsule that stands for them, and take only what is nobody's yet, or what lies well inside it.
+    for figures in [false, true] { for i in 0..all.len() {
+        let s = all[i]
+        if things[i].clear || figures != (s.shape is .Capsule { .. }) { continue }
+        let reach = reach_of(s, lens, size)
+        if reach.behind || reach.beyond || reach.right < 0.0 || reach.bottom < 0.0 || reach.left > size.width.to_f32() || reach.top > size.height.to_f32() { continue }
+        let half = half_of(s)
+        let large = (half.x + 0.01) * (half.y + 0.01) * (half.z + 0.01)
+        let back = s.rotation.back()
+        let more: f32 = if figures { ROUND_A_FIGURE } else { ROUND_A_THING }
+        // A figure's arms reach out of the box round its capsule.
+        let wide = if figures { (reach.right - reach.left) * 0.8 } else { 2.0 }
+        let (x0, y0) = (std.f32.max(reach.left - wide, 0.0).to_u64(), std.f32.max(reach.top - 2.0, 0.0).to_u64())
+        let (x1, y1) = (std.num.min(std.f32.max(reach.right + wide + 1.0, 0.0).to_u64(), w), std.num.min(std.f32.max(reach.bottom + 3.0, 0.0).to_u64(), h))
+        for y in y0..y1 { for x in x0..x1 {
+            let at = y * w + x
+            if ahead[at] <= 0.0 || (!figures && sizes[at] <= large) { continue }
+            let p = back.turn(lens.eye.add(lens.through(size, x.to_f32() + 0.5, y.to_f32() + 0.5).scale(ahead[at])).sub(s.position))
+            let off = if figures && ids[at] != NO_THING { 0.0 - ROUND_A_THING } else { more + 0.004 * ahead[at] }
+            if std.f32.abs(p.x) <= half.x + off && std.f32.abs(p.y) <= half.y + off && std.f32.abs(p.z) <= half.z + off { ids[at] = s.number; sizes[at] = large }
+        } }
+    } }
+    let picture = gfx.Picture { size, colour: colour.clone(), depth: ahead.clone(), ids }
+    let report = read_as(things, view, camera, picture, chip, true)
+    Seen { report, picture }
+}
+/// Half of the box round a shape.
+fn half_of(s: Solid) -> gfx.V3 {
+    match s.shape {
+        .Box(half) => half,
+        .Sphere(radius) => gfx.v3(radius, radius, radius),
+        .Drum { radius, half_height } => gfx.v3(radius, half_height, radius),
+        .Capsule { radius, half_height } => gfx.v3(radius, half_height + radius, radius),
+        .Ground => gfx.v3(1.0e6, 0.0, 1.0e6),
+    }
+}
+
+fn own_of(n: u64, seen: u64, hollow: u64) -> u64 { n * seen / (seen + hollow) }
+
+/// `drawn`: the picture is `read_drawn`'s, and a thing's shape is no more than the box it lies in.
+fn read_as(things: Vec<Thing>, view: View, camera: gfx.Camera, picture: gfx.Picture, chip: str, drawn: bool) -> Report {
     let size = picture.size
     let (w, h) = (size.width.to_u64(), size.height.to_u64())
     let lens = camera.lens(size)
@@ -242,7 +300,8 @@ pub fn read(things: Vec<Thing>, view: View, camera: gfx.Camera, picture: gfx.Pic
         let s = all[i]
         let t = tallies[i]
         let reach = reach_of(s, lens, size)
-        let (would, covered): (u64, u64) = (0, 0)
+        // `struck`: the dots whose rays meet its shape at all, whatever is drawn there.
+        let (would, covered, struck, hollow): (u64, u64, u64, u64) = (0, 0, 0, 0)
         let before: Map<u32, u64> = Map.new()
         let off = reach.behind || reach.beyond || reach.right < 0.0 || reach.bottom < 0.0 || reach.left > size.width.to_f32() || reach.top > size.height.to_f32()
         if !off {
@@ -253,8 +312,24 @@ pub fn read(things: Vec<Thing>, view: View, camera: gfx.Camera, picture: gfx.Pic
             for y in y0..y1 {
                 for x in x0..x1 {
                     let .Some(ahead) = enters(s, lens, lens.through(size, x.to_f32() + 0.5, y.to_f32() + 0.5)) else { continue }
-                    would += 1
+                    struck += 1
                     let id = picture.ids[y * w + x]
+                    if drawn && id != s.number {
+                        // Clear, it is seen wherever nothing solid is before it; and through a gap in it one sees what is behind, which hides nothing of it.
+                        let open = picture.depth[y * w + x] <= 0.0 || picture.depth[y * w + x] >= ahead - clear_of(ahead)
+                        if open && !things[i].clear { hollow += 1; continue }
+                        if open {
+                            would += 1
+                            t.left = if t.dots == 0 { x.to_u32() } else { std.num.min(t.left, x.to_u32()) }
+                            t.top = if t.dots == 0 { y.to_u32() } else { t.top }
+                            t.nearest = if t.dots == 0 { ahead } else { std.f32.min(t.nearest, ahead) }
+                            t.right = std.num.max(t.right, x.to_u32())
+                            t.bottom = y.to_u32()
+                            t.dots += 1; t.sum_x += x; t.sum_y += y
+                            continue
+                        }
+                    }
+                    would += 1
                     if id == s.number || id == gfx.NOTHING { continue }
                     if picture.depth[y * w + x] < ahead - clear_of(ahead) {
                         covered += 1
@@ -263,17 +338,23 @@ pub fn read(things: Vec<Thing>, view: View, camera: gfx.Camera, picture: gfx.Pic
                 }
             }
         }
+        // Of what is covered no more is its own than of what is in the open: the rest is the hollow of its box.
+        if hollow > 0 && t.dots > 0 {
+            would = would - covered + own_of(covered, t.dots, hollow)
+            covered = own_of(covered, t.dots, hollow)
+            for id in before.keys() { before.insert(id, own_of(before.lookup(id) ?? 0, t.dots, hollow)) }
+        }
         // The coverers, the one that covers most first; of two that cover alike, the lower number.
         let by: Vec<HiddenBy> = []
         for id in before.keys_view() {
-            let name = if index.lookup(id) is .Some(k) { things[k].name.clone() } else { "" }
+            let name = if index.lookup(id) is .Some(k) { things[k].name.clone() } else if id == NO_THING { "what is no piece of the level: water, grass" } else { "" }
             by.push(HiddenBy { number: id, name, dots: before.lookup(id) ?? 0 })
         }
         by.sort_by({ (a: HiddenBy, b: HiddenBy) -> std.Ordering => if a.dots != b.dots { b.dots.cmp(a.dots) } else { a.number.cmp(b.number) } })
         let more = if by.len() > HIDDEN_BY_ROWS { (by.len() - HIDDEN_BY_ROWS).to_u32() } else { 0 }
         let named: Vec<HiddenBy> = []
         for k in 0..std.num.min(by.len(), HIDDEN_BY_ROWS) { named.push(HiddenBy { number: by[k].number, name: by[k].name.clone(), dots: by[k].dots }) }
-        let who = if named.is_empty() { "" } else { "#${named[0].number} ${named[0].name}" }
+        let who = if named.is_empty() { "" } else if named[0].number == NO_THING { named[0].name.clone() } else { "#${named[0].number} ${named[0].name}" }
         let others = if by.len() > 1 { " and ${by.len() - 1} more" } else { "" }
 
         let distance = s.position.sub(lens.eye).length()
@@ -305,6 +386,10 @@ pub fn read(things: Vec<Thing>, view: View, camera: gfx.Camera, picture: gfx.Pic
             hidden += 1
             state = "hidden"
             why = if t.dots == 0 { "in the view and wholly behind $who$others" } else { "in the view and behind $who$others, all but ${dots_word(t.dots)} $where" }
+        } else if drawn && t.dots == 0 && would == 0 && struck >= SMALL_DOTS {
+            lost += 1
+            state = "not-drawn"
+            why = "in the view with nothing before it, and nothing is drawn where the level has it: it goes with a lamp, or this part of it is hollow"
         } else if would < SMALL_DOTS {
             small += 1
             state = "too-small"

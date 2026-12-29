@@ -267,7 +267,7 @@ made from the program itself. A command of two parts may be typed as two words (
 | sessions (section 6) | `session-new`, `session-list`, `session-drop`, `daemon-stop`, `daemon`, `mcp` | three commands, not one with sub-verbs |
 | not in the tables | `load [LEVEL]` | with no name the place of the project's own game, a plain value in its code (`pkg/kit`); `gym` is the engine's test room, a Blood function in `pkg/world`. `--without-game` leaves the project's game out of that world |
 | not in the tables | `call NAME ARGS` | any command by name, its arguments as one JSON object |
-| not in the tables | `swap` | new game code into the running world (chapter 10, section 9). A changed light is taken with it. A changed level cannot be: the place is begun anew with the player where they stood, and the answer says so |
+| not in the tables | `swap` | new game code into the running world (chapter 10, section 9). A changed light, shader, picture or sound is taken with it, and the answer names each part as new or the same. A changed level cannot be: the place is begun anew with the player where they stood, and the answer says so |
 | not in the tables | `count` | a test box, and its help says so |
 
 Every command reports `takes: guess`: no command's own duration has been measured.

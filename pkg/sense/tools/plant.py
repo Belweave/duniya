@@ -55,6 +55,8 @@ DEVICE = "one device, many looks: the same look again is the same picture, by th
 # (what the fault is, file, text to find, text to put, "test" or "try", what must catch it, words its failure must hold)
 # For "try" the catcher is the try program's own plant to run, and the words are what its last line must hold when
 # the program is sound: the fault is caught when that line is no longer `try RED ... <words> ...` with exit 3.
+DRAWN = "of a picture that was drawn with true shapes, a thing hides what its surface hides and not what the box round it does"
+FIGURE = "a figure is as wide as it is drawn, and the ground at its feet is not its own"
 PLANTS = [
     ("a drum has no ends for a ray", "rays.blood", "        first = std.f32.min(a, b)\n        last = std.f32.max(a, b)\n", "", "test", ENTERED, "is_at(enters(drum, lens, straight), 9.75)"),
     ("a ray is said to enter a ball at its far side", "rays.blood",
@@ -312,6 +314,15 @@ PLANTS = [
      "    let picture = try { gfx.render(scene_of(ask, camera), ask.size)? }", "    let picture = try { gfx.render(scene_of(ask, gfx.Camera { eye: camera.eye, target: camera.target, up: camera.up, fov_y: camera.fov_y * 1.05, near: camera.near, far: camera.far }), ask.size)? }",
      "test", CHIP, "on the chip and"),
 
+    ("a hollow thing hides what the box round it hides", "report.blood",
+     "if open && !things[i].clear { hollow += 1; continue }", "if false { continue }",
+     "test", DRAWN, ""),
+    ("glass hides what is behind it", "report.blood",
+     "if things[i].clear || figures !=", "if figures !=",
+     "test", DRAWN, ""),
+    ("the ground at somebody's feet is theirs", "report.blood",
+     "if figures && ids[at] != NO_THING { 0.0 - ROUND_A_THING }", "if false { 0.0 }",
+     "test", FIGURE, ""),
     ("the try program ends green though a check failed", "../program/src/try.blood",
      "    let red = !failed.is_empty()", "    let red = false",
      "try", "no-light", "by=lit"),

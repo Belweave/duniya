@@ -12,7 +12,7 @@
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
 #   tools/check.sh --only NAME  one step by its short name (clock, pages, vendor, check, tests, bits, program,
-#                               lint, one, world, games, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
+#                               lint, one, world, games, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, heard, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
@@ -36,6 +36,8 @@ case "${1:-}" in
     "") ;;
     *) echo "RED: do not know $1"; exit 2 ;;
 esac
+# More than one word was taken before, and all but the first left out without a sound.
+if [ -n "$only" ]; then [ $# -le 2 ]; else [ $# -le 1 ]; fi || { echo "RED: one of --quick, --full, --plants or --only NAME, and here are: $*"; exit 2; }
 ran=0
 # Heavy work takes turns on a machine: five gates at once brought a laptop to a load of 158 on 27 December 2026.
 [ -n "${DUNIYA_TURN:-}" ] || ! command -v python3 >/dev/null 2>&1 || exec tools/turn.py tools/check.sh "$@"
@@ -217,6 +219,9 @@ stranger() {
         out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B "pkg/kit/tools/$one.py" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "GREEN: "*|"NOT RUN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     done
+    # Faults that builders of real games met, as they met them: what a receipt says is what is there. Planted fault: `speaks_now(mut s)` at the end of `draws_by` taken out.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/faults.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     # Somebody else in it, who hunts; water, a scene, sounds of its own, lamps that move: the worked yard, and every piece of code of a new folder's MORE.md.
     # Planted fault: the line of pkg/kit/src/people.blood that keeps what a guard remembers (`put_page(`) taken out, in a copy of the engine: RED, six did not hold.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/life.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
@@ -271,6 +276,14 @@ page() {
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E '^(NOT HELD|RED|REFUSED|NOT RUN)' | head -20; return 1 ;; esac
 }
 
+# What is heard of a page (pkg/page/README.md, Sound): the samples of a tape against `duniya listen`, and a small game that is played into a loudspeaker that is none.
+# Planted faults: `pkg/page/tools/plant.py --heard`, ten, each in a browser.
+heard() {
+    for make in props sounds; do python3 -B "examples/pump-house/make/$make.py" >/dev/null || return 1; done
+    out=$(python3 -B pkg/page/tools/sound_check.py all 2>&1); code=$?; echo "$out" | tail -1
+    [ "$code" = 0 ] || [ "$code" = 3 ] || { echo "$out" | grep -v '^HELD' | head -20; return 1; }
+}
+
 step clock   "the world has no hidden clock"           no_hidden_clock
 # Every link and path that a page names leads somewhere. Planted faults: six, in `--plants`, which runs first.
 pages() { python3 -B tools/pages.py --plants && python3 -B tools/pages.py; }
@@ -317,6 +330,9 @@ else left_out ship "--full: it wants the figure's clips (pkg/walk/tools/clips.sh
 if [ "$(uname)" != Darwin ]; then left_out page "it is held against a program that is made on macOS only"
 elif [ "$level" = full ] || [ "$only" = page ]; then step page "the game in a browser, with no window" page
 else left_out page "--full: it wants the figure's clips and a browser (pkg/walk/tools/page.sh)"; fi
+if [ "$(uname)" != Darwin ]; then left_out heard "nobody has run it on another system"
+elif [ "$level" = full ] || [ "$only" = heard ]; then step heard "a page is heard as a Mac hears its game" heard
+else left_out heard "--full: it makes four pages and plays them in a browser (pkg/page/tools/sound_check.py)"; fi
 [ "$level" = full ] || left_out "the judging of times" "a benchmark: --full, on a quiet machine"
 # Each package proves that its own checks can fail. A fault that survives is a failure here.
 planted() {

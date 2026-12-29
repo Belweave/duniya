@@ -1,9 +1,13 @@
-// What a browser gives a game of ours and nothing else can: a canvas with its size, keys, mouse and pad, the files, the time, and a
-// plain sentence when something is missing. `bgpu.js` beside it is bgpu's own half, unchanged. Nothing here knows which game it is.
+// What a browser gives a game of ours and nothing else can: a canvas with its size, keys, mouse and pad, a loudspeaker, the files, the
+// time, and a plain sentence when something is missing. `bgpu.js` beside it is bgpu's own half, unchanged. Nothing here knows which game
+// it is. A browser runs it twice: as the page's, and once more where sound is made, for which only `registerProcessor` below is there.
 
 const KEYS = ['Escape', 'Enter', ' ', 'Tab', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Shift', 'Control', 'Alt']
 /** Where a pad of the browser's `standard` mapping has the buttons of `PadButton`, in that order. */
 const PAD = [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 9, 8]
+
+/** How the browser makes a pipeline without anybody waiting for it, by the numbers of `MAKE` in bgpu.js. */
+const MADE_BESIDE = { 7: 'createRenderPipelineAsync', 8: 'createComputePipelineAsync' }
 
 class Missing extends Error {}
 
@@ -15,33 +19,41 @@ async function missing() {
   if (!await navigator.gpu.requestAdapter().catch(() => null)) return 'This browser has WebGPU, but found no graphics chip that it may use.'
 }
 
-/** Fetches every file, saying how far it is, and gives their bytes by name. `sizes` are those of the files, not of what is sent. */
-async function fetched(sizes, say) {
-  const all = Object.values(sizes).reduce((a, b) => a + b, 0), files = new Map()
+/**
+ * Fetches the files called `names`, saying how far it is, and gives their bytes by name. `sizes` are those of the files, not of what is sent.
+ * The one called `module` is compiled while it comes, and given as `compiled`: from the server's own answer, for only then does Chrome keep
+ * the compiled program for the next visit. What is counted is a copy. `came` is told of each piece: all that is there of the file, and how much.
+ */
+async function fetched(names, sizes, say, { loaded = () => {}, module, came = () => {} } = {}) {
+  const all = names.reduce((a, n) => a + sizes[n], 0), files = new Map()
   let had = 0
-  await Promise.all(Object.entries(sizes).map(async ([name, size]) => {
+  await Promise.all(names.map(async name => {
+    const size = sizes[name]
     const answer = await fetch(name).catch(() => null)
     if (!answer?.ok) throw new Missing(`The file ${name} did not come${answer ? `: the server says ${answer.status}` : ''}. Load the page again.`)
-    const bytes = new Uint8Array(size), from = answer.body.getReader()
+    const bytes = new Uint8Array(size), from = (name === module ? answer.clone() : answer).body.getReader()
+    // A server that calls it something else than `application/wasm` is refused here; then it is compiled from the bytes.
+    const compiled = name === module && WebAssembly.compileStreaming(answer).catch(() => null)
     let at = 0
-    for (let part; !(part = await from.read()).done; at += part.value.length, had += part.value.length) {
+    for (let part; !(part = await from.read()).done; at += part.value.length) {
       if (at + part.value.length > size) throw new Missing(`The file ${name} is not the one this page was made with. Load the page again.`)
-      bytes.set(part.value, at)
-      say(`Loading: ${(had / 1e6).toFixed(1)} of ${(all / 1e6).toFixed(1)} MB`)
+      bytes.set(part.value, at); had += part.value.length; came(bytes, at + part.value.length)
+      loaded(had / all); say(`Loading: ${(had / 1e6).toFixed(1)} of ${(all / 1e6).toFixed(1)} MB`)
     }
     if (at !== size) throw new Missing(`The file ${name} came only in part. Load the page again.`)
     files.set(name, bytes)
+    if (compiled) files.compiled = await compiled ?? await WebAssembly.compile(bytes)
   }))
   return files
 }
 
 /** The one canvas, and what happens on it, kept until the program asks. Numbers and order are those of `bgpu_window/web.blood`. */
-function canvasOf(host, parent, hint) {
+function canvasOf(host, parent, begins, waits) {
   let canvas, events = [], down = new Map(), wants = false, went = [0, 0], size
   const stop = new AbortController()
   const on = (to, name, f) => to.addEventListener(name, f, { signal: stop.signal, passive: false })
   const locked = () => document.pointerLockElement === canvas
-  const tell = () => { hint(wants && !locked()) }
+  const take = () => { canvas.focus(); if (wants && !locked()) canvas.requestPointerLock()?.catch?.(() => {}) }
   const number = e => { const i = KEYS.indexOf(e.key); return i >= 0 ? i : /^[a-z0-9]$/i.test(e.key) ? 256 + e.key.toUpperCase().charCodeAt(0) : 1024 + e.keyCode }
   // Whatever is down goes up: what is let go while the page does not hear it would stay down for ever.
   const release = () => { for (const e of down.values()) events.push(e); down.clear(); went = [0, 0] }
@@ -62,7 +74,10 @@ function canvasOf(host, parent, hint) {
       // A key with Command or Control is the browser's. macOS never says that a key went up that was held with Command.
       on(canvas, 'keydown', e => { if (e.metaKey || e.ctrlKey && e.key !== 'Control' || e.key === 'Tab' && e.shiftKey) return; press(e.code, 3, number(e)); if (number(e) < 1024) e.preventDefault() })
       on(canvas, 'keyup', e => { if (e.key === 'Meta') release(); else lift(e.code) })
-      on(canvas, 'mousedown', e => { canvas.focus(); events.push(at(e)); press(e.button, 5, e.button); if (wants && !locked()) canvas.requestPointerLock()?.catch?.(() => {}) ; e.preventDefault() })
+      on(canvas, 'mousedown', e => { take(); events.push(at(e)); press(e.button, 5, e.button); e.preventDefault() })
+      // The first click or key is where it begins for the player. A button that the game's own front has is one too.
+      on(window, 'mousedown', e => { begins(); if (e.target !== canvas && e.target.closest?.('#front')) { take(); e.preventDefault() } })
+      on(window, 'keydown', e => { if (!['Meta', 'Control', 'Alt', 'Shift'].includes(e.key)) begins() })
       on(window, 'mouseup', e => lift(e.button))
       on(canvas, 'mousemove', e => { if (locked()) { went[0] += e.movementX; went[1] += e.movementY } else events.push(at(e)) })
       on(canvas, 'wheel', e => { events.push([6, -e.deltaY / (e.deltaMode ? 1 : 40), 0]); e.preventDefault() })
@@ -70,7 +85,6 @@ function canvasOf(host, parent, hint) {
       on(canvas, 'blur', release)
       on(window, 'blur', release)
       on(document, 'visibilitychange', release)
-      on(document, 'pointerlockchange', tell)
       parent.prepend(canvas)
       canvas.focus()
       const watch = new ResizeObserver(resized)
@@ -79,7 +93,7 @@ function canvasOf(host, parent, hint) {
       size = [2, Math.round(canvas.clientWidth * devicePixelRatio), Math.round(canvas.clientHeight * devicePixelRatio)]
       return 1
     },
-    bgpu_window_close: () => { stop.abort(); if (locked()) document.exitPointerLock(); hint(false); canvas.remove() },
+    bgpu_window_close: () => { stop.abort(); if (locked()) document.exitPointerLock(); canvas.remove() },
     bgpu_window_resize: () => {}, // The page says how large it is.
     bgpu_window_next: (_, to) => {
       const e = size ?? events.shift()
@@ -89,20 +103,142 @@ function canvasOf(host, parent, hint) {
       return 1
     },
     duniya_host_pointer: (_, want, to) => {
-      if (wants !== !!want) { wants = !!want; if (!wants && locked()) document.exitPointerLock(); tell() }
+      if (wants !== !!want) { wants = !!want; if (!wants && locked()) document.exitPointerLock() }
       new Float64Array(host.program.memory.buffer, to >>> 0, 2).set(went)
       went = [0, 0]
-      return locked() ? 1 : 0
+      return (locked() ? 1 : 0) | (waits() ? 2 : 0)
     },
   }
 }
 
+/** Frames over which sound glides to nothing where there is no more of it, and comes back. */
+const GLIDE = 128
+
+/** The loudspeaker's end, on the browser's own sound thread: plays what it is handed, in order. Of voices and rooms it knows nothing. */
+if (globalThis.registerProcessor) registerProcessor('duniya-out', class extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    // `parts`: left and right by turns, not played yet. `level`: 0 still to GLIDE as it is. `past`: what was played last, a ring.
+    Object.assign(this, { parts: [], at: 0, level: 0, goes: false, rests: false, ends: false, begun: false, played: 0, missed: 0, ghost: 0, past: new Float32Array(4 * GLIDE), kept: 0, told: 0 })
+    this.port.onmessage = ({ data }) => {
+      if (data instanceof Float32Array) { this.parts.push(data); return }
+      if (data === 'rest') this.rests = true
+      if (data === 'go on') this.rests = false
+      if (data === 'end') this.ends = true
+      // What was handed over before a long stop is of a time that is past.
+      if (data === 'afresh') { for (const p of this.parts) this.played += p.length / 2; this.played -= this.at; this.parts = []; this.at = 0; this.begun = false }
+      this.tell()
+    }
+  }
+  tell() { this.told = this.played; this.port.postMessage([this.played, this.missed, currentFrame, this.goes ? 1 : 0]) }
+  process(_, [[left, right]]) {
+    const was = this.goes
+    for (let i = 0; i < left.length; i++) {
+      const part = this.parts[0]
+      if (this.goes && (!part || this.rests)) { this.goes = false; this.ghost = 0 }
+      else if (!this.goes && this.level === 0 && part && !this.rests) this.goes = this.begun = true
+      const { past, kept } = this, mask = past.length - 1
+      let l = 0, r = 0
+      if (this.goes) {
+        l = past[kept & mask] = part[this.at * 2]; r = past[kept + 1 & mask] = part[this.at * 2 + 1]
+        this.kept = kept + 2; this.played++
+        if (++this.at * 2 >= part.length) { this.parts.shift(); this.at = 0 }
+        if (this.level < GLIDE) this.level++
+      } else {
+        // The wave goes on as it came, turned about its last sample: neither where it is nor where it goes has a step.
+        if (this.level > 0) {
+          const back = kept - 4 - 2 * this.ghost++, on = side => Math.max(-1, Math.min(1, 2 * past[kept - 2 + side & mask] - past[back + side & mask]))
+          l = on(0); r = on(1); this.level--
+        }
+        if (this.begun && !this.rests && !this.ends) this.missed++
+      }
+      const x = this.level / GLIDE, by = x * x * (3 - 2 * x)
+      left[i] = l * by; right[i] = r * by
+    }
+    if (was !== this.goes || this.played - this.told >= 1024) this.tell()
+    return true
+  }
+})
+
+/** The page's end: opens the loudspeaker when it is first asked for, wakes it at a click or a key, lets it rest while the page is hidden. */
+function soundOf(host) {
+  let context, node, why = '', wanted = false, given = 0, ran = 0, heard = false, tried = -Infinity, told = [0, 0, 0, 0]
+  const now = () => performance.now()
+  const lose = text => { why = text; const c = context; context = node = undefined; heard = false; c?.close?.()?.catch?.(() => {}) }
+  const open = async () => {
+    tried = now(); why = ''
+    // Chrome starts its sound service at the first context, and stops a picture for as long as half a second for it (Bones measured that).
+    // Asked for the devices first it starts beside the pictures. Nobody reads the answer.
+    await Promise.race([navigator.mediaDevices?.enumerateDevices?.().catch(() => {}), new Promise(r => setTimeout(r, 2000))])
+    try {
+      const mine = context = new AudioContext({ sampleRate: 48000 })
+      mine.addEventListener('error', () => { if (context === mine) lose('the loudspeaker was lost') })
+      await mine.audioWorklet.addModule(import.meta.url)
+      if (context !== mine) return
+      node = new AudioWorkletNode(mine, 'duniya-out', { numberOfInputs: 0, outputChannelCount: [2] })
+      node.port.onmessage = ({ data }) => { told = data }
+      node.addEventListener('processorerror', () => { if (context === mine) lose('the browser stopped its sound') })
+      node.connect(mine.destination)
+      told = [0, 0, 0, 0]; given = 0
+      // Somebody may have clicked while it opened.
+      if (navigator.userActivation?.hasBeenActive) wake()
+    } catch (e) { lose(`this browser opens no loudspeaker: ${e.message}`) }
+  }
+  const wake = () => {
+    if (!wanted || document.hidden) return
+    if (why) { if (now() - tried > 10000) open().then(wake); return }
+    if (context && context.state !== 'running') context.resume().catch(() => {})
+  }
+  for (const what of ['mousedown', 'pointerup', 'keydown']) window.addEventListener(what, wake, true)
+  document.addEventListener('visibilitychange', () => {
+    if (!node) return
+    node.port.postMessage(document.hidden ? 'rest' : 'go on')
+    if (document.hidden) setTimeout(() => { if (document.hidden) context?.suspend().catch(() => {}) }, 100)
+    else { ran = now(); if (heard) context.resume().catch(() => {}) }
+  })
+  return {
+    rest: () => node?.port.postMessage('rest'),
+    calls: {
+      duniya_host_sound_state: to => {
+        if (!wanted) { wanted = true; open() }
+        const t = now()
+        if (node && context.state === 'running') { heard = true; ran = t }
+        // It stood still for longer than a moment: a call came, or the system took it. What plays then begins from where the game is.
+        if (heard && t - ran > 500) { heard = false; node.port.postMessage('afresh') }
+        const [played, missed, frame, goes] = told, since = goes && node ? Math.max(0, Math.round(context.currentTime * context.sampleRate) - frame) : 0
+        new Float64Array(host.program.memory.buffer, to >>> 0, 5).set([t, heard ? 1 : 0, given - Math.min(given, played + since), played, missed])
+      },
+      duniya_host_sound_push: (at, n) => { if (!node) return; const part = new Float32Array(host.program.memory.buffer, at >>> 0, n >>> 0).slice(); given += n / 2; node.port.postMessage(part, [part.buffer]) },
+      duniya_host_sound_why: (at, n) => { const words = new TextEncoder().encode(why).subarray(0, n >>> 0); host.bytes(at, n).set(words); return words.length },
+      duniya_host_sound_close: () => { wanted = false; node?.port.postMessage('end'); const c = context; setTimeout(() => c?.close().catch(() => {}), 500) },
+    },
+  }
+}
+
+/** Gives what lies in a file one behind the other, [name, bytes]..., to `take`, each as soon as it is all there. */
+function partsOf(parts, take) {
+  let n = 0, from = 0
+  return (bytes, there) => { for (; n < parts.length && from + parts[n][1] <= there; from += parts[n++][1]) take(parts[n][0], bytes.slice(from, from + parts[n][1])) }
+}
+
+/** Fetches the files that nothing waits for, one after another. One that does not come after three tries is done without. */
+async function comeLater(later, sizes, take) {
+  for (const [file, parts] of Object.entries(later)) {
+    const came = partsOf(parts, take)
+    for (let n = 1; n <= 3; n++) {
+      try { await fetched([file], sizes, () => {}, { came }); break }
+      catch (e) { if (n === 3) console.error(`The game goes on without sounds of its own. ${e.message}`); else await new Promise(r => setTimeout(r, 2000 * n)) }
+    }
+  }
+}
+
 const padNow = () => navigator.getGamepads?.().filter(p => p?.connected && p.mapping === 'standard').sort((a, b) => b.timestamp - a.timestamp)[0]
-const pads = host => ({
+const pads = (host, begins) => ({
   duniya_host_pad: to => {
     const p = document.hasFocus() && padNow()
     if (!p) return 0
     const bits = PAD.reduce((all, from, i) => all | (p.buttons[from]?.pressed ? 1 << i : 0), 0)
+    if (bits) begins()
     new Float64Array(host.program.memory.buffer, to >>> 0, 7).set([p.axes[0], -p.axes[1], p.axes[2], -p.axes[3], p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0, bits])
     return 1
   },
@@ -114,37 +250,63 @@ const pads = host => ({
 })
 
 /**
- * Plays. `Host` is bgpu.js's, `module` the name of the program, `packs` its files as {name on the server: name for the program},
- * `sizes` the bytes of all of them. `words` are what a terminal would give the program. Answers what became of it.
+ * Plays. `Host` is bgpu.js's, `module` the name of the program, `packs` its files as {name on the server: name for the program}, or where
+ * several lie in one, [name, bytes] of each in their order; `later` those of the second kind that are fetched when the first picture is there; `sizes` the bytes of all. `words` are what a terminal would give the program. Answers what became of it.
  */
-export async function play({ Host, module, packs, sizes, words = '', parent = document.body }) {
-  const line = parent.querySelector('#says'), hint = parent.querySelector('#hint')
+export async function play({ Host, module, packs, later = {}, sizes, words = '', parent = document.body }) {
+  const line = parent.querySelector('#says')
+  // What the page is doing, for the style of the game's own front: `loading`, `ready` when the first picture is there, `playing` from the first
+  // click, key or button on, `over`. `--loaded` goes from 0 to 1 meanwhile.
+  const now = what => { parent.dataset.now = what }, begins = () => { if (parent.dataset.now === 'ready') now('playing') }, waits = () => ['loading', 'ready'].includes(parent.dataset.now)
   const say = (text, stays = false) => { if (line.textContent === text) return; line.textContent = text; line.hidden = !text; line.classList.toggle('stays', stays) }
   const done = { code: null, said: [], kept: new Map(), wrong: 0, why: '' }
-  const over = why => { done.why ||= why; hint.hidden = true; say(done.why, true) }
+  let sound
+  const over = why => { sound?.rest(); done.why ||= why; now('over'); say(done.why, true) }
   try {
     const lacks = await missing()
     if (lacks) throw new Missing(lacks)
-    const files = await fetched(sizes, say)
+    const files = await fetched([module, ...Object.keys(packs)], sizes, say, { module, loaded: k => parent.style.setProperty('--loaded', k.toFixed(3)) })
     say('Starting')
-    const host = new Host(), given = Object.entries(packs).map(([from, name]) => [new TextEncoder().encode(name), files.get(from)])
+    const host = new Host(), given = []
+    const give = (name, bytes) => { given.push([new TextEncoder().encode(name), bytes]) }
+    for (const [from, name] of Object.entries(packs)) if (typeof name === 'string') give(name, files.get(from)); else partsOf(name, give)(files.get(from), sizes[from])
     given.push([new TextEncoder().encode('words'), new TextEncoder().encode(words)])
     // bgpu.js wraps what waits; the device is wanted bare, to be wrapped with a watch on it.
     const device = host.imports(f => f).bgpu_web_device, theirs = host.imports()
-    let lost, rest = '', frame = 0
+    const making = new Set()
+    let lost, rest = '', frame = 0, shown = false
+    const first = () => {
+      shown = true; say(''); now('ready')
+      comeLater(later, sizes, give)
+    }
+    sound = soundOf(host)
     const wrong = text => { done.wrong++; console.error(text) }
     const watched = device => {
       device.addEventListener('uncapturederror', e => wrong(e.error.message))
       device.lost.then(({ reason, message }) => { if (reason !== 'destroyed') { lost = true; over(`The graphics chip was taken away from this page${message ? ` (${message})` : ''}. Load the page again.`) } })
     }
     const env = {
-      ...theirs, ...canvasOf(host, parent, yes => { hint.hidden = !yes }), ...pads(host),
+      ...theirs, ...canvasOf(host, parent, begins, waits), ...pads(host, begins), ...sound.calls,
       // bgpu.js keeps an error of the chip to itself and does not hear that the chip is gone.
       bgpu_web_device: new WebAssembly.Suspending(async (...a) => { const id = await device(...a); if (id) watched(host.things[id]); return id }),
       // A frame that was shown is never let go of by bgpu 0.1.3: the next one's coming lets go of it, or the page grows with every picture.
-      bgpu_web_frame: surface => { if (frame) theirs.bgpu_web_drop(frame); return frame = theirs.bgpu_web_frame(surface) },
+      // It waits for what is still being made first: after a wait the canvas's picture would be gone.
+      bgpu_web_frame: new WebAssembly.Suspending(surface => {
+        const take = () => { if (frame) theirs.bgpu_web_drop(frame); return frame = theirs.bgpu_web_frame(surface) }
+        return making.size ? Promise.all(making).then(take) : take()
+      }),
+      // Pipelines are made side by side and not one after another. The number is there at once, and whatever is recorded waits for them.
+      bgpu_web_make: (device, kind, at, n) => {
+        const how = MADE_BESIDE[kind]
+        if (!how) return theirs.bgpu_web_make(device, kind, at, n)
+        const id = host.keep({}), mine = host.things[id]
+        const made = host.things[device][how](host.json(at, n)).then(x => { if (host.things[id] === mine) host.things[id] = x }, e => wrong(e.message)).then(() => { making.delete(made) })
+        making.add(made)
+        return id
+      },
+      bgpu_web_record: new WebAssembly.Suspending((...a) => (making.size ? Promise.all(making).then(() => theirs.bgpu_web_record(...a)) : theirs.bgpu_web_record(...a))),
       bgpu_web_drop: id => { if (id === frame) frame = 0; theirs.bgpu_web_drop(id) },
-      bgpu_web_next_frame: new WebAssembly.Suspending(() => new Promise(r => requestAnimationFrame(() => { if (lost) return; say(''); r() }))),
+      bgpu_web_next_frame: new WebAssembly.Suspending(() => new Promise(r => requestAnimationFrame(() => { if (lost) return; if (!shown) first(); r() }))),
       duniya_page_now: () => performance.now(),
       duniya_page_say: (at, n, bad) => {
         const lines = (rest + host.text(at, n)).split('\n')
@@ -159,8 +321,8 @@ export async function play({ Host, module, packs, sizes, words = '', parent = do
       duniya_page_file: (i, at, n) => { host.bytes(at, n).set(given[i][1]); given[i][1] = null },
       duniya_page_keep: (name, n, at, m) => { done.kept.set(host.text(name, n), host.bytes(at, m).slice()) },
     }
-    const { instance } = await WebAssembly.instantiate(files.get(module), { env })
-    files.clear()
+    const instance = await WebAssembly.instantiate(files.compiled, { env })
+    files.clear(); files.compiled = null
     host.program = instance.exports
     instance.exports.__wasm_call_ctors?.()
     done.code = await WebAssembly.promising(instance.exports.duniya_start)()

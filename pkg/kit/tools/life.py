@@ -365,9 +365,11 @@ def held(g, code):
         text = re.sub(r"^fn view\(.*?(\}\n(?=\n|\Z))", lambda _: code[12] if hand else code[12].replace("held: .Some(kit.Held { by: .Shoulder, sway: kit.Sway { steps: 0.8 } })", "held: .None"), was, count=1, flags=re.M | re.S)
         text = text.replace('kit.key("Enter", .Back)\n', 'kit.key("Enter", .Back)\n' + code[14]); text = re.sub(r"(\nfn moves\(.*?\n)\}\n", lambda m: m.group(1) + code[15] + "}\n", text, count=1, flags=re.S)
         feel.write_text(text); g.do("load --replace")
-        s = g.do("step 90 --walk forward"); a = g.do("look")["hash"]; again = g.do("look")["hash"]
-        g.do("rewind --to 60"); g.do("step 30"); back = g.do("look")["hash"]
-        ends.append((s["hash"], s["player"]["at"], a)); g.hold("the same tick has the same picture, also after going back", a == again == back, (a, again, back))
+        def eye(): at = g.do("look")["report"]["camera"]["again"]; return at, g.do(f"look --plain --view {at}")["hash"]
+        s = g.do("step 90 --walk forward"); a = g.do("look")["hash"]; again = g.do("look")["hash"]; was_seen = eye()
+        g.do("rewind --to 60"); g.do("step 30"); back = eye()
+        # Not the lit picture after going back: the figure begins its step anew there.
+        ends.append((s["hash"], s["player"]["at"], a)); g.hold("the same tick has the same picture, and after going back the same camera before the same things", a == again and was_seen == back, (a, again, was_seen, back))
     g.hold("a hand on the camera is seen, and the world knows nothing of it", ends[0][:2] == ends[1][:2] and ends[0][2] != ends[1][2], ends)
     feel.write_text(was); (g.at / "game/src/game.blood").write_text(state)
 

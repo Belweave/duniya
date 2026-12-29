@@ -1,0 +1,133 @@
+/// Sound out of a page. A browser has no thread of ours that could feed a loudspeaker and no ring that both may touch: the game's own frame mixes what is wanted
+/// (`feed`, once a frame and before anything that waits) and hands it over, and `pkg/page/web/page.js` plays it. That side knows of samples and of nothing else.
+///
+///     provide { host.OnPage, host.PageSound.Browser, host.Speakers.Page } {
+///         ..the game's loop, and in each frame once its ticks are made:   host.feed(mixer)
+///     }
+///
+/// A browser lets no sound begin before the first click or key. Until then the time passes in the mixer and what it makes is dropped: a loop is where it would
+/// have been, and what began meanwhile does not begin all at once at the click.
+namespace host
+
+/// How the page's side stands.
+@derive(Copy, Eq, Show) pub struct PageHears {
+    /// The page's clock, in milliseconds.
+    pub now: f64 = 0.0
+    /// What is handed over now will be heard.
+    pub hears: bool = false
+    /// Frames handed over and not played yet.
+    pub queued: u64 = 0
+    pub played: u64 = 0
+    /// Frames for which there was nothing to play, though the game went on.
+    pub missed: u64 = 0
+}
+
+/// The page's side.
+pub service PageSound {
+    fn state() -> PageHears;
+    /// Left and right by turns, at 48 kHz: all that was mixed in a frame, at once.
+    fn push(samples: [f32]);
+    /// Why nothing is heard, or nothing.
+    fn why() -> str;
+    /// What was handed over is played, and then no more.
+    fn close();
+}
+
+pub shareable extern service OnPage {
+    /// Puts five numbers: the clock, whether it is heard, and the frames queued, played and missed. The first call opens the loudspeaker.
+    @target(os: "wasm") fn state(mut into: [f64]) = "duniya_host_sound_state"
+    @target(os: "wasm") fn push(samples: [f32]) = "duniya_host_sound_push"
+    /// Puts as much of the words as there is room for, and says how many bytes those are.
+    @target(os: "wasm") fn why(mut into: [u8]) -> u32 = "duniya_host_sound_why"
+    @target(os: "wasm") fn close() = "duniya_host_sound_close"
+}
+pub layer PageSound.Browser: PageSound needs { OnPage } {
+    fn state() -> PageHears {
+        let x: [f64; 5] = [0.0; 5]
+        if std.os.target() is .Wasm { OnPage.state(mut x) }
+        PageHears { now: x[0], hears: x[1] > 0.0, queued: x[2].to_u64(), played: x[3].to_u64(), missed: x[4].to_u64() }
+    }
+    fn push(samples: [f32]) { if std.os.target() is .Wasm { OnPage.push(samples) } }
+    fn why() -> str {
+        let words: [u8; 300] = [0; 300]
+        let n: u64 = 0
+        if std.os.target() is .Wasm { n = OnPage.why(mut words).to_u64() }
+        std.text.from_utf8_lossy(words[0..std.num.min(n, 300)])
+    }
+    fn close() { if std.os.target() is .Wasm { OnPage.close() } }
+}
+
+/// Frames in a millisecond.
+const MS: u64 = 48
+/// How much is kept ready: to begin with, how much more after each stretch that was missed, the most, and how much less after each `QUIET` milliseconds in which
+/// nothing was. A frame at 60 a second is 17 ms, so with 60 a frame may be two late and nobody hears it. A choice; only a game that is played can judge it.
+const PAGE_AHEAD: u64 = 60 * MS
+const MORE: u64 = 25 * MS
+const MOST: u64 = 160 * MS
+const LESS: u64 = 10 * MS
+const QUIET: f64 = 20000.0
+/// One stretch may be told in two parts: that is still one.
+const ONE_MISS: f64 = 500.0
+/// While nothing is heard: after a longer stop than this, in milliseconds, the time is not caught up with, as the game does not either.
+const LONGEST: f64 = 100.0
+
+/// How much is wanted, from one frame to the next.
+struct Pace { ahead: u64 = PAGE_AHEAD, missed: u64 = 0, grew: f64 = 0.0, quiet: f64 = 0.0, last: Option<f64> = .None, owed: f64 = 0.0 }
+
+/// Frames to mix now, in whole parts.
+fn Pace.wants(mut p: Pace, s: PageHears) -> u64 {
+    let passed = std.f64.clamp(s.now - (p.last ?? s.now), 0.0, LONGEST)
+    p.last = .Some(s.now)
+    if !s.hears {
+        p.owed += passed * MS.to_f64()
+        let due = p.owed.to_u64() / PART * PART
+        p.owed -= due.to_f64()
+        p.missed = s.missed
+        p.quiet = s.now
+        return due
+    }
+    p.owed = 0.0
+    if s.missed > p.missed {
+        if s.now - p.grew >= ONE_MISS { p.ahead = std.num.min(p.ahead + MORE, MOST); p.grew = s.now }
+        p.missed = s.missed
+        p.quiet = s.now
+    } else if s.now - p.quiet >= QUIET {
+        p.ahead = std.num.max(p.ahead - LESS, PAGE_AHEAD)
+        p.quiet = s.now
+    }
+    (p.ahead - std.num.min(s.queued, p.ahead) + PART - 1) / PART * PART
+}
+
+struct PageOut { pace: Pace = Pace {}, hears: bool = false, due: u64 = 0, mixed: Vec<f32> = [] }
+
+fn page_out() -> PageOut { PageOut { mixed: Vec.with_capacity<f32>(MOST * 2 + PART * 2) } }
+fn close_page(_out: std.sync.Shared<std.sync.Mutex<PageOut>>) needs { PageSound } { PageSound.close() }
+
+/// The page's loudspeaker. What a frame mixes goes over in one piece.
+pub layer Speakers.Page: Speakers needs { PageSound } {
+    let out: std.sync.Shared<std.sync.Mutex<PageOut>> = std.sync.Shared.new_mutex<PageOut>(page_out())
+    defer close_page(out)
+    fn wants() -> u64 {
+        let s = PageSound.state()
+        std.sync.Shared.with_mutex(out) { mut o =>
+            o.hears = s.hears
+            o.mixed.clear()
+            o.due = o.pace.wants(s) * 2
+            o.due / 2
+        }
+    }
+    fn play(samples: [f32]) {
+        std.sync.Shared.with_mutex(out) { mut o =>
+            if !o.hears { return }
+            for x in samples { o.mixed.push(x) }
+            if o.mixed.len() < o.due { return }
+            PageSound.push(o.mixed)
+            o.mixed.clear()
+        }
+    }
+    fn state() -> SoundState {
+        let s = PageSound.state()
+        SoundState { played: s.played + s.queued, waiting: s.queued, missed: s.missed, ahead: std.sync.Shared.with_mutex(out) { mut o => o.pace.ahead } }
+    }
+    fn silent() -> Option<str> { let why = PageSound.why(); if why.is_empty() { .None } else { .Some(why) } }
+}

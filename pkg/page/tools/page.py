@@ -6,16 +6,22 @@
   page.py --check DIR/page                    holds a folder against the rules below again
   page.py --clean                             removes the scratch folder and its build stores
 
+What stands before the first picture is the game's, and nothing if it brings nothing: `"front": "page/front.html"` in `page` is a piece of HTML of its own with its `<style>`.
+README.md says what it can use. Words that a player needs before the first click are the game's own marks (`kit.Frame.waits`).
+
+The sounds that the game's level names go with it, packed to a fifth (`pkg/sound`, QOA), and are fetched when the first picture is there; one that the level wants
+`first` is there before. `"whole": ["sounds/rain.wav"]` in `page` sends that one as it is. A WAV that the level does not name stays at home.
+
 APP.json is the one `pkg/ship/tools/ship.py` makes an app of, with a `page` in it: the `folder` of the page's own package beside the
-program, its `entry`, and the `hint` a player sees until the mouse is held. One with no package.blood beside it brings no program: the engine's own
-is taken (`pkg/stage/app`, and `page` in it), and `page` need say no more than its own `hint`, or nothing. The scratch workspace is ship's too, with that package
+program and its `entry`. One with no package.blood beside it brings no program: the engine's own
+is taken (`pkg/stage/app`, and `page` in it), and `page` need say nothing. The scratch workspace is ship's too, with that package
 and `pkg/page` in it: what is not there cannot be linked. `"half": null` says that a program of its own has no game in it: a scene to look at.
 
 The folder: index.html; bgpu's JavaScript as it is and ours; the program; each pack; notices.txt. Every name but the first and the last has
 the file's own hash in it, so a server may let a browser keep them for ever and none can be of another build than the rest.
 The rules are in `faults`. Nothing is sent anywhere.
 Exit: 0 made and every rule held; 1 a rule did not hold, and no folder is left; 2 a wrong word or a part that is missing."""
-import base64, fcntl, gzip, hashlib, json, os, re, shutil, sys, tempfile, time
+import base64, fcntl, gzip, hashlib, html as text_of, json, os, re, shutil, struct, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -27,8 +33,6 @@ from ship import Refused
 # Its own, so that a page and an app can be made at once.
 ship.SCRATCH = SCRATCH = Path(tempfile.gettempdir()).resolve() / ("duniya-page-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:10])
 WEB, BGPU = ROOT / "pkg/page/web", ROOT / "vendor/bgpu/pkg/bgpu-hal/web/bgpu.js"
-# What a player sees until the mouse is held, if the app.json says nothing else.
-HINT = "W A S D to walk, Shift to run, Space to jump, E to do what the words say. Click to look around with the mouse; Escape lets it go again."
 # `--lto full`: with the thin one the linker refuses the door of the game half (`duniya_image`), whose address is taken in another part of the
 # program than the one that defines it. `--opt s`: see README.md for what the others weigh and how fast they are.
 WASM = ["--release", "--lto", "full", "--opt", "s", "--target", "wasm32-unknown-unknown", "--emit", "cdylib"]
@@ -38,7 +42,7 @@ def read(manifest):
     manifest = Path(manifest).resolve()
     app = ship.app_of(manifest)
     if app["program"] == app["folder"]: app.setdefault("page", None)
-    else: app["page"] = {"folder": str(ROOT / "pkg/stage/app/page"), "entry": "stage_page.start", "hint": HINT, **app.get("page", {})}
+    else: app["page"] = {"folder": str(ROOT / "pkg/stage/app/page"), "entry": "stage_page.start", **app.get("page", {})}
     if not app["page"]: raise Refused(f"{manifest} says nothing of a `page`")
     for p in app["packs"]:
         if not (app["folder"] / p["file"]).is_file(): raise Refused(f"the pack {p['file']} is not there: {p.get('made_by', 'nobody says what')} makes it")
@@ -59,9 +63,52 @@ def workspace(app, half):
     return ws, {**used, **more}, the_id
 
 
-def build(ws, entry, to, *how):
+def without_page(ws):
+    """The workspace once more, without the page's own package, to build the program itself in: Blood (0.0.26) takes what another package uses for no program."""
+    alone = SCRATCH / "alone"
+    shutil.rmtree(alone, ignore_errors=True); shutil.copytree(ws, alone, ignore=lambda at, names: ["page"] if Path(at) == ws else [])
+    f = alone / "workspace.blood"; f.write_text(f.read_text().replace('        "page",\n', ""))
+    return alone
+
+
+def sounds_of(app, program):
+    """Takes out of the packs every sound that the level does not name, and puts the others as they are sent: packed, and whether they are to come first."""
+    r = ship.run(program, "models")
+    if r.returncode: raise Refused(f"the program does not say which sounds its level has: {r.stderr.strip() or r.stdout.strip()}")
+    said = lambda kind: [l[len(kind) + 1:] for l in r.stdout.splitlines() if l.startswith(kind + " ")]
+    named, first, whole = dict.fromkeys(said("sound")), said("first"), app["page"].get("whole", [])
+    if (left := [w for w in whole if w not in named]): raise Refused(f"`whole` in the app.json names {left[0]}, and the level has no such sound")
+    have = {p["file"]: p for p in app["packs"] if p["file"].endswith(".wav")}
+    app["packs"] = [p for p in app["packs"] if p["file"] not in have]
+    for name in named:
+        if not (app["folder"] / name).is_file(): raise Refused(f"the level names the sound {name}, and it is not in {app['folder']}")
+        app["packs"].append({"credits": ["sounds/CREDITS.txt"], **have.get(name, {}), "file": name, "sound": True, "later": name not in first})
+    todo = [n for n in named if n not in whole]
+    if todo:
+        tool, to = SCRATCH / "sound-tool", SCRATCH / "packed"
+        build(ROOT, "host.sound_tool.main", tool, "--release")
+        shutil.rmtree(to, ignore_errors=True); to.mkdir()
+        r = ship.run(tool, "pack", *[x for i, n in enumerate(todo) for x in (app["folder"] / n, to / f"{i}.qoa")])
+        if r.returncode: raise Refused(f"the sounds were not packed:\n{r.stdout}{r.stderr}")
+        for i, n in enumerate(todo): next(p for p in app["packs"] if p["file"] == n)["packed"] = to / f"{i}.qoa"
+        print(r.stdout.replace(str(app["folder"]) + "/", ""), end="")
+
+
+# Every word by which a game asks to be heard: its own sounds, a noise it plays, feet, what groans, a lamp that hums. `kit` starts none by itself.
+HEARD = re.compile(r"(?i)sound|plays|\bcues?\b|\bCue\b|groan|\bhum\b|(?<!let )\bsteps\s*[:=]")
+
+
+def can_be_heard(half): return any(HEARD.search(ship.bare(f.read_text())) for f in Path(half).glob("**/*.blood") if not f.name.endswith("_tests.blood"))
+
+
+def tried(ws, entry, to, *how):
+    """Builds, and answers what went wrong: nothing, or one thing."""
     b = ship.run("blood", "build", *how, entry, "-o", to, cwd=ws)
-    if b.returncode: raise Refused(f"it was not built:\n{b.stdout}{b.stderr}")
+    return [f"it was not built:\n{b.stdout}{b.stderr}"] if b.returncode else []
+
+
+def build(ws, entry, to, *how):
+    for why in tried(ws, entry, to, *how): raise Refused(why)
 
 
 # ---- the rules ----------------------------------------------------------------------------
@@ -102,7 +149,44 @@ def policy(html):
     """What the browser is told to refuse: every address but this page's own server's, and every script but these."""
     script = re.search(r'<script type="module">(.*?)</script>', html, re.S).group(1)
     seal = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
-    return f"default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-{seal}'; connect-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    return f"default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-{seal}'; connect-src 'self'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
+
+
+RULES = "files names sizes sounds front paths root elsewhere making credits policy asks"
+
+
+# What a front may not be: a program, or something that is fetched. The browser would refuse both, and nobody would be told.
+NO_FRONT = re.compile(r"""<\s*(script|iframe|object|embed|link|meta|base|form)\b|\son\w+\s*=|javascript:|(?:src|srcset|href)\s*=\s*["']?(?!data:|\#|["'\s])|url\(\s*["']?(?!data:)|@import""", re.I)
+
+
+def front_of(app):
+    """What stands before the first picture: the game's own piece of HTML, or nothing."""
+    if "hint" in app["page"]: raise Refused("the app.json has a `hint` for the page. Those words are the game's own now, like all others: in words.blood, `if f.waits { .. }` (WORDS.md)")
+    front = app["page"].get("front")
+    if not front: return ""
+    if not (app["folder"] / front).is_file(): raise Refused(f"the front of the page, {front}, is not in {app['folder']}")
+    text = (app["folder"] / front).read_text()
+    if (bad := NO_FRONT.search(text)): raise Refused(f"the front of the page, {front}, has {bad.group(0).strip()!r} in it: it is HTML and style, no program, and what it shows is inside it (`data:`)")
+    return text
+
+
+def cut_short(data):
+    """Why a sound of a page is not whole, or nothing. The program reads it by the same rule; here it is told before anybody visits."""
+    if data[:4] == b"RIFF":
+        at = 12
+        while at + 8 <= len(data):
+            n = struct.unpack("<I", data[at + 4:at + 8])[0]
+            if data[at:at + 4] == b"data": return None if n >= 0xFFFFFF00 or at + 8 + n <= len(data) else f"it says {n} bytes of sound and has {len(data) - at - 8}"
+            at += 8 + n + (n & 1)
+        return "it has no sound in it"
+    if data[:4] != b"qoaf" or len(data) < 16: return "it is no sound file"
+    want, had, at = struct.unpack(">I", data[4:8])[0], 0, 8
+    while had < want:
+        if at + 8 > len(data): return f"it has {had} of {want} samples"
+        n, size = struct.unpack(">HH", data[at + 4:at + 8])
+        if not n or size < 16 or at + size > len(data): return f"it has {had} of {want} samples"
+        had += n; at += size
+    return None
 
 
 def faults(folder):
@@ -112,7 +196,8 @@ def faults(folder):
         html = (folder / "index.html").read_text()
         what = json.loads(re.search(r"^play\(\{ Host, \.\.\.(\{.*\}) \}\)$", html, re.M).group(1))
         ours = re.findall(r"^import \{ \w+ \} from '\./([^']+)'$", html, re.M)
-        named = {what["module"], *what["packs"]}
+        packs = {**what["packs"], **what.get("later", {})}
+        named, brought = {what["module"], *packs}, {n for v in packs.values() for n in ([v] if isinstance(v, str) else [n for n, _ in v])}
     except (OSError, AttributeError, KeyError, ValueError) as e: return [f"index: index.html could not be read: {e!r}"]
     there = {}
     for f in sorted(folder.rglob("*")):
@@ -124,6 +209,12 @@ def faults(folder):
     for name, data in there.items():
         if name in ours or name in named:
             if hashlib.sha256(data).hexdigest()[:12] not in name.split("."): bad.append(f"names: {name} does not have its own hash in its name")
+        if name in packs and not isinstance(packs[name], str):
+            at = 0
+            for n, size in packs[name]:
+                if (why := cut_short(data[at:at + size])): bad.append(f"sounds: {n} is cut short: {why}")
+                at += size
+            if at != len(data): bad.append(f"sounds: {name} has {len(data)} bytes, and what lies in it {at}")
         if name in named and what["sizes"].get(name) != len(data): bad.append(f"sizes: {name} has {len(data)} bytes and the page waits for {what['sizes'].get(name)}")
         for w in {b"/Users/", b"/home/", b"/.blood", b"/private/", b"/Volumes/", os.fsencode(ROOT), os.fsencode(Path.home())}:
             at = data.find(w)
@@ -137,6 +228,9 @@ def faults(folder):
             for m in re.findall(rb"""(?:src=|href=|from |import |import\(|fetch\(|url\()\s*["'`]?(/[\w.-][^"'`\s)]*)""", data): bad.append(f"root: {name} asks for {m[:90].decode(errors='replace')!r}, from the server's root and not from beside itself")
         for w, making in ship.MAKING.items():
             if w in data: bad.append(f"making: {name} has {making} in it ({w.decode()!r})")
+    for s in what.get("sounds", []):
+        if s not in brought: bad.append(f"sounds: the level names {s}, and the page does not bring it")
+    if len(re.findall(r"<script\b", html, re.I)) != 1: bad.append("front: there is a second program in index.html")
     if policy(html) not in html: bad.append("policy: index.html does not forbid the browser every server but its own")
     if what["module"] not in there or not set(ours) <= set(there): return bad
     bad += ship.uncredited(there[what["module"]], there.get("notices.txt", b"").decode())
@@ -162,27 +256,27 @@ def lay(app, program, notices, new):
     parts = {}
     def put(what, name, data): name = named(name, data); (new / name).write_bytes(data); parts[what] = name; return name
     module = put("program", app["identifier"].split(".")[-1] + ".wasm", program)
-    packs = {put(f"pack {ship.in_bundle(p)}", Path(p["file"]).name, (app["folder"] / p["file"]).read_bytes()): ship.in_bundle(p) for p in app["packs"]}
-    what = {"module": module, "packs": packs, "sizes": {n: (new / n).stat().st_size for n in (module, *packs)}}
-    fill = {"title": app["name"], "hint": app["page"]["hint"], "notices": "notices.txt", "bgpu": put("bgpu's JavaScript", "bgpu.js", BGPU.read_bytes()), "page": put("our JavaScript", "page.js", (WEB / "page.js").read_bytes()), "what": json.dumps(what)}
-    html = re.sub(r"\{(title|hint|notices|bgpu|page|what)\}", lambda m: fill[m.group(1)], (WEB / "index.html").read_text())
+    packs, later = {}, {}
+    for p in app["packs"]:
+        if not p.get("sound"): packs[put(f"pack {ship.in_bundle(p)}", Path(p["file"]).name, (app["folder"] / p["file"]).read_bytes())] = ship.in_bundle(p)
+    # All sounds lie in one file, one behind the other, and those that are to come first in another: one question to the server and not forty-eight, and no sound lies on
+    # the server by itself for others to take, which some terms forbid.
+    for into, when in ((packs, "before the first picture"), (later, "after it")):
+        of = [(ship.in_bundle(p), (p.get("packed") or app["folder"] / p["file"]).read_bytes()) for p in app["packs"] if p.get("sound") and bool(p["later"]) == (into is later)]
+        if of: into[put(f"sounds, {when}: {' '.join(n for n, _ in of)}", "sounds.pack", b"".join(b for _, b in of))] = [[n, len(b)] for n, b in of]
+    what = {"module": module, "packs": packs, "sizes": {n: (new / n).stat().st_size for n in (module, *packs, *later)}}
+    if later: what["later"] = later
+    if (sounds := [ship.in_bundle(p) for p in app["packs"] if p.get("sound")]): what["sounds"] = sounds
+    fill = {"title": text_of.escape(app["name"]), "front": front_of(app), "notices": "notices.txt", "bgpu": put("bgpu's JavaScript", "bgpu.js", BGPU.read_bytes()), "page": put("our JavaScript", "page.js", (WEB / "page.js").read_bytes()), "what": json.dumps(what)}
+    html = re.sub(r"\{(title|front|notices|bgpu|page|what)\}", lambda m: fill[m.group(1)], (WEB / "index.html").read_text())
     (new / "index.html").write_text(html.replace("{policy}", policy(html)))
     (new / "notices.txt").write_text(notices)
     return {**parts, "index.html": "index.html", "notices.txt": "notices.txt"}
 
 
-def for_this_machine(ws, entry, out, *how):
-    """Builds the game's own program, which the page's package uses. Blood (0.0.26) takes what another package uses for no program: that package
-    is out of the workspace meanwhile."""
-    f, aside = ws / "workspace.blood", ws.parent / "page-aside"
-    was = f.read_text(); shutil.rmtree(aside, ignore_errors=True); (ws / "page").rename(aside)
-    try: f.write_text(was.replace('        "page",\n', "")); build(ws, entry, out, *how)
-    finally: aside.rename(ws / "page"); f.write_text(was)
-
-
 def names_a_file(source):
-    """Whether a game's source names a file that the page has to carry: a model, a picture, a sky, or a face for its words."""
-    return bool(re.search(r"kit\.model\(|\.(glb|png|hdr|ttf|otf)\b", source))
+    """Whether a game's source names a file that the page has to carry: a model, a picture, a sky, a sound, or a face for its words."""
+    return bool(re.search(r"kit\.(model|sound)\(|\.(glb|png|hdr|ttf|otf)\b", source))
 
 
 def make(manifest, out, half=None):
@@ -194,15 +288,20 @@ def make(manifest, out, half=None):
     app = read(manifest)
     half = Path(half).resolve() if half else app["half"] and (app["folder"] / app["half"]).resolve()
     ws, used, the_id = workspace(app, half)
+    said = ws / "page/src/heard.blood"
+    if half and said.is_file() and not can_be_heard(half): said.write_text(said.read_text().replace("CAN_BE: bool = true", "CAN_BE: bool = false"))
+    pages = threading.Thread(target=lambda: failed.extend(tried(ws, app["page"]["entry"], SCRATCH / "page.wasm", *WASM)))
+    failed = []; pages.start()
     # A level says which files it has only when it runs: the same program is made for this machine and asked. Only a game that names one waits for that.
-    if app["program"] != app["folder"] and any(names_a_file(f.read_text()) for f in half.glob("*.blood")):
-        for_this_machine(ws, app["entry"], SCRATCH / "asked")
+    asks = app["program"] != app["folder"] and any(names_a_file(f.read_text()) for f in half.glob("*.blood"))
+    if asks: failed.extend(tried(without_page(ws), app["entry"], SCRATCH / "asked"))
+    pages.join()
+    if failed: raise Refused(failed[0])
+    if asks:
         ship.models_of_level(app, SCRATCH / "asked")
-    # A page has no sound yet, and a visitor would wait for these. When it has one, this goes, and so does the line for it in `stage.sounds_of`.
-    silent = [p for p in app["packs"] if p["file"].endswith(".wav")]
-    app["packs"] = [p for p in app["packs"] if p not in silent]
+        sounds_of(app, SCRATCH / "asked")
+    elif app["program"] != app["folder"]: app["packs"] = [p for p in app["packs"] if not p["file"].endswith(".wav")]
     notices = ship.notices(app, used)
-    build(ws, app["page"]["entry"], SCRATCH / "page.wasm", *WASM)
     new, final = Path(out) / ".making-page", Path(out) / "page"
     parts = lay(app, (SCRATCH / "page.wasm").read_bytes(), notices, new)
     bad = faults(new)
@@ -219,8 +318,7 @@ def make(manifest, out, half=None):
     for w, data in {**raw, "all": None}.items():
         a, b = (len(data), len(gzip.compress(data, 9))) if data is not None else (sum(map(len, raw.values())), sum(len(gzip.compress(d, 9)) for d in raw.values()))
         print(f"  {a:>10,} bytes  {b:>10,} gzipped  {w}")
-    if silent: print(f"  left out, for a page has no sound yet: {len(silent)} sounds of {sum((app['folder'] / p['file']).stat().st_size for p in silent):,} bytes")
-    print(f"  packages: {' '.join(used)}\n  held: files names sizes paths root elsewhere making credits policy asks; seconds={time.time() - began:.0f}")
+    print(f"  packages: {' '.join(used)}\n  held: {RULES}; seconds={time.time() - began:.0f}")
     return 0
 
 
@@ -230,7 +328,7 @@ def twin(manifest):
     app, ws = read(manifest), SCRATCH / "workspace"
     at = SCRATCH / "twin.app/Contents"
     shutil.rmtree(SCRATCH / "twin.app", ignore_errors=True); (at / "MacOS").mkdir(parents=True); (at / "Resources").mkdir()
-    for_this_machine(ws, app["entry"], at / "MacOS/twin", "--release")
+    build(without_page(ws), app["entry"], at / "MacOS/twin", "--release")
     for p in app["packs"]: shutil.copyfile(app["folder"] / p["file"], at / "Resources" / Path(p["file"]).name)
     print(f"twin {at / 'MacOS/twin'}")
     return 0
@@ -243,7 +341,7 @@ def main(a):
         if len(a) == 2 and a[0] == "--check":
             bad = faults(a[1])
             for b in bad: print(f"NOT HELD {b}")
-            if not bad: print("held: files names sizes paths root elsewhere making credits policy asks")
+            if not bad: print(f"held: {RULES}")
             return 1 if bad else 0
         out, half = ROOT / "out", None
         while len(a) > 2 and a[-2] in ("--out", "--half"):

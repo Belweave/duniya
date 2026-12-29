@@ -43,7 +43,13 @@ RISES = "a rising tone draws a rising line"
 BUDGET = "heap_budget_exceeded"
 
 # (what the fault is, file, text to find, text to put, the test that must catch it, why it fails)
+QOA = "qoa keeps a sound close at a fifth of the size, and one hash on every kind of machine"
+LOOPED = "a loop keeps its ends, and what is silent stays zeros"
+SHORT = "a packed sound that is cut short anywhere is refused in words, and none asks for more memory than its bytes can fill"
 PLANTS = [
+    ("a packed sound is guessed a hair otherwise", "qoa.blood", "let d = residual >> 4", "let d = residual >> 5", QOA, "hashes"),
+    ("how a sound loops is lost in the packing", "qoa.blood", 'b.push_str("LOOP")', 'b.push_str("loop")', LOOPED, "q.loop_start == 11"),
+    ("a packed sound that ends early is a shorter one", "qoa.blood", 'if more == 0 { return .Err(', 'if more == 0 { u.whole = true; break }\n        if more == 0 { return .Err(', SHORT, ""),
     ("a sound starts with its block, not on its sample", "mix.blood",
      "let lead = if s.start > m.now { s.start - m.now } else { 0 }", "let lead = 0 * s.start", EXACT, "(o.l[1000 + LOOKAHEAD + i] - v[i]).abs()"),
     ("every call begins a new block and drops what was left of the last", "mix.blood",
@@ -103,10 +109,18 @@ THREADS = "two threads at once: every frame arrives, whole and in its place"
 KEPT = "what a test plays into keeps the mixer's own samples, to the bit"
 SCENE = "the scene: a shut wall takes at least 8 dB from every step behind it, and nothing in it is a fault"
 SAYS = "listen says what it used, what it found and that nobody listened, and refuses what is no sound"
+CLICK = "before the first click the time passes and nothing is handed over, and after it the sound is where it would have been"
+AHEAD = "what is kept ready grows after a stretch that was missed, never over the most, and comes down again when it is quiet"
+AWAY = "a frame that was away for long mixes no more than a tenth of a second for nobody, and hands over no more than is kept ready"
 WANTS = "the device wants no more than what makes up the frames kept ready"
 
 # The way to the device, in pkg/host. None of these opens it.
 DEVICE = [
+    ("on a page what is mixed before the click is handed over", "sound_page.blood", "            if !o.hears { return }\n", "", CLICK, "were handed over before the click"),
+    ("on a page the time stands still before the click", "sound_page.blood", "p.owed += passed * MS.to_f64()", "p.owed += 0.0 * passed", CLICK, "frames passed in the mixer"),
+    ("on a page the delay only ever grows", "sound_page.blood", "p.ahead = std.num.max(p.ahead - LESS, PAGE_AHEAD)", "p.ahead = std.num.max(p.ahead, PAGE_AHEAD)", AHEAD, "after twenty quiet seconds"),
+    ("on a page one miss told twice counts twice", "sound_page.blood", "if s.now - p.grew >= ONE_MISS {", "if true {", AHEAD, "after one miss"),
+    ("on a page a long stop is caught up with", "sound_page.blood", "0.0, LONGEST)", "0.0, 90000.0)", AWAY, "== 4736"),
     ("what goes round the ring's end is lost", "sound_ring.blood", "        if n > first { let _ = RingMemory.put(", "        if n > ROOM { let _ = RingMemory.put(", ORDER, "h.sample(i * 2) == (got + i).to_f32()"),
     ("a full ring is written over", "sound_ring.blood", "std.num.min(samples.len() / 2, ROOM - r.waiting())", "std.num.min(samples.len() / 2, ROOM)", FULL, "== 100"),
     ("what is missing is what lay in the buffer before", "sound_ring.blood", "        let _ = RingMemory.wipe(to + n * FRAME, 0, (frames - n) * FRAME)\n", "", DRY, "h.sample(i) == 0.0"),

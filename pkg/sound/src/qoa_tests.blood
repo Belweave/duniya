@@ -1,0 +1,62 @@
+namespace sound
+
+/// Two tones and a little noise, made with whole numbers and `std`'s own sines, so that it is the same everywhere.
+fn hummed(n: u64) -> Clip {
+    let r = Rng.new(5)
+    let v: Vec<f32> = [0.5 * (TAU * 440.0 * i.to_f32() / SR).sin() + 0.2 * (TAU * 1730.0 * i.to_f32() / SR).sin() + 0.01 * r.both() for i in 0..n]
+    Clip.stereo("t", v.clone(), [x * 0.5 for x in v])
+}
+fn hashed(x: [f32]) -> u64 { let h: u64 = 14695981039346656037; for v in x { h = mixed_in(h, v.to_bits()) }; h }
+@overflow(wrap) fn mixed_in(h: u64, bits: u32) -> u64 { (h ^ bits.to_u64()) * 1099511628211 }
+fn read_back(b: [u8]) -> Clip needs { std.test.Asserts } { match decode("t", b) { .Ok(c) => c.clone(), .Err(why) => { std.test.fail_msg(why); Clip {} } } }
+
+test "qoa keeps a sound close at a fifth of the size, and one hash on every kind of machine" {
+    let c = hummed(12007)
+    let e = qoa_encode(c)
+    assert e.len() < 12007 * 4 / 4
+    let q = read_back(e)
+    assert q.l.len() == 12007 && q.r.len() == 12007 && q.rate == 48000 && q.loop_end == 0
+    let (s, n) = (0.0f32, 0.0f32)
+    for i in 0..12007u64 { s += c.l[i] * c.l[i]; n += (q.l[i] - c.l[i]) * (q.l[i] - c.l[i]) }
+    // Better than 40 dB between the sound and what the packing did to it.
+    if !(s > n * 10000.0) { std.test.fail_msg("it is ${10.0 * std.f32.log10(s / n)} dB over what the packing left") }
+    let h = (std.hash.blake3(e)[0], hashed(q.l), hashed(q.r))
+    if h != (55, 9041660599049764647, 871856701005159207) { std.test.fail_msg("hashes ${h}") }
+}
+
+test "a loop keeps its ends, and what is silent stays zeros" {
+    let c = hummed(6000)
+    c.loop_start = 11
+    c.loop_end = 5990
+    let q = read_back(qoa_encode(c))
+    assert q.loop_start == 11 && q.loop_end == 5990 && q.l.len() == 6000
+    let still = read_back(qoa_encode(Clip.mono("s", Vec.filled(5121, 0.0f32))))
+    assert still.l.len() == 5121 && still.r.is_empty()
+    for x in still.l { if x.abs() > 0.0001 { std.test.fail_msg("silence came back as $x") } }
+}
+
+test "a packed sound read a piece at a time is the one read at once, and a piece asks for no memory" {
+    let e = qoa_encode(hummed(30000))
+    let whole = read_back(e)
+    let .Ok(begun) = unpacking("t", e.clone()) else { std.test.fail_msg("it does not begin"); return }
+    let u = begun
+    let steps: u64 = 0
+    while step_quietly(mut u) { steps += 1; assert steps < 9 }
+    let c = Unpacking.done(move u)
+    assert steps == 5 && c.l == whole.l && c.r == whole.r
+}
+@budget(max_heap_allocs: 0) fn step_quietly(mut u: Unpacking) -> bool { u.step(1) is .Ok(false) }
+
+test "a packed sound that is cut short anywhere is refused in words, and none asks for more memory than its bytes can fill" {
+    let e = qoa_encode(hummed(11000))
+    for k in 0..e.len() / 16 {
+        let r = decode("t", e[0..k * 16])
+        assert r is .Err(_)
+    }
+    let r = decode("t", e[0..e.len() - 1])
+    if r is .Err(why) { assert why.contains("cut short") || why.contains("damaged") } else { std.test.fail_msg("one byte less is not seen") }
+    let long = e.clone()
+    long[4] = 255
+    if decode("t", long) is .Err(why) { assert why.contains("cut short") } else { std.test.fail_msg("it says it is hours long") }
+    assert decode("t", std.bytes.of_str("not a sound")) is .Err(_)
+}

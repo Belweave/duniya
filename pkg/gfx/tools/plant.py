@@ -114,6 +114,9 @@ L_ROUND = "what a dull surface has of a sky is what all of it comes to, and each
 L_HDR = "a sky's file is read as it was written, packed or not, and one that is broken is refused in words that say where"
 L_BEHIND = "a thing is where its image stands behind the mirror, a place on the mirror is where it is, the other way round, and what is before the mirror is cut off"
 L_GLASS = "a mirror shows a light that stands behind the camera, in its place, the more blurred the rougher it is, and no other surface shows it"
+F_BALL = "a lamp's ball holds all that its light falls on, also of a wide cone with no map, whose light ends at a wall across its way"
+F_DARK = "a lamp that is dark costs nothing: it is in no list, its map is not drawn, and a lamp that shines has that map before it"
+L_GLOWS = "what has a picture of its glow keeps that picture under a surface function, and what has none has all of its glow"
 L_OWN = "a shader with a fault is refused with its own line and what is wrong there, and what names it is drawn as if it did not"
 L_LAST = "the last look is given the dot's colour, its place, how far it is and which way it faces, and has the last word but for the words"
 L_PLAIN = "a frame that asks for none of what came later is drawn in the plain form, whose text has none of it, and each of those things asks for the wide one"
@@ -449,7 +452,7 @@ PLANTS = [
      "> 0.0002 && on(PART_CONTACT)) {", "> 1000.0 && on(PART_CONTACT)) {",
      "frame.sh", "contact", "plainly another"),
     ("frame: no lamp is wide", "frame_shaders.blood",
-     "l.more.z > 0.0 && k > 0.004", "l.more.z > 1000.0 && k > 0.004",
+     "l.more.z > 0.0 && much > FAINT", "l.more.z > 1000.0 && much > FAINT",
      "frame.sh", "soft-shadows", "plainly another"),
     ("frame: the occlusion is drawn and not looked at", "shade.blood",
      "if (!on(PART_OCCLUSION)) { return 1.0; }", "if (!on(PART_OCCLUSION) || g.counts.w != 0u) { return 1.0; }",
@@ -581,6 +584,24 @@ PLANTS = [
     ("look: a mirror is as sharp on a rough surface", "planar.blood",
      "let wide = 1.2 * rough * rough", "let wide = 0.0 * rough * rough",
      "test", L_GLASS, "in a rough mirror"),
+    ("a wide cone with no map is lit within a ball that is too small", "frame_pack.blood",
+     "(l.reach * 1.06 + 0.6) / c)", "l.reach + 1.0)",
+     "test", F_BALL, "its ball of"),
+    ("a dark lamp is lit like any other", "frame_pack.blood",
+     "        let l = f.lamps[i]\n        if l.is_dark() { continue }\n", "        let l = f.lamps[i]\n",
+     "test", F_DARK, "a dark lamp: 1 lit"),
+    ("a dark lamp's map is drawn", "frame_pack.blood",
+     "            if l.is_dark() { continue }\n            k.packs.held += 1\n", "            k.packs.held += 1\n",
+     "test", F_DARK, "a dark lamp: 0 lit, 1 maps drawn"),
+    ("a dark lamp keeps its map from one that shines", "frame_pack.blood",
+     "k.asks.push(Asks { lamp: l.id, priority: 0, size: 0.0 }); continue", "k.asks.push(Asks { lamp: l.id, priority, size: 1.0 }); continue",
+     "test", F_DARK, "k.held[0].lamp == .Some(7)"),
+    ("look: a glow's picture is lost under a surface function", "own_shaders.blood",
+     "select(vec3<f32>(1.0), s.shine, m.own_glow.w > 1.5)", "vec3<f32>(1.0)",
+     "test", L_GLOWS, "with a picture: true"),
+    ("look: a surface with no picture of its glow glows as the first picture", "own_shaders.blood",
+     "m.own_glow.w > 1.5)", "m.own_glow.w > 0.5)",
+     "test", L_GLOWS, "with a picture: false"),
     ("look: a fault is said with the line of the whole text", "own_shaders.blood",
      '"line ${line - first}"', '"line $line"',
      "test", L_OWN, "does not say `line 3`"),

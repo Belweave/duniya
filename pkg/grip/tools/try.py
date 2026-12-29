@@ -28,26 +28,32 @@ def new(base, name):
     subprocess.run([BIN, "new", name], cwd=base, check=True, capture_output=True); return base / name
 
 
+def eye(g, more=""):
+    """Where the player's camera is and what stands before it. Not the lit picture: after going back the figure begins its step anew."""
+    at = do(g, "look" + more)["report"]["camera"]["again"]
+    return at, do(g, f"look --plain --view {at}{more}")["hash"]
+
+
 def played(base):
     g = new(base, "yard"); ticks = written(g, "past-the-gate"); end = ticks + 150
-    do(g, "load"); do(g, "step 200"); seen = do(g, "look")["hash"]
+    do(g, "load"); do(g, "step 200"); seen = eye(g)
     do(g, f"step {end - 200}"); watched = do(g, "step 1")["hash"]
     r = do(g, "shots"); hold("the shot is read as it ran, and has no fault", r["faults"] == 0 and r["shots"][0]["ran"], r)
     # The middle of a shot that only follows: what its camera had gone through is there again.
-    do(g, "rewind --to 200"); hold("gone back into the middle of the shot, its picture is the same", do(g, "look")["hash"] == seen)
-    do(g, "rewind --to 90"); do(g, "step 110"); hold("and gone back further and stepped there again", do(g, "look")["hash"] == seen)
+    do(g, "rewind --to 200"); hold("gone back into the middle of the shot, its picture is the same", eye(g) == seen)
+    do(g, "rewind --to 90"); do(g, "step 110"); hold("and gone back further and stepped there again", eye(g) == seen)
     # Another number of the game comes in while it runs: the shot goes on from where it is.
     f = g / "game/src/game.blood"; was = f.read_text()
     f.write_text(was.replace("3.4)\n}", "3.5)\n}")); how = do(g, "swap")["how"]
-    hold("new code in the middle of a shot takes nothing from its picture", f.read_text() != was and how == "kept" and do(g, "look")["hash"] == seen, how)
+    hold("new code in the middle of a shot takes nothing from its picture", f.read_text() != was and how == "kept" and eye(g) == seen, how)
     f.write_text(was); do(g, "load --replace"); do(g, "step 200"); do(g, f"step {end - 199}"); do(g, "tape-save tapes/shot.tape")
     do(g, "session-new again"); s = do(g, "tape-run tapes/shot.tape --session again")
     hold("its tape comes to its hash in another session", s.get("same_as_saved") is True, s)
-    do(g, "rewind --to 200 --session again"); hold("and shows the same picture there", do(g, "look --session again")["hash"] == seen)
+    do(g, "rewind --to 200 --session again"); hold("and shows the same picture there", eye(g, " --session again") == seen)
     do(g, "session-new skipped"); do(g, "load --session skipped"); do(g, "step 60 --session skipped"); do(g, "step 2 --skip --session skipped")
     hold("who skips it is in the world of who watched it", do(g, f"step {end - 61} --session skipped")["hash"] == watched)
     # The same world with nobody holding it.
-    written(g, "past-the-gate", steady=True); do(g, "load --replace"); do(g, "step 200"); bare = do(g, "look")["hash"]; s = do(g, f"step {end - 199}")
+    written(g, "past-the-gate", steady=True); do(g, "load --replace"); do(g, "step 200"); bare = eye(g); s = do(g, f"step {end - 199}")
     hold("a player who turns the hand down sees another picture of the same world", bare != seen and s["hash"] == watched, (bare, seen, s["hash"], watched))
     subprocess.run(["./duniya", "daemon-stop"], cwd=g, capture_output=True)
 

@@ -355,7 +355,8 @@ At night there is no sun, many lamps that can be baked, and a few lights that mo
 - `lint` is to fail a chunk in which more than N lights of the top priority can be seen from one place,
   and to say where.
 - A spot without a shadow must still not shine through a wall: its reach is cut by one physics ray
-  (section 14).
+  (section 14). The ray goes past what is `.with` the lamp, and `look` names what else cuts it off.
+- A lamp that is dark asks for no map and stands in no list.
 - The choice of which spots get maps is presentation. It reads the snapshot and may differ between
   runs. What an enemy sees is never taken from it.
 - None of this can be judged against Bloodshot as installed: it takes no spot, and a flame is taken only as

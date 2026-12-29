@@ -1,0 +1,84 @@
+/// The page's side is made up here: what it says is put into a box, and what it is given is kept.
+namespace host
+
+struct Box { says: PageHears = PageHears {}, got: Vec<f32> = [], pushes: u64 = 0, closed: bool = false }
+layer PageSound.Made(boxed: std.sync.Shared<std.sync.Mutex<Box>>): PageSound {
+    fn state() -> PageHears { std.sync.Shared.with_mutex(boxed) { mut b => b.says } }
+    fn push(samples: [f32]) { std.sync.Shared.with_mutex(boxed) { mut b => b.pushes += 1; b.says.queued += samples.len() / 2; for x in samples { b.got.push(x) } } }
+    fn why() -> str { "" }
+    fn close() { std.sync.Shared.with_mutex(boxed) { mut b => b.closed = true } }
+}
+
+/// Goes round and round, and no place of it is like another.
+fn a_loop() -> sound.Mixer {
+    let r = sound.Rng.new(3)
+    let c = sound.Clip.mono("a", [r.both() * 0.3 for _ in 0..30000u64])
+    c.looped(0.02)
+    let m = sound.Mixer.new()
+    let s = m.add(move c)
+    let _ = m.play(s, sound.Play { looped: true })
+    m
+}
+
+test "before the first click the time passes and nothing is handed over, and after it the sound is where it would have been" {
+    let boxed = std.sync.Shared.new_mutex<Box>(Box {})
+    let mixer = std.sync.Mutex.new(a_loop())
+    let mixed: u64 = 0
+    provide { PageSound.Made(boxed), Speakers.Page } {
+        // A second of frames that nobody hears, at no even pace.
+        for i in 0u64..60 {
+            std.sync.Shared.with_mutex(boxed) { mut b => b.says.now += if i % 3 == 0 { 20.0 } else { 15.0 } }
+            mixed += feed(mixer)
+        }
+        std.sync.Shared.with_mutex(boxed) { mut b => if b.pushes != 0 { std.test.fail_msg("${b.pushes} pieces were handed over before the click") } }
+        // 980 ms, for the first frame of all has none before it.
+        if mixed != 980 * 48 / 128 * 128 { std.test.fail_msg("$mixed frames passed in the mixer") }
+        std.sync.Shared.with_mutex(boxed) { mut b => b.says.hears = true }
+        assert feed(mixer) == 2944
+    }
+    let whole: Vec<f32> = Vec.filled((mixed + 2944) * 2, 0.0f32)
+    let m = a_loop()
+    m.render(mut whole)
+    std.sync.Shared.with_mutex(boxed) { mut b =>
+        assert b.pushes == 1 && b.closed && b.got.len() == 2944 * 2
+        for i in 0..b.got.len() { if b.got[i] != whole[mixed * 2 + i] { std.test.fail_msg("sample $i after the click is ${b.got[i]}, and the loop is at ${whole[mixed * 2 + i]}"); break } }
+    }
+    let _ = std.sync.Mutex.into_inner(move mixer)
+    std.sync.Shared.release_mutex(move boxed)
+}
+
+test "what is kept ready grows after a stretch that was missed, never over the most, and comes down again when it is quiet" {
+    let p = Pace {}
+    let s = PageHears { hears: true }
+    assert p.wants(s) == 2944                       // 60 ms, in whole parts
+    s.queued = 2000
+    s.now = 17.0
+    assert p.wants(s) == 896
+    s.queued = 5000
+    assert p.wants(s) == 0
+    // One stretch told in two parts is one.
+    s.missed = 100
+    s.now = 1000.0
+    let _ = p.wants(s)
+    s.missed = 4000
+    s.now = 1017.0
+    let _ = p.wants(s)
+    if p.ahead != 85 * 48 { std.test.fail_msg("after one miss ${p.ahead / 48} ms are kept") }
+    for i in 0u64..9 { s.missed += 10; s.now += 1000.0; let _ = p.wants(s) }
+    if p.ahead != 160 * 48 { std.test.fail_msg("after ten ${p.ahead / 48} ms are kept") }
+    s.now += 19000.0
+    let _ = p.wants(s)
+    assert p.ahead == 160 * 48
+    s.now += 1500.0
+    let _ = p.wants(s)
+    if p.ahead != 150 * 48 { std.test.fail_msg("after twenty quiet seconds ${p.ahead / 48} ms are kept") }
+    for i in 0u64..30 { s.now += 20000.0; let _ = p.wants(s) }
+    assert p.ahead == 60 * 48
+}
+
+test "a frame that was away for long mixes no more than a tenth of a second for nobody, and hands over no more than is kept ready" {
+    let p = Pace {}
+    let _ = p.wants(PageHears {})
+    assert p.wants(PageHears { now: 90000.0 }) == 4736
+    assert p.wants(PageHears { now: 190000.0, hears: true }) == 2944
+}

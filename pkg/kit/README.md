@@ -33,7 +33,7 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `senses.blood` | What they see and hear, for any mind: `Eyes`, `sees`, `sees_person`, `sees_torchlight`, `player_sees`; `Folk.hears`; `Gauge`; `Trace` |
 | `hunter.blood` | One who hunts, whole, over those parts and nothing else: `Hunter`, `Hunting`, `hunt`. **Copy it and change it** (a new game has it in `minds/`); `Folk.hunts` runs it as it is |
 | `ask.blood` | What a game asks the world: `between`, `is_clear`, `in_cone`, `is_seen`; water (`fills`, `water_level`, `depth_of`, `stepped_in_water`, `stands_on`) |
-| `lamps.blood` | Lamps that move, beside those that swing on a wire (`light.blood`): `.turns`, `.carried`, `Say.moves`; `lamp_now`, `lamp_shines_at` |
+| `lamps.blood` | Lamps that move, beside those that swing on a wire (`light.blood`): `.turns`, `.carried`, `Say.moves`; `lamp_now`, `lamp_shines_at`, `lamp_shines_on` |
 | `scene.blood` | `Scene`, a table of acts by the second (`after(1.0).looks(..)`), and `Playing`, how far one is |
 | `sounds.blood` | `sound(..)`, WAV files of the game's own: `.at`, `.on`, `.everywhere`, `.speech`; `Say.plays_own`, `Say.loud` |
 | `walk.blood` | From the hand to the legs in parts: `hands`, the styles `by_look`, `by_way`, `by_screen`, `by_wheel`, and `steps`. A game takes one, or fills in a `Steps` itself |
@@ -77,4 +77,4 @@ faces and pictures of WORDS.md's two dresses lie in `words/`, for the test; a ne
 
 **What a field costs.** `Say` and `Me` leave out of their text what was never said, so a game from before a word was added has the hashes it had.
 
-**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 11.
+**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 12.

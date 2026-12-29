@@ -14,6 +14,13 @@ def found():
         if (at := shutil.which(p)): return at
 
 
+# In every page of a check, before anything of its own: a loudspeaker that is none, which plays into nothing at a loudspeaker's pace. `--mute-audio` below says it a
+# second time. `loud` holds what was opened.
+SILENT = """window.loud = []; if (globalThis.AudioContext) { const Real = AudioContext
+window.AudioContext = class extends Real { constructor(how) { super({ ...how, sinkId: { type: 'none' } }); loud.push(this) } } }
+"""
+
+
 class Broke(Exception): pass
 class Gone(Broke):
     """The browser itself is no more: that says nothing of the page."""
@@ -78,7 +85,7 @@ class Tab:
         for d in ("Page", "Runtime", "Network", "Log"): self.call(f"{d}.enable")
         self.resize(size)
         self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
-        if first: self.call("Page.addScriptToEvaluateOnNewDocument", {"source": first})
+        self.call("Page.addScriptToEvaluateOnNewDocument", {"source": SILENT + first})
         self.went = time.monotonic()
         self.call("Page.navigate", {"url": url})
 

@@ -14,6 +14,7 @@ built or run for it: the code was read, taken over file by file, and is proved b
 | `mixer.blood`, `mix.blood` | `mixer.blood` | Below |
 | `wav.blood`, `analyse.blood` | the same | Only the namespace |
 | `picture.blood` | `picture.blood` | Its own `Picture`; the PNG is written by whoever has a file to write it to |
+| `qoa.blood` | `qoa.blood`, of version 0.9 (commit `f7b737521`) | Read a piece at a time (`Unpacking`), and a piece asks for no memory. A file that is cut short is refused: there one that ended between two frames was a shorter sound. How a clip loops goes with it, behind the last frame. A 16-bit sample goes in as it was; there it was scaled by 32767 and read back by 32768. No Ogg Vorbis |
 | `*_tests.blood` | the tests in those files, `mixer_tests.blood`, `head_tests.blood` | Each file's tests lie beside it. Sounds made from words became clips made in the test |
 
 `vec3.blood` and `block_tests.blood` are ours.

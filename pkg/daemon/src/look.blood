@@ -89,6 +89,14 @@ priv fn can_move(s: daemon.Scene, thing: world.Thing) -> bool {
     }
 }
 
+/// Whether one sees through it.
+priv fn is_clear(s: daemon.Scene, thing: world.Thing) -> bool {
+    let .Body { body } = thing else { return false }
+    if s.shown.is_empty() { return false }
+    for p in s.shown[0].room.props { if p.body == body { return p.piece is .Some(k) && k.stuff.clear > 0.0 } }
+    false
+}
+
 /// Every thing as it stands now, the level's in the order of the names and then the made ones by age. A thing's number is its
 /// place in that order, from 1: the same world gives the same numbers on every machine.
 pub fn Scene.sight(s: daemon.Scene, session: str) -> daemon.Sight fails { cmd.Refusal } {
@@ -106,7 +114,7 @@ pub fn Scene.sight(s: daemon.Scene, session: str) -> daemon.Sight fails { cmd.Re
             colour: gfx.rgb(row.tint.r, row.tint.g, row.tint.b),
             position: middle_of(s, row, p),
             rotation: gfx.Quat { x: p.turn.x, y: p.turn.y, z: p.turn.z, w: p.turn.w },
-            moves: can_move(s, row.thing),
+            moves: can_move(s, row.thing), clear: is_clear(s, row.thing),
         })
     }
     daemon.Sight { session: session.clone(), level: s.level.clone(), tick: s.world.tick, waiting_edits: s.waiting.len(), things, people: people_now(s) }
@@ -190,7 +198,7 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
     }
     fn on_chip() -> u64 { std.sync.Shared.with_mutex(shelf) { mut k => k.mark } }
     fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } {
-        let (shown, asks, written) = std.sync.Shared.with_mutex(shelf) { mut k =>
+        let (shown, solid, inner, asks, written) = std.sync.Shared.with_mutex(shelf) { mut k =>
             let asks: Vec<str> = []
             let written = daemon.Written {}
             try {
@@ -216,10 +224,15 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
                 }
                 // A shader of the game's own that was refused: every look says so, for it is drawn without.
                 for why in k.wrong { asks.push(why.clone()) }
-                (gfx.Frames.read(.Shown)?, asks, written)
+                (gfx.Frames.read(.Shown)?, gfx.Frames.read(.Solid)?, gfx.Frames.sizes().inner, asks, written)
             } catch { gfx.GpuError { why } => fail failed_look(why) }
         }
-        let (small, report) = counted(p)?
+        // Everything that is said of this picture is counted from it: its own colours, and how far away what is seen at each of its dots is.
+        let camera = p.frames[p.frames.len() - 1].camera
+        let ahead: Vec<f32> = Vec.with_capacity(inner.dots())
+        for i in 0..inner.dots() { let d = f32_at(solid.view_of(), i * 4); ahead.push(if d > 0.0 { camera.near / d } else { 0.0 }) }
+        let sense.Seen { report, picture } = sense.read_drawn(p.ask.things, p.ask.view, camera, inner, daemon.smaller(shown.view_of(), p.size, inner), ahead, gfx.Frames.chip())
+        let small = as_numbered(p, move picture)
         daemon.LitSeen { shown, size: p.size, small, report, drawn_by: "deferred", chip: gfx.Frames.chip(), note: "", asks, written }
     }
     fn shoot(r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } {
@@ -280,6 +293,22 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
 }
 
 /// The picture's size, when a take or a look before had another.
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24) }
+/// The numbers of a look's things as those of the small renderer, by which `facts_of` counts.
+priv fn as_numbered(p: daemon.LitSight, move picture: gfx.Picture) -> gfx.Picture {
+    let props: Map<str, u32> = Map.new()
+    for i in 0..p.props.len() { if !p.props[i].is_empty() { props.insert(p.props[i].clone(), stage.FIRST_PROP + i.to_u32()) } }
+    let of: Map<u32, u32> = Map.new()
+    for t in p.ask.things { of.insert(t.number, if t.number == p.player { stage.WALKER } else { props.lookup(t.name) ?? gfx.NOTHING }) }
+    let out = picture
+    let (last, is): (u32, u32) = (gfx.NOTHING, gfx.NOTHING)
+    for i in 0..out.ids.len() {
+        if out.ids[i] != last { last = out.ids[i]; is = of.lookup(last) ?? gfx.NOTHING }
+        out.ids[i] = is
+    }
+    out
+}
+
 priv fn as_large_as(size: gfx.Size, reckoned: u64) needs { gfx.Frames } fails { gfx.GpuError } {
     let now = gfx.Frames.sizes()
     if now.output != size || now.reckoned != reckoned { gfx.Frames.sized(size, reckoned)? }
@@ -376,6 +405,8 @@ pub struct Looked {
     pub people: Vec<daemon.PersonRow>,
     /// For a game's own place, what was counted of the lit picture; null in the engine's test level and with `--plain`.
     pub lit: Option<daemon.LitFacts>,
+    /// Whose light the picture is drawn with, and whether the game's sources have been changed since. Null in the engine's test level and with `--plain`.
+    pub light: Option<daemon.DrawnWith>,
 }
 
 /// A view's text as part of a file's name: a-z, 0-9 and `-`, at most 40 bytes. A longer one
@@ -492,7 +523,7 @@ pub fn look(a: Look) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.
         .with_proof("picture-plain", plain, plain_hash)
         .with_page(page)
         .answer(daemon.Looked {
-            level, tick, waiting_edits, missed, marked, plain, hash: report.hash.clone(), chip: report.chip.clone(), drawn_by, report, people, lit: .None,
+            level, tick, waiting_edits, missed, marked, plain, hash: report.hash.clone(), chip: report.chip.clone(), drawn_by, report, people, lit: .None, light: .None,
         })
 }
 
@@ -504,6 +535,7 @@ priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looke
     let sight = WorldRead.sight()?
     let (session, level, tick, waiting_edits) = (sight.session.clone(), sight.level.clone(), sight.tick, sight.waiting_edits)
     let seen = Eyes.light(p)?
+    let whose = p.light.clone()
     let facts = daemon.facts_of(p, seen)
     let wide: u64 = a.width
     let width = std.num.min(wide.to_u32(), seen.size.width)
@@ -516,9 +548,10 @@ priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looke
     facts.full = Files.write("$stem-full.png", full, false)?
     let done = cmd.Unchecked.of("nobody has looked at this picture: what is said of it was counted, and whether it is good, or shows what you meant, is for whoever opens it")
     if !seen.note.is_empty() { done = done.and(seen.note) }
+    if whose is .Some(l) && l.newer { done = done.and("the game's sources have been changed since the image that this light is of was built: `swap` takes them, then look again") }
     if p.words && !a.pad { done = done.and("prompts name the keys of a keyboard here; a player with a pad in the hand reads the pad's: `look --pad`") }
     let out = cmd.Done.new(move done).with_proof("picture", plain, whole_hash)
-    let page = "level $level at tick $tick${if waiting_edits > 0 { ", with $waiting_edits edits not yet stepped" } else { "" }}, ${if view.is_empty() { "as the player sees it" } else { "from $view" }}, drawn by ${seen.drawn_by}\nlight: ${facts.says}\n${asked_in_lines(facts.asks)}"
+    let page = "level $level at tick $tick${if waiting_edits > 0 { ", with $waiting_edits edits not yet stepped" } else { "" }}, ${if view.is_empty() { "as the player sees it" } else { "from $view" }}, drawn by ${seen.drawn_by}\nlight: ${facts.says}\n${if p.light is .Some(l) { "drawn with ${l.says}\n" } else { "" }}${asked_in_lines(facts.asks)}${short_in_lines(facts.cut_short)}"
     if p.words { page.push("on the screen: ${if facts.words.is_empty() && facts.covered == 0.0 { "nothing" } else { "${percent(facts.covered)} of the picture is covered" }}\n") }
     for w in facts.words { page.push("words on it: ${live.one_line(w)}\n") }
     for w in facts.screen { page.push("ON THE SCREEN: $w\n") }
@@ -540,6 +573,6 @@ priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looke
     page.push(people_lines(sight.people))
     page.push(report.text(LIT_ROWS))
     out.with_proof("picture-full", facts.full, full_hash).with_page(page).answer(daemon.Looked {
-        level, tick, waiting_edits, missed: .None, marked: "", plain, hash: report.hash.clone(), chip: seen.chip.clone(), drawn_by: seen.drawn_by.clone(), report, people: sight.people.clone(), lit: .Some(facts),
+        level, tick, waiting_edits, missed: .None, marked: "", plain, hash: report.hash.clone(), chip: seen.chip.clone(), drawn_by: seen.drawn_by.clone(), report, people: sight.people.clone(), lit: .Some(facts), light: whose,
     })
 }

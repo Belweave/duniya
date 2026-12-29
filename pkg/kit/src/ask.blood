@@ -26,6 +26,81 @@ pub fn in_cone(from: V3, towards: V3, wide: f32, far: f32, place: V3) -> bool {
 /// The same, and nothing between.
 pub fn is_seen(from: V3, towards: V3, wide: f32, far: f32, place: V3) -> bool needs { api.World } { in_cone(from, towards, wide, far, place) && is_clear(from, place) }
 
+// ---- light on a piece ----------------------------------------------------------------------
+
+/// How many places of a piece are asked for: its middle, 4 mm before each of its six sides, and its eight corners.
+const SPOTS: u32 = 15
+/// So far before a side: what is set in a wall or lies on the ground has its light there, and not in its middle.
+const BEFORE: f32 = 0.004
+
+/// One of these places, as it lies in a piece that is not turned.
+fn Piece.spot(p: Piece, i: u32) -> V3 {
+    if i == 0 { return V3 {} }
+    let h = p.half
+    if i <= 6 {
+        let out = if i % 2 == 0 { 1.0f32 } else { -1.0 }
+        return match (i - 1) / 2 { 0 => at(out * (h.x + BEFORE), 0.0, 0.0), 1 => at(0.0, out * (h.y + BEFORE), 0.0), _ => at(0.0, 0.0, out * (h.z + BEFORE)) }
+    }
+    let n = i - 7
+    // What is round has no corners: as far out as its own skin.
+    let k: V3 = match p.shape { .Ball => at(0.577, 0.577, 0.577), .Pillar | .Turned { .. } => at(0.707, 0.98, 0.707), .Pipe { path, .. } => { return path[(n.to_u64() * (path.len() - 1)) / 7] }, .Cloth { corners, .. } => { return corners[n % 4] }, _ => at(0.98, 0.98, 0.98) }
+    at(if n % 2 == 0 { h.x * k.x } else { 0.0 - h.x * k.x }, if (n / 2) % 2 == 0 { h.y * k.y } else { 0.0 - h.y * k.y }, if n < 4 { h.z * k.z } else { 0.0 - h.z * k.z })
+}
+
+/// Where a light comes from, which way it goes (`.None`: to all sides), how wide in degrees and how far.
+@derive(Copy) struct Shining { at: V3, towards: Option<V3>, wide: f32, reach: f32 }
+fn Shining.reaches(s: Shining, place: V3) -> bool {
+    if s.towards is .Some(w) { in_cone(s.at, w, s.wide, s.reach, place) } else { place.sub(s.at).length() <= s.reach }
+}
+/// The first thing on its way to a place that is in its way: not what is `.with` this lamp, for that is the lamp's own.
+fn first_in_its_way(l: Level, lamp: str, from: V3, to: V3, but: u64) -> api.Hit needs { api.World } {
+    let (at_now, way) = (from, to.sub(from))
+    let long = way.length()
+    for _ in 0u32..8 {
+        let h = api.World.ray(at_now.raw(), to.sub(at_now).raw(), api.Asking { but })
+        if !h.known || lamp.is_empty() { return h }
+        let .Some(i) = piece_of(l, h.body) else { return h }
+        if l.pieces[i].with != lamp { return h }
+        // From inside it on: a ray does not meet what it begins in.
+        at_now = from_raw(h.point).add(way.scale(0.002 / std.f32.max(long, 0.002)))
+        if at_now.sub(from).length() >= long { break }
+    }
+    api.Hit { known: false, body: api.NO_BODY, point: to.raw(), normal: V3 {}.raw(), part: 1.0 }
+}
+/// Whether some of a light falls on a named piece. One of its places must be in the light with nothing between. Its own body does not stand in its light.
+fn Shining.falls_on(s: Shining, l: Level, lamp: str, name: str) -> bool needs { api.World } {
+    let (.Some(n), b) = (piece(l, name), body(l, name)) else { return false }
+    let r = api.World.position(b)
+    if !r.known { return false }
+    let p: view Piece = l.pieces[n]
+    let middle = from_raw(r.v)
+    // What stands where the straight middle of the light ends is lit, however large it is.
+    if s.towards is .Some(w) { if w.length() > 0.0 {
+        let h = first_in_its_way(l, lamp, s.at, s.at.add(w.scale(s.reach / w.length())), api.NO_BODY)
+        if h.known && h.body == b { return true }
+    } }
+    if p.model is .Some(_) {
+        // The game does not know how large a model of a file is. Its place is its foot: a little over it, and then higher as long as it is the model that is met.
+        for up in [0.05f32, 0.3, 0.8, 1.5] {
+            let place = middle.add(at(0.0, up, 0.0))
+            if !s.reaches(place) { continue }
+            let h = first_in_its_way(l, lamp, s.at, place, api.NO_BODY)
+            if h.known && h.body == b || !h.known && up < 0.1 { return true }
+        }
+        return false
+    }
+    // How a thing that moves is turned by now nobody says: then it is its own body that must be met, on the way to a place inside it.
+    let moves = p.kind is .Loose { .. } || p.kind is .Goes
+    let q = turn_of(p.turn)
+    for i in 0..SPOTS {
+        let place = middle.add(turned_by(q, p.spot(i).scale(if moves { 0.9 } else { 1.0 })))
+        if !s.reaches(place) { continue }
+        let h = first_in_its_way(l, lamp, s.at, place, if moves { api.NO_BODY } else { b })
+        if h.known && h.body == b || !h.known && (!moves || i == 0) { return true }
+    }
+    false
+}
+
 // ---- water ---------------------------------------------------------------------------------
 
 fn pool_at(l: Level, name: str) -> Option<u32> {

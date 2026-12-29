@@ -41,6 +41,7 @@ Change a file, then:
 
 - **Open every picture.** `look` counts how dark it is, what is burnt out and whether the player can be made out. It cannot tell whether it is good.
 - **Nothing moves until you `step`.** The answer's `player` says where they are, which prompt is on the picture, which lines came up and what was heard.
+- **`swap` says what it took,** part by part: `new: light (the lamp `high` has another colour); the same: level, sounds, ..`. If what you changed is not in it, it was not saved. `look` says whose light it drew.
 - **A refusal changes nothing** and says what to mend: the compiler's words, with the file and the line.
 - **What does the game think?** `game-state` says every field of `State` as it is now, `game-state NAME` one of them.
 - **Go somewhere:** `step 400 --to gate`, or `--to 2.5,-1`. It goes straight and does not walk round things, and the camera turns that way too. **Do what a prompt says:** `step 30 --use-it`.
@@ -150,7 +151,10 @@ the time wears on whoever plays. You cannot hear them: `./duniya listen` says wh
 `film` is silent, ten seconds at most, and wants `ffmpeg`. `app` wants a Mac and makes `out/{{NAME}}.app`, which needs neither the engine nor this folder.
 
 **A page for a browser:** `./duniya page` makes a folder in `out/` that any web server can show, from any path. It says how large it is, in which browser it was
-tried and how to look at it here. It is silent, wants a keyboard and a mouse or a gamepad, and a browser with WebGPU; another browser is told so in words.
+tried and how to look at it here. Its sound begins at the first click or key, as every browser wants it. It wants a keyboard and a mouse or a gamepad, and a browser with
+WebGPU; another browser is told so in words. Until then `f.waits` is true in `words.blood`: say
+there what the hands do. While it loads the page shows a plain line; `"page": { "front": "page/front.html" }` in `app.json` puts HTML of your own before it, with its `<style>`
+(`body[data-now=loading]`, `ready` and `playing`, and `--loaded` from 0 to 1, are there for it).
 
 ## More than that
 
@@ -164,7 +168,7 @@ tried and how to look at it here. It is silent, wants a keyboard and a mouse or 
 - **One who hunts:** `g.folk.hunts(LEVEL, "guard", GUARD)`, with a `kit.Hunter` of numbers: a round, how far and wide it sees, what it hears. It answers what he is doing and
   whether he has caught the player. What follows is yours: `kit.puts(LEVEL, "player", ..)` sets somebody elsewhere at once. For another kind of hunter copy `minds/hunter.blood` and change it.
 - **A mind that is no hunter's:** the parts are there for anybody: `kit.sees`, `g.folk.hears`, `kit.Gauge`, `g.folk.follows`, `.flees`, `.circles`, `.goes_round`. MORE.md has a cat made of them.
-- **Asking the world:** `kit.between`, `kit.is_seen`, `kit.TORCH.shines_on`, `kit.lamp_shines_at`, `kit.depth_of`, `kit.stands_on`.
+- **Asking the world:** `kit.between`, `kit.is_seen`, `kit.TORCH.shines_on`, `kit.lamp_shines_at`, `kit.lamp_shines_on`, `kit.depth_of`, `kit.stands_on`.
 - **Water:** `pools: [kit.Pool { name: "pool", .. }]`, `kit.fills(LEVEL, "pool", height, seconds)`. What is light enough floats up with it. `look: kit.DARK_WATER` for a night.
   Nobody swims.
 - **Lamps that move:** `wire` and `sway` hang one and swing it; `.turns(24.0)`, `.carried("guard")` behind a lamp, or `g.say.moves(..)`. What is `.with("NAME")` goes along.

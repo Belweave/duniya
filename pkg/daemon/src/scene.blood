@@ -145,7 +145,7 @@ priv fn settle_image(mut s: daemon.Scene) needs { daemon.Stage } fails { cmd.Ref
     if receipt.outcome is .Refused { why, .. } {
         fail not(.ImageMissing, "the tape says the game's image $want runs from tick ${s.world.tick}, and it could not be taken: ${live.one_line(why)}", "put the game's sources back as they were for $want and swap in another session, which builds and keeps it; then run the tape again")
     }
-    light_again(mut s)
+    speaks_now(mut s)
 }
 
 /// One tick of both halves, by the tape's record or a new one.
@@ -186,7 +186,7 @@ priv fn seek(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { cmd.Re
             }
         }
         Stage.seek(mut s.replays[0], s.sessions[0], mut s.world, s.tape, from)?
-        light_again(mut s)
+        speaks_now(mut s)
         put_there(mut s)
     }
     while s.world.tick < to {
@@ -439,6 +439,8 @@ pub struct Rewound {
     pub dropped_edits: u64,
     /// The tick the tape ends at. `step` replays from here to there unless told otherwise.
     pub tape_ticks: u64,
+    /// Whose light this tick is drawn with: the newest image's, also at a tick from before a swap. Null in the engine's test level.
+    pub light: Option<daemon.DrawnWith>,
 }
 
 /// A tape as `tape-save` wrote it.
@@ -500,6 +502,8 @@ pub struct Played {
     pub image: Option<str>,
     /// `runs`, or why no game acts on this world: a tape recorded without the game is played without it.
     pub game: str,
+    /// Whose light the session is drawn with: that of the tape's last image, or, when the light of now was asked for, that of the game's sources as they are. Null in the engine's test level.
+    pub light: Option<daemon.DrawnWith>,
 }
 
 /// What a session's world is, in one row.
@@ -615,10 +619,13 @@ pub struct Scene {
     priv held: Vec<Held>,
     /// What the game did in the last `step`: none or one. A report and no state.
     priv last: Vec<LastTold>,
-    /// A game's own place: what its image says of it, the clips of the figure, and a number for its level. None or one; none in the gym.
+    /// A game's own place: its level with the light that it is drawn in (drawn.blood), the clips of the figure, and a number for its world. None or one; none in the gym.
     priv place: Vec<stage.Said>,
     priv clips: Vec<u8>,
     priv mark: u64,
+    /// A number for what must be on the chip, and the image whose light is drawn.
+    priv chip: u64,
+    priv drawn: str,
     /// What follows such a world to be seen, and its meshes once a picture was asked for. None or one.
     priv shown: Vec<stage.Run>,
     priv lit: Vec<stage.Stage>,
@@ -694,7 +701,7 @@ priv fn scene_of(level: str, move fresh: sim.World, move names: world.Names, pla
         rewind: sim.Rewind.new(SNAP_EVERY, SNAP_KEEP), waiting: [], before_edits: sim.Snapshot.new(),
         start: 0, marks: [], scratch: sim.Snapshot.new(), trial: sim.Snapshot.new(),
         sessions: [], replays: [], images: [], plan: plan.clone(), held: [], last: [],
-        place: [], clips: [], mark: 0, shown: [], lit: [], turned: .None,
+        place: [], clips: [], mark: 0, chip: 0, drawn: "", shown: [], lit: [], turned: .None,
     }
 }
 
@@ -715,6 +722,8 @@ priv fn begun(level: str, plan: daemon.GamePlan, move placed: daemon.Placed) -> 
     let (fresh, names, named, run) = stood_up(place, clips, own)?
     let s = scene_of(place.level.name, move fresh, move names, plan)
     s.mark = place.mark()
+    s.chip = place.chip_mark()
+    s.drawn = id.clone()
     s.place.push(move place)
     s.clips = clips
     let ground = run.room.ground.clone()
@@ -726,23 +735,6 @@ priv fn begun(level: str, plan: daemon.GamePlan, move placed: daemon.Placed) -> 
     stands(mut s)?
     put_there(mut s)
     s
-}
-
-/// The light that the image which runs now says: a swap, or a tick that another image made, may have another. The level stays.
-priv fn light_again(mut s: daemon.Scene) needs { daemon.Stage } {
-    if s.place.is_empty() || s.sessions.is_empty() { return }
-    let .Some(said) = Stage.place_of(s.sessions[0]) else { return }
-    let _ = beside<()>(mut s) { mut r => r.takes(said.scenes) }
-    if said.light == s.place[0].light || said.light.fault() is .Some(_) { return }
-    s.shown[0].room.light = stage.light_of(said.light)
-    s.place[0].light = said.light.clone()
-    // Its lamps are materials of the stage; the pictures of what things are made of stay as they are.
-    let old: Option<stage.Stage> = try s.lit.pop()
-    if move old is .Some(x) {
-        let images = x.own_pictures()
-        let made = beside<stage.Stage>(mut s) { mut r => stage.Stage.with(r, images.clone()) }
-        if move made is .Some(y) { s.lit.push(move y) }
-    }
 }
 
 /// A level at tick 0, with the game half of the project when the project has a game, unless it is to be
@@ -1161,7 +1153,7 @@ priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { 
         let session = Stage.open(play.Setup { ground: move ground, ..s.plan.setup(s.level, move named) }, s.images[0].id)?
         s.sessions.push(move session)
         s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
-        light_again(mut s)
+        speaks_now(mut s)
         put_there(mut s)
     }
     note(mut s)?
@@ -1211,7 +1203,7 @@ pub fn Scene.rewind(mut s: daemon.Scene, to: u64) -> daemon.Rewound needs { daem
         from_tick: from, to_tick: s.world.tick, hash: hash_text(hash),
         first_seen: match first { .Some(seen) => .Some(hash_text(seen)), .None => .None },
         how: if near { "the last snapshot at or before tick $to and a replay from there" } else { "a replay from tick 0: no snapshot kept is that old" },
-        dropped_edits: dropped, tape_ticks: s.tape.len(),
+        dropped_edits: dropped, tape_ticks: s.tape.len(), light: s.drawn_with(),
     }
 }
 
@@ -1256,7 +1248,7 @@ pub fn Scene.tape_facts(mut s: daemon.Scene) -> daemon.TapeOut needs { daemon.St
 /// tape was saved at, the hash must be the one saved with it.
 /// `anew` plays the inputs alone, all of them on the image of the sources as they are now: neither the tape's images nor its
 /// tick 0 is asked for, and whether the hash is the one saved is said and not demanded.
-pub fn Scene.play(data: [u8], until: Option<u64>, every: u64, anew: bool, plan: daemon.GamePlan) -> (daemon.Scene, daemon.Played) needs { daemon.Stage } fails { cmd.Refusal } {
+pub fn Scene.play(data: [u8], until: Option<u64>, every: u64, anew: bool, plan: daemon.GamePlan, light: daemon.LightFrom = .Tape) -> (daemon.Scene, daemon.Played) needs { daemon.Stage } fails { cmd.Refusal } {
     let file = try { world.TapeFile.parse(data)? } catch {
         why => fail not(.NotATape, "the file is not a tape: ${why.words()}", "`tape-save tapes/try-1.tape` writes one"),
     }
@@ -1283,6 +1275,8 @@ pub fn Scene.play(data: [u8], until: Option<u64>, every: u64, anew: bool, plan: 
     s.tape = move tape
     // Opened from the sources, the scene has their image on its list already, from tick 0.
     if !anew { s.images = move images }
+    let lit: Result<(), cmd.Refusal> = try drawn_for(mut s, light)
+    if lit is .Err(refusal) { s.close(); fail refusal }
     let run: Result<daemon.Played, cmd.Refusal> = try played(mut s, end, every, anew, saved)
     match move run {
         .Ok(played) => (s, played),
@@ -1291,6 +1285,22 @@ pub fn Scene.play(data: [u8], until: Option<u64>, every: u64, anew: bool, plan: 
             fail refusal
         },
     }
+}
+
+/// The light a tape is drawn with: that of its last image, or of the sources as they are now if they still have the tape's level.
+priv fn drawn_for(mut s: daemon.Scene, light: daemon.LightFrom) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.place.is_empty() || s.images.is_empty() {
+        if light == .Now { fail not(.OtherLevel, "the light of now is that of this project's own place, and the tape was made in `${s.level}`, which has none", "ask for the light of the tape, which is what comes of saying nothing") }
+        return
+    }
+    let last = s.images[s.images.len() - 1].id.clone()
+    if light == .Tape && last == s.drawn { return }
+    let placed = Stage.place(s.plan, if light == .Now { "" } else { last })?
+    let .Some(said) = placed.said else { return }
+    if said.mark() != s.mark { fail not(.OtherLevel, "the game's sources have another level now than the one this tape was made in (${std.text.join(stage.level_changes(s.place[0], said), "; ")}), and their light belongs to that", "leave `--light` out: the tape is then drawn with its own light") }
+    if stage.unlit(said.level, said.light, said.seen) is .Some(why) { fail refused_place(why) }
+    draws_by(mut s, said, placed.id)
+    put_there(mut s)
 }
 
 priv fn played(mut s: daemon.Scene, end: u64, every: u64, anew: bool, saved: Option<world.Saved>) -> daemon.Played needs { daemon.Stage } fails { cmd.Refusal } {
@@ -1334,7 +1344,7 @@ priv fn played(mut s: daemon.Scene, end: u64, every: u64, anew: bool, saved: Opt
         path: "", level: s.level.clone(), ticks: s.tape.len(), edits: s.tape.edit_count(), to_tick: s.world.tick,
         hash: hash_text(hash), hashes, hashes_left_out: left_out,
         saved_at_tick: match saved { .Some(at) => .Some(at.tick), .None => .None },
-        same_as_saved: same, image: s.image(), game: game_word(s),
+        same_as_saved: same, image: s.image(), game: game_word(s), light: s.drawn_with(),
     }
 }
 
@@ -1399,8 +1409,10 @@ pub fn Scene.swaps(s: daemon.Scene) -> u64 {
 pub struct Swapped {
     /// `kept` (the new code runs and the game's state stayed as it was), `carried` (the state's type changed and every row was carried over), `restarted` (the level changed, and no world can be given other walls while it runs: the place was built anew at tick 0, with the player where they stood) or `refused` (nothing changed: the old image and both halves are as they were).
     pub how: str,
-    /// The same in one line: `how=kept`, `how=carried rows=N`, or `how=refused stage=... why=...`.
+    /// The same in one line: `how=kept` or `how=carried rows=N` and then what is new, what was NOT TAKEN and what is the same; or `how=refused stage=... why=...`.
     pub line: str,
+    /// Item by item what the swap takes, and whether it is new, the same, or was not taken. Empty for `refused`: then nothing was.
+    pub took: Vec<daemon.Took>,
     /// For `refused`: where the new image was turned away (assemble, build, load, door, rehearsal, carry, names); null otherwise.
     pub stage: Option<str>,
     /// For `refused`: why, in the compiler's or the rehearsal's own words; null otherwise.
@@ -1445,7 +1457,7 @@ priv fn not_swapped(s: daemon.Scene, stage: str, why: str) -> daemon.Swapped nee
     let (id, rows) = (s.sessions[0].id(), Stage.rows(s.sessions[0])?)
     let said = live.one_line(why)
     daemon.Swapped {
-        how: "refused", line: "how=refused stage=$stage why=$said", stage: .Some(stage.clone()), why: .Some(said.clone()), image: id.clone(), image_before: id,
+        how: "refused", took: [], line: "how=refused stage=$stage why=$said", stage: .Some(stage.clone()), why: .Some(said.clone()), image: id.clone(), image_before: id,
         tick: s.world.tick, runs_from_tick: s.world.tick + 1, rows_before: rows, rows, build_ms: 0.0, rehearsal_ms: 0.0, whole_ms: 0.0, dropped_ticks: 0, kept_tape: .None, window: .None,
     }
 }
@@ -1458,6 +1470,8 @@ priv fn restarted(mut s: daemon.Scene, move placed: daemon.Placed) -> daemon.Swa
     let why_not = Stage.tried(s.plan, id)
     if !why_not.is_empty() { return not_swapped(s, "rehearsal", why_not)? }
     let (me, look) = (s.world.walkers[0], look_now(s))
+    let items: Vec<daemon.Took> = [took("code", if id == before { [] } else { ["image $id"] }), took("state", ["it is as at the start"])]
+    if placed.said is .Some(now) { items.append_move(took_of(s.place[0], now, s.shown[0].room.own, placed.own, placed.clips != s.clips)) }
     let made = try begun("", s.plan, move placed)
     let fresh = match move made { .Ok(f) => f, .Err(refusal) => return not_swapped(s, "level", refusal.what)? }
     let old = std.mem.replace(mut s, move fresh)
@@ -1475,10 +1489,29 @@ priv fn restarted(mut s: daemon.Scene, move placed: daemon.Placed) -> daemon.Swa
     }
     let where = if stays { "the player stands where they stood" } else { "there is no room or no ground where the player stood, so they are at the level's start" }
     daemon.Swapped {
-        how: "restarted", line: "how=restarted: the level changed, or the file of a model in it, and a world cannot be given other walls while it runs, so the place was built anew at tick 0; $where, and all that the game remembered is as at the start", stage: .None, why: .None,
+        how: "restarted", line: "how=restarted: the level changed, or the file of a model in it, and a world cannot be given other walls while it runs, so the place was built anew at tick 0; $where, and all that the game remembered is as at the start. ${took_line(items)}", took: items, stage: .None, why: .None,
         image: id, image_before: before, tick: 0, runs_from_tick: 1, rows_before, rows: Stage.rows(s.sessions[0])?,
         build_ms: ms_of(build_ns), rehearsal_ms: 0.0, whole_ms: ms_of(build_ns), dropped_ticks: tick, kept_tape: .None, window: .None,
     }
+}
+
+/// What is seen and heard of a place whose world goes on: its light with all that is on the chip, the files of its sounds, and the figure's motion.
+priv fn taken_up(mut s: daemon.Scene, move placed: daemon.Placed, id: str) -> Vec<daemon.Took> needs { daemon.Stage } {
+    let daemon.Placed { said, clips, own, .. } = move placed
+    let .Some(place) = move said else { return [] }
+    if s.place.is_empty() || s.shown.is_empty() { return [] }
+    let out = took_of(s.place[0], place, s.shown[0].room.own, own, clips != s.clips)
+    draws_by(mut s, place, id)
+    s.shown[0].room.own = own.clone()
+    if clips != s.clips {
+        let made = beside<Option<stage.NoPlace>>(mut s) { mut r => let f = try stage.figure_for(r.room.world, clips); match move f { .Ok(x) => { r.figure = .Some(move x); r.settle(); .None }, .Err(e) => .Some(e) } }
+        match made {
+            .Some(.Some(e)) => for i in 0..out.len() { if out[i].what == "motion" { out[i] = daemon.Took { what: "motion", now: "not taken", said: e.why.clone() } } },
+            _ => s.clips = clips.clone(),
+        }
+    }
+    Stage.asks(s.sessions[0], mut s.world, mut s.shown[0])
+    out
 }
 
 /// Takes the game's sources as they are now, between two ticks. A refusal changes nothing.
@@ -1493,6 +1526,7 @@ pub fn Scene.swap(mut s: daemon.Scene) -> daemon.Swapped needs { daemon.Stage } 
     }
     settle_image(mut s)?
     let place_ns: u64 = 0
+    let new: Vec<daemon.Placed> = []
     if !s.place.is_empty() {
         // A place is asked for first: when its level is another, a swap is not what is wanted.
         let asked = try Stage.place(s.plan, "")
@@ -1502,9 +1536,10 @@ pub fn Scene.swap(mut s: daemon.Scene) -> daemon.Swapped needs { daemon.Stage } 
                 place_ns = placed.build_ns
                 if placed.said is .Some(said) {
                     if said.level.fault() is .Some(why) { return not_swapped(s, "level", why)? }
-                    if said.light.fault() is .Some(why) { return not_swapped(s, "light", why)? }
+                    if stage.unlit(said.level, said.light, said.seen) is .Some(why) { return not_swapped(s, "light", why)? }
                     if said.mark() != s.mark { return restarted(mut s, move placed)? }
                 }
+                new.push(move placed)
             },
         }
     }
@@ -1526,21 +1561,23 @@ pub fn Scene.swap(mut s: daemon.Scene) -> daemon.Swapped needs { daemon.Stage } 
         s.images.retain { i => i.from_tick < tick }
         let same_as_earlier = !s.images.is_empty() && s.images[s.images.len() - 1].id == now
         if !same_as_earlier { s.images.push(world.ImageAt { from_tick: tick, id: now.clone() }) }
-        light_again(mut s)
-        if !s.shown.is_empty() { Stage.asks(s.sessions[0], mut s.world, mut s.shown[0]) }
     }
+    let items: Vec<daemon.Took> = if !receipt.taken() { [] } else {
+        [took("code", if now == before { [] } else { ["image $now, from tick ${tick + 1} on"] }), took("state", match receipt.outcome { .Carried { rows: carried } => ["$carried rows were carried over into its new form"], _ => [] })]
+    }
+    if receipt.taken() { for placed in move new { items.append_move(taken_up(mut s, move placed, now)) } }
     let (how, stage, why): (str, Option<str>, Option<str>) = match receipt.outcome {
         .Kept => ("kept", .None, .None),
         .Carried { .. } => ("carried", .None, .None),
         .Refused { stage, why } => ("refused", .Some(stage_word(stage)), .Some(live.one_line(why))),
     }
     let line = match receipt.outcome {
-        .Kept => "how=kept",
-        .Carried { rows: carried } => "how=carried rows=$carried",
+        .Kept => "how=kept ${took_line(items)}",
+        .Carried { rows: carried } => "how=carried rows=$carried ${took_line(items)}",
         .Refused { stage, why } => "how=refused stage=${stage_word(stage)} why=${live.one_line(why)}",
     }
     daemon.Swapped {
-        how, line, stage, why, image: now, image_before: before, tick, runs_from_tick: tick + 1, rows_before, rows,
+        how, line, took: items, stage, why, image: now, image_before: before, tick, runs_from_tick: tick + 1, rows_before, rows,
         build_ms: ms_of(receipt.times.build + place_ns), rehearsal_ms: ms_of(receipt.times.rehearsal), whole_ms: ms_of(receipt.times.edit_to_live + place_ns),
         dropped_ticks: dropped, kept_tape: .None, window: .None,
     }

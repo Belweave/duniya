@@ -77,7 +77,9 @@ In `happens` or `after`. A place is `kit.at(..)`; distances in metres, angles in
 | `kit.between(LEVEL, from, to)` | the first thing on the way: `.at`, `.far`, `.what`; or `.None` |
 | `kit.is_seen(from, towards, 60.0, 12.0, place)` | whether a place is in a cone, with nothing between |
 | `kit.torch_on(g.me)`, `kit.TORCH.shines_on(LEVEL, "gate")`, `kit.TORCH.shines_at(place)` | whether the player's torch is on; what its light would fall on |
-| `kit.lamp_shines_at(LEVEL, LIGHT, g.say, "lantern", kit.player())` | whether a lamp's light falls there |
+| `kit.lamp_shines_at(LEVEL, LIGHT, g.say, "lantern", kit.player())` | whether a lamp's light falls there; what is `.with` the lamp is not in its way |
+| `kit.lamp_shines_on(LEVEL, LIGHT, g.say, "lantern", "gate")` | whether some of it falls on a piece: its middle, a side or a corner. Of a model, on what stands over its foot |
+| `kit.stands_in(LEVEL, "bush")` | whether the player stands in a mark, or in a piece that is `.air()` |
 | `kit.depth_of(LEVEL, "player")`, `kit.stepped_in_water(LEVEL, "player")` | metres of water over the feet; `.In` or `.Out` in the tick it happens (`after` only) |
 | `kit.stands_on(LEVEL, "player")`, `kit.piece_now(LEVEL, "gate")`, `kit.person_now(LEVEL, "guard")` | what is under them; where a thing or a person is now |
 | `kit.puts(LEVEL, "player", feet, degrees)` | puts somebody elsewhere at once; false if there is no room |
@@ -126,7 +128,7 @@ In `light.blood`, into the list under `lamps`. In a hand, `at` does not count, a
 `wire: 1.2, sway: 6.0` hangs one on 1.2 m of wire and swings it by 6 degrees; `.turns(24.0)` turns a cone by 24 degrees a second. The game puts one elsewhere with
 `g.say.moves(LIGHT, "alley", kit.at(..), .Some(kit.at(..)))`, in every tick it is not where the file hangs it. Shadow, beam, glass and hum go with it, and every
 piece that is `.with` it and `.air()`, as a lantern of `RECIPES.md`. No hash
-knows of it unless you ask `kit.lamp_shines_at`.
+knows of it unless you ask `kit.lamp_shines_at`. What is in a hand has no name: it is where the lamp is, and `kit.lamp_now` says where that is.
 
 ## A scene
 
@@ -181,6 +183,8 @@ At the end of `after`:
 
 A loop is `.at(kit.at(..))`, `.on("NAME")` of a piece or a person, or `.everywhere()`; `g.say.loud(LEVEL, "rain", 0.3)` turns it down, said in every tick. Walls muffle it and halls
 ring with it as with the engine's own. `.speech()` marks a voice, and the rest is turned down under it. `./duniya listen` says what came of it: nobody here can hear.
+On a page for a browser all of them come after the first picture, packed to a fifth; `.first()` is for the one that must be there before it. A noise like rain packs worst: `"whole": ["sounds/rain.wav"]`
+in `page` of `app.json` sends it as it is.
 
 ## Clothes
 
@@ -204,7 +208,8 @@ rule and no hash knows of them. A changed line begins the place anew, as any cha
 ## Where there is no way, and a lift
 
 `g.folk.heads(LEVEL, "porter", place, kit.pace(1.3))` is `goes` with an answer: `.trip` is `.Goes`, `.There`, `.NoWay` or `.Waits`, `.left` is how many metres are left, and `.waits_for(LEVEL)`
-names what they wait for. In `.NoWay` they go as near as they get; `kit.Walk { nearest: false, ..kit.pace(1.3) }` stays. `kit.Walk` has the other numbers: how near is there, how fast they turn.
+names what they wait for. What they wait for may stand still somewhere else for ever: after `kit.Walk.patience`, 8 seconds, the answer is `.NoWay`, `.waits_for` still names it,
+and a round goes on to its next stop (`kit.Hunter` has the number too). They cross as soon as it comes. In `.NoWay` they go as near as they get; `kit.Walk { nearest: false, ..kit.pace(1.3) }` stays. `kit.Walk` has the other numbers: how near is there, how fast they turn.
 
 What moves is ground for them **where it rests**, if the level says where. In `level.blood`, into the list under `let all`: a loft, and a lift to it.
 

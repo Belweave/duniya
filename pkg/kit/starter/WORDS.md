@@ -43,6 +43,11 @@ Escape, or the pad's Menu, stops the game: no tick runs, and the tape does not k
 choose: `.GoesOn`, `.Leaves`, or `.Presses(.Other)`, which is a button of the game's pressed in the next tick, so that starting again or a torch is a choice as well. `at` is the one that is chosen now.
 With an empty `menu` Escape stops and goes on.
 
+## Before the first click
+
+A browser gives a game its sound and the mouse only after somebody has clicked or pressed a key. Until then `f.waits` is true, on a page and never in an app: say there what the hands do, and that one may click.
+The page itself puts nothing over your game.
+
 ## Look at it
 
 ```sh

@@ -9,7 +9,7 @@ Most of it is a port: [COPIED.md](COPIED.md) says of what, and what was changed.
 
 ```sh
 blood test pkg/sound                    # makes no sound
-python3 pkg/sound/tools/plant.py        # plants 54 faults here and in the way to the device, each of which a test must catch
+python3 pkg/sound/tools/plant.py        # plants 62 faults here and in the way to the device, each of which a test must catch
 pkg/sound/tools/listen.sh FILE.wav      # what is wrong with it, and a picture of it in pkg/sound/out
 pkg/sound/tools/listen.sh --scene FILE.wav      # footsteps round you in a stone room, half of them behind a wall that opens
 tools/quiet.sh run python3 pkg/sound/tools/time.py      # how long a block takes with 64 placed voices
@@ -31,6 +31,7 @@ let report = sound.analyse(m.record("ten seconds", 10.0))        // and its text
 |---|---|
 | `Clip` | Recorded sound: one channel or two, a rate, loop points, and where it came from. `looped(fade)` makes a seamless loop of it, `fade`, `scale`, `resampled`, `to_mono`. |
 | `wav_decode`, `wav_encode` | WAV in (8 to 32 bits, float, A-law, mu-law, two kinds of ADPCM, any number of channels) and out (16, 24, float). A broken file is refused in words. |
+| `qoa_encode`, `decode`, `unpacking` | A clip packed to a fifth of a 16-bit WAV, for a game's page, and back. `decode` reads either kind, by its first four bytes. `unpacking` and `step(frames)` read one while a game plays on: a piece asks for no memory. |
 | `Mixer.add`, `play`, `play_at` | A clip kept, and a voice of it. `Play` says bus, gain, pitch, pan, priority, loop, the exact sample to start on (`at`), where in the sound (`from`), fade and place. |
 | `Voice` | A slot and the how-manieth voice in it. After its sound has ended every call with it does nothing. `stop`, `pause`, `set_gain`, `set_pitch`, `set_pan`, `move_to`, `set_place`, `playing`, `level`. |
 | `Place`, `Listener` | Where a sound is, how it spreads (a point, a ball, a box, a line, a cone) and dies away; where the ears are and how wide the head. |

@@ -22,7 +22,17 @@ MEMORY = "a picture of a shot asks for no memory, nor does one with a hand on it
 WALL = "a wall that is gone through, one that is nearly touched and a man who is run over are named, with the second"
 SEEN = "who should be seen is missed when they leave the picture and when something stands before them, and what it is is said"
 GLIDE = "a glide of plain looks is read too: one that takes its time has nothing, and one that jerks is a fault with what mends it"
+ON = "a loop on somebody, on the player and on a thing is where they are, also when the ears are made while the daemon has the world"
+COMES_LATE = "a sound that comes while the game is played: a loop comes in where it would have been, one that is played once is heard if it is hardly late, and not if it is"
+MOUSE = "the mouse is taken only in a game that it turns the look of, and let go when that changes"
+NAMED = "a lamp that a game speaks of is meant by its name in the light that is drawn, and one that is gone is not dimmed"
+GOES_ON = "a world goes on when only what is seen is another, and what is on the chip is put there again"
+ITEMS = "what a light has another of is said by name, and nothing is said of what is as it was"
 RAN = "a scene that ran is read as it ran: each shot over its own ticks, also the one that followed somebody"
+OWN_POST = "a cone with no shadow goes past what it is with, its own post, and what cuts another off is said by name"
+FALLS = "a light falls on a piece when it falls on some of it: set in a wall, flat on the ground, a model, only seen, and with the lamp's own post in the way"
+IN_HAND = "what is in somebody's hand and has a name is refused, for the game would be told of where it is not; with no name it goes along"
+CUT = "one who hunts walks a round past a gap whose bridge does not come: there is no way, and it goes on to the next stop; when the bridge is there it goes over"
 
 OFF = "a prompt keeps off the player while the camera goes all the way round, and never jumps where it is seen"
 RIM = "a mark whose place is out of sight stays at the rim, points there, or goes"
@@ -61,6 +71,22 @@ PLANTS = [
     ("a phone's notch is not kept clear of", "speech.blood", "w.canvas.safe = safe\n", "w.canvas.safe = text.rect(0.0, 0.0, size.width.to_f32(), size.height.to_f32())\n", SAFE, "dots at the left"),
     ("what stands on the screen is laid out anew in every picture", "speech.blood", "    let lens: Option<gfx.Lens> = if w.sight.camera", "    let more: Vec<f32> = Vec.with_capacity<f32>(4)\n    more.push(1.0)\n    let lens: Option<gfx.Lens> = if w.sight.camera", QUIET, "heap_budget_exceeded"),
     ("a choice of the game's presses nothing", "hand.blood", "goes_on = true; h.presses = k.bit()", "goes_on = true; h.presses = 0", MENU, "the ticks' buttons are"),
+    ("a loop that comes late begins at its beginning", "own.blood", "        let at = gone.to_u64()\n", "        let at = 0 * gone.to_u64()\n", COMES_LATE, "off one that was there"),
+    ("a loop that comes late counts the time it was held for", "heard.blood", "std.num.max(m.now - h.own.held_at, sound.PAUSE_RUNS) - sound.PAUSE_RUNS }", "0 }", COMES_LATE, "held meanwhile"),
+    ("a bell that comes far too late is rung", "own.blood", "const STILL: u64 = 9600", "const STILL: u64 = 96000", COMES_LATE, "far too late"),
+    ("every game takes the mouse", "hand.blood", "h.held && (h.touch.mouse != 0.0 || h.touch.mouse_up != 0.0)", "h.held", MOUSE, "it is taken"),
+    ("a loop on somebody who is not there yet is all round", "own.blood", "if at is .None && s.heard is .On { .. } { at = .Some(phys.Vec3 {}) }", "", ON, "it is not at a place"),
+    ("a lamp is meant by its place in a list", "took.blood", "if r.meant.is_empty() { return said }", "if true { return said }", NAMED, "r.dims[2]"),
+    ("a shader is not seen to be another", "brought.blood", "if s.seen.is_empty() && s.light.shaders.is_empty() && s.screen.mark == 0 { return s.mark() }", "if s.seen.is_empty() { return s.mark() }", GOES_ON, "chip_mark"),
+    ("a lamp ends at its own post", "lamps.blood", "{ b => !r.is_with(place, b) }", "{ _b => true }", OWN_POST, "lamp 0 hangs 3.2 m over the ground"),
+    ("a light is asked for at a piece's middle only", "../../kit/src/ask.blood", "for i in 0..SPOTS {", "for i in 0..1u32 {", FALLS, "the torch shines on tile"),
+    ("a model is asked for by what is over it too", "../../kit/src/ask.blood", "!h.known && up < 0.1", "false", FALLS, "shines on"),
+    ("the lamp's own post is in the way of a question", "../../kit/src/ask.blood", "if l.pieces[i].with != lamp { return h }", "if true { return h }", FALLS, "and in-the-bush\n"),
+    ("nobody stands in what is only seen", "../../kit/src/do.blood", "if l.pieces[n].kind is .Air {", "if false {", FALLS, "and past-its-post"),
+    ("a named thing goes with a hand", "place.blood", "{ if !p.name.is_empty() {\n            return", "{ if false {\n            return", IN_HAND, "a named glass in the hand"),
+    ("one waits for a bridge for ever", "../../kit/src/ways.blood", "{ h.trip = .NoWay }", "{ h.trip = .Waits }", CUT, "its stops were [0, 1]"),
+    ("what stands still is taken for what comes", "../../kit/src/ways.blood", "const STANDS_STILL: f32 = 0.05", "const STANDS_STILL: f32 = -1.0", CUT, "its stops were [0, 1]"),
+    ("a text ends a field where it has a bracket", "took.blood", "else if c == 34 { quoted = true }", "else if c == 1 { quoted = true }", ITEMS, "another code"),
 ]
 
 planting.main("pkg/stage", "pkg/stage/src/", PLANTS)
