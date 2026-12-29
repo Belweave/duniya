@@ -332,7 +332,7 @@ PLANTS = [
      "    let receipt = Stage.swap(mut s.sessions[0], mut s.world)\n", "    let receipt = Stage.swap(mut s.sessions[0], mut s.world)\n    if receipt.taken() {\n        let made = try { world.build(s.level)? } catch { _ => fail stopped(\"planted\") }\n        let again = Stage.open(s.plan.setup(s.level, made.moving()), s.sessions[0].id())?\n        s.close()\n        s.sessions.push(move again)\n        s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))\n    }\n",
      "drive", "tick 100, before the swap and after it: the game's rows and the world are kept"),
     ("drive: the tape forgets which image ran from which tick", "pkg/daemon/src/scene.blood",
-     "    world.TapeFile.encode(s.level, s.start, saved, s.images.view_of(), s.tape, mut out)", "    let first: Vec<world.ImageAt> = if s.images.is_empty() { [] } else { [s.images[0].clone()] }\n    world.TapeFile.encode(s.level, s.start, saved, first.view_of(), s.tape, mut out)",
+     "    world.TapeFile.encode(s.home, s.start, saved, s.images.view_of(), s.tape, mut out)", "    let first: Vec<world.ImageAt> = if s.images.is_empty() { [] } else { [s.images[0].clone()] }\n    world.TapeFile.encode(s.home, s.start, saved, first.view_of(), s.tape, mut out)",
      "drive", "tick 250, recorded across two swaps and replayed from the file"),
     ("drive: a swap that is refused is an error", "pkg/daemon/src/world_commands.blood",
      "    let (before, did, tape) = Worlds.swap()?\n", "    let (before, did, tape) = Worlds.swap()?\n    if did.how == \"refused\" { fail daemon.refusal(.DaemonFailed, did.line, \"mend the sources\") }\n",

@@ -81,6 +81,15 @@ V_PILOT = "somebody who flies never pulls a wing past where it lets go"
 V_ALONG = "who goes along a line gets on"
 V_PACE = "a good driver's line stays on the road"
 V_DRIVER = "who drives steers at the line"
+V_MOVED = "an effect that a game moves goes with what it is moved by"
+V_NAMED = "a game moves an effect by its name as it moves a lamp"
+V_EDGE = "inner edge goes round a tight bend in steps of a few degrees"
+V_MEETS = "a line that comes round meets itself in place and in picture"
+V_LEANS = "a road leans into its bends, takes its edges along"
+V_ALONG_IT = "a mesh that says how its picture lies is lit along the picture"
+V_FOREIGN = "own method on a type of another package"
+V_ROOM = "a rival leaves who is beside them the road that they are on"
+V_GUARD = "who guards moves over once before who comes up behind"
 V_HELD = "two bodies are held as was said"
 V_REFUSED = "what cannot be joined is not"
 V_FORCE = "a force holds a body up through a tick"
@@ -180,7 +189,7 @@ PLANTS = [
     ('shown: asked twice for a tick it stands still', 'stage', FORTH, '    if f.tick != .Some(tick) {\n', '    if true {\n', F_AGAIN),
     ('shown: after a rewind it slides in', 'stage', FORTH, 'if tick == 0 || f.tick != .Some(tick - 1) { f.before.clear()', 'if tick == 0 { f.before.clear()', F_AGAIN),
     ('shown: a swap leaves the forms that were', 'stage', FORTH, '    try { r.cast_forms(said.level, said.models)? } catch { NoPlace', '    try { if false { r.cast_forms(said.level, said.models)? } } catch { NoPlace', F_AGAIN),
-    ('shown: how far it is seen is not heeded', 'stage', FORTH, '(one.far > 0.0 && at.position.sub(eye).length() > one.far)', 'false', F_WAY),
+    ('shown: how far it is seen is not heeded', 'stage', FORTH, '(one.far > 0.0 && r.nearest_eye(eye, at.position) > one.far)', 'false', F_WAY),
     ('shown: its tint does not reach the frame', 'stage', FORTH, 'casts: b.casts, tint: c_of(tint), lit })', 'casts: b.casts, lit })', F_WAY),
     ('shown: a form that is not there is not told', 'stage', FORTH, 'if f.wrong.len() < 4 && !f.wrong.contains(y) { f.wrong.push(y.clone()) }', 'if false { f.wrong.push(y.clone()) }', F_WORDS),
     ('shown: a form of more pieces is the first of them', 'stage', FORTH, '        for b in c.bits {\n', '        for b in c.bits.view_of()[0..1] {\n', F_WAY),
@@ -216,7 +225,26 @@ PLANTS = [
     ('course: who cuts across gets on', 'kit', "pkg/kit/src/course", '        if j == a.at || l.from(j, p) >= l.from(a.at, p) { break }\n        a.gone += ', '        if j == a.at || a.gone > 9000.0 { break }\n        a.gone += ', V_ALONG),
     ('course: the wrong way is not told', 'kit', "pkg/kit/src/course", 'wrong: a.wrong > 0.5', 'wrong: false', V_ALONG),
     ('course: a bend is taken at any pace', 'kit', "pkg/kit/src/course", 'v[i] = std.f32.min(v[i], root(v[j] * v[j] + 2.0 * brakes', 'v[i] = std.f32.max(v[i], root(v[j] * v[j] + 2.0 * brakes', V_PACE),
+    ('effect: what it threw out is dragged along', 'stage', "pkg/stage/src/swarms", 'velocity.sub(g.goes)', 'velocity', V_MOVED),
+    ('effect: what fills its box is dragged along', 'stage', "pkg/stage/src/swarms", 'travelled.sub(k3(g.effect.at.sub(home)))', 'travelled', V_MOVED),
+    ('effect: it is not turned', 'stage', "pkg/stage/src/swarms", 'velocity: turned_to(b.towards, s.velocity)', 'velocity: s.velocity', V_MOVED),
+    ('effect: a leap is taken for a flight', 'stage', "pkg/stage/src/swarms", 'if d.length() < 1.0 { way', 'if d.length() < 9000.0 { way', V_MOVED),
+    ('effect: only lamps are moved', 'kit', "pkg/kit/src/lamps", 's.puts.push(Put { lamp: EFFECTS_FROM + i, at, to }); return', 'return', V_NAMED),
+    ('effect: a name that nothing has is passed over', 'kit', "pkg/kit/src/say", ' if s.wrong.len() < 4 && !s.wrong.contains(why)', ' if false && !s.wrong.contains(why)', V_NAMED),
+    ('road: from place to place it is straight', 'kit', "pkg/kit/src/roads", 'within((angle_between(a, b) / 2.0).ceil(), 1.0, 16.0)', 'within(1.0, 1.0, 16.0)', V_EDGE),
+    ('road: it looks down', 'kit', "pkg/kit/src/roads", 'for x in [a, a + 1, a + row, a + 1, a + row + 1, a + row]', 'for x in [a, a + row, a + 1, a + 1, a + row, a + row + 1]', V_EDGE),
+    ('road: its picture does not meet itself', 'kit', "pkg/kit/src/roads", 'uvs.push((u, long[r] * fits))', 'uvs.push((u, long[r]))', V_MEETS),
+    ('road: a stretch begins as if nothing came before', 'kit', "pkg/kit/src/roads", 'l.before ?? b.scale(2.0).sub(c)', 'b.scale(2.0).sub(c)', V_MEETS),
+    ('road: it folds over', 'kit', "pkg/kit/src/roads", 'if place.sub(was).dot(way) < 0.0 { place = was }', '', V_LEANS),
+    ('road: it leans out of its bends', 'kit', "pkg/kit/src/roads", 'up * c - left * s', 'up * c + left * s', V_LEANS),
+    ('mesh: its bumps are lit as if its picture went along x', 'stage', "pkg/stage/src/dressed", 'if right is .Some(w) { w } else if', 'if', V_ALONG_IT),
+    ('load: takes what the app would not', 'live', "pkg/live/src/make", '    s.no_foreign_methods()?\n', '', V_FOREIGN),
     ('course: nobody is kept off', 'kit', "pkg/kit/src/course", '    d.pass = nearer(d.pass, want, dt * 5.0)\n', '    d.pass = 0.0\n', V_DRIVER),
+    ('course: nobody is left room', 'kit', "pkg/kit/src/course", 'let wide = 1.35 * o.size', 'let wide = 0.2 * o.size', V_ROOM),
+    ('course: they cut across who is beside them', 'kit', "pkg/kit/src/course", '    if by_left != by_right {\n', '    if by_left && by_right {\n', V_ROOM),
+    ('course: the line is taken for the middle', 'kit', "pkg/kit/src/course", '    out.aside = off\n', '', V_ROOM),
+    ('course: a feint draws them to and fro', 'kit', "pkg/kit/src/course", 'if d.holds <= 0.0 && off.abs() > 0.3', 'if off.abs() > 0.3', V_GUARD),
+    ('course: nobody guards', 'kit', "pkg/kit/src/course", 'd.guard = off * who.guards; d.holds = 2.5', 'd.holds = 2.5', V_GUARD),
     ('joint: a hinge has no end', 'play', "pkg/phys/src/joints", 'enable_limit: j.limited, lower_angle: j.low, upper_angle: j.high, enable_spring', 'enable_limit: false, lower_angle: j.low, upper_angle: j.high, enable_spring', V_HELD),
     ('joint: an old number names the next joint', 'play', "pkg/play/src/joined", 'if t & TICK_BITS == number >> 40 { .Some(j) } else { .None }', '.Some(j)', V_HELD),
     ('joint: two that stand are joined', 'play', "pkg/play/src/joined", '!(s.is_loose(a) || s.is_loose(b)) || ', '', V_REFUSED),

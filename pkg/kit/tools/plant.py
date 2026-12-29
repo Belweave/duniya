@@ -118,11 +118,11 @@ PLANTS = [
     ("an action lies where it stands in the list, whatever is before it", K + "hands.blood", "pub fn acts_of(text: str) -> Vec<Action> {\n", "pub fn acts_of(text: str) -> Vec<Action> {\n    if text.len() > 0 { return [] }\n", "pkg/kit", LIES),
     ("all that goes groans, asked or not", S + "place.blood", "p.kind is .Goes && p.groan > 0.0 { r.groans.push((r.named.len(), p.groan)) }", "p.kind is .Goes { r.groans.push((r.named.len(), 1.0f32)) }", "pkg/stage", QUIET),
     ("silence that was meant is called a fault", S + "listen.blood", "(e.expects() || !line.starts_with(\"SILENT\"))", "true", "pkg/stage", MEANT),
-    ("every lamp hums", S + "heard.blood", "for l in room.light.lamps { if l.hum > 0.0 && !h.unmade.contains(.Hum) { h.unmade.push(.Hum) } }", "h.unmade.push(.Hum); for i in 0..room.light.lamps.len() { h.lamps[i] = m.play(m.add(hum_sound()), sound.Play { looped: true }) }", "pkg/stage", QUIET),
+    ("every lamp hums", S + "heard.blood", "    h.own_begins(mut m, room, [])\n    h.stands_in(mut m, room)\n", "    h.own_begins(mut m, room, [])\n    h.stands_in(mut m, room)\n    h.hum = m.add(hum_sound())\n    for i in 0..room.light.lamps.len() { h.lamps[i] = m.play(h.hum, sound.Play { looped: true }) }\n", "pkg/stage", QUIET),
     ("feet are heard in a level that asks for none", S + "place.blood", "    r.steps = l.steps\n", "", "pkg/stage", QUIET),
     ("a gate groans no louder than another", S + "heard.blood", "GROAN * g.loud *", "GROAN *", "pkg/stage", QUIET),
     ("everybody else is heard where no steps are wanted", S + "others.blood", "    if r.room.steps <= 0.0 { return }\n", "", "pkg/stage", DRAWN),
-    ("who is a ball is left where they began", K + "body.blood", "    api.World.put_walker(0, at(r.v.x, r.v.y - WAIST, r.v.z).raw(), api.World.walker(0).facing)", "    true", "pkg/stage", BALL),
+    ("who is a ball is left where they began", K + "body.blood", "    api.World.put_walker(who, at(r.v.x, r.v.y - WAIST, r.v.z).raw(), api.World.walker(who).facing)", "    true", "pkg/stage", BALL),
     ("a push is told of no weight", K + "body.blood", "way.scale(api.World.mass(it).kg * DT)", "way.scale(DT)", "pkg/stage", BALL),
     ("a plate that is turned is asked as if it lay straight", K + "body.blood", "    let q = turn_of(p.turn)\n    let d =", "    let q = api.UPRIGHT\n    let d =", "pkg/stage", BALL),
     ("nobody is told how hard a thing was hit", K + "body.blood", "    let _ = api.World.tell(it, true)\n", "", "pkg/stage", BALL),
@@ -144,7 +144,7 @@ PLANTS = [
     ("kit's fire is not scenery's", K + "effects.blood", "velocity: at(0.0, w * 1.3, 0.0)", "velocity: at(0.0, w * 1.2, 0.0)", "pkg/stage", SAME_AS),
     ("a paint leans the other way", S + "covers.blood", "(dots[y * n + (x + n - 1) % n].high - dots[y * n + (x + 1) % n].high)", "(dots[y * n + (x + 1) % n].high - dots[y * n + (x + n - 1) % n].high)", "pkg/stage", PAINTED),
     ("a picture from a file stands on its head", S + "covers.blood", "(h.to_u64() - 1 - i / w.to_u64()) * w.to_u64()", "(i / w.to_u64()) * w.to_u64()", "pkg/stage", UPRIGHT),
-    ("a cover's pictures are counted from the patterns on", S + "lit.blood", "clothes + if r.room.player is .Some(_) { CLOTHES.to_u32() } else { 0 }", "clothes", "pkg/stage", SHARED),
+    ("a cover's pictures are counted from the patterns on", S + "lit.blood", "clothes + if r.room.sewn() { CLOTHES.to_u32() } else { 0 }", "clothes", "pkg/stage", SHARED),
     ("one sky turns into the other at once", S + "seen.blood", "{ out.b = b.a; out.part = t }", "{ out.a = b.a }", "pkg/stage", SKIES),
     ("what lies behind the camera holds the lens", S + "lens.blood", "f.open * scenery.ease(0.05, 0.4, off)", "f.open", "pkg/stage", HELD_ON),
     ("a mirror shows its far side", S + "mirrors.blood", "if eye.sub(at.position).dot(out) < 0.0 {", "if eye.sub(at.position).dot(out) > 0.0 {", "pkg/stage", TWO),
@@ -264,7 +264,7 @@ PLANTS = [
 ]
 # These need the program: what must be in the trial's words is that it did not hold.
 TRIAL = [
-    ("a tape is played on other models", D + "scene.blood", "s.shown[0].room.shelf.mark(first)", "first", "tape-run tapes/models.tape --session letter"),
+    ("a tape is played on other models", D + "scene.blood", "s.shown[0].start_mark(first)", "first", "tape-run tapes/models.tape --session letter"),
     ("a changed level is swapped in as if it were the same", D + "scene.blood", "if said.mark() != s.mark { return restarted(", "if false { return restarted(", "another level begins the place anew, and says so"),
     ("a changed lamp is not taken", D + "scene.blood", "    draws_by(mut s, place, id)\n", "", "the picture is another one"),
     ("a look says nothing of the player", D + "light.blood", "if id == stage.WALKER { mine += 1;", "if false { mine += 1;", "the player is on it"),

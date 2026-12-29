@@ -22,7 +22,8 @@ def lean(px, pz, vx, vz, x, z, soft=1.0, ticks=8, going=0.0):
     ax, az = soft * 4.0 * (x - px) - 3.0 * vx, soft * 4.0 * (z - pz) - 3.0 * (vz - going)
     hard = math.hypot(ax, az)
     held = 0 if hard < 0.6 else min(ticks, max(1, round(ticks * hard / 8)))
-    if held: do("step", str(held), "--to", f"{px + 5 * ax / hard:.2f},{pz + 5 * az / hard:.2f}")
+    # Up on the stick is north-east, as the camera looks (`ROUND` in feel.blood).
+    if held: way = math.radians(45) - math.atan2(ax, az); do("step", str(held), "--push", f"lean={math.sin(way):.3f},{math.cos(way):.3f}")
     if held < ticks: do("step", str(ticks - held))
 
 

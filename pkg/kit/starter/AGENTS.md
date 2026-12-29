@@ -21,6 +21,7 @@ changes, only this game's own code is built, in under a second or two.
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `FILM.md` | a scene filmed for a film studio, cut there by hand, and brought back as code |
 | `DRIVES.md`, `drives/` | a kart, a lorry with its trailer, a boat on waves, two aeroplanes, a helicopter: a file each, to be copied into `game/src/` and changed; a road, and rivals who drive it. Nothing the game reads |
+| `PLACES.md` | a game with nobody in it, one that is begun again, one of several places: cards on a table, a race once more, a ship from harbour to island. Nothing the game reads |
 | `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
 | `LOOKS.md` | a look of its own: a lens, a sky, a sun or a moon, mirrors, skin, surfaces and particles of your own, a cartoon, a light of your own or none at all, and how much of the picture is reckoned. Nothing the game reads |
 | `app.json`, `app/icon.png` | the name and the icon of the finished app or page |

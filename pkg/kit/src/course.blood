@@ -11,12 +11,19 @@ namespace kit
 @derive(Eq, Show) pub struct Line {
     /// About evenly apart.
     places: Vec<V3>
-    /// How far it is from there to either side of the road, in metres.
+    /// How far it is from there to the nearer side of the road, in metres.
     half: Vec<f32>
+    /// How far to the left of the road's middle it lies there (`cut`); empty where it is the middle.
+    aside: Vec<f32> = []
     /// How fast it can be driven there, in m/s (`paced`); empty before.
     paces: Vec<f32> = []
     /// Whether the last place comes before the first.
     closed: bool = true
+    /// How many degrees it leans to the left there (`banked`, roads.blood); empty: it lies level.
+    banks: Vec<f32> = []
+    /// Of a stretch of a longer line: the place before its first and the one after its last.
+    before: Option<V3> = .None
+    after: Option<V3> = .None
 }
 fn Line.later(l: Line, i: u64, by: u64) -> u64 { if l.closed { (i + by) % l.places.len() } else { std.num.min(i + by, l.places.len() - 1) } }
 fn Line.sooner(l: Line, i: u64) -> u64 { if i > 0 { i - 1 } else if l.closed { l.places.len() - 1 } else { 0 } }
@@ -47,6 +54,10 @@ pub fn line(through: Vec<V3>, half: f32, every: f32, closed: bool) -> Line {
     let sides: Vec<f32> = [half for _ in out]
     Line { places: move out, half: move sides, closed }
 }
+/// How far to the left of the road's middle it lies there.
+pub fn Line.from_middle(l: Line, i: u64) -> f32 { if l.aside.is_empty() { 0.0 } else { l.aside[i] } }
+/// How much road there is there to the left of it, and to the right.
+pub fn Line.room(l: Line, i: u64) -> (f32, f32) { let a = l.from_middle(i); (l.half[i] + a.abs() - a, l.half[i] + a.abs() + a) }
 /// Which way it goes at a place of it, level and one metre long.
 pub fn Line.way(l: Line, i: u64) -> V3 { flat(l.places[l.later(i, 1)].sub(l.places[l.sooner(i)])).unit() }
 /// How much it bends there: one over the metres of its circle, to the left positive.
@@ -99,6 +110,7 @@ pub fn Line.cut(l: Line, margin: f32, rounds: u32) -> Line {
         // What is left of the road on the nearer side.
     } } }
     for i in 0..n { out.half[i] = l.half[i] - off[i].abs() }
+    out.aside = off
     out
 }
 /// How fast it can be driven at each place: `top` m/s at most, as much sideways as `aside` m/s² in a bend and over a crest, gaining and braking by so much.
@@ -166,7 +178,16 @@ pub fn Along.goes(mut a: Along, l: Line, p: V3, goes: V3, gates: u64) -> OnLine 
 }
 /// Where to begin again: at the last gate, on the line and looking along it, `over` it by so many metres; with `aside` to the left. A body is put there by `kit.put`.
 pub fn Along.again(mut a: Along, l: Line, over: f32, aside: f32) -> Pose {
-    while a.at != a.gate { let j = l.sooner(a.at); a.gone -= l.places[j].sub(l.places[a.at]).length(); if j > a.at { a.laps -= 1 }; a.at = j }
+    // By the short way: who rolled back behind it, or stands before the first, goes on to it.
+    let (n, back) = (l.places.len(), if a.at >= a.gate { a.at - a.gate } else { a.at + l.places.len() - a.gate })
+    let closed = l.later(n - 1, 1) != n - 1
+    let on = if closed { n - back < back } else { a.at < a.gate }
+    while a.at != a.gate {
+        let j = if on { l.later(a.at, 1) } else { l.sooner(a.at) }
+        let d = l.places[j].sub(l.places[a.at]).length()
+        if on { a.gone += d; if j < a.at { a.laps += 1 } } else { a.gone -= d; if j > a.at { a.laps -= 1 } }
+        a.at = j
+    }
     a.wrong = 0.0
     let way = l.way(a.gate)
     Pose { at: l.places[a.gate].add(at(way.z * aside, over, 0.0 - way.x * aside)), turn: facing_of(way) }
@@ -189,14 +210,17 @@ pub fn put(body: u64, p: Pose) -> bool needs { api.World } { api.World.put_body(
     /// How far they stray from it, and how hard they press: somebody who drives badly strays by a metre and presses at 0.8.
     strays: f32 = 0.0
     presses: f32 = 1.0
+    /// How far they move over before somebody who comes up from behind to pass: 0 never, 1 wholly into their way. Once, and they hold it; beside each other everybody leaves room.
+    guards: f32 = 0.0
 }
 /// Somebody who drives, as they are now: a part of the state.
-@derive(Copy, Eq, Show, std.Json) pub struct Driver { along: Along = Along {}, pass: f32 = 0.0, stuck: f32 = 0.0, backs: f32 = 0.0 }
+@derive(Copy, Eq, Show, std.Json) pub struct Driver { along: Along = Along {}, pass: f32 = 0.0, stuck: f32 = 0.0, backs: f32 = 0.0, guard: f32 = 0.0, holds: f32 = 0.0 }
 /// Another one on the road, for who drives to keep off: where, how fast, and how long and wide it is about its middle.
 @derive(Copy, Eq, Show) pub struct Other { at: V3, goes: V3, size: f32 = 1.4 }
 
 /// WHAT THEY DO IN THIS TICK. `most`: how many degrees all the way over is now (`Steering.reach`); `base`: metres between the axles. They steer at a place of the line ahead, go as fast as it can be
-/// driven, pass who is slower on the side with more room, and back out when they are stuck. After pure pursuit (Coulter, 1992).
+/// driven, pass who is slower on the side with more room, leave who is beside them a kart's width of the road, move over once before who attacks if they guard, and back out when they are stuck.
+/// After pure pursuit (Coulter, 1992).
 pub fn Driver.drives(mut d: Driver, who: Rival, l: Line, r: Rig, most: f32, base: f32, others: Vec<Other>) -> Pedals {
     let (dt, pace, p) = (0.016666668f32, r.pace(), r.pose.at)
     let _ = d.along.goes(l, p, r.goes, 0)
@@ -207,21 +231,58 @@ pub fn Driver.drives(mut d: Driver, who: Rival, l: Line, r: Rig, most: f32, base
     // Who is before them and slower is passed; who is close is kept off.
     let (f, left) = (r.ahead(), r.left())
     let (want, follow) = (0.0f32, 1000.0f32)
+    let ((left_now, right_now), here) = (l.room(d.along.at), l.way(d.along.at))
+    // Between how far to the left and to the right of the line they may be: the road, less what somebody beside them needs of it.
+    let (free_left, free_right) = l.room(i)
+    let (most_left, most_right) = (std.f32.max(free_left - 0.6, 0.0), 0.0 - std.f32.max(free_right - 0.6, 0.0))
+    let (attack, by_left, by_right) = (false, false, false)
+    d.holds = std.f32.max(d.holds - dt, 0.0)
     for o in others {
         let to = o.at.sub(p)
         let (gap, off) = (to.dot(f), to.dot(left))
         let closing = pace - o.goes.dot(f)
+        // Where the other is on the road, from the line, to the left.
+        let lies = o.at.sub(l.places[d.along.at]).dot(at(here.z, 0.0, 0.0 - here.x))
+        let wide = 1.35 * o.size
+        if gap.abs() < 1.6 * o.size && off.abs() < 3.5 * o.size {
+            // BESIDE. The other keeps the road that they are on, from there to its edge. The line may swing to their side ahead: so it is reckoned from the road's middle.
+            let ahead = lies + l.from_middle(d.along.at) - l.from_middle(i)
+            if off > 0.0 { by_left = true } else { by_right = true }
+            if off > 0.0 { most_left = std.f32.min(most_left, std.f32.min(ahead, free_left - 0.6) - wide) } else { most_right = std.f32.max(most_right, std.f32.max(ahead, 0.6 - free_right) + wide) }
+        } else if gap < 0.0 && gap > -4.5 * o.size && closing < -0.3 && off.abs() < 2.5 * o.size && who.guards > 0.0 {
+            // BEHIND, AND QUICKER. They move over once, and hold that for as long as it lasts.
+            if d.holds <= 0.0 && off.abs() > 0.3 { d.guard = off * who.guards; d.holds = 2.5 }
+            attack = true
+        }
         if gap > 0.3 && gap < 5.0 * o.size + std.f32.max(closing, 0.0) * 1.4 && off.abs() < 1.6 * o.size {
-            want = if off > 0.0 { off - 2.0 * o.size } else { off + 2.0 * o.size }
+            // On the side they are on already, unless there the road ends.
+            let (on_left, on_right) = (lies + 2.0 * o.size, lies - 2.0 * o.size)
+            let to_left = if on_left > left_now - 0.6 { false } else if on_right < 0.6 - right_now { true } else { off <= 0.0 }
+            want = if to_left { on_left } else { on_right }
             if gap < 3.5 * o.size && off.abs() < o.size { follow = std.f32.min(follow, o.goes.dot(f) + gap - 2.5 * o.size) }
-        } else if gap.abs() < o.size && off.abs() < 1.5 * o.size { want -= side_of(off) * (1.5 * o.size - off.abs()) }
+        }
     }
     d.pass = nearer(d.pass, want, dt * 5.0)
-    let room = std.f32.max(l.half[i] - 0.6, 0.0)
-    let aside = within(who.lane + d.pass + who.strays * core.maths.sin(d.along.gone * 0.11 + who.lane * 5.0), 0.0 - room, room)
+    if !attack && d.holds <= 0.0 { d.guard = nearer(d.guard, 0.0, dt * 2.0) }
+    let own = who.lane + d.pass + d.guard + who.strays * core.maths.sin(d.along.gone * 0.11 + who.lane * 5.0)
+    // Boxed in: they drop back, and there is room again.
+    if most_right > most_left { follow = std.f32.min(follow, pace - 1.5); most_right = 0.5 * (most_left + most_right); most_left = most_right }
+    let aside = within(own, most_right, most_left)
     let to = l.places[i].add(at(way.z * aside, 0.0, 0.0 - way.x * aside)).sub(p)
     let (x, z) = (to.dot(left), to.dot(f))
     let steer = angle(2.0 * base * x, std.f32.max(x * x + z * z, 1.0))
+    // Who steers at a place far ahead cuts across what lies between. With somebody beside them they turn no further to that side than every nearer place of their own lane asks.
+    if by_left != by_right {
+        let (k, off_middle) = (l.later(d.along.at, 1), aside + l.from_middle(i))
+        while k != i {
+            let (w, a) = (l.way(k), off_middle - l.from_middle(k))
+            let t = l.places[k].add(at(w.z * a, 0.0, 0.0 - w.x * a)).sub(p)
+            let (u, v) = (t.dot(left), t.dot(f))
+            if v > base * 1.6 { let s = angle(2.0 * base * u, u * u + v * v); steer = if by_left { std.f32.min(steer, s) } else { std.f32.max(steer, s) } }
+            k = l.later(k, 1)
+            if k == l.later(k, 1) { break }
+        }
+    }
     d.stuck = if pace.abs() < 0.7 && d.backs <= 0.0 { d.stuck + dt } else { 0.0 }
     if d.stuck > 1.5 { d.backs = 1.2; d.stuck = 0.0 }
     d.backs = std.f32.max(d.backs - dt, 0.0)

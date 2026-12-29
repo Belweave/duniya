@@ -35,11 +35,13 @@ KARTS = [
     ("hired", "bump", "tips", 0.0, 0.05, "knocked aside: how far it leant"), ("played", "bump", "tips", 0.0, 0.05, "knocked aside: how far it leant"), ("hired", "bump", "straight", 0.0, 5.0, "degrees aslant afterwards"), ("played", "bump", "straight", 0.0, 5.0, "degrees aslant afterwards"),
     ("hired", "hill", "top", 0.2, 4.0, "m up a hill of 60 degrees"), ("played", "hill", "top", 0.2, 4.0, "m up a hill of 60 degrees"), ("hired", "hill", "tips", 0.0, 1.3, "on it: how far it leant"), ("played", "hill", "tips", 0.0, 1.3, "on it: how far it leant"),
     ("hired", "backwards", "top", 6.0, 13.0, "m/s backwards"), ("played", "backwards", "top", 8.0, 14.0, "m/s backwards"),
+    ("hired", "braked bend", "slides", 1.0, 25.0, "degrees aslant at the most, braking hard in a bend"), ("played", "braked bend", "slides", 0.0, 25.0, "degrees aslant at the most, braking hard in a bend"),
+    ("hired", "all at once", "slides", 0.0, 40.0, "degrees aslant with wheel, gas and handbrake all at once"), ("played", "all at once", "slides", 20.0, 40.0, "degrees aslant with wheel, gas and drift key all at once"),
 ]
-TASKS = ["parked", "sprint", "circle", "fast circle", "drift", "kerb", "half kerb", "jump", "sixty", "bump", "hill", "backwards"]
+TASKS = ["parked", "sprint", "circle", "fast circle", "drift", "kerb", "half kerb", "jump", "sixty", "bump", "hill", "backwards", "braked bend", "all at once"]
 OTHERS = {
     "lorry: seconds to 50": (10, 20), "lorry: metres from 50 to a stand": (12, 24), "lorry: how far the trailer bent, degrees": (0, 6), "lorry: how far it leant": (0, 0.01), "lorry: metres of its tightest circle": (4.5, 9),
-    "boat: top m/s": (13, 21), "boat: seconds until it planes": (1.2, 5), "boat at speed: how much of it is under": (0.01, 0.12), "boat: metres of its circle": (12, 45), "boat ahead: how far it leant": (0, 0.1), "boat round: how far it leant": (0, 0.15),
+    "boat: top m/s": (13, 21), "boat: seconds until it planes": (2.8, 5.5), "boat at speed: how much of it is under": (0.01, 0.12), "boat: metres of its circle": (12, 45), "boat ahead: how far it leant": (0, 0.1), "boat round: how far it leant": (0, 0.15),
     "boat at rest: how far it leant": (0, 0.1), "boat at rest: highest": (0.2, 0.7), "boat at rest: deepest": (0.0, 0.4),
     "glider: metres ahead for one down": (18, 34), "glider: m/s": (22, 32), "plane: metres until it is up": (180, 420), "plane: height after 25 s": (30, 110), "plane: m/s": (29, 48), "plane: bank held, degrees": (26, 34), "plane: seconds for a whole turn": (30, 60), "plane: metres lost in steep turns to both sides": (-20, 12),
     "stall: how steep it lay to the air, degrees": (17, 60), "stall: degrees off its course a while after": (0, 10), "stall: m/s after": (30, 60),
@@ -85,7 +87,7 @@ def main(a):
         for _ in range(10): do("step", "300")
         karts = {}
         for who, task, field, low, high, what in KARTS:
-            i = TASKS.index(task) + (12 if who == "played" else 0)
+            i = TASKS.index(task) + (len(TASKS) if who == "played" else 0)
             if i not in karts: karts[i] = fields(f"all.{i}")
             hold(f"kart {'for hire' if who == 'hired' else 'for play'}, {task}: {what}", float(karts[i][field]), low, high)
         for path, bands in (("others.said", OTHERS), ("tied.said", TIED)):

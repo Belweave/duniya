@@ -35,7 +35,12 @@ pub struct Heard {
     own: Own = Own {}
     gates: Vec<Gate> = []
     once: [sound.Voice; 8] = [sound.Voice {}; 8]
+    /// Which of these are at a place, and so end when somebody goes to another place of the game.
+    placed: [bool; 8] = [false; 8]
     next: u64 = 0
+    /// The place that all of this is heard in, and the sounds of the others' levels where somebody was already.
+    of: sim.Name = sim.Name {}
+    elsewhere: Vec<(sim.Name, Own)> = []
     /// For how many ticks each foot of the player has been up: as their figure has it, if there is one.
     up: [u64; 2] = [0; 2]
     /// Its seed: the same run has the same steps each time it is heard.
@@ -67,6 +72,8 @@ const WALL_KEEPS: f32 = 0.8
 const ITS_OWN: f32 = 0.35
 /// Seconds that a pause takes to fade all sound out, and to bring it back.
 pub const FADE: f32 = 0.25
+/// Seconds in which what was heard in a place is gone when somebody goes to another.
+const CHANGE: f32 = 0.3
 
 fn s3(a: phys.Vec3) -> sound.Vec3 { sound.Vec3.new(a.x, a.y, a.z) }
 fn from_sound(a: sound.Vec3) -> camera.V3 { camera.v3(a.x, a.y, a.z) }
@@ -81,8 +88,11 @@ fn loudness_at(speed: f32) -> f32 {
 /// Whether a room asks from its beginning for anything to be heard. One that does not may still do so later, with a noise its game says (`kit.Noise`).
 pub fn Room.is_heard(r: Room) -> bool {
     for l in r.light.lamps { if l.hum > 0.0 { return true } }
-    r.steps > 0.0 || !r.groans.is_empty() || !r.sounds.is_empty()
+    r.is_stepped() || !r.groans.is_empty() || !r.sounds.is_empty()
 }
+
+/// Whether anybody's feet are heard here.
+fn Room.is_stepped(r: Room) -> bool { r.steps > 0.0 && (r.walks || !r.people.is_empty()) }
 
 /// Makes every sound that the room can ask for and starts what goes on from the beginning. All the memory that hearing takes is asked for here.
 pub fn Heard.new(mut m: sound.Mixer, room: Room) -> Heard {
@@ -93,19 +103,53 @@ pub fn Heard.new(mut m: sound.Mixer, room: Room) -> Heard {
 
 /// The same with the engine's own sounds still to be made, by `makes`, one a picture: on a page nobody waits for them.
 fn Heard.begun(mut m: sound.Mixer, room: Room) -> Heard {
-    let h = Heard { steps: Vec.filled(GROUNDS.len * VARIANTS, sound.Sound {}), lamps: Vec.filled(room.light.lamps.len(), sound.Voice {}) }
-    for l in room.light.lamps { if l.hum > 0.0 && !h.unmade.contains(.Hum) { h.unmade.push(.Hum) } }
-    if room.speaks { for n in NOISES { h.noises.push(sound.Sound {}); h.unmade.push(.Noise(n)) } }
-    if !room.groans.is_empty() { h.unmade.push(.Groan) }
-    if room.steps > 0.0 {
-        h.unmade.push(.Landing)
-        for g in GROUNDS { for i in 0..VARIANTS { h.unmade.push(.Step(g, i)) } }
+    let h = Heard { steps: Vec.filled(GROUNDS.len * VARIANTS, sound.Sound {}) }
+    h.wants(room)
+    h.own_begins(mut m, room, [])
+    h.stands_in(mut m, room)
+    h
+}
+/// What of the engine's own a room asks for and is not made yet.
+fn Heard.wants(mut h: Heard, room: Room) {
+    h.unmade.clear()
+    for l in room.light.lamps { if l.hum > 0.0 && h.hum.id == 0 && !h.unmade.contains(.Hum) { h.unmade.push(.Hum) } }
+    if room.speaks { for n in NOISES { if h.noises.len() < NOISES.len { h.noises.push(sound.Sound {}) }; if h.noises[noise_place(n)].id == 0 { h.unmade.push(.Noise(n)) } } }
+    if !room.groans.is_empty() && h.groan.id == 0 { h.unmade.push(.Groan) }
+    if room.is_stepped() {
+        if h.landing.id == 0 { h.unmade.push(.Landing) }
+        for g in GROUNDS { for i in 0..VARIANTS { if h.steps[g.index() * VARIANTS + i].id == 0 { h.unmade.push(.Step(g, i)) } } }
     }
-    h.own_begins(mut m, room)
+}
+fn Heard.stands_in(mut h: Heard, mut m: sound.Mixer, room: Room) {
+    h.of = room.name
+    h.lamps = Vec.filled(room.light.lamps.len(), sound.Voice {})
     m.outside = room.outside
     m.zones = room.zones.clone()
+    h.gates.clear()
     for (place, loud) in room.groans { h.gates.push(Gate { place, loud }) }
-    h
+}
+/// Somebody has gone to another place of the game: what was heard where they were fades, and what is to be heard here begins. What has no place of its own, a line that is spoken or a tune
+/// that is played once, goes on; and so does a loop that is everywhere, if this level names the very same. True if it was so.
+fn Heard.goes_along(mut h: Heard, mut m: sound.Mixer, room: Room) -> bool {
+    if h.of == room.name { return false }
+    for x in h.lamps { m.stop(x, CHANGE) }
+    for g in h.gates { m.stop(g.voice, CHANGE) }
+    for i in 0..REMEMBERED { if h.placed[i] { m.stop(h.once[i], CHANGE) } }
+    let was = std.mem.replace(mut h.own, Own {})
+    was.soon.clear()
+    let left = h.of
+    for i in 0..h.elsewhere.len() { if h.elsewhere[i].0 == room.name { let kept: Option<(sim.Name, Own)> = try h.elsewhere.remove(i); if move kept is .Some(k) { h.own.sounds = k.1.sounds.clone() }; break } }
+    // The very same everywhere: its voice is handed over.
+    let on: Vec<(kit.Sound, sound.Voice)> = []
+    for i in 0..std.num.min(was.loops.len(), was.says.len()) {
+        if was.says[i].heard is .Everywhere && room.sounds.contains(was.says[i]) && m.playing(was.loops[i]) { on.push((was.says[i].clone(), was.loops[i])) } else { m.stop(was.loops[i], CHANGE) }
+    }
+    h.elsewhere.push((left, move was))
+    h.own_begins(mut m, room, on)
+    h.stands_in(mut m, room)
+    h.wants(room)
+    if h.hum.id != 0 { h.lamps_hum(mut m, room) }
+    true
 }
 /// Makes the next one. False when all are there.
 fn Heard.makes(mut h: Heard, mut m: sound.Mixer, room: Room) -> bool {
@@ -134,6 +178,7 @@ fn Heard.lamps_hum(mut h: Heard, mut m: sound.Mixer, room: Room) {
 /// The feet of the figure after a tick: whether each stands, and where its heel is.
 @derive(Copy) pub struct Feet { pub stands: [bool; 2], pub at: [phys.Vec3; 2] }
 pub fn Run.feet(r: Run) -> Option<Feet> {
+    if !r.room.walks { return .None }
     let .Some(m) = r.figure else { return .None }
     let out = Feet { stands: [m.figure.down[0] != 0, m.figure.down[1] != 0], at: [phys.Vec3 {}; 2] }
     for side in 0..2u64 {
@@ -162,6 +207,7 @@ fn Heard.note(mut h: Heard, tick: u64, what: What, at: phys.Vec3, gain: f32) { i
 fn Heard.play_once(mut h: Heard, mut m: sound.Mixer, s: sound.Sound, at: phys.Vec3, gain: f32) {
     let v = m.play(s, sound.Play { gain, pitch: h.dice.range(0.95, 1.05), place: .Some(sound.Place { pos: s3(at), near: 1.6, far: 40.0 }) })
     h.once[h.next % REMEMBERED] = v
+    h.placed[h.next % REMEMBERED] = true
     h.next += 1
 }
 
@@ -173,6 +219,7 @@ pub fn Heard.tick(mut h: Heard, mut m: sound.Mixer, r: Run) {
 /// The same with feet that are handed in: for tests, which have no clips.
 fn Heard.tick_with(mut h: Heard, mut m: sound.Mixer, r: Run, feet: Option<Feet>) {
     let tick = r.room.world.tick
+    let _ = h.goes_along(mut m, r.room)
     h.feet(mut m, r, feet, tick)
     h.others_step(mut m, r, tick)
     h.gate_moves(mut m, r, tick)
@@ -200,7 +247,7 @@ fn wall_between(p: phys.World, ears: sound.Vec3, at: sound.Vec3) -> f32 {
 }
 
 fn Heard.feet(mut h: Heard, mut m: sound.Mixer, r: Run, feet: Option<Feet>, tick: u64) {
-    if r.room.steps <= 0.0 { return }
+    if r.room.steps <= 0.0 || !r.room.walks { return }
     let me = r.room.world.walkers[0].mover
     let at = r.now.walker.position
     let sole = phys.Vec3.new(at.x, at.y - me.half_height - me.radius, at.z)
@@ -254,8 +301,9 @@ fn Heard.gate_moves(mut h: Heard, mut m: sound.Mixer, r: Run, tick: u64) {
     }
 }
 
-/// For each picture: where the ears are, and whether the room is held. They are on the head and turned as the camera is; while a scene has the picture they go
-/// with it. Of several panes each one that hears has its own, and a sound is heard by the nearest (`kit.Pane.hears`). `seconds` since the picture before.
+/// For each picture: where the ears are, and whether the room is held. They are on the head and turned as the camera is, or where the view says (`kit.View.hears`), or with nobody here
+/// where the picture is taken; while a scene has the picture they go with it. Of several panes each one that hears has its own, and a sound is heard by the nearest (`kit.Pane.hears`).
+/// `seconds` since the picture before.
 pub fn Heard.look(mut h: Heard, mut m: sound.Mixer, r: Run, l: Looked, held: bool, seconds: f32) {
     m.others.clear()
     let first = true
@@ -265,18 +313,25 @@ pub fn Heard.look(mut h: Heard, mut m: sound.Mixer, r: Run, l: Looked, held: boo
         if first { m.listener.pos = e.pos; m.listener.forward = e.forward; first = false } else { m.others.push(sound.Listener { head: m.listener.head, ..e }) }
     }
     if first {
-        let e = r.ears_at(0, l.seen, l.t)
+        let e = r.ears(l)
         m.listener.pos = e.pos
         m.listener.forward = e.forward
     }
     h.fade(mut m, held, seconds)
 }
-/// The ears of a pane: on the head of whoever's it is, or where it says itself (`Split.ears`).
-fn Run.ears_of(r: Run, x: Split, t: f32) -> sound.Listener { if x.ears is .Some(p) { ears(p, x.seen.pose.look.ahead()) } else { r.ears_at(x.whose ?? 0, x.seen, t) } }
-/// On the head of a walker, turned as a camera is; while a scene has the picture they go to the camera.
-fn Run.ears_at(r: Run, i: u64, seen: camera.Seen, t: f32) -> sound.Listener {
-    let me = r.stands_at(i, t)
-    let head = camera.v3(me.x, me.y + 0.7, me.z)
+/// The ears of a pane: where it says itself (`Split.ears`), or on the head of whoever's it is. The picture of `kit.feel` beside panes in the world hears as it does alone.
+fn Run.ears_of(r: Run, x: Split, t: f32) -> sound.Listener {
+    if x.ears is .Some(p) { return ears(p, x.seen.pose.look.ahead()) }
+    if x.name.is_empty() { r.ears(Looked { seen: x.seen, t }) } else { r.ears_at(x.whose, .None, x.seen, t) }
+}
+/// The ears of the picture of `kit.feel`: on the player's head, or where its view says.
+fn Run.ears(r: Run, l: Looked) -> sound.Listener {
+    r.ears_at(.None, if r.view.hears is .Some(p) { .Some(k3c(way_between(r.view_before.hears ?? p, p, l.t))) } else { .None }, l.seen, l.t)
+}
+/// At a place that is said, on the head of a walker or of the player, or with nobody here at the camera, and turned as that is; while a scene has the picture they go to it.
+fn Run.ears_at(r: Run, who: Option<u64>, said: Option<camera.V3>, seen: camera.Seen, t: f32) -> sound.Listener {
+    let me = r.stands_at(who, t)
+    let head = if said is .Some(p) { p } else if who is .None && r.room.players() is .None { seen.pose.eye } else { camera.v3(me.x, me.y + 0.7, me.z) }
     ears(head.add(seen.pose.eye.sub(head).scale(r.was_seen.eyes + (r.seen.eyes - r.was_seen.eyes) * t)), seen.pose.look.ahead())
 }
 fn ears(at: camera.V3, ahead: camera.V3) -> sound.Listener { sound.Listener { pos: sound.Vec3.new(at.x, at.y, at.z), forward: sound.Vec3.new(ahead.x, ahead.y, ahead.z) } }
@@ -323,7 +378,7 @@ pub fn Aloud.makes(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, room: Room)
 }
 /// After each tick. What the player skips of a scene is not heard, as it is not seen.
 pub fn Aloud.tick(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, r: Run) {
-    if a.waits && !r.say.cues.is_empty() { a = Aloud { on: true }; mixer.with { mut m => a.heard = Heard.begun(mut m, r.room) } }
+    if a.waits && (!r.say.cues.is_empty() || r.just_there() && r.room.is_heard()) { a = Aloud { on: true }; mixer.with { mut m => a.heard = Heard.begun(mut m, r.room) } }
     if a.on && !r.seen.hurry { mixer.with { mut m => a.heard.tick(mut m, r) } }
 }
 /// For each picture. `now` is the caller's clock, in nanoseconds; while the menu is open the room is held.

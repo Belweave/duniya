@@ -1,0 +1,161 @@
+/// Tests of the points a world can begin again from (kept.blood), with no game but one number.
+namespace sim
+
+/// Two who walk past three crates that lie on one another.
+priv fn yard() -> World fails { phys.Refusal, core.PoolFull, core.Stale, Nan } {
+    let w = plain(2, 2)?
+    for i in 0u32..3 {
+        let b = w.physics.add_body(phys.BodyDef { kind: .Dynamic, position: phys.Vec3.new(0.1 * i.to_f32(), 1.0 + 1.3 * i.to_f32(), 2.5) })?
+        let _ = w.physics.add_box(b, phys.Vec3.new(0.4, 0.4, 0.4), phys.Material {})?
+    }
+    w.take_seat(0, id(0))?
+    w.begins_here()?
+    phase_snapshot(mut w)?
+    w
+}
+priv const LAP: str = "lap"
+/// The world in words that a tick of the tape has no part in: where everybody and everything is, how fast, the chance and the clock.
+priv fn stands(w: World) -> str {
+    let out = "${w.clock()} ${w.chance}"
+    for k in w.walkers { out.push(" ${k.mover.pos} ${k.mover.vel} ${k.facing}") }
+    for b in w.frame.bodies { out.push(" ${b.position} ${b.rotation}") }
+    out
+}
+/// One tick of a world whose game is a number that grows, and that draws a chance. `does` is what the game asks for in the middle of it. Answers whether it began again.
+priv fn goes(mut w: World, mut g: u64, does: (mut World) -> ()) -> bool fails { phys.Refusal, core.Stale, GameStopped, Nan, BadSnapshot } {
+    let way = if w.clock() % 50 < 30 { 127i8 } else { -90 }
+    step_with(mut w, Record { inputs: [Input { move_y: way, turn: 2 }], edits: [] }) { mut x => does(mut x); let _ = x.draw(); 0 }?
+    g += 1
+    let mine = g
+    let _ = w.takes_points({ mut out => out.push_u64_le(mine) })?
+    let back = g
+    let went = w.goes_back({ mut out => out.push_u64_le(mine) }) { data => back = if data.len == 8 { std.bytes.load_u64_le(data, 0) } else { 0 }; true }?
+    g = back
+    if went { w.has_begun_again()? }
+    went
+}
+priv fn nothing(mut _w: World) {}
+
+test "whoever goes back to a point is there, in one tick, and goes on as they did the first time; the tape's tick runs on and the clock goes back" {
+    let (w, g) = (yard()?, 0u64)
+    let seen: Vec<str> = [stands(w)]
+    for i in 0u64..120 {
+        assert !goes(mut w, mut g) { mut x => if i == 39 { let _ = try x.marks(Name.of(LAP)) } }?
+        seen.push(stands(w))
+    }
+    assert goes(mut w, mut g) { mut x => let _ = try x.again(Name.of(LAP)) }? && w.frame.again
+    assert w.tick == 121 && w.clock() == 40 && g == 40
+    if stands(w) != seen[40] { std.test.fail_msg("back at the point it stands so: ${stands(w)}\nand it was: ${seen[40]}") }
+    for i in 41u64..121 {
+        let _ = goes(mut w, mut g) { mut x => nothing(mut x) }?
+        if stands(w) != seen[i] { std.test.fail_msg("at $i by its own clock it is otherwise than the first time") }
+        assert g == i && !w.frame.again
+    }
+    // And from the very beginning, which nobody asked to keep.
+    assert goes(mut w, mut g) { mut x => let _ = try x.again(Name.of(START)) }?
+    assert g == 0 && w.clock() == 0 && stands(w) == seen[0]
+    for i in 1u64..60 { let _ = goes(mut w, mut g) { mut x => nothing(mut x) }?; assert stands(w) == seen[i] }
+}
+
+test "chance goes on, or is another, and the clock runs on, if the game says so while it begins again, and at no other time" {
+    let (w, g) = (yard()?, 0u64)
+    for _ in 0u32..10 { let _ = goes(mut w, mut g) { mut x => nothing(mut x) }? }
+    assert !w.anew(.ChanceGoesOn) && !w.anew(.ClockRunsOn)
+    let (chance, clock) = (w.chance, w.clock())
+    w.again(Name.of(START))?
+    assert w.goes_back({ mut _out => () }) { _data => true }?
+    assert w.chance == 1 && w.clock() == 0
+    assert w.anew(.ChanceGoesOn) && w.chance == chance && w.anew(.ClockRunsOn) && w.clock() == clock
+    let (mark, again) = (try w.marks(Name.of(LAP)), try w.again(Name.of(START)))
+    assert mark == Result.Err(NoPoint.NotNow) && again == Result.Err(NoPoint.NotNow)
+    assert w.anew(.ChanceIs(77)) && w.chance == 77 && w.anew(.ChanceIs(0)) && w.chance == 1
+    w.has_begun_again()?
+    assert !w.anew(.ChanceIs(5)) && w.chance == 1
+}
+
+test "what is asked for between two ticks is of no tick: nothing comes of it, for no tape would ask for it again" {
+    let (w, g) = (yard()?, 0u64)
+    let _ = goes(mut w, mut g) { mut x => nothing(mut x) }?
+    w.marks(Name.of(LAP))?
+    w.again(Name.of(START))?
+    assert !goes(mut w, mut g) { mut x => nothing(mut x) }? && w.kept.points.is_empty() && w.clock() == 2
+}
+
+test "who sits where stays as it is when all else goes back" {
+    let (w, g) = (yard()?, 0u64)
+    let _ = goes(mut w, mut g) { mut x => nothing(mut x) }?
+    w.take_seat(1, id(1))?
+    let _ = goes(mut w, mut g) { mut x => let _ = try x.again(Name.of(START)) }?
+    assert w.walker_in(1) == Option.Some(id(1)) && w.walker_in(0) == Option.Some(id(0))
+}
+
+/// Goes back in time to a snapshot, and from there to the point of then, though the game has put another in its place since.
+priv fn is_as_then(mut w: World, s: Snapshot, hash: u64, count: u64, clocks: Vec<u64>) fails { BadSnapshot, NoPoint, Nan, phys.Refusal } {
+    w.restore(Game.none(), s)?
+    assert hash_of(mut w)? == hash && w.kept.points.len() == count
+    if count == 0 { return }
+    w.again(Name.of(LAP))?
+    let went = w.goes_back({ mut _out => () }) { _data => true }?
+    assert went && w.clock() == clocks[w.kept.points[0].tick - 1]
+    w.has_begun_again()?
+}
+
+test "points are in the hash and the snapshot, and whoever goes back over them in time has those of then; a world that keeps none has the bytes it always had" {
+    let (w, g) = (yard()?, 0u64)
+    assert bytes_of(mut w)?[7] == '3'
+    let kept: Vec<Snapshot> = []
+    let (hashes, counts, clocks): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for i in 0u64..100 {
+        let _ = goes(mut w, mut g) { mut x =>
+            if i % 20 == 5 { let _ = try x.marks(Name.of(LAP)) }
+            if i == 47 { let _ = try x.marks(Name.of("other")) }
+            if i == 60 { assert x.unmarks(Name.of("other")) && !x.unmarks(Name.of("other")) }
+            if i == 70 { let _ = try x.again(Name.of(LAP)) }
+        }?
+        let s = Snapshot.new()
+        w.snapshot(Game.none(), mut s)?
+        hashes.push(s.hash())
+        counts.push(w.kept.points.len())
+        clocks.push(w.clock())
+        kept.push(move s)
+    }
+    assert counts[4] == 0 && counts[5] == 1 && counts[50] == 2 && counts[61] == 1 && kept[6].bytes()[7] == '7'
+    for i in [90u64, 48, 30, 5, 0] { is_as_then(mut w, kept[i], hashes[i], counts[i], clocks)? }
+}
+
+priv fn learns(mut other: World, bytes: [u8], points: Vec<Vec<u8>>, want: u64) fails { BadSnapshot, Nan, phys.Refusal } {
+    let there = Snapshot.from_bytes(bytes)?
+    let early = try other.restore(Game.none(), there)
+    assert early == Result.Err(BadSnapshot.PointGone) && other.tick == 0 && points.len() == 2
+    for p in points { other.learn_point(p)? }
+    other.restore(Game.none(), there)?
+    assert hash_of(mut other)? == want
+}
+
+test "another world has to be given what the points of a snapshot are before it can be as that snapshot says" {
+    let (w, g) = (yard()?, 0u64)
+    let other = yard()?
+    for i in 0u64..12 { let _ = goes(mut w, mut g) { mut x => if i == 4 || i == 8 { let _ = try x.marks(Name.of("at $i")) } }? }
+    let want = hash_of(mut w)?
+    learns(mut other, bytes_of(mut w)?, w.point_bytes(), want)?
+}
+
+test "a point too many is refused and so is one too large, the level's beginning is nobody's to take, and what was let go is not kept for ever" {
+    let (w, g) = (yard()?, 0u64)
+    let _ = goes(mut w, mut g) { mut x => for i in 0..POINTS_MOST { let _ = try x.marks(Name.of("p$i")) } }?
+    assert w.kept.points.len() == POINTS_MOST && w.kept.wholes.len() == 1
+    let full = try w.marks(Name.of("more"))
+    let (taken, unknown) = (try w.marks(Name.of(START)), try w.again(Name.of("nowhere")))
+    assert full == Result.Err(NoPoint.Full) && taken == Result.Err(NoPoint.Taken) && unknown == Result.Err(NoPoint.Unknown)
+    // One of a name that is there takes its place.
+    w.marks(Name.of("p3"))?
+    w.kept.points[0].bytes = POINTS_BYTES
+    assert w.takes_points({ mut _out => () })? == Option.Some(Name.of("p3"))
+    for i in 1..POINTS_MOST { assert w.unmarks(Name.of("p$i")) }
+    w.kept.points[0].bytes = 10
+    for _ in 0u32..5 { let _ = goes(mut w, mut g) { mut x => let _ = try x.marks(Name.of("p0")) }? }
+    assert w.kept.wholes.len() == 6
+    w.tick += LET_GO + 5
+    let _ = goes(mut w, mut g) { mut x => let _ = try x.marks(Name.of("p0")) }?
+    assert w.kept.wholes.len() <= 2
+}

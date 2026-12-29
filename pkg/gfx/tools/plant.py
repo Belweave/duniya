@@ -20,6 +20,7 @@ ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 T_BIT = "what stands is the picture to the bit that it was when every frame told it anew: at rest, when it begins to move, changes colour, goes and comes to rest elsewhere"
 T_SIDES = "a ball is told to be outside a view, inside or neither as its own points are"
 C_BYTES = "a mesh gets the same coarser ones to the bit on every machine"
+C_BITS = "coarser meshes made a little at a time are those that are made at once, whatever the piece"
 C_CLOSED = "what is small already gets none, nor what bones bend, and a round thing keeps no hole where its last row meets its first"
 C_HONEST = "a coarser mesh is no further off than it says, and an open border stays where it is"
 C_WHICH = "which one is drawn goes by how far off it would be in the picture, by what shines, and by what the thing allows; a map goes by its own dots"
@@ -853,6 +854,12 @@ PLANTS = [
     ("coarser: a round thing has a hole where it begins", "coarser.blood",
      "let grid = 50000.0 / radius", "let grid = 1000000000.0 / radius",
      "test", C_CLOSED, "NotFound"),
+    ("coarser: made a little at a time a mesh has one and no more", "coarser.blood",
+     "if all[c.at].goes_coarser(mut chain, work) {", "if all[c.at].goes_coarser(mut chain, work) && all[c.at].coarser.is_empty() {",
+     "test", C_BITS, "a.len() == b.len()"),
+    ("coarser: made a little at a time it is made at once", "coarser.blood",
+     "        if all[c.at].goes_coarser(mut chain, work) {", "        if all[c.at].goes_coarser(mut chain, work * 100000) {",
+     "test", C_BITS, "steps of"),
     ("coarser: a mesh says that it is not off at all", "coarser.blood",
      "s.coarser.push(Coarser { solid: s.from_soup(l.soup), errors: [l.errors[0], l.errors[1], l.errors[2]],", "s.coarser.push(Coarser { solid: s.from_soup(l.soup), errors: [0.0, 0.0, 0.0],",
      "test", C_HONEST, "c.errors[0]"),

@@ -17,7 +17,7 @@ kit.small_steps(k.body, 8) { mut r =>
 
 ## A field, a road and nothing on it yet
 
-A game of its own: no walker to be seen, the eye behind whatever is driven, and four actions with names of their own.
+A game of its own: nobody is in the level (`who: .Nobody`), the eye is behind whatever is driven, and there are four actions with names of their own.
 
 `level.blood`, a new file:
 
@@ -30,7 +30,7 @@ fn forms() -> Vec<kit.Piece> {
     out
 }
 pub const LEVEL: kit.Level = kit.Level {
-    name: "field", start: kit.at(-30.0, 0.0, -30.0), open: 1.0, forms: forms()
+    name: "field", who: .Nobody, open: 1.0, forms: forms()
     pieces: [
         kit.slab(kit.at(-300.0, -1.0, -300.0), kit.at(300.0, 0.0, 300.0), kit.ASPHALT).named("road")
         kit.box(kit.at(0.0, 0.3, 40.0), kit.at(6.0, 0.2, 6.0), kit.PLANKS).turned(kit.at(-9.0, 0.0, 0.0))
@@ -62,7 +62,7 @@ pub const HANDS: kit.Hands = kit.Hands {
 /// The eye is drawn along behind what is driven.
 fn view(g: State) -> kit.View needs { api.World } {
     let p = kit.pose_of(g.seen)
-    kit.View { stands: .Some(kit.Stand { eye: p.at.add(kit.at(g.eye.x, 2.2, g.eye.z)), at: p.at.add(kit.at(0.0, 0.6, 0.0)) }), wide: 58.0, body: false }
+    kit.View { stands: .Some(kit.Stand { eye: p.at.add(kit.at(g.eye.x, 2.2, g.eye.z)), at: p.at.add(kit.at(0.0, 0.6, 0.0)) }), wide: 58.0 }
 }
 fn pedals() -> kit.Pedals needs { api.World } {
     let h = kit.hand(HANDS, 0)
@@ -151,10 +151,11 @@ cp drives/kart.blood game/src/
 ```
 
 `PLAYED` is lively: 50 km/h in 1.7 s. Hold the drift button in a bend: the back tyres let go, the stick says how far it slides, and letting go catches it. `HIRED` is a real one: 3.6 s, a brake at the back
-alone, and a drift that spins it. What to change for what:
+alone, and tyres that let go hard. Neither turns round in a bend: past `aslant` degrees it is turned back. What to change for what:
 
 | It should | Change |
 |---|---|
+| slide further, or not so far | `aslant`: how many degrees before it is turned back, 0 for never; and how hard, `turns_back` |
 | hold more, or less | `Tread.grip`: of the front wheels for how it turns in, of the back ones for how soon its tail comes round |
 | slide further before it lets go, and be easier to catch | `Tread.leans`, `Tread.keeps`, `Steering.catches`, `steadies` |
 | lean less, or not fall over | `set_weight`: its weight lower; a bar: `kit.sway(20000.0, k.wheels[0], k.wheels[1])` for `more`, and less of it for the other |
@@ -340,7 +341,15 @@ namespace game
 const MIDDLE: kit.Line = kit.line([kit.at(0.0, 0.0, 0.0), kit.at(0.0, 0.0, 70.0), kit.at(50.0, 0.0, 100.0), kit.at(100.0, 0.0, 60.0), kit.at(70.0, 0.0, 10.0), kit.at(40.0, 0.0, -30.0)], 5.0, 3.0, true)
 /// The line of a good driver, and how fast the kart can take it: at most 24 m/s, 16 m/s² aside, gaining 6 and braking 13.
 const FAST: kit.Line = MIDDLE.cut(1.3, 40).paced(24.0, 16.0, 6.0, 13.0)
-const RIVAL: kit.Rival = kit.Rival { nerve: 0.9, lane: 1.0 }
+const RIVAL: kit.Rival = kit.Rival { nerve: 0.9, lane: 1.0, guards: 0.6 }
+```
+
+`level.blood`, into `pieces`:
+
+```blood
+        // The road, one smooth piece along its line: from its left edge to its right one. And a kerb on its left for ten places.
+        kit.mesh(kit.at(0.0, 0.01, 0.0), MIDDLE.laid([kit.lip(1.0, 0.0, 0.0), kit.lip(-1.0, 0.0, 0.0)], 3.0), kit.PAVING).named("circuit")
+        kit.mesh(kit.at(0.0, 0.01, 0.0), MIDDLE.stretch(24, 10).laid([kit.lip(1.0, 0.8, 0.0), kit.lip(1.0, 0.7, 0.07), kit.lip(1.0, 0.0, 0.0)], 2.0), kit.PAPER)
 ```
 
 `game.blood`, into `State`:
@@ -376,5 +385,10 @@ const RIVAL: kit.Rival = kit.Rival { nerve: 0.9, lane: 1.0 }
 ./duniya look --view from:2.0,6.0,58.0:at:8.0,0.0,74.0
 ```
 
-`nerve` above 1 dares more than the kart can, `strays` lets one wander, `looks` is how far ahead they look, `presses` how hard. Nobody gets on by cutting a corner: `Along` goes from place to place, and who leaves the
+`nerve` above 1 dares more than the kart can, `strays` lets one wander, `looks` is how far ahead they look, `presses` how hard, `guards` how far they move over before who attacks (0 never). Whoever is beside them is left the road that they are on. 
+
+What is laid along a line is cut across once: `kit.lip(part, off, up)` is a corner of the cut, at so many half widths to the left and `off` metres more. `Line.half` is how wide the road is at each place, and
+`.banked(12.0, 20.0)` leans it into its bends. The same makes a river, a rail or a wall: say its corners up the left side, over the top and down the right. `MIDDLE.beside(i, 6.0, 0.0)` is a place for a post.
+
+Nobody gets on by cutting a corner: `Along` goes from place to place, and who leaves the
 line is `lost` until they come back or begin again.

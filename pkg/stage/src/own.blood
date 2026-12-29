@@ -40,6 +40,8 @@ fn fitted(s: kit.Sound, move c: sound.Clip) -> sound.Clip {
 /// The voices of the loops, and every sound by its place in the level.
 pub struct Own {
     sounds: Vec<sound.Sound> = [], loops: Vec<sound.Voice> = [], names: Vec<str> = []
+    /// As the level says each.
+    says: Vec<kit.Sound> = []
     /// Since when the loops go, on the mixer's clock, less what they were held for; and when they were held last.
     from: u64 = 0, held_at: u64 = 0
     soon: Vec<TooSoon> = []
@@ -54,8 +56,7 @@ fn own_place(r: Room, s: kit.Sound) -> Option<phys.Vec3> {
         .At { place } => .Some(p3(place)),
         .On { name } => {
             let there: view Vec<sim.Walker> = r.world.walkers
-            if name == "player" { return if there.is_empty() { .None } else { .Some(there[0].mover.pos) } }
-            for i in 0..r.people.len() { if r.people[i].name == name { return if i + 1 < there.len() { .Some(there[i + 1].mover.pos) } else { .None } } }
+            if r.walker_of(name) is .Some(i) { return if i < there.len() { .Some(there[i].mover.pos) } else { .None } }
             for i in 0..r.piece_names.len() { if r.piece_names[i] == name { let at: Option<phys.Vec3> = try r.world.physics.position(r.props[i].body); return at } }
             .None
         },
@@ -70,14 +71,21 @@ fn loop_of(mut m: sound.Mixer, kept: sound.Sound, r: Room, s: kit.Sound, from: f
     m.play(kept, sound.Play { bus: own_bus(s), gain: s.gain, looped: true, from, priority: 60.0, fade_in: 0.6, place: if at is .Some(p) { .Some(sound.Place { pos: s3(p), near: s.near, far: s.far }) } else { .None } })
 }
 
-fn Heard.own_begins(mut h: Heard, mut m: sound.Mixer, r: Room) {
+/// `on`: loops that go on from the place before. `h.own.sounds` holds what is made of this level's already, if somebody was here.
+fn Heard.own_begins(mut h: Heard, mut m: sound.Mixer, r: Room, on: Vec<(kit.Sound, sound.Voice)>) {
     h.own.from = m.now
+    h.own.held_at = m.now
+    let made = std.mem.take(mut h.own.sounds)
     for i in 0..std.num.min(r.own.len(), r.sounds.len()) {
         let s: view kit.Sound = r.sounds[i]
-        let kept = m.add(r.own[i].clone())
+        let kept = if i < made.len() && made[i].id != 0 { made[i] } else { m.add(r.own[i].clone()) }
         h.own.sounds.push(kept)
         h.own.names.push(s.name.clone())
-        h.own.loops.push(if s.heard is .Once { sound.Voice {} } else { loop_of(mut m, kept, r, s, 0.0) })
+        h.own.says.push(r.sounds[i].clone())
+        let goes_on: Option<sound.Voice> = .None
+        for (of, v) in on { if of == s { goes_on = .Some(v) } }
+        h.own.loops.push(match goes_on { .Some(v) => v, .None => if s.heard is .Once { sound.Voice {} } else { loop_of(mut m, kept, r, s, 0.0) } })
+        if h.held { m.pause(h.own.loops[i], true) }
     }
 }
 
@@ -117,6 +125,7 @@ fn Heard.own_plays(mut h: Heard, mut m: sound.Mixer, r: Room, i: u64, at: Option
     }
     let v = m.play(h.own.sounds[i], sound.Play { bus: own_bus(s), gain, place: if at is .Some(p) { .Some(sound.Place { pos: s3(p3(p)), near: s.near, far: s.far }) } else { .None } })
     h.once[h.next % REMEMBERED] = v
+    h.placed[h.next % REMEMBERED] = at is .Some(_)
     h.next += 1
 }
 
@@ -141,32 +150,47 @@ fn Heard.own_goes(mut h: Heard, mut m: sound.Mixer, r: Run, tick: u64) {
 
 /// Sounds that come while the game is played already. On a page those are all but the ones that the level wants there `first`: they are fetched when the first
 /// picture is shown, and read a piece at a time, so that no picture waits for them.
-pub struct Coming { parts: Vec<(u64, sound.Unpacking)> = [] }
+///
+/// A game with places brings the sounds of all of them, and one that comes for a place where nobody is waits here until somebody is there.
+pub struct Coming { parts: Vec<(sim.Name, u64, sound.Unpacking)> = [], waits: Vec<(sim.Name, u64, sound.Clip)> = [] }
 
 /// Frames of a packed sound that are read in a picture: 41,000 samples, of a loop of ten seconds a twelfth.
 const PIECE: u64 = 8
 
 /// A file has come. Why it is no sound of this level, or nothing.
-pub fn Coming.take(mut c: Coming, r: Room, file: str, bytes: Vec<u8>) -> str {
-    let found = false
+pub fn Coming.take(mut c: Coming, r: Run, file: str, bytes: Vec<u8>) -> str {
+    let found = c.takes(r.room, file, bytes)
+    for a in r.away { let here = c.takes(a.room, file, bytes); if here is .Some(why) && (found is .None || !why.is_empty()) { found = .Some(why) } }
+    found ?? "`$file` is no sound of this level"
+}
+/// Nothing if this room has no such sound; else why it cannot be read, or an empty word.
+fn Coming.takes(mut c: Coming, r: Room, file: str, bytes: Vec<u8>) -> Option<str> {
+    let found: Option<str> = .None
     for i in 0..r.sounds.len() {
         if kit.file_name(r.sounds[i].file) != file { continue }
-        found = true
-        match sound.unpacking(r.sounds[i].name, bytes.clone()) { .Ok(u) => c.parts.push((i, move u)), .Err(why) => return why.clone() }
+        found = .Some("")
+        match sound.unpacking(r.sounds[i].name, bytes.clone()) { .Ok(u) => c.parts.push((r.name, i, move u)), .Err(why) => return .Some(why.clone()) }
     }
-    if found { "" } else { "`$file` is no sound of this level" }
+    found
 }
 /// Once a picture. Why one of them could not be read, or nothing.
-pub fn Coming.goes(mut c: Coming, mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, r: Room) -> str {
+pub fn Coming.goes(mut c: Coming, mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, r: Run) -> str {
+    for k in 0..c.waits.len() {
+        if !a.on || c.waits[k].0 != a.heard.of { continue }
+        let now: Option<(sim.Name, u64, sound.Clip)> = try c.waits.remove(k)
+        if move now is .Some(x) { let (_, i, clip) = move x; mixer.with { mut m => a.heard.own_comes(mut m, r.room, i, move clip) } }
+        return ""
+    }
     if c.parts.is_empty() { return "" }
-    match c.parts[0].1.step(PIECE) {
+    match c.parts[0].2.step(PIECE) {
         .Ok(false) => return "",
         .Err(why) => { try { let _ = c.parts.remove(0)? } catch { _ => {} }; return why.clone() },
         _ => {},
     }
     let done = c.parts.remove(0) catch { _ => return "" }
-    let (i, u) = move done
-    let clip = fitted(r.sounds[i], sound.Unpacking.done(move u))
-    if a.on { mixer.with { mut m => a.heard.own_comes(mut m, r, i, move clip) } }
+    let (name, i, u) = move done
+    let said = if name == r.room.name { r.room.sounds[i].clone() } else { kit.sound("", "") }
+    for o in r.away { if o.room.name == name { said = o.room.sounds[i].clone() } }
+    c.waits.push((name, i, fitted(said, sound.Unpacking.done(move u))))
     ""
 }

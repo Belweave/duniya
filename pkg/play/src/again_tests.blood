@@ -1,0 +1,181 @@
+/// Tests of beginning again with both halves (again.blood): the game asks, by what the tape says of its buttons.
+namespace play
+
+/// A race: how many laps, how fast the best was, and a number that chance gave it at its start.
+@derive(std.Json, Eq, Show)
+pub struct Race { seed: u64 = 0, at: u64 = 0, best: u64 = 0, dealt: u64 = 0, begun: u64 = 0, clock: u64 = 0, had: bool = false, no: u64 = 0 }
+impl api.Half for Race {
+    fn fresh(seed: u64) -> Race { Race { seed } }
+    fn hash(g: Race) -> u64 { let h = api.HASH_START; for x in [g.seed, g.at, g.best, g.dealt, g.begun, g.clock] { h = api.mix(h, x) }; h }
+    fn rows(_g: Race) -> u64 { 0 }
+    fn systems(_g: Race) -> Vec<str> { ["drive"] }
+    fn mend(mut _g: Race) {}
+}
+priv const LAP: u32 = 1
+priv const GO_LAP: u32 = 2
+priv const GO_START: u32 = 4
+priv const LET_GO: u32 = 8
+priv const NOWHERE: u32 = 16
+priv const DEAL: u32 = 32
+priv const RUNS_ON: u32 = 64
+priv const TOO_MANY: u32 = 128
+
+fn drive(mut g: Race) needs { api.World } {
+    let b = api.World.controls().buttons
+    if g.dealt == 0 { g.dealt = api.World.draw() }
+    g.at += 1
+    g.clock = api.World.tick()
+    g.no = b.to_u64()
+    if b & LAP != 0 { g.best = g.at; let _ = api.World.keep(api.MARK, api.name_of("lap")) }
+    g.had = api.World.keep(api.IS_MARKED, api.name_of("lap"))
+    if b & LET_GO != 0 { let _ = api.World.keep(api.UNMARK, api.name_of("lap")) }
+    if b & GO_LAP != 0 { let _ = api.World.keep(api.AGAIN, api.name_of("lap")) }
+    if b & GO_START != 0 { let _ = api.World.keep(api.AGAIN, api.name_of(api.START)) }
+    if b & NOWHERE != 0 { let _ = api.World.keep(api.AGAIN, api.name_of("nowhere")) }
+    if b & TOO_MANY != 0 { for i in 0..17 { let _ = api.World.keep(api.MARK, api.name_of("p$i")) } }
+    let _ = api.World.push(api.World.body(0), api.V3 { x: 40.0, y: 60.0, z: 0.0 })
+}
+/// The best stays, and it is told how often; with a button more it is another deal, or the clock runs on.
+fn brings(was: Race, mut now: Race) needs { api.World } {
+    now.best = was.best
+    now.begun = was.begun + 1
+    if was.no & DEAL.to_u64() != 0 { let _ = api.World.anew(api.CHANCE_GOES_ON, 0); now.dealt = 0 }
+    if was.no & RUNS_ON.to_u64() != 0 { let _ = api.World.anew(api.CLOCK_RUNS_ON, 0) }
+}
+
+@export("play_again_game")
+pub fn again_door(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    provide { std.Unsafe } { provide { api.Up, api.World.ViaHost(api.World_table(mut t)) } {
+        api.half<Race>(mut t)
+        api.system<Race>(mut t, "drive") { mut g => drive(mut g) }
+        api.entry(mut t, api.GAME_AGAIN) { state, before =>
+            std.hot.try_with_box<Race, ()>(before) { was => let _ = std.hot.try_with_box_mut<Race, ()>(state) { mut now => brings(was, mut now) } }
+            0
+        }
+    } }
+    t.close()
+}
+extern service AgainDoors { @c_symbol("play_again_game") fn game() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64> }
+
+priv fn race(bodies: Vec<phys.Body>) -> Session needs { AgainDoors, api.Ask, Line } fails { live.Failed, api.Refused } {
+    let image = live.Image.at(AgainDoors.game().raw(), "again")?
+    start_on(Setup { sources: live.Sources { api: "", game: "", scratch: "", toolchain: "", kept: "nowhere" }, rehearser: [], seed: 7, bodies: bodies.clone() }, move image)?
+}
+priv struct Yard { w: sim.World, s: Session }
+priv fn yard() -> Yard needs { AgainDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.Nan } {
+    let Room { w, bodies, .. } = room(1)?
+    let y = Yard { w: move w, s: race(bodies)? }
+    y.w.begins_here()?
+    y
+}
+/// One tick with these buttons down.
+priv fn Yard.goes(mut y: Yard, buttons: u32) needs { api.Ask } fails { phys.Refusal, core.Stale, sim.GameStopped } { y.s.step(mut y.w, sim.Record { inputs: [pressed(buttons)], edits: [] })? }
+priv fn pressed(buttons: u32) -> sim.Input {
+    sim.Input { move_y: 100, turn: 3, hands: .Some(sim.Hands { buttons: buttons.to_u16() }) }
+}
+priv fn Yard.game(y: Yard) -> Race needs { api.Ask } fails { api.Refused } {
+    try { std.json.decode<Race>(y.s.live.text()?)? } catch { api.Refused { why } => fail api.Refused { why }, _ => fail api.Refused { why: "no race" } }
+}
+/// Where the first body is and what chance is: the host's half in few words.
+priv fn Yard.stands(y: Yard) -> str { "${y.w.chance} ${y.w.clock()} ${y.w.frame.bodies[0].position} ${y.w.walkers[0].mover.pos}" }
+
+test "a game goes back to its lap in one tick with both halves, brings its best along, and races on the same way; and from the start it has a new state of its own" {
+    provide { std.Unsafe } { provide { AgainDoors, api.Ask, Line } { again_lap()? } }
+}
+priv fn again_lap() needs { AgainDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.Nan, sim.GameStopped } {
+    let y = yard()?
+    for i in 1u64..60 { y.goes(if i == 20 { LAP } else { 0 })?; if i == 20 { assert y.game()?.had } }
+    let seen: Vec<str> = []
+    let races: Vec<Race> = []
+    y.goes(GO_LAP)?
+    assert y.w.tick == 60 && y.w.clock() == 20 && y.w.frame.again && y.game()?.at == 20 && y.game()?.begun == 1
+    for i in 0u64..30 { y.goes(if i == 9 { LAP } else { 0 })?; seen.push(y.stands()); races.push(y.game()?) }
+    assert races[9].best == 30 && races[29].clock == 50
+    y.goes(GO_START)?
+    let g = y.game()?
+    assert g.at == 0 && g.best == 30 && g.begun == 2 && g.dealt == 0 && g.seed == 7 && y.w.clock() == 0
+    for i in 1u64..51 {
+        y.goes(if i == 20 || i == 30 { LAP } else { 0 })?
+        if i > 20 { assert y.stands() == seen[i - 21] }
+    }
+    y.goes(LET_GO)?
+    y.goes(0)?
+    assert !y.game()?.had && y.w.kept.points.is_empty()
+    y.s.close()
+}
+
+test "chance goes back with the point and gives the same deal; it goes on, and the clock runs on, when the game says so as it begins again" {
+    provide { std.Unsafe } { provide { AgainDoors, api.Ask, Line } { another_deal()? } }
+}
+priv fn another_deal() needs { AgainDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.Nan, sim.GameStopped } {
+    let y = yard()?
+    y.goes(0)?
+    let first = y.game()?.dealt
+    y.goes(GO_START)?
+    y.goes(0)?
+    assert first != 0 && y.game()?.dealt == first
+    let chance = y.w.chance
+    y.goes(GO_START | DEAL)?
+    assert y.w.chance == chance && y.w.clock() == 0
+    y.goes(0)?
+    assert y.game()?.dealt != first && y.game()?.dealt != 0
+    y.goes(GO_START | RUNS_ON)?
+    assert y.w.clock() == 2 && y.w.tick == 6
+    y.goes(0)?
+    assert y.game()?.clock == 3 && y.game()?.dealt == first
+    y.s.close()
+}
+
+test "a point that is not there, one too many and one too large are told to the host by name, and the game goes on from where it is" {
+    provide { std.Unsafe } { provide { AgainDoors, api.Ask, Line } { refused_by_name()? } }
+}
+priv fn refused_by_name() needs { AgainDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.Nan, sim.GameStopped } {
+    let y = yard()?
+    y.goes(0)?
+    assert y.s.missed() is .None
+    y.goes(NOWHERE)?
+    assert y.s.missed() == Option.Some(("nowhere", api.NO_SUCH_POINT)) && y.w.clock() == 2 && y.game()?.at == 2 && !y.w.frame.again
+    y.goes(LET_GO)?
+    assert y.s.missed() is .None
+    y.goes(TOO_MANY)?
+    assert y.s.missed() == Option.Some(("p16", api.NO_ROOM_FOR_POINT)) && y.w.kept.points.len() == sim.POINTS_MOST
+    let y = yard()?
+    y.goes(LAP)?
+    y.w.kept.points[0].bytes = sim.POINTS_BYTES
+    y.w.kept.points[0].name = sim.Name.of("large")
+    y.goes(LAP)?
+    assert y.s.missed() == Option.Some(("lap", api.NO_ROOM_FOR_POINT)) && y.w.kept.points.len() == 1
+    y.s.close()
+}
+
+test "a tape in which a game begins again twice is the same run twice, and whoever goes back over it in time is in it at every tick" {
+    provide { std.Unsafe } { provide { AgainDoors, api.Ask, Line } { over_in_time()? } }
+}
+priv fn over_in_time() needs { AgainDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.Nan, sim.GameStopped, sim.OutOfRange, sim.BadSnapshot } {
+    let tape = sim.Tape.new()
+    for i in 1u64..121 {
+        let input = pressed(match i { 30 => LAP, 47 => LAP, 64 => GO_LAP, 80 => GO_START | DEAL, 95 => LET_GO, _ => 0 })
+        tape.push(input, [])?
+    }
+    let y = yard()?
+    let rewind = Rewind.new(10, 20)
+    rewind.note(y.s, mut y.w)?
+    let seen: Vec<u64> = [both(y.s, mut y.w)?]
+    for i in 0u64..120 { y.s.step(mut y.w, tape.at(i))?; rewind.note(y.s, mut y.w)?; seen.push(both(y.s, mut y.w)?) }
+    let other = yard()?
+    for i in 0u64..120 { other.s.step(mut other.w, tape.at(i))?; assert both(other.s, mut other.w)? == seen[i + 1] }
+    for to in [97u64, 81, 80, 79, 65, 63, 46, 12, 0, 120] {
+        rewind.seek(y.s, mut y.w, tape, to)?
+        assert y.w.tick == to && both(y.s, mut y.w)? == seen[to]
+    }
+    // Another program that is given the host's half has the points with it.
+    rewind.seek(y.s, mut y.w, tape, 63)?
+    let half = host_half(mut y.w)?
+    let third = yard()?
+    take_half(mut third.w, half)?
+    assert host_half(mut third.w)? == half && third.w.has_point(sim.Name.of("lap"))
+    y.s.close()
+    other.s.close()
+    third.s.close()
+}

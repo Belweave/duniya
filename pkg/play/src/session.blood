@@ -34,6 +34,9 @@ pub struct Setup {
     bodies: Vec<phys.Body> = [],
     /// The ground of a level where somebody walks by themselves: a mesh is baked of it when the game's half is begun.
     ground: Ground = Ground {},
+    /// What the place is called where the game begins, in a game with more than one, and what is to be known of the others.
+    place: str = "",
+    places: Vec<PlaceOf> = [],
     /// The folder of the game's own files, as its sounds. Nothing of `play` reads it: whoever makes the place does.
     files: str = "",
 }
@@ -45,6 +48,7 @@ pub struct Session {
     /// How an edit is taken. `plan.sources.game` and `.api` may be pointed elsewhere before a swap.
     plan: live.Plan,
     priv stage: u64,
+    priv seed: u64,
 }
 
 priv fn failed(stage: live.Stage, why: str) -> live.Failed { live.Failed { why: "$stage: $why" } }
@@ -53,14 +57,14 @@ priv fn failed(stage: live.Stage, why: str) -> live.Failed { live.Failed { why: 
 /// test's door that is no file.
 pub fn start_on(setup: Setup, move image: live.Image) -> Session needs { api.Ask, Line } fails { live.Failed } {
     let stage = try { stage_new(setup.bodies)? } catch { _ => fail failed(.Door, "the spare world could not be made") }
-    try { settle_minds(stage, setup.ground)? } catch { NoGround { why } => { let _ = std.hot.try_box_drop<Stage>(stage); fail failed(.Door, why) } }
+    try { settle_minds(stage, setup.ground)?; settle_places(stage, setup.place, setup.places)? } catch { NoGround { why } => { let _ = std.hot.try_box_drop<Stage>(stage); fail failed(.Door, why) } }
     let started = try live.start(move image, setup.seed, offer(), hands_for(stage))
     match move started {
         .Ok(l) => {
             let s = Session {
                 live: l,
                 plan: live.Plan { sources: setup.sources.clone(), rehearser: setup.rehearser.clone(), rehearse_ticks: setup.rehearse_ticks },
-                stage,
+                stage, seed: setup.seed,
             }
             s.learn()
             s
@@ -183,9 +187,11 @@ pub fn Session.box_alone(s: Session, n: u64) -> u64 {
 }
 
 /// Moves both halves on by one tick. `record` is the tape's record for it: `tape.at(w.tick)`.
-/// A game that answers a stop code ends the tick with `sim.GameStopped` and that code.
+/// A game that answers a stop code ends the tick with `sim.GameStopped` and that code. What it asked for in it of points
+/// (again.blood) is done last.
 pub fn Session.step(s: Session, mut w: sim.World, record: sim.Record) needs { api.Ask } fails { phys.Refusal, core.Stale, sim.GameStopped } {
     sim.step_in_two(mut w, record) { when, mut world => s.phase(when, mut world) }?
+    s.ends(mut w)?
 }
 
 @budget(max_heap_allocs: 0)
@@ -197,7 +203,10 @@ priv fn budgeted_phase(s: Session, when: sim.When, mut w: sim.World) -> u32 need
 /// (exit 101). `Session.step` itself carries no budget, on purpose: bbox3d asks for memory
 /// when a push wakes a sleeping island (pkg/phys/README.md), and that must not end a host.
 pub fn steady(s: Session, mut w: sim.World, tape: sim.Tape, to: u64) needs { api.Ask } fails { phys.Refusal, core.Stale, sim.GameStopped } {
-    while w.tick < to { sim.step_in_two(mut w, tape.at(w.tick)) { when, mut world => budgeted_phase(s, when, mut world) }? }
+    while w.tick < to {
+        sim.step_in_two(mut w, tape.at(w.tick)) { when, mut world => budgeted_phase(s, when, mut world) }?
+        s.ends(mut w)?
+    }
 }
 
 /// What the game asked its hands for and they do not name, if it did since this was asked last: the name, and whether as a button (0), an axis (1) or a stick (2). A host
@@ -216,21 +225,25 @@ pub fn Session.snapshot(s: Session, mut w: sim.World, mut into: sim.Snapshot) ne
     w.snapshot_with(mut into) { mut out => out.push_bytes(packed) }?
 }
 
-/// How a host's half begins that has with it what its shapes are made of.
-const HALF_MAGIC: [u8; 8] = b"DUNHALF1"
+/// How a host's half begins that has with it what its shapes are made of, and what its points are.
+const HALF_MAGIC: [u8; 8] = b"DUNHALF3"
 
 /// The host's half alone, as bytes, for a rehearsal: a `sim.Snapshot` with an empty game section. A snapshot names a
 /// box by its number in the world's table, and a level built again has no box that the game made; so where a body
-/// was ever made the table goes in front, behind `HALF_MAGIC` and its length. `take_half` reads both.
+/// was ever made the table goes in front, behind `HALF_MAGIC` and its length; and it names the points of the game by what they are, so these come next, each behind its length, behind how many
+/// there are. `take_half` reads both.
 pub fn host_half(mut w: sim.World) -> Vec<u8> fails { sim.Nan, phys.Refusal } {
     let snap = sim.Snapshot.new()
     w.snapshot(sim.Game.none(), mut snap)?
-    if w.made.last == 0 { return snap.bytes().to_vec() }
+    let points = w.point_bytes()
+    if !w.ever_made() && points.is_empty() { return snap.bytes().to_vec() }
     let out = std.bytes.Bytes.with_capacity(snap.bytes().len * 2)
     out.push_bytes(HALF_MAGIC)
     out.push_u64_le(0)
-    w.physics.save_shapes(mut out)
+    w.save_shapes(mut out)
     out.put_u64_le(8, out.len() - 16)
+    out.push_u64_le(points.len())
+    for p in points { out.push_u64_le(p.len()); out.push_bytes(p) }
     out.push_bytes(snap.bytes())
     out.into_vec()
 }
@@ -240,9 +253,18 @@ pub fn take_half(mut w: sim.World, data: [u8]) fails { sim.BadSnapshot } {
     let from: u64 = 0
     if data.len >= 16 && data[..8] == HALF_MAGIC[..] {
         let long = std.bytes.load_u64_le(data, 8)
-        if long > data.len - 16 { fail .Broken }
-        try { w.physics.load_shapes(data[16..16 + long])? } catch { _ => fail sim.BadSnapshot.Broken }
-        from = 16 + long
+        if long > data.len - 16 || data.len - 16 - long < 8 { fail .Broken }
+        w.load_shapes(data[16..16 + long])?
+        let points = std.bytes.load_u64_le(data, 16 + long)
+        from = 24 + long
+        for _ in 0..points {
+            if data.len - from < 8 { fail .Broken }
+            let bytes = std.bytes.load_u64_le(data, from)
+            from += 8
+            if data.len - from < bytes { fail .Broken }
+            w.learn_point(data[from..from + bytes])?
+            from += bytes
+        }
     }
     w.restore(sim.Game.none(), sim.Snapshot.from_bytes(data[from..])?)?
 }

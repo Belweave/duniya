@@ -45,6 +45,18 @@ test "who goes along a line gets on, comes round, passes gates and is told when 
     assert b.at == 10 && b.gate == 10 && near_to(p.at.y, 0.5, 0.0001) && near_to(p.at.x, RING.places[10].x + 1.0, 0.1) && p.way(at(0.0, 0.0, 1.0)).z > 0.9 && b.wrong == 0.0
 }
 
+test "who rolled back behind their last gate, or stands before the first, is put to it by the short way, and loses no lap" {
+    let a = Along {}
+    for i in 0u64..12 { let _ = a.goes(RING, RING.places[i], RING.way(i).scale(9.0), 10) }
+    let was = a.gone
+    for i in [11u64, 10, 9, 8, 7] { let _ = a.goes(RING, RING.places[i], RING.way(i).scale(-3.0), 10) }
+    let _ = a.again(RING, 0.5, 0.0)
+    if !(a.at == 10 && a.laps == 0 && near_to(a.gone, was, 6.0)) { std.test.fail_msg("behind the gate: at ${a.at}, ${a.laps} laps, ${a.gone} m where it was $was") }
+    let b = Along { at: RING.places.len() - 4 }
+    let _ = b.again(RING, 0.5, 0.0)
+    if !(b.at == 0 && b.laps == 1 && b.gone > 0.0 && b.gone < 25.0) { std.test.fail_msg("before the first: at ${b.at}, ${b.laps} laps, ${b.gone} m") }
+}
+
 fn there_at(p: V3, pace: f32) -> Rig { Rig { pose: Pose { at: p }, goes: at(0.0, 0.0, pace) } }
 test "who drives steers at the line, brakes for a bend, keeps off who is slower before them, and backs out when stuck" {
     let l = RING.paced(30.0, 8.0, 5.0, 8.0)
@@ -63,4 +75,56 @@ test "who drives steers at the line, brakes for a bend, keeps off who is slower 
     let backs = false
     for _ in 0u32..100 { backs = backs || d.drives(who, l, there_at(at(0.0, 0.0, 24.0), 0.0), 25.0, 1.05, []).brake > 0.5 }
     assert backs
+}
+
+/// A kart of three lines: it goes where its wheels point, and nothing slides.
+struct Rolls { at: V3, yaw: f32, pace: f32, driver: Driver = Driver {} }
+fn Rolls.rig(k: Rolls) -> Rig { Rig { pose: Pose { at: k.at, turn: turn_of(at(0.0, k.yaw, 0.0)) }, goes: at(sine(k.yaw), 0.0, cosine(k.yaw)).scale(k.pace) } }
+fn Rolls.goes_on(mut k: Rolls, who: Rival, l: Line, others: Vec<Other>) {
+    let p = k.driver.drives(who, l, k.rig(), 25.0, 1.05, others)
+    k.pace = std.f32.max(k.pace + (p.gas * 6.0 - p.brake * 12.0) / 60.0, 0.0)
+    k.yaw -= p.steer * 25.0 * k.pace / 1.05 / 60.0
+    k.at = k.at.add(k.rig().goes.scale(1.0 / 60.0))
+}
+fn Rolls.other(k: Rolls) -> Other { Other { at: k.at, goes: k.rig().goes } }
+/// How far to the left of the road's middle one is.
+fn left_on(p: V3) -> f32 { let i = RING.nearest(p); let w = RING.way(i); p.sub(RING.places[i]).dot(at(w.z, 0.0, 0.0 - w.x)) }
+
+test "a rival leaves who is beside them the road that they are on, through a whole lap, inside and outside, and stays on it too" {
+    let l = RING.cut(1.2, 40).paced(16.0, 8.0, 5.0, 8.0)
+    for lane in [3.4f32, 2.0, -2.0, -3.4] {
+        // Somebody who holds their place: always beside the rival, so far to the left of the road's middle.
+        let k = Rolls { at: at(0.0 - side_of(lane) * 1.5, 0.0, 20.0), yaw: 0.0, pace: 12.0 }
+        let (near, wide) = (99.0f32, 0.0f32)
+        for t in 0u32..1700 {
+            let i = RING.nearest(k.at)
+            let w = RING.way(i)
+            let m = RING.places[i].add(w.scale(k.at.sub(RING.places[i]).dot(w)))
+            let o = Other { at: m.add(at(w.z * lane, 0.0, 0.0 - w.x * lane)), goes: w.scale(k.pace) }
+            k.goes_on(Rival {}, l, [o])
+            if t > 60 { near = std.f32.min(near, k.at.sub(o.at).length()); wide = std.f32.max(wide, left_on(k.at).abs()) }
+        }
+        // A kart is 1.2 m wide, and the road five metres to each side.
+        if !(near > 1.35 && wide < 5.0 && k.driver.along.laps == 1) { std.test.fail_msg("beside one at $lane: $near m apart at the nearest, $wide m from the middle at the most, ${k.driver.along.laps} laps") }
+    }
+}
+/// Where one is after a second and a bit, who has somebody so far to the left and so far behind, as quick as that.
+fn drawn(l: Line, guards: f32, off: f32, behind: f32, pace: f32) -> f32 {
+    let k = Rolls { at: at(0.0, 0.0, 12.0), yaw: 0.0, pace: 12.0 }
+    for _ in 0u32..70 { let o = Other { at: at(off, 0.0, k.at.z - behind), goes: at(0.0, 0.0, pace) }; k.goes_on(Rival { guards }, l, [o]) }
+    k.at.x
+}
+test "who guards moves over once before who comes up behind, holds that, and does not do it to who is beside already or falls back" {
+    let l = RING.paced(16.0, 8.0, 5.0, 8.0)
+    // They come up on the left: over to the left. On the right: to the right. As far as this one guards.
+    let (left, right, never, slower) = (drawn(l, 1.0, 1.8, 5.0, 14.0), drawn(l, 1.0, -1.8, 5.0, 14.0), drawn(l, 0.0, 1.8, 5.0, 14.0), drawn(l, 1.0, 1.8, 5.0, 10.0))
+    if !(left > 1.0 && right < -1.0 && never.abs() < 0.2 && slower.abs() < 0.2) { std.test.fail_msg("to the left $left, to the right $right, one who never guards $never, before one who falls back $slower") }
+    // Beside: nobody is pushed off.
+    let beside = drawn(l, 1.0, 1.8, 0.0, 12.0)
+    if beside > 0.2 { std.test.fail_msg("into one who is beside: $beside") }
+    // One who feints to the other side does not draw them to and fro.
+    let k = Rolls { at: at(0.0, 0.0, 6.0), yaw: 0.0, pace: 12.0 }
+    let (most, least) = (0.0f32, 0.0f32)
+    for t in 0u32..120 { let o = Other { at: at(if t < 50 { 1.8 } else { -1.8 }, 0.0, k.at.z - 5.0), goes: at(0.0, 0.0, 14.0) }; k.goes_on(Rival { guards: 1.0 }, l, [o]); most = std.f32.max(most, k.at.x); least = std.f32.min(least, k.at.x) }
+    if !(most > 1.0 && least > -0.3) { std.test.fail_msg("a feint drew them from $most to $least") }
 }

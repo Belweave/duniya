@@ -17,6 +17,8 @@
 /// bytes a walker (see `put_walker`), 81 a water (see `put_water`), in versions 4 and 6 the table of made bodies (made.blood), in 5 and 6 the seats but the first (seats.blood), u64 length of the physics state, the physics state, u64 length of the
 /// game's half, the game's half. Version 4 is `DUNSNAP4`, and is written only by a world in which a body was ever made; 5, and 6
 /// with both, only by one in which somebody sits in a seat but the first: every other has the bytes and the hash it always had.
+/// With points, or a clock that is not the tape's, it is 7 to 10 (`:`) for 3 to 6, and after the seats is what kept.blood says. With places it is eight more (`;` to `B`), and after that is what
+/// places.blood says.
 /// "The player" is who sits in seat 0. How many seats there are is no part of it, as what the host allows is none.
 namespace sim
 
@@ -37,14 +39,22 @@ pub enum BadSnapshot {
     GameRefused,
     /// It, or the tape, is of a world whose shapes are made of other things than this one's (`phys.Shapes`).
     OtherShapes,
+    /// It names a point to begin again from that this world does not have (any more): `World.learn_point`.
+    PointGone,
+    /// It was taken in a place that this world does not have (`World.has_also`).
+    NoSuchPlace,
 }
 
 priv const SNAP_MAGIC: [u8; 7] = b"DUNSNAP"
 /// The last byte says the version: 3, one more with a table of made bodies in it, and two more with seats.
 priv const SNAP_PLAIN: u8 = '3'
-priv const SNAP_LAST: u8 = '6'
-priv fn says_made(version: u8) -> bool { version == '4' || version == '6' }
-priv fn says_seats(version: u8) -> bool { version == '5' || version == '6' }
+/// Four more and there are points or a clock of its own (kept.blood), and eight more and there are places (places.blood): up to `B`.
+priv const SNAP_LAST: u8 = 'B'
+priv fn says(version: u8, part: u8) -> bool { (version - SNAP_PLAIN) & part != 0 }
+priv fn says_made(version: u8) -> bool { says(version, 1) }
+priv fn says_seats(version: u8) -> bool { says(version, 2) }
+priv fn says_kept(version: u8) -> bool { says(version, 4) }
+fn says_places(version: u8) -> bool { says(version, 8) }
 priv const SNAP_HEADER: u64 = 45
 /// 122 of the walker and 278 of its definition, 220 of them its depths.
 priv const WALKER_BYTES: u64 = 400
@@ -59,6 +69,9 @@ pub struct Snapshot {
 
 /// An empty snapshot with room for a small world, to take one into.
 pub fn Snapshot.new() -> Snapshot { Snapshot { bytes: std.bytes.Bytes.with_capacity(1 << 17), tick: 0, hash: 0, full: false } }
+
+/// The same with no room, for where one is not there yet.
+fn Snapshot.nothing() -> Snapshot { Snapshot { bytes: std.bytes.Bytes.new(), tick: 0, hash: 0, full: false } }
 
 pub fn Snapshot.is_empty(s: Snapshot) -> bool { !s.full }
 /// The tick it was taken after.
@@ -179,7 +192,7 @@ priv fn write(mut w: World, mut out: std.bytes.Bytes, pack: (mut std.bytes.Bytes
     if w.physics.find_nan()? is .Some(found) { fail Nan { field: "body.${found.field}", index: found.index } }
     out.push_bytes(SNAP_MAGIC)
     let others = w.has_others()
-    out.push_byte(SNAP_PLAIN + (if w.has_made() { 1 } else { 0 }) + (if others { 2 } else { 0 }))
+    out.push_byte(SNAP_PLAIN + (if w.has_made() { 1 } else { 0 }) + (if others { 2 } else { 0 }) + (if w.remembers() { 4 } else { 0 }) + (if w.has_gone() { 8 } else { 0 }))
     out.push_u64_le(w.tick)
     out.push_u64_le(w.chance)
     let player = w.player()
@@ -193,6 +206,8 @@ priv fn write(mut w: World, mut out: std.bytes.Bytes, pack: (mut std.bytes.Bytes
     for i in 0..w.waters.len() { put_water(mut out, w.waters[i], i)? }
     if w.has_made() { put_made(mut out, w.made) }
     if others { put_seats(mut out, w.seats) }
+    if w.remembers() { put_kept(mut out, w.kept) }
+    if w.has_gone() { put_places(mut out, w.places) }
     let length_at = out.len()
     out.push_u64_le(0)
     let from = out.len()
@@ -224,6 +239,13 @@ pub fn World.snapshot_with(mut w: World, mut into: Snapshot, pack: (mut std.byte
     into.full = true
 }
 
+/// The same with no more room than it needs, for one that is kept.
+pub fn Snapshot.tight(s: Snapshot) -> Snapshot {
+    let bytes = std.bytes.Bytes.with_capacity(s.bytes.len())
+    bytes.push_bytes(s.bytes.view_of())
+    Snapshot { bytes: move bytes, tick: s.tick, hash: s.hash, full: s.full }
+}
+
 /// A snapshot from bytes that `Snapshot.bytes` gave, on this machine or another.
 pub fn Snapshot.from_bytes(data: [u8]) -> Snapshot fails { BadSnapshot } {
     let _ = sections(data)?
@@ -234,7 +256,7 @@ pub fn Snapshot.from_bytes(data: [u8]) -> Snapshot fails { BadSnapshot } {
 
 /// Where the physics state and the game's half are in a snapshot.
 @derive(Copy)
-priv struct Sections { made_from: u64, seats_from: u64, physics_from: u64, physics_to: u64, game_from: u64, game_to: u64 }
+priv struct Sections { made_from: u64, seats_from: u64, kept_from: u64, places_from: u64, physics_from: u64, physics_to: u64, game_from: u64, game_to: u64 }
 
 /// The two sections, if the bytes have the shape of a snapshot.
 priv fn sections(data: [u8]) -> Sections fails { BadSnapshot } {
@@ -245,7 +267,9 @@ priv fn sections(data: [u8]) -> Sections fails { BadSnapshot } {
     let waters = std.bytes.load_u32_le(data, 41).to_u64()
     let made_from = SNAP_HEADER + WALKER_BYTES * walkers + WATER_BYTES * waters
     let seats_from = made_from + if says_made(data[7]) { made_length(data, made_from)? } else { 0 }
-    let length_at = seats_from + if says_seats(data[7]) { seats_length(data, seats_from)? } else { 0 }
+    let kept_from = seats_from + if says_seats(data[7]) { seats_length(data, seats_from)? } else { 0 }
+    let places_from = kept_from + if says_kept(data[7]) { kept_length(data, kept_from)? } else { 0 }
+    let length_at = places_from + if says_places(data[7]) { places_length(data, places_from)? } else { 0 }
     if data.len < length_at + 16 { fail .Broken }
     let physics_from = length_at + 8
     let physics_length = std.bytes.load_u64_le(data, length_at)
@@ -253,7 +277,7 @@ priv fn sections(data: [u8]) -> Sections fails { BadSnapshot } {
     let physics_to = physics_from + physics_length
     let game_from = physics_to + 8
     if data.len - game_from != std.bytes.load_u64_le(data, physics_to) { fail .Broken }
-    Sections { made_from: made_from, seats_from: seats_from, physics_from: physics_from, physics_to: physics_to, game_from: game_from, game_to: data.len }
+    Sections { made_from: made_from, seats_from: seats_from, kept_from: kept_from, places_from: places_from, physics_from: physics_from, physics_to: physics_to, game_from: game_from, game_to: data.len }
 }
 
 /// Bytes read in the order they were written. Going past the end cannot be: `sections` has checked the length.
@@ -395,7 +419,10 @@ pub fn World.restore(mut w: World, game: Game, s: Snapshot) fails { BadSnapshot 
 /// `Game.pack` and `Game.unpack` stand under the same rules. `unpack` answers false if the
 /// bytes are not its own, and must then have changed nothing. `pack` is asked once, before,
 /// for what the game holds: `unpack` is given that back if the host's half then refuses.
-pub fn World.restore_with(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes) -> (), unpack: ([u8]) -> bool) fails { BadSnapshot } {
+pub fn World.restore_with(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes) -> (), unpack: ([u8]) -> bool) fails { BadSnapshot } { w.restore_in_place(s, pack, unpack)? }
+
+/// The same for a snapshot of this very place, whatever it says of places.
+fn World.restore_here(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes) -> (), unpack: ([u8]) -> bool) fails { BadSnapshot } {
     if !s.full { fail .Empty }
     let data = s.bytes.view_of()
     let at = sections(data)?
@@ -422,6 +449,10 @@ pub fn World.restore_with(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes)
         none.most = w.made.most
         none
     }
+    let behind = if says_kept(data[7]) { std.bytes.load_u64_le(data, at.kept_from) } else { 0 }
+    if behind > std.bytes.load_u64_le(data, 8) { fail .Broken }
+    let points = if says_kept(data[7]) { std.bytes.load_u64_le(data, at.kept_from + 8) } else { 0 }
+    for n in 0..points { if w.whole_of(get_point(data, at.kept_from, n).hash) is .None { fail .PointGone } }
     // The game's half first, keeping what it held: the physics world is the one step left that can refuse.
     let held = std.bytes.Bytes.new()
     pack(mut held)
@@ -446,6 +477,10 @@ pub fn World.restore_with(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes)
     w.waters.clear()
     for i in 0..waters { w.waters.push(get_water(data, waters_at + WATER_BYTES * i)?) }
     w.made = move made
+    w.kept.behind = behind
+    w.kept.points.clear()
+    for n in 0..points { w.kept.points.push(get_point(data, at.kept_from, n)) }
+    w.asks_nothing()
     // The frame value is made from the state, so it is made again.
     w.frame.pushes = 0
     w.frame.jumps = 0

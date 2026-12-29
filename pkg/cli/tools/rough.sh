@@ -105,13 +105,13 @@ def port(cwd):
 def connect(cwd):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(10)
-    # On Linux a connect with a time limit does not wait when the daemon's queue is full: it says "again" at once.
+    # A connect does not wait when the daemon's queue is full: Linux says "again" at once, a Mac says "refused" (seen beside another gate, 29 December 2026).
     end = time.time() + 10
     while True:
         try:
             s.connect(port(cwd)["socket"])
             return s
-        except BlockingIOError:
+        except (BlockingIOError, ConnectionRefusedError):
             if time.time() > end:
                 raise
             time.sleep(0.02)

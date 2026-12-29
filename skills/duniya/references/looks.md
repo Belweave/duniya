@@ -205,6 +205,9 @@ fn cold_fire(foot: kit.V3) -> kit.Effect {
 ./duniya look
 ```
 
+An effect with a name goes where the game says, in every tick: `g.say.moves(LIGHT, "spray", tail, .Some(tail.sub(ahead)))`. What it has thrown out stays behind in the air. The last place is where it is turned
+to: what its numbers say goes along +z goes there. `g.say.dims(LIGHT, "spray", pace / 20.0)` says how much there is of it. A name that nothing has is told by `./duniya look`.
+
 ## A cartoon
 
 Two small functions in WGSL: what every surface is, and the last word over the picture.

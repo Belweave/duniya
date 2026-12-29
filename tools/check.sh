@@ -235,6 +235,10 @@ stranger() {
     # Faults that builders of real games met, as they met them: what a receipt says is what is there. Planted fault: `speaks_now(mut s)` at the end of `draws_by` taken out.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/faults.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
+    # A race once more and a ship from a harbour to an island (D-191): by tape, back and forward over each change, filmed, looked at, and with a new image on the other side.
+    # Planted fault: a rehearsal given the shapes of the place where the world is and of no other (`save_shapes` in pkg/sim/src/places.blood): the swap at the island is refused.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/places.py $([ "$level" != full ] || echo --app --page) 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept|RED' | head -20; return 1 ;; esac
     # Somebody else in it, who hunts; water, a scene, sounds of its own, lamps that move: the worked yard, and every piece of code of a new folder's MORE.md.
     # Planted fault: the line of pkg/kit/src/people.blood that keeps what a guard remembers (`put_page(`) taken out, in a copy of the engine: RED, six did not hold.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/life.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"

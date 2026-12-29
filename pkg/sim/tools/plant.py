@@ -48,6 +48,18 @@ CHANGED = "what an input changed is read back as it was, for every part of it, a
 BENT = "a tape of many that is cut, bent or says what cannot be is refused, and what is taken is the only way to say it"
 TOO_MANY = "a snapshot with more depths or waters than there is room for, or a curve that is none, is refused and changes nothing"
 
+BACK = "whoever goes back to a point is there, in one tick, and goes on as they did the first time; the tape's tick runs on and the clock goes back"
+ANEW = "chance goes on, or is another, and the clock runs on, if the game says so while it begins again, and at no other time"
+POINTS = "points are in the hash and the snapshot, and whoever goes back over them in time has those of then; a world that keeps none has the bytes it always had"
+GOES = "one goes when the other place is ready and not before; the tick, chance, the clock and the game go on, and the bodies are the other place's"
+STANDS = "a place that was left stands still, and is as it was for whoever comes back; or new, if they say so; and they are told how long it was"
+COMES = "one comes in by the way that is named, with the turn it has and as fast as they went; or stands; and who is not named is where the place has them"
+BACK_IN_TIME = "whoever goes back in time is in the place of then, whatever was left and gone to since; and goes the same way once more"
+NEEDS = "a point keeps what had been left by then, however long ago that is and whatever was left since"
+SHAPES = "what bodies of all places are made of goes with a snapshot to a world that was built again, wherever that one is"
+ROOM = "places left and points have a room together, and with more than it one stays where one is"
+NUMBERS = "a body made in one place has a number that no body made in another has"
+MOST = "a point too many is refused and so is one too large, the level's beginning is nobody's to take, and what was let go is not kept for ever"
 PLANTS = [
     # the order of the phases
     ("a phase order swapped: physics before input", "step.blood",
@@ -441,6 +453,34 @@ PLANTS = [
     ("what is left from the tick before is a field's half that is not packed", "testmany.blood",
      "    for n in h.pressed { out.push_u32_le(n) }\n", "    for _ in h.pressed { out.push_u32_le(0) }\n",
      "a field of 8 has the same hashes twice, after going back 8 ticks at every tick, and those written here", "assert field(8,"),
+    ("whoever goes back has the seats of then", "kept.blood", "if w.places.here == was { for i in", "if false { for i in", "who sits where stays as it is when all else goes back", ""),
+    ("the tape's tick goes back with a point", "kept.blood", "    w.tick = tick\n    w.kept.behind = tick - clock\n", "", BACK, ""),
+    ("the clock does not go back with a point", "kept.blood", "    w.kept.behind = tick - clock\n", "    w.kept.behind = before.behind\n", BACK, ""),
+    ("chance goes on though nobody said so", "kept.blood", "    w.kept.was = .Some(before)\n", "    w.kept.was = .Some(before)\n    w.chance = before.chance\n", ANEW, ""),
+    ("the points are not in the snapshot", "kept.blood", "w.kept.behind > 0 || !w.kept.points.is_empty() }", "w.kept.behind > 0 }", POINTS, ""),
+    ("whoever goes back to a point loses the other points", "kept.blood", "    w.kept.points = move points\n    match place", "    match place", POINTS, ""),
+    ("a point that was let go is gone at once, for whoever goes back in time too", "kept.blood", "const LET_GO: u64 = 2400", "const LET_GO: u64 = 0", POINTS, "returned error sim.BadSnapshot"),
+    ("a snapshot whose points are not here is taken as if they were", "snapshot.blood", ".hash) is .None { fail .PointGone } }", ".hash) is .None { } }", "another world has to be given what the points of a snapshot are before it can be as that snapshot says", ""),
+    ("points without end", "kept.blood", "        if w.kept.points.len() + new >= POINTS_MOST { fail .Full }\n", "", MOST, ""),
+    ("points of any size", "kept.blood", "        if had + bytes > POINTS_BYTES {", "        if false {", MOST, ""),
+    ("what was let go is kept for ever", "kept.blood", "if w.names(hash) || (last + LET_GO >= now && past <= POINTS_BYTES)", "if true || (last + LET_GO >= now && past <= POINTS_BYTES)", MOST, ""),
+    ("one goes though the place is not ready", "places.blood", ".Some(to) => w.ready_of(to) >= READY", ".Some(_) => true", GOES, ""),
+    ("the harbour's own chance comes back with it", "places.blood", "    w.chance = chance\n    w.kept.behind = behind\n", "    w.kept.behind = behind\n", GOES, ""),
+    ("the clock begins anew in another place", "places.blood", "    w.kept.behind = behind\n", "    w.kept.behind = tick\n", GOES, ""),
+    ("whoever comes back finds the place new", "places.blood", "if g.as_left && was is .Some(l)", "if false && was is .Some(l)", STANDS, ""),
+    ("whoever wants it new finds it as it was", "places.blood", "if g.as_left && was is .Some(l)", "if was is .Some(l)", STANDS, ""),
+    ("speed is carried though nobody said so", "places.blood", "        if c.keeps { w.walkers", "        if true { w.walkers", COMES, ""),
+    ("speed is carried and not turned", "places.blood", "turned_to(speed, at.facing - faced)", "turned_to(speed, 0.0)", COMES, ""),
+    ("one goes back in time and stays in the place of now", "places.blood", "    if !w.becomes(p.here) { fail .NoSuchPlace }\n", "", BACK_IN_TIME, ""),
+    ("places are not in the snapshot", "snapshot.blood", "    if w.has_gone() { put_places(mut out, w.places) }\n", "    if w.has_gone() { let p = Places.new(); p.here = w.places.here; put_places(mut out, p) }\n", BACK_IN_TIME, ""),
+    ("what was left at a point is let go with the point's own time", "kept.blood", " && w.kept.wholes[i].needs.contains(hash)", " && false", NEEDS, ""),
+    ("places left have room without end", "places.blood", "    if had > POINTS_BYTES { fail PlacesFull { bytes: had } }\n", "", ROOM, ""),
+    ("bodies of two places have one number", "places.blood", "    w.made.last = std.num.max(w.made.last, made)\n", "", NUMBERS, ""),
+    ("only the shapes of the place where one is go with a rehearsal", "places.blood", "    for i in 0..w.places.away.len() { let n = w.places.away[i].places.here; out.push_u64_le(n.first)", "    for i in 0..0u64 { let n = w.places.away[i].places.here; out.push_u64_le(n.first)", SHAPES, ""),
+    ("the shapes of one place are given to another", "places.blood", "        if name == w.places.here { try { w.physics.load_shapes", "        if true { try { w.physics.load_shapes", SHAPES, ""),
+    ("one goes between two ticks", "places.blood", "if !w.places.open || w.kept.was", "if w.kept.was", "what cannot be gone to is refused by its name, and nothing between two ticks goes anywhere", ""),
+    ("what was asked for between two ticks is done in the next", "step.blood", "    w.asks_nothing()\n", "    w.frame.again = false\n",
+     "what is asked for between two ticks is of no tick: nothing comes of it, for no tape would ask for it again", ""),
 ]
 
 planting.main("pkg/sim", "pkg/sim/src/", PLANTS)

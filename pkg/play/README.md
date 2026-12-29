@@ -133,6 +133,17 @@ leaves behind. What somebody remembers of their way is lent by the game, six pag
 | `Session.served_alone(mut w, n)`, `Session.box_alone(n)` | for a host that measures: `n` reads of a position served on the host's side with no line crossed, and `n` openings of the stage's box alone | `room bench=200000` times them |
 | `STOP_NO_STAGE` | the host's own stop code beside `api.STOP_NOT_RUN` and `api.STOP_BAD_CODE`; a game's codes are 1 to `api.STOP_HOST - 1` | `if code == play.STOP_NO_STAGE { ... }` |
 
+### Again, and elsewhere (`again.blood`, `places.blood`)
+
+What a game asks for by `api.World.keep` and `api.World.place` is done with both halves at the end of the tick that asked, inside `Session.step`. The image is asked `api.GAME_AGAIN` what it brings along, and told `api.GAME_ARRIVES`
+when it has come to another place.
+
+| name | what it is | example |
+|---|---|---|
+| `Setup.place`, `Setup.places` | the name of the world's own place, and of the others with the bodies the game may name there | `play.Setup { place: "harbour", places: [play.PlaceOf { name: "island", bodies }] }` |
+| `Session.missed() -> Option<(str, u32)>` | what could not be done in the last tick, by its name and an `api` number: no such point, no room, no such way in | `s.missed()` |
+| `host_half(mut w)`, `take_half(mut w, data)` | the host's half for a rehearsal, with the shapes of every place, the points, and what was left | `play.take_half(mut w, half)?` |
+
 ### What the game did (`tally.blood`)
 
 | name | what it is | example |

@@ -65,6 +65,9 @@ by one line in `door.blood`: the recipe "Things the game makes and shows".
 **To drive, to sail, to fly:** a new game's `drives/` has a kart, a lorry and its trailer, a boat and its sea, two aeroplanes and a helicopter, each one file made of the kit's parts, to be copied into `game/src/` and changed;
 `DRIVES.md` ([references/drives.md](references/drives.md) here) puts each in, with a road, rivals and joints. The engine knows no vehicle.
 
+**Nobody in it, once more, somewhere else:** a game need not have somebody who walks (`who: .Nobody`), begins again in one tick from its start or a point of its own (`kit.again`, `kit.marks`), and goes from one level to another
+with its state as it is (`kit.readies`, `kit.goes`). `PLACES.md` ([references/places.md](references/places.md) here) has cards on a table, a race once more and a ship that sails to an island, and what goes back or along and what does not.
+
 **A model of one's own** is one line in `level.blood`, with the file in the game's folder:
 
 ```blood

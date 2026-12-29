@@ -1,0 +1,199 @@
+/// Tests of going from one place to another with both halves (places.blood): the game asks, by what the tape says of its buttons.
+namespace play
+
+/// Somebody who sails: how often they arrived, where the game thinks they are, for how long nobody was there, the number of the harbour's first body, and how often it could be pushed.
+@derive(std.Json, Eq, Show)
+pub struct Sailor { seed: u64 = 0, at: str = "harbour", ticks: u64 = 0, arrived: u64 = 0, away: u64 = 0, new: bool = false, way: str = "", ready: u32 = 0, crate: u64 = 0, pushed: u64 = 0, bodies: u32 = 0 }
+impl api.Half for Sailor {
+    fn fresh(seed: u64) -> Sailor { Sailor { seed } }
+    fn hash(g: Sailor) -> u64 { api.mix_text(api.HASH_START, std.json.encode(g)) }
+    fn rows(_g: Sailor) -> u64 { 0 }
+    fn systems(_g: Sailor) -> Vec<str> { ["sail"] }
+    fn mend(mut _g: Sailor) {}
+}
+priv const WANT: u32 = 1
+priv const SAIL: u32 = 2
+priv const SAIL_NEW: u32 = 4
+priv const BY_PIER: u32 = 8
+priv const TO_MOON: u32 = 16
+priv const FORGET: u32 = 32
+priv const LANDING: u32 = 64
+priv const TO_LANDING: u32 = 128
+priv const HOME: u32 = 256
+priv const BY_MOON: u32 = 512
+
+fn sail(mut g: Sailor) needs { api.World } {
+    let b = api.World.controls().buttons
+    let other = api.name_of(if g.at == "harbour" { "island" } else { "harbour" })
+    g.ticks += 1
+    if g.crate == 0 { g.crate = api.World.body(0) }
+    if api.World.push(g.crate, api.V3 { x: 30.0, y: 50.0, z: 0.0 }) { g.pushed += 1 }
+    g.bodies = api.World.bodies()
+    if b & WANT != 0 { let _ = api.World.place(api.READIES, other) }
+    if b & SAIL != 0 { let _ = api.World.place(api.GOES_AS_LEFT, other) }
+    if b & SAIL_NEW != 0 { let _ = api.World.place(api.GOES_NEW, other) }
+    if b & BY_PIER != 0 { let _ = api.World.comes_in(api.name_of("pier"), 0, true) }
+    if b & BY_MOON != 0 { let _ = api.World.comes_in(api.name_of("moonlight"), 0, true) }
+    if b & TO_MOON != 0 { let _ = api.World.place(api.GOES_NEW, api.name_of("moon")) }
+    if b & FORGET != 0 { let _ = api.World.place(api.LETS_PLACE_GO, other) }
+    if b & LANDING != 0 { let _ = api.World.keep(api.MARK, api.name_of("landing")) }
+    if b & TO_LANDING != 0 { let _ = api.World.keep(api.AGAIN, api.name_of("landing")) }
+    if b & HOME != 0 { let _ = api.World.keep(api.AGAIN, api.name_of(api.START)) }
+    g.ready = api.World.place(api.READY_IS, other)
+}
+fn arrived(mut g: Sailor) needs { api.World } {
+    let s = api.World.stay()
+    g.at = s.here.text()
+    g.arrived += 1
+    g.away = s.away
+    g.new = s.new
+    g.way = s.way.text()
+    g.bodies = api.World.bodies()
+}
+
+@export("play_places_game")
+pub fn places_door(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    provide { std.Unsafe } { provide { api.Up, api.World.ViaHost(api.World_table(mut t)) } {
+        api.half<Sailor>(mut t)
+        api.system<Sailor>(mut t, "sail") { mut g => sail(mut g) }
+        api.entry(mut t, api.GAME_ARRIVES) { state, _arg => let _ = std.hot.try_with_box_mut<Sailor, ()>(state) { mut now => arrived(mut now) }; 0 }
+    } }
+    t.close()
+}
+extern service PlacesDoors { @c_symbol("play_places_game") fn game() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64> }
+
+/// A level with a floor, as many crates as are said, and one who walks.
+priv fn level(name: str, number: u16, crates: u32, move ways: Vec<sim.WayIn>) -> (sim.World, Vec<phys.Body>) fails { phys.Refusal, core.PoolFull, core.Stale, sim.Nan } {
+    let physics = phys.World.new(phys.WorldDef { number })?
+    let floor = physics.add_body(phys.BodyDef { kind: .Fixed, position: phys.Vec3.new(0.0, -0.5, 0.0) })?
+    let _ = physics.add_box(floor, phys.Vec3.new(40.0, 0.5, 40.0), phys.Material {})?
+    let named: Vec<phys.Body> = []
+    for i in 0..crates {
+        let b = physics.add_body(phys.BodyDef { kind: .Dynamic, position: phys.Vec3.new(3.0 + 2.0 * i.to_f32(), 0.5, 3.0) })?
+        let _ = physics.add_box(b, phys.Vec3.new(0.5, 0.5, 0.5), phys.Material { density: 10.0 })?
+        named.push(b)
+    }
+    let w = sim.World.new(move physics, 1, 1)
+    let me = w.add_walker(sim.Walker { mover: phys.Mover { pos: phys.Vec3.new(0.0, 0.95, 0.0) } })?
+    w.set_player(me)?
+    w.is_place(sim.Name.of(name), move ways)
+    w.begins_here()?
+    (w, named)
+}
+priv struct Sea { w: sim.World, s: Session }
+priv fn sea() -> Sea needs { PlacesDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.Nan } {
+    let (w, bodies) = level("harbour", 0, 1, [])?
+    let (island, others) = level("island", 1, 3, [sim.WayIn { name: sim.Name.of("pier"), feet: phys.Vec3.new(-6.0, 0.0, 2.0), facing: 1.5 }])?
+    let had = w.has_also(move island)
+    let image = live.Image.at(PlacesDoors.game().raw(), "places")?
+    let s = start_on(Setup { sources: live.Sources { api: "", game: "", scratch: "", toolchain: "", kept: "nowhere" }, rehearser: [], seed: if had { 7 } else { 0 }, bodies, place: "harbour", places: [PlaceOf { name: "island", bodies: others }] }, move image)?
+    Sea { w: move w, s }
+}
+priv fn holds(buttons: u32) -> sim.Input { sim.Input { move_y: 100, turn: 3, hands: .Some(sim.Hands { buttons: buttons.to_u16() }) } }
+priv fn island_is(sixteenths: u8) -> sim.Edit { sim.Edit.Readies { place: sim.Name.of("island"), sixteenths } }
+/// One tick with these buttons down, and what the host has done of the island if that is said.
+priv fn Sea.goes(mut y: Sea, buttons: u32, ready: Option<u8>) needs { api.Ask } fails { phys.Refusal, core.Stale, sim.GameStopped } {
+    let edits: Vec<sim.Edit> = match ready { .Some(n) => [island_is(n)], .None => [] }
+    y.s.step(mut y.w, sim.Record { inputs: [holds(buttons)], edits: edits.view_of() })?
+}
+priv fn Sea.game(y: Sea) -> Sailor needs { api.Ask } fails { api.Refused } {
+    try { std.json.decode<Sailor>(y.s.live.text()?)? } catch { api.Refused { why } => fail api.Refused { why }, _ => fail api.Refused { why: "no sailor" } }
+}
+
+test "a game goes to another place with its state as it is, when that is ready; it is told on arriving, and the bodies it may name are those of the place" {
+    provide { std.Unsafe } { provide { PlacesDoors, api.Ask, Line } { sails_out()? } }
+}
+priv fn sails_out() needs { PlacesDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.Nan, sim.GameStopped } {
+    let y = sea()?
+    y.goes(0, .None)?
+    let crate = y.game()?.crate
+    assert y.game()?.bodies == 1 && y.game()?.pushed == 1
+    y.goes(WANT, .None)?
+    y.goes(SAIL | BY_PIER, .Some(9))?
+    assert y.game()?.ready == 9 && y.w.places.here == sim.Name.of("harbour") && y.s.missed() is .None
+    for _ in 0u32..5 { y.goes(0, .None)? }
+    let pushed = y.game()?.pushed
+    y.goes(0, .Some(16))?
+    let g = y.game()?
+    assert g.at == "island" && g.arrived == 1 && g.new && g.way == "pier" && g.bodies == 3 && g.ticks == 9 && y.w.tick == 9 && y.w.frame.again
+    assert y.w.walkers[0].facing == 1.5 && y.w.walkers[0].mover.pos.x == -6.0
+    // The harbour's crate is none of the island's bodies, though one of those lies at the same place in its world.
+    y.goes(0, .None)?
+    assert y.game()?.pushed == pushed + 1 && y.game()?.crate == crate && !y.w.frame.again
+    for _ in 0u32..20 { y.goes(0, .None)? }
+    y.goes(SAIL, .None)?
+    let back = y.game()?
+    assert back.at == "harbour" && back.away == 22 && !back.new && back.arrived == 2 && back.bodies == 1 && back.pushed == pushed + 1
+    y.goes(0, .None)?
+    assert y.game()?.pushed == pushed + 2
+    y.s.close()
+}
+
+test "a place that is not there, one where one is, a way that it does not have and one too many are told to the host by name, and one stays" {
+    provide { std.Unsafe } { provide { PlacesDoors, api.Ask, Line } { stays()? } }
+}
+priv fn stays() needs { PlacesDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.Nan, sim.GameStopped } {
+    let y = sea()?
+    y.goes(TO_MOON, .None)?
+    assert y.s.missed() == Option.Some(("moon", api.NO_SUCH_PLACE))
+    y.goes(SAIL | BY_MOON, .None)?
+    assert y.s.missed() == Option.Some(("moonlight", api.NO_SUCH_WAY_IN))
+    y.goes(FORGET, .None)?
+    assert y.w.goes_where() is .None && y.s.missed() is .None
+    y.goes(BY_PIER, .None)?
+    assert y.s.missed() == Option.Some(("pier", api.NO_PLACE_NOW))
+    y.goes(LANDING | WANT, .None)?
+    y.w.kept.points[0].bytes = sim.POINTS_BYTES
+    y.goes(SAIL, .Some(16))?
+    assert y.s.missed() == Option.Some(("island", api.NO_ROOM_FOR_PLACE)) && y.game()?.at == "harbour" && y.game()?.arrived == 0 && y.w.places.here == sim.Name.of("harbour")
+    y.s.close()
+}
+
+test "a tape that goes to and fro is the same run twice; whoever goes back over it in time is where they were at every tick; and another program can be there too" {
+    provide { std.Unsafe } { provide { PlacesDoors, api.Ask, Line } { to_and_fro()? } }
+}
+priv fn to_and_fro() needs { PlacesDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.Nan, sim.GameStopped, sim.OutOfRange, sim.BadSnapshot, sim.NotMade } {
+    let tape = sim.Tape.new()
+    for i in 1u64..141 {
+        let buttons = match i { 12 => WANT, 26 => SAIL | BY_PIER, 40 => LANDING, 47 => SAIL, 64 => SAIL_NEW, 80 => TO_LANDING, 95 => SAIL, 110 => HOME, 118 => WANT, 125 => SAIL, _ => 0 }
+        let edits: Vec<sim.Edit> = match i { 17 => [island_is(6)], 31 => [island_is(16)], 122 => [island_is(16)], _ => [] }
+        tape.push(holds(buttons), edits)?
+    }
+    let y = sea()?
+    let rewind = Rewind.new(10, 20)
+    rewind.note(y.s, mut y.w)?
+    let seen: Vec<u64> = [both(y.s, mut y.w)?]
+    let at: Vec<str> = ["harbour"]
+    for i in 0u64..140 { y.s.step(mut y.w, tape.at(i))?; rewind.note(y.s, mut y.w)?; seen.push(both(y.s, mut y.w)?); at.push(y.game()?.at.clone()); assert at[i + 1] == y.w.places.here.text(); if i == 63 { assert y.game()?.new && y.game()?.away == 17 } }
+    assert at[30] == "harbour" && at[31] == "island" && at[47] == "harbour" && at[64] == "island" && at[80] == "island" && at[95] == "harbour" && at[110] == "harbour" && at[125] == "island"
+    let other = sea()?
+    for i in 0u64..140 { other.s.step(mut other.w, tape.at(i))?; assert both(other.s, mut other.w)? == seen[i + 1] }
+    for to in [133u64, 111, 96, 94, 81, 79, 63, 48, 46, 32, 30, 5, 0, 140] {
+        rewind.seek(y.s, mut y.w, tape, to)?
+        assert y.w.tick == to && both(y.s, mut y.w)? == seen[to] && y.game()?.at == at[to]
+        // And the image is asked in the place it is in.
+        let _ = y.s.ask(mut y.w, api.GAME_ROWS, 0)
+        assert on_stage<u64>(y.s.stage, 0) { mut st => st.bodies.len() } == (if at[to] == "island" { 3 } else { 1 })
+    }
+    // The host's half of the island, with the harbour left behind and a point: for a rehearsal, whose program built the same places.
+    rewind.seek(y.s, mut y.w, tape, 44)?
+    let half = host_half(mut y.w)?
+    let third = sea()?
+    take_half(mut third.w, half)?
+    assert third.w.places.here == sim.Name.of("island") && host_half(mut third.w)? == half
+    // The same with bodies that the game made in both places, of forms that no level has.
+    for (at, to) in [(44u64, "island"), (60, "harbour"), (70, "island")] {
+        rewind.seek(y.s, mut y.w, tape, at)?
+        assert y.w.places.here.text() == to
+        let _ = y.w.make(sim.Form.Ball { radius: 0.11 + 0.01 * at.to_f32() }, .Dynamic, phys.Vec3.new(0.0, 3.0, 0.0), phys.Quat {}, phys.Material {}, "a game")?
+        let fourth = sea()?
+        let whole = host_half(mut y.w)?
+        take_half(mut fourth.w, whole)?
+        assert host_half(mut fourth.w)? == whole
+        fourth.s.close()
+    }
+    y.s.close()
+    other.s.close()
+    third.s.close()
+}

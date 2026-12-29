@@ -36,7 +36,8 @@
 ///
 /// Kinds: 1 puts a body somewhere, 2 pushes a body, 3 places a walker, 4 puts a body somewhere and
 /// wakes it, 5 puts a walker in a seat, 6 empties a seat; the seat's number stands where x would, as a whole number.
-/// Kinds 4 to 6 came later and the version did not change: every tape written before them reads
+/// 7 says how far a place is: its name stands where the handle, x and y would, and the sixteenths where z would, as whole numbers.
+/// Kinds 4 to 7 came later and the version did not change: every tape written before them reads
 /// and encodes to the same bytes, and a reader from before refuses a tape that has one
 /// (`UnknownEdit`), which is the right answer from a reader that cannot do what the tape says.
 namespace sim
@@ -119,6 +120,8 @@ pub enum Edit {
     TakeSeat { seat: u32, walker: WalkerId },
     /// A player leaves: the seat is empty, and its walker stands still (`World.leave_seat`).
     LeaveSeat { seat: u32 },
+    /// How far the host is with a place that the game wants ready, in sixteenths (places.blood). Written when it changed.
+    Readies { place: Name, sixteenths: u8 },
 }
 
 /// One tick of the tape.
@@ -179,6 +182,7 @@ priv const EDIT_PLACE_WALKER: u8 = 3
 priv const EDIT_MOVE_BODY: u8 = 4
 priv const EDIT_TAKE_SEAT: u8 = 5
 priv const EDIT_LEAVE_SEAT: u8 = 6
+priv const EDIT_READIES: u8 = 7
 
 pub struct Tape {
     /// How many inputs a record has.
@@ -235,6 +239,8 @@ pub fn Tape.shapes(t: Tape) -> Option<phys.Shapes> { t.shapes }
 /// Whether the world can be the one the tape is of. A tape that does not say fits any.
 pub fn Tape.fits(t: Tape, mut w: World) -> bool {
     let .Some(shapes) = t.shapes else { return true }
+    // It is of the place where the game begins, wherever one is.
+    if w.places.here != w.places.first { for i in 0..w.places.away.len() { if w.places.away[i].places.here == w.places.first { return w.places.away[i].physics.has_shapes(shapes) } } }
     w.physics.has_shapes(shapes)
 }
 
@@ -257,6 +263,7 @@ pub fn Edit.is_finite(e: Edit) -> bool {
         .PlaceWalker { position, facing, .. } => finite3(position) && std.f32.is_finite(facing),
         .TakeSeat { .. } => true,
         .LeaveSeat { .. } => true,
+        .Readies { sixteenths, .. } => sixteenths <= READY,
     }
 }
 
@@ -449,6 +456,8 @@ pub fn Tape.encode(t: Tape, mut out: std.bytes.Bytes) {
                 .PlaceWalker { walker, position, facing } => push_edit(mut out, tick, EDIT_PLACE_WALKER, walker.handle, position, facing),
                 .TakeSeat { seat, walker } => push_edit(mut out, tick, EDIT_TAKE_SEAT, walker.handle, seat_as_x(seat), 0.0),
                 .LeaveSeat { seat } => push_edit(mut out, tick, EDIT_LEAVE_SEAT, core.Handle.none(), seat_as_x(seat), 0.0),
+                .Readies { place, sixteenths } => push_edit(mut out, tick, EDIT_READIES, core.Handle { index: (place.first & 0xFFFF_FFFF).to_u32(), generation: (place.first >> 32).to_u32() },
+                    phys.Vec3 { x: std.f32.from_bits((place.last & 0xFFFF_FFFF).to_u32()), y: std.f32.from_bits((place.last >> 32).to_u32()), z: std.f32.from_bits(sixteenths.to_u32()) }, 0.0),
             }
         }
     }
@@ -589,6 +598,12 @@ priv fn take_edit(mut t: Tape, data: [u8], at: u64, ticks: u64) fails { BadTape 
     if tick >= ticks || tick + 1 < t.starts.len() { fail .EditOutOfOrder }
     while t.starts.len() <= tick { t.starts.push(t.edits.len().to_u32()) }
     let h = core.Handle { index: std.bytes.load_u32_le(data, at + 5), generation: std.bytes.load_u32_le(data, at + 9) }
+    if data[at + 4] == EDIT_READIES {
+        let ready = std.bytes.load_u32_le(data, at + 21)
+        if ready > READY.to_u32() || std.bytes.load_u32_le(data, at + 25) != 0 { fail .NotCanonical }
+        t.edits.push(Edit.Readies { place: Name { first: std.bytes.load_u64_le(data, at + 5), last: std.bytes.load_u64_le(data, at + 13) }, sixteenths: ready.to_u8() })
+        return
+    }
     let v = phys.Vec3 {
         x: std.f32.from_bits(std.bytes.load_u32_le(data, at + 13)), y: std.f32.from_bits(std.bytes.load_u32_le(data, at + 17)),
         z: std.f32.from_bits(std.bytes.load_u32_le(data, at + 21)),

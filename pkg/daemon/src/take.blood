@@ -86,7 +86,8 @@ priv fn laid_out(mut s: daemon.Scene, ask: daemon.TakeAsk) -> (cut.Plan, u64) ne
     let to = s.world.tick
     let want = hash_now(mut s)?
     let finder = stage.Finder.of(scenes)
-    all_over(mut s, to, want) { mut r, _look => finder.tick(r) }?
+    let rooms: Vec<str> = []
+    all_over(mut s, to, want) { mut r, _look => finder.tick(r); rooms.push(r.room.called.clone()) }?
     // What is asked for: a scene, or a shot in one.
     let names: Vec<str> = []
     let found: Option<(u64, str)> = .None
@@ -117,7 +118,10 @@ priv fn laid_out(mut s: daemon.Scene, ask: daemon.TakeAsk) -> (cut.Plan, u64) ne
     let (from, till) = (pieces[0].from, end)
     for p in pieces { if p.id == only { from = p.from; till = p.to } }
     let (first, over) = (r.first_at(from), r.first_at(till))
-    let plan = cut.Plan { scene: called.clone(), shot: only.clone(), level: s.level.clone(), image: at_last, rate: r.to_text(), began, from_tick: from, ticks: till - from, first, pictures: over - first, shots: [], words: scene_mark(scenes[i]), notes: [] }
+    // What a take draws from is one place's.
+    let level = rooms[began + from].clone()
+    for t in began + from..began + till { if rooms[t] != level { fail not(.NoShot, "in tick ${t + 1} the game goes from `$level` to `${rooms[t]}`, and a take is of one place", "`take SHOT` for the shots before that and for those after it, one at a time, then `cut` them together") } }
+    let plan = cut.Plan { scene: called.clone(), shot: only.clone(), level: level.clone(), image: at_last, rate: r.to_text(), began, from_tick: from, ticks: till - from, first, pictures: over - first, shots: [], words: scene_mark(scenes[i]), notes: [] }
     // How many pictures a shot can go on for: as asked, and no more than there are ticks for.
     let wanted = ask.after ?? r.first_at(60)
     let longer = (r.moment(wanted).ticks() / 60.0).to_f32() + 0.1
@@ -126,8 +130,8 @@ priv fn laid_out(mut s: daemon.Scene, ask: daemon.TakeAsk) -> (cut.Plan, u64) ne
         let (a, b) = (r.first_at(p.from), r.first_at(p.to))
         if b == a { plan.notes.push("`${p.id}` is shorter than one picture at ${plan.rate} a second, and has none"); continue }
         let after = wanted
-        while after > 0 && began + r.moment(b + after - 1).tick + 1 > to { after -= 1 }
-        if after < wanted { plan.notes.push("`${p.id}` goes on for $after pictures after its cut and not for $wanted: the session has no ticks after that; `step ${began + r.moment(b + wanted).tick + 2 - to}` more gives them") }
+        while after > 0 && (began + r.moment(b + after - 1).tick + 1 > to || rooms[began + r.moment(b + after - 1).tick] != level) { after -= 1 }
+        if after < wanted { plan.notes.push("`${p.id}` goes on for $after pictures after its cut and not for $wanted: ${if to >= began + r.moment(b + wanted).tick + 2 { "the game goes to another place then" } else { "the session has no ticks after that; `step ${began + r.moment(b + wanted).tick + 2 - to}` more gives them" }}") }
         let made: f32 = match scenes[i].acts[p.act].does { .Films { shot, from: inside, .. } => std.f32.max(shot.lasts ?? 0.0, stage.shown_until(scenes[i], p.act) - scenes[i].acts[p.act].when + inside), _ => 0.0 }
         if after > 0 { match scenes[i].acts[p.act].does {
             .Films { shot, from: inside, .. } => {
@@ -171,18 +175,35 @@ pub fn Scene.take_begins(mut s: daemon.Scene, ask: daemon.TakeAsk, on_chip: u64)
     let (plan, i) = laid_out(mut s, ask)?
     let want = hash_now(mut s)?
     let scene = s.shown[0].scenes[i].clone()
-    if s.lit.is_empty() { let made = beside<stage.Stage>(mut s) { mut r => stage.Stage.new(r) }; if move made is .Some(x) { s.lit.push(move x) } }
-    if s.lit.is_empty() { fail stopped("the place could not be made ready for a picture") }
+    let (chip, lit) = stage_of(mut s, plan.level)?
     screen_as(mut s, OnScreen { size: ask.size })
     from_start(mut s, 0)?
     let stems = stage.Stems.new(s.shown[0].room, plan.began + plan.from_tick + 1, plan.ticks)
     let last = plan.first
     for x in plan.shots { last = std.num.max(last, plan.first + x.first + x.pictures + x.after) }
-    let place_mark = s.lit[0].mark()
-    let put: Option<stage.Stage> = if on_chip == s.chip { .None } else { .Some(s.lit[0].clone()) }
-    let place = daemon.TakePlace { mark: s.chip, put: move put, screen: s.shown[0].room.screen.clone(), draws_out: false, grains: false }
+    let place_mark = lit.mark()
+    let put: Option<stage.Stage> = if on_chip == chip { .None } else { .Some(move lit) }
+    let place = daemon.TakePlace { mark: chip, put: move put, screen: s.shown[0].room.screen.clone(), draws_out: false, grains: false }
     s.taking.push(Taking { plan: plan.clone(), ask: TakeAsk { what: ask.what.clone(), ..ask }, rate: ask.rate, scene, pieces: stage.footage_of(s.shown[0].scenes[i]).0, to, want, next: plan.first, last, stems: [move stems], place_mark })
     (plan, move place)
+}
+
+/// The stage of a place of the game, and its mark, wherever the world is; made if there is none yet.
+priv fn stage_of(mut s: daemon.Scene, level: str) -> (u64, stage.Stage) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.level == level {
+        if s.lit.is_empty() { let made = beside<stage.Stage>(mut s) { mut r => stage.Stage.new(r) }; if move made is .Some(x) { s.lit.push(move x) } }
+        if s.lit.is_empty() { fail stopped("the place could not be made ready for a picture") }
+        return (s.chip, s.lit[0].clone())
+    }
+    let mark = s.place[0].clone().at_place(sim.Name.of(level)).chip_mark()
+    for x in s.lit_before { if x.0 == mark { return (mark, x.1.clone()) } }
+    let made = beside<Option<stage.Stage>>(mut s) { mut r =>
+        for i in 0..r.away.len() { if r.away[i].room.called == level { return .Some(r.at(i) { mut q => stage.Stage.new(q) }) } }
+        .None
+    }
+    let .Some(.Some(x)) = move made else { fail stopped("the place `$level` could not be made ready for a picture") }
+    s.lit_before.push((mark, x.clone()))
+    (mark, move x)
 }
 
 /// One tick more of a take: the ears hear it, and what was said and started is written down.

@@ -28,6 +28,7 @@ ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", PATH=os.path.expanduser("~/.b
 SESSION = "pkg/play/src/session.blood"
 STAGE = "pkg/play/src/stage.blood"
 SWAP = "pkg/play/src/swap.blood"
+AGAIN = "pkg/play/src/again.blood"
 ROOM = "pkg/play/program/src/room.blood"
 TALLY = "pkg/play/src/tally.blood"
 MADE = "pkg/sim/src/made.blood"
@@ -52,10 +53,36 @@ T_MADE = "a game makes a box, a ball and a capsule, moves them, meets them and t
 T_TWICE = "seventy thousand bodies at one place: bbox3d's handle comes round again, and no number does"
 T_KEPT = "a made body is in the hash and the snapshot from the tick it is made in; a world that never made one has the bytes it always had"
 
+T_LAP = "a game goes back to its lap in one tick with both halves, brings its best along, and races on the same way; and from the start it has a new state of its own"
+T_DEAL = "chance goes back with the point and gives the same deal; it goes on, and the clock runs on, when the game says so as it begins again"
+T_NO_POINT = "a point that is not there, one too many and one too large are told to the host by name, and the game goes on from where it is"
+T_OVER = "a tape in which a game begins again twice is the same run twice, and whoever goes back over it in time is in it at every tick"
+
+PLACES = "pkg/play/src/places.blood"
+T_SAILS = "a game goes to another place with its state as it is, when that is ready; it is told on arriving, and the bodies it may name are those of the place"
+T_STAYS = "a place that is not there, one where one is, a way that it does not have and one too many are told to the host by name, and one stays"
+T_FRO = "a tape that goes to and fro is the same run twice; whoever goes back over it in time is where they were at every tick; and another program can be there too"
+
 # name, what the fault is, file, text to find, text to put, test that catches it, case that catches it
 PLANTS = [
+    ("places-bodies", "the bodies a game may name stay those of the place it began in", PLACES, "        std.mem.swap(mut s.bodies, mut s.elsewhere[i].bodies)\n", "", T_SAILS, None),
+    ("places-offered", "a number of one place's body names one of another's", PLACES, "    if s.here == here { return }", "    if true { return }", T_SAILS, None),
+    ("places-untold", "the game is not told that it has arrived", PLACES, "contains(api.GAME_ARRIVES)", "contains(\"nothing\")", T_SAILS, None),
+    ("places-smooth", "what is seen is on its way from the other place", PLACES, "    w.has_begun_again()?\n", "", T_SAILS, None),
+    ("places-silent", "nobody is told why one does not go", PLACES, "    if done is .Err(why) { s.no_way(name, why); return 0 }", "    if done is .Err(_) { return 0 }", T_STAYS, None),
+    ("places-room", "nobody is told that there is no more room for places", PLACES, "{ mut st => st.no_point(api_name(to), api.NO_ROOM_FOR_PLACE) }", "{ mut _st => () }", T_STAYS, None),
+    ("places-new", "a place that is wanted new is as it was left", PLACES, "        api.GOES_NEW => try s.world[0].goes_to(place, false),", "        api.GOES_NEW => try s.world[0].goes_to(place, true),", T_FRO, None),
     ("put-nowhere", "a body that could be put nowhere is said to be there", "pkg/play/src/made.blood",
      "    if !s.knows(body) || !finite([at.x, at.y, at.z, long]) || std.f32.abs(long - 1.0) > 0.001 { return false }", "    if !s.knows(body) || !finite([at.x, at.y, at.z, long]) || std.f32.abs(long - 1.0) > 0.001 { return true }", T_MADE, None),
+    ("again-host-alone", "only the host's half goes back to a point", AGAIN, "        match move half { .Some(bytes) => (try s.live.restore(bytes)) is .Ok(_), .None => false }", "        half is .Some(_)", T_LAP, None),
+    ("again-brings-nothing", "the game is not asked what it brings along", AGAIN, "    if s.live.image.card.entries.contains(api.GAME_AGAIN) {", "    if false {", T_LAP, None),
+    ("again-old-start", "the game's state at the level's own beginning is made of another seed", SESSION, "stage, seed: setup.seed,", "stage, seed: setup.seed + 1,", T_LAP, None),
+    ("again-tape-clock", "the game is told the tape's tick for its own", STAGE, "s.world[0].clock() }", "s.world[0].tick }", T_LAP, None),
+    ("again-same-chance", "a game that wants another deal gets the same", AGAIN, "        api.CHANCE_GOES_ON => s.world[0].anew(.ChanceGoesOn),\n", "        api.CHANCE_GOES_ON => true,\n", T_DEAL, None),
+    ("again-same-clock", "a clock that is to run on goes back", AGAIN, "        api.CLOCK_RUNS_ON => s.world[0].anew(.ClockRunsOn),\n", "        api.CLOCK_RUNS_ON => true,\n", T_DEAL, None),
+    ("again-silent", "nobody is told of a point that is not there", AGAIN, "fn Stage.no_point(mut s: Stage, name: api.Name, kind: u32) { if s.no_action is .None {", "fn Stage.no_point(mut s: Stage, name: api.Name, kind: u32) { if false {", T_NO_POINT, None),
+    ("again-large-silent", "nobody is told of a point that is too large", AGAIN, "is .Some(name) {\n        on_stage", "is .Some(name) && false {\n        on_stage", T_NO_POINT, None),
+    ("again-half-without", "another program is given the host's half and not its points", SESSION, "    for p in points { out.push_u64_le(p.len()); out.push_bytes(p) }\n", "    for p in points { out.push_u64_le(0) }\n", T_OVER, None),
     ("tally-silent", "the game pushes a body and the tally holds nothing of it", STAGE,
      "physics.push(s.of(body), vec3(impulse))) is .Ok(_)\n                if done {", "physics.push(s.of(body), vec3(impulse))) is .Ok(_)\n                if done && false {",
      T_TALLY, None),

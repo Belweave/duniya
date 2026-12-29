@@ -323,13 +323,14 @@ def feel(g):
     code = re.findall(r"^```blood\n(.*?)^```", (g.at / "FEEL.md").read_text(), re.M | re.S)
     if not g.hold("the page has its seventeen pieces of code", len(code) == 17, len(code)): return
     born = (g.at / "game/src/feel.blood").read_text()
-    def feels(name, *of):
+    def feels(name, *of, thing=None):
         text = born
         for n in of:
             for fn in ("view", "moves"):
                 if f"fn {fn}(" in code[n]: text = re.sub(r"(^///[^\n]*\n)*^fn " + fn + r"\(.*?(\}\n(?=\n|\Z))", lambda _: code[n], text, count=1, flags=re.M | re.S)
         (g.at / "game/src/feel.blood").write_text(text); g.hold(f"{name}: is written otherwise", (text != born) == bool(of)); g.do("load --replace")
-        look = g.do("look"); a = g.do("step 1")["player"]["at"]; b = g.do("step 60 --walk right")["player"]["at"]; g.do("load --replace"); g.do("step 1"); c = g.do("step 60 --walk forward")["player"]["at"]
+        def goes(how, way): r = g.do(f"step {how}" + ((f" --push walk={way}" if thing else f" --walk {'right' if way == '1,0' else 'forward'}") if way else "")); return g.do(f"show {thing}")["position"] if thing else r["player"]["at"]
+        look = g.do("look"); a = goes(1, ""); b = goes(60, "1,0"); g.do("load --replace"); g.do("step 1"); c = goes(60, "0,1")
         return look, (b["x"] - a["x"], b["z"] - a["z"]), (c["x"] - a["x"], c["z"] - a["z"])
     drawn = lambda l: ((l.get("lit") or {}).get("player") or "seen")
     g.do("load")
@@ -350,12 +351,15 @@ def feel(g):
     # ---- nobody: a marble in the same yard, and then it is as it was
     held(g, code)
     files = {f: (g.at / "game/src" / f).read_text() for f in ("level.blood", "game.blood")}
-    g.edit("level.blood", lambda t: t.replace("    let all: Vec<kit.Piece> = [\n", "    let all: Vec<kit.Piece> = [\n" + code[8], 1))
-    g.edit("game.blood", lambda t: re.sub(r"^fn after\(.*\n", 'fn after(mut _g: State) needs { api.World } { let _ = kit.becomes(LEVEL, "marble") }\n', t, flags=re.M))
-    l, right, ahead = feels("nobody at all", 9, 10)
+    g.edit("level.blood", lambda t: re.sub(r"^        player: .*\n", "", t.replace("    let all: Vec<kit.Piece> = [\n", "    let all: Vec<kit.Piece> = [\n" + code[8], 1).replace("start: kit.at(-2.3, 0.0, -4.1), facing: 13.0", "who: .Nobody"), flags=re.M))
+    g.edit("game.blood", lambda t: t.replace('kit.away(LEVEL, "gate")', 'kit.apart(LEVEL, "gate", "marble")'))
+    l, right, ahead = feels("nobody at all", 9, 10, thing="marble")
     g.hold("a marble: it is what is steered, nobody is drawn, and it rolls on when it is let go", drawn(l) == "not-drawn" and right[0] < -1.0 and ahead[1] > 1.0, (drawn(l), right, ahead))
-    a = g.do("show marble"); g.do("step 60"); b = g.do("show marble"); at = g.do("show player")["position"]
-    g.hold("the player is where the marble is", b["position"]["z"] - a["position"]["z"] > 0.3 and max(abs(at[k] - b["position"][k]) for k in "xyz") < 0.02, (a["position"], b["position"], at))
+    a = g.do("show marble"); g.do("step 60"); b = g.do("show marble"); people = g.do("load --replace")
+    g.hold("nobody is in the level, and what only somebody with legs can do is refused", b["position"]["z"] - a["position"]["z"] > 0.3 and people.get("walkers") == 0, (a["position"], b["position"], people))
+    g.do("step 1 --walk forward", "no_person"); g.do("show player", "no_thing")
+    g.edit("feel.blood", lambda t: t.replace('about: .Some(kit.piece_now(LEVEL, "marble")), ', "")); r = g.do("load --replace", "game_refused")
+    g.hold("a view that follows nobody is refused before the first tick, with what to say", "who: .Nobody" in str(r) and "about:" in str(r), r)
     for f, t in files.items(): (g.at / "game/src" / f).write_text(t)
     # ---- edges: the yard as it came is closed; with a wall gone it is not; and with the footing nobody is lost
     (g.at / "game/src/feel.blood").write_text(born); g.edit("game.blood", lambda t: re.sub(r"^fn after\(.*\n", lambda _: "fn after(mut g: State) needs { api.World } {\n" + code[11] + "}\n", t, flags=re.M)); g.do("load --replace")

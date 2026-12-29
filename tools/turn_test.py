@@ -46,5 +46,23 @@ with tempfile.TemporaryDirectory() as d:
     ok("told to end, it ends its command too", held[1].wait(timeout=20) == 128 + signal.SIGTERM)
     subprocess.run(["pkill", "-f", "^sleep 61.7$"])
 
+    env["DUNIYA_TURNS"] = "1"
+    row, log = os.path.join(d, "row"), os.path.join(d, "order")
+    first = go("sleep", "4")
+    time.sleep(0.7)
+    line = []
+    for who in "abcXde":
+        line.append(go("sh", "-c", f"echo {who} >>{log}"))
+        time.sleep(0.4)
+    line[3].kill()  # it dies in the row
+    env["DUNIYA_TURN_FIRST"] = "1"
+    line.append(go("sh", "-c", f"echo P >>{log}"))
+    del env["DUNIYA_TURN_FIRST"]
+    for p in [first, *line]:
+        p.wait(timeout=60)
+    order = open(log).read().replace("\n", "")
+    ok(f"who came first goes first, after somebody for whom a person waits; one who died in the row holds nobody up ({order})", order == "Pabcde")
+    ok("the row is empty afterwards", os.listdir(row) == [])
+
 print("turn: RED" if bad else "turn: GREEN")
 sys.exit(bool(bad))

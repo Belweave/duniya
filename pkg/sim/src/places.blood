@@ -1,0 +1,395 @@
+/// The places of a game that has more than one: a town and the house in it, a ship's harbour and the island it sails to.
+///
+/// Each place is a level, and has a world of its own: its bodies, its walkers, its water. One of them is the world, and the rest lie in it (`Places.away`) until somebody goes there; then the
+/// two change places. The tick, chance, the clock and the points to begin again from (kept.blood) are one for all, and so is the game's half, which this package does not know.
+///
+/// **A place that was left stands still.** What it was is kept as a point is: a whole snapshot, of the host's half alone, which the state names by its hash. Whoever comes back finds it so, or
+/// new, as the game says, and is told for how many ticks they were away.
+///
+/// **A place has to be ready**, for it is made of more than a world: of pictures and sounds, which a host makes while the game goes on. How far that is, is the host's to say and an edit on the
+/// tape (`Edit.Readies`), in sixteenths; so on every machine the change comes in the same tick as it did when it was played.
+///
+/// It is state from the moment a game asks for another place. A game with one place, and one that has not asked yet, has the bytes it always had.
+namespace sim
+
+/// How many places a game can have.
+pub const PLACES_MOST: u64 = 16
+/// A place that is ready, in sixteenths.
+pub const READY: u8 = 16
+
+/// Where one comes in: which way the feet go, and which way they face, in radians. It is of the level and no state.
+@derive(Copy, Eq, Show) pub struct WayIn { pub name: Name, pub feet: phys.Vec3, pub facing: f32 }
+/// Who comes in where: whoever is at a seat. `keeps`: as fast as they went, turned as they are turned.
+@derive(Copy, Eq, Show) pub struct Comes { pub way: Name, pub seat: u32 = 0, pub keeps: bool = false }
+/// How the last change of place was.
+@derive(Copy, Eq, Show) pub struct Came {
+    pub from: Name = Name {}
+    /// Where the first who was named came in; none if nobody was.
+    pub way: Name = Name {}
+    /// The tape's tick in which it was. 0 when there was none.
+    pub tick: u64 = 0
+    /// For how many ticks nobody had been there. 0 for a place where nobody ever was.
+    pub away: u64 = 0
+    /// The place is as it was built.
+    pub new: bool = false
+}
+/// A place that was left: when, and what it was then.
+@derive(Copy, Eq, Show) pub struct LeftPlace { pub name: Name, pub hash: u64, pub tick: u64, pub bytes: u64 }
+/// A place that somebody wants ready, and how far it is.
+@derive(Copy, Eq, Show) pub struct AskedPlace { pub name: Name, pub ready: u8 }
+struct Going { name: Name, as_left: bool, comes: Vec<Comes> }
+
+pub struct Places {
+    /// The name of the place that this world is. None in a game with one place, where nobody said it.
+    pub here: Name
+    pub came: Came
+    pub left: Vec<LeftPlace>
+    pub asked: Vec<AskedPlace>
+    going: Option<Going>
+    /// Where the game begins. Not state.
+    first: Name
+    /// The worlds of all other places. Not state: what they are is what `left` names, or how they were built.
+    away: Vec<World>
+    /// Not state: the level's.
+    ways: Vec<WayIn>
+    /// A tick is being made: at no other time can a game ask for anything here.
+    open: bool
+}
+fn Places.new() -> Places { Places { here: Name {}, came: Came {}, left: [], asked: [], going: .None, first: Name {}, away: [], ways: [], open: false } }
+
+/// Why somebody does not go somewhere.
+@derive(Copy, Eq, Show) pub enum NoWay {
+    /// The game has no such place.
+    Unknown,
+    /// One is there.
+    Here,
+    /// The place has no such way in.
+    NoWayIn,
+    /// No tick is being made, or the game is just arriving or beginning again.
+    NotNow,
+}
+
+/// With the place that is left the places left behind and the points have more bytes together than they may (`POINTS_BYTES`): one stays where one is.
+@derive(Copy, Eq, Show) pub struct PlacesFull { pub bytes: u64 }
+
+/// Says which place this world is, and where one can come in. Whoever builds it does, before anything happens in it.
+pub fn World.is_place(mut w: World, name: Name, move ways: Vec<WayIn>) {
+    w.places.here = name
+    w.places.first = name
+    w.places.ways = move ways
+}
+/// One more place that can be gone to, as it was built (`is_place`, `begins_here`). False when there are `PLACES_MOST`, or one is called that.
+pub fn World.has_also(mut w: World, move other: World) -> bool {
+    if w.places.away.len() + 1 >= PLACES_MOST || w.is_there(other.places.here) || other.seats.len() != w.seats.len() { return false }
+    w.places.away.push(move other)
+    true
+}
+/// The world of a place that is elsewhere and `other` change places: for whoever wants to look at it. Done twice it is as it was; nothing may be done with this world between. False when there
+/// is none of that name.
+pub fn World.lends(mut w: World, name: Name, mut other: World) -> bool {
+    for i in 0..w.places.away.len() { if w.places.away[i].places.here == name || w.places.away[i].places.here == (Name {}) { std.mem.swap(mut w.places.away[i], mut other); return true } }
+    false
+}
+fn World.is_there(w: World, name: Name) -> bool {
+    if w.places.here == name { return true }
+    for i in 0..w.places.away.len() { if w.places.away[i].places.here == name { return true } }
+    false
+}
+/// Every place: the one that is the world first.
+pub fn World.all_places(w: World) -> Vec<Name> { let out = [w.places.here]; for i in 0..w.places.away.len() { out.push(w.places.away[i].places.here) }; out }
+
+fn World.way_in(w: World, place: Name, way: Name) -> Option<WayIn> {
+    if w.places.here == place { for x in w.places.ways { if x.name == way { return .Some(x) } } }
+    for i in 0..w.places.away.len() { if w.places.away[i].places.here == place { for x in w.places.away[i].places.ways { if x.name == way { return .Some(x) } } } }
+    .None
+}
+fn World.left_at(w: World, name: Name) -> Option<LeftPlace> { for l in w.places.left { if l.name == name { return .Some(l) } }; .None }
+
+/// Asks for a place to be made ready. From then on its host makes it, a little at a time.
+pub fn World.readies(mut w: World, name: Name) fails { NoWay } {
+    w.may_go(name)?
+    if w.left_at(name) is .Some(_) { return }
+    for a in w.places.asked { if a.name == name { return } }
+    w.places.asked.push(AskedPlace { name, ready: 0 })
+}
+/// How far it is, in sixteenths. The one where one is, and one that was left, are ready; one that nobody asked for is not begun.
+pub fn World.ready_of(w: World, name: Name) -> u8 {
+    if name == w.places.here || w.left_at(name) is .Some(_) { return READY }
+    for a in w.places.asked { if a.name == name { return a.ready } }
+    0
+}
+/// What the host has done of it: what `Edit.Readies` does. Nobody is told of a place that nobody asked for.
+fn World.is_readied(mut w: World, name: Name, ready: u8) { for i in 0..w.places.asked.len() { if w.places.asked[i].name == name { w.places.asked[i].ready = ready } } }
+
+fn World.may_go(w: World, name: Name) fails { NoWay } {
+    if !w.places.open || w.kept.was is .Some(_) { fail .NotNow }
+    if w.places.away.is_empty() || !w.is_there(name) { fail .Unknown }
+}
+/// Asks to go to another place at the end of this tick, or of the first in which it is ready. As it was left, if somebody was there; else, and with `as_left` false, as it was built.
+/// Whoever asks twice goes where they said last.
+pub fn World.goes_to(mut w: World, name: Name, as_left: bool) fails { NoWay } {
+    w.may_go(name)?
+    if name == w.places.here { fail .Here }
+    w.readies(name)?
+    // Said again while it waits: who comes in where is as it was said.
+    if w.places.going is .Some(g) && g.name == name && g.as_left == as_left { return }
+    w.places.going = .Some(Going { name, as_left, comes: [] })
+}
+/// Who comes in where, said behind `goes_to`. A seat that is named twice comes in where it was said last; one that is not named is where the place has them.
+pub fn World.comes_in(mut w: World, c: Comes) fails { NoWay } {
+    let .Some(to) = w.goes_where() else { fail .NotNow }
+    if w.way_in(to, c.way) is .None || c.seat.to_u64() >= w.seats.len() { fail .NoWayIn }
+    if w.places.going is .Some(g) {
+        let comes = g.comes.clone()
+        let at = comes.len()
+        for i in 0..comes.len() { if comes[i].seat == c.seat { at = i } }
+        if at < comes.len() { comes[at] = c } else { comes.push(c) }
+        w.places.going = .Some(Going { name: g.name, as_left: g.as_left, comes: move comes })
+    }
+}
+/// Whether the world is where the game begins.
+pub fn Places.is_first(p: Places) -> bool { p.here == p.first }
+/// What the shapes of every place are made of, for a copy of this world in another process: a snapshot names a shape by its number in the table of its own place.
+pub fn World.save_shapes(mut w: World, mut out: std.bytes.Bytes) {
+    out.push_u64_le(w.places.away.len() + 1)
+    out.push_u64_le(w.places.here.first)
+    out.push_u64_le(w.places.here.last)
+    shapes_behind_length(mut w.physics, mut out)
+    for i in 0..w.places.away.len() { let n = w.places.away[i].places.here; out.push_u64_le(n.first); out.push_u64_le(n.last); shapes_behind_length(mut w.places.away[i].physics, mut out) }
+}
+fn shapes_behind_length(mut p: phys.World, mut out: std.bytes.Bytes) {
+    let at = out.len()
+    out.push_u64_le(0)
+    p.save_shapes(mut out)
+    out.put_u64_le(at, out.len() - at - 8)
+}
+/// Takes what `save_shapes` wrote, each place its own, wherever this world is. Restore a snapshot right after.
+pub fn World.load_shapes(mut w: World, data: [u8]) fails { BadSnapshot } {
+    if data.len < 8 { fail .Broken }
+    let (count, at) = (std.bytes.load_u64_le(data, 0), 8u64)
+    for _ in 0..count {
+        if data.len - at < 24 { fail .Broken }
+        let name = Name { first: std.bytes.load_u64_le(data, at), last: std.bytes.load_u64_le(data, at + 8) }
+        let long = std.bytes.load_u64_le(data, at + 16)
+        at += 24
+        if data.len - at < long { fail .Broken }
+        let table = data[at..at + long]
+        at += long
+        if name == w.places.here { try { w.physics.load_shapes(table)? } catch { _ => fail BadSnapshot.Broken }; continue }
+        let found = false
+        for i in 0..w.places.away.len() { if w.places.away[i].places.here == name { found = true; try { w.places.away[i].physics.load_shapes(table)? } catch { _ => fail BadSnapshot.Broken } } }
+        if !found { fail .NoSuchPlace }
+    }
+}
+/// Whether the game ever made a body, in any of its places.
+pub fn World.ever_made(w: World) -> bool { for i in 0..w.places.away.len() { if w.places.away[i].made.last > 0 { return true } }; w.made.last > 0 }
+/// Whether there is still a word of a place: somebody left it, or wants it ready. A host keeps what it made of such a one and of no other.
+pub fn Places.is_wanted(p: Places, name: Name) -> bool { for l in p.left { if l.name == name { return true } }; for a in p.asked { if a.name == name { return true } }; false }
+/// Where somebody is about to go, while it is not ready.
+pub fn World.goes_where(w: World) -> Option<Name> { if w.places.going is .Some(g) { .Some(g.name) } else { .None } }
+/// Whether somebody came to another place at the end of the last tick.
+pub fn World.just_came(w: World) -> bool { w.places.came.tick > 0 && w.places.came.tick == w.tick }
+/// Lets a place go: what it was when it was left is forgotten, and it is not wanted ready. False when there was nothing of it.
+pub fn World.lets_place_go(mut w: World, name: Name) -> bool {
+    w.touches()
+    let had = false
+    for i in 0..w.places.left.len() { if w.places.left[i].name == name { let _ = try w.places.left.remove(i); had = true; break } }
+    for i in 0..w.places.asked.len() { if w.places.asked[i].name == name { let _ = try w.places.asked.remove(i); had = true; break } }
+    if w.goes_where() == .Some(name) { w.places.going = .None; had = true }
+    had
+}
+/// Whether the end of this tick is the end of being here.
+fn World.sets_out_now(w: World) -> bool { match w.goes_where() { .Some(to) => w.ready_of(to) >= READY, .None => false } }
+
+/// The world of a place becomes the world, and the one that was it lies among the others. What is one for all goes along. False when there is none of that name.
+fn World.becomes(mut w: World, name: Name) -> bool {
+    if name == w.places.here { return true }
+    for i in 0..w.places.away.len() {
+        if w.places.away[i].places.here != name { continue }
+        let Result.Ok(other) = try w.places.away.remove(i) else { return false }
+        std.mem.swap(mut w, mut other)
+        w.tick = other.tick
+        w.chance = other.chance
+        std.mem.swap(mut w.kept, mut other.kept)
+        std.mem.swap(mut w.kept.start, mut other.kept.start)
+        std.mem.swap(mut w.inputs, mut other.inputs)
+        w.places.came = other.places.came
+        w.places.first = other.places.first
+        w.places.open = other.places.open
+        std.mem.swap(mut w.places.left, mut other.places.left)
+        std.mem.swap(mut w.places.asked, mut other.places.asked)
+        std.mem.swap(mut w.places.going, mut other.places.going)
+        std.mem.swap(mut w.places.away, mut other.places.away)
+        w.places.away.push(move other)
+        return true
+    }
+    false
+}
+
+/// The place as it is, to be left: no word of points or places in it.
+fn World.as_left(mut w: World) -> Snapshot fails { Nan, phys.Refusal } {
+    let (came, left, asked, going) = (w.places.came, std.mem.take(mut w.places.left), std.mem.take(mut w.places.asked), std.mem.replace(mut w.places.going, .None))
+    let (here, first) = (w.places.here, w.places.first)
+    w.places.came = Came {}
+    w.places.first = here
+    let got: Option<Snapshot> = try w.as_point({ mut _out => () })
+    w.places.came = came
+    w.places.first = first
+    w.places.left = move left
+    w.places.asked = move asked
+    w.places.going = move going
+    // What could not be read says so once more, with all in its place.
+    match move got { .Some(s) => s, .None => w.as_point({ mut _out => () })? }
+}
+
+/// `v` turned about the y axis by an angle: what is ahead of one who faces 0 is ahead of one who faces that.
+fn turned_to(v: phys.Vec3, by: f32) -> phys.Vec3 {
+    let (s, c) = core.maths.sin_cos(by)
+    phys.Vec3.new(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
+}
+
+/// At the end of a tick: goes where the game asked to go, if that is ready. The host's half is then the other place's; the tick, chance and the clock go on. Answers whether it went. The game
+/// is to be asked next what it does there, and then comes `has_begun_again`.
+pub fn World.sets_out(mut w: World) -> bool fails { BadSnapshot, Nan, phys.Refusal, PlacesFull } {
+    if !w.sets_out_now() { return false }
+    let .Some(g) = std.mem.replace(mut w.places.going, .None) else { return false }
+    let from = w.places.here
+    w.touches()
+    // How everybody who is named goes here.
+    let went: Vec<(phys.Vec3, f32)> = []
+    for c in g.comes { went.push(match w.walker_in(c.seat) { .Some(id) => { let k = w.walkers[id.handle.index.to_u64()]; (k.mover.vel, k.facing) }, .None => (phys.Vec3 {}, 0.0) }) }
+    let s = w.as_left()?
+    let was = w.left_at(g.name)
+    let had = s.bytes().len
+    for p in w.kept.points { had += p.bytes }
+    for l in w.places.left { if l.name != g.name { had += l.bytes } }
+    if had > POINTS_BYTES { fail PlacesFull { bytes: had } }
+    let back: Option<u64> = if g.as_left && was is .Some(l) { .Some(w.whole_of(l.hash) ?? fail BadSnapshot.PointGone) } else { .None }
+    let made = w.made.last
+    if !w.becomes(g.name) { fail BadSnapshot.NoSuchPlace }
+    // As it was left or as it was built: out of the world while the world becomes it.
+    let whole = match back { .Some(i) => std.mem.replace(mut w.kept.wholes[i].is, Snapshot.nothing()), .None => std.mem.replace(mut w.kept.start, Snapshot.nothing()) }
+    let (tick, chance, behind, points) = (w.tick, w.chance, w.kept.behind, std.mem.take(mut w.kept.points))
+    let done = try w.restore_here(whole, { mut _out => () }) { _data => true }
+    w.kept.points = move points
+    match back { .Some(i) => { w.kept.wholes[i].is = move whole }, .None => { w.kept.start = move whole } }
+    if done is .Err(why) { let _ = w.becomes(from); fail why }
+    w.tick = tick
+    w.chance = chance
+    w.kept.behind = behind
+    // A number is never used for two bodies, wherever they were made.
+    w.made.last = std.num.max(w.made.last, made)
+    w.places.left.push(LeftPlace { name: from, hash: s.hash(), tick, bytes: s.bytes().len })
+    for i in 0..w.places.left.len() { if w.places.left[i].name == g.name { let _ = try w.places.left.remove(i); break } }
+    for i in 0..w.places.asked.len() { if w.places.asked[i].name == g.name { let _ = try w.places.asked.remove(i); break } }
+    w.keeps_whole(move s)
+    for i in 0..g.comes.len() {
+        let c = g.comes[i]
+        let (.Some(id), .Some(at)) = (w.walker_in(c.seat), w.way_in(g.name, c.way)) else { continue }
+        let k = w.walkers[id.handle.index.to_u64()]
+        let e = Edit.PlaceWalker { walker: id, position: phys.Vec3.new(at.feet.x, at.feet.y + k.mover.half_height + k.mover.radius + 0.01, at.feet.z), facing: at.facing }
+        let put: Option<()> = try w.apply_edit(e)
+        if put is .None { continue }
+        let (speed, faced) = went[i]
+        if c.keeps { w.walkers[id.handle.index.to_u64()].mover.vel = turned_to(speed, at.facing - faced) }
+    }
+    w.places.came = Came { from, way: if g.comes.len() > 0 { g.comes[0].way } else { Name {} }, tick, away: match was { .Some(l) => tick - l.tick, .None => 0 }, new: back is .None }
+    // Until the game has done what it does on arriving, it can ask for no point and no place.
+    w.kept.was = .Some(Before { chance, behind })
+    true
+}
+
+// ---- in the snapshot, for a world whose game asked for another place
+
+/// Whether there is more to say of its places than that it is where the game begins.
+fn World.has_gone(w: World) -> bool { w.places.here != w.places.first || w.places.came.tick > 0 || !w.places.left.is_empty() || !w.places.asked.is_empty() || w.places.going is .Some(_) }
+
+const PLACES_HEAD: u64 = 77
+const LEFT_BYTES: u64 = 40
+const ASKED_BYTES: u64 = 17
+const GOING_HEAD: u64 = 25
+const COMES_BYTES: u64 = 21
+
+fn put_name(mut out: std.bytes.Bytes, n: Name) { out.push_u64_le(n.first); out.push_u64_le(n.last) }
+fn get_name(mut r: Reader, data: [u8]) -> Name { Name { first: get_u64(mut r, data), last: get_u64(mut r, data) } }
+
+/// Where it is; how it came there (from where, by which way, when, after how long, and whether it was new); how many places were left, are asked for, and are gone to (0 or 1), as u32 each;
+/// then those: each that was left with its hash, its tick and how long it is, each that is asked for with how far it is, and the one that is gone to with who comes in where.
+fn put_places(mut out: std.bytes.Bytes, p: Places) {
+    put_name(mut out, p.here)
+    put_name(mut out, p.came.from)
+    put_name(mut out, p.came.way)
+    out.push_u64_le(p.came.tick)
+    out.push_u64_le(p.came.away)
+    out.push_byte(if p.came.new { 1 } else { 0 })
+    out.push_u32_le(p.left.len().to_u32())
+    out.push_u32_le(p.asked.len().to_u32())
+    out.push_u32_le(if p.going is .Some(_) { 1 } else { 0 })
+    for l in p.left { put_name(mut out, l.name); for x in [l.hash, l.tick, l.bytes] { out.push_u64_le(x) } }
+    for a in p.asked { put_name(mut out, a.name); out.push_byte(a.ready) }
+    if p.going is .Some(g) {
+        put_name(mut out, g.name)
+        out.push_byte(if g.as_left { 1 } else { 0 })
+        out.push_u64_le(g.comes.len())
+        for c in g.comes { put_name(mut out, c.way); out.push_u32_le(c.seat); out.push_byte(if c.keeps { 1 } else { 0 }) }
+    }
+}
+fn places_length(data: [u8], at: u64) -> u64 fails { BadSnapshot } {
+    if data.len < at + PLACES_HEAD { fail .Broken }
+    let n = std.bytes.load_u32_le(data, at + 65).to_u64()
+    let asked = std.bytes.load_u32_le(data, at + 69).to_u64()
+    let going = std.bytes.load_u32_le(data, at + 73)
+    if n > PLACES_MOST || asked > PLACES_MOST || going > 1 { fail .Broken }
+    let long = PLACES_HEAD + LEFT_BYTES * n + ASKED_BYTES * asked
+    if going == 0 { return long }
+    if data.len < at + long + GOING_HEAD { fail .Broken }
+    let comes = std.bytes.load_u64_le(data, at + long + 17)
+    if comes > data.len { fail .Broken }
+    long + GOING_HEAD + COMES_BYTES * comes
+}
+/// What that part says, whose length was checked: a `Places` with no world in it.
+fn get_places(data: [u8], at: u64) -> Places fails { BadSnapshot } {
+    let r = Reader { at }
+    let p = Places.new()
+    p.here = get_name(mut r, data)
+    p.came = Came { from: get_name(mut r, data), way: get_name(mut r, data), tick: get_u64(mut r, data), away: get_u64(mut r, data), new: get_flag(mut r, data) }
+    let (left, asked, going) = (get_u32(mut r, data), get_u32(mut r, data), get_u32(mut r, data))
+    for _ in 0..left { p.left.push(LeftPlace { name: get_name(mut r, data), hash: get_u64(mut r, data), tick: get_u64(mut r, data), bytes: get_u64(mut r, data) }) }
+    for _ in 0..asked {
+        let a = AskedPlace { name: get_name(mut r, data), ready: data[r.at] }
+        r.at += 1
+        if a.ready > READY { fail .Broken }
+        p.asked.push(a)
+    }
+    if going == 1 {
+        let g = Going { name: get_name(mut r, data), as_left: get_flag(mut r, data), comes: [] }
+        for _ in 0..get_u64(mut r, data) { g.comes.push(Comes { way: get_name(mut r, data), seat: get_u32(mut r, data), keeps: get_flag(mut r, data) }) }
+        p.going = .Some(move g)
+    }
+    p
+}
+/// The hashes of the places that a snapshot names as left.
+fn lefts_of(data: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if (try sections(data)) is .Ok(at) && says_places(data[7]) {
+        let n = std.bytes.load_u32_le(data, at.places_from + 65).to_u64()
+        for i in 0..n { out.push(std.bytes.load_u64_le(data, at.places_from + PLACES_HEAD + LEFT_BYTES * i + 16)) }
+    }
+    out
+}
+
+/// Makes both halves the ones the snapshot was taken of (`restore_with`), in the place it was taken in. If it fails, the world is the place it was.
+fn World.restore_in_place(mut w: World, s: Snapshot, pack: (mut std.bytes.Bytes) -> (), unpack: ([u8]) -> bool) fails { BadSnapshot } {
+    let data = s.bytes()
+    let was = w.places.here
+    let p = if s.is_empty() { fail .Empty } else { let at = sections(data)?; if says_places(data[7]) { get_places(data, at.places_from)? } else { let none = Places.new(); none.here = w.places.first; none } }
+    for l in p.left { if w.whole_of(l.hash) is .None { fail .PointGone } }
+    if !w.becomes(p.here) { fail .NoSuchPlace }
+    let done = try w.restore_here(s, pack, unpack)
+    if done is .Err(why) { let _ = w.becomes(was); fail why }
+    let Places { came, left, asked, going, .. } = move p
+    w.places.came = came
+    w.places.left = move left
+    w.places.asked = move asked
+    w.places.going = move going
+}

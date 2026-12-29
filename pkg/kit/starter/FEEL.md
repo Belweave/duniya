@@ -94,16 +94,18 @@ fn moves(mut g: State) needs { api.World } {
 
 ## No person at all
 
-The player may be a thing: a marble, a cart, a boat, something that flies. No legs come with it, no steps, no height; what moves it is yours. One piece more in the level's `pieces`,
+The player may be a thing: a marble, a cart, a boat, something that flies, or only a hand over a table. In the level `who: .Nobody` in place of `start`, `facing` and `player`: then no body is made, no legs come with it, no steps, no
+height, and no tick is spent on one. What moves the thing is yours. One piece more in the level's `pieces`,
 
 ```blood
         kit.ball(kit.at(2.6, 0.45, -3.0), 0.45, kit.STEEL).loose(2.0).named("marble").touched(0.8, 0.3),
 ```
 
-one line in `after`, `let _ = kit.becomes(LEVEL, "marble")`, and here a view with nobody in it and a hand that leans on it. `touched` is how it grips and how it bounces.
+and here a view that is about it and a hand that leans on it. `touched` is how it grips and how it bounces. The yard's gate asks where the player is: with nobody there it asks for the marble,
+`kit.apart(LEVEL, "gate", "marble") < 2.2`.
 
 ```blood
-fn view(_g: State) -> kit.View needs { api.World } { kit.View { boom: 14.0, shoulder: 0.0, above: 0.0, round: .Some(0.0), up: .Some(-50.0), wide: 32.0, through: true, body: false, lag: 0.15, lag_up: 0.3 } }
+fn view(_g: State) -> kit.View needs { api.World } { kit.View { about: .Some(kit.piece_now(LEVEL, "marble")), boom: 14.0, shoulder: 0.0, above: 0.0, round: .Some(0.0), up: .Some(-50.0), wide: 32.0, through: true, lag: 0.15, lag_up: 0.3 } }
 ```
 
 ```blood
@@ -114,7 +116,8 @@ fn moves(mut _g: State) needs { api.World } {
 }
 ```
 
-`kit.lies_in(LEVEL, "MARK", "marble")` asks whether it lies in a mark, `kit.hit(LEVEL, "marble")` how hard it was hit, `kit.puts_piece` puts it back. A whole small game of this kind is `examples/marble` in the engine.
+`kit.lies_in(LEVEL, "MARK", "marble")` asks whether it lies in a mark, `kit.hit(LEVEL, "marble")` how hard it was hit, `kit.puts_piece` puts it back. Whatever takes a person for granted, `kit.player()`, `kit.stands_in(..)`, stops the tick with `nobody-here` and says what to ask instead. One who walks and
+then gets into the cart stays in the level: `let _ = kit.becomes(LEVEL, "cart")` in `after`, in every tick in which they sit in it, and `body: false` in the view. Cards on a table are in PLACES.md. A whole small game of this kind is `examples/marble` in the engine.
 
 ## Edges
 

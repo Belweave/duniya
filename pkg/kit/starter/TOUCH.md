@@ -86,7 +86,9 @@ how far is said by the one that has been there longest. To have them one by one,
 glass does not say) and which area it is in (`x.is_in("right")`). `x.on(LEVEL)` is the thing under it, `x.at_height(0.0)` where it meets the ground.
 `g.touch.tapped()`, `.flicked()`, `.pair()` (two that slide, pinch and turn), `.round(x, 0.5, 0.5)` (a crank) and `.rests(x, 0.5)` read them, each by numbers you can change.
 
-**`x.lost` is no lifting.** A call, or the phone's own swipe, took the finger away: put back what it held.
+**`x.lost` is no lifting.** A call, or the phone's own swipe, took the finger away: put back what it held. After `kit.again` those that the point remembers are lost too.
+
+`g.say.lets_go()` in a tick lets go of everything that is down, fingers and keys, until it is lifted: for a menu that shuts under a thumb, or a new place. Without it a finger goes on for as long as its area is there.
 
 A mouse whose pointer is free (`g.say.frees_pointer()`) is a finger while its button is down, so such a game is played at a desk too. Ten fingers a player; in a game for several at one screen each area gives its own to one of them.
 

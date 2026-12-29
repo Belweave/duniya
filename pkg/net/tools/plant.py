@@ -70,6 +70,8 @@ PLANTS = [
      "(s.parted is .Some(old) && t < old.tick)", "(s.parted is .Some(old) && t > old.tick)", PARTED, "names tick"),
     ("a message asks for memory", "message.blood",
      "    inputs.clear()\n    hashes.clear()\n", "    inputs = Vec.with_capacity<sim.Input>(inputs.cap())\n    hashes.clear()\n", "to say and to hear asks for no memory", "heap_budget_exceeded"),
+    ("a place that is only wanted parts the players unseen", "session.blood",
+     " || !w.places.asked.is_empty() {", " {", "a game that is played together is stopped by name when it asks for what one machine alone can do: a point, to begin again, another place", "readies"),
     ("a line loses nothing", "line.blood",
      "    if l.draw() % 1000 < l.weather.lost.to_u64() {\n", "    if l.draw() % 1000 > 1000 + l.weather.lost.to_u64() {\n", "a line does what its weather says, the same for the same seed", "assert l.sent == 2000 && l.lost > 150"),
     ("our own maths changes, seen by the written hash", "../../sim/src/step.blood",

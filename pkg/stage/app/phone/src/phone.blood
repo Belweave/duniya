@@ -134,12 +134,13 @@ fn ticked(tape: sim.Tape, mut r: stage.Run, s: play.Session) -> camera.Look need
     r.edits = record.edits.to_vec()
     try { r.ticks(stage.as_named(record.inputs, tape.words_at(now), r.hands).view_of(), s)? } catch { stage.Stopped { why } => fail Stop { why } }
     if r.say.looks is .Some(to) { return stage.look_to(to) }
-    stage.look_in(record.input(0)) ?? camera.Look { yaw: r.room.world.walkers[0].facing }
+    stage.look_in(record.input(0)) ?? camera.Look { yaw: r.room.faces() }
 }
 
 /// The ticks that were named, each drawn with no window as `stage_app.first` draws a player's first picture, and kept as `tick-T.png`.
 fn pictures(mut g: Going) needs { gfx.Frames, phone.Facts, api.Ask, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError, Stop } {
     let .Some(file) = tape_of(g.w.a, g.start)? else { fail Stop { why: "pictures of which tape? replay=FILE" } }
+    g.r.taped = true
     let z = gfx.Frames.sizes()
     g.j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()} reckoned=${z.inner.width}x${z.inner.height} shown=${z.output.width}x${z.output.height}")
     for t in g.w.a.pictures.clone() {
@@ -162,9 +163,10 @@ fn pictures(mut g: Going) needs { gfx.Frames, phone.Facts, api.Ask, std.sys.Fs, 
 fn in_window(mut g: Going, mut window: host.Window) needs { gfx.Frames, host.System, phone.Facts, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError, Stop } {
     let file = tape_of(g.w.a, g.start)?
     let h = stage.Hand.new()
-    h.look = camera.Look { yaw: g.r.room.world.walkers[0].facing }
+    h.look = camera.Look { yaw: g.r.room.faces() }
     let (e, z) = (window.edges(), gfx.Frames.sizes())
     g.j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()} reckoned=${z.inner.width}x${z.inner.height} window=${window.size().width}x${window.size().height} edges=${e.left},${e.top},${e.right},${e.bottom}")
+    g.r.taped = file is .Some(_)
     let n = match file { .Some(f) => by_tape(mut g, mut window, mut h, f.tape)?, .None => by_hand(mut g.j, mut window, mut h, mut g.r, g.s, g.began)? }
     g.j.say("window frames=${n.frames} skipped=${n.skipped} size=${n.size.width}x${n.size.height} stopped=${n.stopped.word()}")
     stage.dots_told { said => g.j.say(said) }
@@ -172,17 +174,18 @@ fn in_window(mut g: Going, mut window: host.Window) needs { gfx.Frames, host.Sys
 
 /// `stage_app.in_window`, silent, and with the words clear of the phone's edges.
 fn by_hand(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut r: stage.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
-    let lit = stage.Stage.new(r)
-    lit.put()?
+    let goods = stage.Goods.new(mut r)
+    goods.lit.put()?
     let (words, mixer, none) = (stage.Speech.new(), std.sync.Mutex.new(sound.Mixer.new()), stage.Aloud {})
     let size = gfx.Size { width: 0, height: 0 }
     let ran = try host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
         if frame.size != size { size = frame.size; j.say("window=${size.width}x${size.height} edges=${frame.edges.left},${frame.edges.top},${frame.edges.right},${frame.edges.bottom} tick=${r.room.world.tick}") }
         match stage_app.turn(mut j, mut h, mut none, mixer, mut r, s, mut frame, began) {
             .Some(l) => {
-                let why = words.over_lit(mut r, s, l, mut h, frame.size)
+                let why = stage_app.changed(mut j, mut goods, mut r)
+                if why.is_empty() { why = words.over_lit(mut r, s, l, mut h, frame.size) }
                 if !why.is_empty() { j.say("STOPPED $why"); return host.NextFrame.Quit }
-                host.NextFrame.Show(lit.frame(r, l.seen, h.look, l.t, h.capsule, stage.Corner {}))
+                host.NextFrame.Show(goods.lit.frame(r, l.seen, h.look, l.t, h.capsule, stage.Corner {}))
             },
             .None => host.NextFrame.Quit,
         }
@@ -193,8 +196,8 @@ fn by_hand(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut 
 
 /// A picture for every tick of the tape, one for each time the display asks. The ticks named as `pictures` are read back from the window as `window-T.png`.
 fn by_tape(mut g: Going, mut window: host.Window, mut h: stage.Hand, tape: sim.Tape) -> host.Ran needs { gfx.Frames, host.System, phone.Facts, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError, Stop } {
-    let lit = stage.Stage.new(g.r)
-    lit.put()?
+    let goods = stage.Goods.new(mut g.r)
+    goods.lit.put()?
     let (words, wrong) = (stage.Speech.new(), "")
     let last = std.num.min(g.w.ticks, tape.len())
     h.seconds = sim.DT
@@ -207,9 +210,10 @@ fn by_tape(mut g: Going, mut window: host.Window, mut h: stage.Hand, tape: sim.T
         let look = try { ticked(tape, mut g.r, g.s)? } catch { Stop { why } => { wrong = why.clone(); return host.NextFrame.Quit } }
         h.glass = stage.device_of(frame)
         let l = stage.Looked { seen: g.r.look(look, 1.0, sim.DT), t: 1.0 }
-        let why = words.over_lit(mut g.r, g.s, l, mut h, frame.size)
+        let why = stage_app.changed(mut g.j, mut goods, mut g.r)
+        if why.is_empty() { why = words.over_lit(mut g.r, g.s, l, mut h, frame.size) }
         if !why.is_empty() { wrong = why; return host.NextFrame.Quit }
-        let f = lit.frame(g.r, l.seen, look, l.t, false, stage.Corner {})
+        let f = goods.lit.frame(g.r, l.seen, look, l.t, false, stage.Corner {})
         // What was said to this program goes before what the light says.
         if g.w.reckoned > 0 { f.reckon = gfx.Reckon { most: g.w.reckoned } }
         m.made()

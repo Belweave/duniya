@@ -18,6 +18,8 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `own_hands.blood` | The hands in the engine's own rooms, which no game speaks for |
 | `hand.blood` | THE loop, a picture at a time, with the pause menu |
 | `bench.blood` | The same loop while the game is being made: edits of its sources are taken as they come; in a window or with none |
+| `places.blood` | A game of several places: a room for each, one of which is the run's. Which is swapped for which when the world has gone to another |
+| `goods.blood` | What a window has on the chip of such a game: the next place made a step at a picture, and put there in the picture in which somebody comes to it |
 | `log.blood` | What a session leaves beside its tape |
 | `body.blood`, `moving.blood`, `look.blood` | The figure: its skeleton, the capsules that the grey room and the small renderer draw on it, what it is told of the walker, where it looks |
 | `lamps.blood`, `lit.blood` | How a lamp hangs, the torch, and the frame for the deferred renderer (`Stage`) |

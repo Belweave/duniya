@@ -24,6 +24,14 @@ def hold(what, is_so, more=""):
     return is_so
 
 
+def by_a_hair(one, other):
+    """Two pictures differ in fewer than one dot of ten thousand, and there by at most 3 of 255."""
+    from faults import dots
+    (a, w, h), (b, *_) = dots(one), dots(other)
+    apart = [abs(x - y) for x, y in zip(a, b) if x != y]
+    return len(a) == len(b) and max(apart, default=0) <= 3 and len(apart) < w * h * 3 / 10000
+
+
 def live(page):
     """Plays the page by hand, as a visitor would: what became of it is the tape that it kept."""
     sys.path.insert(0, str(ROOT / "pkg/page/tools")); sys.dont_write_bytecode = True
@@ -114,11 +122,11 @@ def main(a):
         seen = lambda r, least=1: {t["name"].split("/")[-1] for t in r["things"] if t["dots"] >= least}
         if sys.platform == "darwin":
             p, q = panes(742, "foot", "cart", "map"); shutil.copy2(p["lit"]["full"], kept / "views-two-and-a-map.png")
-            # Panes that nobody has seen before are as settled in the first look as in a later one. More than one later one: a busy chip's picture may differ by a hair.
-            # A picture's file has the beginning of its sum in its name.
+            # Panes that nobody has seen before are as settled in the first look as in a later one. A busy chip's picture may differ by a hair, in any of the looks: seen beside
+            # another gate, 36 of 2,304,000 dots by at most 2 of 255. A picture's file has the beginning of its sum in its name.
             named = lambda r: Path(r["lit"]["full"]).name
-            later = [named(do("look", "--session", "again")) for _ in range(3)]
-            hold("the first look at new panes is the picture of every later one", named(p) in later, (named(p), later))
+            later = [do("look", "--session", "again") for _ in range(3)]
+            hold("the first look at new panes is the picture of every later one", named(p) in map(named, later) or by_a_hair(p["lit"]["full"], later[-1]["lit"]["full"]), (named(p), [*map(named, later)]))
             near = lambda part, want: len(part) == 4 and all(abs(x - y) < 0.01 for x, y in zip(part, want))
             hold("each stands where the game says", near(q["foot"]["part"], [0, 0, 0.497, 1]) and near(q["cart"]["part"], [0.503, 0, 0.497, 1]) and near(q["map"]["part"], [0.39, 0.7, 0.22, 0.27]), {k: v["part"] for k, v in q.items()})
             hold("the one on foot is seen in both", all("nobody" not in q[k]["player"] and q[k]["report"]["things"] for k in ("foot", "cart")), {k: q[k]["player"] for k in q})

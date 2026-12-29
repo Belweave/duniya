@@ -161,6 +161,7 @@ priv fn tick_both(mut s: daemon.Scene, record: sim.Record) needs { daemon.Stage 
     Stage.step(s.sessions[0], mut s.world, sim.Record { inputs: inputs.view_of(), edits: record.edits })?
     if Stage.missed(s.sessions[0]) is .Some(m) && !s.shown.is_empty() { fail stopped(stage.missed_why(s.shown[0].hands, m)) }
     took_up(mut s, if inputs.is_empty() { sim.Input {} } else { inputs[0] })
+    if !s.shown.is_empty() { if s.shown[0].blind() is .Some(why) { fail stopped(why) } }
 }
 
 /// Keeps a snapshot for `rewind` when the tick is one of those kept.
@@ -601,7 +602,12 @@ priv struct Mark {
 
 /// One loaded world and everything that goes with it.
 pub struct Scene {
+    /// The level that the world is, and in a game with more than one place the level where it begins: a tape is of that one.
     priv level: str,
+    priv home: str,
+    /// The names in the other places, and the meshes of those that were seen, each with its number for the chip.
+    priv elsewhere: Vec<NamedPlace> = [],
+    priv lit_before: Vec<(u64, stage.Stage)> = [],
     priv world: sim.World,
     priv names: world.Names,
     priv tape: sim.Tape,
@@ -710,7 +716,7 @@ priv fn built(level: str, plan: daemon.GamePlan, first: Option<str>) -> daemon.S
 priv fn scene_of(level: str, move fresh: sim.World, move names: world.Names, plan: daemon.GamePlan) -> daemon.Scene {
     let tape = sim.Tape.with_seats(0, std.num.max(fresh.seats.len(), 1).to_u32())
     daemon.Scene {
-        level: level.clone(), world: fresh, names, tape,
+        level: level.clone(), home: level.clone(), world: fresh, names, tape,
         rewind: sim.Rewind.new(SNAP_EVERY, SNAP_KEEP), waiting: [], before_edits: sim.Snapshot.new(),
         start: 0, marks: [], scratch: sim.Snapshot.new(), trial: sim.Snapshot.new(),
         sessions: [], replays: [], images: [], plan: plan.clone(), held: [], last: [],
@@ -723,7 +729,7 @@ priv fn stands(mut s: daemon.Scene) needs { daemon.Stage } fails { cmd.Refusal }
     note(mut s)?
     let first = hash_now(mut s)?
     // A tape of a place with models is of that place with these very models.
-    s.start = if s.shown.is_empty() { first } else { s.shown[0].room.shelf.mark(first) }
+    s.start = if s.shown.is_empty() { first } else { s.shown[0].start_mark(first) }
     mark(mut s, 0, first)
 }
 
@@ -732,21 +738,23 @@ priv fn begun(level: str, plan: daemon.GamePlan, move placed: daemon.Placed) -> 
     let daemon.Placed { id, said, clips, own, .. } = move placed
     let .Some(place) = move said else { fail not(.GameRefused, "the game names the package `kit` and its image says no place: `kit.game` is not called in its table", "look at door.blood of a new game (`duniya new`), then load again") }
     if !level.is_empty() && level != place.level.name { fail not(.NoLevel, "no level is called `$level`: this project's own place is `${place.level.name}`", "load") }
-    let (fresh, names, named, run) = stood_up(place, clips, own)?
+    let (fresh, names, elsewhere, run) = stood_up(place, clips, own)?
     let s = scene_of(place.level.name, move fresh, move names, plan)
     s.mark = place.mark()
     s.chip = place.chip_mark()
     s.drawn = id.clone()
     s.place.push(move place)
     s.clips = clips
-    let ground = run.room.ground.clone()
+    s.elsewhere = move elsewhere
+    let setup = run.setup(plan.setup(s.home, []))
     s.shown.push(move run)
-    let session = Stage.open(play.Setup { ground: move ground, ..plan.setup(s.level, move named) }, id)?
+    let session = Stage.open(setup, id)?
     s.images.push(world.ImageAt { from_tick: 0, id: session.id() })
     s.sessions.push(move session)
     s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
     stands(mut s)?
     put_there(mut s)
+    if s.shown[0].blind() is .Some(why) { fail not(.GameRefused, why, "mend the game's view, then `load` again") }
     let wrong = wrongs(s)
     if !wrong.is_empty() { fail not(.GameRefused, wrong[0], "mend the game's sources, then `load` again") }
     s
@@ -920,7 +928,8 @@ priv fn names_it(e: sim.Edit, thing: world.Thing) -> bool {
         .SetBodyPosition { body, .. } => thing is .Body { body: held } && held == body,
         .PushBody { body, .. } => thing is .Body { body: held } && held == body,
         .PlaceWalker { walker, .. } => thing is .Walker { walker: held } && held == walker,
-        // Who steers it is no change of a thing.
+        // Who steers it is no change of a thing, and nor is how far another place is.
+        .Readies { .. } => false,
         .TakeSeat { .. } => false,
         .LeaveSeat { .. } => false,
     }
@@ -1056,6 +1065,8 @@ priv fn tick_once(mut s: daemon.Scene, inputs: [sim.Input]) -> bool needs { daem
     } else {
         // The waiting edits are already in the world; the tape gets them as this tick's edits.
         let none: Vec<sim.Edit> = []
+        // Nobody looks on, so a place that the game waits for is ready at once; and the tape says so.
+        if !s.sessions.is_empty() { for e in stage.readied(s.world) { try { s.world.apply_edit(e)? } catch { _ => fail stopped("a place could not be made ready") }; s.waiting.push(e) } }
         try { tick_both(mut s, sim.Record { inputs, edits: none.view_of() })? } catch {
             r => fail recover(mut s, good, "the physics or the game said no (${r.what})"),
         }
@@ -1074,10 +1085,12 @@ priv fn tick_once(mut s: daemon.Scene, inputs: [sim.Input]) -> bool needs { daem
 pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) -> daemon.Stepped needs { daemon.Stage } fails { cmd.Refusal } {
     let from = s.world.tick
     let steer = hold.asks() || (s.world.tick >= s.tape.len() && fingers_down(s))
+    if !hold.to.is_empty() || hold.walk is .Some(_) { needs_a_body(s, hold.seat)? }
     let goal = goal_of(s, hold.to)?
     let look = look_of(s, hold.seat)
     let grasp = grasp_of(mut s, hold, look, n)?
-    let (sounds, told_lines): (Vec<str>, Vec<str>) = ([], [])
+    let (sounds, told_lines, began_again): (Vec<str>, Vec<str>, Vec<u64>) = ([], [], [])
+    let (went, was_at): (Vec<daemon.WentTo>, str) = ([], s.level.clone())
     let tips = tips_of(mut s, hold, look, mut told_lines)?
     let line = if s.shown.is_empty() { "" } else { s.shown[0].say.line.clone() }
     let rows = all_things(s)
@@ -1096,6 +1109,7 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
         let inputs = hands_of(s, hold, grasp, i, before_step, mut look, goal)
         if tips is .Some(all) { by_fingers(mut s, hold, all, i, n, look, mut inputs) }
         if tick_once(mut s, inputs.view_of())? { replayed = replayed + 1 }
+        if s.world.just_came() { if went.len() < 8 { went.push(went_now(s)) } } else if s.world.frame.again && began_again.len() < 8 { began_again.push(s.world.tick) }
         if !s.shown.is_empty() { for c in s.shown[0].say.cues { if sounds.len() < 8 { sounds.push("tick ${s.world.tick} ${stage.noise_word(c.noise)}") } } }
         if !s.shown.is_empty() { for c in s.shown[0].say.own { if sounds.len() < 8 && c.sound < s.shown[0].room.sounds.len() { sounds.push("tick ${s.world.tick} ${s.shown[0].room.sounds[c.sound].name}") } } }
         if !s.shown.is_empty() && s.shown[0].say.line != line {
@@ -1112,6 +1126,8 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
     mark(mut s, s.world.tick, hash)
     let moved: Vec<daemon.Moved> = []
     let (stayed, made_moved): (u64, u64) = (0, 0)
+    // In another place nothing is that was there before.
+    if s.level != was_at { rows.clear() }
     for i in 0..rows.len() {
         let of_level = i < s.names.len()
         if !of_level {
@@ -1128,12 +1144,13 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
             moved.push(daemon.Moved { name: rows[i].name.clone(), from: at_of(before[i]), to: at_of(now), distance_m: shown(by), game: moved_by(s, told, rows[i].thing) })
         }
     }
-    let game = game_did(s, told)
+    let game = game_did(s, told, began_again, went)
     let there = s.world.made.rows.len()
     let made: Option<daemon.MadeStep> = if s.world.made.last == 0 { .None } else {
-        let new = s.world.made.last - ever
+        // Whoever goes back to a point has fewer than there ever were: then those are new that were not there before.
+        let new = if went.len() > 0 && s.level != was_at { s.world.made.last - ever } else if began_again.is_empty() && went.is_empty() { s.world.made.last - ever } else { let n: u64 = 0; for m in s.world.made.rows { if !were.contains(m.serial) { n += 1 } }; n }
         .Some(daemon.MadeStep {
-            made: new, taken_away: were.len() + new - there, there,
+            made: new, taken_away: if were.len() + new > there && s.level == was_at { were.len() + new - there } else { 0 }, there,
             newest: if there > stayed { world.made_row(s.world.made.rows[there - 1]).name } else { "" },
             moved_left_out: std.num.max(made_moved, MADE_MOVED) - MADE_MOVED,
         })
@@ -1151,19 +1168,27 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
 priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { cmd.Refusal } {
     s.tips = .None
     let again = !s.sessions.is_empty()
-    let named: Vec<phys.Body> = []
-    let ground = play.Ground {}
+    let setup = s.plan.setup(s.home, [])
     let (fresh, names): (sim.World, world.Names) = if s.place.is_empty() {
         let made = try { world.build(s.level)? } catch { _ => fail stopped("the level `${s.level}` could not be built again") }
-        named = made.moving()
+        setup.bodies = made.moving()
         let world.Built { world: w, names: n, .. } = move made
         (move w, move n)
     } else {
-        let own = if s.shown.is_empty() { [] } else { std.mem.take(mut s.shown[0].room.own) }
-        let (w, n, bodies, run) = stood_up(s.place[0], s.clips, own)?
-        named = bodies
+        // From where the game begins, wherever the world is now.
+        let first = stage.Said.at_place(s.place[0].clone(), sim.Name.of(s.home))
+        let own = if s.shown.is_empty() { [] } else { s.shown[0].takes_sounds(first.all_places()) }
+        let (w, n, elsewhere, run) = stood_up(first, s.clips, own)?
         s.shown.clear()
-        ground = run.room.ground.clone()
+        if s.level != s.home {
+            let lit: Option<stage.Stage> = try s.lit.pop()
+            if move lit is .Some(x) { s.lit_before.push((s.chip, move x)) }
+            s.level = s.home.clone()
+            s.chip = first.chip_mark()
+            s.place = [move first]
+        }
+        s.elsewhere = move elsewhere
+        setup = run.setup(setup)
         s.shown.push(move run)
         (move w, move n)
     }
@@ -1173,7 +1198,7 @@ priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { 
     s.names = move names
     s.rewind = sim.Rewind.new(SNAP_EVERY, SNAP_KEEP)
     if again {
-        let session = Stage.open(play.Setup { ground: move ground, ..s.plan.setup(s.level, move named) }, s.images[0].id)?
+        let session = Stage.open(setup, s.images[0].id)?
         s.sessions.push(move session)
         s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
         speaks_now(mut s)
@@ -1243,7 +1268,7 @@ pub fn Scene.tape_bytes(s: daemon.Scene) -> Vec<u8> {
             .None => .None,
         }
     }
-    world.TapeFile.encode(s.level, s.start, saved, s.images.view_of(), s.tape, mut out)
+    world.TapeFile.encode(s.home, s.start, saved, s.images.view_of(), s.tape, mut out)
     out.into_vec()
 }
 
@@ -1259,7 +1284,7 @@ pub fn Scene.tape_facts(mut s: daemon.Scene) -> daemon.TapeOut needs { daemon.St
         },
     }
     daemon.TapeOut {
-        path: "", bytes: 0, level: s.level.clone(), ticks: s.tape.len(), edits: s.tape.edit_count(),
+        path: "", bytes: 0, level: s.home.clone(), ticks: s.tape.len(), edits: s.tape.edit_count(),
         tape_hash: hash_text(s.tape.hash()), tick: s.world.tick, hash: hash_text(hash), waiting_edits: s.waiting.len(), before: .None,
     }
 }
@@ -1319,7 +1344,7 @@ priv fn drawn_for(mut s: daemon.Scene, light: daemon.LightFrom) needs { daemon.S
     let placed = Stage.place(s.plan, if light == .Now { "" } else { last })?
     let .Some(said) = placed.said else { return }
     if said.mark() != s.mark { fail not(.OtherLevel, "the game's sources have another level now than the one this tape was made in (${std.text.join(stage.level_changes(s.place[0], said), "; ")}), and their light belongs to that", "leave `--light` out: the tape is then drawn with its own light") }
-    if stage.unlit(said.level, said.light, said.seen) is .Some(why) { fail refused_place(why) }
+    if dark(said) is .Some(why) { fail refused_place(why) }
     draws_by(mut s, said, placed.id)
     put_there(mut s)
 }
@@ -1362,7 +1387,7 @@ priv fn played(mut s: daemon.Scene, end: u64, every: u64, anew: bool, saved: Opt
     settle_image(mut s)?
     hashes.push(daemon.HashAt { tick: s.world.tick, hash: hash_text(hash) })
     daemon.Played {
-        path: "", level: s.level.clone(), ticks: s.tape.len(), edits: s.tape.edit_count(), to_tick: s.world.tick,
+        path: "", level: s.home.clone(), ticks: s.tape.len(), edits: s.tape.edit_count(), to_tick: s.world.tick,
         hash: hash_text(hash), hashes, hashes_left_out: left_out,
         saved_at_tick: match saved { .Some(at) => .Some(at.tick), .None => .None },
         same_as_saved: same, image: s.image(), game: game_word(s), light: s.drawn_with(),
@@ -1494,25 +1519,26 @@ priv fn restarted(mut s: daemon.Scene, move placed: daemon.Placed) -> daemon.Swa
     let (id, build_ns) = (placed.id.clone(), placed.build_ns)
     let why_not = Stage.tried(s.plan, id)
     if !why_not.is_empty() { return not_swapped(s, "rehearsal", why_not)? }
-    let (me, look) = (s.world.walkers[0], look_now(s))
+    let (me, look) = (walker_of(s, 0), look_now(s))
+    let stood = if me is .Some(i) && walks_here(s) { Option.Some(s.world.walkers[i]) } else { Option<sim.Walker>.None }
     let items: Vec<daemon.Took> = [took("code", if id == before { [] } else { ["image $id"] }), took("state", ["it is as at the start"])]
-    if placed.said is .Some(now) { items.append_move(took_of(s.place[0], now, s.shown[0].room.own, placed.own, placed.clips != s.clips)) }
+    if placed.said is .Some(now) { items.append_move(took_of_all(s, now, placed.own, placed.clips != s.clips)) }
     let made = try begun("", s.plan, move placed)
     let fresh = match move made { .Ok(f) => f, .Err(refusal) => return not_swapped(s, "level", refusal.what)? }
     let old = std.mem.replace(mut s, move fresh)
     old.close()
     // Where they stood, if there is room and ground there now; else at the level's start.
-    let p = me.mover.pos
-    let stays = stage.has_room(s.world.physics, p)
-    if stays {
+    let stays = false
+    if stood is .Some(was) { if s.shown[0].room.walks && stage.has_room(s.world.physics, was.mover.pos) {
+        stays = true
         pack(mut s, .BeforeEdits)?
-        let e = sim.Edit.PlaceWalker { walker: sim.WalkerId { handle: core.Handle { index: 0, generation: 1 } }, position: p, facing: me.facing }
+        let e = sim.Edit.PlaceWalker { walker: sim.WalkerId { handle: core.Handle { index: 0, generation: 1 } }, position: was.mover.pos, facing: was.facing }
         try { s.world.apply_edit(e)? } catch { _ => fail stopped("the player could not be put where they stood") }
         s.waiting.push(e)
         put_there(mut s)
         s.turned = .Some(look)
-    }
-    let where = if stays { "the player stands where they stood" } else { "there is no room or no ground where the player stood, so they are at the level's start" }
+    } }
+    let where = if stays { "the player stands where they stood" } else if stood is .None || !s.shown[0].room.walks { "nobody is in it who could stand where they stood" } else { "there is no room or no ground where the player stood, so they are at the level's start" }
     daemon.Swapped {
         how: "restarted", line: "how=restarted: the level changed, or the file of a model in it, and a world cannot be given other walls while it runs, so the place was built anew at tick 0; $where, and all that the game remembered is as at the start. ${took_line(items)}", took: items, wrong: [], stage: .None, why: .None,
         image: id, image_before: before, tick: 0, runs_from_tick: 1, rows_before, rows: Stage.rows(s.sessions[0])?,
@@ -1525,11 +1551,16 @@ priv fn taken_up(mut s: daemon.Scene, move placed: daemon.Placed, id: str) -> Ve
     let daemon.Placed { said, clips, own, .. } = move placed
     let .Some(place) = move said else { return [] }
     if s.place.is_empty() || s.shown.is_empty() { return [] }
-    let out = took_of(s.place[0], place, s.shown[0].room.own, own, clips != s.clips)
+    let out = took_of_all(s, place, own, clips != s.clips)
     draws_by(mut s, place, id)
-    s.shown[0].room.own = own.clone()
+    let names = place.all_places()
+    let shown = s.shown[0].room.called.clone()
+    for i in 0..std.num.min(names.len(), own.len()) {
+        if names[i] == shown { s.shown[0].room.own = own[i].clone() }
+        for k in 0..s.shown[0].away.len() { if s.shown[0].away[k].room.called == names[i] { s.shown[0].away[k].room.own = own[i].clone() } }
+    }
     if clips != s.clips {
-        let made = beside<Option<stage.NoPlace>>(mut s) { mut r => let f = try stage.figure_for(r.room.world, clips); match move f { .Ok(x) => { r.takes_figure(move x); .None }, .Err(e) => .Some(e) } }
+        let made = beside<Option<stage.NoPlace>>(mut s) { mut r => let f = try stage.figures_for(r.room, clips); match move f { .Ok(x) => { if move x is .Some(m) { r.takes_figure(move m) }; .None }, .Err(e) => .Some(e) } }
         match made {
             .Some(.Some(e)) => for i in 0..out.len() { if out[i].what == "motion" { out[i] = daemon.Took { what: "motion", now: "not taken", said: e.why.clone() } } },
             _ => s.clips = clips.clone(),
@@ -1560,8 +1591,8 @@ pub fn Scene.swap(mut s: daemon.Scene) -> daemon.Swapped needs { daemon.Stage } 
             .Ok(placed) => {
                 place_ns = placed.build_ns
                 if placed.said is .Some(said) {
-                    if said.level.fault() is .Some(why) { return not_swapped(s, "level", why)? }
-                    if stage.unlit(said.level, said.light, said.seen) is .Some(why) { return not_swapped(s, "light", why)? }
+                    if ill_made(said) is .Some(why) { return not_swapped(s, "level", why)? }
+                    if dark(said) is .Some(why) { return not_swapped(s, "light", why)? }
                     if said.mark() != s.mark { return restarted(mut s, move placed)? }
                 }
                 new.push(move placed)
@@ -1628,7 +1659,7 @@ priv struct Held {
 pub fn Scene.hold(mut s: daemon.Scene) -> daemon.Sizes needs { daemon.Stage } fails { cmd.Refusal } {
     let hash = hash_now(mut s)?
     let bytes = std.bytes.Bytes.with_capacity(128 + s.tape.len() * 6)
-    world.TapeFile.encode(s.level, s.start, .None, s.images.view_of(), s.tape, mut bytes)
+    world.TapeFile.encode(s.home, s.start, .None, s.images.view_of(), s.tape, mut bytes)
     s.held.clear()
     s.held.push(Held {
         tick: s.world.tick, tape: bytes.into_vec(), waiting: s.waiting.clone(),

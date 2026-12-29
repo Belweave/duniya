@@ -45,6 +45,7 @@ RAY = "a click has the same place of the picture and the same ray in a small win
 OLD_HANDS = "a record that names no action is heard as the game's pad, and one in the words of other hands by its names"
 
 OFF = "a prompt keeps off the player while the camera goes all the way round, and never jumps where it is seen"
+GONE = "marks that keep off the player may go in any number at once and in any order, and those that stay go on"
 RIM = "a mark whose place is out of sight stays at the rim, points there, or goes"
 SAFE = "corners and shares are those of the safe picture, on every screen, and what is large is kept inside"
 ROWS = "rows and columns: what fills takes what is left, a cap is square, and a part that is turned moves nothing beside it"
@@ -85,6 +86,27 @@ L_STORE = "a light that wants another store of maps has it at once, in a window 
 L_WITH = "what is with a lantern throws no shadow of it, and one that is shut in by what is not is told, with what shuts it in"
 L_MOVES = "a lantern that swings and one that is carried throw shadows from where they are"
 
+NO_BODY = "nobody: no walker is made, stepped, drawn, heard or written down, and the game plays on"
+NO_ASKING = "nobody: who asks for the player's body, or lets the view go, is stopped in words that say what to do"
+NO_SLIDE = "nobody: the view follows what the game names, smoothly between two ticks, and one hears from where the game says"
+NO_SEATS = "nobody but two at the seats: each walks with their own hands, and the player is who sits at the first"
+NO_PANES = "nobody: several pictures in one are taken from where the game says, and heard there; one that follows the player is stopped by its name"
+PANES_ALONG = "places: several pictures in one come along, each with nothing on its way from the place before, and where nobody is they are of nobody"
+NO_WORDS = "nobody: a level that says who starts where, or what they wear, is told to leave one of the two out"
+
+AGAIN = "again: whoever goes back to a lap sees it as it was the first time at that clock, with nothing on its way from where it was, and what the game brings along"
+NO_POINT_SAID = "again: a point that is none is said in words that tell what to do, and so is one for which there is no room, no name or no time"
+MADE_BESIDE = "places: a window makes the place that is wanted while the one before is played, a picture of it at a time, and has it on the chip in the picture in which somebody comes there"
+HEARD_THERE = "places: what is heard is heard in the place where one is: its loops begin, those of the other fade, and a tune that both have goes on"
+HEARD_LATE = "places: on a page a sound that comes for a place where nobody is waits until somebody is there"
+OTHER_TAPE = "places: a game is of the same places wherever its world is, and a tape of others does not fit"
+CAME_LOOKING = "places: the hands look the way that somebody came in, and each seat's own"
+FINGER_ON = "places: a finger that is held goes on in an area that the next place has too and in none, and is let go where its area is gone; it is never stuck"
+LET_GO = "places: a game that lets go as it arrives has nothing of what was down, finger or key, until it was lifted"
+NO_OLD_FINGER = "places: a point keeps no finger: what it remembers is told as lost, and the one that is down now as come new"
+RESTS_THERE = "places: what rests on the chip is of its place: down there nothing of the street is told, and what was kicked up there lies where it lay when they come back"
+STEP_FINGERS = "fingers with no glass: one goes on from where a step left it, one that a step does not name is lifted, a tap is up again"
+DOWN = "places: whoever goes down has the cellar about them: its things, its lamps, nobody else, and nothing of the picture on its way from the street"
 TOP = "the area on top has the finger, a finger stays with the area it came down in, and a tap is short and in one place"
 KEYS_OF = "a finger that goes on over the keys of a piano presses each, also those it crossed between two pictures; one that lets go does not"
 AWAY = "a finger that is taken away is gone at once, and one that is lifted is up for a tick first"
@@ -114,7 +136,7 @@ PLANTS = [
     ("fingers: two areas that run into each other are no matter", "tips.blood", "else if part > 0.1 && !within", "else if part > 9.0 && !within", ROOM, "it says"),
     ("fingers: what is meant is told off all the same", "tips.blood", "        if a.meant { continue }\n", "", ROOM, "it says"),
     ("panes: every seat looks where the first does", "panes.blood", "if p.seat is .Some(s) { r.look_of(s) } else { look }", "look", SEATS_LOOK, "panes_tests.blood"),
-    ("panes: all are behind the first walker", "panes.blood", "        it.whose = whose\n", "        it.whose = 0\n", SEATS_LOOK, "the second is seen from"),
+    ("panes: all are behind the first walker", "panes.blood", "        it.whose = whose\n", "        it.whose = .Some(0)\n", SEATS_LOOK, "the second is seen from"),
     ("panes: a part leaps from tick to tick", "panes.blood", "{ r.panes_before[k] } else { p }", "{ p } else { p }", SLIDES, "r.split[0].at =="),
     ("panes: another shot is glided to", "panes.blood", "b.shot == e.shot && r.hurried == 0 { b }", "r.hurried == 0 { b }", SLIDES, "60.0"),
     ("panes: a camera's past is that of its place in the list", "panes.blood", "{ if k == key { was = .Some(c) } }", "{ if was is .None { was = .Some(c) } }", TOLD, "camera_before"),
@@ -128,6 +150,10 @@ PLANTS = [
     ("panes: the rays of a flat one begin at its far eye", "seats.blood", "if lens.near > 1.0 { lens.eye.add(way.scale(lens.near)) } else { lens.eye }", "lens.eye", POINTER, "in map"),
     ("panes: one pair of ears for all", "heard.blood", "} else { m.others.push(sound.Listener { head: m.listener.head, ..e }) }", "}", EARS, "listen and not"),
     ("panes: whoever drives hears on foot", "panes.blood", "{ .Some(k3c(way_between(all[i].view_before.about ?? b, b, t))) } else { .None }", "{ .None } else { .None }", EARS, "they listen at"),
+    ("panes: the first who walks is taken for the player where nobody is", "panes.blood", "    let sits = r.room.players() == .Some(i)\n", "    let sits = i == 0\n", NO_PANES, "r.left_in(0"),
+    ("panes: a view that says where it hears from is not asked in a pane", "panes.blood", "} else if all[i].view.hears is .Some(h) {", "} else if all[i].view.hears is .Some(h) && all[i].name.is_empty() {", NO_PANES, "at the heights"),
+    ("panes: one that follows nobody is let through", "eyes.blood", "if p.eye is .None && r.eyed[i].whose is .None && follows_none(", "if p.name.is_empty() && follows_none(", NO_PANES, "it says:"),
+    ("panes: a picture of the place before glides into this one", "panes.blood", "r.eyed[i].put = true; r.eyed[i].fresh = true; r.eyed[i].hand", "r.eyed[i].put = true; r.eyed[i].hand", PANES_ALONG, "split[1].seen.jumped"),
     ("panes: a list with a fault is taken", "panes.blood", "if r.panes_wrong.is_empty() { move said }", "if true { move said }", NOT_TAKEN, "does not say"),
     ("panes: one alone keeps its part of the picture", "panes.blood", "    it.at = [0.0, 0.0, 1.0, 1.0]\n", "", ALONE, "r.split[0].at =="),
     ("panes: from elsewhere there are no screens", "panes.blood", "    r.split.push(Split { seen })\n    for x in move rest { r.split.push(x) }\n", "    r.split.push(Split { seen })\n", ALONE, "r.split[0].seen == right"),
@@ -155,6 +181,8 @@ PLANTS = [
     ("a glide is held against no limits", "reader.blood", "bloodgrip.Limits.general()", "bloodgrip.Limits.general().eased(1000.0)", GLIDE, "glide 0.00"),
     ("a shot is read over the ticks of the one before", "reader.blood", "ticks_in(s.acts[i].when) <= at { out", "ticks_in(s.acts[i].when) + 5 <= at { out", RAN, " to "),
     ("a prompt lies where its place is, player or not", "speech.blood", "    if m.off_player is .Some(gap) &&", "    if false && m.off_player is .Some(gap) &&", OFF, "the prompt lies over the player"),
+    ("what goes from the screen is counted by a list that gets shorter", "speech.blood", "    while n > 0 { n -= 1; if !w.sides[n].used {", "    for i in 0..n { n = w.sides.len() - 1 - i; if !w.sides[n].used {", GONE, "integer_overflow in stage:stage.Speech.put"),
+    ("what is gone from the screen is remembered for ever", "speech.blood", "    while n > 0 { n -= 1; if !w.sides[n].used {", "    while n > 0 { n -= 1; if false {", GONE, "is kept"),
     ("a prompt goes over to the other side at once", "speech.blood", "const OVER_TO: f32 = 0.12", "const OVER_TO: f32 = 0.0001", OFF, "all at once"),
     ("a mark at the rim is where the picture ends", "speech.blood", "let room = if arrow > 0.0 { within.grown(0.0 - arrow, 0.0 - arrow) } else { within }", "let room = text.rect(-900.0, -900.0, 9000.0, 9000.0)", RIM, "leaves the"),
     ("the arrow at the rim is a stroke", "speech.blood", "tail: long * u * 0.72 })", "tail: long * u * 0.1 })", RIM, "the arrow is"),
@@ -183,7 +211,7 @@ PLANTS = [
     ("every game takes the mouse", "hand.blood", "frame.hold_pointer = h.held && turns && !free", "frame.hold_pointer = h.held", MOUSE, "it is taken"),
     ("a loop on somebody who is not there yet is all round", "own.blood", "if at is .None && s.heard is .On { .. } { at = .Some(phys.Vec3 {}) }", "", ON, "it is not at a place"),
     ("a lamp is meant by its place in a list", "took.blood", "if r.meant.is_empty() { return said }", "if true { return said }", NAMED, "r.dims[2]"),
-    ("a shader is not seen to be another", "brought.blood", "if s.seen.is_empty() && s.light.shaders.is_empty() && s.screen.mark == 0 && s.level.forms.is_empty() && usual { return s.mark() }", "if s.seen.is_empty() { return s.mark() }", GOES_ON, "chip_mark"),
+    ("a shader is not seen to be another", "brought.blood", "if s.seen.is_empty() && s.light.shaders.is_empty() && s.screen.mark == 0 && s.level.forms.is_empty() && usual { return s.own_place_mark() }", "if s.seen.is_empty() { return s.own_place_mark() }", GOES_ON, "chip_mark"),
     ("a lamp ends at its own post", "lamps.blood", "{ b => !r.is_with(place, b) }", "{ _b => true }", OWN_POST, "lamp 0 hangs 3.2 m over the ground"),
     ("a light is asked for at a piece's middle only", "../../kit/src/ask.blood", "for i in 0..SPOTS {", "for i in 0..1u32 {", FALLS, "the torch shines on tile"),
     ("a model is asked for by what is over it too", "../../kit/src/ask.blood", "!h.known && up < 0.1", "false", FALLS, "shines on"),
@@ -216,11 +244,53 @@ PLANTS = [
     ("how one stood in another future is believed", "steps.blood", "r.stood[r.stood.len() - 1].tick >= tick", "r.stood[r.stood.len() - 1].tick > tick + 100000", STEPS, "joints(r) == other"),
     ("a world that is put aside forgets how everybody stood", "steps.blood", "for s in r.aside { if s.tick == tick {", "for s in r.aside { if false {", STEPS, "joints(r) == there"),
     ("how everybody stood is kept without end", "steps.blood", "if r.stood.len() >= STOOD_KEEP {", "if false {", KEEPS, "r.stood.len() == STOOD_KEEP"),
+    ("a hidden body waits where nobody is", "place.blood", "    r.walks = l.who is .Walks\n", "    r.walks = true\n", NO_BODY, "returned error stage.NoPlace"),
+    ("who asks for the player where nobody is gets a silent nothing", "../../kit/src/do.blood", "{ api.World.no_action(api.name_of(asks), api.NOBODY_HERE) }", "{}", NO_ASKING, "1: it went on"),
+    ("a view that is about nobody is not told", "run.blood", "        if r.blind() is .Some(why) { fail Stopped", "        if false && r.blind() is .Some(why) { fail Stopped", NO_ASKING, "2: it went on"),
+    ("what the view is about jumps from tick to tick", "run.blood", "r.before.walker = about_of(r.view_before) }", "r.before.walker = about_of(r.view) }", NO_SLIDE, "was.y > now.y"),
+    ("the ears are where the picture is taken, whatever the game says", "heard.blood", "k3c(way_between(r.view_before.hears ?? p, p, l.t))", "l.seen.pose.eye", NO_SLIDE, "q.r.ears("),
+    ("those of a level with nobody else in it are counted from one", "../../kit/src/level.blood", "{ if l.who is .Walks { 1 } else { 0 } }", "{ 1 }", NO_SEATS, "kit.walker("),
+    ("a place to start for nobody is swallowed", "../../kit/src/level.blood", "if l.who is .Nobody && l.start != (V3 {})", "if false && l.start != (V3 {})", NO_WORDS, "leave `start` out"),
     ("everybody stands still where one begins to listen", "listen.blood", "r.cam = camera.Follow {}; r.handing = camera.Handing {} }", "r.settle(); r.cam = camera.Follow {}; r.handing = camera.Handing {} }", MIDDLE, "and in the whole at"),
     ("a foot that is in the air where one begins to listen comes down unheard", "heard.blood", "    if r.figure is .Some(f) { h.up = f.legs.up }\n", "", MIDDLE, "and in the whole at"),
     ("how long a foot has been up is not gone back to", "steps.blood", "m.legs = p.legs; ", "let up = m.legs.up; m.legs = p.legs; m.legs.up = up; ", MIDDLE, "gone back to there and heard"),
     ("somebody else's foot in the air is not known of", "steps.blood", "        r.others[i].legs = legs\n", "        let up = r.others[i].legs.up\n        r.others[i].legs = legs\n        r.others[i].legs.up = up\n", MIDDLE, "gone back to there and heard"),
     ("one listens with the camera of before", "listen.blood", "    if e.at.is_empty() { r.cam = camera.Follow {}; r.handing = camera.Handing {} }\n", "", NOTHING_BEHIND, "a.cam.at == b.cam.at"),
+    ("where one was is on the way to where one begins again", "run.blood", "    if r.room.world.frame.again { r.begins_again(); return }\n", "", AGAIN, ""),
+    ("what is shown comes from where it was", "steps.blood", "    r.leapt = r.room.players() is .Some(_)\n    r.comes_from_nowhere()\n", "    r.leapt = r.room.players() is .Some(_)\n", AGAIN, "the ring is at"),
+    ("the camera runs back to where one begins again", "steps.blood", "    r.anew = true\n", "", AGAIN, "the camera ran back"),
+    ("one picture of an empty place", "run.blood", " || r.anew && (r.room.world.clock() == 0 || r.room.world.just_came()) }", " }", AGAIN, "p.r.hurries()"),
+    ("a fire burns by the tape's clock", "run.blood", "((r.room.world.clock() % 36000)", "((r.room.world.tick % 36000)", AGAIN, ""),
+    ("a level's own beginning is not kept", "place.blood", "try room.world.begins_here()", ".Some(())", AGAIN, ""),
+    ("the game brings nothing along", "../../kit/src/again.blood", "{ mut now => brings(was, mut now); true }", "{ mut now => true }", AGAIN, ""),
+    ("a long name is cut short unsaid", "../../kit/src/again.blood", "    if point.len() > NAME_MOST {", "    if false {", NO_POINT_SAID, "3: "),
+    ("another deal at any time is swallowed", "../../kit/src/again.blood", "if !api.World.anew(what, number) {", "if false && !api.World.anew(what, number) {", NO_POINT_SAID, "5: "),
+    ("a point that is not there is an action to the one who reads", "eyes.blood", "    if as_ >= api.NO_SUCH_POINT && as_ <= api.ONLY_AS_IT_BEGINS { return no_point_why(name, as_) }\n", "", NO_POINT_SAID, "1: "),
+    ("where nobody plays the first of the people is counted as if one did", "../../kit/src/places.blood", "{ i.to_u32() + l.first() }", "{ i.to_u32() + 1 }", "nobody plays anybody, and somebody of the level goes where the game sends them", ""),
+    ("a place is come to and the chip has the one before", "goods.blood", "    g.lit.put()?\n", "", MADE_BESIDE, ""),
+    ("what the game let go of is kept by the window", "goods.blood", "        g.lets_go(r)\n", "", MADE_BESIDE, ""),
+    ("what was made in the old light is taken for the new", "goods.blood", "{ g.kept.clear(); g.making.clear() }", "{}", MADE_BESIDE, ""),
+    ("a picture is held for as bright as the one before it", "goods.blood", "means_of(g.making[k].painted, had_painted)", "means_of(g.making[k].painted, 0)", MADE_BESIDE, ""),
+    ("a picture is short of rows when it is made by steps", "surfaces.blood", "PICTURE_DOTS / (BANDS.to_u32() - 1)", "PICTURE_DOTS / BANDS.to_u32()", MADE_BESIDE, ""),
+    ("a tune of both places begins anew", "heard.blood", "if was.says[i].heard is .Everywhere && room.sounds", "if false && room.sounds", HEARD_THERE, ""),
+    ("the wind of the street blows in the cellar", "heard.blood", "} else { m.stop(was.loops[i], CHANGE) }", "}", HEARD_THERE, "and the wind: true"),
+    ("whoever comes back has the sounds a second time", "heard.blood", "{ h.own.sounds = k.1.sounds.clone() }", "{}", HEARD_THERE, ""),
+    ("a sound that comes for another place is played where one is", "own.blood", "if !a.on || c.waits[k].0 != a.heard.of { continue }", "if !a.on { continue }", HEARD_LATE, ""),
+    ("a tape fits a game with other places", "places.blood", "    if r.away.is_empty() { return one }\n", "    return one\n", OTHER_TAPE, ""),
+    ("whoever comes in looks the way they went out", "places.blood", "    if !w.just_came() { return .None }\n    match w.walker_in", "    if true { return .None }\n    match w.walker_in", CAME_LOOKING, ""),
+    ("the lamps of the street are dimmed in the cellar by its numbers", "places.blood", "    if !w.just_came() { return said }\n", "    if true { return said }\n", DOWN, ""),
+    ("a place that was made beside another has fewer coarser meshes", "goods.blood", "        while more && std.sys.Clock.now() - began < COARSER_NS {", "        more = false\n        while more && std.sys.Clock.now() - began < COARSER_NS {", MADE_BESIDE, "other coarser ones"),
+    ("fingers: the areas of the place before stay on the glass", "speech.blood", "    std.mem.swap(mut h.touches.laid, mut w.areas)\n", "    if h.touches.laid.is_empty() { std.mem.swap(mut h.touches.laid, mut w.areas) }\n", FINGER_ON, "in the cellar"),
+    ("fingers: every change of place lets go", "hand.blood", "if r.say.let_go == .Some(true) { h.lets_go(mut frame) }", "if r.room.world.just_came() { h.lets_go(mut frame) }", FINGER_ON, "in the cellar"),
+    ("fingers: one whose area is gone is the game's", "touches.blood", "let .Some(a) = at else { k.whose = .Nobody; continue }", "let .Some(a) = at else { k.whose = .Game; continue }", FINGER_ON, ""),
+    ("fingers: a game that lets go is not heard", "hand.blood", "if r.say.let_go == .Some(true) { h.lets_go(mut frame) }", "", LET_GO, "after they arrived"),
+    ("fingers: a key goes on when a game lets go", "hand.blood", "h.mute = std.u16.MAX; h.seats.mute(); h.touches.mute(); frame.input.settle() }", "h.mute = std.u16.MAX; h.touches.mute(); frame.input.settle() }", LET_GO, "after they arrived"),
+    ("fingers: what a game says as it arrives lasts for ever", "../../kit/src/say.blood", "    s.let_go = .None\n", "", LET_GO, "a.p.visit().soft && a.p.visit().fast"),
+    ("fingers: those of a step do not hear that the game lets go", "tips.blood", "    if r.say.let_go == .Some(true) { t.touches.mute(); t.seats.mute() }\n", "", STEP_FINGERS, "let_go"),
+    ("fingers: a point's finger goes on as the one that is down", "../../kit/src/touch.blood", "let gap = now > f.read + 1 || now < f.read", "let gap = false", NO_OLD_FINGER, "after the point"),
+    ("fingers: a game is told its own clock for the tape's", "../../play/src/places.blood", "now: s.world[0].tick }", "now: s.world[0].clock() }", NO_OLD_FINGER, "after the point"),
+    ("fingers: one that a point remembers was lifted and tapped", "../../kit/src/touch.blood", "f.all[i].lost = gap || !p.there", "f.all[i].lost = !p.there", NO_OLD_FINGER, "after the point"),
+    ("chip: in a place that is come to only what moves is looked at", "lit.blood", "    if new != 1 || cut {\n", "    if false {\n", RESTS_THERE, ""),
 ]
 
 planting.main("pkg/stage", "pkg/stage/src/", PLANTS)

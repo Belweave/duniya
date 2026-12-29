@@ -11,8 +11,8 @@ priv const GYM: str = "gym"
 /// Where the player of a game's place is after a step, what they are told, and what the game had heard.
 @derive(std.Json, std.JsonSchema, Eq)
 pub struct PlayerNow {
-    /// Where the player's feet are.
-    pub at: daemon.At,
+    /// Where the player's feet are. Null in a level with nobody in it (`who: .Nobody`).
+    pub at: Option<daemon.At>,
     /// Which way the camera looks, in degrees: 0 is along +z, 90 along +x.
     pub looks: f64,
     /// The prompt that is on the picture now, as `KEY: what it does`; empty for none.
@@ -51,7 +51,7 @@ priv fn goal_of(s: daemon.Scene, to: str) -> Option<(f32, f32)> fails { cmd.Refu
 }
 
 priv fn way_to(s: daemon.Scene, goal: (f32, f32), seat: u32) -> (f32, f32) {
-    let me = s.world.walkers[walker_of(s, seat)].mover.pos
+    let me = match walker_of(s, seat) { .Some(i) => s.world.walkers[i].mover.pos, .None => phys.Vec3 {} }
     let (x, z) = (goal.0 - me.x, goal.1 - me.z)
     (core.maths.sqrt(x * x + z * z), core.maths.atan2(x, z))
 }
@@ -60,21 +60,23 @@ priv fn way_to(s: daemon.Scene, goal: (f32, f32), seat: u32) -> (f32, f32) {
 priv fn look_now(s: daemon.Scene) -> camera.Look {
     // A game that has turned the player's look has the word.
     if !s.shown.is_empty() && s.shown[0].say.looks is .Some(to) { return stage.look_to(to) }
+    // Whoever has just come to another place looks the way they came in.
+    if s.world.just_came() { if walker_of(s, 0) is .Some(i) { return camera.Look { yaw: s.world.walkers[i].facing } } }
     if s.world.tick > 0 && s.world.tick <= s.tape.len() {
         if stage.look_in(s.tape.at(s.world.tick - 1).input(0)) is .Some(l) { return l }
     }
     if s.turned is .Some(l) { return l }
-    camera.Look { yaw: if s.world.walkers.is_empty() { 0.0 } else { s.world.walkers[0].facing }, pitch: 0.0 }
+    camera.Look { yaw: match walker_of(s, 0) { .Some(i) => s.world.walkers[i].facing, .None => 0.0 }, pitch: 0.0 }
 }
 
 /// The player's part of a step's answer.
 priv fn player_now(s: daemon.Scene, seat: u32, goal: Option<(f32, f32)>, sounds: Vec<str>, told: Vec<str>) -> Option<daemon.PlayerNow> {
     if s.shown.is_empty() { return .None }
-    let m = s.world.walkers[walker_of(s, seat)].mover
+    let at: Option<daemon.At> = match walker_of(s, seat) { .Some(i) => { let m = s.world.walkers[i].mover; .Some(at_of(phys.Vec3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z))) }, .None => .None }
     let say: view kit.Say = s.shown[0].say
     let degrees = look_of(s, seat).yaw * 57.29578
     .Some(daemon.PlayerNow {
-        at: at_of(phys.Vec3.new(m.pos.x, m.pos.y - m.half_height - m.radius, m.pos.z)), looks: (degrees * 10.0).to_i64().to_f64() / 10.0
+        at, looks: (degrees * 10.0).to_i64().to_f64() / 10.0
         prompt: match say.prompt { .Some(p) => "${s.shown[0].in_hand().word(p.key, 0, "")}: ${p.does}", .None => "" }
         press: match say.prompt { .Some(p) => p.key.clone(), .None => "" }
         line: if say.left == 0 { "" } else if say.who.is_empty() { say.line.clone() } else { "${say.who}: ${say.line}" }
@@ -83,11 +85,7 @@ priv fn player_now(s: daemon.Scene, seat: u32, goal: Option<(f32, f32)>, sounds:
 }
 
 /// A world that holds nothing, to stand where one was lent out.
-priv fn no_world() -> sim.World fails { cmd.Refusal } {
-    let made: Option<phys.World> = try phys.World.new(phys.WorldDef { fixed_bodies: 1, moving_bodies: 1 })
-    let .Some(p) = move made else { fail stopped("a spare world could not be made") }
-    sim.World.new(move p, 1, 1)
-}
+priv fn no_world() -> sim.World fails { cmd.Refusal } { try { stage.no_world()? } catch { stage.NoPlace { why } => fail stopped(why) } }
 
 /// Lends the world to what follows it, for as long as `f` takes.
 priv fn beside<R>(mut s: daemon.Scene, f: (mut stage.Run) -> R) -> Option<R> {
@@ -101,6 +99,7 @@ priv fn beside<R>(mut s: daemon.Scene, f: (mut stage.Run) -> R) -> Option<R> {
 /// After a tick: what is seen takes up what came of it, and the game is asked what it says.
 priv fn took_up(mut s: daemon.Scene, input: sim.Input) needs { daemon.Stage } {
     if s.shown.is_empty() || s.sessions.is_empty() { return }
+    follows_place(mut s)
     Stage.asks(s.sessions[0], mut s.world, mut s.shown[0])
     let _ = beside<()>(mut s) { mut r => r.took(input) }
 }
@@ -108,6 +107,7 @@ priv fn took_up(mut s: daemon.Scene, input: sim.Input) needs { daemon.Stage } {
 /// After the world was put to another tick: everything is where it is now, and everybody stands as they stood there.
 priv fn put_there(mut s: daemon.Scene) needs { daemon.Stage } {
     if s.shown.is_empty() || s.sessions.is_empty() { return }
+    follows_place(mut s)
     let _ = beside<()>(mut s) { mut r => r.goes_back() }
     Stage.asks(s.sessions[0], mut s.world, mut s.shown[0])
 }
@@ -133,35 +133,60 @@ priv fn names_of(l: kit.Level, r: stage.Room) -> world.Names fails { cmd.Refusal
         let name = "${l.name}/${if p.name.is_empty() { "piece-${i + 1}" } else { p.name }}"
         try { names.add(name, .Body { body: r.props[i].body }, shape, world.tint(std.f32.min(c.r + g.r, 1.0), std.f32.min(c.g + g.g, 1.0), std.f32.min(c.b + g.b, 1.0)))? } catch { _ => fail refused_place("`$name` cannot be a name, or is one twice") }
     }
-    let m = r.world.walkers[0].mover
-    try { names.add("${l.name}/player", .Walker { walker: sim.WalkerId { handle: core.Handle { index: 0, generation: 1 } } }, .Capsule { radius: m.radius, half_height: m.half_height }, world.tint(0.8, 0.36, 0.1))? } catch { _ => fail stopped("the player could not be named") }
+    if r.walks { let m = r.world.walkers[0].mover; try { names.add("${l.name}/player", .Walker { walker: sim.WalkerId { handle: core.Handle { index: 0, generation: 1 } } }, .Capsule { radius: m.radius, half_height: m.half_height }, world.tint(0.8, 0.36, 0.1))? } catch { _ => fail stopped("the player could not be named") } }
     for i in 0..l.people.len() {
         let p: view kit.Person = l.people[i]
-        let w = r.world.walkers[i + 1].mover
-        try { names.add("${l.name}/${p.name}", .Walker { walker: sim.WalkerId { handle: core.Handle { index: i.to_u32() + 1, generation: 1 } } }, .Capsule { radius: w.radius, half_height: w.half_height }, world.tint(std.f32.min(p.coat.r, 1.0), std.f32.min(p.coat.g, 1.0), std.f32.min(p.coat.b, 1.0)))? } catch { _ => fail refused_place("`${p.name}` cannot be a name, or is one twice") }
+        let w = r.world.walkers[i + r.first()].mover
+        try { names.add("${l.name}/${p.name}", .Walker { walker: sim.WalkerId { handle: core.Handle { index: (i + r.first()).to_u32(), generation: 1 } } }, .Capsule { radius: w.radius, half_height: w.half_height }, world.tint(std.f32.min(p.coat.r, 1.0), std.f32.min(p.coat.g, 1.0), std.f32.min(p.coat.b, 1.0)))? } catch { _ => fail refused_place("`${p.name}` cannot be a name, or is one twice") }
     }
     names
 }
 
 priv fn refused_place(why: str) -> cmd.Refusal { not(.GameRefused, "the game's place could not be made: $why", "mend the game's `level.blood` or `light.blood`, then `load` again") }
 
-/// The world of a place at tick 0 and what follows it.
-priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<sound.Clip>) -> (sim.World, world.Names, Vec<phys.Body>, stage.Run) fails { cmd.Refusal } {
-    let room = try { stage.placed(said.level, said.light, said.models, said.seen, said.hands.seats)? } catch { stage.NoPlace { why } => fail refused_place(why) }
-    room.own = own.clone()
-    room.screen = said.screen.clone()
-    let names = names_of(said.level, room)?
-    let named = room.named.clone()
-    let began: Option<stage.Run> = try stage.Run.start(move room)
-    let .Some(got) = move began else { fail stopped("the place could not be begun") }
-    let run = got
-    run.figure = .Some(try { stage.figure_for(run.room.world, clips)? } catch { stage.NoPlace { why } => fail refused_place(why) })
+/// What the things of a place where the world is not are called.
+priv struct NamedPlace { level: str, names: world.Names }
+
+/// The world of a game's place at tick 0, with those of its other places in it, and what follows it.
+priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<Vec<sound.Clip>>) -> (sim.World, world.Names, Vec<NamedPlace>, stage.Run) fails { cmd.Refusal } {
+    let run = try { stage.places_built(said, clips, own)? } catch { stage.NoPlace { why } => fail refused_place(why) }
+    let names = names_of(said.level, run.room)?
+    let elsewhere: Vec<NamedPlace> = []
+    for i in 0..run.away.len() {
+        let of: view stage.Said = said.others[i]
+        let got = run.at(i) { mut r => try names_of(of.level, r.room) }
+        match move got { .Ok(n) => elsewhere.push(NamedPlace { level: of.level.name.clone(), names: move n }), .Err(e) => fail e }
+    }
     run.holds("", said.hands)
     run.keeps = true
     run.frame = frame_of(OnScreen {})
     let world = no_world()?
     std.mem.swap(mut world, mut run.room.world)
-    (move world, move names, move named, move run)
+    (move world, move names, move elsewhere, move run)
+}
+
+/// The world may be in another place of the game than it was: what a thing is called, whose light is drawn and what is on the chip are that place's then.
+priv fn follows_place(mut s: daemon.Scene) needs { daemon.Stage } {
+    if s.place.is_empty() || s.elsewhere.is_empty() || sim.Name.of(s.level) == s.world.places.here { return }
+    for i in 0..s.elsewhere.len() {
+        if sim.Name.of(s.elsewhere[i].level) != s.world.places.here { continue }
+        std.mem.swap(mut s.level, mut s.elsewhere[i].level)
+        std.mem.swap(mut s.names, mut s.elsewhere[i].names)
+        s.place = [stage.Said.at_place(s.place[0].clone(), s.world.places.here)]
+        // The meshes of the one that is left are kept: going over the ticks again comes back to it.
+        let lit: Option<stage.Stage> = try s.lit.pop()
+        if move lit is .Some(x) { s.lit_before.push((s.chip, move x)) }
+        s.chip = s.place[0].chip_mark()
+        for k in 0..s.lit_before.len() {
+            if s.lit_before[k].0 != s.chip { continue }
+            let kept: Option<(u64, stage.Stage)> = try s.lit_before.remove(k)
+            if move kept is .Some(x) { s.lit.push(x.1) }
+            break
+        }
+        let _ = beside<bool>(mut s) { mut r => r.is_where_it_is() }
+        speaks_now(mut s)
+        return
+    }
 }
 
 // ---- what a lit picture is drawn from ------------------------------------------------------
@@ -318,7 +343,7 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
     ask.view = .Exact(eye)
     let rows = s.names.rows()
     let me: u32 = 0
-    for i in 0..rows.len() { if rows[i].thing is .Walker { walker } && walker.handle.index == 0 { me = (i + 1).to_u32() } }
+    for i in 0..rows.len() { if rows[i].thing is .Walker { walker } && walks_here(s) && walker.handle.index == 0 { me = (i + 1).to_u32() } }
     let panes: Vec<daemon.PaneAt> = []
     let last: view gfx.Frame = frames[frames.len() - 1]
     for i in 0..std.num.min(names.len(), last.views.len()) {

@@ -1,0 +1,70 @@
+/// To begin again: the points of `sim` (its kept.blood), asked for by the game through `api.World.keep` and done with both halves at the end of the tick that asked.
+namespace play
+
+/// The stop code of the host's own for a point that could not be taken, or not gone back to: the state is not one the image can read, or a number in it is none.
+pub const STOP_NO_POINT: u32 = 0xFFFF_FF04
+
+fn Stage.keep(mut s: Stage, what: u32, name: api.Name) -> bool {
+    let point = sim.Name { first: name.first, last: name.last }
+    let done: Result<(), sim.NoPoint> = match what {
+        api.MARK => try s.world[0].marks(point),
+        api.UNMARK => return s.world[0].unmarks(point),
+        api.AGAIN => try s.world[0].again(point),
+        _ => return s.world[0].has_point(point),
+    }
+    let Result.Err(why) = done else { return true }
+    s.no_point(name, match why { .Unknown => api.NO_SUCH_POINT, .Full => api.NO_ROOM_FOR_POINT, .Taken => api.NO_NAME_FOR_POINT, .NotNow => api.NO_POINT_NOW })
+    false
+}
+fn Stage.no_point(mut s: Stage, name: api.Name, kind: u32) { if s.no_action is .None { s.no_action = .Some((name, kind)) } }
+
+fn Stage.anew(mut s: Stage, what: u32, number: u64) -> bool {
+    match what {
+        api.CHANCE_GOES_ON => s.world[0].anew(.ChanceGoesOn),
+        api.CHANCE_IS => s.world[0].anew(.ChanceIs(number)),
+        api.CLOCK_RUNS_ON => s.world[0].anew(.ClockRunsOn),
+        _ => false,
+    }
+}
+
+/// A new state of the game's, packed as `live.Live.pack` packs the one that runs.
+priv fn Session.fresh(s: Session) -> Vec<u8> needs { api.Ask } fails { api.Refused } {
+    let made = s.live.image.call(api.GAME_NEW, 0, s.seed, s.live.hands)?
+    if made == api.NONE { fail api.Refused { why: "the image could not make a state" } }
+    let packed = s.live.image.call(api.GAME_PACK, made, 0, s.live.hands) ?? api.NONE
+    let _ = s.live.image.call(api.GAME_DROP, made, 0, s.live.hands) ?? api.NONE
+    std.hot.try_box_into_inner<Vec<u8>>(packed) ?? fail api.Refused { why: "a new state could not be packed" }
+}
+
+/// How many bytes of a packed state say its row count (`api.GAME_PACK`).
+priv const PACK_HEAD: u64 = 8
+
+/// The end of a tick in which the game asked for a point, or to go back to one, or to another place (places.blood). The point is of the state that this tick leaves. Going back, both halves are what they were there, and then the
+/// game is asked what it brings along.
+fn Session.keeps(s: Session, mut w: sim.World) needs { api.Ask } fails { api.Refused, sim.Nan, sim.BadSnapshot, phys.Refusal } {
+    let was = s.live.pack()?
+    if w.takes_points({ mut out => out.push_bytes(was) })? is .Some(name) {
+        on_stage<()>(s.stage, ()) { mut st => st.no_point(api.Name { first: name.first, last: name.last }, api.NO_ROOM_FOR_POINT) }
+    }
+    let went = w.goes_back({ mut out => out.push_bytes(was) }) { data =>
+        // The level's own beginning has nothing of the game's in it.
+        let half: Option<Vec<u8>> = if data.len > 0 { .Some(data.to_vec()) } else { try s.fresh() }
+        match move half { .Some(bytes) => (try s.live.restore(bytes)) is .Ok(_), .None => false }
+    }?
+    if !went { s.moves(mut w)?; return }
+    if s.live.image.card.entries.contains(api.GAME_AGAIN) {
+        let text = std.text.from_utf8(was[PACK_HEAD..was.len()].to_vec()) catch { _ => fail api.Refused { why: "the state before is no text" } }
+        let before = s.live.image.call(api.GAME_READ, 0, std.hot.box_new(text), s.live.hands)?
+        if before == api.NONE { fail api.Refused { why: "the state before could not be read" } }
+        let _ = s.ask(mut w, api.GAME_AGAIN, before)
+        let _ = s.live.image.call(api.GAME_DROP, before, 0, s.live.hands) ?? api.NONE
+    }
+    w.has_begun_again()?
+}
+
+/// The same for a host in the middle of its tick, which has one word for all that can be wrong.
+fn Session.ends(s: Session, mut w: sim.World) needs { api.Ask } fails { sim.GameStopped } {
+    if !w.asks() { return }
+    let done: Option<()> = try s.keeps(mut w)
+    if done is .None { fail sim.GameStopped { tick: w.tick, code: STOP_NO_POINT } }
+}

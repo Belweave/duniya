@@ -1,0 +1,251 @@
+/// What a world remembers beside what it is: the points a game can begin again from, and how far its own clock is behind the tape's.
+///
+/// A point is a whole snapshot, of both halves, under a name. It is asked for in the middle of a tick and taken at the end of it, when nothing is half done. Going back to one is
+/// what a `restore` does, but for three things: the tape's tick runs on, for the tape does; the points themselves stay; and who sits in which seat stays, for nobody has got up.
+///
+/// It is state, for the future depends on it. A snapshot has the name and the hash of every point in its bytes, and so in its own hash. The points themselves it has not: they lie
+/// here, once, whatever the number of snapshots that name them, and one that the game has let go stays a while for whoever goes back in time to when it had it. A world that keeps
+/// no point and whose clock is the tape's has the bytes it always had.
+namespace sim
+
+/// How many points a world keeps at once, and how many bytes they may have together. With more a new one is refused, by name.
+pub const POINTS_MOST: u64 = 16
+pub const POINTS_BYTES: u64 = 32 << 20
+/// How long one that was let go stays, in ticks of the tape: as far as a host that goes back in time does. Those have no more than `POINTS_BYTES` either.
+const LET_GO: u64 = 2400
+
+/// Where a level begins: it is there without being asked for (`World.begins_here`), and no point of the game's can have its name.
+pub const START: str = "start"
+
+pub struct Kept {
+    /// How many ticks of the tape are no ticks of the game's clock (`World.clock`).
+    pub behind: u64
+    pub points: Vec<KeptPoint>
+    /// Not state: what the points are, and those of a while ago.
+    wholes: Vec<Whole>
+    /// The level as it was built, before its first tick. Not state: it is the same for every run of a level.
+    start: Snapshot
+    /// What was asked for in this tick, until its end.
+    marks: Vec<Name>
+    again: Option<Name>
+    /// While a game says what it brings along to a point: how its chance and its clock were when it asked.
+    was: Option<Before>
+}
+@derive(Copy, Eq, Show) pub struct KeptPoint { pub name: Name, pub hash: u64, pub tick: u64, pub bytes: u64 }
+@derive(Copy, Eq, Show) struct Before { chance: u64, behind: u64 }
+/// `needs`: the places left that it names itself, which have to stay as long as it does.
+struct Whole { is: Snapshot, last: u64, needs: Vec<u64> }
+
+/// Why a point was not taken or not gone back to.
+@derive(Copy, Eq, Show) pub enum NoPoint {
+    /// There is none of that name.
+    Unknown,
+    /// There are `POINTS_MOST`, or with this one they would have more than `POINTS_BYTES`.
+    Full,
+    /// It is the name of the level's own beginning, or none at all.
+    Taken,
+    /// The game is just beginning again: what it asks for now would be asked for by no tick.
+    NotNow,
+}
+
+fn Kept.new() -> Kept {
+    Kept { behind: 0, points: Vec.with_capacity<KeptPoint>(POINTS_MOST), wholes: [], start: Snapshot.nothing(), marks: Vec.with_capacity<Name>(POINTS_MOST), again: .None, was: .None }
+}
+
+/// The game's clock: how many ticks it has made since it began, or began again. `tick` is the tape's, and runs on.
+pub fn World.clock(w: World) -> u64 { w.tick - std.num.min(w.kept.behind, w.tick) }
+/// Whether there is more to remember than what the world is.
+fn World.remembers(w: World) -> bool { w.kept.behind > 0 || !w.kept.points.is_empty() }
+
+fn World.point_at(w: World, name: Name) -> Option<u64> {
+    for i in 0..w.kept.points.len() { if w.kept.points[i].name == name { return .Some(i) } }
+    .None
+}
+fn World.whole_of(w: World, hash: u64) -> Option<u64> {
+    for i in 0..w.kept.wholes.len() { if w.kept.wholes[i].is.hash() == hash { return .Some(i) } }
+    .None
+}
+/// Whether a game can go back to a point of that name: one that it asked for in this same tick is one.
+pub fn World.has_point(w: World, name: Name) -> bool { (name == Name.of(START) && !w.kept.start.is_empty()) || w.point_at(name) is .Some(_) || w.kept.marks.contains(name) }
+
+/// Asks for a point at the end of this tick. One of the same name gives way to it.
+pub fn World.marks(mut w: World, name: Name) fails { NoPoint } {
+    if name == Name.of(START) || name == (Name {}) { fail .Taken }
+    if w.kept.was is .Some(_) { fail .NotNow }
+    if w.kept.marks.contains(name) { return }
+    if w.point_at(name) is .None {
+        let new: u64 = 0
+        for n in w.kept.marks { if w.point_at(n) is .None { new += 1 } }
+        if w.kept.points.len() + new >= POINTS_MOST { fail .Full }
+    }
+    w.kept.marks.push(name)
+}
+/// Lets a point go, at once. False when there is none.
+pub fn World.unmarks(mut w: World, name: Name) -> bool {
+    let had = false
+    for i in 0..w.kept.marks.len() { if w.kept.marks[i] == name { let _ = try w.kept.marks.remove(i); had = true; break } }
+    let .Some(i) = w.point_at(name) else { return had }
+    w.touches()
+    let _ = try w.kept.points.remove(i)
+    true
+}
+/// Asks to begin again from a point at the end of this tick. Whoever asks twice in a tick goes where they said last.
+pub fn World.again(mut w: World, name: Name) fails { NoPoint } {
+    if w.kept.was is .Some(_) { fail .NotNow }
+    if !w.has_point(name) { fail .Unknown }
+    w.kept.again = .Some(name)
+}
+/// A tick begins: what was asked for between two ticks, by whoever only looks, is not of any tick, and no tape would ask for it again.
+fn World.asks_nothing(mut w: World) {
+    w.frame.again = false
+    w.kept.marks.clear()
+    w.kept.again = .None
+    w.kept.was = .None
+}
+/// Whether the end of this tick has anything of that to do.
+pub fn World.asks(w: World) -> bool { !w.kept.marks.is_empty() || w.kept.again is .Some(_) || w.sets_out_now() }
+
+/// The level as it stands is where it begins: said once, by whoever built it, before anything happens in it.
+pub fn World.begins_here(mut w: World) fails { Nan, phys.Refusal } { w.kept.start = w.as_point({ mut _out => () })? }
+
+/// The world as it is, with a game's half that `pack` appends, as a point: no other point is named in it.
+fn World.as_point(mut w: World, pack: (mut std.bytes.Bytes) -> ()) -> Snapshot fails { Nan, phys.Refusal } {
+    let others = std.mem.take(mut w.kept.points)
+    let s = Snapshot.new()
+    let done: Option<()> = try w.snapshot_with(mut s, pack)
+    w.kept.points = move others
+    // What could not be read says so once more, with the points in their place.
+    if done is .None { w.snapshot_with(mut s, pack)? }
+    // It is kept for long: no more room than it needs.
+    s.tight()
+}
+
+/// At the end of a tick: takes the points that were asked for. Answers the name of the first for which there was no room.
+pub fn World.takes_points(mut w: World, pack: (mut std.bytes.Bytes) -> ()) -> Option<Name> fails { Nan, phys.Refusal } {
+    if w.kept.marks.is_empty() { return .None }
+    let s = w.as_point(pack)?
+    let (hash, tick, bytes) = (s.hash(), w.tick, s.bytes().len)
+    let refused: Option<Name> = .None
+    let names = w.kept.marks.clone()
+    w.touches()
+    w.kept.marks.clear()
+    for name in names {
+        let had: u64 = 0
+        for p in w.kept.points { if p.name != name { had += p.bytes } }
+        if had + bytes > POINTS_BYTES { if refused is .None { refused = .Some(name) }; continue }
+        let p = KeptPoint { name, hash, tick, bytes }
+        match w.point_at(name) { .Some(i) => { w.kept.points[i] = p }, .None => w.kept.points.push(p) }
+    }
+    if w.names(hash) { w.keeps_whole(move s) }
+    refused
+}
+
+/// Keeps what a point is, and lets go what nobody can want any more: the oldest first, of those that the game has let go.
+fn World.keeps_whole(mut w: World, move s: Snapshot) {
+    let now = w.tick
+    match w.whole_of(s.hash()) { .Some(i) => { w.kept.wholes[i].last = now }, .None => { let needs = lefts_of(s.bytes()); w.kept.wholes.push(Whole { is: move s, last: now, needs: move needs }) } }
+    let past: u64 = 0
+    for i in 0..w.kept.wholes.len() {
+        let hash = w.kept.wholes[i].is.hash()
+        if w.names(hash) { w.kept.wholes[i].last = now } else { past += w.kept.wholes[i].is.bytes().len }
+    }
+    let i: u64 = 0
+    while i < w.kept.wholes.len() {
+        let (hash, last, bytes) = (w.kept.wholes[i].is.hash(), w.kept.wholes[i].last, w.kept.wholes[i].is.bytes().len)
+        if w.names(hash) || (last + LET_GO >= now && past <= POINTS_BYTES) { i += 1; continue }
+        past -= bytes
+        let _ = try w.kept.wholes.remove(i)
+    }
+}
+/// Whether anything that can still be gone to is it: a point, a place that was left, or one that had been left at such a point.
+fn World.names(w: World, hash: u64) -> bool {
+    for l in w.places.left { if l.hash == hash { return true } }
+    for p in w.kept.points {
+        if p.hash == hash { return true }
+        if w.whole_of(p.hash) is .Some(i) && w.kept.wholes[i].needs.contains(hash) { return true }
+    }
+    false
+}
+/// Before one of them is let go: until now it was named.
+fn World.touches(mut w: World) { for i in 0..w.kept.wholes.len() { if w.names(w.kept.wholes[i].is.hash()) { w.kept.wholes[i].last = w.tick } } }
+
+/// At the end of a tick: goes back to the point that was asked for, if one was. Both halves are what they were there, as `restore_with` makes them; the level's own beginning gives the
+/// game no bytes, for its half begins as a new one does. The tape's tick, the points and the seats stay as they are. The clock goes back with the point and chance too, until
+/// `World.anew` says otherwise. Answers whether it went.
+pub fn World.goes_back(mut w: World, pack: (mut std.bytes.Bytes) -> (), unpack: ([u8]) -> bool) -> bool fails { BadSnapshot } {
+    let .Some(name) = std.mem.replace(mut w.kept.again, .None) else { return false }
+    let was = w.places.here
+    w.touches()
+    // The game's beginning is where its first place begins.
+    let first = w.places.first
+    if name == Name.of(START) && !w.becomes(first) { fail .NoSuchPlace }
+    let place: Option<u64> = if name == Name.of(START) { .None } else { w.whole_of(w.kept.points[w.point_at(name) ?? return false].hash) }
+    if place is .None && name != Name.of(START) { fail .PointGone }
+    // Out of the world while the world becomes it.
+    let point = match place { .Some(i) => std.mem.replace(mut w.kept.wholes[i].is, Snapshot.nothing()), .None => std.mem.replace(mut w.kept.start, Snapshot.nothing()) }
+    let (tick, before) = (w.tick, Before { chance: w.chance, behind: w.kept.behind })
+    let (points, seats) = (std.mem.take(mut w.kept.points), w.seats.clone())
+    let done = try w.restore_with(point, pack, unpack)
+    w.kept.points = move points
+    match place { .Some(i) => { w.kept.wholes[i].is = move point }, .None => { w.kept.start = move point } }
+    done?
+    let clock = w.clock()
+    w.tick = tick
+    w.kept.behind = tick - clock
+    // In another place others sit there.
+    if w.places.here == was { for i in 0..w.seats.len() { w.seats[i] = seats[i] } }
+    w.kept.was = .Some(before)
+    true
+}
+
+/// What a game that begins again may say of its chance and its clock, while it is asked what it brings along: false at any other time.
+@derive(Copy, Eq, Show) pub enum Anew { ChanceGoesOn, ChanceIs(u64), ClockRunsOn }
+pub fn World.anew(mut w: World, how: Anew) -> bool {
+    let .Some(was) = w.kept.was else { return false }
+    match how {
+        .ChanceGoesOn => { w.chance = was.chance }
+        .ChanceIs(n) => { w.chance = if n == 0 { 1 } else { n } }
+        .ClockRunsOn => { w.kept.behind = was.behind }
+    }
+    true
+}
+/// It has said so. What is seen is made anew from the world as it stands now, and is told that nothing was between.
+pub fn World.has_begun_again(mut w: World) fails { phys.Refusal } {
+    w.kept.was = .None
+    phase_snapshot(mut w)?
+    w.frame.again = true
+}
+
+// ---- in the snapshot, for a world that remembers anything
+
+const POINT_BYTES: u64 = 40
+
+/// How far the clock is behind, how many points there are, then each: its name, its hash, its tick and how long it is.
+fn put_kept(mut out: std.bytes.Bytes, k: Kept) {
+    out.push_u64_le(k.behind)
+    out.push_u64_le(k.points.len())
+    for p in k.points { for x in [p.name.first, p.name.last, p.hash, p.tick, p.bytes] { out.push_u64_le(x) } }
+}
+fn kept_length(data: [u8], at: u64) -> u64 fails { BadSnapshot } {
+    if data.len < at + 16 { fail .Broken }
+    let count = std.bytes.load_u64_le(data, at + 8)
+    // With nothing to remember the snapshot is of the version without this part.
+    if count > POINTS_MOST || (count == 0 && std.bytes.load_u64_le(data, at) == 0) { fail .Broken }
+    16 + POINT_BYTES * count
+}
+/// Point `n` of that part, whose length was checked.
+fn get_point(data: [u8], at: u64, n: u64) -> KeptPoint {
+    let r = Reader { at: at + 16 + POINT_BYTES * n }
+    KeptPoint { name: Name { first: get_u64(mut r, data), last: get_u64(mut r, data) }, hash: get_u64(mut r, data), tick: get_u64(mut r, data), bytes: get_u64(mut r, data) }
+}
+
+/// What the points of a world and the places that were left are, as bytes: for whoever writes a snapshot of it down for another program, which has to `learn_point` each before it can restore that snapshot.
+pub fn World.point_bytes(w: World) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in w.kept.wholes { if w.names(x.is.hash()) { out.push(x.is.bytes().to_vec()) } }
+    out
+}
+pub fn World.learn_point(mut w: World, data: [u8]) fails { BadSnapshot } {
+    let s = Snapshot.from_bytes(data)?
+    if w.whole_of(s.hash()) is .None { let needs = lefts_of(data); w.kept.wholes.push(Whole { is: move s, last: w.tick, needs: move needs }) }
+}

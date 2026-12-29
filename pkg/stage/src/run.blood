@@ -4,6 +4,13 @@ namespace stage
 
 pub struct Run {
     room: Room
+    /// The other places of the game (`places.blood`), and a number for how they were built; 0 in a game with one.
+    away: Vec<Away> = []
+    priv marks: u64 = 0
+    /// The host makes what a place is seen and heard by a little at a time, and says itself how far that is. Else a place is ready in the tick after the game asked for it.
+    makes: bool = false
+    /// The records come from a tape, and how far a place was is in them.
+    taped: bool = false
     tape: sim.Tape = sim.Tape.new()
     /// The hash of both halves after each tick.
     hashes: Vec<u64> = []
@@ -80,6 +87,8 @@ pub struct Run {
     priv aside: Vec<AsStood> = []
     /// The world was put to another tick, and the game has not been asked since.
     priv put_back: bool = false
+    /// The game began again since the last picture: the next one has nothing before it.
+    priv anew: bool = false
     priv snap: sim.Snapshot = sim.Snapshot.new()
     /// The pictures that the game's picture is made of, after the tick before and after the last (`panes.blood`), what each keeps, and why the last list was not taken.
     panes: Vec<kit.Pane> = []
@@ -90,7 +99,7 @@ pub struct Run {
     split: Vec<Split> = []
     /// Where each seat looks, and whose walker the camera is behind that is worked out now.
     priv looks: Vec<camera.Look> = []
-    priv whose: u64 = 0
+    priv whose: Option<u64> = .None
 }
 
 /// A tick that could not be made, and why.
@@ -113,16 +122,19 @@ pub fn Run.ticks(mut r: Run, given: [sim.Input], session: play.Session) needs { 
     let inputs = r.hears(given, session)?
     r.with_figure { mut m, mut w => m.numbers(mut w, session) }
     let edits = std.mem.take(mut r.edits)
+    if !r.makes && !r.taped { edits.append_move(readied(r.room.world)) }
     if (try r.tape.push_all(inputs, edits)) is .Err(why) { fail Stopped { why: "tick ${r.room.world.tick}: the tape cannot hold what the hands did: $why" } }
     try {
         session.step(mut r.room.world, r.tape.at(r.room.world.tick))?
         if session.missed() is .Some(m) { fail Stopped { why: "tick ${r.room.world.tick}: ${missed_why(r.hands, m)}" } }
         session.snapshot(mut r.room.world, mut r.snap)?
+        let _ = r.is_where_it_is()
         r.was_seen = r.seen
         r.seen = scene.View.of({ i => session.ask(mut r.room.world, "view", i) })
         r.scene_ticks = if r.seen.eyes > 0.0 { r.scene_ticks + 1 } else { 0 }
         if r.seen.hurry { r.hurried += 1 }
         if r.room.speaks { r.asks_what_is_seen(session) }
+        if r.blind() is .Some(why) { fail Stopped { why: "tick ${r.room.world.tick}: $why" } }
         if !r.room.people.is_empty() { r.folk = folk_by(session, mut r.room.world) }
     } catch {
         Stopped { why } => fail Stopped { why },
@@ -154,7 +166,8 @@ fn Run.hears(mut r: Run, given: [sim.Input], session: play.Session) -> Vec<sim.I
 }
 
 fn Run.asks_what_is_seen(mut r: Run, session: play.Session) needs { api.Ask } {
-    r.heed(said_by(session, mut r.room.world))
+    let said = said_by(session, mut r.room.world)
+    r.heed(said_here(move said, r.room.world))
     r.sees(view_by(session, mut r.room.world))
     let panes = panes_by(session, mut r.room.world)
     let seats = seats_of(r.room.world)
@@ -226,21 +239,36 @@ pub fn look_in(i: sim.Input) -> Option<camera.Look> {
     if i.hands is .Some(h) { .Some(camera.Look { yaw: h.yaw_radians(), pitch: h.pitch_radians() }) } else { .None }
 }
 
+/// Where everything is as the last tick left it. With nobody here the picture is about what `v` is.
+fn Run.still(r: Run, v: kit.View) -> Still {
+    let w: view sim.World = r.room.world
+    Still.with(w, match r.room.players() { .Some(i) if i < w.frame.walkers.len() => w.frame.walkers[i], _ => about_of(v) })
+}
+/// What a view is about with nobody in the level: what it follows, or what it looks at from where it stands.
+fn about_of(v: kit.View) -> sim.WalkerPose {
+    let at = match v.stands { .Some(s) => s.at, .None => v.about ?? kit.V3 {} }
+    sim.WalkerPose { position: p3(at), facing: 0.0 }
+}
+
 /// What is seen takes up the world as the last tick left it: where everything was and is, and the figure.
 pub fn Run.follow(mut r: Run) {
-    let was = std.mem.replace(mut r.now, Still.of(r.room.world))
+    let _ = r.is_where_it_is()
+    if r.room.world.frame.again { r.begins_again(); return }
+    let was = std.mem.replace(mut r.now, r.still(r.view))
     r.before = was
+    // What the picture is about is said after the tick, and that of the tick before was said then.
+    if r.room.players() is .None { r.before.walker = about_of(r.view_before) }
     r.landed = 0.0
-    for h in r.room.world.frame.happened { if h.did == .Landed && h.walker.handle.index == 0 { r.landed = h.speed } }
+    if r.room.walks { for h in r.room.world.frame.happened { if h.did == .Landed && h.walker.handle.index == 0 { r.landed = h.speed } } }
     let landed = r.landed
     let leapt: Vec<bool> = if r.panes.is_empty() { [] } else { [i < r.before.walkers.len() && was_put(r.before.walkers[i], r.now.walkers[i]) for i in 0..r.now.walkers.len()] }
-    r.leapt = was_put(r.before.walker, r.now.walker)
+    r.leapt = r.room.players() is .Some(_) && was_put(r.before.walker, r.now.walker)
     if r.leapt {
         // One who was put elsewhere was never between.
         r.put = true
         r.before.walker = r.now.walker
-        r.with_figure { mut m, mut w => m.stand(w) }
-    } else { r.with_figure { mut m, mut w => m.tick(w, landed) } }
+        if r.room.walks { r.with_figure { mut m, mut w => m.stand(w) } }
+    } else if r.room.walks { r.with_figure { mut m, mut w => m.tick(w, landed) } }
     r.stirs += if r.now.bodies.len() == r.before.bodies.len() { 1 } else { 2 }
     r.stirred.clear()
     for i in 0..std.num.min(r.now.bodies.len(), r.before.bodies.len()) {
@@ -272,20 +300,21 @@ pub fn Run.lamp_at(r: Run, place: u64, t: f32) -> f32 {
     let now = if place < r.dims.len() { r.dims[place] } else { l.unsaid() }
     let was = if place < r.dims_before.len() { r.dims_before[place] } else { now }
     let k = was + (now - was) * t
-    if l.flicker <= 0.0 { k } else { k * unsteady(l.flicker, place, ((r.room.world.tick % 36000).to_f32() + t) * sim.DT) }
+    if l.flicker <= 0.0 { k } else { k * unsteady(l.flicker, place, ((r.room.world.clock() % 36000).to_f32() + t) * sim.DT) }
 }
 
 /// What is seen is as the world is now, with nothing before it: at the start, and after the world was put to another tick.
 pub fn Run.settle(mut r: Run) {
+    let _ = r.is_where_it_is()
     // Where things are is read from the frame that a tick leaves, and one who was put elsewhere since is not there in it.
     let _ = try sim.phase_snapshot(mut r.room.world)
-    r.now = Still.of(r.room.world)
-    r.before = Still.of(r.room.world)
+    r.now = r.still(r.view)
+    r.before = r.still(r.view)
     r.stirs += 2
     r.stirred.clear()
     r.landed = 0.0
     r.leapt = false
-    r.with_figure { mut m, mut w => m.settle(w) }
+    if r.room.walks { r.with_figure { mut m, mut w => m.settle(w) } }
     r.others_settle()
     r.carried_back()
     r.panes_settle()
@@ -322,8 +351,10 @@ pub fn same_room(made: Option<u64>, here: u64) -> (bool, str) {
 const HURRY: u64 = 2000
 
 /// Whether the next tick is to be made at once and shown to nobody, for the player skips what is going on (`scene.Control.skip`). A frame loop
-/// then owes itself one tick more: `if r.hurries() { h.owed += sim.DT }` after each.
-pub fn Run.hurries(r: Run) -> bool { r.seen.hurry && r.hurried < HURRY }
+/// then owes itself one tick more: `if r.hurries() { h.owed += sim.DT }` after each. So is the one after a game has begun again from the level's own start: what it makes in its first tick is
+/// not there yet, and one picture would be of an empty place. And so is the one after somebody came to another place, for what the
+/// game said until then was said of the one before.
+pub fn Run.hurries(r: Run) -> bool { r.seen.hurry && r.hurried < HURRY || r.anew && (r.room.world.clock() == 0 || r.room.world.just_came()) }
 
 /// The look after the player's hands have turned it from `was` to `now`: less of it while a scene has some of the picture, nothing of it while it has all.
 pub fn Run.turned(r: Run, was: camera.Look, now: camera.Look) -> camera.Look {

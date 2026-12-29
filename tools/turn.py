@@ -7,6 +7,7 @@
 
 Heavy: a build, a test run, a gate, planted faults, a picture, a film. tools/check.sh takes a place by itself for all it runs,
 and a command started inside a turn does not wait for a second one. The places belong to the machine, not to a checkout.
+Who came first goes first. DUNIYA_TURN_FIRST=1 goes before all who wait: for when a person sits there waiting.
 A place is a file lock: whoever dies gives it back at once. DUNIYA_TURNS sets how many there are; 2 unless told otherwise.
 Planted faults: tools/turn_test.py.
 """
@@ -29,6 +30,34 @@ def take():
             f.close()
 
 
+def stand():
+    """A number in the row, locked before it is seen there, so that whoever dies leaves the row at once."""
+    row = os.path.join(ROOM, "row")
+    os.makedirs(row, exist_ok=True)
+    name = f"{0 if os.environ.get('DUNIYA_TURN_FIRST') else 1}-{time.time_ns():020}-{os.getpid()}"
+    f = open(os.path.join(ROOM, "new-" + name), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    os.rename(f.name, os.path.join(row, name))
+    return f, os.path.join(row, name)
+
+
+def is_next(mine):
+    """Whether nobody alive stands before me. Those who died there are taken out of the row."""
+    row, me = os.path.split(mine)
+    for name in sorted(os.listdir(row)):
+        if name >= me:
+            return True
+        try:
+            with open(os.path.join(row, name)) as f:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                os.unlink(f.name)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+    return True
+
+
 def at_work():
     lines = []
     for n in range(PLACES):
@@ -49,14 +78,17 @@ def main(command):
         return 0
     if os.environ.get("DUNIYA_TURN"):
         os.execvp(command[0], command)
-    place = take()
+    number, mine = stand()
+    place = take() if is_next(mine) else None
     if place is None:
         print("turn: waiting for a place. At work:", *at_work(), sep="\n  ", file=sys.stderr, flush=True)
         began = time.time()
         while place is None:
             time.sleep(1)
-            place = take()
+            place = take() if is_next(mine) else None
         print(f"turn: began after {time.time() - began:.0f} s", file=sys.stderr, flush=True)
+    os.unlink(mine)
+    number.close()
     place.truncate(0)
     place.write(f"{os.getpid()} since {time.strftime('%H:%M')} in {os.getcwd()}: {' '.join(command)[:120]}\n")
     place.flush()

@@ -1,0 +1,125 @@
+/// What a window has on the chip of a game with places. One place is drawn at a time, and one is on the chip. A place that the game wants ready (`kit.readies`, `kit.goes`) is made while the one
+/// before is still played: a picture of its walls at a time, one for each picture that is shown, so that none of these is late for it. How far that is goes on the tape (`sim.Edit.Readies`).
+///
+/// All that a window's loop knows of it is `Goods.new`, `Goods.turns` once a picture, and `goods.lit`, which is the stage to draw from. For a game with one place it is that stage and nothing else.
+///
+/// The change itself is `Stage.put`: the meshes and pictures of the one place go on the chip in the place of the other's, in one picture. `said` has how long that took each time.
+namespace stage
+
+pub struct Goods {
+    /// The place that is on the chip.
+    pub lit: Stage
+    of: sim.Name
+    /// The stages of places that were left, or that are ready and nobody went there yet.
+    kept: Vec<(sim.Name, Stage)> = []
+    making: Vec<Making> = []
+    /// A line for each change, for the journal: which place, what was still to be made in that picture, and what the chip took. Whoever says them takes them.
+    pub said: Vec<str> = []
+    /// The longest that one step of making took, in microseconds.
+    pub longest_us: u64 = 0
+}
+
+/// A place on its way: which of `Run.away`'s it is by its name, and how many of its pictures are painted.
+struct Making { of: sim.Name, painted: Vec<gfx.Image> = [], means: Vec<gfx.Colour> = [], part: Part = Part {}, step: u64 = 0, meshes: Option<Stage> = .None, coarser: gfx.Coarsening = gfx.Coarsening.new() }
+/// A step of coarser meshes takes about so many nanoseconds, and is asked how long it took after about so many triangles.
+const COARSER_NS: u64 = 3_000_000
+const COARSER_WORK: u64 = 2000
+
+/// The stage of where the world is, not on the chip yet. From here on this window makes the other places, and says when they are ready.
+pub fn Goods.new(mut r: Run) -> Goods {
+    r.makes = !r.away.is_empty()
+    Goods { lit: Stage.new(r), of: r.room.name }
+}
+
+/// Once a picture, before it is drawn. True when the world is in another place than in the picture before, and that is on the chip now.
+pub fn Goods.turns(mut g: Goods, mut r: Run) -> bool needs { gfx.Frames, std.sys.Clock } fails { gfx.GpuError } {
+    if r.away.is_empty() { return false }
+    let began = std.sys.Clock.now()
+    if g.of == r.room.name {
+        g.lets_go(r)
+        g.makes_some(mut r)
+        g.longest_us = std.num.max(g.longest_us, (std.sys.Clock.now() - began) / 1000)
+        return false
+    }
+    let (next, made) = (g.takes(r.room.name), "ready")
+    if next is .None { made = "made at once"; next = .Some(Stage.new(r)) }
+    if move next is .Some(x) {
+        let other = x
+        std.mem.swap(mut g.lit, mut other)
+        g.kept.push((g.of, move other))
+    }
+    g.of = r.room.name
+    g.lit.forget()
+    let there = std.sys.Clock.now()
+    g.lit.put()?
+    let now = std.sys.Clock.now()
+    g.said.push("place=${r.room.called} tick=${r.room.world.tick} $made made_us=${(there - began) / 1000} put_us=${(now - there) / 1000} longest_step_us=${g.longest_us}")
+    g.longest_us = 0
+    true
+}
+
+/// The light or the forms are others now: what is kept was made by the old ones, and is made again, a step at a time.
+pub fn Goods.begins_again(mut g: Goods) { g.kept.clear(); g.making.clear() }
+
+/// Has the stage of a place that is kept, if it is.
+fn Goods.takes(mut g: Goods, name: sim.Name) -> Option<Stage> {
+    for i in 0..g.kept.len() {
+        if g.kept[i].0 != name { continue }
+        let one: Option<(sim.Name, Stage)> = try g.kept.remove(i)
+        if move one is .Some(x) { return .Some(x.1) }
+    }
+    .None
+}
+
+/// What the game let go of is not kept here either: a stage has some megabytes of pictures.
+fn Goods.lets_go(mut g: Goods, r: Run) {
+    let w: view sim.World = r.room.world
+    for i in 0..g.kept.len() { if !w.places.is_wanted(g.kept[i].0) { let _ = try g.kept.remove(i); return } }
+    for i in 0..g.making.len() { if !w.places.is_wanted(g.making[i].of) { let _ = try g.making.remove(i); return } }
+}
+
+/// One step of the first place that is wanted and not there: those that wait before those that were left, which are here unless their light was changed.
+fn Goods.makes_some(mut g: Goods, mut r: Run) needs { std.sys.Clock } {
+    let wanted = [(a.name, a.ready) for a in r.room.world.places.asked]
+    for l in r.room.world.places.left { wanted.push((l.name, sim.READY)) }
+    for (name, had) in wanted {
+        let (at, is_kept) = (r.away.len(), false)
+        for i in 0..r.away.len() { if r.away[i].room.name == name { at = i } }
+        for (n, _) in g.kept { if n == name { is_kept = true } }
+        if at == r.away.len() { continue }
+        if is_kept { if had < sim.READY { g.tells(mut r, name, had, sim.READY) }; continue }
+        let k = g.making.len()
+        for i in 0..g.making.len() { if g.making[i].of == name { k = i } }
+        if k == g.making.len() { g.making.push(Making { of: name }) }
+        let steps = paint_steps(r.away[at].room)
+        if g.making[k].step < steps {
+            let step = g.making[k].step
+            let had_painted = g.making[k].painted.len()
+            paint_step(r.away[at].room, step, mut g.making[k].part, mut g.making[k].painted)
+            if !r.away[at].room.pieces().is_empty() { for m in means_of(g.making[k].painted, had_painted) { g.making[k].means.push(m) } }
+            g.making[k].step += 1
+            // The last sixteenth is the meshes.
+            if had < sim.READY { g.tells(mut r, name, had, (g.making[k].step * 15 / steps).to_u8()) }
+            return
+        }
+        let had_meshes = std.mem.take(mut g.making[k].meshes)
+        let .Some(one) = move had_meshes else {
+            let (painted, means) = (std.mem.take(mut g.making[k].painted), std.mem.take(mut g.making[k].means))
+            g.making[k].meshes = .Some(r.at(at) { mut there => Stage.fine(there, std.mem.take(mut painted), std.mem.take(mut means)) })
+            return
+        }
+        let (made, began, more) = (one, std.sys.Clock.now(), true)
+        while more && std.sys.Clock.now() - began < COARSER_NS { more = g.making[k].coarser.step(mut made.solids, COARSER_WORK) }
+        if more { g.making[k].meshes = .Some(move made); return }
+        g.kept.push((name, move made))
+        let _ = try g.making.remove(k)
+        if had < sim.READY { g.tells(mut r, name, had, sim.READY) }
+        return
+    }
+}
+/// Says how far it is, when that is another number than the world has. A tape that is played says it itself.
+fn Goods.tells(mut g: Goods, mut r: Run, name: sim.Name, had: u8, now: u8) {
+    if now == had || r.taped { return }
+    for e in r.edits { if e is .Readies { place, sixteenths } { if place == name && sixteenths == now { return } } }
+    r.edits.push(sim.Edit.Readies { place: name, sixteenths: now })
+}

@@ -166,6 +166,20 @@ number differs from the tick it was set. Through a hot image the same things are
 A depth's `name` is kept and never read by the engine. `Walker.depth_state` is 0 for none, 1 for the
 first. The numbers of a depth act on the walker from the tick after it came into it.
 
+## To begin again, and other places
+
+| Word | What it does |
+|---|---|
+| `w.begins_here()?` | the level as it stands is its start: said once by whoever built it |
+| `w.marks(name)?`, `w.again(name)?`, `w.unmarks(name)` | asked for in a tick by the game: a point is taken at the end of that tick, or everything goes back to one. `Name.of(START)` is the level's start |
+| `w.takes_points(pack)?`, `w.goes_back(pack, unpack)?`, `w.sets_out()?`, `w.has_begun_again()?` | done behind the tick by the host, with the game's half: `play` does it |
+| `w.is_place(name, ways)`, `w.has_also(other)` | this world is a place with a name; another lies beside it. The one that `w` is changes, the rest lie in it |
+| `w.readies(name)?`, `w.ready_of(name)`, `w.goes_to(name, as_left)?`, `w.comes_in(..)?`, `w.lets_place_go(name)` | asked for in a tick. `Edit.Readies` on the tape says how far the host is, in sixteenths; from 16 on one goes |
+| `w.point_bytes()`, `w.learn_point(bytes)?`, `w.save_shapes(mut out)`, `w.load_shapes(data)?` | all that a snapshot names and has not in it, for another world of the same levels: give it these, then `restore` |
+
+A point and a place that was left are each a whole snapshot, named by its hash in the world's own state. `POINTS_MOST` is 16 and `POINTS_BYTES` 32 MB for both together; one more is refused. What was let go stays for `LET_GO`
+ticks (2400), so that whoever goes back in time finds it. A world where nobody asks for any of it has the bytes and the hash it would have without.
+
 ## What happened: events
 
 ```blood

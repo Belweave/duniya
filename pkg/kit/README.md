@@ -39,6 +39,8 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `drives.blood` | What is driven, in parts that a game puts together: `small_steps` with a `Rig` to push, `Wheel` and `Rolling`, `Tread`, `Road`, `sway`, `ties`, `Motor`, `Steering`, `Belt`, `.air`, `.hovers` ([COPIED.md](COPIED.md)) |
 | `floats.blood`, `flies.blood` | `Sea` with waves, `hull` and `.floats`, `Fin` (a keel, a rudder, a wing), `screw`, `Sail`; `wing`, `.rotor`, `.steadied`, `Pilot` |
 | `course.blood` | `line`, a road of places: `.cut`, `.paced`, `Along` (how far, laps, gates, the wrong way, begin again), `Driver` who drives it with a player's `Pedals` |
+| `again.blood` | To begin again: `again`, `marks`, `unmarks`, `marked`; and what goes along: `keeps`, the line in `door.blood`, with `another_deal`, `deal`, `clock_runs_on` |
+| `places.blood` | From one place to another: `Place`, `places` and `arrives`, the lines in `door.blood`; `readies`, `ready`, `goes`, `lets_go`, `here`, `came`; `way_in`, `comes` with `.keeps_speed`, `.at_seat` |
 | `joints.blood` | `join`: a weld, a hinge, a ball, a slide, a rope, a rod, a spring, a wheel |
 | `hunter.blood` | One who hunts, whole, over those parts and nothing else: `Hunter`, `Hunting`, `hunt`. **Copy it and change it** (a new game has it in `minds/`); `Folk.hunts` runs it as it is |
 | `ask.blood` | What a game asks the world: `between`, `is_clear`, `in_cone`, `is_seen`; water (`fills`, `water_level`, `depth_of`, `stepped_in_water`, `stands_on`) |
