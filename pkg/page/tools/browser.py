@@ -95,7 +95,8 @@ class Tab:
         """Waits, in the page itself, until this is true there."""
         end = time.monotonic() + limit
         while time.monotonic() < end:
-            if (got := self.eval(text)): return got
+            # A page that works on without a pause, as one that plays a tape does, answers only when it is done.
+            if (got := self.eval(text, max(1, end - time.monotonic()))): return got
             time.sleep(0.05)
         raise Broke(f"it did not come to be in {limit} s: {text}. The page says: {self.eval('document.body.innerText')!r}")
 

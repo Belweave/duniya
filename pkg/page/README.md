@@ -117,5 +117,6 @@ Firefox was at hand.
 
 - **Sound.** Its place: `pkg/sound` mixes with no device, so what is missing is a `Speakers` layer for wasm and, in `page.js`, an `AudioContext` with a small
   worklet that takes blocks of samples. A browser lets sound begin only from a click or a key, and the click that takes the mouse is one.
+  Until then the sounds of a game are left out of its page (`page.py`, `stage.sounds_of`), so nobody waits for what they cannot hear.
 - Touch, phones, saving, and playing with others.
 - A folder is served uncompressed by the plainest servers (`python3 -m http.server`): then all of it is sent.

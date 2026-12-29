@@ -59,7 +59,7 @@ def main(a):
             if says: print(f"IT DOES NOT PLAY: {says}"); return 1
             print(f"tried {b.call('Browser.getVersion')['product']} first_picture_ms={t.eval('Math.round(began)')} at={'/' + s.url.split('/', 3)[3]}"); t.close()
             if picture:
-                t = Tab(b, s.url + "test.html"); t.until("window.done", 120)
+                t = Tab(b, s.url + "test.html"); t.until("window.done", 600 if tape else 120)
                 png = kept(t, "first.png")
                 if t.eval("done.code") != 0 or not png: print(f"IT DREW NOTHING: {t.eval('done.why')}"); return 1
                 picture.parent.mkdir(parents=True, exist_ok=True); picture.write_bytes(png); print(f"picture {picture}")

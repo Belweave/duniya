@@ -15,7 +15,7 @@ The folder: index.html; bgpu's JavaScript as it is and ours; the program; each p
 the file's own hash in it, so a server may let a browser keep them for ever and none can be of another build than the rest.
 The rules are in `faults`. Nothing is sent anywhere.
 Exit: 0 made and every rule held; 1 a rule did not hold, and no folder is left; 2 a wrong word or a part that is missing."""
-import base64, gzip, hashlib, json, os, re, shutil, sys, tempfile, time
+import base64, fcntl, gzip, hashlib, json, os, re, shutil, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -172,6 +172,10 @@ def lay(app, program, notices, new):
 
 
 def make(manifest, out, half=None):
+    # One at a time in the scratch folder: a second one of this checkout waits here, and until this process ends.
+    global turn
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    turn = open(SCRATCH / "turn", "w"); fcntl.flock(turn, fcntl.LOCK_EX)
     began = time.time()
     app = read(manifest)
     half = Path(half).resolve() if half else app["half"] and (app["folder"] / app["half"]).resolve()
@@ -180,6 +184,9 @@ def make(manifest, out, half=None):
     if app["program"] != app["folder"] and any(re.search(r"kit\.model\(|\.(glb|png|hdr)\b", f.read_text()) for f in half.glob("*.blood")):
         build(ws, app["entry"], SCRATCH / "asked")
         ship.models_of_level(app, SCRATCH / "asked")
+    # A page has no sound yet, and a visitor would wait for these. When it has one, this goes, and so does the line for it in `stage.sounds_of`.
+    silent = [p for p in app["packs"] if p["file"].endswith(".wav")]
+    app["packs"] = [p for p in app["packs"] if p not in silent]
     notices = ship.notices(app, used)
     build(ws, app["page"]["entry"], SCRATCH / "page.wasm", *WASM)
     new, final = Path(out) / ".making-page", Path(out) / "page"
@@ -198,6 +205,7 @@ def make(manifest, out, half=None):
     for w, data in {**raw, "all": None}.items():
         a, b = (len(data), len(gzip.compress(data, 9))) if data is not None else (sum(map(len, raw.values())), sum(len(gzip.compress(d, 9)) for d in raw.values()))
         print(f"  {a:>10,} bytes  {b:>10,} gzipped  {w}")
+    if silent: print(f"  left out, for a page has no sound yet: {len(silent)} sounds of {sum((app['folder'] / p['file']).stat().st_size for p in silent):,} bytes")
     print(f"  packages: {' '.join(used)}\n  held: files names sizes paths root elsewhere making credits policy asks; seconds={time.time() - began:.0f}")
     return 0
 

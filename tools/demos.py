@@ -9,6 +9,9 @@ marble          examples/marble, a small whole game with no person in it; its ta
 pump-house      examples/pump-house, a whole game; its models and sounds are made first, and its tape is played to the end in the browser
 street-corner   pkg/kit/tools/corner, put into a new game
 first-yard      what `duniya new` gives, as it is
+low-tide        a whole game whose code is not in this repository: the folder `lantern-lock` in the folder that DUNIYA_GAMES names
+home-by-dinner  the same, `dad-game`. Each has a tape of this version of the engine in `tapes`, which is played to the end in the browser. Without
+                DUNIYA_GAMES both are left as they are, and that is said. Their pictures at site/demos were chosen by hand: --pictures leaves them
 Wants bin/duniya, wasm-ld and a browser; for pictures also cwebp. No window, no sound. Exit: 0 made and tried, 1 one does not play, 2 not made."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -21,7 +24,11 @@ DEMOS = {
     "marble": ("Marble", None),
     "street-corner": ("The street corner", ROOT / "pkg/kit/tools/corner"),
     "first-yard": ("The first yard", None),
+    "low-tide": ("Low Tide at the Lantern Lock", None),
+    "home-by-dinner": ("Home by Dinner", None),
 }
+# Those from outside: the folder in DUNIYA_GAMES, the tape in it, and what a player sees until the mouse is held.
+OUTSIDE = {"low-tide": ("lantern-lock", "tapes/whole.tape", "Click to look around with the mouse. Escape lets it go again."), "home-by-dinner": ("dad-game", "tapes/whole-game.tape", "Click to begin. Escape lets the mouse go again.")}
 
 
 def run(*a, cwd=ROOT):
@@ -38,10 +45,12 @@ def manifest(name, base):
     if name == "pump-house":
         for make in ("props", "sounds"): run(sys.executable, "-B", ROOT / f"examples/pump-house/make/{make}.py")
         return ROOT / "examples/pump-house/app.json"
-    run(ROOT / "bin/duniya", "new", name, cwd=base)
     at = base / name
+    if name in OUTSIDE: shutil.copytree(Path(os.environ["DUNIYA_GAMES"]).expanduser() / OUTSIDE[name][0], at, ignore=shutil.ignore_patterns(".*", "out", "duniya"))
+    else: run(ROOT / "bin/duniya", "new", name, cwd=base)
     for f in level.glob("*.blood") if level else []: shutil.copy2(f, at / "game/src" / f.name)
     app = json.loads((at / "app.json").read_text())
+    if name in OUTSIDE: app["page"] = {"hint": OUTSIDE[name][2]}
     (at / "app.json").write_text(json.dumps({**app, "name": title, "identifier": f"com.belweave.duniya.{name}"}, indent=2))
     return at / "app.json"
 
@@ -50,21 +59,24 @@ def main(a):
     pictures = "--pictures" in a
     names = [n for n in a if n != "--pictures"] or list(DEMOS)
     if any(n not in DEMOS for n in names): print(__doc__); return 2
+    if "DUNIYA_GAMES" not in os.environ and (left := [n for n in names if n in OUTSIDE]):
+        print(f"left as they are, for DUNIYA_GAMES names no folder: {' '.join(left)}"); names = [n for n in names if n not in left]
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="duniya-demos-") as base:
         base = Path(base).resolve()
         for name in names:
             made = base / f"{name}-page"
-            print(next(l for l in run(sys.executable, "-B", ROOT / "pkg/page/tools/page.py", manifest(name, base), "--out", made).splitlines() if l.endswith(" all")).strip(), f"of {name}")
+            app = manifest(name, base)
+            print(next(l for l in run(sys.executable, "-B", ROOT / "pkg/page/tools/page.py", app, "--out", made).splitlines() if l.endswith(" all")).strip(), f"of {name}")
             png = base / f"{name}.png"
-            tape = ["--tape", ROOT / f"examples/{name}/tapes/whole-game.tape"] if name in ("pump-house", "marble") else []
+            tape = ["--tape", ROOT / f"examples/{name}/tapes/whole-game.tape"] if name in ("pump-house", "marble") else ["--tape", app.parent / OUTSIDE[name][1]] if name in OUTSIDE else []
             tried = run(sys.executable, "-B", ROOT / "pkg/page/tools/trying.py", made / "page", *(["--picture", png, *tape] if pictures or tape else []))
             print(tried.splitlines()[0])
             if tape:
                 print(tried.splitlines()[-1])
                 if "same_as_saved=true" not in tried: print(f"RED: {name} does not play its tape to the hash it was saved with"); return 1
             shutil.rmtree(OUT / name, ignore_errors=True); shutil.move(made / "page", OUT / name)
-            if pictures:
+            if pictures and name not in OUTSIDE:
                 SITE.mkdir(exist_ok=True)
                 for wide, end in ((1600, ""), (800, "-small")): run("cwebp", "-quiet", "-q", "84", "-resize", wide, 0, png, "-o", SITE / f"{name}{end}.webp")
     print(f"GREEN: {len(names)} in {OUT}"); return 0
