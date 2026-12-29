@@ -72,7 +72,10 @@ Sound is `Speakers.Page` there, below.
 
 **On an iPhone** (run on Apple's simulator only). `host.on_phone(count, words, game)` gives the program's first thread to UIKit, which calls `game` when there is a screen; in there the same `Window`, `run` and `run_frames`
 work. There is one window, as large as the screen; `Window.next` waits for the display once a frame, and for as long as the game is put away. `Frame.edges` says how many dots of each side the phone covers or keeps
-for itself: nothing on a Mac and on a page. The code is `src/phone.blood`; [`pkg/phone`](../phone/README.md) makes the app. No finger is read yet.
+for itself: nothing on a Mac and on a page. The code is `src/phone.blood`; [`pkg/phone`](../phone/README.md) makes the app.
+
+**Fingers** (`src/glass.blood`). `Input.fingers` has each with a number of its own, where it began, where it is in dots, its age, how hard it presses, and whether it was lifted or lost. They come from an iPhone's view, from a page and
+from a hands file. `Frame.mm` is a millimetre in dots where the device says it, `Frame.by_fingers` that there is nothing else to play with, and `Frame.motion` how it is held, turned and pushed, in the axes of the picture, only while `Frame.wants_motion`.
 
 ## Gamepad
 

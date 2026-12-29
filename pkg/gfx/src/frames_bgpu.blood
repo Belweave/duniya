@@ -108,6 +108,8 @@ struct Going {
     shorts: Vec<ShortKit> = []
     /// As many dots as the layer was told to reckon at most, for frames that say nothing of it; what follows the time; and whether somebody else tells what frames take.
     asked: u64 = 0
+    /// Bytes of things that went to the chip since the last frame was drawn.
+    stands_sent: u64 = 0
     steady: Steady = Steady {}
     pace: Option<Pace> = .None
     told: bool = false
@@ -123,6 +125,8 @@ struct Going {
     /// What each view beside the first has of its own (views.blood), which this frame draws and which screens are dark in it, how many frames there have been, and whether the last had what
     /// `sheets` keeps from one to the next.
     besides: Vec<Beside> = []
+    /// The lists of things were made anew since a frame of several views was made ready.
+    lists_anew: bool = false
     turns: Vec<Called> = []
     dark: Vec<(u32, u64)> = []
     frames: u64 = 0
@@ -487,7 +491,7 @@ fn Studio.put(s: Studio, buffer: bgpu.Buffer, bytes: [u8]) needs { bgpu.Gpu, std
 /// Puts what was packed into the chip's buffers.
 fn Studio.fill(s: Studio, w: Works, k: FramePack, o: Goods) needs { bgpu.Gpu, std.Log } {
     s.put(w.globals, k.globals)
-    s.put(o.things, k.things)
+    if !k.things.is_empty() { s.device.write_buffer(o.things, k.first_mover.to_u64() * THING_BYTES, k.things) }
     s.put(o.lists, k.lists)
     s.put(o.materials, k.materials)
     s.put(w.lamps, k.lamps)
@@ -780,6 +784,7 @@ fn Studio.prepare_all(s: Studio, mut g: Going, f: Frame, window: bool, film: boo
 /// Has all there that a frame needs, its pictures and its shaders, once it was found to be one that can be drawn. It may wait for the chip, so it comes before a window's texture is taken
 /// (`wait_for_room`).
 fn Studio.prepare(s: Studio, mut g: Going, f: Frame, window: bool, film: bool, at_once: bool) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    s.bring(mut g, f.brought, f.things.len())?
     g.pack.refuse(f, g.spans, g.images)?
     g.pack.given = s.given(g, f, window, film)
     // A view of several is told so once more every frame.
@@ -847,7 +852,6 @@ fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: Glass) -> Drew needs { 
     let number = if cut { 0 } else { g.pack.number.wrapping_add(f.uncounted) }
     let turn = (number % 2).to_u64()
     let jitter: [f32; 2] = if s.how.plain || !(f.enlarge is .OverTime) { [0.0, 0.0] } else { jitter_of(number) }
-    s.things_fit(mut g, f.things.len())?
     // Whether anything was kept to go by.
     let anew = cut || g.anew
     g.anew = false
@@ -904,7 +908,8 @@ fn Studio.sends(s: Studio, mut g: Going, move e: bgpu.CommandEncoder, drawn: u32
     }
     let particles: u32 = 0
     for n in g.pack.pool_counts { particles += n }
-    Drew { packs: g.pack.packs, particles, words: words.items.to_u32(), metalfx: metalfx is .Some(_), pipelines: s.pipelines() }
+    let sent = std.mem.replace(mut g.stands_sent, 0) + g.pack.things.len()
+    Drew { packs: g.pack.packs, sent, particles, words: words.items.to_u32(), metalfx: metalfx is .Some(_), pipelines: s.pipelines() }
 }
 
 /// Shows a frame in the window: `.None` if the window could not take one, else what was read back of it, which is nothing
@@ -912,7 +917,8 @@ fn Studio.sends(s: Studio, mut g: Going, move e: bgpu.CommandEncoder, drawn: u32
 fn Studio.present(s: Studio, mut g: Going, f: Frame, size: Size, read: bool) -> Option<Vec<u8>> needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
     let .Some(surface) = s.surface else { fail GpuError { why: "this Frames was opened off screen: it has no window to present to" } }
     let (.Some(format), .Some(words)) = (s.works.window_format, s.works.brush.window) else { fail GpuError { why: "this Frames has no pipeline for the window" } }
-    if size.dots() == 0 { return .None }
+    // Also what nobody sees brings along what later frames name.
+    if size.dots() == 0 { s.bring(mut g, f.brought, f.things.len())?; return .None }
     if g.sheets is .None || g.pack.sizes.output != size { s.lay_out(mut g, Sizes { reckoned: g.asked, ..g.pack.sizes }.shown_at(size))? }
     let configured = match surface.get_configuration() { .Some(now) => now.width == size.width && now.height == size.height, .None => false }
     if !configured || (read && !g.readable) {
@@ -969,20 +975,26 @@ fn Studio.read_marks(s: Studio, drawn: u32, metalfx: bool) -> Times needs { bgpu
 }
 fn long(bytes: [u8], at: u64) -> u64 { word(bytes, at).to_u64() | word(bytes, at + 4).to_u64() << 32 }
 
-fn Studio.add_solid(s: Studio, mut g: Going, solid: Solid) -> SolidId needs { bgpu.Gpu, std.Log } fails { GpuError } {
-    let (span, o) = (span_of(solid, g.spans, g.pack.sizes)?, g.stock()?)
-    s.device.write_buffer(o.points, span.first_point.to_u64() * SOLID_POINT_BYTES, solid.point_bytes())
+fn Studio.write_solid(s: Studio, o: Goods, at: SolidSpan, solid: Solid) needs { bgpu.Gpu, std.Log } {
+    s.device.write_buffer(o.points, at.first_point.to_u64() * SOLID_POINT_BYTES, solid.point_bytes())
     let corners: Vec<u8> = Vec.with_capacity(solid.corners.len() * 4)
     for c in solid.corners { corners.push_u32_le(c) }
-    s.device.write_buffer(o.corners, span.first_corner.to_u64() * 4, corners)
+    s.device.write_buffer(o.corners, at.first_corner.to_u64() * 4, corners)
+}
+fn Studio.add_solid(s: Studio, mut g: Going, solid: Solid) -> SolidId needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let (span, o) = (span_of(solid, g.spans, g.pack.coarser, g.pack.sizes)?, g.stock()?)
+    g.spans.push(span)
+    let first = g.pack.coarser.len()
+    g.pack.lay_coarser(solid, g.spans)
+    s.write_solid(o, span, solid)
+    for i in 0..solid.coarser.len() { s.write_solid(o, g.pack.coarser[first + i], solid.coarser[i].solid) }
     if !solid.joints.is_empty() { s.device.write_buffer(o.skins, (span.skin - 1).to_u64() * SKIN_BYTES, solid.skin_bytes()) }
     wrong(s.device, "putting a mesh on the chip")?
-    g.spans.push(span)
     SolidId { index: (g.spans.len() - 1).to_u32() }
 }
 
 fn Studio.add_bent(s: Studio, mut g: Going, of: SolidId) -> SolidId fails { GpuError } {
-    let span = bent_span(of, g.spans, g.pack.sizes)?
+    let span = bent_span(of, g.spans, g.pack.coarser, g.pack.sizes)?
     g.spans.push(span)
     SolidId { index: (g.spans.len() - 1).to_u32() }
 }
@@ -1068,6 +1080,7 @@ pub layer Frames.Bgpu(room: Sizes, how: How): Frames needs { bgpu.Gpu, std.Log, 
     fn add_solid(s: Solid) -> SolidId fails { GpuError } { std.sync.Shared.with_mutex<Going, SolidId>(kept, { (mut g: Going) -> SolidId => open.add_solid(mut g, s)? }) }
     fn add_image(i: Image) -> ImageId fails { GpuError } { std.sync.Shared.with_mutex<Going, ImageId>(kept, { (mut g: Going) -> ImageId => open.add_image(mut g, i)? }) }
     fn add_sky(d: Dome) -> SkyId fails { GpuError } { std.sync.Shared.with_mutex<Going, SkyId>(kept, { (mut g: Going) -> SkyId => open.add_sky(mut g, d)? }) }
+    fn bring(stands: Vec<Stand>) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.bring(mut g, stands, 0)? }) }
     fn shaders(all: Vec<Shader>) -> Vec<str> { std.sync.Shared.with_mutex<Going, Vec<str>>(kept, { (mut g: Going) -> Vec<str> => open.take_shaders(mut g, all) }) }
     fn add_bent(of: SolidId) -> SolidId fails { GpuError } { std.sync.Shared.with_mutex<Going, SolidId>(kept, { (mut g: Going) -> SolidId => open.add_bent(mut g, of)? }) }
     fn make_room(room: Sizes) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.make_room(mut g, room)? }) }

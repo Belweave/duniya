@@ -9,6 +9,9 @@
 ///     30  pad2.left=0,1 pad2.south   # a second pad beside it, and a third as `pad3`; one is there in the lines that name it
 ///     20  key=W key=Space         # keys that are held, by the names a game has for them
 ///     5   mouse=0.5,0.25 click    # where the pointer is, from the left and from the top, and its left button; `rightclick`, `middleclick`, `wheel=1`
+///     40  finger=0.2,0.7 finger2=0.8,0.7>0.8,0.4   # fingers on the glass, up to `finger10`: one that stays where it is, and one that slides there while the line lasts
+///     5   finger=lost             # taken away by a call, and not lifted
+///     60  tilt=15,0 shake=2.5     # how a device is held, its right side 15 degrees down and its upper side none; and pushed to the right at 2.5 times its weight
 ///     90  type=Mia key=Enter      # letters that are typed, one after the other from the first look on, `_` for a blank
 namespace host
 
@@ -23,7 +26,12 @@ pub struct Held {
     pub at: Option<Stick> = .None
     pub wheel: f32 = 0.0
     pub types: str = ""
+    pub fingers: Vec<Slides> = []
+    pub tilt: Option<(f32, f32)> = .None
+    pub shake: f32 = 0.0
 }
+/// A finger in one part: where it is at its first look and at its last, by shares of the picture, or taken away.
+@derive(Copy, Eq, Show) pub struct Slides { pub id: u32, pub from: Stick = Stick {}, pub to: Stick = Stick {}, pub lost: bool = false }
 pub struct PadScript { priv parts: Vec<Held> = [] }
 
 /// Why a script cannot be read: which line, counted from 1, and what is wrong with it.
@@ -76,11 +84,40 @@ pub fn PadScript.play(s: PadScript, look: u64, mut f: Frame) {
         let (is, was) = (now.clicks & b.bit() != 0, f.input.buttons & b.bit() != 0)
         if is != was { f.input.take(.Button { button: b, down: is }) }
     }
+    // Hands that are fingers anywhere in the list hold a phone from the first look on.
+    f.by_fingers = false
+    for p in s.parts { if !p.fingers.is_empty() { f.by_fingers = true } }
+    f.play_fingers(now, since)
+    // A device that is tilted or shaken anywhere in the list says all the time how it is held.
+    f.motion = Motion {}
+    for p in s.parts { if p.tilt is .Some(_) || p.shake != 0.0 { let (right, away) = now.tilt ?? (0.0, 0.0); f.motion = Motion { is: .There, weight: weight_of(right, away) } } }
+    if since == 0 && now.shake != 0.0 { f.input.shake([now.shake, 0.0, 0.0]) }
     if since == 0 && now.looks > 0 {
         if now.wheel != 0.0 { f.input.take(.Scrolled(now.wheel)) }
         for c in now.types.chars() { f.input.take(.Typed(if c == 95 { 32 } else { c })) }
         // What ends the word is pressed after it.
         if !now.types.is_empty() { for k in now.keys { if k is .Enter { f.input.take(.Typed(13)) } } }
+    }
+}
+
+fn Frame.play_fingers(mut f: Frame, now: Held, since: u64) {
+    let (w, h) = (f.size.width.to_f32(), f.size.height.to_f32())
+    for was in f.input.fingers.clone() {
+        if was.ended { continue }
+        let still = false
+        for s in now.fingers { if s.id == was.id && !s.lost { still = true } }
+        if still { continue }
+        let lost = false
+        for s in now.fingers { if s.id == was.id { lost = true } }
+        f.input.take(.Finger { id: was.id, does: if lost { .Lost } else { .Ends }, x: was.x, y: was.y, hard: 0.0 })
+    }
+    for s in now.fingers {
+        if s.lost { continue }
+        let t = if now.looks > 1 { since.to_f32() / (now.looks - 1).to_f32() } else { 1.0 }
+        let (x, y) = (std.f32.lerp(s.from.x, s.to.x, t) * w, std.f32.lerp(s.from.y, s.to.y, t) * h)
+        let there = false
+        for was in f.input.fingers { if was.id == s.id && !was.ended { there = true } }
+        f.input.take(.Finger { id: s.id, does: if there { .Moves } else { .Begins }, x, y, hard: 0.0 })
     }
 }
 
@@ -102,6 +139,11 @@ fn amount(text: str, line: u64) -> f32 fails { BadScript } {
     x.to_f32()
 }
 
+fn degrees(text: str, line: u64) -> f32 fails { BadScript } {
+    let x = try { std.num.parse_f64(text)? } catch { _ => fail BadScript { line, why: "$text is not a number" } }
+    if !(x >= -90.0 && x <= 90.0) { fail BadScript { line, why: "$text is not from -90 to 90" } }
+    x.to_f32()
+}
 fn stick_of(text: str, line: u64) -> Stick fails { BadScript } {
     let xy = try { std.text.split_once(text, ",")? } catch { _ => fail BadScript { line, why: "a stick is X,Y and not $text" } }
     Stick { x: amount(xy.before, line)?, y: amount(xy.after, line)? }
@@ -138,6 +180,20 @@ fn put_word(mut h: Held, word: str, line: u64) fails { BadScript } {
         h.at = .Some(at)
     } else if word.starts_with("wheel=") {
         h.wheel = (try { std.num.parse_f64(word[6..word.len()])? } catch { _ => fail BadScript { line, why: "$word: how many lines the wheel goes" } }).to_f32()
+    } else if word.starts_with("finger") {
+        let kv = try { std.text.split_once(word, "=")? } catch { _ => fail BadScript { line, why: "`$word`: a finger is `finger=X,Y`, or `finger2=X,Y>X,Y`" } }
+        let id: u32 = if kv.before == "finger" { 1 } else { (try { std.num.parse_u64(kv.before[6..kv.before.len()])? } catch { _ => 0 }).to_u32() }
+        if id < 1 || id > 10 { fail BadScript { line, why: "`$word`: the fingers are `finger` and `finger2` to `finger10`" } }
+        if kv.after == "lost" { h.fingers.push(Slides { id, lost: true }); return }
+        let (a, b) = match (try std.text.split_once(kv.after, ">")) { .Ok(x) => (x.before.clone(), x.after.clone()), .Err(_) => (kv.after.clone(), kv.after.clone()) }
+        let (from, to) = (stick_of(a, line)?, stick_of(b, line)?)
+        if from.x < 0.0 || from.y < 0.0 || to.x < 0.0 || to.y < 0.0 { fail BadScript { line, why: "a finger is from 0 to 1 from the left, and from the top" } }
+        h.fingers.push(Slides { id, from, to })
+    } else if word.starts_with("tilt=") {
+        let of = try { std.text.split_once(word[5..word.len()], ",")? } catch { _ => fail BadScript { line, why: "`$word`: a tilt is two angles, how far its right side is down and how far its upper side" } }
+        h.tilt = .Some((degrees(of.before, line)?, degrees(of.after, line)?))
+    } else if word.starts_with("shake=") {
+        h.shake = degrees(word[6..word.len()], line)?
     } else if word.starts_with("type=") {
         h.types = word[5..word.len()].clone()
     } else { put_pad(mut h.pad, word, line)? }

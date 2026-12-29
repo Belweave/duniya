@@ -430,9 +430,12 @@ tape: `film --pane map` films one of them from a tape that knows nothing of it.
 
 ## When it is too much
 
-`look` says `TOO MUCH`, with what to do: more than six cones that want shadows in one view, too many triangles, too much rain. A level holds 800 pieces (what the game
+`look` says `TOO MUCH`, with what to do: more than six cones that want shadows in one view, too many triangles, too much rain. A level holds 5,000 pieces, 60 of them loose or sent (what the game
 shows by `kit.shows` is none of them and has no limit), 64 lamps, 24 effects and 32 pictures (a pattern counts two, a sign or a window one); more is refused by name. `fine: lighter(1)` in `LIGHT`, up to 3, is
 for a slower machine, and `ms` in `kit.Fine` has the dots follow the time.
+
+**What is far has fewer triangles, by itself**, and nobody sees it: a coarser mesh stands for a thing where it is off by less than a dot. Say `.coarse(3.0)` behind a piece or a form of which hundreds stand about, and it may be off by three;
+`.coarse(0.0)` and it never is. `coarse` in `kit.Fine` is multiplied with all of them: `fine: kit.Fine { coarse: 0.0 }` for a picture of few dots, where each one counts.
 
 `film` says what a frame takes: `./duniya film out/look.mp4 --ticks 120` and read `cost`. A frame at 60 a second has 13.5 ms; the corner takes 9.7 on an
 Apple M3. Other work on the machine makes it more.

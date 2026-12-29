@@ -129,10 +129,12 @@ pub fn Run.shown_place(r: Run, i: u64, t: f32) -> gfx.Place {
 // ---- the forms on a stage -------------------------------------------------------------------
 
 /// A piece of a form that was made in code: its mesh, its material, and how it lies from the place it is shown at.
-@derive(Copy) struct Bit { solid: u32, material: u32, at: gfx.V3, turn: gfx.Quat, casts: bool }
+@derive(Copy) struct Bit { solid: u32, material: u32, at: gfx.V3, turn: gfx.Quat, casts: bool, coarse: f32 }
 struct Cast { bits: Vec<Bit> = [], molds: Vec<u64> = [] }
 /// What was in the picture before: which ones, and where each piece of each was.
-struct Pictured { keys: Vec<Key> = [], from: Vec<u32> = [], places: Vec<gfx.Place> = [], stamp: u64 = 0, tick: u64 = 0 }
+struct Pictured { keys: Vec<Key> = [], from: Vec<u32> = [], places: Vec<gfx.Place> = []
+    /// Of each piece its number among what stands, and for how many pictures it has rested.
+    stands: Vec<u32> = [], rested: Vec<u8> = [], stamp: u64 = 0, tick: u64 = 0 }
 
 /// Dresses the forms of a room, each as a piece of the level is. Those of files come with the shelf (`casts_from`).
 fn Stage.dress_forms(mut s: Stage, r: Room, mut made: Made) {
@@ -144,7 +146,7 @@ fn Stage.dress_forms(mut s: Stage, r: Room, mut made: Made) {
         let m = s.materials[material.to_u64()]
         // It has a material of its own, for one shown thing may glow less than the next.
         if m.clear == 0.0 && std.f32.max(m.glow.r, std.f32.max(m.glow.g, m.glow.b)) > 0.0 { m.dims = true; material = s.material(m) }
-        for k in 0..r.form_names.len() { if r.form_names[k] == p.name { s.casts[k].bits.push(Bit { solid, material, at: k3(p.at), turn: gq(kit.turn_of(p.turn)), casts: m.clear == 0.0 }) } }
+        for k in 0..r.form_names.len() { if r.form_names[k] == p.name { s.casts[k].bits.push(Bit { solid, material, at: k3(p.at), turn: gq(kit.turn_of(p.turn)), casts: m.clear == 0.0, coarse: p.coarse }) } }
     }
     for i in 0..r.molded.len() { for k in 0..r.form_names.len() { if r.form_names[k] == r.molded[i].name { s.casts[k].molds.push(i) } } }
 }
@@ -162,7 +164,7 @@ fn size_along(size: gfx.V3, turn: gfx.Quat) -> gfx.V3 {
 fn Stage.show_forth(mut s: Stage, mut out: Vec<gfx.Thing>, r: Run, eye: gfx.V3, t: f32, cut: bool) {
     let f: view Forth = r.forth
     let last = std.mem.replace(mut s.pictured, Pictured {})
-    if f.now.is_empty() { return }
+    if f.now.is_empty() { for h in last.stands { if h != MOVES { s.standing.take(h) } }; return }
     let same = last.stamp == f.stamp
     let link: Vec<u32> = []
     if !cut && !same { matched(last.keys, f.keys, mut link) { _i => () } }
@@ -187,20 +189,35 @@ fn Stage.show_forth(mut s: Stage, mut out: Vec<gfx.Thing>, r: Run, eye: gfx.V3, 
         for b in c.bits {
             let place = gfx.Place { position: at.position.add(at.rotation.turn(gfx.v3(b.at.x * at.scale.x, b.at.y * at.scale.y, b.at.z * at.scale.z))), rotation: b.turn.then(at.rotation), scale: size_along(at.scale, b.turn) }
             let k = from.to_u64() + now.places.len() - begin
-            out.push(gfx.Thing { solid: gfx.SolidId { index: b.solid }, material: b.material, now: place, before: if from != NONE_BEFORE && k < last.places.len() { last.places[k] } else { place }, casts: b.casts, tint: c_of(tint), lit })
-            now.places.push(place)
+            s.show_piece(mut out, mut last, mut now, if from != NONE_BEFORE && k < last.places.len() { .Some(k) } else { .None }, gfx.Thing { solid: gfx.SolidId { index: b.solid }, material: b.material, now: place, before: place, coarse: b.coarse, casts: b.casts, tint: c_of(tint), lit })
         }
         for m in c.molds {
             let shifts = r.shown_parts(i, m, t)
             r.room.shelf.mold_places(m, s.molded[m], at, shifts, mut places)
             for j in 0..places.len() {
                 let (p, k) = (s.molded[m][j], from.to_u64() + now.places.len() - begin)
-                out.push(gfx.Thing { solid: p.solid, material: p.material, now: places[j], before: if from != NONE_BEFORE && k < last.places.len() { last.places[k] } else { places[j] }, casts: s.materials[p.material.to_u64()].clear == 0.0, tint: c_of(tint), lit })
-                now.places.push(places[j])
+                s.show_piece(mut out, mut last, mut now, if from != NONE_BEFORE && k < last.places.len() { .Some(k) } else { .None }, gfx.Thing { solid: p.solid, material: p.material, now: places[j], before: places[j], coarse: r.room.molded[m].coarse, casts: s.materials[p.material.to_u64()].clear == 0.0, tint: c_of(tint), lit })
             }
         }
     }
+    for h in last.stands { if h != MOVES { s.standing.take(h) } }
     s.pictured = move now
+}
+/// A piece of a shown thing: `was` is its place in the picture before. One that has rested stands; a new one is told anew first, for most that come go on at once.
+fn Stage.show_piece(mut s: Stage, mut out: Vec<gfx.Thing>, mut last: Pictured, mut now: Pictured, was: Option<u64>, t: gfx.Thing) {
+    // Behind the numbers that `show` gives.
+    let thing = gfx.Thing { before: match was { .Some(k) => last.places[k], .None => t.now }, number: 1 << 24 | now.places.len().to_u32(), ..t }
+    let rested: u8 = match was { .Some(k) if thing.before == t.now => std.num.min(last.rested[k] + 1, RESTS_AFTER), _ => 0 }
+    let stands: u32 = match was { .Some(k) => std.mem.replace(mut last.stands[k], MOVES), .None => MOVES }
+    if rested >= RESTS_AFTER && thing.solid.index.to_u64() < s.solids.len() {
+        if stands == MOVES { stands = s.standing.put(thing) } else { s.standing.set(stands, thing) }
+    } else {
+        if stands != MOVES { s.standing.take(stands); stands = MOVES }
+        out.push(thing)
+    }
+    now.places.push(t.now)
+    now.rested.push(rested)
+    now.stands.push(stands)
 }
 /// How the parts of a shown model are moved at a moment, in the order of the file's tree; empty when none is.
 fn Run.shown_parts(r: Run, i: u64, mold: u64, t: f32) -> Vec<props.Shift> {

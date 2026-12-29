@@ -197,4 +197,4 @@ Built as `pkg/page` (D-164), with the grey room as its first user; its rules, it
 - **An error of the chip comes late**, some frames after what was wrong, and not to who asked. The page counts them, and the program looks at the count each frame.
 - **bgpu 0.1.3 lets go of no frame that was shown** on a page, so each left a small object behind; `page.js` lets go of it when the next one comes.
 - **Our own upscale** is what a page, and later Linux, has for MetalFX: one pass, history over time. [`gfx`](../../pkg/gfx/README.md) has its numbers.
-- **Not here**: sound, touch, phones, saving. A page was never seen by a person in a window: all of this was run with none.
+- **Not here**: saving, and a phone that somebody held. A page was never seen by a person in a window: all of this was run with none.

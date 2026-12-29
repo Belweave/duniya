@@ -20,7 +20,14 @@ wrong with the port is ours.
 | `graded` | the grade of the same file | Contrast about a middle grey, a vignette and a tint for dark and for bright parts are its idea; the curves are ours |
 | the weights in `fs_first` | `first_at`, the same file | A look weighs less the brighter it is, so that one bright dot does not flash |
 
-The methods themselves are older: horizons (Jimenez and others, 2016), a shadow whose width follows the distance to what
+`src/fewer.blood` is `engine/fewer/fewer.blood` as it is at commit `f7b737521dd5558f94588f183bf20d7a9a57db25`: how a mesh loses
+triangles, and how it is measured what that changes. Here it has our vectors, one file and no outside door. Left out is what only
+whole-number meshes need and the way to a fixed number of triangles. `src/coarser.blood` beside it is ours, with these ideas of
+`engine/gfx/levels.blood`: an outline counts twice, a shadow map asks for the surface alone, and what shines keeps more. Ours are made
+when a mesh is, not while the game runs; points that a sine's last bit keeps apart are one; and a map asks for a quarter of its dot,
+theirs for a whole one: a shadow near the eye was too thin with that.
+
+The methods themselves are older: horizons (Jimenez and others, 2016), a mesh's triangles by quadrics (Garland and Heckbert, 1997), a shadow whose width follows the distance to what
 throws it (Fernando, 2005), points spread over a disc (Vogel, 1979).
 
 **Tests.** Bones holds of these parts only that each piece of shader text joins where it is asked for (`prelude_tests.blood`);

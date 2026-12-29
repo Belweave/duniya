@@ -25,9 +25,13 @@ In a game of your own also `--turn` and `--tilt` for the camera, `--to NAME` or 
 ./duniya step 30 --seat 1 --push "steer=-1,gas=1"
 ./duniya step 1 --point gate --click
 ./duniya step 8 --letters "Mia\n"
+./duniya step 40 --touch "road>0.3,0.6 go" --screen 2532x1170
+./duniya step 5 --tap menu --lean 20,0
 ```
 
 `--press` goes down once, `--hold` for all of the ticks, `--push` puts an axis from -1 to 1 or a stick (`go=0,1`). `--point` takes a place on the picture (`0.5,0.4`) or a thing that is seen, and `--letters` a letter a tick, both only while the game asks for them.
+
+`--touch` lays fingers on areas of the game's screen or things by their names, or on X,Y, all for these ticks; `A>B` slides there. One that begins where the last step left it goes on, every other is lifted. `--tap` lifts them again at once. `--lean RIGHT,AWAY` holds the phone so many degrees askew and `--shake 2` knocks on it, both only while the game wants to know. `look --fingers --screen 1170x2532` draws the areas and the fingers and says in `advice` what is too small for one.
 
 The stick is the game's own: `forward` is up on it, and where that leads is said by the game's `feel.blood`. `--to` knows a camera that nothing turns.
 

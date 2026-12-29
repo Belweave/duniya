@@ -40,7 +40,14 @@ TIME = "the time a press came goes with the next event and no other, and a settl
 SCRIPT = "a script has keys, a pointer, letters and a second pad, and each reaches the frame as a window would tell it, once"
 
 # (what the fault is, file, text to find, text to put, what must catch it, words the assert that fired must hold)
+AXES = "a device's axes become those of the picture, whichever way it was turned"
+OF_PAGE = "what a page says of its device is taken as it is meant"
+HELD_FROM = "hands that are fingers anywhere in a list hold a phone from the first look on, and a shake alone is one of a device that says how it is held"
+
 PLANTS = [
+    ("fingers: a device lying on its side is held upright", "glass.blood", "{ 1 => [0.0 - v[1], v[0], v[2]],", "{ 1 => v,", AXES, "[1] == -1.0"),
+    ("fingers: a page's left edge is its lower one", "glass.blood", "left: dots_of(x[1]), bottom: dots_of(x[2])", "left: dots_of(x[2]), bottom: dots_of(x[1])", OF_PAGE, "f.edges == "),
+    ("fingers: made-up ones hold a phone only while they are down", "script.blood", "    for p in s.parts { if !p.fingers.is_empty() { f.by_fingers = true } }\n", "    if !now.fingers.is_empty() { f.by_fingers = true }\n", HELD_FROM, "f.by_fingers && "),
     ("the time of one press is given to the next as well", "input.blood",
      "let ago = std.mem.take(mut i.ago)", "let ago = i.ago", TIME, "i.key_ages == "),
     ("letters stay after they were used", "input.blood", "    i.typed.clear()\n", "", TIME, "i.typed.is_empty()"),
@@ -133,11 +140,11 @@ PLANTS = [
     ("the loop settles the input itself: a frame that takes no tick loses the changes", "run.blood",
      "    l.frame.number += 1\n", "    l.frame.number += 1\n    l.frame.input.settle()\n",
      STAYS, "assert pressed && look == 3.0"),
-    ("the deferred path is given a window with no dots", "run.blood",
-     "l.count(size.dots() != 0 && gfx.Frames.present(f, size)? is .Presented)", "l.count(gfx.Frames.present(f, size)? is .Presented || true)",
+    ("a picture that a window with no dots cannot show is counted", "run.blood",
+     ".Show(f) => l.count(gfx.Frames.present(f, size)? is .Presented)", ".Show(f) => l.count(gfx.Frames.present(f, size)? is .Presented || true)",
      SAME_LOOP, "assert l.frames == 3 && l.skipped == 2"),
     ("a frame of the deferred path asked to be kept is not", "run.blood",
-     "if size.dots() != 0 { gfx.Frames.present_and_read(f, size)? } else { .None }", "if size.dots() != 0 && gfx.Frames.present(f, size)? is .Skipped { gfx.Frames.present_and_read(f, size)? } else { .None }",
+     "l.keep(size, gfx.Frames.present_and_read(f, size)?)", "l.keep(size, if gfx.Frames.present(f, size)? is .Skipped { gfx.Frames.present_and_read(f, size)? } else { .None })",
      SAME_LOOP, "assert kept == [0u64, 0, 1600 * 1000 * 4, 0, 0]"),
     ("Command-Q reaches the game as Q", "bgpu_window/appkit.blood",
      "        s.set(s.get(app, c\"mainMenu\"), c\"performKeyEquivalent:\", event)\n        return\n", "        s.set(s.get(app, c\"mainMenu\"), c\"performKeyEquivalent:\", event)\n",

@@ -105,7 +105,14 @@ QUIET = "a level is silent until it asks: nothing that goes groans, no lamp hums
 F, R = K + "footing.blood", S + "roam.blood"
 NONE = "hands that are none are refused with the action, the input and what there is"
 LIES = "an action lies behind those of its kind before it, and a line of a tape gives the same places"
+TAPPED = "a short touch in one place is a tap, a long one rests once, and neither is one that the phone took away"
+FLICKED = "a finger that is lifted while it goes is a flick with a way and a speed, and one that stopped first is none"
+PAIRED = "two fingers turn, pull and move what is between them, the same whatever the shape of the glass"
+
 PLANTS = [
+    ("fingers: a call that comes is a tap", K + "touch.blood", "if x.ended && !x.lost && x.ticks.to_f32()", "if x.ended && x.ticks.to_f32()", "pkg/kit", TAPPED),
+    ("fingers: one that stood still first is flicked", K + "touch.blood", "    x.was_right = V3 { x: x.right, y: x.was_right.x, z: x.was_right.y }\n", "    x.was_right = V3 { x: std.f32.max(x.right, x.was_right.x), y: x.was_right.x, z: x.was_right.y }\n", "pkg/kit", FLICKED),
+    ("fingers: two are measured by shares of the picture", K + "touch.blood", "let (dx, dy) = ((b.x - a.x) * f.wide, (b.y - a.y) * f.high)", "let (dx, dy) = ((b.x - a.x) * f.high, (b.y - a.y) * f.high)", "pkg/kit", PAIRED),
     ("two actions on one key are taken", K + "hands.blood", "            for other in h.ways[w].by[b].words() { if overlap(other, word) {", "            for other in h.ways[w].by[b].words() { if false {", "pkg/kit", NONE),
     ("an action that no key does is taken", K + "hands.blood", "        if !done { return .Some(\"nothing does", "        if false { return .Some(\"nothing does", "pkg/kit", NONE),
     ("an action lies where it stands in the list, whatever is before it", K + "hands.blood", "pub fn acts_of(text: str) -> Vec<Action> {\n", "pub fn acts_of(text: str) -> Vec<Action> {\n    if text.len() > 0 { return [] }\n", "pkg/kit", LIES),
@@ -258,8 +265,8 @@ PLANTS = [
 # These need the program: what must be in the trial's words is that it did not hold.
 TRIAL = [
     ("a tape is played on other models", D + "scene.blood", "s.shown[0].room.shelf.mark(first)", "first", "tape-run tapes/models.tape --session letter"),
-    ("a changed level is swapped in as if it were the same", D + "scene.blood", "if said.mark() != s.mark {", "if false {", "another level begins the place anew, and says so"),
-    ("a changed lamp is not taken", D + "scene.blood", "    s.shown[0].room.light = stage.light_of(said.light)\n", "", "the picture is another one"),
+    ("a changed level is swapped in as if it were the same", D + "scene.blood", "if said.mark() != s.mark { return restarted(", "if false { return restarted(", "another level begins the place anew, and says so"),
+    ("a changed lamp is not taken", D + "scene.blood", "    draws_by(mut s, place, id)\n", "", "the picture is another one"),
     ("a look says nothing of the player", D + "light.blood", "if id == stage.WALKER { mine += 1;", "if false { mine += 1;", "the player is on it"),
 ]
 

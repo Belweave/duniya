@@ -56,6 +56,7 @@ The page itself puts nothing over your game.
 ./duniya look                       # the words are on it, as the player sees them
 ./duniya look --screen 1170x2532    # a phone held upright; --screen 1280x800, or any other
 ./duniya look --pad                 # with a pad in the hand
+./duniya look --fingers             # with fingers: `f.fingers`, and the areas they are taken in (TOUCH.md)
 ./duniya look --menu 0              # with the game stopped and the first entry chosen
 ```
 

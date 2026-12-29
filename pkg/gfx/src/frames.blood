@@ -12,6 +12,8 @@ pub struct Drew {
     pub packs: Packs
     /// Particles handed to the chip.
     pub particles: u32 = 0
+    /// Bytes of things that were sent for this frame: of those that move, and of groups that stand and are new (stand.blood).
+    pub sent: u64 = 0
     /// Boxes and letters drawn over the picture: `Frames.write`.
     pub words: u32 = 0
     /// Whether the picture was enlarged by MetalFX. If not, `Frames.enlarged_by` says why.
@@ -61,6 +63,8 @@ pub service Frames {
     fn add_sky(d: Dome) -> SkyId fails { GpuError };
     /// The shaders of the game's own (own_shaders.blood), in the place of those that were there: compiled here, so at the start of a place or when their text changed. A
     /// `ShaderId` is a place in this list. Answers what is wrong with any, with its line; what names one of those is drawn as if it did not.
+    /// Hands over groups of things that stand (stand.blood), after the meshes they are of: all of a place's at once, so that its first frame has none to bring. A frame that brings its own does the same.
+    fn bring(stands: Vec<Stand>) fails { GpuError };
     fn shaders(all: Vec<Shader>) -> Vec<str>;
     /// A figure's own copy of a mesh with bones, which `Frame.bends` bends. Each figure that stands otherwise than another wants one.
     fn add_bent(of: SolidId) -> SolidId fails { GpuError };
@@ -107,14 +111,12 @@ pub service Frames {
 pub struct OfView { pub size: Size, pub bytes: Vec<u8> }
 
 /// Where a mesh would lie after those that are there, and the ball that holds it.
-fn span_of(s: Solid, spans: [SolidSpan], sizes: Sizes) -> SolidSpan fails { GpuError } {
+fn span_of(s: Solid, spans: [SolidSpan], coarser: [SolidSpan], sizes: Sizes) -> SolidSpan fails { GpuError } {
     if s.fault() is .Some(why) { fail GpuError { why } }
-    let (points, corners): (u64, u64) = (0, 0)
-    for one in spans { corners = std.num.max(corners, (one.first_corner + one.corners).to_u64()) }
-    points = points_taken(spans)
+    let ((points, corners), (more_points, more_corners)) = (taken(spans, coarser), s.takes())
     if spans.len() >= sizes.solids.to_u64() { fail GpuError { why: "there is room for ${sizes.solids} meshes and all of it is taken" } }
-    if points + s.points.len() > sizes.points.to_u64() { fail GpuError { why: "${points + s.points.len()} points is over the budget of ${sizes.points}" } }
-    if corners + s.corners.len() > sizes.corners.to_u64() { fail GpuError { why: "${corners + s.corners.len()} corners is over the budget of ${sizes.corners}" } }
+    if points + more_points > sizes.points.to_u64() { fail GpuError { why: "${points + more_points} points is over the budget of ${sizes.points}" } }
+    if corners + more_corners > sizes.corners.to_u64() { fail GpuError { why: "${corners + more_corners} corners is over the budget of ${sizes.corners}" } }
     let (skins, bones) = (skins_taken(spans), s.bones_named())
     if skins + s.joints.len() > sizes.skinned.to_u64() { fail GpuError { why: "${skins + s.joints.len()} points with bones is over the budget of ${sizes.skinned}" } }
     let (lo, hi) = (s.points[0], s.points[0])
@@ -165,8 +167,9 @@ pub layer Frames.TestBox(room: Sizes): Frames {
     fn sizes() -> Sizes { std.sync.Shared.with_mutex<Boxed, Sizes>(kept, { (mut k: Boxed) -> Sizes => k.pack.sizes }) }
     fn add_solid(s: Solid) -> SolidId fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, SolidId>(kept, { (mut k: Boxed) -> SolidId =>
-            let span = span_of(s, k.spans, k.pack.sizes)?
+            let span = span_of(s, k.spans, k.pack.coarser, k.pack.sizes)?
             k.spans.push(span)
+            k.pack.lay_coarser(s, k.spans)
             SolidId { index: (k.spans.len() - 1).to_u32() }
         })
     }
@@ -184,10 +187,11 @@ pub layer Frames.TestBox(room: Sizes): Frames {
             SkyId { index: (k.pack.skies.len() - 1).to_u32() }
         })
     }
+    fn bring(stands: Vec<Stand>) fails { GpuError } { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.brings(stands)? }) }
     fn shaders(all: Vec<Shader>) -> Vec<str> { std.sync.Shared.with_mutex<Boxed, Vec<str>>(kept, { (mut k: Boxed) -> Vec<str> => k.pack.shaders = [s.kind is .Surface for s in all]; [] }) }
     fn add_bent(of: SolidId) -> SolidId fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, SolidId>(kept, { (mut k: Boxed) -> SolidId =>
-            let span = bent_span(of, k.spans, k.pack.sizes)?
+            let span = bent_span(of, k.spans, k.pack.coarser, k.pack.sizes)?
             k.spans.push(span)
             SolidId { index: (k.spans.len() - 1).to_u32() }
         })
@@ -211,8 +215,10 @@ pub layer Frames.TestBox(room: Sizes): Frames {
         std.sync.Shared.with_mutex<Boxed, Drew>(kept, { (mut k: Boxed) -> Drew =>
             let words = k.words.spend(k.pack.sizes.output)?
             k.reckons(f.reckon.most)
+            k.brings(f.brought)?
             k.pack.pack(f, k.spans, k.images, [0.0, 0.0])?
-            Drew { packs: k.pack.packs, words: words.items.to_u32() }
+            let sent = std.mem.replace(mut k.sent, 0) + k.pack.things.len()
+            Drew { packs: k.pack.packs, sent, words: words.items.to_u32() }
         })
     }
     fn present(f: Frame, size: Size) -> Shown fails { GpuError } {
@@ -234,6 +240,8 @@ pub layer Frames.TestBox(room: Sizes): Frames {
     fn film(first: Frame, then: Frame, settle: u32, _uncounted: u32, _of: FilmLight) fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () =>
             let _ = k.words.spend(k.pack.sizes.output)?
+            k.brings(first.brought)?
+            k.brings(then.brought)?
             for i in 0..settle { k.pack.pack(if i == 0 { first } else { then }, k.spans, k.images, [0.0, 0.0])? }
             k.films += 1
         })
@@ -265,12 +273,19 @@ fn FramePack.next_sky(k: FramePack, d: Dome) fails { GpuError } {
     if k.skies.len() >= k.sizes.skies.to_u64() { fail GpuError { why: "there is room for ${k.sizes.skies} skies and all of it is taken" } }
 }
 
-struct Boxed { pack: FramePack, spans: Vec<SolidSpan> = [], images: Images = Images {}, words: Written = Written {}, films: u64 = 0, asked: u64 = 0, steady: Steady = Steady {} }
+struct Boxed { pack: FramePack, spans: Vec<SolidSpan> = [], images: Images = Images {}, words: Written = Written {}, films: u64 = 0, sent: u64 = 0, asked: u64 = 0, steady: Steady = Steady {} }
 fn Boxed.shared(sizes: Sizes) -> std.sync.Shared<std.sync.Mutex<Boxed>> { std.sync.Shared.new_mutex<Boxed>(Boxed { pack: FramePack { sizes }, asked: sizes.reckoned }) }
+/// Takes up what stands, as the real one does; there is no chip to send it to.
+fn Boxed.brings(mut k: Boxed, stands: Vec<Stand>) fails { GpuError } {
+    k.pack.stands.takes(stands, k.spans)?
+    k.sent += k.pack.stands.fresh.len()
+    k.pack.stands.fresh.clear()
+    k.pack.stands.fresh_at.clear()
+}
 fn Boxed.reckons(mut k: Boxed, dots: u64) { let most = if dots == 0 { k.asked } else { dots }; if most != k.pack.sizes.reckoned { k.pack.sizes = Sizes { reckoned: most, ..k.pack.sizes }.shown_at(k.pack.sizes.output) } }
 /// What `present` does but for the drawing: the sizes follow the window, and the frame is packed.
 fn Boxed.show(mut k: Boxed, f: Frame, size: Size) -> bool fails { GpuError } {
-    if size.dots() == 0 { return false }
+    if size.dots() == 0 { k.brings(f.brought)?; return false }
     if k.pack.sizes.output != size {
         let to = k.pack.sizes.shown_at(size)
         if to.fault() is .Some(why) { fail GpuError { why } }
@@ -280,6 +295,7 @@ fn Boxed.show(mut k: Boxed, f: Frame, size: Size) -> bool fails { GpuError } {
     if f.reckon.follows() { k.steady.asked(f.reckon) }
     k.reckons(if f.reckon.follows() { k.steady.dots() } else { f.reckon.most })
     let _ = k.words.spend(size)?
+    k.brings(f.brought)?
     k.pack.pack(f, k.spans, k.images, [0.0, 0.0])?
     true
 }

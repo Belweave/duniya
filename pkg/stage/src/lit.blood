@@ -48,9 +48,21 @@ pub struct Stage {
     priv own: u64 = 0
     /// The room on the chip that only what was brought wants.
     priv more: gfx.Sizes = gfx.Sizes {}
+    /// What stands still, which the chip has; and of every thing of the list its number there, and for how many pictures it has rested (`Stage.show`).
+    priv standing: gfx.Standing = gfx.Standing.new()
+    priv stands: Vec<u32> = []
+    priv rested: Vec<u8> = []
     /// Where each thing was in the picture before, if it was in it. Every thing has the same place in this list from picture to picture.
     priv was: Vec<Option<gfx.Place>> = []
     priv next: u64 = 0
+    /// Which props and which things of the shelf are looked at for a picture: those that stirred, those that do not rest yet, and those that hang on a lamp or move by themselves. All others are
+    /// where they were. `stirs` is `Run.stirs` as the last picture had it; `mirrors`: the props that mirror.
+    priv props: Vec<u32> = []
+    priv things: Vec<u32> = []
+    priv stirs: u64 = 0xFFFF_FFFF_FFFF
+    priv mirrors: Vec<u32> = []
+    /// Where the pieces of each thing of the shelf begin among all of them, and behind the last where they end.
+    priv begins_at: Vec<u64> = []
     priv camera: Option<gfx.Camera> = .None
     /// What shows what a camera sees, and where each pane's camera was in the picture before (`panes.blood`).
     priv screens: Vec<Showing> = []
@@ -112,7 +124,7 @@ fn Room.pieces(r: Room) -> Vec<kit.Piece> { let out: Vec<kit.Piece> = []; for p 
 /// The sizes a stage of its own asks for: as many meshes and pictures as it has, and all else as `stage_sizes`.
 pub fn Stage.sizes(s: Stage) -> gfx.Sizes {
     let (points, corners): (u64, u64) = (0, 0)
-    for x in s.solids { points += x.points.len(); corners += x.corners.len() }
+    for x in s.solids { let (p, c) = x.takes(); points += p; corners += c }
     let least = stage_sizes()
     let large: u64 = 0
     for i in s.images { if i.large { large += 1 } }
@@ -185,6 +197,7 @@ pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
         let of = s.material(gfx.Material { base: p.colour, rough: p.skin.rough, picture: if p.skin.squares { squares } else { plain }, detail: lie, bump: 0.22, repeats: 0.5 })
         s.drawn.push((solid, of))
     }
+    s.mirrors = r.room.mirroring()
     s.dress_forms(r.room, mut made)
     // A metre of wire: every lamp's is this one, made as long as it is.
     s.wire = s.solid(scenery.rod(gfx.v3(0.0, -0.5, 0.0), gfx.v3(0.0, 0.5, 0.0), 0.005, 6))
@@ -220,6 +233,9 @@ pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
     let store = props.Store { solids: std.mem.take(mut s.solids), images: std.mem.take(mut s.images), materials: std.mem.take(mut s.materials) }
     let (brought, molded) = r.room.shelf.stock_all(mut store)
     s.brought = move brought
+    let pieces: u64 = 0
+    s.begins_at.push(0)
+    for b in s.brought { pieces += b.len(); s.begins_at.push(pieces) }
     s.molded = move molded
     s.solids = store.solids
     s.images = store.images
@@ -230,11 +246,14 @@ pub fn Stage.with(r: Run, move images: Vec<gfx.Image>) -> Stage {
     s.find_screens(r.room, made)
     s.shade_rest(r.room.light.everything, made.means)
     s.own_skins()
+    for x in mut s.solids { x.coarsen() }
     s.likely = s.likely_in(r)
     move s
 }
 
-fn place_of(s: Still, body: phys.Body) -> u64 {
+fn place_of(s: Still, body: phys.Body, near: u64 = 0) -> u64 {
+    // Bodies lie in the order in which the room made them: most are where they are looked for.
+    if near < s.bodies.len() && s.bodies[near].body == body { return near }
     for k in 0..s.bodies.len() { if s.bodies[k].body == body { return k } }
     0
 }
@@ -244,7 +263,16 @@ pub fn Stage.put(s: Stage) needs { gfx.Frames } fails { gfx.GpuError } {
     gfx.Frames.make_room(s.sizes())?
     props.put_on_chip(s.solids, s.images, s.bent)?
     for d in s.skies { let _ = gfx.Frames.add_sky(d)? }
+    gfx.Frames.bring(s.standing.all())?
     let _ = s.shade()
+}
+
+/// All that a frame of this stage shows, what stands and what moves, in the order of the stage's list: for whoever looks at a frame and draws none. Only of the last frame that was made.
+pub fn Stage.told(s: Stage, f: gfx.Frame) -> Vec<gfx.Thing> {
+    let all = s.standing.things()
+    for t in f.things { all.push(t) }
+    all.sort_by { a, b => a.number.cmp(b.number) }
+    all
 }
 
 /// The stage under another light of the same level. What things are made of stays on the chip, but for a light that wants another store of shadow maps, and `anew`: for other pictures, or
@@ -260,16 +288,56 @@ fn Stage.relit(mut s: Stage, r: Run, anew: bool) -> Vec<str> needs { gfx.Frames 
 pub fn Stage.forget(mut s: Stage) { s.camera = .None }
 
 /// Puts one thing into the picture, and remembers where it is for the next.
-fn Stage.show(mut s: Stage, mut out: Vec<gfx.Thing>, solid: u32, material: u32, now: gfx.Place, casts: bool) {
-    if s.next == s.was.len() { s.was.push(.None) }
-    out.push(gfx.Thing { solid: gfx.SolidId { index: solid }, material, now, before: s.was[s.next] ?? now, casts })
-    s.was[s.next] = .Some(now)
+fn Stage.show(mut s: Stage, mut out: Vec<gfx.Thing>, solid: u32, material: u32, now: gfx.Place, casts: bool, coarse: f32 = 1.0) {
+    let i = s.next
+    if i == s.was.len() { s.was.push(.None) }
+    while s.stands.len() < s.was.len() { s.stands.push(MOVES); s.rested.push(0) }
+    let thing = gfx.Thing { solid: gfx.SolidId { index: solid }, material, now, before: s.was[i] ?? now, casts, number: i.to_u32() + 1, coarse }
+    let new = s.was[i] is .None
+    if new { s.rested[i] = RESTS_AFTER } else if thing.before == now { if s.rested[i] < RESTS_AFTER { s.rested[i] += 1 } } else { s.rested[i] = 0 }
+    s.was[i] = .Some(now)
+    // A figure's own mesh is bent anew for each picture, also where it stands.
+    if s.rested[i] >= RESTS_AFTER && solid.to_u64() < s.solids.len() {
+        if s.stands[i] == MOVES { s.stands[i] = s.standing.put(thing) } else { s.standing.set(s.stands[i], thing) }
+    } else {
+        s.begins(i)
+        out.push(thing)
+    }
     s.next += 1
 }
+/// Whether the chip has this one, where it is.
+fn Stage.rests(s: Stage, i: u64) -> bool { s.rested[i] >= RESTS_AFTER && s.stands[i] != MOVES }
+/// Which of the props and of the things of the shelf this picture has to look at. After a cut, after more than one tick, and where bodies came or went, that is all of them.
+fn Stage.looks_at(mut s: Stage, r: Run, cut: bool) {
+    let new = r.stirs.wrapping_sub(s.stirs)
+    s.stirs = r.stirs
+    if new == 0 && !cut { return }
+    if new != 1 || cut {
+        s.props = [i.to_u32() for i in 0..r.room.props.len()]
+        s.things = [i.to_u32() for i in 0..r.room.shelf.things.len()]
+        return
+    }
+    for k in r.stirred {
+        let body = r.now.bodies[k.to_u64()].body
+        if k.to_u64() < r.room.props.len() && r.room.props[k.to_u64()].body == body { s.props.push(k) } else { for i in 0..r.room.props.len() { if r.room.props[i].body == body { s.props.push(i.to_u32()) } } }
+        for i in 0..r.room.shelf.things.len() { if r.room.shelf.things[i].body == body { s.things.push(i.to_u32()) } }
+    }
+    // In the order of the level: of two in one place the one that was there first is seen.
+    ordered(mut s.props)
+    ordered(mut s.things)
+}
+fn ordered(mut list: Vec<u32>) { list.sort_unstable(); list.dedup() }
+/// One that stood does no more, from this picture on.
+fn Stage.begins(mut s: Stage, i: u64) { if i < s.stands.len() && s.stands[i] != MOVES { s.standing.take(s.stands[i]); s.stands[i] = MOVES } }
+const MOVES: u32 = 0xFFFF_FFFF
+/// What has moved is told anew in each picture until it has rested for so many: what only stops for a moment does not go to and fro.
+const RESTS_AFTER: u8 = 8
+
 /// Leaves out a thing that has a place in the list: when it comes back it comes from nowhere.
 fn Stage.leave(mut s: Stage) {
     if s.next == s.was.len() { s.was.push(.None) }
     s.was[s.next] = .None
+    s.begins(s.next)
     s.next += 1
 }
 
@@ -295,8 +363,12 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
     s.next = 0
     let out: Vec<gfx.Thing> = Vec.with_capacity(s.was.len())
     let swing = [r.ride(i, t, seconds) for i in 0..s.lamps.len()]
-    for i in 0..r.room.props.len() {
-        let k = place_of(r.now, r.room.props[i].body)
+    s.looks_at(r, cut)
+    let props = std.mem.take(mut s.props)
+    for one in props {
+        let i = one.to_u64()
+        s.next = i
+        let k = place_of(r.now, r.room.props[i].body, i)
         let now = r.now.bodies[k]
         let was = if k < r.before.bodies.len() && r.before.bodies[k].body == now.body { r.before.bodies[k] } else { now }
         if !r.room.props[i].seen { s.leave(); continue }
@@ -304,8 +376,10 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
         // What a lamp is in throws no shadow of it, and swings with it.
         let lamp = s.lamp_in(of)
         let place = gfx.Place { position: g3(part_way(was.position, now.position, t)), rotation: turn_between(was.rotation, now.rotation, t) }
-        s.show(mut out, solid, of, match lamp { .Some(l) => swings(place, swing[l]), .None => place }, lamp is .None && s.materials[of.to_u64()].clear == 0.0)
+        s.show(mut out, solid, of, match lamp { .Some(l) => swings(place, swing[l]), .None => place }, lamp is .None && s.materials[of.to_u64()].clear == 0.0, if r.room.props[i].piece is .Some(p) { p.coarse } else { 1.0 })
+        if lamp is .Some(_) || !s.rests(i) { s.props.push(one) }
     }
+    s.next = r.room.props.len()
     let shifts = r.parts_at(t)
     s.show_brought(mut out, r, t, shifts, swing)
     s.show_forth(mut out, r, eye, t, cut)
@@ -367,10 +441,11 @@ pub fn Stage.frame(mut s: Stage, r: Run, seen: camera.Seen, look: camera.Look, t
     }
     f.focus = r.focus(camera, t)
     f.shut = r.room.light.shut.clone()
-    f.mirrors = r.mirrors(camera.lens(gfx.Size { width: 1280, height: 800 }), t)
+    f.mirrors = r.mirrors(camera.lens(gfx.Size { width: 1280, height: 800 }), t, s.mirrors)
     r.airs(mut f, mood, t, me.position.y - 0.87)
     r.room.light.made(mut f)
     if f.star is .Some(s) { f.star = .Some(mapped(s, r.room.light.sun_maps)) }
+    s.standing.into(mut f)
     if r.split.is_empty() { if !s.screens.is_empty() || !s.eyes.is_empty() { s.dark_screens(mut f) } } else { s.split(mut f, r, t, all_new) }
     f
 }

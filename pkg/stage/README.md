@@ -14,6 +14,7 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `room.blood` | `Room`: the world, its boxes with their skins and what a foot on them sounds like, the bodies a game may name, the light, how it rings |
 | `run.blood` | `Run`: a room being played. A record a tick in, the hash of every tick, and a camera's look out. No window, no clock, no file |
 | `hands.blood`, `seats.blood` | From pads, keys and a mouse to one record a seat a tick, in the words of the game's own `HANDS`: `Bound` has each at its place, `Seats` knows who took which way and which pad left its seat; `as_named` and `renamed` read a tape that was made with other hands, `heard` one of the time before games named their actions; its bytes stay |
+| `touches.blood`, `tips.blood` | Fingers between the host and the seats: whose each is, what each area of the game's screen says of them, which are told one by one; and made-up ones for `step --touch`, with what `look` advises of a thing too small or under the notch |
 | `own_hands.blood` | The hands in the engine's own rooms, which no game speaks for |
 | `hand.blood` | THE loop, a picture at a time, with the pause menu |
 | `bench.blood` | The same loop while the game is being made: edits of its sources are taken as they come; in a window or with none |
@@ -43,6 +44,7 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `bears.blood` | What a place asks of a frame beside what one bears, in words: `look`'s `TOO MUCH` |
 | `shut_in.blood` | A lantern that what stands round it keeps dark: worked out from the picture's own meshes, for `look`'s `cut_short` |
 | `steps.blood` | How everybody stood a second ago and the seconds before, for a host that goes back in time: in the step they were in, and not at the beginning of one |
+| `many.blood` | A town of as many pieces as are asked for, and what it costs to make, to tick, to tell and to draw: `blood build pieces.main --release -o out/pieces`, `out/pieces 800 5000` |
 | `gait.blood` | The clips of the figure that needs no file: it stands, walks, goes back and runs |
 | `screen.blood` | What a game's `Screen` stands on in this very picture: where each mark's place and thing are, how large, and the player's figure; and the engine's rooms, which build a `Screen` themselves |
 | `speech.blood` | From a `Screen` to `text`'s canvas: measured, laid out in rows and columns, kept inside the safe picture and off the player's figure, held at the rim, with threads and tails. A picture whose words are those of the one before asks for no memory: 1.6 µs for 71 pieces, and 2.9 µs when a number changes (Apple M3 at work beside others, Blood 0.0.25, `--release`) |

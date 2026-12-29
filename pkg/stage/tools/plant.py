@@ -52,6 +52,9 @@ BEHIND = "a mark over the head of somebody behind is at the foot, and goes along
 QUIET = "a picture whose words are those of the one before asks for no memory"
 MENU = "a game's menu: to go on makes no mark, a choice of the game's is a button in the next tick's record, and leaving ends the loop"
 
+RESTS = "what rests is among what stands from the first picture on, leaves in the picture in which it moves, and is back when it has rested for a while"
+THOUSANDS = "a level of three thousand pieces costs a picture no more looks than one of seven, and a jump of the ticks is seen by all of it"
+COARSE = "what is round has coarser meshes for where it is small, and a game says of each thing how coarse, or never"
 SEATS_LOOK = "each has the camera of its seat, turned by the hands of that seat, and one with an eye of its own is where it is told"
 SLIDES = "a part slides between two ticks with its camera, a new one is simply there, and one that is gone takes nothing with it"
 TOLD = "a frame is told each with its part and what it goes without, knows it again in the next picture, and has none without a list"
@@ -82,7 +85,34 @@ L_STORE = "a light that wants another store of maps has it at once, in a window 
 L_WITH = "what is with a lantern throws no shadow of it, and one that is shut in by what is not is told, with what shuts it in"
 L_MOVES = "a lantern that swings and one that is carried throw shadows from where they are"
 
+TOP = "the area on top has the finger, a finger stays with the area it came down in, and a tap is short and in one place"
+KEYS_OF = "a finger that goes on over the keys of a piano presses each, also those it crossed between two pictures; one that lets go does not"
+AWAY = "a finger that is taken away is gone at once, and one that is lifted is up for a tick first"
+NEVER = "a game that never asks how the device is held gets nothing of it, and one that asks has it as axes and a knock as a button"
+CLOSED = "what was down when the menu closed is nobody's until it is lifted"
+A_PHONE = "a phone is played with fingers before anything was touched, and again when its pad is gone; the glass of a laptop is once it was touched"
+MADE_UP = "fingers with no glass: one goes on from where a step left it, one that a step does not name is lifted, a tap is up again"
+ROOM = "a look says what is too small, what runs into another and what lies under the notch, and not what is meant"
+SPREAD = "with several fingers in an area it is held while any is there, each presses it again, and the first of them says how far"
+
 PLANTS = [
+    ("what stirred in a tick is not said", "run.blood", "        r.stirred.push(i.to_u32())\n", "", THOUSANDS, "is told at"),
+    ("a picture after three ticks looks only at what stirred in the last", "lit.blood", "if new != 1 || cut {", "if new > 9 || cut {", THOUSANDS, "is told at"),
+    ("every piece is looked at for every picture", "lit.blood", "if lamp is .Some(_) || !s.rests(i) { s.props.push(one) }", "s.props.push(one)", RESTS, "props"),
+    ("what moves stays among what stands", "lit.blood", "if s.rested[i] < RESTS_AFTER { s.rested[i] += 1 } } else { s.rested[i] = 0 }", "if s.rested[i] < RESTS_AFTER { s.rested[i] += 1 } }", RESTS, "among what stands"),
+    ("a level asks for no room for its coarser meshes", "lit.blood", "for x in mut s.solids { x.coarsen() }", "", COARSE, ""),
+    ("what a game says of a piece's coarseness is not heard", "lit.blood", "{ p.coarse } else { 1.0 })\n        if lamp", "{ 1.0 } else { 1.0 })\n        if lamp", COARSE, "all[5].coarse == 0.0"),
+    ("fingers: the area beneath has the finger", "touches.blood", "let i = all.len() - 1 - k; if", "let i = k; if", TOP, ""),
+    ("fingers: a long touch is a tap", "touches.blood", "<= l.tap_within && k.far", "<= 100.0 * l.tap_within && k.far", TOP, ""),
+    ("fingers: a key that is crossed between two pictures is silent", "touches.blood", "const AREA_STEP: f32 = 2.0", "const AREA_STEP: f32 = 2000.0", KEYS_OF, ""),
+    ("fingers: one that the phone took away was lifted", "touches.blood", "    k.lost = lost\n", "    k.lost = false\n", AWAY, ""),
+    ("fingers: how it is held is told to who never asked", "hand.blood", "let tells = frame.wants_motion && m.is", "let tells = m.is", NEVER, ""),
+    ("fingers: what closed the menu goes on in the game", "touches.blood", "{ for k in mut t.tracks { k.whose = .Nobody; k.roams = false } }", "{ let _ = t.tracks.len() }", CLOSED, ""),
+    ("fingers: a phone begins with a keyboard", "hand.blood", "if frame.by_fingers { kit.InHand.Fingers } else { kit.InHand.Keys }", "if false && frame.by_fingers { kit.InHand.Fingers } else { kit.InHand.Keys }", A_PHONE, "is right"),
+    ("fingers: the last of them says how far", "touches.blood", "        if t.areas[i].held { continue }\n", "", SPREAD, ""),
+    ("fingers: every step has new ones", "tips.blood", "if same is .None && !f.ended", "if false && same is .None && !f.ended", MADE_UP, "is right"),
+    ("fingers: two areas that run into each other are no matter", "tips.blood", "else if part > 0.1 && !within", "else if part > 9.0 && !within", ROOM, "it says"),
+    ("fingers: what is meant is told off all the same", "tips.blood", "        if a.meant { continue }\n", "", ROOM, "it says"),
     ("panes: every seat looks where the first does", "panes.blood", "if p.seat is .Some(s) { r.look_of(s) } else { look }", "look", SEATS_LOOK, "panes_tests.blood"),
     ("panes: all are behind the first walker", "panes.blood", "        it.whose = whose\n", "        it.whose = 0\n", SEATS_LOOK, "the second is seen from"),
     ("panes: a part leaps from tick to tick", "panes.blood", "{ r.panes_before[k] } else { p }", "{ p } else { p }", SLIDES, "r.split[0].at =="),
@@ -173,7 +203,7 @@ PLANTS = [
     ("a lamp with no map is told by its number", "bears.blood", "let i = id.to_u64() - 1", "let i = id.to_u64() + 1000", L_NAMES, "what is said is"),
     ("another store of maps waits for the next beginning", "lit.blood", "    if anew || had != (s.maps, s.map_dots) { s.put()? }\n", "    if anew { s.put()? }\n", L_STORE, "are asked for"),
     ("the meshes of a form that is new after a swap stay off the chip", "lit.blood", "    if anew || had != (s.maps, s.map_dots) { s.put()? }\n", "    if had != (s.maps, s.map_dots) { s.put()? }\n", FORMS_CAST, ""),
-    ("what a game shows throws no shadow", "forth.blood", "casts: m.clear == 0.0 }) }", "casts: false }) }", FORMS_CAST, "it moved a hand's breadth"),
+    ("what a game shows throws no shadow", "forth.blood", "casts: m.clear == 0.0, coarse: p.coarse }) }", "casts: false, coarse: p.coarse }) }", FORMS_CAST, "it moved a hand's breadth"),
     ("the parts of a model slide in after a rewind", "steps.blood", "    r.parts.before = r.parts.now.clone()\n", "", FROM_NOWHERE, "on their way from another time"),
     ("what a game shows slides in from the tick before, though that was in another time", "steps.blood", "    r.forth.comes_from_nowhere()\n", "", FROM_NOWHERE, "on their way from another time"),
     ("a lamp comes on or goes out after a rewind", "steps.blood", "    r.dims_before = r.dims.clone()\n", "", FROM_NOWHERE, "on their way from another time"),

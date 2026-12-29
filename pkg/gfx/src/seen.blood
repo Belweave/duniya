@@ -1,0 +1,191 @@
+/// What a view sees of a frame's things, sorted by how it is drawn and by mesh: one draw for each mesh. A view is the camera, the one behind a mirror, a lamp's map or the far light's. What
+/// stands is asked by groups first: a group that is all in the view needs no question for each of its things, and one that is all outside none either.
+namespace gfx
+
+/// How a thing is drawn, by its material: by one of the game's own shaders, 0 to 7, whole, with holes, or clear.
+const WHOLE: u8 = 8
+const CUT: u8 = 9
+const CLEAR: u8 = 10
+const KINDS: u64 = 11
+/// Not in this view at all.
+const LEFT_OUT: u8 = 255
+
+/// What is drawn of a view: into which list each kind goes; whether only what throws a shadow; from where it is seen, and how many dots of its picture a metre is that is one metre off, for which mesh
+/// is fine enough (0: always the finest). `even`: its dots are as wide everywhere. `bit`: which of the frame's views it is
+/// (`Thing.hidden_in`), and none for a map.
+@derive(Copy) struct Asked { into: [u8; 11], casting: bool = false, eye: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }, dots: f32 = 0.0, even: bool = false, bit: u32 = 0 }
+/// In how many dots a mesh may not be off is reckoned: none where no coarser one is to be drawn.
+fn Frame.asks(f: Frame, dots: f32) -> f32 { if f.coarse > 0.0 { dots / f.coarse } else { 0.0 } }
+/// How far off the nearest part of a ball is.
+@inline fn far_from(eye: V3, b: Ball) -> f32 { std.f32.max(b.at.sub(eye).length() - b.r, 0.05) }
+const AS_SEEN: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, WHOLE, CUT, CLEAR]
+const BEHIND_GLASS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, WHOLE, CUT, LEFT_OUT]
+/// For a shadow every shader is alike.
+const AS_CAST: [u8; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, LEFT_OUT]
+
+/// So many of one mesh from one place in `things` on.
+@derive(Copy) struct Range { key: u32, slot: u32, count: u32 }
+
+/// More of one mesh than this in one view are drawn as their groups come: nobody sees which of thousands was put there first.
+const IN_ORDER: u32 = 4096
+
+/// What sorting needs, kept so that no frame asks for memory. `counts` is all 0 between two views.
+struct Sorting { ranges: Vec<Range> = [], counts: Vec<u32> = [], used: Vec<u32> = [], movers: Vec<Mover> = [], kinds: Vec<u8> = [], shines: Vec<u8> = [], slots: Vec<(u32, u32)> = [] }
+
+/// What the views ask of a thing that is told anew: every view asks all of them, so it lies close together. `may`: how many metres of its mesh a coarser one in its stead may be off for each metre that it is
+/// away and each dot that is one metre there; 0 where none may stand for it.
+@derive(Copy) struct Mover { ball: Ball, solid: u32, number: u32, hidden_in: u32, may: f32, kind: u8, shine: u8, casts: bool }
+/// How each material is drawn, and what is asked of each thing that is not among what stands.
+fn FramePack.prepare_sorting(mut k: FramePack, f: Frame, spans: [SolidSpan]) {
+    k.sorting.kinds.clear()
+    k.sorting.shines.clear()
+    for m in f.materials {
+        k.sorting.kinds.push(if m.clear > 0.0 { CLEAR } else if m.cut > 0.0 { CUT } else if m.shader is .Some(s) && s.index < 8 && s.index.to_u64() < k.shaders.len() && k.shaders[s.index.to_u64()] { s.index.to_u8() } else { WHOLE })
+        k.sorting.shines.push(shine_kind(m))
+    }
+    k.sorting.movers.clear()
+    for t in f.things {
+        let (span, m): (view SolidSpan, u64) = (spans[t.solid.index.to_u64()], t.material.to_u64())
+        let (at, r) = ball_of(t.now, span)
+        k.sorting.movers.push(Mover { ball: Ball { at, r }, solid: t.solid.index, number: t.number, hidden_in: t.hidden_in, may: if span.coarser > 0 && t.coarse > 0.0 && r > 0.0 { t.coarse * span.radius / r } else { 0.0 }, kind: k.sorting.kinds[m], shine: k.sorting.shines[m], casts: t.casts })
+    }
+}
+
+/// Sorts out what a view sees. `side` says of a ball that it is outside (-1), all inside (1), or neither (0). Answers with the runs of each list that `asked.into` names.
+fn FramePack.sort_out(mut k: FramePack, f: Frame, spans: [SolidSpan], asked: Asked, side: (V3, f32) -> i32) -> [Runs; 11] {
+    let s = std.mem.replace(mut k.sorting, Sorting {})
+    let many = spans.len.to_u32()
+    // How many metres a dot is, one metre away. 0: no coarser mesh.
+    let dot = if asked.dots > 0.0 { 1.0 / asked.dots } else { 0.0 }
+    s.ranges.clear()
+    for i in k.stands.here {
+        let g: view Group = k.stands.groups[i.to_u64()]
+        let how = side(g.centre, g.radius)
+        if how < 0 { continue }
+        let base = i * STAND_TOGETHER.to_u32()
+        for r in g.stretches {
+            let to = asked.into[s.kinds[r.material.to_u64()].to_u64()]
+            if to == LEFT_OUT || r.hidden_in & asked.bit != 0 { continue }
+            let shine = if asked.casting && s.kinds[r.material.to_u64()] <= WHOLE { 0u8 } else { s.shines[r.material.to_u64()] }
+            let (coarse, solid) = (dot > 0.0 && shine != NO_KIND && r.coarse > 0.0 && r.least > 0.0 && spans[r.solid.to_u64()].coarser > 0, r.solid)
+            if coarse {
+                // The same mesh for the nearest that it could have and the furthest is that of all.
+                let far = if asked.even { 1.0f32 } else { g.centre.sub(asked.eye).length() }
+                let (near, last) = if asked.even { (far, far) } else { (std.f32.max(far - g.radius, 0.05), far + g.radius) }
+                solid = fine_enough(spans, r.solid, r.coarse * dot * near / r.most, shine, asked.casting)
+                coarse = fine_enough(spans, r.solid, r.coarse * dot * last / r.least, shine, asked.casting) != solid
+            }
+            if how > 0 && !coarse && (!asked.casting || (g.casts >> r.from) & (if r.count == 64 { std.u64.MAX } else { (1u64 << r.count) - 1 }) == (if r.count == 64 { std.u64.MAX } else { (1u64 << r.count) - 1 })) {
+                s.ranges.push(Range { key: to.to_u32() * many + solid, slot: base + r.from, count: r.count })
+                continue
+            }
+            for j in r.from..r.from + r.count {
+                if asked.casting && (g.casts >> j) & 1 == 0 { continue }
+                let b = g.balls[j.to_u64()]
+                if how == 0 && side(b.at, b.r) < 0 { continue }
+                let its = if coarse { fine_enough(spans, r.solid, r.coarse * dot * (if asked.even { 1.0 } else { far_from(asked.eye, b) }) * spans[r.solid.to_u64()].radius / b.r, shine, asked.casting) } else { solid }
+                let (key, slot, n) = (to.to_u32() * many + its, base + j, s.ranges.len())
+                if n > 0 && s.ranges[n - 1].key == key && s.ranges[n - 1].slot + s.ranges[n - 1].count == slot { s.ranges[n - 1].count += 1 } else { s.ranges.push(Range { key, slot, count: 1 }) }
+            }
+        }
+    }
+    let base = k.first_mover
+    for i in 0..s.movers.len() {
+        let t: view Mover = s.movers[i]
+        let to = asked.into[t.kind.to_u64()]
+        if to == LEFT_OUT || (asked.casting && !t.casts) || t.hidden_in & asked.bit != 0 { continue }
+        if side(t.ball.at, t.ball.r) < 0 { continue }
+        let solid = t.solid
+        if t.may > 0.0 && dot > 0.0 {
+            let shine = if asked.casting && t.kind <= WHOLE { 0u8 } else { t.shine }
+            if shine != NO_KIND { solid = fine_enough(spans, solid, t.may * dot * (if asked.even { 1.0 } else { far_from(asked.eye, t.ball) }), shine, asked.casting) }
+        }
+        s.ranges.push(Range { key: to.to_u32() * many + solid, slot: base + i.to_u32(), count: 1 })
+    }
+    // Count, find each one's place, and put it there: those of one mesh stay in the order in which they came.
+    let room = many.to_u64() * KINDS
+    while s.counts.len() < room { s.counts.push(0) }
+    s.used.clear()
+    for r in s.ranges { if s.counts[r.key.to_u64()] == 0 { s.used.push(r.key) }; s.counts[r.key.to_u64()] += r.count }
+    s.used.sort_unstable()
+    let out: [Runs; 11] = [Runs {}; 11]
+    let at = (k.lists.len() / 4).to_u32()
+    for u in s.used {
+        let (list, solid, count) = ((u / many).to_u64(), u % many, s.counts[u.to_u64()])
+        if out[list].to == 0 { out[list] = Runs { from: k.runs.len(), to: k.runs.len() } }
+        k.runs.push(DrawRun { solid, first: at, count })
+        out[list].to = k.runs.len()
+        s.counts[u.to_u64()] = at
+        at += count
+    }
+    k.lists.resize_u8(at.to_u64() * 4, 0)
+    let lists = std.mem.take(mut k.lists)
+    for r in s.ranges {
+        let to = s.counts[r.key.to_u64()].to_u64() * 4
+        for j in 0..r.count { std.bytes.store_u32_le_slice(mut lists[..], to + j.to_u64() * 4, r.slot + j) }
+        s.counts[r.key.to_u64()] += r.count
+    }
+    // Groups come by where they stand. Where two things of one mesh are equally near a dot the one that was there first is to be seen, as if all were told one after another.
+    for list in out { for r in list.from..list.to {
+        let run = k.runs[r]
+        if run.count < 2 || run.count > IN_ORDER { continue }
+        // Groups come before what is told anew: where none is in it, it is as it was told.
+        if word(lists, run.first.to_u64() * 4) >= base { continue }
+        s.slots.clear()
+        let (ordered, last): (bool, u32) = (true, 0)
+        for j in run.first..run.first + run.count {
+            let slot = word(lists, j.to_u64() * 4)
+            let n = if slot >= base { s.movers[(slot - base).to_u64()].number } else { k.stands.numbers[slot.to_u64()] }
+            if n < last { ordered = false }
+            last = n
+            s.slots.push((n, slot))
+        }
+        if ordered { continue }
+        s.slots.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        for j in 0..s.slots.len() { std.bytes.store_u32_le_slice(mut lists[..], (run.first.to_u64() + j) * 4, s.slots[j].1) }
+    } }
+    k.lists = move lists
+    for u in s.used { s.counts[u.to_u64()] = 0 }
+    k.sorting = move s
+    out
+}
+
+/// One number for everything that a map shows: another when anything in it is. Nothing is listed for it, so a map that rests costs a question for each group and each thing that moves.
+fn FramePack.shown_in(k: FramePack, f: Frame, spans: [SolidSpan], begin: u64, side: (V3, f32) -> i32) -> u64 {
+    let shows = mixed(begin, f.coarse.to_bits())
+    for i in k.stands.here {
+        let g: view Group = k.stands.groups[i.to_u64()]
+        if g.casts == 0 || side(g.centre, g.radius) < 0 { continue }
+        shows = mixed(mixed(shows, (g.id & 0xFFFF_FFFF).to_u32()), (g.id >> 32).to_u32())
+    }
+    for i in 0..f.things.len() {
+        let m: view Mover = k.sorting.movers[i]
+        if !m.casts || m.kind == CLEAR || side(m.ball.at, m.ball.r) < 0 { continue }
+        let t: view Thing = f.things[i]
+        shows = mixed(shape_of(t.now, t.solid.index, shows), t.coarse.to_bits())
+        // A figure that stands otherwise throws another shadow.
+        if spans[t.solid.index.to_u64()].from > 0 { shows = mixed(shows, spans[t.solid.index.to_u64()].stamp) }
+    }
+    if shows == 0 { 1 } else { shows }
+}
+
+/// Where a ball is in a picture: `Lens.sees`, and whether no part of it is outside.
+fn Lens.side_of(l: Lens, centre: V3, radius: f32) -> i32 {
+    let d = centre.sub(l.eye)
+    let ahead = d.dot(l.ahead)
+    if ahead < l.near - radius { return -1 }
+    let (wide, high) = (radius * std.f32.sqrt(l.scale_x * l.scale_x + 1.0), radius * std.f32.sqrt(l.scale_y * l.scale_y + 1.0))
+    let across = std.f32.abs(d.dot(l.side)) * l.scale_x - ahead
+    if across > wide { return -1 }
+    let along = std.f32.abs(d.dot(l.up)) * l.scale_y - ahead
+    if along > high { return -1 }
+    if ahead >= l.near + radius && across <= 0.0 - wide && along <= 0.0 - high { 1 } else { 0 }
+}
+fn cone_side(apex: V3, axis: V3, sin: f32, cos: f32, far: f32, centre: V3, radius: f32) -> i32 {
+    let d = centre.sub(apex)
+    let along = d.dot(axis)
+    if along < 0.0 - radius || along > far + radius { return -1 }
+    let across = std.f32.sqrt(std.f32.max(d.dot(d) - along * along, 0.0)) * cos - along * sin
+    if across > radius { return -1 }
+    if across <= 0.0 - radius && along >= radius && along <= far - radius { 1 } else { 0 }
+}

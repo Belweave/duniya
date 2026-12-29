@@ -76,7 +76,7 @@ fn Goods.new(d: bgpu.Device, w: Works, s: Sizes) -> Goods needs { bgpu.Gpu, std.
 /// The things of a frame, and which of them each pass draws: every thing once for the camera, once for each map of a lamp or of the far light, and once for each mirror.
 fn lists_for(d: bgpu.Device, s: Sizes) -> (bgpu.Buffer, bgpu.Buffer) needs { bgpu.Gpu, std.Log } {
     let storage = bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST
-    (d.create_buffer(label: "things", size: s.things.to_u64() * THING_BYTES, usage: storage), d.create_buffer(label: "lists", size: s.things.to_u64() * (1 + s.shadows.to_u64() + MIRRORS.to_u64() + STAR_MAPS.to_u64()) * 4, usage: storage))
+    (d.create_buffer(label: "things", size: s.things.to_u64() * THING_BYTES, usage: storage | bgpu_types.BufferUsages.COPY_SRC), d.create_buffer(label: "lists", size: s.things.to_u64() * (1 + s.shadows.to_u64() + MIRRORS.to_u64() + STAR_MAPS.to_u64()) * 4, usage: storage))
 }
 fn mesh_group_of(d: bgpu.Device, w: Works, points: bgpu.Buffer, things: bgpu.Buffer, lists: bgpu.Buffer, materials: bgpu.Buffer, views: [bgpu.TextureView; 4]) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
     d.create_bind_group(label: "meshes", layout: w.mesh_layout, entries: [
@@ -85,7 +85,8 @@ fn mesh_group_of(d: bgpu.Device, w: Works, points: bgpu.Buffer, things: bgpu.Buf
         .{ binding: 6, resource: .Sampler(w.wrap) }, .{ binding: 7, resource: .TextureView(w.water_view) }, .{ binding: 8, resource: .TextureView(views[2]) }, .{ binding: 9, resource: .TextureView(views[3]) },
     ])
 }
-/// Room for so many things in one frame, twice as many as were asked for last: only the two lists that hold them are made anew, and nothing that is drawn is lost.
+/// Room for so many things in one frame, twice as many as were asked for last: only the two lists that hold them are made anew, and nothing that is drawn is lost. What stands is
+/// carried over on the chip.
 fn Studio.things_fit(s: Studio, mut g: Going, many: u64) needs { bgpu.Gpu, std.Log } fails { GpuError } {
     if many <= g.pack.sizes.things.to_u64() { return }
     let o = g.stock()?
@@ -94,10 +95,33 @@ fn Studio.things_fit(s: Studio, mut g: Going, many: u64) needs { bgpu.Gpu, std.L
     let (things, lists) = lists_for(s.device, sizes)
     let group = mesh_group_of(s.device, s.works, o.points, things, lists, o.materials, o.views)
     wrong(s.device, "making room for $many things")?
+    let e = s.device.create_command_encoder()
+    e.copy_buffer_to_buffer(o.things, 0, things, 0, .Some(g.pack.sizes.things.to_u64() * THING_BYTES))
+    let _ = s.device.submit([e.finish()])
     s.device.drop(bgpu.AnyResource.BindGroup(o.mesh_group))
     for x in [o.things, o.lists] { s.device.drop(bgpu.AnyResource.Buffer(x)) }
     g.goods = .Some(Goods { things, lists, mesh_group: group, ..o })
     g.pack.sizes.things = sizes.things
+    // The views beside the first have groups that name the lists there were.
+    g.lists_anew = true
+}
+/// Takes up what stands and is new, and sends it: before the frame that names it. Groups lie in front of what moves, so they take room first.
+fn Studio.bring(s: Studio, mut g: Going, brought: Vec<Stand>, moving: u64) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    g.pack.stands.takes(brought, g.spans)?
+    s.things_fit(mut g, g.pack.stands.groups.len() * STAND_TOGETHER + moving)?
+    let o = g.stock()?
+    let each = STAND_TOGETHER * THING_BYTES
+    // Those that lie behind each other go at once.
+    let (at, all) = (0u64, g.pack.stands.fresh_at.len())
+    while at < all {
+        let to = at + 1
+        while to < all && g.pack.stands.fresh_at[to] == g.pack.stands.fresh_at[to - 1] + 1 { to += 1 }
+        s.device.write_buffer(o.things, g.pack.stands.fresh_at[at].to_u64() * each, g.pack.stands.fresh[at * each..to * each])
+        at = to
+    }
+    g.stands_sent += g.pack.stands.fresh.len()
+    g.pack.stands.fresh.clear()
+    g.pack.stands.fresh_at.clear()
 }
 fn pools_from(d: bgpu.Device, w: Works, views: [bgpu.TextureView; 4]) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
     d.create_bind_group(label: "pools", layout: w.pools_layout, entries: [

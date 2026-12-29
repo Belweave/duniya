@@ -48,6 +48,9 @@ A finger on the icon says none, and the game is played. They come in the environ
 `files`: what Info.plist lists and nothing else. `paths`: it names no place of the Mac it was made on. `making`: no compiler, daemon or MCP server, by the words of `pkg/ship`. `credits`: as there.
 `libraries`: linked to `libSystem` alone; the frameworks are opened while it runs. `program`: arm64, and for the kind of machine that Info.plist says.
 
+**How the phone is held.** iOS ends an app that reads it without a sentence for the player in Info.plist. `"motion": "The phone is the wheel."` in the `app.json` is that sentence. `phone.py` says so when a game calls `wants_tilt`
+and gives none; the host then reads nothing, and the game is told `Refused`.
+
 ## What holds, 28 December 2026
 
 Apple M4, macOS 27.2, Xcode 27.3 beta, the iOS 27.3 simulator as an iPhone 15 Pro, Blood 0.0.26.
@@ -56,12 +59,13 @@ Apple M4, macOS 27.2, Xcode 27.3 beta, the iOS 27.3 simulator as an iPhone 15 Pr
 - Pictures at 2556x1179 against the twin's on this Mac: two of Marble's ticks dot by dot; the Pump House's the same but for rain and steam, which are darker (0.04 to 0.9 of 255 in the mean). Their lamplight is reckoned
   in the vertex stage, where the simulator's comparison sampler always answers "in shadow"; it says itself that it has none. Every phone in use has one, by Apple's table. The simulator draws with this Mac's own
   chip, so all this says the way there is right and **nothing of what a phone's chip draws**.
+- Fingers ([D-192](../../docs/decisions.md)): a kart by two thumbs at once, a slide, a tap and the menu, its controls clear of the notch on either side, turned while it was played.
 - In its window it plays at the display's pace; turned on its side it takes the new size and edges; put away it takes no processor time, and it goes on from there.
 
 ## Not here
 
 - **A phone.** `device.py` was tried up to the moment when it wants one: signing, putting it there, fetching and the times have not run.
-- Sound, fingers, tilt, vibration (a pad is read by the same code as on a Mac, untried), an icon, being kept when the phone ends a game that was put away.
+- Sound and a knock in the hand are not heard or felt by anybody; tilt is read and the simulator has none to give; a pad is read by the same code as on a Mac, untried. An icon, being kept when the phone ends a game that was put away.
 - Keeping a session: an app that is put away and then ended by the phone loses what was played.
 - iOS before 18. An icon and what a shop asks for.
 - A program of a game's own (an `app.json` with a `package.blood` beside it): only the engine's is made for a phone.

@@ -40,6 +40,8 @@ SITS = "who sits where is in the snapshot: going back brings it back, and what c
 HELD = "what is held costs one byte a tick and what happened is over in the next"
 PIECES = "a tape in the game's words is read in pieces of whatever length as it is read whole, and is refused where that is"
 HOURS = "hours of either form are read in pieces: a look that turns in every tick, and what sixteen can play fits whatever its length"
+TEN = "ten fingers go on a tape, each with how hard and in which area, and only those that do something cost anything"
+ALWAYS = "a tape of before there were ten fingers has the bytes it always had"
 WORDED = "what the hands did in the game's words is read back as it was after any other, and said in no other way"
 MANY_TAPE = "a tape of many goes to bytes and back, record for record, and one of one seat is what it always was"
 CHANGED = "what an input changed is read back as it was, for every part of it, and said in no other way"
@@ -87,7 +89,7 @@ PLANTS = [
     ("a tick of the new form is taken to be no longer than one of the old", "tape.blood",
      "(if r.acts { ACTS_MOST } else { CHANGE_MOST })", "CHANGE_MOST", PIECES, "returned error sim.BadTape"),
     ("a long play of many is read only up to what always fits", "tape.blood",
-     "std.num.max(INPUTS_KEPT, 4 * length)", "INPUTS_KEPT", HOURS, "8388608 < 25920000"),
+     "std.num.max(INPUTS_KEPT, 4 * length)", "INPUTS_KEPT", HOURS, "4194304 < 25920000"),
     ("a few bytes ask for all the memory there is", "tape.blood",
      "seats.to_u64() > INPUTS_KEPT || ", "", HOURS, ""),
     ("a NaN let through when a tape is read", "tape.blood",
@@ -416,6 +418,9 @@ PLANTS = [
     ("a press is written as if it were held: the next tick has to say that it is over", "tape.blood",
      "        if acts { for i in 0..now.len { was[i] = was[i].rest() } }\n", "", HELD, "returned error sim.BadTape"),
     ("a letter that was typed is typed for ever", "acts.blood", "pressed: 0, when: [0; 4], said: 0, ..a", "pressed: 0, when: [0; 4], ..a", HELD, "press.rest() == hold"),
+    ("a point says how hard it is pressed and never in which area", "acts.blood", "if a.hard != b.hard || a.area != b.area { what", "if a.hard != b.hard { what", WORDED, ""),
+    ("a tape has room for eight fingers", "acts.blood", "    for i in 0..POINTS { if was[i] != now[i] { which = which | (1u64 << i) } }", "    for i in 0..8u64 { if was[i] != now[i] { which = which | (1u64 << i) } }", TEN, ""),
+    ("the bits of a finger are moved, and an old tape means another thing", "acts.blood", "            if b.wheel != 0 { what = what | 64 }\n            if a.hard != b.hard || a.area != b.area { what = what | 128 }", "            if b.wheel != 0 { what = what | 128 }\n            if a.hard != b.hard || a.area != b.area { what = what | 64 }", ALWAYS, ""),
     ("the ray of a point loses where it begins", "acts.blood", "            if a.from != b.from { what = what | 16 }\n", "", WORDED, ""),
     ("a letter of an action's kind is no part of what the tape says", "tape.blood", "    t.words.push(Words { from, text: text.clone() })\n", "", "a tape in the game's words says what they are and from when, and is read back", ""),
     ("a part of an input that changed is not written", "change.blood",

@@ -188,4 +188,6 @@ seat again. `g.say.shuts_seats()` lets nobody new sit down, `g.say.frees_seat(1)
 **Keys of the player's own.** Keep `mine: Vec<kit.Rebound> = []` in `State` and say `g.say.hands = g.mine.clone()` in every tick. `g.say.hears_input(0)` asks for the next key or button, `hand.heard()` is its name, and
 `HANDS.rebinds(mut g.mine, "keys", "jump", key)` puts it in or says why not. The menu for it is yours.
 
+**Fingers, a phone that is tilted or shaken.** `TOUCH.md`.
+
 **When in the tick.** `hand.ago("jump")` is how many ticks before the end of this one it went down, 0.4 for one not half a tick old: for a game that judges a beat.

@@ -13,12 +13,17 @@ const MADE_BESIDE = { 7: 'createRenderPipelineAsync', 8: 'createComputePipelineA
 
 class Missing extends Error {}
 
+/** What the page is seen on: `apple` for an iPhone or iPad, `android`, or nothing. An iPad calls itself a Mac, and no Mac has a glass that is touched. */
+const made = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1) ? 'apple' : /Android/.test(navigator.userAgent) ? 'android' : ''
+
 /** What this browser lacks, in one sentence, or nothing. Asked before anything large is fetched. */
 async function missing() {
   if (!globalThis.isSecureContext) return 'This page has to come over https: a browser draws with WebGPU only then.'
-  if (!navigator.gpu) return 'This browser has no WebGPU, which draws the picture: a current Chrome, Edge or Brave on a computer has it, and Safari from version 26 on.'
-  if (!('Suspending' in WebAssembly)) return 'This browser cannot let a program wait for the picture (JSPI): Chrome, Edge and Brave can from version 137 on, Firefox from 153 and Safari from 27.'
-  if (!await navigator.gpu.requestAdapter().catch(() => null)) return 'This browser has WebGPU, but found no graphics chip that it may use.'
+  // On an iPhone and an iPad every browser is Safari underneath: another one is no way out there, and a newer system is.
+  const on = made(), newer = { apple: 'On an iPhone or iPad it takes iOS 27, whichever browser you use: Settings, General, Software Update.', android: 'On Android a current Chrome has it.' }[on]
+  if (!navigator.gpu) return `This browser has no WebGPU, which draws the picture. ${newer ?? 'A current Chrome, Edge or Brave on a computer has it, and Safari from version 26 on.'}`
+  if (!('Suspending' in WebAssembly)) return `This browser cannot let a program wait for the picture (JSPI). ${newer ?? 'Chrome, Edge and Brave can from version 137 on, Firefox from 153 and Safari from 27.'}`
+  if (!await navigator.gpu.requestAdapter().catch(() => null)) return 'This browser has WebGPU, but found no graphics chip that it may use.' + (on ? ' An older phone or tablet may have none that is good enough: the same address plays on a newer one, or on a computer.' : '')
 }
 
 /**
@@ -55,7 +60,7 @@ function canvasOf(host, parent, begins, waits) {
   const stop = new AbortController()
   const on = (to, name, f) => to.addEventListener(name, f, { signal: stop.signal, passive: false })
   const locked = () => document.pointerLockElement === canvas
-  const take = () => { canvas.focus(); if (wants && !locked()) canvas.requestPointerLock()?.catch?.(() => {}) }
+  const take = () => { canvas.focus(); if (wants && !locked()) canvas.requestPointerLock?.()?.catch?.(() => {}) }
   const number = e => { const i = KEYS.indexOf(e.key); return i >= 0 ? i : /^[a-z0-9]$/i.test(e.key) ? 256 + e.key.toUpperCase().charCodeAt(0) : 1024 + e.keyCode }
   // Whatever is down goes up: what is let go while the page does not hear it would stay down for ever.
   const release = () => { for (const e of down.values()) events.push(e); down.clear(); went = [0, 0] }
@@ -68,6 +73,18 @@ function canvasOf(host, parent, begins, waits) {
     const e = entries[0], dots = e.devicePixelContentBoxSize?.[0]
     size = dots ? [2, dots.inlineSize, dots.blockSize] : [2, Math.round(e.contentRect.width * devicePixelRatio), Math.round(e.contentRect.height * devicePixelRatio)]
   }
+  // Fingers and pens, each [its number, what it did in the order of `host.FingerDoes`, where in dots, how hard, when]. A mouse is none.
+  const fingers = [], touching = new Set()
+  const finger = (e, does) => {
+    if (e.pointerType === 'mouse' || does && !touching.has(e.pointerId)) return
+    if (does > 1) touching.delete(e.pointerId); else touching.add(e.pointerId)
+    // By the same measure as `at`, and from the canvas: a finger that slid off it is still the canvas's. A glass that does not feel says one half, or one.
+    const [, x, y] = at(e), hard = e.pointerType !== 'pen' && [0.5, 1].includes(e.pressure) ? 0 : e.pressure
+    fingers.push([e.pointerId >>> 0, does, x, y, hard, e.timeStamp])
+  }
+  // Whoever is not looked at has no finger on the glass. The browser does not always say so.
+  const lose = () => { for (const id of touching) fingers.push([id >>> 0, 3, 0 / 0, 0 / 0, 0, 0]); touching.clear() }
+  const glass = deviceOf(stop.signal)
   return {
     bgpu_window_open: (title, length, width, height) => {
       if (canvas) return 0
@@ -83,6 +100,17 @@ function canvasOf(host, parent, begins, waits) {
       on(window, 'mousedown', e => { begins(); if (e.target !== canvas && e.target.closest?.('#front')) { take(); e.preventDefault() } })
       on(window, 'keydown', e => { if (!['Meta', 'Control', 'Alt', 'Shift'].includes(e.key)) begins() })
       on(window, 'mouseup', e => lift(e.button))
+      // Neither a zoom nor a scroll nor a selection comes of it, and no made-up mouse after it.
+      on(canvas, 'touchstart', e => e.preventDefault())
+      on(document, 'gesturestart', e => e.preventDefault())
+      on(window, 'pointerdown', e => { if (e.pointerType !== 'mouse') begins() })
+      on(canvas, 'pointerdown', e => { if (e.pointerType === 'mouse') return; canvas.focus({ preventScroll: true }); finger(e, 0); e.preventDefault() })
+      on(canvas, 'pointermove', e => finger(e, 1))
+      on(canvas, 'pointerup', e => finger(e, 2))
+      on(canvas, 'pointercancel', e => finger(e, 3))
+      on(window, 'blur', lose)
+      on(document, 'visibilitychange', () => { if (document.hidden) lose() })
+      glass.of(canvas)
       on(canvas, 'mousemove', e => { if (locked()) { went[0] += e.movementX; went[1] += e.movementY } else events.push(at(e)) })
       on(canvas, 'wheel', e => { events.push([6, -e.deltaY / (e.deltaMode ? 1 : 40), 0]); e.preventDefault() })
       on(canvas, 'contextmenu', e => e.preventDefault())
@@ -111,6 +139,71 @@ function canvasOf(host, parent, begins, waits) {
       new Float64Array(host.program.memory.buffer, to >>> 0, 2).set(went)
       went = [0, 0]
       return (locked() ? 1 : 0) | (waits() ? 2 : 0)
+    },
+    duniya_host_finger: to => {
+      const f = fingers.shift()
+      if (!f) return 0
+      new Float64Array(host.program.memory.buffer, to >>> 0, 6).set([...f.slice(0, 5), f[5] ? Math.max(0, performance.now() - f[5]) / 1000 : 0])
+      return 1
+    },
+    duniya_host_device: (wants, to) => new Float64Array(host.program.memory.buffer, to >>> 0, 16).set(glass.now(!!wants)),
+    duniya_host_knock: knock,
+  }
+}
+
+/** Shakes the phone once, where the browser can: Android's can, and Safari does not. How strongly cannot be said, so a weak one is a row of short ones. */
+function knock(strong, weak, seconds) {
+  const how = Math.min(1, Math.max(strong, weak))
+  if (!navigator.vibrate || how < 0.05) return
+  const row = []
+  if (seconds < 0.03) row.push(Math.round(8 + 12 * how)); else for (let ms = seconds * 1000; ms > 0; ms -= 20) row.push(Math.round(20 * how), 20 - Math.round(20 * how))
+  navigator.vibrate(row)
+}
+
+/** The device round the canvas: the edges it keeps for itself, how large it is, and, for a game that wants to know, how it is held (`host.GlassSystem.device`). */
+function deviceOf(signal) {
+  // A browser's own dot is a 160th of an inch on Android, about a 157th on an iPhone and a 132nd on an iPad; on the glass of a laptop about a 125th. No glass, no size.
+  const mm = !navigator.maxTouchPoints ? 0 : 25.4 / ({ apple: /iPhone|iPod/.test(navigator.userAgent) ? 157 : 132, android: 160 }[made()] ?? 125)
+  const fingers = matchMedia('(pointer: coarse)')
+  const probe = document.createElement('div')
+  probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)'
+  let canvas, edges
+  let is = 0, wanted = false, since = 0, weight = [0, -1, 0], turned = [0, 0, 0], pushed = [0, 0, 0]
+  // Some have to be asked, and Safari from inside a touch. Chrome has the question too, so it does not tell who one is.
+  const asks = () => globalThis.DeviceMotionEvent?.requestPermission
+  const heard = e => {
+    const g = e.accelerationIncludingGravity, a = e.acceleration, r = e.rotationRate, apple = made() === 'apple', sign = apple ? 1 : -1
+    // Safari counts a weight the way it pulls and not the way it is held up, and names the turns by x, y, z.
+    if (typeof g?.x !== 'number') return
+    is = 3
+    // The axes are the device's own; the picture may lie across it.
+    const angle = (screen.orientation?.angle ?? globalThis.orientation ?? 0) * Math.PI / 180, c = Math.round(Math.cos(angle)), s = Math.round(Math.sin(angle))
+    const across = (x, y, z) => [x * c - y * s, x * s + y * c, z]
+    const long = Math.hypot(g.x, g.y, g.z) || 1
+    weight = across(sign * g.x / long, sign * g.y / long, sign * g.z / long)
+    if (typeof a?.x === 'number') across(a.x, a.y, a.z).forEach((x, i) => { const by = -sign * x / 9.80665; if (Math.abs(by) > Math.abs(pushed[i])) pushed[i] = by })
+    // Old ones say how long it was in seconds and not in thousandths.
+    const time = (e.interval < 1 ? e.interval : e.interval / 1000) * Math.PI / 180
+    if (typeof r?.alpha === 'number') across(...(apple ? [r.alpha, r.beta, r.gamma] : [r.beta, r.gamma, r.alpha])).forEach((x, i) => { turned[i] += x * time })
+  }
+  const listens = () => { since = performance.now(); window.addEventListener('devicemotion', heard, { signal }) }
+  const ask = () => { if (wanted && is === 1) asks()().then(x => { if (x === 'granted') { is = 0; listens() } else is = 2 }, () => {}) }
+  for (const what of ['touchend', 'click']) window.addEventListener(what, ask, { signal, capture: true })
+  return {
+    of: c => { canvas = c; document.body.append(probe); const old = () => { edges = undefined }; window.addEventListener('resize', old, { signal }); signal.addEventListener('abort', () => probe.remove()) },
+    now: wants => {
+      const dots = canvas.width / (canvas.clientWidth || 1)
+      if (!edges) { const p = getComputedStyle(probe); edges = [p.paddingTop, p.paddingLeft, p.paddingBottom, p.paddingRight].map(x => parseFloat(x) || 0) }
+      const begins = wants && !wanted
+      if (!wants && wanted) { window.removeEventListener('devicemotion', heard); is = is === 2 ? 2 : 0 }
+      wanted = wants
+      // Who said yes once is not asked again, so it is tried without a touch first.
+      if (begins) { if (!globalThis.DeviceMotionEvent) is = 2; else if (!asks()) listens(); else { is = is === 2 ? 2 : 1; ask() } }
+      // A computer lets us listen, and nothing ever comes.
+      if (wants && is === 0 && since && performance.now() - since > 1500) is = 2
+      const all = [...edges.map(x => x * dots), mm / dots, wants ? is : 0, ...weight, ...turned, ...pushed, +fingers.matches]
+      turned = [0, 0, 0]; pushed = [0, 0, 0]
+      return all
     },
   }
 }
@@ -193,7 +286,7 @@ function soundOf(host) {
     if (why) { if (now() - tried > 10000) open().then(wake); return }
     if (context && context.state !== 'running') context.resume().catch(() => {})
   }
-  for (const what of ['mousedown', 'pointerup', 'keydown']) window.addEventListener(what, wake, true)
+  for (const what of ['mousedown', 'pointerup', 'touchend', 'keydown']) window.addEventListener(what, wake, true)
   document.addEventListener('visibilitychange', () => {
     if (!node) return
     node.port.postMessage(document.hidden ? 'rest' : 'go on')

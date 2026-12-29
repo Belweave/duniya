@@ -152,6 +152,16 @@ did not come or came in part, and one whose chip is taken away in the middle.
 
 **Nothing is kept.** A visitor's session ends with the page.
 
+## Fingers
+
+`page.js` hands every touch to the host with its number, its place and how hard it presses, and keeps from it what a browser would do with it: zoom, scroll, select, a second tap. A finger that the browser takes away, or that is down when the page
+loses the front, is told as lost and not as lifted. Where the first pointer is a coarse one the game is told that it is played with fingers before anything was touched. Sound begins when the first touch is **lifted**: before that no
+browser takes it for a wish. How the phone is held is asked for when the game first wants it (`Say.wants_tilt`), and again at the next touch where the browser wants one. Safari counts the acceleration the other way round, and Chrome has Safari's question too,
+so it is told by its engine and not by the question.
+
+`python3 -B pkg/kit/tools/touch.py --page` plays two games so and measures: from a finger to the picture that has it 18 ms, from a mouse 18 (the middle of 30 each, MacBook Air M3, a browser with no window), and with a finger that is held still each frame
+asks the chip for what it asks for with none. `touch_plant.py` beside it plants six faults here.
+
 ## Which browsers
 
 Run: Chromium 158 (Brave) and Chrome 159 on a MacBook Air M3, with no window. Everything else in this table is what the makers say, read on 27 December 2026.
@@ -167,5 +177,5 @@ Firefox was at hand.
 
 ## Not here
 
-- Touch, phones, saving, and playing with others.
+- Saving, and playing with others. A phone that somebody held: fingers were tried in a Chromium that takes itself for one, and on WebKit not at all.
 - A folder is served uncompressed by the plainest servers (`python3 -m http.server`): then all of it is sent.

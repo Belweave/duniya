@@ -1,0 +1,263 @@
+/// The fingers on the glass, between the host and the seats: whose each is, what each area of the game's screen says of its fingers in this picture (`AreaNow`), and which are told to
+/// the game one by one. Areas are laid out with the marks (`Speech.put`), so a finger that comes down now is judged by what was last seen.
+namespace stage
+
+/// An area where it lies on a picture, in dots.
+@derive(Eq) pub struct AreaLaid { area: kit.Area, number: u32, box: text.Rect, round: bool = false }
+fn AreaLaid.has(a: AreaLaid, x: f32, y: f32) -> bool {
+    let b = a.box
+    if !a.round { return x >= b.x && y >= b.y && x < b.right() && y < b.bottom() }
+    let (dx, dy) = (x - b.x - b.w * 0.5, y - b.y - b.h * 0.5)
+    dx * dx + dy * dy < b.w * b.w * 0.25
+}
+/// The last that has a place: it is on top.
+fn area_at(all: Vec<AreaLaid>, x: f32, y: f32) -> Option<u64> { for k in 0..all.len() { let i = all.len() - 1 - k; if all[i].has(x, y) { return .Some(i) } }; .None }
+
+/// What an area says in one picture. `went` counts for one that is up again too; `right` and `down` are millimetres since the picture before.
+@derive(Copy, Eq, Show) pub struct AreaNow { held: bool = false, went: bool = false, tapped: bool = false, age: f32 = -1.0, x: f32 = 0.0, y: f32 = 0.0, turn: f32 = 0.0, right: f32 = 0.0, down: f32 = 0.0 }
+
+/// Whose a finger is: an area's by its number, the game's, or nobody's until it is lifted.
+@derive(Copy, Eq, Show) enum Whose { Area(u32), Game, Nobody }
+
+/// A finger from its first touch to its last. Places are in dots.
+@derive(Copy) struct Track {
+    id: u32, x: f32, y: f32
+    whose: Whose = .Nobody
+    /// Where its way is counted from, the furthest it was from there in millimetres, how many degrees it went round the middle, and when it came down.
+    from_x: f32 = 0.0, from_y: f32 = 0.0, far: f32 = 0.0, round: f32 = 0.0, since: u64 = 0
+    /// It came down in an area that lets it go on into the next.
+    roams: bool = false
+    ended: bool = false, lost: bool = false
+    /// Its place among the points of a seat, once it was told there.
+    seat: u64 = 0, slot: Option<u64> = .None
+    /// For the game: the number of the area that gives it, and how hard it presses.
+    of: u32 = 0, hard: f32 = 0.0
+    seen: bool = true
+}
+
+pub struct Touches {
+    /// Where the areas were on the last picture that was laid out.
+    laid: Vec<AreaLaid> = []
+    /// What each area that the hands speak of says now, in their order (`Bound.areas`).
+    areas: Vec<AreaNow> = []
+    priv tracks: Vec<Track> = []
+    /// Millimetres to a dot, 0 where nobody knows.
+    priv mm: f32 = 0.0
+    /// The seats that were told of a finger or a pointer, one bit each: they know how large the glass is.
+    priv told: u64 = 0
+    /// What was lifted in an area that is of the menu.
+    priv pauses: bool = false
+    priv picks: Option<u64> = .None
+}
+
+/// What was asked of the menu since it was asked last.
+fn Touches.menu(mut t: Touches) -> (bool, Option<u64>) { (std.mem.take(mut t.pauses), std.mem.take(mut t.picks)) }
+/// No finger has done anything in this picture, and none is there.
+fn Touches.is_idle(t: Touches) -> bool { t.tracks.is_empty() }
+/// Whatever is down now was for somebody else, and nobody hears of it until it is lifted. What was told of already is taken away.
+fn Touches.mute(mut t: Touches) { for k in mut t.tracks { k.whose = .Nobody; k.roams = false } }
+fn Touches.laid_of(t: Touches, number: u32) -> Option<u64> { for i in 0..t.laid.len() { if t.laid[i].number == number { return .Some(i) } }; .None }
+
+/// A step of a finger that goes on from one area to the next, in millimetres: narrower ones are met too, however fast it goes.
+const AREA_STEP: f32 = 2.0
+/// More than so many of them in a picture are taken in longer ones.
+const AREA_STEPS: f32 = 64.0
+
+/// One picture. `numbers` are those of the areas that the hands speak of.
+fn Touches.feel(mut t: Touches, i: host.Input, size: gfx.Size, mm: f32, numbers: Vec<u32>, now: u64) {
+    t.mm = mm
+    let per = dot_mm(size, mm)
+    t.areas.clear()
+    for _ in numbers { t.areas.push(AreaNow {}) }
+    for k in mut t.tracks { k.seen = false }
+    for f in i.fingers {
+        let at: Option<u64> = .None
+        for k in 0..t.tracks.len() { if t.tracks[k].id == f.serial { at = .Some(k) } }
+        let new = at is .None
+        if new {
+            let k = Track { id: f.serial, x: f.began_x, y: f.began_y, since: now - std.num.min((std.f32.max(f.age, 0.0) * 1.0e9).to_u64(), now) }
+            t.tracks.push(k)
+        }
+        let n = at ?? (t.tracks.len() - 1)
+        let k = t.tracks[n]
+        k.seen = true
+        k.hard = f.hard
+        if new {
+            match area_at(t.laid, k.x, k.y) {
+                .Some(a) => { t.comes(mut k, a, numbers, f.age); if t.laid[a].area.gives is .Some(_) { k.of = t.laid[a].number } },
+                .None => { k.whose = .Game },
+            }
+        }
+        if !k.ended { t.goes(mut k, f, numbers, per) }
+        if f.ended && !k.ended { t.lifted(mut k, f.lost, numbers, now) }
+        t.tracks[n] = k
+    }
+    // What the host no longer speaks of is over. One that the game was told of is told once more.
+    for k in mut t.tracks { if !k.seen && !k.ended { k.ended = true; k.lost = true } }
+    t.tracks.retain { k => k.seen || k.slot is .Some(_) }
+    for n in 0..t.tracks.len() {
+        let k = t.tracks[n]
+        let .Area(number) = k.whose else { continue }
+        if k.ended { continue }
+        let (.Some(a), .Some(i)) = (t.laid_of(number), place_in(numbers, number)) else { continue }
+        // The first of them says how far; that one is there is true of all.
+        if t.areas[i].held { continue }
+        let l: view kit.Area = t.laid[a].area
+        let box = t.laid[a].box
+        let (fx, fy) = if l.from_middle { (box.x + box.w * 0.5, box.y + box.h * 0.5) } else { (k.from_x, k.from_y) }
+        let was = t.areas[i]
+        t.areas[i] = AreaNow { held: true, x: std.f32.clamp((k.x - fx) * per / std.f32.max(l.reach, 0.5), -1.0, 1.0), y: std.f32.clamp((fy - k.y) * per / std.f32.max(l.reach, 0.5), -1.0, 1.0), turn: std.f32.clamp(k.round / std.f32.max(l.turns, 1.0), -1.0, 1.0), ..was }
+    }
+}
+fn place_in(numbers: Vec<u32>, number: u32) -> Option<u64> { for i in 0..numbers.len() { if numbers[i] == number { return .Some(i) } }; .None }
+
+/// A finger comes down in an area, or goes on into it.
+fn Touches.comes(mut t: Touches, mut k: Track, area: u64, numbers: Vec<u32>, age: f32) {
+    let number = t.laid[area].number
+    k.whose = .Area(number)
+    k.roams = t.laid[area].area.leaves is .GoesOn
+    k.from_x = k.x
+    k.from_y = k.y
+    k.far = 0.0
+    k.round = 0.0
+    if place_in(numbers, number) is .Some(i) { t.areas[i].went = true; if t.areas[i].age < 0.0 { t.areas[i].age = age } }
+}
+/// A finger went from where it was to where it is.
+fn Touches.goes(mut t: Touches, mut k: Track, f: host.FingerNow, numbers: Vec<u32>, per: f32) {
+    let (was_x, was_y) = (k.x, k.y)
+    let far = std.f32.hypot(f.x - was_x, f.y - was_y) * per
+    let steps = if k.roams { std.f32.clamp(far / AREA_STEP, 1.0, AREA_STEPS).to_u64() } else { 1 }
+    for s in 1..=steps {
+        let part = s.to_f32() / steps.to_f32()
+        k.x = std.f32.lerp(was_x, f.x, part)
+        k.y = std.f32.lerp(was_y, f.y, part)
+        if k.whose is .Area(number) {
+            let at = t.laid_of(number)
+            // An area that is no longer there lets go of all it had.
+            let .Some(a) = at else { k.whose = .Nobody; continue }
+            if !(t.laid[a].area.leaves is .Stays) && !t.laid[a].has(k.x, k.y) { k.whose = .Nobody }
+        }
+        if k.roams && k.whose is .Nobody {
+            if area_at(t.laid, k.x, k.y) is .Some(a) { if t.laid[a].area.leaves is .GoesOn { t.comes(mut k, a, numbers, -1.0); if t.laid[a].area.gives is .Some(_) { k.of = t.laid[a].number } } }
+        }
+    }
+    let .Area(number) = k.whose else { return }
+    let .Some(a) = t.laid_of(number) else { return }
+    let l: view kit.Area = t.laid[a].area
+    let box = t.laid[a].box
+    let away = std.f32.hypot(k.x - k.from_x, k.y - k.from_y) * per
+    k.far = std.f32.max(k.far, away)
+    if l.follows && away > l.reach { let keep = l.reach / away; k.from_x = k.x + (k.from_x - k.x) * keep; k.from_y = k.y + (k.from_y - k.y) * keep }
+    let (mx, my) = (box.x + box.w * 0.5, box.y + box.h * 0.5)
+    let (ax, ay, bx, by) = (was_x - mx, was_y - my, k.x - mx, k.y - my)
+    // In the very middle there is no way round.
+    if std.f32.hypot(ax, ay) * per > 1.0 && std.f32.hypot(bx, by) * per > 1.0 { k.round += core.maths.atan2(ax * by - ay * bx, ax * bx + ay * by) / kit.TO_RADIANS }
+    if place_in(numbers, number) is .Some(i) {
+        // A look goes with the first of them.
+        let first = true
+        for o in t.tracks { if o.id == k.id { break }; if !o.ended && o.whose == k.whose { first = false } }
+        if first { t.areas[i].right += (k.x - was_x) * per; t.areas[i].down += (k.y - was_y) * per }
+    }
+}
+fn Touches.lifted(mut t: Touches, mut k: Track, lost: bool, numbers: Vec<u32>, now: u64) {
+    k.ended = true
+    k.lost = lost
+    let .Area(number) = k.whose else { return }
+    let .Some(a) = t.laid_of(number) else { return }
+    if lost { return }
+    let l: view kit.Area = t.laid[a].area
+    let short = (now - k.since).to_f32() * 1.0e-9 <= l.tap_within && k.far <= l.tap_far
+    if short { if place_in(numbers, number) is .Some(i) { t.areas[i].tapped = true } }
+    if t.laid[a].has(k.x, k.y) { if l.pauses { t.pauses = true }; if l.picks is .Some(n) { t.picks = .Some(n.to_u64()) } }
+}
+
+/// Which seat hears of a finger one by one, if any does.
+fn Touches.hears(t: Touches, k: Track) -> Option<u64> {
+    match k.whose {
+        .Game => .Some(0),
+        .Area(number) => if t.laid_of(number) is .Some(a) { match t.laid[a].area.gives { .Some(s) => .Some(s.to_u64()), .None => .None } } else { .None },
+        .Nobody => .None,
+    }
+}
+/// Puts the fingers that the game is told of into the records of a tick, a seat each, with the rays that the camera makes of them; and how large the glass is.
+fn Touches.tell(mut t: Touches, mut records: Vec<sim.Input>, size: gfx.Size, through: (f32, f32) -> LensAt) {
+    let (w, h) = (std.num.max(size.width, 1).to_f32(), std.num.max(size.height, 1).to_f32())
+    // Which places are taken: by the mouse, and by those that were told before.
+    let taken: Vec<u64> = [if r.acts is .Some(a) && a.points[0].there { 1u64 } else { 0 } for r in records]
+    for k in t.tracks { if k.slot is .Some(s) && k.seat < taken.len() { taken[k.seat] = taken[k.seat] | (1u64 << s) } }
+    for n in 0..t.tracks.len() {
+        let k = t.tracks[n]
+        let seat = t.hears(k)
+        // One that is nobody's any more, or another seat's, is taken away where it was.
+        if k.slot is .Some(_) && seat != .Some(k.seat) { k.slot = .None; t.tracks[n] = k }
+        let .Some(to) = seat else { continue }
+        if to >= records.len() || k.ended && k.slot is .None && k.lost { continue }
+        let new = k.slot is .None
+        if new {
+            for s in 0..sim.POINTS { if taken[to] & (1u64 << s) == 0 { k.slot = .Some(s); break } }
+            let .Some(s) = k.slot else { continue }
+            taken[to] = taken[to] | (1u64 << s)
+            k.seat = to
+        }
+        let slot = k.slot ?? 0
+        // Lifted before the game heard of it: this tick it is down, and in the next it is up.
+        let gone = k.ended && !new
+        if !(gone && k.lost) {
+            let (x, y) = (std.f32.clamp(k.x / w, 0.0, 1.0), std.f32.clamp(k.y / h, 0.0, 1.0))
+            let p = point_at(x, y, if gone { 0 } else { 1 }, if new { 1 } else { 0 }, 0, size, through(x, y))
+            p.hard = (std.f32.clamp(k.hard, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8()
+            p.area = k.of.to_u16()
+            let a = records[to].acts ?? sim.Acts { away: true }
+            a.points[slot] = p
+            records[to].acts = .Some(a)
+        }
+        if gone { k.slot = .None; k.whose = .Nobody }
+        t.tracks[n] = k
+    }
+    t.tracks.retain { k => k.seen || k.slot is .Some(_) }
+    let per = dot_mm(size, t.mm)
+    let glass = [tenths(w * per), tenths(h * per)]
+    for i in 0..records.len() {
+        let bit = 1u64 << (i & 63)
+        if records[i].acts is .Some(a) { for p in a.points { if p.there { t.told = t.told | bit } } }
+        if t.told & bit != 0 { let a = records[i].acts ?? sim.Acts { away: true }; a.glass = glass; records[i].acts = .Some(a) }
+    }
+}
+fn tenths(mm: f32) -> u16 { std.f32.clamp(mm * 10.0 + 0.5, 0.0, 65535.0).to_u32().to_u16() }
+
+/// For the game's screen (`kit.Frame.touches`): the first finger of each area, by shares of the picture.
+fn Touches.shown(t: Touches, size: gfx.Size) -> [kit.Touched; 10] {
+    let out: [kit.Touched; 10] = [kit.Touched {}; 10]
+    let n: u64 = 0
+    let (w, h) = (std.num.max(size.width, 1).to_f32(), std.num.max(size.height, 1).to_f32())
+    for k in t.tracks {
+        let .Area(number) = k.whose else { continue }
+        let there = k.ended || n >= 10
+        for i in 0..n { if out[i].area == number { there = true } }
+        let .Some(a) = t.laid_of(number) else { continue }
+        if there { continue }
+        let b = t.laid[a].box
+        let (fx, fy) = if t.laid[a].area.from_middle { (b.x + b.w * 0.5, b.y + b.h * 0.5) } else { (k.from_x, k.from_y) }
+        out[n] = kit.Touched { area: number, x: k.x / w, y: k.y / h, from_x: fx / w, from_y: fy / h }
+        n += 1
+    }
+    out
+}
+
+// ---- the device in the hand ----------------------------------------------------------------
+
+/// How a device is held, from where its weight pulls: how far its right side is down, and how far its upper side is up from lying flat, in degrees.
+fn held_so(g: [f32; 3]) -> (f32, f32) {
+    let across = core.maths.sqrt(g[1] * g[1] + g[2] * g[2])
+    (core.maths.atan2(g[0], across) / kit.TO_RADIANS, core.maths.atan2(0.0 - g[1], 0.0 - g[2]) / kit.TO_RADIANS)
+}
+/// The two axes of `tilt`: its right side down, and its upper side down, counted from `level`, all the way at `most` degrees.
+fn tilted(g: [f32; 3], level: (f32, f32), most: f32) -> host.Stick {
+    let (roll, pitch) = held_so(g)
+    let back = level.1 - pitch
+    if back > 180.0 { back -= 360.0 } else if back < -180.0 { back += 360.0 }
+    host.Stick { x: std.f32.clamp((roll - level.0) / most, -1.0, 1.0), y: std.f32.clamp(back / most, -1.0, 1.0) }
+}
+/// A knock is harder than so many times the device's weight, and `shake.x` is all the way at so many.
+const KNOCK: f32 = 1.3
+const SHAKE_ALL: f32 = 4.0

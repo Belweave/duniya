@@ -11,6 +11,7 @@ pkg/kit/tools/try.sh              # a stranger's trial: every command the new fo
 python3 pkg/kit/tools/recipes.py  # every recipe of the skill put into a new yard, built, drawn (--keep DIR for the pictures; it wants a Mac)
 python3 pkg/kit/tools/corner.py   # a street corner of 145 lines (tools/corner/) in a new game: walked round, looked at, timed; --page in a browser too
 python3 pkg/kit/tools/words.py    # one yard in three dresses and in none: WORDS.md's two put in, looked at on three screens, and the same world to the last bit
+python3 pkg/kit/tools/touch.py    # three games by fingers that have nothing in common, and a new one given two thumbs by its TOUCH.md; --page in a browser with a phone's size
 python3 pkg/kit/tools/drives.py   # what drives, sails and flies: 114 numbers in their bands, and the same bits as the other machines
 python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test must catch
 ```
@@ -46,6 +47,7 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `scene.blood` | `Scene`, a table of acts by the second (`after(1.0).looks(..)`), and `Playing`, how far one is |
 | `sounds.blood` | `sound(..)`, WAV files of the game's own: `.at`, `.on`, `.everywhere`, `.speech`; `Say.plays_own`, `Say.loud` |
 | `hands.blood` | What the player's hands do, in the game's own words: `Hands` with its actions (`button`, `axis`, `stick`, `look`), the `way`s to do them (`by`) and how many `seats`; `hand(HANDS, seat)`, which reads one (`.pressed`, `.down`, `.ago`, `.axis`, `.stick`, `.go`, `.pointer`, `.typed`, `.types`, `.heard`, `.here`); keys of the player's own (`rebinds`, `with`); `INPUTS`, every key and button by its name |
+| `touch.blood` | Fingers: `Area` (`area(NAME)` with `.part`, `.disc`, `.on_mark`, `.all`, `.reach`, `.turns`, `.lets_go`, `.goes_on`, `.gives`, `.pauses`, `.picks`, `.meant`), an input like a key; `Fingers` in the state, each one by one: `tapped`, `flicked`, `pair`, `round`, `rests`; `Tilt` |
 | `walk.blood` | From the hand to the legs in parts: `Go`, the styles `by_look`, `by_way`, `by_screen`, `by_wheel`, and `steps`. A game takes one, or fills in a `Steps` itself |
 | `view.blood` | `View`, the camera as plain numbers; `feel`, the line in `door.blood` that hands both over |
 | `panes.blood` | Several pictures in one: `Pane` (`pane(NAME)` with `.part`, `.fills`, `.of`, `.sees`, `.through`, `.on`, `.mirrors`, `.deep`, `.dots`, `.without`, `.hears`, `.body`), `Eye` (`eye(FROM, AT)` with `.wide`, `.flat`, `.leans`, `.up_is`, `.shot`), `Lack`; `cell`, a field of a grid; `in_mirror`; `pane_under`, which one a pointer is in; and `panes`, the line in `door.blood` that hands them over. Without it there is one picture, as before |
@@ -55,6 +57,7 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `do.blood` | `slide`, `swing`, `turns`, `turned_about`, `stands_in`, `away`, `throws`; and `game`, which puts into an image's table what is the same in every game |
 | `tools/yard/` | the worked example of all that: a guard on his round, a bottle to throw, a gate, a pool that drains, a scene at the start. A check and no game |
 | `tools/two/` | two at one screen: one on foot by half a keyboard, one in a cart by a pad, a lantern that is clicked on, a name that is typed, a key of one's own; and one picture, two with a map in the middle, or four, with a board on the wall that shows another place (`tools/two.py`). A check and no game |
+| `tools/touch/` | a kart by two thumbs or by tilting the phone, four tiles that go with the fingers that took them, a fishing line for one finger (`tools/touch.py`). A check and no game |
 | `starter/` | the new game, as `duniya new` copies it. `{{NAME}}` and its like are filled in then |
 
 **How a level reaches the engine.** `kit.game` names the entries `kit.level` and `kit.light` in the image's table, and they answer with these values.
@@ -89,4 +92,4 @@ faces and pictures of WORDS.md's two dresses lie in `words/`, for the test; a ne
 
 **What a field costs.** `Say` and `Me` leave out of their text what was never said, so a game from before a word was added has the hashes it had.
 
-**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 19.
+**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 21.

@@ -2,9 +2,6 @@
 /// and no file: the time is given to it, and the tick is the caller's, who may put new game code in before one or have no game half at all.
 namespace stage
 
-/// What the player had in the hands last: a prompt speaks of that one.
-@derive(Copy, Eq, Show) pub enum Device { Keys, Pad }
-
 /// The longest a picture may count for, in nanoseconds: after a stop of the whole machine the room goes on, and does not catch up.
 const LONGEST: u64 = 100_000_000
 /// A session is written every so many ticks, and at its end.
@@ -19,6 +16,11 @@ pub struct Hand {
     priv mine: Vec<kit.Rebound> = []
     priv bound: Bound = Bound {}
     seats: Seats = Seats {}
+    /// The fingers, and what of the glass a screen is laid out for (touches.blood).
+    touches: Touches = Touches {}
+    glass: OnGlass = OnGlass {}
+    /// How the device was held when it was level.
+    priv level: Option<(f32, f32)> = .None
     /// The camera of the last picture and its size: a click is meant for what was seen, and of several pictures in it for the one that it is on (`Run.split`).
     priv aimed: Option<(camera.Seen, gfx.Size)> = .None
     look: camera.Look = camera.Look {}
@@ -39,7 +41,7 @@ pub struct Hand {
     seconds: f32 = 0.0
     /// The player chose to leave: the loop ends, and `broke` stays empty.
     leaves: bool = false
-    device: Device = .Keys
+    device: kit.InHand = .Keys
     /// The same for a screen's caps, with the hands and who sits with what.
     holds: Grips = Grips {}
     /// Buttons that were down when the menu closed, in a room of the engine's own: they were for the menu, and the world hears of them once they have been let go.
@@ -49,6 +51,18 @@ pub struct Hand {
 }
 
 pub fn Hand.new() -> Hand { Hand {} }
+/// The game stands: its menu is open, and no tick is made.
+pub fn Hand.stands(h: Hand) -> bool { h.pause.on }
+/// The player chose to leave.
+pub fn Hand.left(h: Hand) -> bool { h.leaves }
+
+/// What a device has that a screen is laid out for: what of the picture it hides or keeps for itself, in dots, how many millimetres a dot is, 0 where nobody knows, and whether it says how it is held.
+@derive(Copy, Eq) pub struct OnGlass { edges: host.Edges = host.Edges {}, mm: f32 = 0.0, tilt: kit.Tilt = .None }
+
+/// The same as a picture of the host says it.
+pub fn device_of(frame: host.Frame) -> OnGlass {
+    OnGlass { edges: frame.edges, mm: frame.mm, tilt: match frame.motion.is { .None => .None, .Asks => .Asks, .Refused => .Refused, .There => .There } }
+}
 
 /// What a picture is taken with: the camera, and how far it lies between the last two ticks.
 pub struct Looked { pub seen: camera.Seen, pub t: f32 }
@@ -66,7 +80,13 @@ fn Hand.turns(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (m
     r.waits = frame.waits
     let own = !r.room.speaks
     if !own && (h.hands_of != r.hands || h.mine != r.say.hands) { h.binds(r.hands, r.say.hands) }
+    h.glass = device_of(frame)
+    frame.wants_motion = !own && r.say.tilt == .Some(true)
+    h.touches.feel(frame.input, frame.size, frame.mm, h.bound.areas, now)
     let pressed = h.pressed(frame)
+    let (pauses, picks) = h.touches.menu()
+    pressed.pause = pressed.pause || pauses
+    pressed.picks = picks
     h.device = h.held_last(frame)
     h.pad_was = frame.pad
     let goes_on = false
@@ -80,7 +100,7 @@ fn Hand.turns(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (m
         _ => {},
     }
     // Whatever is down now was for the menu.
-    if goes_on { h.mute = std.u16.MAX; h.seats.mute(); frame.input.settle(); r.frame.paused = .None }
+    if goes_on { h.mute = std.u16.MAX; h.seats.mute(); h.touches.mute(); frame.input.settle(); r.frame.paused = .None }
     let seconds = std.num.min(now - (h.last ?? now), LONGEST).to_f32() * 0.000000001
     h.seconds = seconds
     if h.pause.on {
@@ -109,6 +129,7 @@ fn Hand.turns(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (m
     h.owed += seconds
     while h.owed >= sim.DT {
         h.owed -= sim.DT
+        r.frame.touches = h.touches.shown(frame.size)
         let made: Vec<sim.Input> = if own { [h.record(mut frame)] } else { h.cuts(r, mut frame, now, free) }
         if tick(mut r, made.view_of()) is .Some(e) {
             h.broke = e.why.clone()
@@ -146,10 +167,21 @@ fn Hand.feels(mut h: Hand, r: Run, ask: Wanted, mut frame: host.Frame, now: u64,
     let were = [s.look for s in h.seats.seats]
     if !were.is_empty() { h.seats.seats[0].look = h.look; were[0] = h.look }
     let faces: Vec<f32> = [r.faces_of(i) for i in 0..h.bound.seats]
+    h.seats.glass = h.on_glass(r, frame)
     h.seats.feel(h.bound, h.touch, ask, frame, now, seconds, faces)
     // A scene that has the picture has the look too. One who sat down just now looks where their walker does.
     for i in 0..were.len() { if h.seats.seats[i].by is .Some(_) { h.seats.seats[i].look = r.turned(were[i], h.seats.seats[i].look) } }
     if !were.is_empty() { h.look = h.seats.seats[0].look }
+}
+/// What the areas say, and the device of itself while the game wants it. None where there is neither.
+fn Hand.on_glass(mut h: Hand, r: Run, frame: host.Frame) -> Option<Glass> {
+    let m = frame.motion
+    let tells = frame.wants_motion && m.is is .There
+    if tells { if h.level is .None || r.say.level == .Some(true) { h.level = .Some(held_so(m.weight)) } }
+    if !tells && h.touches.is_idle() { return .None }
+    let out = Glass { areas: h.touches.areas.clone() }
+    if tells { out.tilt = tilted(m.weight, h.level ?? (0.0, 0.0), h.touch.tilt_all); out.turned = m.turned; out.shaken = frame.input.shaken }
+    .Some(out)
 }
 /// Where the walker of a seat faces.
 fn Run.faces_of(r: Run, seat: u64) -> f32 {
@@ -161,15 +193,20 @@ fn Hand.cuts(mut h: Hand, r: Run, mut frame: host.Frame, now: u64, free: bool) -
     let point: Option<sim.Point> = if free && !frame.pointer_held && h.aimed is .Some((seen, size)) { h.seats.pointer(frame.input, size) { x, y => r.lens_at(seen, x, y, size) } } else { .None }
     let end = now - std.num.min((h.owed * 1.0e9).to_u64(), now)
     let out = h.seats.cut(h.bound, end, point, r.say.letters == .Some(true))
+    if h.aimed is .Some((seen, size)) { h.touches.tell(mut out, size) { x, y => r.lens_at(seen, x, y, size) } }
     // The axes and what is held go on; what happened once was in this tick.
     let typed = std.mem.take(mut frame.input.typed)
     frame.input.settle()
     frame.input.typed = typed
     out
 }
-/// Shakes the pad of a seat, or in a game for one the pad that was used last.
+/// The shortest that a pad shakes: one tap.
+const ONE_TAP: f32 = 0.04
+/// Shakes what a seat is played with, or in a game for one what was used last: a pad, or the device under the fingers.
 fn Hand.shakes(h: Hand, mut frame: host.Frame, seat: u64, s: kit.Rumble) {
     let r = host.Rumble { strong: std.f32.clamp(s.strong, 0.0, 1.0), weak: std.f32.clamp(s.weak, 0.0, 1.0), seconds: std.f32.clamp(s.seconds, 0.0, 5.0) }
+    if h.device is .Fingers && (h.bound.seats <= 1 || h.seats.is_on_glass(h.bound, seat)) { frame.knock = .Some(r); return }
+    if r.seconds == 0.0 { r.seconds = ONE_TAP }
     if h.bound.seats <= 1 { frame.rumble = .Some(r) } else if h.seats.pad_of(seat) is .Some(id) { frame.rumbles.push((id, r)) }
 }
 /// What is in whose hands now, for what is written on the caps of a screen. Nothing is made anew while that stays.
@@ -214,12 +251,15 @@ fn Hand.pressed(h: Hand, frame: host.Frame) -> text.Pressed {
 }
 
 /// The device that did something in this picture, or else the one of before.
-fn Hand.held_last(h: Hand, frame: host.Frame) -> Device {
+fn Hand.held_last(h: Hand, frame: host.Frame) -> kit.InHand {
+    for f in frame.input.fingers { if f.began { return .Fingers } }
     if frame.input.pressed.len() > 0 || frame.input.buttons_pressed != 0 { return .Keys }
     let p = frame.pad
+    // Before anything was done, and after a pad: what the device itself is played with.
+    let own = if frame.by_fingers { kit.InHand.Fingers } else { kit.InHand.Keys }
     let moved = p.buttons != h.pad_was.buttons || p.left_trigger > 0.3 || p.right_trigger > 0.3 || p.left.shaped(h.touch.move_feel) != host.Stick {} || p.right.shaped(h.touch.look_feel) != host.Stick {}
     // A pad that was pulled out changed too, and is in nobody's hands.
-    if !p.there { .Keys } else if moved { .Pad } else { h.device }
+    if p.there && moved { .Pad } else if h.last is .None || (!p.there && h.device is .Pad) { own } else { h.device }
 }
 
 /// `turn`, and the picture for the small renderer.

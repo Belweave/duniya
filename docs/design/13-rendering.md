@@ -658,7 +658,7 @@ beyond it is dark. Each is laid into the place's own album with its smaller copi
 
 **A drawing.** A view with no light, nothing kept over time and none of the extras is one pass over the things, each dot from four: a map in a corner costs next to nothing.
 
-**What it cannot do yet.** Things are sorted out for each view by its own camera, so four views of a place with very many things draw each up to four times. Smoke and rain are as many in each view as in one picture. A view in the
+**What it cannot do yet.** Things are sorted out for each view by its own camera, so four views of a place with very many things draw each up to four times, each with the mesh that is fine enough for its own dots; what stands lies on the chip once for all of them (section 21). Smoke and rain are as many in each view as in one picture. A view in the
 world is not seen in a flat mirror's picture anew: the mirror shows what the screen shows. `present` tells what the chip took for the whole, not for each view.
 
 **What it takes.** `pkg/gfx/tools/views.sh`: the proof place on a picture of 1920 by 1200, 1306 by 816 of its dots reckoned, frames back to back on a quiet M3, 200 of each in five rounds that take turns. Milliseconds of the chip, the middle
@@ -674,10 +674,51 @@ one and what one of ten is over:
 | four at half the dots | 6.8 (7.0) | |
 | four drawn and not lit | | 4.0 (4.0) |
 
+The same on a quiet Apple M4, 40 frames of each in three rounds: one 7.4, one named 7.0, two 6.7, two and a map 6.5, four 7.8, four at half the dots 5.8; without the extras one 4.2, two 3.3, four 3.6; four drawn and not lit 3.4. In one of the
+three rounds four took 13.4; nobody has looked why.
+
 So the dots are what costs, and they are shared out: four pictures take a twentieth more than one. Two take less than one: they are enlarged by our own way and not by MetalFX, there is a gap, and the second looks at another part of the place;
 which of these it is was not taken apart. A map in a corner is lost in the noise. But four drawings that fill the picture take nearly what four that are lit and have no extras do: a drawing is worth it for a small picture, not for a large one.
 
-## 21. Sources
+## 21. What stands still is told once, and what is small has fewer triangles (D-190)
+
+**What stands** is told once and stays on the chip (`pkg/gfx/src/stand.blood`). The caller's keeper has it in groups of at most 64 things that are near each other; a frame names the groups by a number made of what is in
+them, and brings along only those that no frame had before. So a frame still says everything, in whatever order frames are drawn, and 100,000 things are 1,600 numbers. A thing that begins to move leaves in that picture and is
+told anew from then on; one that has rested for eight pictures is back. The chip draws both from the same bytes, so nobody sees which way a thing went: a test compares fourteen frames to the bit.
+
+**What is seen of it is chosen on the processor**, for each view by one function that says of a ball whether it is outside, partly inside or wholly inside (`seen.blood`): each of a picture's cameras, a mirror, a cone's map, each of a lantern's six, the
+far light's. It is asked of the groups first, so most things are never asked. One view more is one function more. A map whose groups and movers are those of the frame before is not even listed. It needs nothing that a browser
+lacks. Drawing the near ones first was tried and gained nothing on an M4, for coarser meshes sort near from far already. What is hidden behind other things is drawn all the same: nobody has measured what leaving it out would give.
+
+**Coarser meshes** come by themselves when a place is made: a mesh of 128 triangles or more has a few behind it, each with about two fifths of the triangles of the one before (`fewer.blood`, from Bones). The edge whose loss moves the
+surface least goes first; borders and the seams of pictures stay; the same mesh gives the same bytes on every machine. With each goes how far it is off: its surface, and what looks different on it, on a dull thing, on one that
+shines and on polished metal. It is drawn where that is less than one dot of what is shown, an outline half a dot. A shadow map goes by its own dots, a quarter of one: with a whole one a pin near the eye had too thin a shadow. What is clear,
+has holes, or shines like a mirror stays as it is, and so do figures. A game says of a piece `.coarse(3.0)`, `.coarse(0.0)` for never, and `coarse` in `kit.Fine` for everything; at 0 a picture is to the bit what it is with none made.
+
+**A level's stage** looks at a picture's time only at what stirred in the last tick, what does not rest yet and what hangs on a lamp. A level holds 5,000 pieces.
+
+**What it costs.** A night street with six shadow maps and 24 small lamps, 1920x1080, without fog and mirrors, on an Apple M4 (29 December 2026): the median of 90 frames, two rounds that take turns with the program before, on a quiet machine; the balls of 480 triangles.
+
+| In the street | processor before, ms | now | chip before, ms | now | triangles in the picture before | now |
+|---|---|---|---|---|---|---|
+| nothing more | 1.2 | 1.2 | 5.0 | 5.0 | 300 | 300 |
+| 10,000 balls at rest | 3.4 | 1.3 | 8.2 | 6.1 | 4.9 million | 1.0 million |
+| 100,000 balls at rest | 22.8 | 1.5 | 34.5 | 12.7 | 48.8 million | 9.9 million |
+| 3,000 balls that move | 1.9 | 2.0 | 8.5 | 6.1 | 1.5 million | 0.3 million |
+| 10,000 balls that move | 3.6 | 4.1 to 4.3 | 16.9 | 8.4 | 4.9 million | 1.0 million |
+
+What moves is dearer for the processor than it was, by half a millisecond for 10,000: a mesh is chosen for each of them in each of seven views.
+
+The same 100,000 seen from one, two and four places at once, each a part of the picture (section 20): 1.2, 2.0 and 3.1 ms of processor, 12.3, 15.5 and 20.7 of chip, 9.9, 17.4 and 23.0 million triangles. Nothing of what stands is sent again.
+Marble, the Pump House and a new game's yard take what they took: 5.9, 7.0 and 6.3 ms of chip at 2556x1179 with our own upscale, before and after, the middle one of seven moments of a tape. Making their coarser meshes takes 20 ms at the start of
+Marble and 70 at that of the Pump House.
+
+A town of 5,000 pieces, 1,129 of them in the picture, at 1920x1248: a tick takes 0.84 ms, most of it the snapshot that its hash is made of; telling the picture 0.005, packing and sending it 1.3, the chip 4.4.
+
+`look frame many --still 100000 --bare` prints a row. The finished games are other by no more than an rms of 0.5 of 255 (22 pictures); on a walk past 60 balls, through every place where one mesh gives way to the next, 83 of 100,000 dots
+are off by more than 24 of 255.
+
+## 22. Sources
 
 - Iwanicki, "Lighting Technology of The Last of Us", SIGGRAPH 2013.
 - Doghramachi, "Lighting Technology of The Last of Us Part II"; Saraswat, "Low-Level Optimizations"; Kovalovs, "Volumetric Effects"; Brinck and Tang, "The Technical Art", all of The Last of Us Part II, SIGGRAPH 2020.

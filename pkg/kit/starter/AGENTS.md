@@ -17,6 +17,7 @@ changes, only this game's own code is built, in under a second or two.
 | `props/` | models of your own, if you bring any: see below |
 | `FEEL.md` | other feels, each to put in as it stands: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; the edges of a level; two players at one screen, the mouse as a pointer, letters, keys of the player's own |
 | `WORDS.md` | what words can be made of and where they can stand, and two games' worth of it that nobody would take for one another |
+| `TOUCH.md` | a phone, a tablet, a page on one: areas and fingers, the phone itself as a wheel, a knock in the hand, how large a thing must be. A new game has no controls for fingers: this page gives it some, and others |
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `FILM.md` | a scene filmed for a film studio, cut there by hand, and brought back as code |
 | `DRIVES.md`, `drives/` | a kart, a lorry with its trailer, a boat on waves, two aeroplanes, a helicopter: a file each, to be copied into `game/src/` and changed; a road, and rivals who drive it. Nothing the game reads |
@@ -213,5 +214,4 @@ spot. Not packed with Draco or meshopt. `./duniya guide models` has all of it, w
 
 ## What is not there
 
-Faces that move and hands that do things, cloth that the wind takes, people who talk with each other, posts and cover for those who hunt, music that is streamed, saves other than tapes. A page in a browser has no
-sound. On Linux there is no window and no lit picture: `look` shows the place in plain day, and everything else but `app` works.
+Faces that move and hands that do things, cloth that the wind takes, people who talk with each other, posts and cover for those who hunt, music that is streamed, saves other than tapes. On Linux there is no window and no lit picture: `look` shows the place in plain day, and everything else but `app` works.

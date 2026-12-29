@@ -11,14 +11,15 @@
 #   tools/check.sh --full       now and then, on a machine with nothing else to do: every step, and the times are judged.
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
-#   tools/check.sh --only NAME  one step by its short name (clock, pages, vendor, check, tests, bits, program,
+#   tools/check.sh --only NAME  one step by its short name (clock, pages, faults, vendor, check, tests, bits, program,
 #                               lint, one, world, games, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, heard, phone, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
 # A test's time limit is there to end a hang, not to judge a speed. Blood's own 30 s ended two sound tests at a load of 47
 # (6 and 21 s alone, 27 December 2026). Seen to work: with 2000 here the slow tests end as `timeout` and the step is RED.
-export BLOOD_TEST_TIMEOUT_MS=180000
+# 180 s ended one that draws sixty large frames where the processor is the chip, beside another gate (80 to 135 s alone, 29 December 2026).
+export BLOOD_TEST_TIMEOUT_MS=420000
 # A shell that is not a login shell (ssh HOST command) may not have blood on its path.
 command -v blood >/dev/null 2>&1 || PATH="$HOME/.blood/bin:$PATH"
 export PATH
@@ -223,6 +224,10 @@ stranger() {
     # Planted fault: a place that forgets how many its game is for (`hands: s.hands.clone()` taken out of pkg/stage/src/brought.blood).
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/two.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
+    # Three games whose touch has nothing in common, by made-up fingers: two thumbs or a tilted phone, tiles that go with the finger that took them, one finger alone (D-192).
+    # Planted faults: `python3 pkg/stage/tools/plant.py fingers`, and those of host and kit by the same word.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/touch.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     # What is driven, sailed and flown: each within its band, and the same bits as on the other kind of machine (D-189).
     # Planted fault: `keeps` left out of how a tyre slides (`u.road.lets_go * (1.0 - t.keeps)` in pkg/kit/src/drives.blood): who drives wildly no longer stays on the road.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/drives.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
@@ -286,6 +291,10 @@ page() {
     # Planted fault: `events.push(at(e))` taken out of `mousemove` and `mousedown` in pkg/page/web/page.js: RED, the pointer was not heard.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/two.py --page 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
+    # And real touches in a page with the size of a phone (D-192): two of those games, how long a finger takes to the picture beside a mouse, a phone that is tilted, a call that comes.
+    # Planted faults: six in the page's own code, `pkg/kit/tools/touch_plant.py`.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/touch.py --page 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
 }
 
 # What is heard of a page (pkg/page/README.md, Sound): the samples of a tape against `duniya listen`, and a small game that is played into a loudspeaker that is none.
@@ -314,6 +323,9 @@ step clock   "the world has no hidden clock"           no_hidden_clock
 # Every link and path that a page names leads somewhere. Planted faults: six, in `--plants`, which runs first.
 pages() { python3 -B tools/pages.py --plants && python3 -B tools/pages.py; }
 step pages   "what a page names is there"               pages
+# The faults themselves are planted by --plants, in hours; this reads in a second whether each still has its text. Planted faults: three, in `--plants` of its own.
+faults() { python3 -B tools/stale.py --plants && python3 -B tools/stale.py; }
+step faults  "every planted fault finds its text"       faults
 # A folder of the maintainers' own, not in a published copy, has a check of its own.
 [ ! -d private ] || step private "what stays in private/ stays there" private/tools/check.sh
 step vendor  "the two libraries, with our patches"     tools/vendor.sh

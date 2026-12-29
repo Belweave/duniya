@@ -1,0 +1,154 @@
+/// Coarser meshes: the same bytes on every machine, no further off than they say, and drawn where nobody sees the difference.
+namespace gfx
+
+fn hill(i: u32, k: u32) -> f32 { std.f32.sin(i.to_f32() * 0.5) * std.f32.cos(k.to_f32() * 0.4) * 0.4 }
+/// Hills on a square of 24 metres, open all around, with a picture on them.
+fn hills() -> Solid { Solid.sheet(24, 24, [24.0, 24.0], { (u: f32, v: f32) -> V3 => v3(u * 24.0, hill((u * 24.0 + 0.5).to_u32(), (v * 24.0 + 0.5).to_u32()), v * 24.0) }) }
+fn coarsened(move s: Solid, plain: bool = false) -> Solid { s.coarsen(plain); s }
+fn mesh_mark(s: Solid) -> u64 {
+    let b = s.point_bytes()
+    for c in s.corners { b.push_u32_le(c) }
+    std.hash.xxh64(b, 0)
+}
+
+test "a mesh gets the same coarser ones to the bit on every machine" {
+    let marks: Vec<u64> = []
+    for s in [coarsened(Solid.ball(1.0, 32, 16)), coarsened(hills()), coarsened(Solid.ball(0.13, 16, 16), true)] {
+        assert s.coarser.len() >= 2
+        for i in 0..s.coarser.len() {
+            let c: view Coarser = s.coarser[i]
+            assert c.solid.fault() is .None && c.solid.triangles() * 10 <= 7 * (if i == 0 { s.triangles() } else { s.coarser[i - 1].solid.triangles() })
+            assert c.shape <= c.errors[0] && c.errors[0] <= c.errors[1] && c.errors[1] <= c.errors[2]
+            let all = mesh_mark(c.solid)
+            for x in [c.errors[0], c.errors[1], c.errors[2], c.shape] { all = mixed(all, x.to_bits()) }
+            marks.push(all)
+        }
+    }
+    // Taken on an Apple M4. Another number on another machine is a fault, and no reason to change it.
+    if marks != [8610593699384392317, 3825350440855061476, 2354314197796121841, 15831543140998296937, 16795928564390634354, 12188144098703886998, 3771688309534611610, 18405131035922940694, 15307652776851150145, 10432001699508317647] { std.test.fail_msg("$marks") }
+}
+
+test "what is small already gets none, nor what bones bend, and a round thing keeps no hole where its last row meets its first" {
+    assert coarsened(Solid.box(v3(1.0, 1.0, 1.0))).coarser.is_empty() && coarsened(Solid.ball(1.0, 8, 7)).coarser.is_empty()
+    let limb = Solid.ball(1.0, 32, 16)
+    for _ in limb.points { limb.joints.push([0, 0, 0, 0]); limb.weights.push([1.0, 0.0, 0.0, 0.0]) }
+    limb.coarsen()
+    assert limb.coarser.is_empty()
+    // Every edge of a closed thing has a triangle on both sides, by where its ends are.
+    for c in coarsened(Solid.ball(1.0, 32, 16)).coarser {
+        let s = c.solid.welded(true, v3(0.0, 0.0, 0.0), 1.0)
+        let edges: Vec<u64> = []
+        for t in 0..s.tri.len() / 3 { for k in 0..3u64 { edges.push(s.wpos[s.tri[t * 3 + k].to_u64()].to_u64() << 32 | s.wpos[s.tri[t * 3 + (k + 1) % 3].to_u64()].to_u64()) } }
+        edges.sort_unstable()
+        for e in edges { let _ = edges.binary_search(e >> 32 | (e & 0xFFFF_FFFF) << 32)? }
+    }
+}
+
+test "a coarser mesh is no further off than it says, and an open border stays where it is" {
+    for c in coarsened(Solid.ball(1.0, 48, 24)).coarser {
+        for t in 0..c.solid.triangles() {
+            let middle = v3(0.0, 0.0, 0.0)
+            for k in 0..3u64 { middle = middle.add(c.solid.points[c.solid.corners[t * 3 + k].to_u64()].scale(1.0 / 3.0)) }
+            assert std.f32.abs(middle.length() - 1.0) < c.errors[0] * 1.05 + 0.003
+        }
+    }
+    for c in coarsened(hills()).coarser {
+        let border: Vec<(u32, u32)> = []
+        for p in c.solid.points { if p.x == 0.0 || p.z == 0.0 || p.x == 24.0 || p.z == 24.0 { let at = (p.x.to_bits(), p.z.to_bits()); if !border.contains(at) { border.push(at) } } }
+        assert border.len() == 96
+    }
+}
+
+/// How many triangles a ball of half its size takes that is so far from the eye.
+fn drawn(b: Bench, round: SolidId, far: f32, m: Material, coarse: f32) -> u64 needs { Frames } fails { GpuError } {
+    let f = bare(b)
+    f.parts.transparents = true
+    f.things = [Thing { coarse, ..Thing.still(round, 0, Place { position: v3(0.0, 1.0, 0.0 - far), scale: v3(0.5, 0.5, 0.5) }) }]
+    f.materials = [m]
+    f.camera = Camera { eye: v3(0.0, 1.0, 0.0), target: v3(0.0, 1.0, -1.0) }
+    f.camera_before = f.camera
+    Frames.draw(f)?.packs.triangles
+}
+
+test "which one is drawn goes by how far off it would be in the picture, by what shines, and by what the thing allows; a map goes by its own dots" {
+    provide { Frames.TestBox(small()) } { try {
+        let b = Bench.new()?
+        let ball = coarsened(Solid.ball(1.0, 48, 24))
+        let round = Frames.add_solid(ball)?
+        let all = ball.triangles()
+        let (dull, brass) = (Material { base: rgb(0.5, 0.5, 0.5), rough: 0.8 }, Material { base: rgb(0.5, 0.5, 0.5), rough: 0.25, metal: 1.0 })
+        assert drawn(b, round, 1.0, dull, 1.0)? == all && drawn(b, round, 70.0, dull, 1.0)? < all / 10
+        let last = all
+        for i in 1..60u32 {
+            let n = drawn(b, round, i.to_f32(), dull, 1.0)?
+            assert n <= last
+            last = n
+            let (polished, more, never) = (drawn(b, round, i.to_f32(), brass, 1.0)?, drawn(b, round, i.to_f32(), dull, 3.0)?, drawn(b, round, i.to_f32(), dull, 0.0)?)
+            if polished < n || more > n || never != all { std.test.fail_msg("at $i m $n, polished $polished, with three dots $more, with none $never of $all") }
+        }
+        let (matt, bright) = (drawn(b, round, 12.0, dull, 1.0)?, drawn(b, round, 12.0, brass, 1.0)?)
+        if matt >= bright { std.test.fail_msg("polished metal is as coarse as plaster: $bright and $matt") }
+        // With holes, clear, and brighter than the last kind of what shines.
+        for m in [Material { cut: 0.5, ..dull }, Material { clear: 0.5, ..dull }, Material { rough: 0.05, metal: 1.0, ..dull }] { let n = drawn(b, round, 70.0, m, 1.0)?; if n != all { std.test.fail_msg("${m.cut} ${m.clear} ${m.rough}: $n of $all") } }
+        // The lamp's map has the ball too, and the eye stays where it is.
+        let cast: Vec<u64> = []
+        for up in [1.5f32, 24.0] {
+            let f = bare(b)
+            f.parts.shadows = true
+            f.things = [Thing.still(round, 0, Place { position: v3(0.0, 1.0, 0.0), scale: v3(0.5, 0.5, 0.5) })]
+            f.lamps = [Lamp { id: 7, position: v3(0.0, 1.0 + up, 0.0), colour: rgb(9.0, 9.0, 9.0), radius: 30.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.6, outer: 1.1 }, shadow: .Wanted(1) }]
+            cast.push(Frames.draw(f)?.packs.cast_triangles)
+        }
+        assert cast[0] > 0 && cast[1] * 2 < cast[0]
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// How many of a hundred thousand dots of two pictures are apart by more than so many of 255.
+fn dots_apart(a: [u8], b: [u8], by: i32) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() / 4 { for k in 0..3u64 { if (a[i * 4 + k].to_i32() - b[i * 4 + k].to_i32()).abs() > by { n += 1; break } } }
+    n * 100000 / (a.len() / 4)
+}
+
+fn going_by(k: f32) -> Camera { Camera { eye: v3(0.5, 1.6, 14.0 - k * 0.5), target: v3(0.0, 1.0, -20.0 - k * 0.5), near: 0.1, far: 60.0 } }
+
+test "on a walk past a crowd nobody sees that far ones are coarser: no picture is another, also not where one mesh gives way to the next" {
+    provide { std.Unsafe } { try {
+        let (walks, triangles): (Vec<Vec<Vec<u8>>>, Vec<u64>) = ([], [])
+        // With no coarser mesh there, with them, with twelve dots allowed, and with none allowed in the whole picture.
+        for (there, coarse) in [(false, 1.0f32), (true, 1.0), (true, 12.0), (true, 0.0)] { provide { FramesBelow, Frames.Bgpu(small(), How { own: true }) } {
+            let b = Bench.new()?
+            let round = Frames.add_solid(if there { coarsened(Solid.ball(1.0, 32, 16)) } else { Solid.ball(1.0, 32, 16) })?
+            let (walk, many) = (Vec<Vec<u8>>.new(), 0u64)
+            for n in 0u32..24 {
+                let f = bare(b)
+                // Half of them stand, and half are told anew.
+                let keeper = Standing {}
+                for i in 0..60u64 {
+                    let t = Thing.still(round, 1 + (i % 2).to_u32(), Place { position: v3((i % 10).to_f32() * 1.3 - 6.0, 0.4, 6.0 - (i / 10).to_f32() * 5.0), scale: v3(0.4, 0.4, 0.4) })
+                    if i % 2 == 0 { let _ = keeper.put(t) } else { f.things.push(t) }
+                }
+                keeper.into(mut f)
+                f.cut = n == 0
+                f.coarse = coarse
+                // Half a metre in each picture: ten times as fast as one walks, so that each ball comes past each change.
+                f.camera = going_by(n.to_f32())
+                f.camera_before = going_by(n.to_f32() - 1.0)
+                many += Frames.draw(f)?.packs.triangles
+                walk.push(Frames.read(.Shown)?)
+            }
+            walks.push(move walk)
+            triangles.push(many)
+        } }
+        assert triangles[1] * 2 < triangles[0] && triangles[2] < triangles[1] && triangles[3] == triangles[0]
+        for n in 0..24u64 { if walks[0][n] != walks[3][n] { std.test.fail_msg("with none allowed picture $n is another") } }
+        let (most, seen, step) = (0u64, 0u64, 0u64)
+        for n in 0..24u64 {
+            most = std.num.max(most, dots_apart(walks[0][n], walks[1][n], 24))
+            seen = std.num.max(seen, dots_apart(walks[0][n], walks[2][n], 24))
+            if n > 0 { step = std.num.max(step, dots_apart(walks[0][n], walks[0][n - 1], 24)) }
+        }
+        // On an M4 83, 1286 and 24593. The second says that the first is no luck: a mesh that is too coarse is seen.
+        if most > 150 || seen < 600 || step < 5000 { std.test.fail_msg("most $most of 100,000 dots; with twelve dots allowed $seen; from one picture to the next $step; triangles $triangles") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

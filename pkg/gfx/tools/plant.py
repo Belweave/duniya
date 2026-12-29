@@ -17,6 +17,15 @@ import os, re, shutil, subprocess, sys
 SRC = "pkg/gfx/src/"
 ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 
+T_BIT = "what stands is the picture to the bit that it was when every frame told it anew: at rest, when it begins to move, changes colour, goes and comes to rest elsewhere"
+T_SIDES = "a ball is told to be outside a view, inside or neither as its own points are"
+C_BYTES = "a mesh gets the same coarser ones to the bit on every machine"
+C_CLOSED = "what is small already gets none, nor what bones bend, and a round thing keeps no hole where its last row meets its first"
+C_HONEST = "a coarser mesh is no further off than it says, and an open border stays where it is"
+C_WHICH = "which one is drawn goes by how far off it would be in the picture, by what shines, and by what the thing allows; a map goes by its own dots"
+T_VIEWS = "what stands is told once for all views, each sees it to the bit as if it were told anew, a screen among it is drawn, and one that a view must not have is not in that one"
+C_VIEWS = "each view has its own meshes by its own dots: a small one coarser than a large one, and one that is near finer than one that is far"
+C_WALK = "on a walk past a crowd nobody sees that far ones are coarser: no picture is another, also not where one mesh gives way to the next"
 F_STEPS = "each step of quality has no more than the one over it, the highest is what was asked for, and none is enlarged too far"
 F_FEWER = "with half the looks a wide lamp's shadow and a mirror are nearly what they are with all, and the other half is really left out"
 F_COSTED = "each cost is the frame without one part of its own, and only the first is the whole frame"
@@ -85,6 +94,7 @@ F_DISCARD = "no shader throws a dot away: it would cost the chip its early depth
 F_BEHIND = "what stands in a cone is dark behind it and nowhere else, and its shadow goes with it"
 F_GRAZED = "a surface that a lamp only grazes throws no shadow on itself"
 W_FRAME = "the deferred frame has the words over it as the painter without a chip lays them, for one picture, and also from a canvas that another chip drew"
+W_SHORT = "a frame that is one pass, with no light of ours, has the same words over it, with one dot to a dot and with four"
 W_SMALL = "the small renderer has the same words over its picture, and its depth and its ids know nothing of them"
 W_WINDOW = "a window is given the words too, byte for byte as a picture off screen is, by both paths"
 W_REFUSED = "words laid out for another size, and more of them than there is room for, are refused with the numbers"
@@ -179,6 +189,9 @@ PLANTS = [
      "module: module, entry_point: \"fs_words\", targets: [.Some(.{ format: format, blend: .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING)",
      "module: module, entry_point: \"fs_words\", targets: [.Some(.{ format: format, blend: .Some(bgpu_types.BlendState.ALPHA_BLENDING)",
      "test", W_SMALL, "the furthest byte is"),
+    ("words: over a frame that is one pass they are blended so", "words.blood",
+     "BlendState.PREMULTIPLIED_ALPHA_BLENDING) })] }),\n        depth_stencil", "BlendState.ALPHA_BLENDING) })] }),\n        depth_stencil",
+     "test", W_SHORT, "the furthest byte is"),
     ("words: the small renderer forgets them in a window", "bgpu.blood",
      "by: .Some(tonemap), words: over }, words)", "by: .Some(tonemap), words: over }, Inked {})",
      "test", W_WINDOW, "assert bytes_apart(bytes, render(test_scene(0.6), sizes.output)?.colour) == 0"),
@@ -289,8 +302,8 @@ PLANTS = [
     ("views: a screen in itself goes on for ever as the first one", "views.blood",
      "if level > std.num.min(std.num.max(v.deep, 1), DEEPEST) {", "if level > DEEPEST {",
      "test", V_DEEP, ""),
-    ("views: what is hidden from one view is hidden from none", "frame_pack.blood",
-     "    if f.things[i].hidden_in & view != 0 { return false }\n", "",
+    ("views: what is hidden from one view is hidden from none", "seen.blood",
+     "(asked.casting && !t.casts) || t.hidden_in & asked.bit != 0 { continue }", "(asked.casting && !t.casts) { continue }",
      "test", V_HIDDEN, ""),
     ("views: what several views left is taken for this frame's own past", "views.blood",
      "    g.pack.number = 0\n    g.pack.star = [NO_BOX; 3]\n}", "}",
@@ -325,8 +338,8 @@ PLANTS = [
     ("frame: a cone only a little larger takes the map", "shadow_maps.blood",
      "const KEEPS: f32 = 1.15", "const KEEPS: f32 = 1.0",
      "test", F_FADE, "assert holds(held, 1) == 1.0"),
-    ("frame: everything is drawn into every shadow map", "frame_pack.blood",
-     "    across * cos - along * sin <= radius\n", "    across * cos - along * sin <= radius + 1000.0\n",
+    ("frame: everything is drawn into every shadow map", "seen.blood",
+     "    if across > radius { return -1 }", "    if across > radius + 1000.0 { return -1 }",
      "test", F_REDRAW, "assert casts >= 3 && casts <= 5"),
     ("frame: what is beside the picture is drawn", "frame_pack.blood",
      "    if across > radius * std.f32.sqrt(l.scale_x * l.scale_x + 1.0) { return false }\n", "",
@@ -547,7 +560,7 @@ PLANTS = [
      "1.0 / ENLARGED_AT_MOST, 1.0)", "1.0, 1.0)",
      "test", F_SHOWN_AT, "width: 1306"),
     ("frame: a window with no dots is shown a frame", "frames.blood",
-     "    if size.dots() == 0 { return false }\n", "",
+     "    if size.dots() == 0 { k.brings(f.brought)?; return false }\n", "",
      "test", F_FOLLOWS, "has no dots"),
     ("frame: the glare is made of all light and not of what shines", "finish.blood",
      "c * (x4 / (1.0 + x4))", "c * (x4 / (0.000001 + x4))",
@@ -679,8 +692,8 @@ PLANTS = [
     ("look: a fault is said with the line of the whole text", "own_shaders.blood",
      '"line ${line - first}"', '"line $line"',
      "test", L_OWN, "does not say `line 3`"),
-    ("look: what names a refused shader is not drawn", "frame_pack.blood",
-     "{ by[i] = k.shaders[i] }", "{ by[i] = true }",
+    ("look: what names a refused shader is not drawn", "seen.blood",
+     " && k.shaders[s.index.to_u64()] { s.index", " { s.index",
      "test", L_OWN, "the picture is another"),
     ("look: the last look has the whole picture's light and not the dot's", "own_shaders.blood",
      "let made = last_look(at, shown);", "let made = last_look(at, shown * 0.5);",
@@ -695,7 +708,7 @@ PLANTS = [
      "std.f32.floor(c.dot(side) / dot) * dot", "c.dot(side)",
      "test", L_BOXES, "went on by"),
     ("look: a far light's map is drawn in every frame", "star.blood",
-     "if b.shows == k.star[at].shows {", "if false {",
+     "if b.shows != k.star[at].shows {", "if true {",
      "test", L_STAR, "nothing moved and"),
     ("look: a far light's shadow is as sharp from any height", "star.blood",
      "* wide * 0.5 / dot_wide, 1.5, 90.0)", "* 0.0 / dot_wide, 1.5, 90.0)",
@@ -802,7 +815,7 @@ PLANTS = [
     ("lantern: a map ends where the next begins", "shadow_maps.blood",
      "const FACE_RIM: f32 = 8.0", "const FACE_RIM: f32 = 0.0", "test", "a look into a lantern's map from where the next one begins, six dots to the side, still falls on that map, however fine it is", "the next map begins"),
     ("lantern: every map has all that stands about", "frame_pack.blood",
-     "if bits & face == 0 || !(if cut", "if !(if cut", "test", R_RESTS, "of the balls"),
+     "face_holds(its_face, side, l.radius, p.sub(l.position), r)", "0", "test", R_RESTS, "of the balls"),
     ("lantern: a map is drawn that lights nothing seen", "frame_pack.blood",
      "        if sees { seen |= 1 << face }", "        if sees || true { seen |= 1 << face }", "test", R_UNSEEN, "k.packs.redrawn <= 5"),
     ("lantern: one has a part of its maps", "shadow_maps.blood",
@@ -821,11 +834,63 @@ PLANTS = [
      "k.far_from(lens, centre, radius, if round { radius * 0.5 } else { 0.0 })", "k.far_from(lens, centre, radius, 0.0)", "test", R_AMONG, "the maps went to"),
     ("lantern: those with none are named in any order", "frame_pack.blood",
      "            if next is .Some(x) && !a.before(x) { continue }\n", "", "test", R_AMONG, "is named before nearer ones"),
+    # What stands is told once, and coarser meshes.
+    ("stand: a group's number forgets the colours in it", "stand.blood",
+     "for x in [t.tint.r, t.tint.g, t.tint.b, t.lit, t.coarse] {", "for x in [t.lit, t.coarse] {",
+     "test", T_BIT, "are others when it stands"),
+    ("stand: of two in one place the one that is met first is seen", "seen.blood",
+     "if ordered { continue }", "if true { continue }",
+     "test", T_BIT, "are others when it stands"),
+    ("stand: a thing that stands is where it was before the last", "stand.blood",
+     "for i in 0..b.things.len() { put_thing(mut k.fresh, b.things[i], false,", "for i in 0..b.things.len() { put_thing(mut k.fresh, Thing { now: b.things[0].now, ..b.things[i] }, false,",
+     "test", T_BIT, "are others when it stands"),
+    ("stand: a group that is partly in the view is all in it", "seen.blood",
+     "if ahead >= l.near + radius && across <= 0.0 - wide && along <= 0.0 - high { 1 } else { 0 }", "1",
+     "test", T_SIDES, "wrongs"),
+    ("coarser: a mesh loses its triangles in another order", "fewer.blood",
+     "const SHARE: f32 = 0.42", "const SHARE: f32 = 0.43",
+     "test", C_BYTES, "marks != "),
+    ("coarser: a round thing has a hole where it begins", "coarser.blood",
+     "let grid = 50000.0 / radius", "let grid = 1000000000.0 / radius",
+     "test", C_CLOSED, "NotFound"),
+    ("coarser: a mesh says that it is not off at all", "coarser.blood",
+     "s.coarser.push(Coarser { solid: s.from_soup(l.soup), errors: [l.errors[0], l.errors[1], l.errors[2]],", "s.coarser.push(Coarser { solid: s.from_soup(l.soup), errors: [0.0, 0.0, 0.0],",
+     "test", C_HONEST, "c.errors[0]"),
+    ("coarser: a thing that must never be coarser is", "seen.blood",
+     "span.coarser > 0 && t.coarse > 0.0 && r > 0.0 { t.coarse * span.radius / r }", "span.coarser > 0 && r > 0.0 { std.f32.max(t.coarse, 1.0) * span.radius / r }",
+     "test", C_WHICH, "with none"),
+    ("coarser: polished metal is as coarse as plaster", "coarser.blood",
+     "l.errors[kind.to_u64()]", "l.errors[0]",
+     "test", C_WHICH, "as coarse as plaster"),
+    ("coarser: what has holes loses them", "coarser.blood",
+     "if m.cut > 0.0 || m.clear > 0.0 { NO_KIND }", "if m.clear > 0.0 { NO_KIND }",
+     "test", C_WHICH, "0.5 0.0 0.8: "),
+    ("coarser: a map is drawn from the finest however far the lamp is", "frame_pack.blood",
+     "casting: true, eye, dots: f.asks(dots) }", "casting: true, eye, dots: 0.0 }",
+     "test", C_WHICH, "cast[1]"),
+    ("coarser: a far thing is so coarse that one sees it", "coarser.blood",
+     "l.shape * 2.0) }) > may { return fine }", "l.shape * 2.0) }) > may * 12.0 { return fine }",
+     "test", C_WALK, "of 100,000 dots"),
+    ("stand: what stands and is hidden from a view is in it", "seen.blood",
+     "if to == LEFT_OUT || r.hidden_in & asked.bit != 0 { continue }", "if to == LEFT_OUT { continue }",
+     "test", T_VIEWS, "are others when it stands"),
+    ("stand: a view beside the first has what moves in the place of what stands", "frame_pack.blood",
+     "    k.first_mover = of.first_mover\n", "",
+     "test", T_VIEWS, "are others when it stands"),
+    ("stand: a screen that stands is not looked for", "views.blood",
+     "    for i in stands.here {\n", "    for i in stands.here {\n        if true { break }\n",
+     "test", T_VIEWS, "and the screen is the fourth"),
+    ("coarser: every view goes by the dots of the whole picture", "views.blood",
+     "output: out, fog: [cells_of", "output: Size { height: all.output.height, ..out }, fog: [cells_of",
+     "test", C_VIEWS, "triangles: "),
+    ("coarser: a frame that wants none still has them", "seen.blood",
+     "if f.coarse > 0.0 { dots / f.coarse } else { 0.0 }", "dots / std.f32.max(f.coarse, 1.0)",
+     "test", C_WALK, "triangles[3] == triangles[0]"),
 ]
 
 # The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures, of brought surfaces, five of a film, fifteen of the looks (sky, sun, lens, streaks, mirrors, skin, shaders), three of things that a game shows, sixteen of several views, ten of what a frame needs, four more of lamps to all sides, and two of dots that follow the time. One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 5 + 15 + 3 + 10 + 2 + 16 + 4
+ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 5 + 15 + 3 + 10 + 2 + 16 + 4 + 3 + 1 + 2
 
 
 def run(args):

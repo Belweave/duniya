@@ -1,0 +1,130 @@
+/// Coarser meshes of a mesh, made by themselves (fewer.blood), and which of them is drawn. A mesh of many triangles has a few more behind it, each with about two fifths of the triangles of the
+/// one before, and with each goes how far it is off: its surface, and what looks different on it. One is drawn where that is less than a dot of the picture that is shown, so what is far costs
+/// little and nobody sees where one mesh gives way to the next. A shadow map asks only for the surface, and goes by its own dots.
+namespace gfx
+
+/// A coarser mesh. `errors`, in metres of the mesh: what looks different on it, on a dull surface, on one that shines and on polished metal. `shape`: how far its surface is off.
+pub struct Coarser { pub solid: Solid, pub errors: [f32; 3], pub shape: f32 }
+
+/// A mesh with fewer triangles has little to give, and one with more would keep a level waiting.
+const COARSER_FROM: u64 = 128
+const COARSER_TO: u64 = 200000
+/// How much brighter or darker each of the three kinds of surface gets where its normal turns (`shine_of`): the most of its kind. What shines more than the last is always drawn as it is.
+const SHINES: [f32; 3] = [1.5, 6.0, 40.0]
+const NO_KIND: u8 = 3
+/// A highlight is as wide as the square of the roughness, and as bright as what is thrown back.
+fn shine_kind(m: Material) -> u8 {
+    let rough = std.f32.max(m.rough * (1.0 - 0.7 * std.f32.clamp(m.wet, 0.0, 1.0)), 0.05)
+    let shine = 1.0 + 2.0 * (0.04 + 0.96 * m.metal) / (rough * rough)
+    if m.cut > 0.0 || m.clear > 0.0 { NO_KIND } else if shine <= SHINES[0] { 0 } else if shine <= SHINES[1] { 1 } else if shine <= SHINES[2] { 2 } else { NO_KIND }
+}
+
+/// Makes the coarser meshes of this one, if it is worth it: about three microseconds a triangle on an M4. The same mesh gets the same bytes on every machine. A mesh that goes with bones gets none.
+/// `plain`: no picture lies on it, so where on a picture its corners are does not matter, and a round thing has no seam.
+pub fn Solid.coarsen(mut s: Solid, plain: bool = false) {
+    s.coarser.clear()
+    if s.triangles() < COARSER_FROM || s.triangles() > COARSER_TO || !s.joints.is_empty() || s.fault() is .Some(_) { return }
+    let (low, high) = (s.points[0], s.points[0])
+    for p in s.points { low = v3(std.f32.min(low.x, p.x), std.f32.min(low.y, p.y), std.f32.min(low.z, p.z)); high = v3(std.f32.max(high.x, p.x), std.f32.max(high.y, p.y), std.f32.max(high.z, p.z)) }
+    let (centre, radius) = (low.add(high).scale(0.5), 0.0f32)
+    for p in s.points { radius = std.f32.max(radius, p.sub(centre).length()) }
+    if radius <= 0.0 { return }
+    let chain = fewer.Chain.of_all(s.welded(plain, centre, radius), radius, SHINES)
+    while !chain.over {
+        if chain.step(std.u32.MAX.to_u64()) is .Some(l) {
+            if l.errors[0] == fewer.NEVER { break }
+            s.coarser.push(Coarser { solid: s.from_soup(l.soup), errors: [l.errors[0], l.errors[1], l.errors[2]], shape: l.shape })
+        }
+    }
+}
+/// How many points and corners it takes on the chip, its coarser ones with it.
+pub fn Solid.takes(s: Solid) -> (u64, u64) {
+    let (points, corners) = (s.points.len(), s.corners.len())
+    for c in s.coarser { points += c.solid.points.len(); corners += c.solid.corners.len() }
+    (points, corners)
+}
+
+/// The points that lie in one place are one place, and those that also look alike are one corner.
+fn Solid.welded(s: Solid, plain: bool, centre: V3, radius: f32) -> fewer.Soup {
+    let n = s.points.len()
+    let words: Vec<u32> = Vec.with_capacity(n * 3)
+    // A round thing's last row should end where its first began, and does so but for a sine's last bit: that is no border. The share of a step keeps what lies on 0 off its edge.
+    let grid = 50000.0 / radius
+    for p in s.points { let d = p.sub(centre); for x in [d.x, d.y, d.z] { words.push((x * grid + 60000.37).to_u32()) } }
+    let (place, first) = fewer.weld(n, 3, words)
+    let looks: Vec<u32> = Vec.with_capacity(n * 10)
+    let attr: Vec<f32> = Vec.with_capacity(n * fewer.ATTRS)
+    for i in 0..n {
+        let c = if s.colours.is_empty() { Colour { r: 1.0, g: 1.0, b: 1.0 } } else { s.colours[i] }
+        let uv = if plain || s.uvs.is_empty() { [0.0f32, 0.0] } else { s.uvs[i] }
+        looks.push(place[i])
+        for x in [s.normals[i].x, s.normals[i].y, s.normals[i].z, c.r, c.g, c.b, if !s.mirrored.is_empty() && s.mirrored[i] { 1.0 } else { 0.0 }, uv[0], uv[1]] { looks.push((x + 0.0).to_bits()); attr.push(x) }
+    }
+    let (corner, from) = fewer.weld(n, 10, looks)
+    let out = fewer.Soup { locked: Vec.filled(first.len(), false) }
+    for i in first { for x in [s.points[i.to_u64()].x, s.points[i.to_u64()].y, s.points[i.to_u64()].z] { out.pos.push(x) } }
+    for i in from {
+        out.wpos.push(place[i.to_u64()])
+        out.src.push(i)
+        for k in 0..fewer.ATTRS { out.attr.push(attr[i.to_u64() * fewer.ATTRS + k]) }
+    }
+    for c in s.corners { out.tri.push(corner[c.to_u64()]) }
+    out
+}
+/// A mesh for the chip again. What is not weighed comes from the point that a corner was.
+fn Solid.from_soup(s: Solid, l: fewer.Soup) -> Solid {
+    let o = Solid { points: Vec.with_capacity(l.wpos.len()), normals: Vec.with_capacity(l.wpos.len()), corners: l.tri.clone() }
+    for w in 0..l.wpos.len() {
+        let (a, was) = (w * fewer.ATTRS, l.src[w].to_u64())
+        let n = v3(l.attr[a], l.attr[a + 1], l.attr[a + 2])
+        o.points.push(l.at(l.wpos[w]))
+        o.normals.push(n)
+        if !s.tangents.is_empty() { let t = s.tangents[was]; let flat = t.sub(n.scale(n.dot(t))); o.tangents.push(if flat.length() > 0.0001 { flat.unit() } else { t }) }
+        if !s.uvs.is_empty() { o.uvs.push([l.attr[a + 7], l.attr[a + 8]]) }
+        if !s.colours.is_empty() { o.colours.push(Colour { r: l.attr[a + 3], g: l.attr[a + 4], b: l.attr[a + 5] }) }
+        if !s.mirrored.is_empty() { o.mirrored.push(s.mirrored[was]) }
+    }
+    o
+}
+
+/// Where the coarser meshes of a mesh lie on the chip: behind what is there. `solid` is the place of the mesh itself, and `spans` ends with it.
+fn FramePack.lay_coarser(mut k: FramePack, s: Solid, spans: [SolidSpan]) {
+    for c in s.coarser {
+        let (points, corners) = taken(spans, k.coarser)
+        let it = spans[spans.len - 1]
+        k.coarser.push(SolidSpan { first_corner: corners.to_u32(), corners: c.solid.corners.len().to_u32(), first_point: points.to_u32(), points: c.solid.points.len().to_u32(), centre: it.centre, radius: it.radius, errors: c.errors, shape: c.shape, finer: spans.len.to_u32() })
+    }
+}
+/// The first point and the first corner that no mesh has.
+fn taken(spans: [SolidSpan], coarser: [SolidSpan]) -> (u64, u64) {
+    let (points, corners): (u64, u64) = (std.num.max(points_taken(spans), points_taken(coarser)), 0)
+    for one in spans { corners = std.num.max(corners, (one.first_corner + one.corners).to_u64()) }
+    for one in coarser { corners = std.num.max(corners, (one.first_corner + one.corners).to_u64()) }
+    (points, corners)
+}
+/// Every mesh of a frame, the coarser ones behind those that a frame names, and each says which is the next.
+fn FramePack.join_coarser(k: FramePack, mut spans: Vec<SolidSpan>) {
+    let named = spans.len()
+    for i in 0..k.coarser.len() {
+        let c = k.coarser[i]
+        let of = if i > 0 && k.coarser[i - 1].finer == c.finer { named + i - 1 } else { (c.finer - 1).to_u64() }
+        spans.push(SolidSpan { coarser: 0, ..c })
+        spans[of].coarser = (named + i + 1).to_u32()
+    }
+}
+
+/// A shadow near the eye is drawn with several dots of the picture for one of its map, and its edge tells more than the thing that throws it: a map asks for a quarter of its own dots.
+const MAP_PARTS: f32 = 4.0
+
+/// The mesh that is fine enough: of a mesh and its coarser ones the last that is off by less than `may`, in metres of the mesh. An outline is seen first: of that it is half as many. In a map
+/// (`casting`) only the surface counts.
+@inline fn fine_enough(spans: [SolidSpan], solid: u32, may: f32, kind: u8, casting: bool) -> u32 {
+    let fine = solid
+    loop {
+        let next = spans[fine.to_u64()].coarser
+        if next == 0 { return fine }
+        let l: view SolidSpan = spans[(next - 1).to_u64()]
+        if (if casting { l.shape * MAP_PARTS } else { std.f32.max(l.errors[kind.to_u64()], l.shape * 2.0) }) > may { return fine }
+        fine = next - 1
+    }
+}

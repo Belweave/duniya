@@ -64,8 +64,10 @@ def built(ws, entry, to, kind):
 TURNS = [f"UIInterfaceOrientation{w}" for w in ("LandscapeRight", "LandscapeLeft", "Portrait", "PortraitUpsideDown")]
 
 
-def info(name, identifier, version, program, packs, half, kind):
+def info(name, identifier, version, program, packs, half, kind, motion=""):
     return {
+        # Apple ends an app that asks how it is held and has not said why. Without it our host does not ask, and the game is told that it may not know.
+        **({"NSMotionUsageDescription": motion} if motion else {}),
         "CFBundleName": name, "CFBundleDisplayName": name, "CFBundleIdentifier": identifier, "CFBundleExecutable": program, "CFBundleShortVersionString": version, "CFBundleVersion": version,
         "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0", "CFBundleSupportedPlatforms": [KINDS[kind][4]], "LSRequiresIPhoneOS": True, "MinimumOSVersion": OLDEST, "UIDeviceFamily": [1, 2],
         "UIRequiredDeviceCapabilities": ["arm64", "metal"],
@@ -75,13 +77,13 @@ def info(name, identifier, version, program, packs, half, kind):
         "DuniyaPacks": packs, "DuniyaHalf": half}
 
 
-def lay(new, program, name, identifier, version, packs, notices, half, kind):
+def lay(new, program, name, identifier, version, packs, notices, half, kind, motion=""):
     """The bundle, flat as a phone has it. `packs` are pairs: a file, and its path in the bundle."""
     shutil.rmtree(new, ignore_errors=True); new.mkdir(parents=True)
     shutil.copy(program, new / identifier.split(".")[-1])
     for f, at in packs: (new / at).parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(f, new / at)
     (new / "Notices.txt").write_text(notices)
-    (new / "Info.plist").write_bytes(plistlib.dumps(info(name, identifier, version, identifier.split(".")[-1], sorted(at for _, at in packs), half, kind)))
+    (new / "Info.plist").write_bytes(plistlib.dumps(info(name, identifier, version, identifier.split(".")[-1], sorted(at for _, at in packs), half, kind, motion)))
 
 
 def program_of(app): return plistlib.loads((Path(app) / "Info.plist").read_bytes())["CFBundleExecutable"]
@@ -146,8 +148,11 @@ def make(manifest, out, kinds, half=None):
     for k in kinds: sdk(k)
     app = page.read(manifest)
     if app["program"] == app["folder"]: raise Refused(f"{manifest} brings a program of its own, and only the engine's (`pkg/stage/app`) is made for a phone yet")
+    motion = app.get("motion", "")
+    if not isinstance(motion, str) or len(motion) > 200: raise Refused("`motion` in the manifest is one sentence for the player: why the game wants to know how the phone is held")
     app["page"] = {"folder": str(ROOT / "pkg/stage/app/phone")}
     half = Path(half).resolve() if half else (app["folder"] / app["half"]).resolve()
+    if not motion and any("wants_tilt(" in f.read_text() for f in half.glob("*.blood")): print(f"NOTE the game wants to know how the phone is held, and {manifest} does not say why: the player's phone will not tell it. Add \"motion\": \"one sentence\"")
     ws, used, the_id = page.workspace(app, half)
     works = [lambda k=k: built(ws, "stage_phone.start", SCRATCH / f"program-{k}", k) for k in kinds]
     # A level says which files it has only when it runs: the same program is made for this Mac and asked.
@@ -160,7 +165,7 @@ def make(manifest, out, kinds, half=None):
     notices = ship.notices(app, used)
     for k in kinds:
         new, final = SCRATCH / f"new-{k}.app", Path(out) / "phone" / k / f"{app['name']}.app"
-        lay(new, SCRATCH / f"program-{k}", app["name"], app["identifier"], app["version"], [(app["folder"] / p["file"], ship.in_bundle(p)) for p in app["packs"]], notices, the_id, k)
+        lay(new, SCRATCH / f"program-{k}", app["name"], app["identifier"], app["version"], [(app["folder"] / p["file"], ship.in_bundle(p)) for p in app["packs"]], notices, the_id, k, motion)
         if put(new, final, k): return 1
         print(f"made {final}\n  half={the_id}\n  {(final / app['identifier'].split('.')[-1]).stat().st_size:>10,} bytes  program\n  {ship.size(final):>10,} bytes  all\n  held: {RULES}; seconds={time.time() - began:.0f}", flush=True)
     return 0
