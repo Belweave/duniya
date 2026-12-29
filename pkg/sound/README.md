@@ -34,7 +34,7 @@ let report = sound.analyse(m.record("ten seconds", 10.0))        // and its text
 | `qoa_encode`, `decode`, `unpacking` | A clip packed to a fifth of a 16-bit WAV, for a game's page, and back. `decode` reads either kind, by its first four bytes. `unpacking` and `step(frames)` read one while a game plays on: a piece asks for no memory. |
 | `Mixer.add`, `play`, `play_at` | A clip kept, and a voice of it. `Play` says bus, gain, pitch, pan, priority, loop, the exact sample to start on (`at`), where in the sound (`from`), fade and place. |
 | `Voice` | A slot and the how-manieth voice in it. After its sound has ended every call with it does nothing. `stop`, `pause`, `set_gain`, `set_pitch`, `set_pan`, `move_to`, `set_place`, `playing`, `level`. |
-| `Place`, `Listener` | Where a sound is, how it spreads (a point, a ball, a box, a line, a cone) and dies away; where the ears are and how wide the head. |
+| `Place`, `Listener` | Where a sound is, how it spreads (a point, a ball, a box, a line, a cone) and dies away; where the ears are and how wide the head. `Mixer.others` are more of them at the same loudspeakers: each sound is heard by the nearest. |
 | `occlude`, `muffle` | How much stands between the ears and a voice, 0 to 1: asked of a ray function, or told by a world that worked it out on its tick. |
 | `Room`, `ReverbZone`, `Surface` | A room by its size and what it is made of. The two that matter most to the ears ring, and blend. |
 | `MASTER MUSIC EFFECTS SPEECH AMBIENCE`, `bus` | Buses with a fader, `mute`, `solo`, `send`, `duck` and effects (`add_fx`: equaliser, compressor, limiter, reverb, delay, chorus, distortion). Speech lowers music by 8 dB and ambience by 5. Buses that feed each other in a circle are refused. |

@@ -130,6 +130,18 @@ In `light.blood`, into the list under `lamps`. In a hand, `at` does not count, a
 piece that is `.with` it and `.air()`, as a lantern of `RECIPES.md`. No hash
 knows of it unless you ask `kit.lamp_shines_at`. What is in a hand has no name: it is where the lamp is, and `kit.lamp_now` says where that is.
 
+**A lantern that throws shadows all round:** no `to`, and `round_shadow: true`. Standing, hanging, swinging or in a hand, it is the same word.
+
+```blood
+        kit.Lamp { name: "post", at: kit.at(-3.0, 2.4, 4.0), colour: kit.rgb(14.0, 9.0, 4.0), reach: 9.0, round_shadow: true, bulb: 0.05 }
+```
+
+`bulb` is how large the light is, in metres: at 0 a shadow is sharp everywhere, at 0.3, a paper lantern, it is soft a step behind what throws it. Frame, lid and
+the arm it hangs from are `.with("post")` and throw none; what is not shuts the light in, and `look` says so. A lantern takes six maps of shadows and a cone one, out of one
+store: six for the cones and six for each lantern, at most 24. Of more, those that matter most in the picture have them, and `look` names the rest under `asks`. The
+light's `lamp_maps: kit.LampMaps { many: 12, dots: 2048 }` says how many there are and how fine. One at rest costs about a millisecond, one that moves a little more. What the
+game shows by `kit.shows` throws its shadow there as the level's things do.
+
 ## A scene
 
 In `game.blood`, above `State`. What happens when, in seconds from the beginning; `gives` is the last.

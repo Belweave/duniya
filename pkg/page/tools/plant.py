@@ -91,6 +91,7 @@ HEARD = [
     ("it glides from nothing and not from where it was", "2 * past[kept - 2 + side & mask] - past[back + side & mask]", "0 * past[back + side & mask]", "sound_check.py order", "eight gaps in a tone"),
     ("a piece begins with its second sample", "this.parts.shift(); this.at = 0 }\n        if", "this.parts.shift(); this.at = 1 }\n        if", "sound_check.py order", "numbered samples"),
     ("a stretch that was missed is not counted", "&& !this.ends) this.missed++", "&& !this.ends) this.missed += 0", "sound_check.py live", "300 ms late"),
+    ("a page keeps too little ready for one late frame", "this.parts.push(data); return", "let n = -2 * this.at; for (const p of this.parts) n += p.length; const most = Math.max(0, 3000 - n); this.played += Math.max(0, data.length - most) / 2; if (most) this.parts.push(data.slice(0, most)); return", "sound_check.py live", "40 ms late"),
     ("a page that is hidden runs dry", "document.hidden ? 'rest' : 'go on'", "'go on'", "sound_check.py live", "hidden, the page falls silent"),
     ("the loudspeaker is not woken by a click", "['mousedown', 'pointerup', 'keydown']", "['keydown']", "sound_check.py live", "did not come to be"),
     ("a loudspeaker that died is not told of", "lose('the loudspeaker was lost')", "0", "sound_check.py broken", "a loudspeaker that dies"),

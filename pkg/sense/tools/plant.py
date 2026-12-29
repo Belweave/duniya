@@ -119,7 +119,7 @@ PLANTS = [
      '    if found > 1 { fail Error { code: "two_such_things"', '    if found > 99 { fail Error { code: "two_such_things"',
      "test", BEHIND, 'assert code_for(twins.clone(), .Behind { thing: "twin" }) == "two_such_things"'),
     ("a camera with no angle is taken", "frame.blood",
-     "    if c.fov_y <= 0.01 || c.fov_y >= 3.1 || c.near <= 0.0 || c.far <= c.near {", "    if c.fov_y >= 3.1 || c.near <= 0.0 || c.far <= c.near {",
+     "    if c.fov_y <= 0.001 || c.fov_y >= 3.1 || c.near <= 0.0 || c.far <= c.near {", "    if c.fov_y >= 3.1 || c.near <= 0.0 || c.far <= c.near {",
      "test", REFUSED, "fov_y: 0.0 })) == \"bad_view\""),
     ("a ball's outline is taken to be its middle", "frame.blood",
      "        let (x0, x1) = outline(c.x, c.z, r)\n", "        let (x0, x1) = outline(c.x, c.z, r * 0.5)\n",

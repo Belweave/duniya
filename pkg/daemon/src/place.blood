@@ -105,10 +105,10 @@ priv fn took_up(mut s: daemon.Scene, input: sim.Input) needs { daemon.Stage } {
     let _ = beside<()>(mut s) { mut r => r.took(input) }
 }
 
-/// After the world was put to another tick: everything is where it is now, and the figure stands there.
+/// After the world was put to another tick: everything is where it is now, and everybody stands as they stood there.
 priv fn put_there(mut s: daemon.Scene) needs { daemon.Stage } {
     if s.shown.is_empty() || s.sessions.is_empty() { return }
-    let _ = beside<()>(mut s) { mut r => r.settle() }
+    let _ = beside<()>(mut s) { mut r => r.goes_back() }
     Stage.asks(s.sessions[0], mut s.world, mut s.shown[0])
 }
 
@@ -197,18 +197,34 @@ pub struct LitSight {
     pub props: Vec<str>
     pub lamps: Vec<str>
     pub lamp_places: Vec<gfx.V3>
-    /// Lamps with no shadow whose light ends before the place they are aimed at (`stage.Run.cut_short`).
+    /// Lamps with no shadow whose light ends before the place they are aimed at (`stage.Run.cut_short`), and lanterns that stand in their own (`stage.Stage.shut_in`).
     pub cut_short: Vec<str> = []
     pub light: Option<daemon.DrawnWith> = .None
     /// The words are on it: it is what the player sees, and not from somewhere else.
     pub words: bool
+    /// The pictures that this one is made of (`kit.panes`), those on it, the first one first; empty where it is one.
+    pub panes: Vec<daemon.PaneAt> = []
     /// What the game wants of the parts of its models that cannot be (`stage.Shifted`).
     pub wrong: Vec<str> = []
 }
 
+/// One of them: what the frame knows it by, its camera, and whose figure is the player's in it, by its number in a report. 0: nobody's.
+pub struct PaneAt { pub name: str, pub key: u64, pub camera: gfx.Camera, pub at: [f32; 4], pub player: u32 = 0 }
+/// How `--pane` is handed on where a view is: a view of its own is never written so.
+pub const PANE: str = "pane:"
+
+/// The largest picture of a shape that a screen has room for. Half of each side is even, as a film wants it.
+priv fn fitted(shape: f32, size: gfx.Size) -> gfx.Size {
+    let (w, h) = (size.width.to_f32(), size.height.to_f32())
+    let k = std.f32.clamp(shape, 0.1, 10.0)
+    let (x, y) = if k > w / h { (w, w / k) } else { (h * k, h) }
+    gfx.Size { width: std.num.max(x.to_u32() / 4 * 4, 64), height: std.num.max(y.to_u32() / 4 * 4, 64) }
+}
+priv fn named(all: Vec<str>) -> str { let out = ""; for x in all { if x.is_empty() { continue }; if !out.is_empty() { out.push(", ") }; out.push("`$x`") }; out }
+
 pub fn Scene.is_place(s: daemon.Scene) -> bool { !s.place.is_empty() }
 
-/// The place as a picture is drawn from it. `view` is empty for what the player sees. `on_chip` is the mark of what the chip holds, 0 for nothing.
+/// The place as a picture is drawn from it. `view` is empty for what the player sees, and `pane:left` for one of the pictures which that is made of, as large as it fits on the screen. `on_chip` is the mark of what the chip holds, 0 for nothing.
 pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.OnScreen, on_chip: u64) -> daemon.LitSight needs { daemon.Stage } fails { cmd.Refusal } {
     let sight = s.sight(session)?
     let ask = sense.Ask.of(move sight.things)
@@ -216,7 +232,8 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
     ask.size = gfx.Size { width: size.width / 2, height: size.height / 2 }
     screen_as(mut s, on)
     let look = look_now(s)
-    let asked: Option<gfx.Camera> = if view.is_empty() { .None } else {
+    let pane = if view.starts_with(PANE) { view[PANE.len()..view.len()].clone() } else { "" }
+    let asked: Option<gfx.Camera> = if view.is_empty() || !pane.is_empty() { .None } else {
         let v = sense.View.from_text(view) ?? .Fit
         .Some(try { sense.camera_for(ask.things, v, ask.size)? } catch { e => fail not_seen(e, ask.things.len()) })
     }
@@ -233,6 +250,7 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
     if !s.waiting.is_empty() { let _ = beside<()>(mut s) { mut r => r.settle() } }
     let lamp_places: Vec<gfx.V3> = []
     let cut_short: Vec<str> = []
+    let (names, whose, there): (Vec<str>, Vec<Option<u64>>, bool) = ([], [], pane.is_empty())
     let drawn = beside<(Vec<gfx.Frame>, gfx.Scene, gfx.Camera, stage.Laid)>(mut s) { mut r =>
         for i in 0..r.room.light.lamps.len() { lamp_places.push(r.lamp_place(i, 1.0)) }
         cut_short = r.cut_short(1.0)
@@ -240,39 +258,68 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
         r.cam = camera.Follow {}
         r.handing = camera.Handing {}
         r.view_before = r.view
+        r.panes_anew()
         let seen = r.look(look, 1.0, sim.DT)
         if asked is .Some(c) {
             let d = c.target.sub(c.eye).unit()
             seen.pose = camera.Pose { eye: camera.v3(c.eye.x, c.eye.y, c.eye.z), look: camera.Look { yaw: core.maths.atan2(d.x, d.z), pitch: std.f32.clamp(core.maths.atan2(d.y, core.maths.sqrt(d.x * d.x + d.z * d.z)), -1.5, 1.5) }, fov_y: c.fov_y }
             seen.away = 100.0
+            r.from_elsewhere(seen)
+        }
+        for x in r.split { names.push(x.name.clone()); whose.push(if x.body { x.whose } else { .None }) }
+        if !pane.is_empty() && r.only(pane, size) is .Some((its, shape)) {
+            there = true
+            seen = its
+            size = fitted(shape, size)
+            for i in 0..names.len() { if names[i] == pane { whose = [whose[i]]; break } }
+            names = ["".clone()]
         }
         let frames: Vec<gfx.Frame> = []
         for i in 0..LEAD {
             let f = lit.frame(r, seen, look, 1.0, false, stage.Corner {})
-            if asked is .Some(c) { f.camera = gfx.Camera { exposure: f.camera.exposure, far: std.f32.min(c.far, 400.0), ..c }; f.camera_before = f.camera }
+            if asked is .Some(c) { f.camera = gfx.Camera { exposure: f.camera.exposure, far: std.f32.min(c.far, 400.0), ..c }; f.camera_before = f.camera; if !f.views.is_empty() { f.views[0].camera = f.camera; f.views[0].camera_before = f.camera } }
             // The rain falls on while the picture settles; everything else stands.
             f.seconds += i.to_f32() * sim.DT
-            f.cut = i == 0
+            if i == 0 { f.cut = true } else { f.goes_on() }
             frames.push(move f)
         }
+        for why in lit.shut_in(r, frames[0]) { cut_short.push(why.clone()) }
         let small = r.shown(seen, 1.0, false)
         let eye = frames[0].camera
         small.camera = eye
-        (move frames, move small, eye, if asked is .None { r.laid(seen, 1.0) } else { stage.Laid {} })
+        let laid = if asked is .None { r.laid(seen, 1.0) } else { stage.Laid {} }
+        if !pane.is_empty() { laid.only(pane) }
+        (move frames, move small, eye, move laid)
     }
     let put: Option<stage.Stage> = if on_chip == mark { .None } else { .Some(lit.clone()) }
     s.lit.push(move lit)
     screen_as(mut s, OnScreen {})
     let .Some(all) = move drawn else { fail stopped("the place has nothing that follows it") }
+    if !there { fail not(.BadView, "there is no pane `$pane` in the picture now: ${if names.is_empty() { "it is one, and the game hands over no list (`kit.panes`)" } else { "it has ${named(names)}" }}", "look") }
+    ask.size = gfx.Size { width: size.width / 2, height: size.height / 2 }
     let (frames, small, eye, laid) = move all
     ask.view = .Exact(eye)
     let rows = s.names.rows()
     let me: u32 = 0
     for i in 0..rows.len() { if rows[i].thing is .Walker { walker } && walker.handle.index == 0 { me = (i + 1).to_u32() } }
+    let panes: Vec<daemon.PaneAt> = []
+    let last: view gfx.Frame = frames[frames.len() - 1]
+    for i in 0..std.num.min(names.len(), last.views.len()) {
+        let v = last.views[i]
+        if v.to is .Some(_) { continue }
+        let player: u32 = 0
+        if whose[i] is .Some(w) { for k in 0..rows.len() { if rows[k].thing is .Walker { walker } && walker.handle.index.to_u64() == w { player = (k + 1).to_u32() } } }
+        panes.push(daemon.PaneAt { name: names[i].clone(), key: v.key, camera: v.camera, at: v.at, player })
+    }
+    if !pane.is_empty() { me = if panes.is_empty() { 0 } else { panes[0].player } }
     // The models stand behind the props in the small picture (`stage.draw`).
     let bodies = [p.body for p in s.shown[0].room.props]
     for t in s.shown[0].room.shelf.things { bodies.push(t.body) }
     let props = ["" for _ in 0..bodies.len()]
     for r in rows { if r.thing is .Body { body } { for i in 0..props.len() { if bodies[i] == body { props[i] = r.name.clone() } } } }
-    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, laid: move laid, screen: s.shown[0].room.screen.clone(), size, device: on.device(), ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, cut_short, light: s.drawn_with(), words: view.is_empty(), wrong: s.shown[0].parts.wrong.clone() }
+    // And what the game shows behind those.
+    let (told, before) = (shown_told(s.shown[0]), props.len())
+    for _ in 0..std.num.min(s.shown[0].forth.now.len(), stage.SHOWN_NUMBERED) { props.push("") }
+    for i in told { if before + i < props.len() { props[before + i] = s.shown[0].shown_name(i) } }
+    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, laid: move laid, screen: s.shown[0].room.screen.clone(), size, device: on.device(), ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, cut_short, light: s.drawn_with(), words: asked is .None, wrong: s.shown[0].wrongs(), panes: if panes.len() > 1 { move panes } else { [] } }
 }

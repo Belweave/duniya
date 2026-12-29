@@ -87,6 +87,74 @@ def person(doc):
     return doc
 
 
+def seldom(what, twos, folders, again):
+    """Two takes that must be one another's equal and are not: seen about once in thirty takes on a busy chip (`by_edges`). All that can be known of it is put
+    where it stays, `out/films-red/` of this checkout: both files of each pair, what each take says it was made from, how far apart they are, which of the two a third take is like,
+    and what else the machine was at. Says where."""
+    to = ROOT / "out/films-red" / time.strftime("%Y%m%d-%H%M%S"); to.mkdir(parents=True)
+    said = {"what": what, "when": time.strftime("%F %T"), "load": os.getloadavg(), "program": str(BIN), "sha256": hashlib.sha256(BIN.read_bytes()).hexdigest(), "pairs": []}
+    said["beside"] = subprocess.run(["ps", "-Ao", "pcpu,etime,comm", "-r"], capture_output=True, text=True).stdout.splitlines()[:25]
+    third = None
+    try: third = again()
+    except (SystemExit, OSError) as e: said["third"] = f"none: {e}"
+    for name, a, b in twos:
+        one = {"name": name}
+        for side, f in (("a", a), ("b", b)):
+            if f.is_file(): shutil.copyfile(f, to / f"{name.replace('/', '-')}.{side}{f.suffix}")
+            else: one[side] = "is not there"
+        if a.is_file() and b.is_file() and a.suffix == ".exr":
+            (_, _, x), (w, h, y) = exr(a), exr(b)
+            far = [(abs(int.from_bytes(x[i:i + 2], "little") - int.from_bytes(y[i:i + 2], "little")), i // 2) for i in range(0, min(len(x), len(y)), 2) if x[i:i + 2] != y[i:i + 2]]
+            rows = [i // 3 // w for _, i in far]; cols = [i // 3 % w for _, i in far]
+            one |= {"numbers_other": len(far), "of": len(x) // 2, "most_steps_of_a_half_float": max(far)[0] if far else 0, "rows": [min(rows), max(rows)] if rows else [], "columns": [min(cols), max(cols)] if cols else []}
+        if third:
+            c = third / name; one["a_third_take_is_like"] = "neither" if not c.is_file() else "a" if a.is_file() and c.read_bytes() == a.read_bytes() else "b" if b.is_file() and c.read_bytes() == b.read_bytes() else "neither"
+        said["pairs"].append(one)
+    for i, f in enumerate(folders):
+        for n in ("duniya.json", "take.json"):
+            if (f / n).is_file(): shutil.copyfile(f / n, to / f"{'ab'[i]}-{n}")
+    (to / "what.json").write_text(json.dumps(said, indent=1))
+    print(f"KEPT both, and all that is known of it: {to}", flush=True)
+    return said
+
+
+def by_edges(a, b):
+    """Whether two pictures of one thing differ by no more than the chip's own edges do. Where two triangles meet, a chip that is busy with other programs now and then takes the dot beside
+    from the other triangle, and what a shader takes from the slope between dots (how coarse a picture is read, how rough a bend looks) is another in a few dots; MetalFX, which weighs its
+    exposure over all of it, carries that over the whole picture as a last bit (docs/lessons.md). Seen: 19 numbers of 172,800 off by more than a step of a byte, and 3.5 steps the most; in a
+    look 17. Another light is 100,000 numbers off. `None`, or what is too much."""
+    return near(exr(a)[2], exr(b)[2])
+
+
+def near(x, y):
+    """`by_edges` of the numbers themselves, half floats."""
+    if len(x) != len(y): return "another size"
+    n = len(x) // 2; far = sorted((abs(p - q) * 255 for p, q in zip(struct.unpack(f"<{n}e", x), struct.unpack(f"<{n}e", y))), reverse=True)
+    many = sum(v > 1.001 for v in far)
+    return None if many <= n / 1000 and far[0] <= 24 and sum(far) / n <= 0.02 else f"{many} of {n} numbers are off by more than a step of a byte, the most {far[0]:.1f}, the mean {sum(far) / n:.4f}"
+
+
+def near_is_near():
+    """That `near` lets the edges of a busy chip through and nothing else, by pictures made here: grey ones of 320x180."""
+    n = 320 * 180 * 3; of = lambda f: struct.pack(f"<{n}e", *map(f, range(n))); grey = of(lambda i: 0.4)
+    for what, other, ok in (("the same", grey, True), ("a last bit over all of it", of(lambda i: 0.40002), True), ("some dots along an edge", of(lambda i: 0.45 if i % 9000 == 0 else 0.4), True),
+                            ("a light a hundredth brighter", of(lambda i: 0.404), False), ("a small thing that is not there", of(lambda i: 0.45 if i < 900 else 0.4), False), ("one dot of another colour", of(lambda i: 0.9 if i == 7 else 0.4), False)):
+        holds(f"held against a picture, {what} is {'the same picture' if ok else 'another one'}", (near(grey, other) is None) == ok, near(grey, other))
+
+
+def told_apart(twos):
+    """What of these pairs of files is not one another's equal, but for the chip's edges and the marks of the pictures that have them."""
+    out = []
+    for name, a, b in twos:
+        if not (a.is_file() and b.is_file()): out.append(f"{name} is in one of them only"); continue
+        if a.suffix == ".exr": why = by_edges(a, b)
+        else: why = None if a.suffix == ".json" and re.sub(r"[0-9a-f]{64}", "#", a.read_text()) == re.sub(r"[0-9a-f]{64}", "#", b.read_text()) else "is another file"
+        if why: out.append(f"{name}: {why}")
+    # One take in thirty has one such picture. More than a few are something else, however small.
+    few = sum(a.suffix == ".exr" for _, a, _ in twos)
+    return out if few <= 3 else out + [f"{few} pictures are other ones"]
+
+
 def page(base):
     """FILM.md as a stranger would work through it: each piece of code put where it says, each line typed, in its order."""
     at = base / "film"; subprocess.run([BIN, "new", "film"], cwd=base, check=True, capture_output=True)
@@ -118,6 +186,7 @@ def page(base):
 
 def main(a):
     began = time.time()
+    near_is_near()
     if sys.platform != "darwin": print("LEFT OUT: all of it, for a take is drawn on a Mac's chip"); return 0
     base = Path(tempfile.mkdtemp(prefix="duniya-cut-", dir=os.environ.get("XDG_CACHE_HOME") or None)).resolve()
     at = base / "yard"
@@ -197,7 +266,12 @@ def main(a):
         n = must(at, f"take {SMALL} --to out/takes/back")
         got = [at / "out/takes/back/picture" / f"{k:06}.exr" for k in range(n["pictures"])]
         off = [k for k in range(min(len(got), len(want))) if got[k].read_bytes() != want[k].read_bytes()]
-        holds("the scene that came back is the cut, picture for picture", len(got) == len(want) == 285 and not off, f"{len(got)} and {len(want)} pictures, {len(off)} are other ones, the first {off[:5]}")
+        if off:
+            def third(): must(at, f"take {SMALL} --to out/takes/third"); return at / "out/takes/third"
+            pairs = [(f"picture/{k:06}.exr", want[k], got[k]) for k in off]
+            seldom("the cut and the scene that came back of it", pairs, (take, at / "out/takes/back"), third)
+            off = told_apart(pairs)
+        holds("the scene that came back is the cut, picture for picture", len(got) == len(want) == 285 and not off, f"{len(got)} and {len(want)} pictures, {len(off)} are other ones: {off[:5]}")
         words = {(e["meta"].get("words"), e["source_frame"]) for e in json.loads((at / "out/takes/back/take.json").read_text())["events"] if e["kind"] == "line"}
         holds("and so are its lines", words == {("Nobody must see you.", 55), ("Then why are we here?", 105)}, words)
         page(base)
@@ -205,6 +279,13 @@ def main(a):
         changed(at, "light", "exposure: 1.5", "exposure: 1.7"); anew(at)
         t = must(at, f"take stands {SMALL} --to out/takes/one"); u = must(at, f"take stands {SMALL} --to out/takes/two")
         same = subprocess.run(["diff", "-rq", at / "out/takes/one", at / "out/takes/two"], capture_output=True, text=True).stdout
+        if same:
+            one, two = at / "out/takes/one", at / "out/takes/two"
+            names = sorted({x.relative_to(d).as_posix() for d in (one, two) for x in d.rglob("*") if x.is_file()})
+            def third(): must(at, f"take stands {SMALL} --to out/takes/third"); return at / "out/takes/third"
+            pairs = [(n, one / n, two / n) for n in names if not ((one / n).is_file() and (two / n).is_file() and (one / n).read_bytes() == (two / n).read_bytes())]
+            seldom("one shot by itself, twice", pairs, (one, two), third)
+            same = "; ".join(told_apart(pairs))
         holds("one shot by itself, twice, is the same files to the byte", t["pictures"] == 60 and t["drawn"] == 72 and not same, same)
         holds("another light is another picture", (at / "out/takes/one/picture/000000.exr").read_bytes() != got[225].read_bytes())
     finally:

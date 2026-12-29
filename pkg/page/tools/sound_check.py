@@ -170,10 +170,12 @@ def told(t): return [tuple(map(int, m)) for l in t.said() for m in re.findall(r"
 def loudest(x): return max(map(abs, x), default=0)
 
 
-def live(work):
+def live(work, goes=6):
     folder = made("tone", work)
     with Browser() as b, Server(folder, {"recorder.js": RECORDER.encode()}) as s:
         t = Tab(b, s.url, RECORDS); t.until(begun, 60); time.sleep(1)
+        # What is heard of a frame that is 40 ms late says something only when none was later than that. Beside other work a browser is late by itself:
+        # then the same is asked of a new page, and one that never had a fair go is not held.
         began = t.eval("began"); asked = {n: at for n, at in t.eval("performance.getEntriesByType('resource').map(r => [r.name.split('/').pop(), r.startTime]).reverse()")}
         first, later = sounds(folder); (a, one), (z, two) = *first.items(), *later.items()
         held([n for n, _ in one] == ["under.wav"] and [n for n, _ in two] == ["tone.wav"] and asked[a] < began <= asked[z], f"live: of the two sounds that the level names the one it wants `first` was asked for before the first picture, and the other after it: {asked[a]:.0f}, {began:.0f}, {asked[z]:.0f} ms")
@@ -182,9 +184,11 @@ def live(work):
         click(t); t.until("loud[0].state === 'running'", 5); time.sleep(1.5)
         first = t.eval("heard()"); tail = first[-48000:]
         held(0.2 < loudest(tail) < 0.6 and not clicks("click", first, work), f"live: after it the tones are heard, {loudest(tail):.2f} at their loudest, and begin without a click")
-        base = told(t)
+        base, n = told(t), t.eval("gaps.length")
         for _ in range(3): t.eval("hold(40)"); time.sleep(0.4)
-        late = t.eval("heard()"); held(told(t) == base and not clicks("late-40", late, work), f"live: three frames that are 40 ms late are not heard: {told(t)[len(base):] or 'nothing missed'}")
+        late = t.eval("heard()"); longest = t.eval(f"Math.max(...gaps.slice({n}))"); well = told(t) == base and not clicks("late-40", late, work)
+        if not well and longest > 40 + 25 and goes > 1: print(f"AGAIN live: a frame came {longest:.0f} ms after the one before, so this machine was late by itself"); return live(work, goes - 1)
+        held(well, f"live: three frames that are 40 ms late are not heard: {told(t)[len(base):] or 'nothing missed'}, the longest wait {longest:.0f} ms")
         t.eval("hold(300)"); time.sleep(1); gone = t.eval("heard()"); now = told(t)
         found_ = clicks("late-300", gone, work)
         held(now != base and now[-1][1] == 85 * 48 and not found_, f"live: a frame that is 300 ms late is heard as a gap that glides, and more is kept ready then: {now[len(base):]}, {found_ or 'no click'}")

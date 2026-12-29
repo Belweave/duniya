@@ -57,7 +57,7 @@ PLANTS = [
     ("put-nowhere", "a body that could be put nowhere is said to be there", "pkg/play/src/made.blood",
      "    if !s.knows(body) || !finite([at.x, at.y, at.z, long]) || std.f32.abs(long - 1.0) > 0.001 { return false }", "    if !s.knows(body) || !finite([at.x, at.y, at.z, long]) || std.f32.abs(long - 1.0) > 0.001 { return true }", T_MADE, None),
     ("tally-silent", "the game pushes a body and the tally holds nothing of it", STAGE,
-     "if done { s.pushed(.Push, body, impulse) }", "if done && false { s.pushed(.Push, body, impulse) }",
+     "physics.push(s.of(body), vec3(impulse))) is .Ok(_)\n                if done {", "physics.push(s.of(body), vec3(impulse))) is .Ok(_)\n                if done && false {",
      T_TALLY, None),
     ("tally-false", "a push that was refused, or moved nothing, is counted as the game's doing", TALLY,
      "?? 0.0) > 0.0 {", "?? 1.0) >= 0.0 {",

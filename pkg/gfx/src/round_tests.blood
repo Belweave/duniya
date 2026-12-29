@@ -1,0 +1,400 @@
+/// Tests of a lamp that shines to all sides and throws shadows (shadow_maps.blood), on a real chip and off screen. What each dot should have is worked out on the
+/// processor from where the lamp and the balls are, so an edge between two of its six maps would show as a line that is lit or dark where it should not be.
+namespace gfx
+
+/// Metres from the lamp to each of the six walls, to the balls that hang about it, and how large they are.
+const WALLS: f32 = 4.0
+const HANG: f32 = 1.6
+const HUNG: f32 = 0.35
+
+/// A closed room with a lamp in the middle and a ball in each of the 26 ways there are along the axes and between them: every edge and every corner where the
+/// maps meet has one. The lamp stands at `at`, and the room with it.
+fn lantern_room(b: Bench, at: V3, target: V3, shadow: Shadow) -> Frame {
+    let f = bare(b)
+    f.camera = Camera { eye: at.add(v3(2.9, 2.3, 3.3)), target: at.add(target), fov_y: 1.3, near: 0.1, far: 60.0 }
+    f.camera_before = f.camera
+    f.ambient = dark()
+    f.things = []
+    for side in [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)] { for way in [-1.0f32, 1.0] {
+        let long = v3(WALLS + 0.2, WALLS + 0.2, WALLS + 0.2)
+        f.things.push(Thing.still(b.box, 0, Place { position: at.add(side.scale(way * (WALLS + 0.1))), scale: v3(if side.x > 0.0 { 0.1 } else { long.x }, if side.y > 0.0 { 0.1 } else { long.y }, if side.z > 0.0 { 0.1 } else { long.z }) }))
+    } }
+    for way in all_ways() { f.things.push(Thing.still(b.ball, 1, Place { position: at.add(way.scale(HANG)), scale: v3(HUNG, HUNG, HUNG) })) }
+    f.lamps = [Lamp { id: 9, position: at, colour: rgb(40.0, 40.0, 40.0), radius: 15.0, shadow }]
+    f.parts.shadows = true
+    f.cut = true
+    f
+}
+fn all_ways() -> Vec<V3> {
+    let out: Vec<V3> = []
+    for x in [-1.0f32, 0.0, 1.0] { for y in [-1.0f32, 0.0, 1.0] { for z in [-1.0f32, 0.0, 1.0] { if x != 0.0 || y != 0.0 || z != 0.0 { out.push(v3(x, y, z).unit()) } } } }
+    out
+}
+
+/// How near the way from the lamp to a place goes past the middle of a ball, as a part of the ball's radius: the least of all balls.
+fn passes(p: V3, balls: [V3]) -> f32 {
+    let (way, least): (V3, f32) = (p.unit(), 1000.0)
+    for c in balls {
+        let along = c.dot(way)
+        if along > 0.0 { least = std.f32.min(least, c.sub(way.scale(along)).length() / HUNG) }
+    }
+    least
+}
+
+test "a look into a lantern's map from where the next one begins, six dots to the side, still falls on that map, however fine it is" {
+    for dots in [256u32, 512, 1024, 2048, 4096] {
+        let half = dots.to_f32() * 0.5
+        // A quarter turn's edge is one to the side for each one ahead.
+        let edge = half / face_side(dots)
+        if edge + 6.0 > half - 1.0 { std.test.fail_msg("of $dots dots the next map begins ${half - edge} from this one's rim") }
+    }
+}
+
+test "a place at the end of a lamp's reach is known in its map to less than a look allows for, whatever the lamp" {
+    if MAP_BITS != 16 { return }
+    for reach in [0.5f32, 3.0, 9.0, 34.0, 70.0, 300.0] { for least in [FACE_NEAR, CAST_NEAR] {
+        // Half a step of 65,535, as a part of what the map holds there; `shadow_at` asks 0.003 of it nearer to the lamp.
+        let off = 0.5 / 65535.0 / (map_near(least, reach) / reach)
+        if off > 0.0027 { std.test.fail_msg("$reach m from a lamp a place is known to $off of the way") }
+    } }
+}
+
+test "a lamp to all sides that asks for shadows has them on every side, above and below, with no seam where its maps meet" {
+    provide { std.Unsafe } { for sizes in [Sizes { shadows: 6, ..small() }, Sizes { shadows: 6, ..other() }] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } {
+        let b = Bench.new()?
+        let balls = [w.scale(HANG) for w in all_ways()]
+        let at = v3(0.3, 2.0, -0.2)
+        let (dark_ones, bright_ones): (u32, u32) = (0, 0)
+        for target in [v3(-4.0, 0.0, -4.0), v3(-4.0, -4.0, 0.0), v3(0.0, 4.0, -4.0), v3(4.0, 0.0, -1.0), v3(0.0, -1.0, 4.0), v3(-2.0, 4.0, 2.0)] {
+            let open = lantern_room(b, at, target, .Never)
+            let _ = Frames.draw(open)?
+            let off = Frames.read(.Light)?
+            let f = lantern_room(b, at, target, .Wanted(1))
+            let _ = Frames.draw(f)?
+            let on = Frames.read(.Light)?
+            let seen = places(Frames.read(.Depth)?, f, sizes.inner)
+            for i in 0..seen.len() {
+                let p = seen[i].sub(at)
+                // A place on a wall, and not in the corner between two.
+                let far = [std.f32.abs(p.x), std.f32.abs(p.y), std.f32.abs(p.z)]
+                far.sort_by { a, b => a.cmp(b) }
+                if std.f32.abs(far[2] - WALLS) > 0.004 || far[1] > WALLS - 0.08 { continue }
+                let (had, has, past) = (half(off, i * 8), half(on, i * 8), passes(p, balls))
+                if past < 0.88 {
+                    dark_ones += 1
+                    if has > had * 0.02 { std.test.fail_msg("light comes through a ball: at $p, $past of its radius from its middle, there is $has of $had") }
+                } else if past > 1.14 {
+                    bright_ones += 1
+                    if has < had * 0.98 { std.test.fail_msg("a shadow with nothing to throw it: at $p, $past radii from the nearest ball, there is $has of $had") }
+                }
+            }
+        }
+        assert dark_ones > 20000 && bright_ones > 60000
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "a light of the game's own has a lantern's shadows by the same word as ours, a cartoon's and one of one bit, in one step and with air in it" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(Sizes { shadows: 6, ..small() }, How { own: true, reads: true }) } {
+        let b = Bench.new()?
+        let said = Frames.shaders([Shader { name: "toon", kind: .Light, code: "fn light_of(at: Made, lamp: Arrives, look: vec3<f32>) -> vec3<f32> { return at.base * lamp.light * step(0.02, dot(at.normal, lamp.towards)); }" }, Shader { name: "bit", kind: .Curve, code: "fn curve_of(at: ShownAt, light: vec3<f32>) -> vec3<f32> { return vec3<f32>(step(0.02, light.g)); }" }])
+        if !said.is_empty() { std.test.fail_msg(said[0]) }
+        Frames.sized(small().output, small().output.dots())?
+        let (at, balls, size) = (v3(0.3, 2.0, -0.2), [w.scale(HANG) for w in all_ways()], Frames.sizes().inner)
+        for (look, last, air) in [("a cartoon's", Option<Last>.None, false), ("one bit's", .Some(Last { shader: ShaderId { index: 1 } }), false), ("a cartoon's in air", .None, true)] {
+            let (dark_ones, bright_ones): (u32, u32) = (0, 0)
+            for target in [v3(-4.0, 0.0, -4.0), v3(-4.0, -4.0, 0.0), v3(0.0, 4.0, -4.0)] {
+                let shown: Vec<Vec<u8>> = []
+                let f = lantern_room(b, at, target, .Wanted(1))
+                f.lit = .Own(ShaderId { index: 0 }); f.last = last; f.curve = .Straight; f.enlarge = .Plain
+                // Air so thin that it is there and not seen.
+                f.parts.fog = air; f.fog = Fog { density: if air { 0.00001 } else { 0.0 } }
+                // With its shadows, with none, and with no lamp.
+                for i in 0u32..3 {
+                    if i == 1 { f.lamps[0].shadow = .Never }
+                    if i == 2 { f.lamps.clear() }
+                    let _ = Frames.draw(f)?
+                    shown.push(Frames.read(.Shown)?)
+                    if [p.pass.clone() for p in Frames.weighed().passes].contains("light") != air { std.test.fail_msg("$look light is drawn by ${[p.pass.clone() for p in Frames.weighed().passes]}") }
+                }
+                let seen = places(Frames.read(.Depth)?, f, size)
+                for i in 0..seen.len() {
+                    let p = seen[i].sub(at)
+                    let far = [std.f32.abs(p.x), std.f32.abs(p.y), std.f32.abs(p.z)]
+                    far.sort_by { a, b => a.cmp(b) }
+                    if std.f32.abs(far[2] - WALLS) > 0.004 || far[1] > WALLS - 0.08 { continue }
+                    let (has, open, none, past) = (shown[0][i * 4 + 1].to_i32(), shown[1][i * 4 + 1].to_i32(), shown[2][i * 4 + 1].to_i32(), passes(p, balls))
+                    if open < none + 20 { std.test.fail_msg("under $look light the wall at $p is $open with the lamp and $none with none") }
+                    if past < 0.88 {
+                        dark_ones += 1
+                        if has > none + 2 { std.test.fail_msg("under $look light no ball throws a shadow: at $p, $past of its radius from its middle, the picture has $has, and $none with no lamp") }
+                    } else if past > 1.14 {
+                        bright_ones += 1
+                        if has < open - 2 { std.test.fail_msg("under $look light a shadow has nothing to throw it: at $p the picture has $has, and $open with none") }
+                    }
+                }
+            }
+            if dark_ones < 5000 || bright_ones < 10000 { std.test.fail_msg("under $look light $dark_ones dots are behind a ball and $bright_ones beside") }
+        }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// How many bytes are further apart than the grain that changes with a frame's number.
+fn others(a: Vec<u8>, b: Vec<u8>) -> u32 { let n: u32 = 0; for i in 0..a.len() { if std.i32.abs(a[i].to_i32() - b[i].to_i32()) > 6 { n += 1 } }; n }
+
+test "shadow maps that were given back are drawn whole when a lamp asks again, and after pictures of another size they are what they were" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(Sizes { shadows: 6, ..small() }, How {}) } {
+        let b = Bench.new()?
+        let f = lantern_room(b, v3(0.3, 2.0, -0.2), v3(-4.0, -4.0, 0.0), .Wanted(1))
+        f.enlarge = .Plain; f.cut = false
+        // A shadow that is new comes over some frames.
+        let comes = SHADOW_FADE + 2
+        for what in ["no light at all", "its shadows left out", "no lamp that asks"] {
+            Frames.sized(small().output, small().inner.dots())?
+            for _ in 0..comes { let _ = Frames.draw(f)? }
+            let first = Frames.draw(f)?
+            let (shown, there) = (Frames.read(.Shown)?, Frames.weighed().pictures)
+            assert first.packs.redrawn == 0 && first.packs.held == 1
+            // Another size begins with a cut, and at a cut all of them are drawn.
+            Frames.sized(small().output, small().output.dots())?
+            assert Frames.draw(f)?.packs.redrawn == 6
+            Frames.sized(small().output, small().inner.dots())?
+            let _ = Frames.draw(f)?
+            if others(shown, Frames.read(.Shown)?) > 0 { std.test.fail_msg("after two other sizes the shadows are others") }
+            let g = f.clone()
+            match what { "no light at all" => { g.lit = .Nothing }, "its shadows left out" => { g.parts.shadows = false }, _ => { g.lamps[0].shadow = .Never } }
+            // While it plays, after some seconds; and at once when a place is made ready, with no frame between.
+            Frames.ready([g.clone()])?
+            let _ = Frames.draw(f)?
+            if others(shown, Frames.read(.Shown)?) > 0 { std.test.fail_msg("after a frame with $what was made ready, with its maps made again, the picture is another") }
+            for _ in 0..KEPT_FOR + 2 { let _ = Frames.draw(g)? }
+            let gone = Frames.weighed().pictures
+            assert gone < there
+            for _ in 0..comes { let _ = Frames.draw(f)? }
+            if others(shown, Frames.read(.Shown)?) > 0 { std.test.fail_msg("after $what, with its maps made again, the picture is another") }
+        }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a wide lamp to all sides has shadows that are sharp beside what throws them and soft further off, across the edges of its maps too, and no light where all of it is hidden" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(Sizes { shadows: 6, ..small() }, How { plain: true }) } {
+        let b = Bench.new()?
+        let balls = [w.scale(HANG) for w in all_ways()]
+        // A lamp 0.24 m wide: from the wall it is hidden whole within (0.35 * 4 - 0.12 * 2.4) / 1.6 m of a shadow's middle and seen whole outside (0.35 * 4 + 0.12 * 2.4) / 1.6.
+        let source: f32 = 0.12
+        let (part, dark_ones, bright_ones): (u32, u32, u32) = (0, 0, 0)
+        for target in [v3(-4.0, 0.0, -4.0), v3(-4.0, -4.0, 0.0), v3(0.0, 4.0, -4.0), v3(4.0, 0.0, -1.0)] {
+            let at = v3(0.3, 2.0, -0.2)
+            let open = lantern_room(b, at, target, .Never)
+            let _ = Frames.draw(open)?
+            let off = Frames.read(.Light)?
+            let f = lantern_room(b, at, target, .Wanted(1))
+            f.lamps[0].source = source
+            let _ = Frames.draw(f)?
+            let on = Frames.read(.Light)?
+            let seen = places(Frames.read(.Depth)?, f, small().inner)
+            for i in 0..seen.len() {
+                let p = seen[i].sub(at)
+                let far = [std.f32.abs(p.x), std.f32.abs(p.y), std.f32.abs(p.z)]
+                far.sort_by { a, b => a.cmp(b) }
+                if std.f32.abs(far[2] - WALLS) > 0.004 || far[1] > WALLS - 0.08 { continue }
+                let (k, past) = (half(on, i * 8) / std.f32.max(half(off, i * 8), 0.0001), passes(p, balls))
+                if past < 0.6 {
+                    dark_ones += 1
+                    if k > 0.06 { std.test.fail_msg("light comes through a ball: at $p, $past of its radius from its middle, there is $k of the light") }
+                } else if past > 1.45 {
+                    bright_ones += 1
+                    if k < 0.9 { std.test.fail_msg("a shadow with nothing to throw it: at $p, $past radii from the nearest ball, there is $k of the light") }
+                } else if k > 0.1 && k < 0.9 { part += 1 }
+            }
+        }
+        if part < 25000 || dark_ones < 5000 || bright_ones < 15000 { std.test.fail_msg("$part dots lie on a soft edge, $dark_ones in the dark and $bright_ones in the light") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// How much of a disc of radius `r` lies between two lines across it, so far from its middle; and how much of it is before one of them.
+fn between(from: f32, to: f32, r: f32) -> f32 { before_line(to / r) - before_line(from / r) }
+fn before_line(x: f32) -> f32 {
+    let u = std.f32.clamp(x, -1.0, 1.0)
+    let up = core.maths.sqrt(1.0 - u * u)
+    0.5 + (core.maths.atan2(u, up) + u * up) / core.maths.PI
+}
+
+/// A lamp of 0.16 m in a closed room, and a post before the wall that is ahead along x.
+fn posted(b: Bench, at: V3, away: f32, thick: f32, shadow: Shadow) -> Frame {
+    let f = lantern_room(b, at, v3(4.0, 0.0, 0.0), shadow)
+    f.camera.eye = at.add(v3(-0.5, 1.4, 0.0))
+    f.camera_before = f.camera
+    f.things.truncate(6)
+    f.things.push(Thing.still(b.box, 1, Place { position: at.add(v3(away, 0.0, 0.0)), scale: v3(0.001, 3.9, thick) }))
+    f.lamps[0].source = 0.08
+    f
+}
+
+test "the shadow of a thin post near a wide lamp is as soft on a far wall as the lamp seen past the post is" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(Sizes { shadows: 6, ..small() }, How { plain: true }) } {
+        let b = Bench.new()?
+        let (at, source, thick) = (v3(0.3, 2.0, -0.2), 0.08f32, 0.05f32)
+        for away in [0.3f32, 0.5, 1.0, 2.0, 3.0] {
+            let _ = Frames.draw(posted(b, at, away, thick, .Never))?
+            let off = Frames.read(.Light)?
+            let f = posted(b, at, away, thick, .Wanted(1))
+            let _ = Frames.draw(f)?
+            let on = Frames.read(.Light)?
+            let seen = places(Frames.read(.Depth)?, f, small().inner)
+            let (n, apart, soft): (u32, f32, u32) = (0, 0.0, 0)
+            for i in 0..seen.len() {
+                let p = seen[i].sub(at)
+                if std.f32.abs(p.x - WALLS) > 0.004 || std.f32.abs(p.y) > 1.5 || std.f32.abs(p.z) > 2.5 { continue }
+                // From a place on the wall the post covers a strip of the lamp.
+                let (part, middle) = (1.0 - away / WALLS, p.z * away / WALLS)
+                let hidden = between((0.0 - thick - middle) / part, (thick - middle) / part, source)
+                if hidden < 0.02 || hidden > 0.98 { continue }
+                let k = half(on, i * 8) / std.f32.max(half(off, i * 8), 0.0001)
+                n += 1
+                apart += std.f32.abs(k - (1.0 - hidden))
+                if k > 0.15 && k < 0.85 { soft += 1 }
+            }
+            if n < 100 || apart / n.to_f32() > 0.12 || (away < 2.5 && soft < 120) { std.test.fail_msg("a post $away m from the lamp: at $n dots of the wall in its shadow's edge there is ${apart / n.to_f32()} of the light more or less than there should be, and $soft are half lit") }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// What was asked and held of the first `n` frames of `f`.
+fn packed_of(mut k: FramePack, f: Frame, n: u32) fails { GpuError } { for _ in 0..n { k.pack(f, two_solids(), Images {}, [0.0, 0.0])? } }
+
+/// A lamp to all sides amid balls, one on each side of it; all in the picture.
+fn six_about(moved: f32) -> Frame {
+    let f = some_things(0.0)
+    f.things = [Thing.still(SolidId { index: 0 }, 0, Place { position: face_ahead(i).scale(2.0).add(v3(0.0, 3.0, 0.0)) }) for i in 0..FACES]
+    f.things[0].now.position.y += moved
+    f.lamps = [Lamp { id: 7, position: v3(0.0, 3.0, 0.0), colour: rgb(9.0, 9.0, 9.0), radius: 6.0, shadow: .Wanted(1) }]
+    f.camera = Camera { eye: v3(0.0, 4.0, 14.0), target: v3(0.0, 3.0, 0.0) }
+    f.camera_before = f.camera
+    f
+}
+
+test "each of the six maps of a lamp to all sides rests by itself: only the one in which something moved is drawn again" {
+    let k = FramePack { sizes: Sizes { shadows: 8 } }
+    packed_of(mut k, six_about(0.0), 1)?
+    assert k.packs.redrawn == 6 && k.packs.asked == 1 && k.packs.held == 1 && k.packs.maps_wanted == 6
+    // One ball in each, and none twice.
+    for m in 0..k.held.len() { if k.held[m].lamp is .Some(_) { let n: u32 = 0; for i in k.cast_runs[m].from..k.cast_runs[m].to { n += k.runs[i].count }; if n != 1 { std.test.fail_msg("map $m has $n of the balls") } } }
+    packed_of(mut k, six_about(0.0), 1)?
+    assert k.packs.redrawn == 0 && k.packs.held == 1 && k.packs.cast_triangles == 0
+    packed_of(mut k, six_about(0.2), 1)?
+    assert k.packs.redrawn == 1
+    for m in 0..k.held.len() { assert k.redraw[m] == (k.held[m].lamp is .Some(_) && k.held[m].face == 0) }
+    // One that is carried draws them all.
+    let carried = six_about(0.2)
+    carried.lamps[0].position.x += 0.01
+    packed_of(mut k, carried, 1)?
+    assert k.packs.redrawn == 6
+}
+
+test "a side of a lamp whose light falls on nothing that is seen is not drawn, and is the moment it is looked at" {
+    let k = FramePack { sizes: Sizes { shadows: 6 } }
+    // The camera stands beside the lamp and looks along x: what the side that looks the other way lights is all behind it.
+    let f = six_about(0.0)
+    f.camera = Camera { eye: v3(0.5, 3.0, 0.0), target: v3(6.0, 3.0, 0.0), fov_y: 0.7 }
+    f.camera_before = f.camera
+    packed_of(mut k, f, 1)?
+    assert k.packs.held == 1 && k.packs.redrawn >= 1 && k.packs.redrawn <= 5
+    for m in 0..6u64 { if k.held[m].face == 0 { assert k.redraw[m] } else if k.held[m].face == 1 { assert !k.redraw[m] } }
+    let back = f.clone()
+    back.camera = Camera { eye: v3(0.5, 3.0, 0.0), target: v3(-6.0, 3.0, 0.0), fov_y: 0.7 }
+    packed_of(mut k, back, 1)?
+    for m in 0..6u64 { if k.held[m].face == 1 { assert k.redraw[m] && k.held[m].weight == 1.0 } }
+}
+
+test "one pool of maps serves cones and lamps to all sides alike: six or none for the one, what is left for the other, and who has none is named" {
+    let held: Vec<Held> = Vec.filled(8, Held {})
+    let asks: Vec<Asks> = [Asks { lamp: 1, priority: 1, size: 0.9, maps: FACES }, Asks { lamp: 2, priority: 1, size: 0.8, maps: FACES }, Asks { lamp: 3, priority: 1, size: 0.2 }, Asks { lamp: 4, priority: 1, size: 0.1 }, Asks { lamp: 5, priority: 1, size: 0.05 }]
+    deal_maps(mut held, mut asks, true, { (_: u32) -> bool => true })
+    assert maps_of(held, 1) == 6 && maps_of(held, 2) == 0 && maps_of(held, 3) == 1 && maps_of(held, 4) == 1 && maps_of(held, 5) == 0
+    let faces: u32 = 0
+    for h in held { if h.lamp == .Some(1) { faces |= 1 << h.face } }
+    assert faces == 63
+    // One that matters more takes them all in turn: the other goes over ten frames first, and never has a part of them, though a map is free all the while.
+    held.push(Held {})
+    for _ in 0u32..40 {
+        let next: Vec<Asks> = [Asks { lamp: 1, priority: 1, size: 0.5, maps: FACES }, Asks { lamp: 2, priority: 2, size: 0.1, maps: FACES }, Asks { lamp: 3, priority: 1, size: 0.2 }]
+        deal_maps(mut held, mut next, false, { (_: u32) -> bool => true })
+        for lamp in [1u32, 2] { assert maps_of(held, lamp) == 0 || maps_of(held, lamp) == 6 }
+    }
+    assert maps_of(held, 1) == 0 && maps_of(held, 2) == 6 && maps_of(held, 3) == 1
+    // In a frame: two such lamps, room for one.
+    let (k, f) = (FramePack { sizes: Sizes { shadows: 6 } }, six_about(0.0))
+    f.lamps.push(Lamp { id: 8, position: v3(3.0, 3.0, 0.0), radius: 2.0, ..f.lamps[0] })
+    packed_of(mut k, f, 1)?
+    assert k.packs.asked == 2 && k.packs.held == 1 && k.packs.maps_wanted == 12 && k.packs.without == [Option.Some(8), .None, .None, .None]
+}
+
+test "a lamp to all sides that comes into the picture has its shadow at once, and one that was out of it keeps its maps while nobody wants them" {
+    let k = FramePack { sizes: Sizes { shadows: 6 } }
+    let (f, away) = (six_about(0.0), six_about(0.0))
+    away.camera = Camera { eye: v3(0.0, 4.0, 14.0), target: v3(0.0, 4.0, 30.0) }
+    away.camera_before = away.camera
+    packed_of(mut k, away, 3)?
+    assert k.packs.asked == 0 && k.packs.held == 0
+    packed_of(mut k, f, 1)?
+    assert k.packs.held == 1 && k.packs.redrawn == 6 && k.held[0].weight == 1.0
+    packed_of(mut k, away, 30)?
+    assert k.packs.asked == 0 && k.packs.redrawn == 0
+    packed_of(mut k, f, 1)?
+    assert k.packs.held == 1 && k.packs.redrawn == 0 && k.held[0].weight == 1.0
+}
+
+/// A board on two sides of a lamp in haze that only it lights; one looks past them at the dark.
+fn in_haze(b: Bench, shadow: Shadow) -> Frame {
+    let f = bare(b)
+    f.camera = Camera { eye: v3(0.0, 2.0, 9.0), target: v3(0.0, 2.0, 0.0), near: 0.1, far: 60.0 }
+    f.camera_before = f.camera
+    f.ambient = dark()
+    f.sky = rgb(0.0, 0.0, 0.0)
+    f.things = [Thing.still(b.box, 1, Place { position: v3(x, 2.0, 0.0), scale: v3(0.05, 1.5, 1.5) }) for x in [-0.5f32, 0.5]]
+    f.lamps = [Lamp { id: 9, position: v3(0.0, 2.0, 0.0), colour: rgb(30.0, 30.0, 30.0), radius: 12.0, shadow }]
+    f.fog = Fog { density: 0.05, colour: rgb(1.0, 1.0, 1.0) }
+    f.parts = Parts { reflections: false }
+    f
+}
+/// How much of its light the air has `x` metres beside the lamp and `y` over it.
+fn left_in_haze(on: [u8], off: [u8], f: Frame, size: Size, x: f32, y: f32) -> f32 {
+    let lens = f.camera.lens(size)
+    let (i, j) = (((x * lens.scale_x / 9.0 + 1.0) * 0.5 * size.width.to_f32()).to_u32(), ((1.0 - y * lens.scale_y / 9.0) * 0.5 * size.height.to_f32()).to_u32())
+    let at = ((j * size.width + i) * 8).to_u64()
+    half(on, at) / std.f32.max(half(off, at), 0.000001)
+}
+
+test "haze about a lamp to all sides is dark behind what stands in its light" {
+    provide { std.Unsafe } { provide { FramesBelow, Frames.Bgpu(Sizes { shadows: 6, ..small() }, How { plain: true }) } {
+        let b = Bench.new()?
+        let light: Vec<Vec<u8>> = []
+        for shadow in [Shadow.Never, .Wanted(1)] { for _ in 0u32..30 { let _ = Frames.draw(in_haze(b, shadow))? }; light.push(Frames.read(.Light)?) }
+        let size = small().inner
+        let f = in_haze(b, .Never)
+        for side in [-1.0f32, 1.0] {
+            let k = left_in_haze(light[1], light[0], f, small().inner, side * 2.0, 0.0)
+            // By hand along that way it is 0.48: before and behind the board's shade it goes through air that is lit.
+            if k < 0.45 || k > 0.52 { std.test.fail_msg("the haze behind a board has $k of its light") }
+        }
+        let k = left_in_haze(light[1], light[0], f, small().inner, 0.0, 2.5)
+        if k < 0.95 { std.test.fail_msg("the haze over the lamp has $k of its light") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "of lamps to all sides that one stands among, those ahead have the maps, and of those with none the largest are named first" {
+    let k = FramePack { sizes: Sizes { shadows: 12 } }
+    let f = six_about(0.0)
+    // A street of lamps four metres apart: the first three behind the camera, and all of the first five reach to where it stands.
+    f.lamps = [Lamp { id: 1 + i, position: v3(if i % 2 == 0 { -2.0 } else { 2.0 }, 3.0, 9.0 - 4.0 * i.to_f32()), colour: rgb(9.0, 9.0, 9.0), radius: 10.0, shadow: .Wanted(1) } for i in 0u32..12]
+    f.camera = Camera { eye: v3(0.0, 1.7, 0.0), target: v3(0.0, 1.7, -10.0), fov_y: 1.0 }
+    f.camera_before = f.camera
+    packed_of(mut k, f, 1)?
+    if maps_of(k.held, 4) != 6 || maps_of(k.held, 5) != 6 { std.test.fail_msg("the maps went to ${[h.lamp for h in k.held if h.face == 0]}") }
+    assert k.packs.held == 2 && k.packs.asked == 12
+    // Those next to them, nearest first, and not the one at the end of the street.
+    for x in k.packs.without { if x is .Some(id) && id > 7 { std.test.fail_msg("lamp $id is named before nearer ones") } }
+    // Going on a little, the two keep theirs; six metres on, the lamps ahead have them.
+    for i in 1u32..13 { f.camera.eye.z = -0.5 * i.to_f32(); f.camera.target.z = f.camera.eye.z - 10.0; f.camera_before = f.camera; packed_of(mut k, f, 25)?; if i == 2 { assert maps_of(k.held, 4) == 6 } }
+    if maps_of(k.held, 4) != 0 || maps_of(k.held, 6) != 6 { std.test.fail_msg("six metres on the maps are with ${[h.lamp for h in k.held if h.face == 0]}") }
+}

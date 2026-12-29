@@ -223,6 +223,10 @@ stranger() {
     # Planted fault: a place that forgets how many its game is for (`hands: s.hands.clone()` taken out of pkg/stage/src/brought.blood).
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/two.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
+    # What is driven, sailed and flown: each within its band, and the same bits as on the other kind of machine (D-189).
+    # Planted fault: `keeps` left out of how a tyre slides (`u.road.lets_go * (1.0 - t.keeps)` in pkg/kit/src/drives.blood): who drives wildly no longer stays on the road.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/drives.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept|RED' | head -20; return 1 ;; esac
     # Faults that builders of real games met, as they met them: what a receipt says is what is there. Planted fault: `speaks_now(mut s)` at the end of `draws_by` taken out.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/faults.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
@@ -244,7 +248,7 @@ held() {
 # Planted fault: the room rings with what a stem leaves out (`left_out` in pkg/sound/src/mix.blood): RED, for a stem that is silent is in the cut.
 films() {
     [ "$(uname)" = Darwin ] || { echo "LEFT OUT: a take is drawn on a Mac's chip"; return 0; }
-    out=$(python3 -B pkg/cut/tools/try.py 2>&1); last=$(echo "$out" | tail -1); echo "$out" | grep 'LEFT OUT'; echo "$last"
+    out=$(python3 -B pkg/cut/tools/try.py 2>&1); last=$(echo "$out" | tail -1); echo "$out" | grep -E 'LEFT OUT|^KEPT'; echo "$last"
     case "$last" in "GREEN"*) ;; *) echo "$out" | grep -E '^BAD|Error' | head -20; return 1 ;; esac
 }
 

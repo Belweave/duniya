@@ -198,16 +198,16 @@ const AT_JITTER: u64 = 368
 const AT_GRID: u64 = 384
 const AT_COUNTS: u64 = 400
 const AT_FOG: u64 = 432
-const AT_MIRRORS: u64 = 2112
+const AT_MIRRORS: u64 = 1600 + 64 * MAPS_AT_MOST.to_u64()
 
-/// The pipelines of it, made with the layer.
+/// The pipelines of it.
 @derive(Copy)
 struct PlanarWorks { reflect: bgpu.RenderPipeline, cut: bgpu.RenderPipeline, beyond: bgpu.RenderPipeline, halve: bgpu.RenderPipeline, layout: bgpu.BindGroupLayout }
 
 fn PlanarWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, l: LightLayouts, mut faults: Vec<str>) -> PlanarWorks needs { bgpu.Gpu, std.Log } {
     let fragment = bgpu_types.ShaderStages.FRAGMENT
     let layout = d.create_bind_group_layout(label: "mirror, halved", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }])
-    let module = module_of(d, "planar", [WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, SHADE_WGSL, SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, REFLECT_WGSL], mut faults)
+    let module = module_of(d, "planar", [WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, REFLECT_WGSL], mut faults)
     let halves = module_of(d, "mirror, halved", [GLOBALS_WGSL, FULL_WGSL, HALVE_WGSL], mut faults)
     let meshes = d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.mesh)])
     let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) }
@@ -226,29 +226,24 @@ fn PlanarWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, l: LightLayout
 struct PlanarSheets {
     size: Size
     globals: Vec<bgpu.Buffer> = [], clusters_groups: Vec<bgpu.BindGroup> = [], lit_groups: Vec<bgpu.BindGroup> = []
-    depth: bgpu.TextureView
     /// Of each mirror its picture and its copies one after another, and what each copy but the first is made from.
     views: Vec<bgpu.TextureView> = [], halves: Vec<bgpu.BindGroup> = []
-    whole: bgpu.TextureView
     made: Vec<bgpu.AnyResource> = []
 }
 
-fn PlanarSheets.new(d: bgpu.Device, w: Works, o: Goods, t: Sheets, size: Size) -> PlanarSheets needs { bgpu.Gpu, std.Log } {
-    let both = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING
-    let picture = d.create_texture(label: "planar", size: .{ width: size.width, height: size.height, depth_or_array_layers: MIRRORS }, mip_level_count: MIRROR_LEVELS, format: LIGHT, usage: both)
-    let depth = d.create_texture(label: "planar, depth", size: .{ width: size.width, height: size.height, depth_or_array_layers: 1 }, format: DEPTH, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+fn PlanarSheets.new(d: bgpu.Device, w: Works, k: PlanarWorks, o: Goods, t: Sheets, picture: bgpu.Texture, size: Size, many: u32) -> PlanarSheets needs { bgpu.Gpu, std.Log } {
     let grid = t.sizes.grid()
-    let p = PlanarSheets { size, depth: d.create_view(depth), whole: d.create_view(picture, dimension: .Some(.D2Array)) }
+    let p = PlanarSheets { size }
     let groups: Vec<bgpu.BindGroup> = []
-    for m in 0..MIRRORS {
+    for m in 0..many {
         let globals = d.create_buffer(label: "globals, mirrored", size: FRAME_GLOBALS_BYTES, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
         let clusters = d.create_buffer(label: "clusters, mirrored", size: (grid[0] * grid[1] * grid[2]).to_u64() * 16, usage: bgpu_types.BufferUsages.STORAGE)
         p.globals.push(globals)
         p.clusters_groups.push(clusters_from(d, w, globals, clusters))
         // What is drawn on cannot be looked at: in place of the mirrors stands the sky, and nothing asks for it.
-        p.lit_groups.push(lit_from(d, w, o, globals, clusters, t.mirror_view, o.skies_view, t.star_view))
+        p.lit_groups.push(lit_from(d, w, o, globals, clusters, t.view_of(.Rays, 0, w.blanks), o.skies_view, t.star_view, t.view_of(.Fog, 2, w.blanks), t.view_of(.Maps, 0, w.blanks)))
         for level in 0..MIRROR_LEVELS { p.views.push(d.create_view(picture, dimension: .Some(.D2), base_array_layer: m, array_layer_count: .Some(1), base_mip_level: level, mip_level_count: .Some(1))) }
-        for level in 1..MIRROR_LEVELS { p.halves.push(d.create_bind_group(label: "mirror, halved", layout: w.planar.layout, entries: [.{ binding: 0, resource: .TextureView(p.views[(m * MIRROR_LEVELS + level - 1).to_u64()]) }, .{ binding: 1, resource: .Sampler(w.smooth) }])) }
+        for level in 1..MIRROR_LEVELS { p.halves.push(d.create_bind_group(label: "mirror, halved", layout: k.layout, entries: [.{ binding: 0, resource: .TextureView(p.views[(m * MIRROR_LEVELS + level - 1).to_u64()]) }, .{ binding: 1, resource: .Sampler(w.smooth) }])) }
         for x in [p.clusters_groups[m.to_u64()], p.lit_groups[m.to_u64()]] { groups.push(x) }
         p.made.push(.Buffer(globals))
         p.made.push(.Buffer(clusters))
@@ -257,68 +252,58 @@ fn PlanarSheets.new(d: bgpu.Device, w: Works, o: Goods, t: Sheets, size: Size) -
     for x in groups { p.made.push(.BindGroup(x)) }
     for x in p.halves { p.made.push(.BindGroup(x)) }
     for x in p.views { p.made.push(.TextureView(x)) }
-    for x in [p.depth, p.whole] { p.made.push(.TextureView(x)) }
-    for x in [picture, depth] { p.made.push(.Texture(x)) }
     for x in move last { p.made.push(move x) }
     p
 }
 
-/// Makes room for a frame's mirrors, the first time it has any or when they are to be of another size. The main view then looks at them.
-fn Studio.want_mirrors(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+/// What names a frame's mirrors, the first time one of them is seen. Their pictures are there already (`Studio.want`), and the main view looks at them.
+fn Studio.want_mirrors(s: Studio, mut g: Going) needs { bgpu.Gpu, std.Log } fails { GpuError } {
     if g.pack.behinds.is_empty() { return }
+    let .Some(k) = g.kits.planar else { return }
     let o = g.stock()?
     let .Some(t) = std.mem.replace(mut g.sheets, .None) else { return }
-    let size = f.mirror_size(t.sizes.inner)
-    let same = if t.planar is .Some(p) { p.size == size } else { false }
-    if !same {
-        // What is on its way still draws on the old ones.
-        let _ = try { s.device.poll()? }
-        s.device.drop(bgpu.AnyResource.BindGroup(t.lit_group))
-        let old = std.mem.replace(mut t.planar, .None)
-        if old is .Some(p) { for x in p.made { s.device.drop(x) } }
-        let p = PlanarSheets.new(s.device, s.works, o, t, size)
-        t.lit_group = lit_from(s.device, s.works, o, s.works.globals, t.clusters, t.mirror_view, p.whole, t.star_view)
-        t.planar = .Some(move p)
-    }
+    if t.planar is .None && t.picture(.Behind, 0) is .Some(picture) { t.planar = .Some(PlanarSheets.new(s.device, t.works, k, o, t, picture, g.pack.needs.behind, t.parts[Leaf.Behind.at()].plans[0].layers)) }
     g.sheets = .Some(move t)
-    wrong(s.device, "making the pictures of the mirrors")?
+    wrong(s.device, "making ready the mirrors")?
 }
 
 /// Draws every mirror's picture and its copies. Before the lighting, which looks at them.
-fn Studio.record_mirrors(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, spans: [SolidSpan], own: Vec<OwnShader>) -> bool needs { bgpu.Gpu, std.Log } {
+fn Studio.record_mirrors(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: Kits, spans: [SolidSpan], own: Vec<OwnShader>) -> bool needs { bgpu.Gpu, std.Log } {
     if k.behinds.is_empty() { return false }
-    let .Some(p) = t.planar else { return false }
-    let (w, many, tile) = (s.works, k.behinds.len(), t.sizes.tile)
+    let (.Some(p), .Some(draws)) = (t.planar.clone(), by.planar) else { return false }
+    let (w, many, tile) = (t.works, k.behinds.len(), t.sizes.tile)
     let cells = ((p.size.width + tile - 1) / tile) * ((p.size.height + tile - 1) / tile) * t.sizes.slices
     for i in 0..many {
         s.put(p.globals[i], k.behind_globals[i])
-        let clusters = e.begin_compute_pass(label: "clusters, mirrored")
-        clusters.set_pipeline(w.clusters)
-        clusters.set_bind_group(0, p.clusters_groups[i])
-        clusters.dispatch_workgroups((cells + 63) / 64)
-        clusters.end(mut e)
+        if by.clusters is .Some(builds) {
+            let clusters = e.begin_compute_pass(label: "clusters, mirrored")
+            clusters.set_pipeline(builds)
+            clusters.set_bind_group(0, p.clusters_groups[i])
+            clusters.dispatch_workgroups((cells + 63) / 64)
+            clusters.end(mut e)
+        }
         let first = i * MIRROR_LEVELS.to_u64()
         let pass = e.begin_render_pass(
             label: "planar", color_attachments: [.Some(.{ view: p.views[first], ops: .{ load: .Clear(DARK) } })]
-            depth_stencil_attachment: .Some(.{ view: p.depth, depth_ops: .Some(.{ load: .Clear(0.0f32) }) }), timestamp_writes: s.mark_part(14, i == 0, false)
+            depth_stencil_attachment: .Some(.{ view: t.view_of(.Behind, 1, w.blanks), depth_ops: .Some(.{ load: .Clear(0.0f32), store: .Discard }) }), timestamp_writes: t.marks(14, i == 0, false)
         )
         pass.set_bind_group(0, p.lit_groups[i])
         pass.set_bind_group(1, o.mesh_group)
         pass.set_index_buffer(o.corners, .Uint32)
-        pass.set_pipeline(w.planar.reflect)
+        pass.set_pipeline(draws.reflect)
         draw_runs(mut pass, k, spans, k.behind_runs[i])
         for x in 0..own.len() {
             let its = k.behind_shaded[i * 8 + x]
             if its.to == its.from { continue }
-            if own[x].by.reflect is .Some(p) { pass.set_pipeline(p); draw_runs(mut pass, k, spans, its) }
+            if own[x].reflect is .Some(p) { pass.set_pipeline(p); draw_runs(mut pass, k, spans, its) }
         }
-        if k.behind_cuts[i].to > k.behind_cuts[i].from { pass.set_pipeline(w.planar.cut); draw_runs(mut pass, k, spans, k.behind_cuts[i]) }
-        pass.set_pipeline(w.planar.beyond)
+        if k.behind_cuts[i].to > k.behind_cuts[i].from { pass.set_pipeline(draws.cut); draw_runs(mut pass, k, spans, k.behind_cuts[i]) }
+        pass.set_pipeline(draws.beyond)
         pass.draw(0..3)
         pass.end(mut e)
         for level in 1..MIRROR_LEVELS.to_u64() {
-            let halve = e.begin_render_pass(label: "mirror, halved", color_attachments: [.Some(.{ view: p.views[first + level], ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark_part(14, false, i + 1 == many && level + 1 == MIRROR_LEVELS.to_u64()))
-            halve.set_pipeline(w.planar.halve)
+            let halve = e.begin_render_pass(label: "mirror, halved", color_attachments: [.Some(.{ view: p.views[first + level], ops: .{ load: .Clear(DARK) } })], timestamp_writes: t.marks(14, false, i + 1 == many && level + 1 == MIRROR_LEVELS.to_u64()))
+            halve.set_pipeline(draws.halve)
             halve.set_bind_group(0, w.globals_group)
             halve.set_bind_group(1, p.halves[i * (MIRROR_LEVELS - 1).to_u64() + level - 1])
             halve.draw(0..3)

@@ -13,6 +13,8 @@ pub struct Limits {
     pub stall_ms: u64 = 10000,
     /// How many fronts may be connected at once.
     pub fronts: u64 = 64,
+    /// The sessions are written at least this often while they are used, so that a game that brings the daemon down takes no more than that with it.
+    pub keep_ms: u64 = 30000,
 }
 
 /// One call, run but not yet stamped: the turn every command had its part in, or a refusal
@@ -188,7 +190,7 @@ pub fn answer_line(
     run: (move daemon.Request) -> daemon.Ran,
 ) -> daemon.Answer needs { std.sys.Clock } {
     match daemon.Request.from_line(line) {
-        .Ok(req) => answer_request(move req, engine, machine, fronts, run) { k => "the tape of `${k.name}`, ${k.bytes.len()} bytes, was not written anywhere: nobody serves a port here" },
+        .Ok(req) => answer_request(move req, engine, machine, fronts, run) { k => "the tape of `${k.name}`, ${k.bytes} bytes, stays at ${k.path}: nobody serves a port here" },
         .Err(what) => not_a_request(machine, what),
     }
 }
@@ -204,6 +206,9 @@ pub struct Serving {
     priv machine: str,
     priv quiet_ms: u64,
     priv limits: daemon.Limits,
+    /// When the sessions were written last, and how long that took.
+    priv kept_ms: u64,
+    priv keeping_ms: u64,
 }
 
 /// How `Serving.run` came back.
@@ -236,7 +241,7 @@ pub fn Serving.open(move port: daemon.Port, engine: std.sync.Shared<std.sync.Mut
     }
     .Ok(daemon.Serving {
         port, poll, conns: Map.new(), ready: Vec.with_capacity(std.sys.POLL_BATCH), last_ms: now_ms(),
-        machine, quiet_ms, limits,
+        machine, quiet_ms, limits, kept_ms: now_ms(), keeping_ms: 0,
     })
 }
 
@@ -296,6 +301,8 @@ pub fn Serving.run(
 ) -> daemon.Went needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let listener = s.port.listener()
     let paths = s.port.paths()
+    // Nor is it while a window was open.
+    s.last_ms = now_ms()
     // Lines that waited while `run` was away are answered first: no readiness event comes for them.
     for fd in s.conns.keys() {
         let .Some(c) = s.conns.remove(fd) else { continue }
@@ -350,6 +357,8 @@ pub fn Serving.run(
                         s.last_ms = now_ms()
                         // Once a request waits, the lines of the other fronts wait behind it, in their inboxes.
                         if !pausing { paused = answer_inbox(mut conn, engine, s.machine, s.conns.len() + 1, s.limits, s.last_ms, run, pause) { k => daemon.set_aside(paths, k) } }
+                        // Work is no quiet time, however long: whoever asked may have gone meanwhile, and who came since waits at the listener.
+                        s.last_ms = now_ms()
                         flush(mut s.poll, fd, mut conn) || paused
                     },
                     .Blocked => true,
@@ -368,6 +377,12 @@ pub fn Serving.run(
         let asked = std.sync.Shared.with_mutex(engine) { mut st => st.stop_asked() }
         if asked is .Some(why) { return .Ended { ended: .Stopped { why } } }
         let now = now_ms()
+        // Used since they were written, and that long ago; of days of play, which take a second to write, no more than a fiftieth of the time goes there.
+        if s.last_ms > s.kept_ms && now - s.kept_ms > std.num.max(s.limits.keep_ms, s.keeping_ms * 50) {
+            let _ = std.sync.Shared.with_mutex(engine) { mut st => daemon.write_sessions(paths, mut st) }
+            s.kept_ms = now_ms()
+            s.keeping_ms = s.kept_ms - now
+        }
         // A front that sent half a line and went silent is let go; the rest are not held up by it.
         for fd in s.conns.keys() {
             let stalled = match s.conns.get_view(fd) {
@@ -414,8 +429,8 @@ pub fn Serving.close(move s: daemon.Serving, engine: std.sync.Shared<std.sync.Mu
     for fd in conns.keys() { close_fd(fd) }
     std.sys.Poll.close(mut poll) ?? ()
     // The sessions are written while the lock is still held, so that the next daemon finds them whole.
-    let kept = std.sync.Shared.with_mutex(engine) { mut st => st.keep() }
-    let said = daemon.write_sessions(port.paths(), kept)
+    let paths = port.paths()
+    let said = std.sync.Shared.with_mutex(engine) { mut st => daemon.write_sessions(paths, mut st) }
     daemon.Port.close(move port)
     said
 }

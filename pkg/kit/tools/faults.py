@@ -3,13 +3,13 @@
 
   faults.py [--keep DIR] [--only light[,...]]
     --keep DIR   the games, answers and pictures stay there (else in a scratch folder that is removed when all held)
-    --only       some of the parts, by name: light, heard, signs, post, asked, round, kept, told, screen
+    --only       some of the parts, by name: light, heard, signs, post, lantern, asked, round, back, kept, told, screen, shown, long, tapes
 
 The program is DUNIYA_BIN, or bin/duniya of this checkout. The parts need nothing of each other and run side by side. The last line is GREEN or RED.
 Exit: 0 all held, 1 not, 2 it could not be begun."""
-import shutil, struct, sys, tempfile, threading, traceback, os, zlib
+import json, shutil, struct, subprocess, sys, tempfile, threading, time, traceback, os, zlib
 from pathlib import Path
-from life import Half, red, says, sounds
+from life import ENV, Half, red, says, sounds
 
 MAC = sys.platform == "darwin"
 
@@ -70,6 +70,38 @@ def post(g):
     g.taken("restarted"); b = g.do("look")
     g.hold("a lamp goes past the post that is `.with` it, and lights the ground", mean(b) > mean(dark) + 5, (mean(dark), mean(a), mean(b)))
     g.hold("and nothing is said to cut it off", b["lit"].get("cut_short") == [], b["lit"].get("cut_short"))
+
+
+def lantern(g):
+    """A lamp to all sides throws shadows when its light file asks for it, and `look` says who has none, what shuts one in, and what cannot be asked."""
+    if not MAC: return
+    crate = '    all.push(kit.box(kit.at(-4.6, 0.6, 1.2), kit.at(0.4, 1.2, 1.2), kit.WOOD).named("crate"))\n'
+    lid = "".join(f"    all.push(kit.box(kit.at({x}, {y}, {z}), kit.at({a}, {b}, {c}), DARK_IRON).air())\n" for x, y, z, a, b, c in (
+        (-2.4, 1.92, 1.2, 0.3, 0.02, 0.3), (-2.4, 1.48, 1.2, 0.3, 0.02, 0.3), (-2.26, 1.7, 1.2, 0.02, 0.44, 0.3), (-2.4, 1.7, 1.34, 0.3, 0.44, 0.02), (-2.4, 1.7, 1.06, 0.3, 0.44, 0.02)))
+    lamp = '        kit.Lamp { name: "post", at: kit.at(-2.4, 1.7, 1.2), colour: kit.rgb(30.0, 20.0, 9.0), reach: 9.0 }\n'
+    g.edit("level.blood", lambda t: t.replace("    kit.Level {\n", crate + "    kit.Level {\n", 1))
+    g.edit("light.blood", lambda t: t.replace("    lamps: [\n", "    lamps: [\n" + lamp))
+    # The wall behind the crate, from beside it.
+    view = "look --view from:-4.9,1.9,-1.6:at:-7.0,0.5,1.2"
+    g.do("load"); through = g.do(view)
+    g.edit("light.blood", lambda t: t.replace("reach: 9.0 }", "reach: 9.0, round_shadow: true }")); g.taken("kept"); behind = g.do(view)
+    g.hold("the light goes through a crate until the light file says `round_shadow`, and then no more", mean(behind) < mean(through) - 8, (mean(through), mean(behind)))
+    g.hold("and a lantern that hangs free is found no fault with", behind["lit"]["asks"] == [] and behind["lit"]["cut_short"] == [], behind["lit"])
+    g.edit("light.blood", lambda t: t.replace("    look: NIGHT\n", "    look: NIGHT\n    lamp_maps: kit.LampMaps { many: 3 }\n")); g.taken("kept"); a = g.do(view)
+    g.hold("a lantern for which there are too few maps is named, and that is no secret", len(a["lit"]["asks"]) == 1 and all(w in a["lit"]["asks"][0] for w in ("`post`", "there are 3", "lamp_maps")), a["lit"]["asks"])
+    g.hold("and it shines through again", mean(a) > mean(behind) + 8, (mean(behind), mean(a)))
+    g.edit("light.blood", lambda t: t.replace("LampMaps { many: 3 }", "LampMaps { dots: 512 }")); g.taken("kept"); a = g.do(view)
+    g.hold("maps of another size take effect at once", a["lit"]["asks"] == [] and abs(mean(a) - mean(behind)) < 3, (mean(behind), mean(a), a["lit"]["asks"]))
+    g.edit("level.blood", lambda t: t.replace("    kit.Level {\n", lid + "    kit.Level {\n", 1)); g.taken("restarted"); shut = g.do("look")
+    g.hold("a lantern whose own frame shuts it in is told of, with what to do", len(shut["lit"]["cut_short"]) == 1 and '.with("post")' in shut["lit"]["cut_short"][0], shut["lit"]["cut_short"])
+    g.edit("level.blood", lambda t: "".join(l.replace(".air()", '.air().with("post")') if "kit.box(kit.at(-2." in l else l for l in t.splitlines(True)))
+    g.taken("restarted"); free = g.do("look")
+    g.hold("a frame that is `.with` it lets all of it out", free["lit"]["cut_short"] == [] and mean(free) > mean(shut) + 2, (mean(shut), mean(free), free["lit"]["cut_short"]))
+    g.edit("light.blood", lambda t: t.replace("round_shadow: true }", 'round_shadow: true, moves: .Carried { by: "player" } }')); g.taken("kept")
+    g.do("step 30 --walk forward"); a = g.do("look"); f = g.do("film --ticks 30")
+    g.hold("one in the player's hand is drawn as they walk", a["lit"]["asks"] == [] and f.get("frame_ms", 99) < 40, (a["lit"]["asks"], f.get("frame_ms")))
+    g.edit("light.blood", lambda t: t.replace("round_shadow: true, moves", "round_shadow: true, to: .Some(kit.at(0.0, 0.0, 0.0)), moves"))
+    s = g.do("swap"); g.hold("`round_shadow` for a cone is refused in words", s.get("how") == "refused" and "`shadow` is its word" in (s.get("why") or ""), s.get("why") or s)
 
 
 def light(g):
@@ -175,6 +207,34 @@ def round_(g):
     g.hold("and the game reads that there was no way, and for want of what", "lift" in str(want), want)
 
 
+def back(g):
+    """Gone back to a tick, everybody stands as they stood there: in the middle of the same step, the player and who else is there, dot for dot."""
+    if not MAC: return
+    g.edit("level.blood", lambda t: t.replace("    kit.Level {\n", """    kit.Level {
+        people: [kit.person("guard", kit.at(-3.6, 0.0, 1.0), 90.0)]
+""", 1))
+    g.edit("game.blood", lambda t: t.replace("/// All that this game remembers.", """const GUARD: kit.Hunter = kit.Hunter { round: [kit.at(-3.6, 0.0, 1.0), kit.at(2.0, 0.0, 1.0)], waits: 0.5, sees: 0.1, near: 0.1, hears: 0.0 }
+
+/// All that this game remembers.""", 1).replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n    folk: kit.Folk = kit.Folk {},\n", 1).replace(AFTER, """fn after(mut g: State) needs { api.World } {
+    g.folk.begin(LEVEL, g.torch)
+    let _ = g.folk.hunts(LEVEL, "guard", GUARD)
+}""", 1))
+    n = iter(range(99))
+    def seen():
+        a = g.do("look"); f = g.at / f"seen-{next(n)}.png"; shutil.copy2(a["lit"]["full"], f); return a["hash"], f
+    # Now and then a few dots of a look are not what they were, by some 17 of 255 at most, on a busy chip. A figure in another step is 187 off.
+    def same(a, b): return a[0] == b[0] or max(abs(x - y) for x, y in zip(dots(a[1])[0], dots(b[1])[0])) < 40
+    g.do("load"); g.do("step 130 --walk forward"); g.do("step 27 --walk right"); at_157 = seen(); g.do("step 23 --walk right"); at_180 = seen(); g.do("step 40 --walk left"); at_220 = seen(); g.do("step 60")
+    g.do("rewind --to 180"); g.hold("where a snapshot was kept", same(seen(), at_180))
+    g.do("rewind --to 157"); g.hold("and between two of them", same(seen(), at_157))
+    g.do("step 63"); g.hold("and come forward again from there", same(seen(), at_220))
+    g.do("move yard/player --to -2,1.2,3"); g.do("look"); g.do("rewind --to 220"); g.hold("and when an edit was taken back that no tick had taken", same(seen(), at_220))
+    # Another way on from there: what was kept of the ticks after it is of no use any more.
+    g.do("rewind --to 170"); g.do("step 90 --walk back"); other = seen(); g.do("step 20 --walk back"); g.do("rewind --to 260"); g.hold("and in another future", same(seen(), other) and not same(other, at_220))
+    # What makes everything again from the first tick knows it too.
+    g.do("step 2100"); g.do("rewind --to 100"); far = seen(); g.do("rewind --to 90"); g.do("step 10"); g.hold("and further back than any snapshot reaches", same(seen(), far))
+
+
 def kept(g):
     """The tape of a session that this engine cannot play is there after the daemon ends, and the receipt says where."""
     tape = g.at / ".duniya/sessions/main.tape"
@@ -187,6 +247,52 @@ def kept(g):
     there = [f for f in (g.at / ".duniya").rglob("*.tape") if f.read_bytes() == old]
     g.hold("its tape is there when that daemon has ended", bool(there), f"main.tape has {tape.stat().st_size if tape.exists() else 0} bytes and had {len(old)}")
     g.hold("and the receipt names the file", any(str(f) in said for f in there), said[-600:])
+
+
+def long(g):
+    """A session whose tape is over 64 MB is there again in the next daemon, tick for tick, and its file is there whatever happens."""
+    tape = g.at / ".duniya/sessions/main.tape"
+    g.do("load"); g.do("step 60"); g.do("push yard/piece-25 --by 0,0.001,0"); was = g.do("step 1")["hash"]; g.end()
+    # As long as one of some twenty hours: a push of nothing after the last thing an agent did, said two and a half million times.
+    raw = tape.read_bytes(); at, n = raw.index(b"DUNTAPE"), 2500000
+    ticks, edits = struct.unpack("<II", raw[at + 8:at + 16])
+    g.hold("the tape is of 61 ticks and one push", (ticks, edits) == (61, 1), (ticks, edits))
+    big = raw[:at + 12] + struct.pack("<I", 1 + n) + raw[at + 16:] + (raw[-29:-16] + bytes(16)) * n; tape.write_bytes(big)
+    g.do("session-new b"); g.end()
+    g.hold("a daemon that never came to use it leaves it as it was", tape.exists() and tape.read_bytes() == big, f"{tape.stat().st_size if tape.exists() else 0} bytes of {len(big)}")
+    if not tape.exists(): tape.write_bytes(big)
+    now = g.do("rewind --to 61")
+    g.hold("the next daemon has made it again, to the same state", now.get("hash") == was, (now, was))
+    g.do("tape-save tapes/long.tape"); played = g.do("tape-run tapes/long.tape --replace")
+    g.hold("and a tape of that length is one that tape-run plays", played.get("hash") == was, (played, was))
+
+
+def tapes(g):
+    """No tape is written over by another: two saves under one name, two restarts to one image, two plays, and one that no daemon took."""
+    def all_of(ticks): return [f for f in (g.at).rglob("*.tape") if struct.unpack("<I", f.read_bytes()[(b := f.read_bytes()).index(b"DUNTAPE") + 8:][:4])[0] == ticks]
+    g.do("load"); g.do("step 11"); g.do("tape-save tapes/kept.tape"); g.do("step 1"); g.do("tape-save tapes/kept.tape")
+    g.hold("the tape that was saved first is still there", len(all_of(11)) == 1, sorted(map(str, g.at.rglob("*.tape"))))
+    level = (g.at / "game/src/level.blood").read_text(); wide = level.replace("    kit.Level {\n", '    all.push(kit.pillar(kit.at(-1.6, 0.0, 1.4), 0.05, 3.2, DARK_IRON))\n    kit.Level {\n', 1)
+    for ticks, to in ((21, wide), (22, level), (23, wide), (24, level)):
+        g.do("load --replace"); g.do(f"step {ticks}"); (g.at / "game/src/level.blood").write_text(to); g.taken("restarted")
+    g.hold("what was played before each restart is still there", all(all_of(n) for n in (21, 22, 23, 24)), [len(all_of(n)) for n in (21, 22, 23, 24)])
+    (g.at / "p.pad").write_text("31 left=0,1\n"); g.do("play --unseen p.pad"); first = (g.at / ".duniya/play/session.tape").read_bytes()
+    (g.at / "p.pad").write_text("40 left=1,0\n"); g.do("play --unseen p.pad")
+    g.hold("and the play before the last one", first in [f.read_bytes() for f in (g.at / ".duniya/play").glob("*.tape")] and first != (g.at / ".duniya/play/session.tape").read_bytes(), sorted(map(str, g.at.rglob("*.tape"))))
+    # A file whose name is no session's: no daemon takes it, and none may take it away.
+    g.end(); odd = g.at / ".duniya/sessions/Main copy.tape"; odd.write_bytes(b"somebody's own copy"); g.do("session-new b"); g.end()
+    g.hold("a file that is no session's is left alone", odd.exists(), sorted(map(str, (g.at / ".duniya/sessions").iterdir())))
+    # One that was dropped before anybody woke it was played by nobody here.
+    main = g.at / ".duniya/sessions/main.tape"; whole = main.read_bytes(); (g.at / ".duniya/sessions/other.tape").write_bytes(whole)
+    g.do("session-drop other"); g.end()
+    g.hold("a session that was dropped asleep has its tape set aside", any(f.read_bytes() == whole and f.name.startswith("other") for f in g.at.rglob("*.tape")), sorted(map(str, g.at.rglob("*.tape"))))
+    # A daemon that is killed, as one is whose game traps: what was played till shortly before is there.
+    d = subprocess.Popen(["./duniya", "daemon", "--keep-ms", "200"], cwd=g.at, env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        if g.do("status").get("running"): break
+        time.sleep(0.1)
+    g.do("load --replace"); g.do("step 77"); time.sleep(1.0); g.do("status"); time.sleep(0.6); d.kill(); d.wait()
+    g.hold("a daemon that is killed has lost no more than its last half minute", g.do("rewind 0").get("tape_ticks") == 77, sorted(map(str, (g.at / ".duniya/sessions").iterdir())))
 
 
 def told(g):
@@ -222,6 +328,50 @@ def screen(g):
     g.hold("it is what stands on the screen, and the world went on", a[0] > a[2] + 80 and middle(b)[2] > middle(b)[0] + 80 and b["tick"] == 30, (a, middle(b), b["tick"]))
 
 
+
+def shown(g):
+    """What a game makes is seen: named by `list`, `show` and `look`, drawn from the swap on, no part of what is hashed, and a name that is not there is told at once."""
+    game = '''
+fn shown(g: State) -> Vec<kit.Shown> needs { api.World } {
+    let k = g.gone.to_f32() / 60.0
+    let out: Vec<kit.Shown> = [kit.shown("board", 7, kit.at(-1.6, 1.4 + k, 0.6)).turned(kit.at(0.0, 10.0, 0.0)).tinted(kit.rgb(1.0, 0.2, 0.1)).glows(1.0)]
+    for i in 0u64..40 { out.push(kit.shown("spark", i, kit.at(-4.0 + 0.1 * i.to_f32(), 2.2, 1.0))) }
+    out
+}
+'''
+    forms = """        forms: [
+            kit.box(kit.at(0.0, 0.0, 0.0), kit.at(1.6, 1.0, 0.1), kit.Stuff { colour: kit.rgb(0.0, 0.0, 0.0), glow: kit.rgb(3.0, 3.0, 3.0) }).named("board")
+            kit.ball(kit.at(0.0, 0.0, 0.0), 0.05, kit.shining(kit.rgb(4.0, 3.0, 1.0))).named("spark")
+        ]
+"""
+    g.edit("game.blood", lambda t: t.replace("    gate: f32 = 0.0,\n", "    gate: f32 = 0.0,\n    gone: u32 = 0,\n").replace("    g.say.begin()\n", "    g.say.begin()\n    g.gone += 1\n"))
+    g.do("load"); plain = g.do("step 60"); a = g.do("look")
+    g.edit("game.blood", lambda t: t + game)
+    g.edit("level.blood", lambda t: t.replace("        halls: [", forms + "        halls: [", 1))
+    g.edit("door.blood", lambda t: t.replace("    kit.draws<State>", "    kit.shows<State>(mut t) { g => shown(g) }\n    kit.draws<State>", 1))
+    g.taken("kept"); b = g.do("look")
+    g.hold("the swap names the new forms", all(w in json.dumps(g.first.get("took")) for w in ("board", "spark")), g.first.get("took"))
+    if MAC: g.hold("what is shown is on the picture at once, in its tint", apart(a["lit"]["full"], b["lit"]["full"]) > 0.4, apart(a["lit"]["full"], b["lit"]["full"]))
+    seen = json.dumps(b)
+    g.hold("a look names what is shown, by form and number", "shown/board-7" in seen and "shown/spark-" in seen, b.get("things") or seen[:300])
+    rows = {r["form"]: r for r in g.do("list").get("shown", [])}
+    g.hold("list counts it by form", {k: v["there"] for k, v in rows.items()} == {"board": 1, "spark": 40}, rows)
+    g.do("step 1"); s = g.do("show shown/board-7")
+    g.hold("show says where one is and how fast it goes", abs(s["position"]["y"] - 2.417) < 0.01 and abs(s["velocity"]["y"] - 1.0) < 0.05, s)
+    s = g.do("show shown/board-8", want="no_thing")
+    g.hold("and of one that is not there what there is", "shown/board-7" in json.dumps(s), s)
+    # A picture is no part of what happens.
+    g.do("rewind --to 0"); again = g.do("step 60")
+    g.hold("the world is the same with it and without", again.get("hash") == plain.get("hash"), (plain.get("hash"), again.get("hash")))
+    # Wrong names. In the first list they are known before anything runs; later the step that met one says it.
+    g.edit("game.blood", lambda t: t.replace('kit.shown("spark", i,', 'kit.shown(if g.gone > 70 { "sparc" } else { "spark" }, i,'))
+    g.taken("kept"); s = g.do("step 5"); g.hold("nothing is wrong while the names are right", s.get("wrong") == [], s.get("wrong"))
+    s = g.do("step 10"); g.hold("the step after which a form is not there says so, and what forms there are", all(w in json.dumps(s.get("wrong")) for w in ("sparc", "spark", "board")), s.get("wrong"))
+    g.edit("game.blood", lambda t: t.replace("if g.gone > 70", "if true"))
+    s = g.do("swap"); g.hold("a swap to a wrong name goes on, and its first line says what is wrong", s.get("how") == "kept" and "sparc" in json.dumps(s.get("wrong")) and "sparc" in s.get("line", ""), s)
+    s = g.do("load --replace", want="game_refused"); g.hold("a load refuses it", "sparc" in json.dumps(s), s)
+
+
 class Yard(Half):
     first = {}
     def taken(self, how):
@@ -237,7 +387,7 @@ def part(base, name, play):
     with says: print(f"== {name}: {play.__doc__}", *g.lines, sep="\n", flush=True)
 
 
-PARTS = [("light", light), ("heard", heard), ("signs", signs), ("post", post), ("asked", asked), ("round", round_), ("kept", kept), ("told", told), ("screen", screen)]
+PARTS = [("light", light), ("heard", heard), ("signs", signs), ("post", post), ("lantern", lantern), ("asked", asked), ("round", round_), ("back", back), ("kept", kept), ("told", told), ("screen", screen), ("shown", shown), ("long", long), ("tapes", tapes)]
 
 
 def main(a):

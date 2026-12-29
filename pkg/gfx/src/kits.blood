@@ -1,0 +1,131 @@
+/// The frame's pipelines, each made when a frame first needs it and not before: `Frames.ready` has those of a place made while it loads, so that none is made while it is
+/// played (D-110). What is made stays: a shader weighs little and is dear to make again.
+namespace gfx
+
+/// Every pipeline of the engine's own there can be. Small values that copy; the device frees what they name when it closes.
+@derive(Copy)
+struct Kits {
+    skin: Option<bgpu.ComputePipeline> = .None
+    clusters: Option<bgpu.ComputePipeline> = .None
+    cast: Option<bgpu.RenderPipeline> = .None
+    cast_cut: Option<bgpu.RenderPipeline> = .None
+    /// What draws the kept pictures: with how a dot moved among them, and without.
+    kept: [Option<KeptKit>; 2] = [.None; 2]
+    kept_cut: [Option<bgpu.RenderPipeline>; 2] = [.None; 2]
+    /// What lights, in its plain form and in its wide one (lighters.blood).
+    lighters: [Lighters; 2] = [Lighters {}; 2]
+    /// The light of a frame whose surfaces show their own colour.
+    unlit: Option<bgpu.RenderPipeline> = .None
+    fog_sum: Option<bgpu.ComputePipeline> = .None
+    mirror: Option<bgpu.RenderPipeline> = .None
+    settle: Option<bgpu.RenderPipeline> = .None
+    corners: Option<CornerKit> = .None
+    upscale: Option<bgpu.RenderPipeline> = .None
+    glare: Option<GlareKit> = .None
+    /// The last pass by its curve, film's and none: to `Sheets.shown`, and to the window or a film.
+    shown: [Option<bgpu.RenderPipeline>; 2] = [.None; 2]
+    shown_window: [Option<bgpu.RenderPipeline>; 2] = [.None; 2]
+    optics: Option<OpticsWorks> = .None
+    planar: Option<PlanarWorks> = .None
+}
+@derive(Copy) struct KeptKit { things: bgpu.RenderPipeline, nothing: bgpu.RenderPipeline }
+@derive(Copy) struct CornerKit { occlude: bgpu.RenderPipeline, soften: bgpu.RenderPipeline }
+@derive(Copy) struct GlareKit { first: bgpu.RenderPipeline, down: bgpu.RenderPipeline, up: bgpu.RenderPipeline }
+
+fn solid_faces() -> bgpu_types.PrimitiveState { bgpu_types.PrimitiveState { cull_mode: .Some(.Back) } }
+fn nearer_wins() -> bgpu_types.DepthStencilState { bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) } }
+/// The same in a shadow map.
+fn nearest_in_a_map() -> bgpu_types.DepthStencilState { bgpu_types.DepthStencilState { format: map_format(), ..nearer_wins() } }
+/// Drawn at no depth at all, so it is seen only where nothing was drawn.
+fn where_nothing_is() -> bgpu_types.DepthStencilState { bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.GreaterEqual) } }
+/// Over everything, whatever is there.
+fn nobody_nearer() -> bgpu_types.DepthStencilState { bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.Always) } }
+
+/// Makes what is needed and not there yet.
+fn Kits.want(mut k: Kits, d: bgpu.Device, w: Works, n: Needs, curve: Curve) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let faults: Vec<str> = []
+    if n.skin && k.skin is .None { k.skin = .Some(compute_of(d, "skin", [w.skin_layout], module_of(d, "skin", [SKIN_WGSL], mut faults), "bend")) }
+    if n.lamps && k.clusters is .None { k.clusters = .Some(compute_of(d, "clusters", [w.clusters_layout], module_of(d, "clusters", [GLOBALS_WGSL, CLUSTERS_WGSL], mut faults), "build")) }
+    if (n.casts || n.star) && k.cast is .None {
+        let m = module_of(d, "cast", [MESH_WGSL, CAST_WGSL], mut faults)
+        k.cast = .Some(d.create_render_pipeline(label: "cast", layout: .Some(meshes_layout(d, w)), vertex: .{ module: m, entry_point: "vs_cast" }, primitive: solid_faces(), depth_stencil: .Some(nearest_in_a_map())))
+    }
+    if (n.casts || n.star) && n.cut && k.cast_cut is .None {
+        let m = module_of(d, "cast cut", [MESH_WGSL, CAST_WGSL, PICTURES_WGSL, CUT_CAST_WGSL], mut faults)
+        k.cast_cut = .Some(d.create_render_pipeline(label: "cast cut", layout: .Some(meshes_layout(d, w)), vertex: .{ module: m, entry_point: "vs_cast_cut" }, fragment: .Some(.{ module: m, entry_point: "fs_cast_cut", targets: [] }), depth_stencil: .Some(nearest_in_a_map())))
+    }
+    if !n.short { k.want_long(d, w, n, mut faults) }
+    // The last pass is there for a short frame too: for one that is enlarged, and for a last look that asks other dots.
+    let c: u64 = if curve is .Film { 0 } else { 1 }
+    if (!n.short || n.two_steps) && k.shown[c] is .None {
+        let text = if curve is .Film { FRAME_TONEMAP_WGSL } else { straight_of(FRAME_TONEMAP_WGSL) }
+        let m = module_of(d, "tonemap", [GLOBALS_WGSL, GRADE_WGSL, text.clone()], mut faults)
+        k.shown[c] = .Some(shown_by(d, w, "tonemap", m, "fs_tonemap", SHOWN))
+        // A film is of half floats, which show no bands: it has none of the noise that hides them.
+        if w.window_format is .Some(format) { k.shown_window[c] = .Some(shown_by(d, w, "tonemap to the window", if w.film { module_of(d, "tonemap of a film", [GLOBALS_WGSL, GRADE_WGSL, still_of(text)], mut faults) } else { m }, "fs_tonemap", format)) }
+    }
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+}
+
+/// Those of a frame that keeps pictures of what is seen and lights them afterwards.
+fn Kits.want_long(mut k: Kits, d: bgpu.Device, w: Works, n: Needs, mut faults: Vec<str>) needs { bgpu.Gpu, std.Log } {
+    let moves: u64 = if n.moves() { 0 } else { 1 }
+    let kept_targets: Vec<Option<bgpu_types.ColorTargetState>> = [.Some(.{ format: BASE }), .Some(.{ format: NORMAL }), .Some(.{ format: KIND })]
+    // Without it the shader's fourth answer goes nowhere.
+    if n.moves() { kept_targets.push(.Some(.{ format: MOVED })) }
+    if k.kept[moves] is .None {
+        let m = module_of(d, "gbuffer", [GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, GBUFFER_WGSL], mut faults)
+        k.kept[moves] = .Some(KeptKit {
+            things: d.create_render_pipeline(label: "gbuffer", layout: .Some(meshes_layout(d, w)), vertex: .{ module: m, entry_point: "vs_mesh" }, fragment: .Some(.{ module: m, entry_point: "fs_gbuffer", targets: kept_targets.clone() }), primitive: solid_faces(), depth_stencil: .Some(nearer_wins()))
+            nothing: d.create_render_pipeline(label: "nothing", layout: .Some(meshes_layout(d, w)), vertex: .{ module: m, entry_point: "vs_full" }, fragment: .Some(.{ module: m, entry_point: "fs_nothing", targets: kept_targets.clone() }), depth_stencil: .Some(where_nothing_is()))
+        })
+    }
+    if n.cut && k.kept_cut[moves] is .None {
+        let m = module_of(d, "cut", [GLOBALS_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, GBUFFER_WGSL, CUT_GBUFFER_WGSL], mut faults)
+        k.kept_cut[moves] = .Some(d.create_render_pipeline(label: "cut", layout: .Some(meshes_layout(d, w)), vertex: .{ module: m, entry_point: "vs_mesh" }, fragment: .Some(.{ module: m, entry_point: "fs_gbuffer_cut", targets: kept_targets.clone() }), depth_stencil: .Some(nearer_wins())))
+    }
+    k.lighters[if n.wide { 1u64 } else { 0 }].want(d, w, if n.wide { WIDE_FORM } else { PLAIN_FORM }, n, mut faults)
+    // With no light at all, or where the game's own text has a fault.
+    if n.unlit && k.unlit is .None { k.unlit = .Some(full_of(d, "unlit", [w.lit_layout, w.kept_layout], module_of(d, "unlit", own_light_before(.Some(NO_LIT_WGSL)), mut faults), "fs_lighting_own", [LIGHT])) }
+    if n.fog && k.fog_sum is .None { k.fog_sum = .Some(compute_of(d, "fog sum", [w.globals_layout, w.sum_layout], module_of(d, "fog sum", [GLOBALS_WGSL, FOG_SUM_WGSL], mut faults), "sum")) }
+    if n.rays && k.mirror is .None { k.mirror = .Some(full_of(d, "mirror", [w.globals_layout, w.mirror_layout], module_of(d, "mirror", [GLOBALS_WGSL, FULL_WGSL, MIRROR_WGSL], mut faults), "fs_mirror", [LIGHT, LIGHT])) }
+    if n.settle && k.settle is .None { k.settle = .Some(full_of(d, "settle", [w.globals_layout, w.settle_layout], module_of(d, "settle", [GLOBALS_WGSL, FULL_WGSL, SETTLE_WGSL], mut faults), "fs_settle", [LIGHT])) }
+    if n.corners && k.corners is .None {
+        k.corners = .Some(CornerKit {
+            occlude: full_of(d, "occlusion", [w.globals_layout, w.occlude_layout], module_of(d, "occlusion", [GLOBALS_WGSL, FULL_WGSL, OCCLUDE_WGSL], mut faults), "fs_occlude", [OPEN])
+            soften: full_of(d, "soften", [w.globals_layout, w.soften_layout], module_of(d, "soften", [GLOBALS_WGSL, FULL_WGSL, SOFTEN_WGSL], mut faults), "fs_soften", [OPEN])
+        })
+    }
+    if n.over_time && !n.scaled && k.upscale is .None { k.upscale = .Some(full_of(d, "upscale", [w.globals_layout, w.upscale_layout], module_of(d, "upscale", [GLOBALS_WGSL, FULL_WGSL, UPSCALE_WGSL], mut faults), "fs_upscale", [LIGHT])) }
+    if n.glare && k.glare is .None {
+        let m = module_of(d, "bloom", [GLOBALS_WGSL, BLOOM_WGSL], mut faults)
+        let passes = d.create_pipeline_layout(bind_group_layouts: [.Some(w.globals_layout), .Some(w.bloom_layout)])
+        let one_more = bgpu_types.BlendComponent { src_factor: .One, dst_factor: .One, operation: .Add }
+        k.glare = .Some(GlareKit { first: bloom_of(d, passes, m, "bloom, first", "fs_first", .None), down: bloom_of(d, passes, m, "bloom, down", "fs_down", .None), up: bloom_of(d, passes, m, "bloom, up", "fs_up", .Some(bgpu_types.BlendState { color: one_more, alpha: one_more })) })
+    }
+    if n.soft || n.streaks {
+        let its = k.optics ?? OpticsWorks.new(d, w.globals_layout, mut faults)
+        its.want(d, n)
+        k.optics = .Some(its)
+    }
+    if n.mirrors && k.planar is .None { k.planar = .Some(PlanarWorks.new(d, w.globals_layout, w.light_layouts(), mut faults)) }
+}
+
+fn meshes_layout(d: bgpu.Device, w: Works) -> bgpu.PipelineLayout needs { bgpu.Gpu, std.Log } { d.create_pipeline_layout(bind_group_layouts: [.Some(w.globals_layout), .Some(w.mesh_layout)]) }
+fn layout_of(d: bgpu.Device, all: Vec<bgpu.BindGroupLayout>) -> bgpu.PipelineLayout needs { bgpu.Gpu, std.Log } { d.create_pipeline_layout(bind_group_layouts: [Option.Some(x) for x in all]) }
+fn compute_of(d: bgpu.Device, label: str, groups: Vec<bgpu.BindGroupLayout>, m: bgpu.ShaderModule, entry: str) -> bgpu.ComputePipeline needs { bgpu.Gpu, std.Log } {
+    d.create_compute_pipeline(label: label.clone(), layout: .Some(layout_of(d, groups)), module: m, entry_point: entry.clone())
+}
+/// One triangle over the whole picture, by `vs_full`.
+fn full_of(d: bgpu.Device, label: str, groups: Vec<bgpu.BindGroupLayout>, m: bgpu.ShaderModule, entry: str, to: Vec<bgpu_types.TextureFormat>) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
+    d.create_render_pipeline(label: label.clone(), layout: .Some(layout_of(d, groups)), vertex: .{ module: m, entry_point: "vs_full" }, fragment: .Some(.{ module: m, entry_point: entry.clone(), targets: [Option.Some(bgpu_types.ColorTargetState { format: f }) for f in to] }))
+}
+fn shown_by(d: bgpu.Device, w: Works, label: str, m: bgpu.ShaderModule, entry: str, format: bgpu_types.TextureFormat) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
+    d.create_render_pipeline(label: label.clone(), layout: .Some(layout_of(d, [w.globals_layout, w.shown_layout])), vertex: .{ module: m, entry_point: "vs_show" }, fragment: .Some(.{ module: m, entry_point: entry.clone(), targets: [.Some(.{ format: format })] }))
+}
+
+/// The bend from light to picture, as it stands in the text of the last pass; and that text without it. `needs_tests.blood` holds that it is there to be taken out.
+const BEND_WGSL: str = "return clamp(c * (2.51 * c + vec3<f32>(0.03)) / (c * (2.43 * c + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));"
+fn straight_of(text: str) -> str { text.replace(BEND_WGSL, "return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));") }
+/// The same with nothing cut off: for a curve of the game's own, which is given the light itself.
+fn open_of(text: str) -> str { text.replace(BEND_WGSL, "return c;") }

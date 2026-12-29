@@ -1,0 +1,95 @@
+/// A lamp to all sides seen by two views of one frame, on a real chip: its shadows are right in both, and its maps are drawn once for the two of them.
+namespace gfx
+
+/// Which way the two look: nothing that lights one of these walls lights the other.
+const APART: [V3; 2] = [V3 { x: -4.0, y: 0.0, z: -4.0 }, V3 { x: 4.0, y: 0.0, z: 4.0 }]
+
+/// The room of the lantern with two looking into it from its middle, each away from the lamp and from the other: neither has all six ways of the light in sight.
+fn two_round(b: Bench, at: V3, shadow: Shadow) -> Frame {
+    let f = lantern_room(b, at, APART[0], shadow)
+    for i in 0u64..2 {
+        let v = view_of(f, i + 1, [0.5 * i.to_f32(), 0.0, 0.5, 1.0])
+        v.camera = Camera { eye: at.add(APART[i].scale(0.06)).add(v3(0.0, 0.1, 0.0)), target: at.add(APART[i]).add(v3(0.0, 0.1, 0.0)), ..f.camera }
+        v.camera_before = v.camera
+        f.views.push(v)
+    }
+    f
+}
+fn light_of_view(key: u64) -> OfView needs { Frames } fails { GpuError } { Frames.read_of(key, .Light)? ?? fail GpuError { why: "view $key is not there" } }
+
+/// Holds the shadows of one view against where the lamp and the balls are; how many dots it found dark, and how many bright. `off` is its light with no shadow.
+fn round_right(f: Frame, i: u64, at: V3, balls: [V3], off: OfView, on: OfView, depth: OfView) -> (u32, u32) needs { std.test.Asserts } {
+    let (dark_ones, bright_ones): (u32, u32) = (0, 0)
+    let seen = places(depth.bytes, Frame { camera: f.views[i].camera, ..f.clone() }, depth.size)
+    for n in 0..seen.len() {
+        let p = seen[n].sub(at)
+        let far = [std.f32.abs(p.x), std.f32.abs(p.y), std.f32.abs(p.z)]
+        far.sort_by { a, b => a.cmp(b) }
+        if std.f32.abs(far[2] - WALLS) > 0.004 || far[1] > WALLS - 0.08 { continue }
+        let (had, has, past) = (half(off.bytes, n * 8), half(on.bytes, n * 8), passes(p, balls))
+        if past < 0.88 {
+            dark_ones += 1
+            if has > had * 0.02 { std.test.fail_msg("view ${i + 1}: light comes through a ball at $p: $has of $had") }
+        } else if past > 1.14 {
+            bright_ones += 1
+            if has < had * 0.98 { std.test.fail_msg("view ${i + 1}: a shadow with nothing to throw it at $p: $has of $had") }
+        }
+    }
+    (dark_ones, bright_ones)
+}
+
+test "a lamp to all sides has its shadows in two views at once, and its maps are drawn once for both" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(Sizes { shadows: 6, ..small() }, How { plain: true }) } {
+        let b = Bench.new()?
+        let balls = [w.scale(HANG) for w in all_ways()]
+        let at = v3(0.3, 2.0, -0.2)
+        let bare_ones = two_round(b, at, .Never)
+        let _ = Frames.draw(bare_ones)?
+        let off = [light_of_view(1)?, light_of_view(2)?]
+        let without = Frames.weighed()
+        let f = two_round(b, at, .Wanted(1))
+        let first = Frames.draw(f)?
+        // Six and not twelve; and that is what is written, and what is held.
+        if first.packs.redrawn != 6 || first.packs.held != 1 { std.test.fail_msg("${first.packs.redrawn} maps are drawn for two views, and ${first.packs.held} lamps have some") }
+        let with = Frames.weighed()
+        let one = map_bytes(small().shadow_dots)
+        assert with.held == without.held + 6 * one && with.written() == without.written() + 6 * one
+        for i in 0u64..2 {
+            let depth = Frames.read_of(i + 1, .Depth)? ?? fail GpuError { why: "there is no depth" }
+            let (dark_ones, bright_ones) = round_right(f, i, at, balls, off[i], light_of_view(i + 1)?, depth)
+            if dark_ones < 1000 || bright_ones < 4000 { std.test.fail_msg("view ${i + 1} sees $dark_ones dots in the shadow of a ball and $bright_ones in the light") }
+        }
+        f.goes_on()
+        assert Frames.draw(f)?.packs.redrawn == 0
+        // What only the second sees is drawn anew when something moves in it, and the first's stay.
+        for t in mut f.things { if t.material.to_u64() == 1 && t.now.position.sub(at).dot(APART[1].unit()) > HANG * 0.99 { t.now.position.y += 0.05 } }
+        let moved = Frames.draw(f)?.packs.redrawn
+        if moved == 0 || moved > 2 { std.test.fail_msg("$moved maps are drawn anew where one ball moved") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "of two views the one that wants shadows has them, whichever it is and whether or not one takes the whole picture" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(Sizes { shadows: 6, ..small() }, How { plain: true }) } {
+        let b = Bench.new()?
+        let balls = [w.scale(HANG) for w in all_ways()]
+        let at = v3(0.3, 2.0, -0.2)
+        for whole in [false, true] {
+            let place = two_round(b, at, .Wanted(1))
+            if whole { place.views[0].at = [0.0, 0.0, 1.0, 1.0] }
+            for wants in [0u64, 1] {
+                let f = place.clone()
+                for i in 0u64..2 { f.views[i].parts.shadows = false }
+                let _ = Frames.draw(f)?
+                let off = [light_of_view(1)?, light_of_view(2)?]
+                assert Frames.weighed().passes.all({ p => p.pass != "shadow maps" })
+                f.views[wants].parts.shadows = true
+                let _ = Frames.draw(f)?
+                let depth = Frames.read_of(wants + 1, .Depth)? ?? fail GpuError { why: "there is no depth" }
+                let (dark_ones, _) = round_right(f, wants, at, balls, off[wants], light_of_view(wants + 1)?, depth)
+                if dark_ones < 1000 { std.test.fail_msg("view ${wants + 1} sees $dark_ones dots in shadow") }
+                // And the other has none of it.
+                if light_of_view(2 - wants)?.bytes != off[1 - wants].bytes { std.test.fail_msg("view ${2 - wants} asked for no shadow and is not as it was") }
+            }
+        }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

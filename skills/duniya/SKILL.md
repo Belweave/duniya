@@ -55,6 +55,15 @@ painted by your own functions, and a whole picture as a cartoon or a print. All 
 - `./duniya page` makes a folder that any web server can show: the game in a browser with WebGPU, tried in one before it says so. Publishing it is the person's to decide.
 - `play` opens a window with sound on somebody's screen: only when they ask for it. `play --unseen FILE` is the same loop with neither.
 
+**What comes and goes** (bullets, coins, cards, foes) is no piece of the level: the level names its `forms`, and the game hands over a list of `kit.shown(FORM, NUMBER, PLACE)` after each tick,
+by one line in `door.blood`: the recipe "Things the game makes and shows".
+
+**Several pictures in one** (two at one screen, a map in a corner, a camera on a screen in the world, a mirror to drive by) are a list of `kit.pane(NAME)` after each tick, by one line in
+`door.blood`: the recipe "A map in a corner". `look` counts each by itself, and `look --pane NAME` shows one.
+
+**To drive, to sail, to fly:** a new game's `drives/` has a kart, a lorry and its trailer, a boat and its sea, two aeroplanes and a helicopter, each one file made of the kit's parts, to be copied into `game/src/` and changed;
+`DRIVES.md` ([references/drives.md](references/drives.md) here) puts each in, with a road, rivals and joints. The engine knows no vehicle.
+
 **A model of one's own** is one line in `level.blood`, with the file in the game's folder:
 
 ```blood

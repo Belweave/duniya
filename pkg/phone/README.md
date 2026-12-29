@@ -8,7 +8,7 @@ python3 pkg/phone/tools/phone.py APP.json          # makes out/phone/simulator/N
 python3 pkg/phone/tools/try.py                     # everything that can be held without a phone: the gate's step `phone`
 python3 pkg/phone/tools/device.py --phones         # the phones that this Mac sees
 python3 pkg/phone/tools/device.py APP.json --team TEAM --phone NAME    # signs it, puts it there, has it play a minute and writes what that took
-python3 pkg/phone/tools/weigh.py                   # what a frame writes and reads, pass by pass, counted
+pkg/gfx/tools/weigh.sh                             # what each part of a frame writes, reads and holds, counted for a phone's screen
 python3 pkg/phone/tools/plant.py                   # planted faults
 ```
 

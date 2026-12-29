@@ -16,6 +16,10 @@ pub service Files {
     /// Writes the file whole, making its folder if need be, and answers its whole path.
     fn write(path: str, bytes: Vec<u8>, outside: bool) -> str fails { cmd.Refusal };
     fn read(path: str, outside: bool) -> daemon.FileRead fails { cmd.Refusal };
+    /// Writes a tape, and answers its whole path and, when another tape was in that file, where that one is now: beside it, under a name with its hash.
+    fn keep_tape(path: str, bytes: Vec<u8>, outside: bool) -> (str, str) fails { cmd.Refusal };
+    /// Reads a tape in pieces, however long it is, and answers its whole path too.
+    fn tape(path: str, outside: bool) -> (str, world.TapeFile) fails { cmd.Refusal };
     /// Adds one line to the end of a file inside the project, and answers its whole path.
     fn append_line(path: str, line: str) -> str fails { cmd.Refusal };
     /// Takes away a folder of the engine's own work, under `.duniya`, with all in it. One that is not there is no fault.
@@ -28,7 +32,7 @@ pub service Files {
     fn sum(path: str) -> (str, u64) fails { cmd.Refusal };
 }
 
-/// The longest file `read` takes in: a tape of an hour is under a megabyte.
+/// The longest file `read` takes in. A tape is read by `tape`, which has no such bound.
 pub const FILE_MOST: u64 = 67108864
 
 priv fn io(what: str, e: std.sys.IoError) -> cmd.Refusal {
@@ -84,15 +88,20 @@ pub fn place(project: str, path: str, outside: bool) -> str needs { std.sys.Fs }
     full
 }
 
+/// Writes the file whole, making its folder if need be.
+priv fn written(full: str, bytes: [u8]) needs { std.sys.Fs } fails { cmd.Refusal } {
+    try {
+        let dir = try { std.path.parent(full)? } catch { std.NotFound { .. } => "" }
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(full, bytes)?
+    } catch { e => fail io("$full could not be written", e) }
+}
+
 /// The files of one project, on the real file system.
 pub layer Files.In(move project: str): Files needs { std.sys.Fs } {
     fn write(path: str, bytes: Vec<u8>, outside: bool) -> str fails { cmd.Refusal } {
         let full = daemon.place(project, path, outside)?
-        try {
-            let dir = try { std.path.parent(full)? } catch { std.NotFound { .. } => "" }
-            if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-            std.sys.Fs.write_atomic(full, bytes.view_of())?
-        } catch { e => fail io("$full could not be written", e) }
+        written(full, bytes.view_of())?
         full
     }
     fn read(path: str, outside: bool) -> daemon.FileRead fails { cmd.Refusal } {
@@ -103,6 +112,17 @@ pub layer Files.In(move project: str): Files needs { std.sys.Fs } {
         }
         let bytes = try { std.sys.Fs.read(full)? } catch { e => fail io("$full could not be read", e) }
         daemon.FileRead { path: full, bytes }
+    }
+    fn keep_tape(path: str, bytes: Vec<u8>, outside: bool) -> (str, str) fails { cmd.Refusal } {
+        let full = daemon.place(project, path, outside)?
+        let before = if hash_of_file(full) == .Some(daemon.file_hash(bytes.view_of())) { "" } else { try { moved_beside(full)? } catch { e => fail io("$full holds another tape, which could not be moved out of the way", e) } }
+        written(full, bytes.view_of())?
+        (full, before)
+    }
+    fn tape(path: str, outside: bool) -> (str, world.TapeFile) fails { cmd.Refusal } {
+        let full = daemon.place(project, path, outside)?
+        let file = read_tape(full)?
+        (full, file)
     }
     fn append_line(path: str, line: str) -> str fails { cmd.Refusal } {
         let full = daemon.place(project, path, false)?
@@ -153,48 +173,118 @@ pub layer Files.In(move project: str): Files needs { std.sys.Fs } {
     }
 }
 
+// ---- tapes
+
+/// How much of a tape is in memory at a time while it is read.
+priv const PIECE: u64 = 1048576
+
+priv fn no_tape(why: world.BadTapeFile) -> cmd.Refusal { not(.NotATape, "the file is not a tape: ${why.words()}", "`tape-save tapes/try-1.tape` writes one") }
+
+/// Reads a tape file a megabyte at a time. No length is too long for it: what it costs is what the ticks take in memory, some 20 bytes each.
+pub fn read_tape(path: str) -> world.TapeFile needs { std.sys.Fs } fails { cmd.Refusal } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail io("$path could not be read", e) }
+    defer std.sys.close_quiet(move fd)
+    let length = try { std.sys.Fs.size(fd)? } catch { e => fail io("$path could not be read", e) }
+    let (part, at, most) = (std.bytes.Bytes.with_capacity(PIECE), 0u64, PIECE)
+    let _ = piece_into(fd, path, at, most, mut part)?
+    let (r, used) = try { world.ReadingFile.begin(part.view_of(), length)? } catch { why => fail no_tape(why) }
+    at += used
+    while r.left() > 0 {
+        part.clear()
+        let there = piece_into(fd, path, at, std.num.min(most, r.left()), mut part)?
+        let took = try { r.take(part.view_of())? } catch { why => fail no_tape(why) }
+        // A record that is longer than the piece wants a longer one. With all of the file there it is no tape, and `end` says so.
+        if took == 0 && there == r.left() { break }
+        most = if took == 0 { most * 2 } else { PIECE }
+        at += took
+    }
+    try { r.end()? } catch { why => fail no_tape(why) }
+}
+
+/// Reads `n` bytes from `at` on, or all there are; how many that was.
+priv fn piece_into(fd: std.os.Fd, path: str, at: u64, n: u64, mut part: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { cmd.Refusal } {
+    let got: u64 = 0
+    while got < n {
+        let more = try { std.sys.Fs.read_at(fd, at + got, n - got, mut part)? } catch { e => fail io("$path could not be read", e) }
+        if more == 0 { break }
+        got += more
+    }
+    got
+}
+
+/// `file_hash` of a file, read a piece at a time; `.None` when it cannot be read.
+pub fn hash_of_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let (h, at, part) = (std.hash.Blake3.new(), 0u64, std.bytes.Bytes.with_capacity(PIECE))
+        loop {
+            part.clear()
+            let n = std.sys.Fs.read_at(fd, at, PIECE, mut part)?
+            if n == 0 { break }
+            h.update(part.view_of())
+            at += n
+        }
+        .Some(hash_words(h.finish()))
+    } catch { _ => .None }
+}
+
+/// A tape that stands at `path` is moved to a name of its own beside it, `NAME-<8 of its hash>.tape`, so that another can be written there; where to, or nothing when
+/// none stood there. The same tape gets the same name.
+pub fn moved_beside(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    let stem = path.strip_suffix(TAPE_END) ?? path
+    let to = "$stem-${(hash_of_file(path) ?? "b3:unread00")[3..11]}$TAPE_END"
+    std.sys.Fs.rename(path, to)?
+    to
+}
+
 // ---- sessions, kept from one daemon to the next
 
 priv const TAPE_END: str = ".tape"
 
-/// Writes each kept session as `<name>.tape` under the project's sessions folder, and takes
-/// away the files of sessions that are no longer there. Answers what was written, as words
-/// for the daemon's log.
-pub fn write_sessions(p: daemon.Paths, kept: Vec<daemon.KeptSession>) -> str needs { std.sys.Fs } {
-    let names: Vec<str> = [k.name.clone() for k in kept]
-    let wrote = try {
-        let there = std.sys.Fs.exists(p.sessions)?
-        if !kept.is_empty() { std.sys.Fs.make_dir_all(p.sessions)? }
-        if there {
-            for entry in std.sys.Fs.list(p.sessions)? {
-                if !entry.name.ends_with(TAPE_END) { continue }
-                let stem: str = entry.name[0..entry.name.len() - TAPE_END.len()].clone()
-                if !names.contains(stem) { std.sys.Fs.remove(std.path.join(p.sessions, entry.name))? }
-            }
+/// Writes each session that holds a world as `<name>.tape` under the project's sessions folder. One that nobody woke keeps the file it has. Of the rest only
+/// what was played here and then dropped is taken away: a file that this daemon did not play is never written over and never removed. A daemon does this
+/// now and then and when it ends. Answers what was done, as words for its log.
+pub fn write_sessions(p: daemon.Paths, mut s: daemon.State) -> str needs { std.sys.Fs } {
+    let (wrote, failed): (Vec<str>, Vec<str>) = ([], [])
+    for name in s.awake() {
+        let file = std.path.join(p.sessions, "$name$TAPE_END")
+        if !s.has_played(name) && (std.sys.Fs.exists(file) ?? true) {
+            let there = daemon.KeptSession { name: name.clone(), path: file.clone(), bytes: 0 }
+            let _ = set_aside(p, there)
+            // It stands there still: it is not this daemon's to write over.
+            if std.sys.Fs.exists(file) ?? true { failed.push("$name (a tape that was not played here is in the way at $file)"); continue }
         }
-        for k in kept {
-            std.sys.Fs.write_atomic(std.path.join(p.sessions, "${k.name}$TAPE_END"), k.bytes.view_of())?
-        }
-        true
-    } catch { _ => false }
-    if !wrote { return "the sessions could NOT be written under ${p.sessions}" }
-    if names.is_empty() { return "no session held a world; nothing was kept" }
-    "kept ${names.len()} session(s) under ${p.sessions}: ${std.text.join(names, ", ")}"
+        let done = try {
+            std.sys.Fs.make_dir_all(p.sessions)?
+            std.sys.Fs.write_atomic(file, s.tape_of(name).view_of())?
+            true
+        } catch { _ => false }
+        if done { s.play_kept(name); wrote.push(name.clone()) } else { failed.push(name.clone()) }
+    }
+    for entry in std.sys.Fs.list(p.sessions) ?? [] {
+        if !entry.name.ends_with(TAPE_END) { continue }
+        let stem: str = entry.name[0..entry.name.len() - TAPE_END.len()].clone()
+        if s.has(stem) || !s.has_played(stem) { continue }
+        std.sys.Fs.remove(std.path.join(p.sessions, entry.name)) ?? ()
+    }
+    let said = if wrote.is_empty() { "no session held a world that was made or changed here" } else { "kept ${wrote.len()} session(s) under ${p.sessions}: ${std.text.join(wrote, ", ")}" }
+    if failed.is_empty() { said } else { "$said; these could NOT be written under ${p.sessions}: ${std.text.join(failed, ", ")}" }
 }
 
-/// Writes the tape of a session that could not be made again to a file of its own beside the others, for when this daemon ends the session's file is written anew or taken
-/// away. Answers what it did, for the receipt. The same tape gets the same name.
+/// Moves the tape of a session that was not made again to a file of its own, out of the way of what this daemon writes when it ends. Answers what it did,
+/// for the receipt. The same tape gets the same name.
 pub fn set_aside(p: daemon.Paths, k: daemon.KeptSession) -> str needs { std.sys.Fs } {
     let folder = std.path.join(p.project, ".duniya/tapes")
-    let file = std.path.join(folder, "${k.name}-unread-${daemon.file_hash(k.bytes.view_of())[3..11]}$TAPE_END")
-    let wrote = try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write_atomic(file, k.bytes.view_of())?; true } catch { _ => false }
-    if wrote { return "nothing of session `${k.name}` is lost: its tape, ${k.bytes.len()} bytes, is set aside as $file. The engine and the sources it was made with can play it: `tape-run`" }
-    "the tape of session `${k.name}` could NOT be set aside as $file: copy ${std.path.join(p.sessions, "${k.name}$TAPE_END")} away now, for it is written over when this daemon ends"
+    let file = std.path.join(folder, "${k.name}-unread-${(hash_of_file(k.path) ?? "b3:unread00")[3..11]}$TAPE_END")
+    let moved = try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.rename(k.path, file)?; true } catch { _ => false }
+    if moved { return "nothing of session `${k.name}` is lost: its tape, ${k.bytes} bytes, is set aside as $file. The engine and the sources it was made with can play it: `tape-run`" }
+    "the tape of session `${k.name}` could NOT be set aside as $file: it stays at ${k.path}, and nothing is written over it"
 }
 
-/// Reads the sessions an earlier daemon kept, by name. A file whose name is not a session's
-/// name, or that is too large, is left alone. Nothing is replayed here.
-pub fn read_sessions(p: daemon.Paths) -> Vec<daemon.KeptSession> needs { std.sys.Fs } {
+/// The sessions an earlier daemon kept, by name. A file whose name is not a session's name is left alone. Nothing is read or replayed here.
+pub fn find_sessions(p: daemon.Paths) -> Vec<daemon.KeptSession> needs { std.sys.Fs } {
     let out: Vec<daemon.KeptSession> = []
     let entries = try { std.sys.Fs.list(p.sessions)? } catch { _ => return out }
     let names: Vec<str> = []
@@ -207,11 +297,8 @@ pub fn read_sessions(p: daemon.Paths) -> Vec<daemon.KeptSession> needs { std.sys
     names.sort()
     for name in names {
         let path = std.path.join(p.sessions, "$name$TAPE_END")
-        let bytes: Vec<u8> = try {
-            if std.sys.Fs.stat(path)?.len > FILE_MOST { continue }
-            std.sys.Fs.read(path)?
-        } catch { _ => continue }
-        out.push(daemon.KeptSession { name: name.clone(), bytes })
+        let bytes = try { std.sys.Fs.stat(path)?.len } catch { _ => continue }
+        out.push(daemon.KeptSession { name: name.clone(), path, bytes })
     }
     out
 }

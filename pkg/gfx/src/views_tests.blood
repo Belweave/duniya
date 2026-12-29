@@ -1,0 +1,400 @@
+/// Several views of one frame, on a real chip as in frame_tests.blood.
+namespace gfx
+
+fn view_of(f: Frame, key: u64, at: [f32; 4]) -> View { View { key, camera: f.camera, camera_before: f.camera_before, at, parts: f.parts, bloom: f.bloom, grade: f.grade, focus: f.focus, shutter: f.shutter, last: f.last } }
+/// A part of a picture of four bytes a dot.
+fn cut_out(all: [u8], whole: Size, x: u32, y: u32, size: Size) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size.dots() * 4)
+    for row in y..y + size.height { let from = (row.to_u64() * whole.width.to_u64() + x.to_u64()) * 4; out.push_bytes(all[from..from + size.width.to_u64() * 4]) }
+    out
+}
+/// The mean of a picture's three colours, 0 to 255.
+fn mean_of(rgba: [u8]) -> [f32; 3] {
+    let sum: [f32; 3] = [0.0; 3]
+    for i in 0..rgba.len() / 4 { for c in 0..3u64 { sum[c] += rgba[i * 4 + c].to_f32() } }
+    let n = (rgba.len() / 4).to_f32()
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+fn rgb_of(c: [f32; 3]) -> str { "${c[0]} ${c[1]} ${c[2]}" }
+fn walked(b: Bench) -> Frame {
+    let f = everything(b)
+    f.camera_before = f.camera
+    f
+}
+/// So many frames one after another, the camera going a little each time, and what is shown then.
+fn after_some(mut f: Frame, many: u32, step: (mut Frame, u32) -> ()) -> Vec<u8> needs { Frames } fails { GpuError } {
+    for i in 0..many {
+        f.cut = i == 0
+        f.seconds = i.to_f32() / 60.0
+        f.camera_before = f.camera
+        if i > 0 { f.camera.eye.x += 0.05 }
+        step(mut f, i)
+        let _ = Frames.draw(f)?
+    }
+    Frames.read(.Shown)?
+}
+
+test "one view of the whole picture is the picture of a frame that names none, to the byte" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let (f, h) = (walked(b), walked(b))
+        let alone = after_some(mut f, 6) { mut _x, _i => () }?
+        let named = after_some(mut h, 6) { mut x, _i => x.views = [view_of(x, 7, [0.0, 0.0, 1.0, 1.0])] }?
+        assert alone == named
+        // And again, when a frame of several was between.
+        h.views = [view_of(h, 7, [0.0, 0.0, 0.5, 1.0]), view_of(h, 8, [0.5, 0.0, 0.5, 1.0])]
+        for _ in 0u32..3 { let _ = Frames.draw(h)? }
+        let again = walked(b)
+        assert after_some(mut again, 6) { mut _x, _i => () }? == alone
+        // One that is not cut has nothing of the frames of several before it either: it begins anew by itself.
+        let first = after_some(mut again, 1) { mut _x, _i => () }?
+        for _ in 0u32..3 { let _ = Frames.draw(h)? }
+        again.cut = false
+        let _ = Frames.draw(again)?
+        assert Frames.read(.Shown)? == first
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a view of a part of the picture is what a picture of that size is by itself" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { own: true }) } {
+        let b = Bench.new()?
+        let (whole, half) = (small().output, Size { width: small().output.width / 2, height: small().output.height })
+        let (f, h) = (walked(b), walked(b))
+        // The fog's cells are fewer in a smaller view.
+        f.parts.fog = false
+        h.parts.fog = false
+        let both = after_some(mut f, 6) { mut x, _i => x.views = [view_of(x, 1, [0.0, 0.0, 0.5, 1.0]), view_of(x, 2, [0.5, 0.0, 0.5, 1.0])] }?
+        Frames.sized(half, half.dots() / 4)?
+        assert Frames.sizes().inner == Size { width: small().inner.width / 2, height: small().inner.height }
+        let alone = after_some(mut h, 6) { mut _x, _i => () }?
+        assert cut_out(both, whole, 0, 0, half) == alone
+        // The other is the same but for how a dot's middle is rounded so far from the left.
+        let (n, most) = apart_by(cut_out(both, whole, half.width, 0, half), alone, 2)
+        if n > 40 || most > 4 { std.test.fail_msg("$n bytes of the right half are up to $most from the left") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "each view has its own camera, a later one lies over an earlier one, and between them there is nothing" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        f.materials[1].glow = rgb(4.0, 0.0, 0.0)
+        f.materials[2].glow = rgb(0.0, 0.0, 4.0)
+        f.cut = true
+        let (red, blue) = (view_of(f, 1, [0.0, 0.0, 0.5, 1.0]), view_of(f, 2, [0.6, 0.0, 0.4, 1.0]))
+        red.camera = Camera { eye: v3(-2.0, 1.0, 1.6), target: v3(-2.0, 1.0, 0.0), near: 0.1, far: 60.0 }
+        blue.camera = Camera { eye: v3(2.0, 1.2, 0.2), target: v3(2.0, 1.2, -1.0), near: 0.1, far: 60.0 }
+        let over = View { key: 3, at: [0.0, 0.0, 0.25, 0.25], ..blue }
+        f.views = [red, blue, over]
+        let drew = Frames.draw(f)?
+        assert drew.views == 3
+        let (all, w) = (Frames.read(.Shown)?, small().output)
+        let small_part = Size { width: 40, height: 40 }
+        let (r, g, u, o) = (mean_of(cut_out(all, w, 140, 200, small_part)), mean_of(cut_out(all, w, 330, 200, small_part)), mean_of(cut_out(all, w, 500, 200, small_part)), mean_of(cut_out(all, w, 60, 30, small_part)))
+        if !(r[0] > 150.0 && r[2] < 80.0) { std.test.fail_msg("the first view shows ${rgb_of(r)} where it is red") }
+        if !(u[2] > 200.0 && u[0] < 160.0) { std.test.fail_msg("the second view shows ${rgb_of(u)} where it is blue") }
+        if !(o[2] > 200.0 && o[0] < 160.0) { std.test.fail_msg("the third lies over the first and shows ${rgb_of(o)}") }
+        assert g == [0.0, 0.0, 0.0]
+        // Turned off, moved off the picture, or too small to be seen, it costs nothing.
+        f.views[1].at = [0.6, 0.0, 0.0, 1.0]
+        f.views[2].at = [1.2, 0.0, 0.3, 0.3]
+        assert Frames.draw(f)?.views == 1
+        // Half outside: what is inside is where it would be.
+        f.views[2].at = [-0.125, 0.0, 0.25, 0.25]
+        let shifted = { let _ = Frames.draw(f)?; Frames.read(.Shown)? }
+        assert mean_of(cut_out(shifted, w, 0, 30, small_part))[2] > 100.0
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "shadow maps and figures are made once however many views there are, and a lamp is lit when any of them sees its light" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let f = everything(b)
+        f.lamps = [Lamp { id: 2, position: v3(2.0, 5.0, 0.0), colour: rgb(80.0, 80.0, 80.0), radius: 7.0, kind: .Cone { towards: v3(0.0, -1.0, 0.0), inner: 0.3, outer: 0.6 }, shadow: .Wanted(1) }]
+        f.fog.density = 0.0
+        let away = Camera { eye: v3(0.0, 3.0, 9.0), target: v3(0.0, 3.0, 20.0), near: 0.1, far: 60.0 }
+        let (a, c) = (view_of(f, 1, [0.0, 0.0, 0.5, 0.5]), view_of(f, 2, [0.5, 0.0, 0.5, 0.5]))
+        a.camera = away
+        a.camera_before = away
+        f.views = [a]
+        assert Frames.draw(f)?.packs.lamps == 0
+        f.views = [a, c, View { key: 3, at: [0.0, 0.5, 0.5, 0.5], ..c }, View { key: 4, at: [0.5, 0.5, 0.5, 0.5], ..c }]
+        let drew = Frames.draw(f)?
+        assert drew.views == 4 && drew.packs.lamps == 1 && drew.packs.held == 1 && drew.packs.redrawn == 1
+        assert Frames.draw(f)?.packs.redrawn == 0
+        for _ in 0u32..12 { let _ = Frames.draw(f)? }
+        let all = Frames.read(.Shown)?
+        // The box stands in the lamp's light in the second view.
+        let lit = mean_of(cut_out(all, small().output, 330, 10, Size { width: 300, height: 190 }))
+        f.lamps.clear()
+        for _ in 0u32..12 { let _ = Frames.draw(f)? }
+        let unlit = mean_of(cut_out(Frames.read(.Shown)?, small().output, 330, 10, Size { width: 300, height: 190 }))
+        if !(lit[0] > unlit[0] + 3.0) { std.test.fail_msg("with the lamp the second view is ${rgb_of(lit)} and without it ${rgb_of(unlit)}") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a thing can be hidden from one view and still be there for the others, with its shadow" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        f.materials[1].glow = rgb(9.0, 0.0, 0.0)
+        f.cut = true
+        f.things[1].hidden_in = View.bit(0)
+        f.views = [view_of(f, 1, [0.0, 0.0, 0.5, 1.0]), view_of(f, 2, [0.5, 0.0, 0.5, 1.0])]
+        let _ = Frames.draw(f)?
+        let (all, half) = (Frames.read(.Shown)?, Size { width: 320, height: 416 })
+        let (a, c) = (mean_of(cut_out(all, small().output, 0, 0, half)), mean_of(cut_out(all, small().output, 320, 0, half)))
+        if !(c[0] > a[0] + 2.0 && c[2] < a[2] - 1.0) { std.test.fail_msg("the first view shows ${rgb_of(a)} and the second ${rgb_of(c)}") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// A board that wears a picture, looked at from in front, and a red ball far off that only the screen's own camera sees.
+fn screen_place(b: Bench, screen: ImageId) -> Frame needs { Frames } fails { GpuError } {
+    let board_of = Frames.add_solid(board(false))?
+    let camera = Camera { eye: v3(0.0, 50.0, 2.0), target: v3(0.0, 50.0, 0.0), near: 0.1, far: 60.0 }
+    Frame {
+        camera, camera_before: camera
+        things: [Thing.still(board_of, 0, Place { position: v3(0.0, 50.0, 0.0) }), Thing.still(b.ball, 1, Place { position: v3(200.0, 0.0, 0.0) })]
+        materials: [Material { base: rgb(0.0, 0.0, 0.0), rough: 1.0, glow: rgb(1.0, 1.0, 1.0), glow_picture: .Some(screen) }, Material { base: rgb(0.0, 0.0, 0.0), rough: 1.0, glow: rgb(3.0, 0.0, 0.0) }]
+        lamps: [], ambient: dark(), sky: rgb(0.0, 0.0, 0.0), cut: true, parts: Parts { fog: false, reflections: false, shadows: false, transparents: false }
+    }
+}
+fn middle_of_it() -> [f32; 3] needs { Frames } fails { GpuError } { mean_of(cut_out(Frames.read(.Shown)?, small().output, 300, 190, Size { width: 40, height: 36 })) }
+
+test "a view on a screen in the world is what the screen shows, drawn only while somebody sees the screen" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(brought_sizes(), How {}) } {
+        let b = Bench.new()?
+        let screen = Frames.add_image(Image { rgba: square(64, { (_x: u32, _y: u32) -> [u8; 4] => [0u8, 0, 0, 255] }), copies: .Colour })?
+        let f = screen_place(b, screen)?
+        let there = Camera { eye: v3(200.0, 0.0, 3.0), target: v3(200.0, 0.0, 0.0), near: 0.1, far: 60.0 }
+        let on_it = View { key: 9, camera: there, camera_before: there, to: .Some(screen), parts: f.parts }
+        f.views = [view_of(f, 1, [0.0, 0.0, 1.0, 1.0]), on_it]
+        assert Frames.draw(f)?.views == 2
+        let red = middle_of_it()?
+        if !(red[0] > 80.0 && red[1] < 30.0) { std.test.fail_msg("the screen shows ${rgb_of(red)} and its camera looks at something red") }
+        // Nobody looks at it: nothing is drawn for it.
+        let away = Camera { eye: v3(0.0, 50.0, 2.0), target: v3(0.0, 50.0, 9.0), near: 0.1, far: 60.0 }
+        f.views[0].camera = away
+        assert Frames.draw(f)?.views == 1
+        // A mirror turns right and left about, and its light is what it is where one looks at it: here a quarter of a half.
+        f.materials[1].glow = rgb(0.5, 0.0, 0.0)
+        f.materials[0].glow = rgb(4.0, 4.0, 4.0)
+        f.views[0].camera = f.camera
+        f.views[1].camera = Camera { eye: v3(201.0, 0.0, 3.0), target: v3(201.0, 0.0, 0.0), near: 0.1, far: 60.0 }
+        f.views[1].camera_before = f.views[1].camera
+        for (shown, left) in [(Screened.Light, true), (Screened.Turned, false)] {
+            f.views[1].shown = shown
+            let _ = Frames.draw(f)?
+            let all = Frames.read(.Shown)?
+            let (l, r) = (mean_of(cut_out(all, small().output, 200, 190, Size { width: 60, height: 36 }))[0], mean_of(cut_out(all, small().output, 380, 190, Size { width: 60, height: 36 }))[0])
+            if (l > r + 40.0) != left || (r > l + 40.0) == left { std.test.fail_msg("$shown: left of the middle it is $l and right of it $r") }
+        }
+        // What is above is above, however the wearer's pictures lie. The board is made for pictures with their highest row first.
+        f.views[1].camera = Camera { eye: v3(200.0, -1.0, 3.0), target: v3(200.0, -1.0, 0.0), near: 0.1, far: 60.0 }
+        f.views[1].camera_before = f.views[1].camera
+        for shown in [Screened.Seen, Screened.Light, Screened.Turned] { for foot in [false, true] {
+            f.views[1].shown = shown
+            f.views[1].foot_first = foot
+            let _ = Frames.draw(f)?
+            let all = Frames.read(.Shown)?
+            let (over, under) = (mean_of(cut_out(all, small().output, 300, 100, Size { width: 40, height: 60 }))[0], mean_of(cut_out(all, small().output, 300, 260, Size { width: 40, height: 60 }))[0])
+            if (over > under + 20.0) == foot || (under > over + 20.0) != foot { std.test.fail_msg("$shown, foot first $foot: above the middle it is $over and below it $under") }
+        } }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a screen that is seen on itself stops as deep as it says, and is dark there" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(brought_sizes(), How {}) } {
+        let b = Bench.new()?
+        let screen = Frames.add_image(Image { rgba: square(64, { (_x: u32, _y: u32) -> [u8; 4] => [255u8, 255, 255, 255] }), copies: .Colour })?
+        let f = screen_place(b, screen)?
+        // The screen's camera looks at the screen itself, with a glowing ground beside it: each time deeper there is less of that.
+        f.things[1].now = Place { position: v3(1.4, 50.0, -0.6) }
+        f.things[1].before = f.things[1].now
+        let seen: Vec<f32> = []
+        for deep in 1u32..4 {
+            f.views = [view_of(f, 1, [0.0, 0.0, 1.0, 1.0]), View { key: 9, camera: f.camera, camera_before: f.camera, to: .Some(screen), parts: f.parts, deep }]
+            let first = { let drew = Frames.draw(f)?; assert drew.views == 1 + deep; Frames.read(.Shown)? }
+            // What was there before is nothing to it: the same again is the same to the byte.
+            let _ = Frames.draw(f)?
+            assert Frames.read(.Shown)? == first
+            seen.push(mean_of(first)[0])
+        }
+        if !(seen[1] > seen[0] && seen[2] >= seen[1]) { std.test.fail_msg("deeper there is more to see, and it is ${seen[0]}, ${seen[1]}, ${seen[2]}") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a view that comes, goes, slides and grows makes no pipeline, and what it is drawn on is made anew when it rests" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How {}) } {
+        let b = Bench.new()?
+        let f = everything(b)
+        let v = view_of(f, 1, [0.0, 0.0, 1.0, 1.0])
+        // Made ready as a place is while it loads, with a second one that is not there yet.
+        f.views = [v, View { key: 2, at: [1.0, 1.0, 0.0, 0.0], ..v }]
+        Frames.ready([f.clone()])?
+        let made: Option<u32> = .None
+        for i in 0u32..60 {
+            let k = std.num.min(i, 40).to_f32() / 40.0
+            f.views = if i % 17 == 16 { [v] } else { [v, View { key: 2, at: [1.0 - 0.5 * k, 0.5, 0.2 + 0.3 * k, 0.2 + 0.3 * k], ..v }] }
+            let now = Frames.draw(f)?.pipelines
+            if made is .Some(first) { assert now == first }
+            made = .Some(now)
+        }
+        let slid = cut_out(Frames.read(.Shown)?, small().output, 320, 208, small().inner)
+        // At rest it is sharp: near to what a view is that never moved, which looks elsewhere in its dots by now.
+        f.cut = true
+        f.views[1].cut = true
+        for _ in 0u32..20 { let _ = Frames.draw(f)?; f.cut = false; f.views[1].cut = false }
+        let (n, most) = apart_by(slid, cut_out(Frames.read(.Shown)?, small().output, 320, 208, small().inner), 60)
+        if n > slid.len() / 50 { std.test.fail_msg("$n bytes of the view that slid are up to $most from one that stood") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a film of several views is what the screen shows of them, and the same again" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { film: true }) } {
+        let b = Bench.new()?
+        let f = graded_bench(b)
+        let v = view_of(f, 1, [0.0, 0.0, 1.0, 1.0])
+        f.views = [v, View { key: 2, at: [0.6, 0.6, 0.35, 0.35], ..v }]
+        for i in 0u32..6 { f.cut = i == 0; let _ = Frames.draw(f)? }
+        let shown = Frames.read(.Shown)?
+        let film = one_film(mut f, 6, 0, .AsShown)?
+        let (n, most) = apart_by(on_screen(film.view_of()), shown, 2)
+        if n > 0 { std.test.fail_msg("$n bytes are up to $most from what the screen shows") }
+        assert one_film(mut f, 6, 0, .AsShown)? == film
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+fn green_of(all: [u8], x: u32) -> f32 { mean_of(cut_out(all, small().output, x, 0, Size { width: 320, height: 416 }))[1] }
+test "each view looks into its own mirrors, and one that names none into the frame's" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = one_light(b, small(), 4.0, 0.0)
+        f.camera.eye = v3(0.0, 0.0, 6.0)
+        f.camera_before = f.camera
+        // A glass at z = 0, and a green light behind the eye that nothing but a mirror shows.
+        f.things = [Thing.still(b.box, 0, Place { position: v3(0.0, 0.0, -1.0), scale: v3(3.0, 3.0, 1.0) }), Thing.still(b.ball, 1, Place { position: v3(-0.2, 0.0, 8.0), scale: v3(0.8, 0.8, 0.8) })]
+        f.materials = [Material { base: rgb(1.0, 1.0, 1.0), rough: 0.0, metal: 1.0 }, Material { base: rgb(0.0, 0.0, 0.0), glow: rgb(0.0, 4.0, 0.0) }]
+        let glass = Mirror { centre: v3(0.0, 0.0, 0.0), across: v3(3.0, 0.0, 0.0), along: v3(0.0, 3.0, 0.0) }
+        let off = Mirror { centre: v3(0.0, 0.0, -0.1), ..glass }
+        let (l, r) = (view_of(f, 1, [0.0, 0.0, 0.5, 1.0]), view_of(f, 2, [0.5, 0.0, 0.5, 1.0]))
+        let ways: Vec<(Option<Mirror>, Option<Mirror>, Option<Mirror>)> = [(.None, .Some(glass), .Some(off)), (.Some(glass), .None, .Some(off)), (.Some(off), .Some(glass), .None)]
+        for (frame, left, right) in ways {
+            f.mirrors = match frame { .Some(m) => [m], .None => [] }
+            f.views = [View { mirrors: [left, .None], ..l }, View { mirrors: [right, .None], ..r }]
+            let _ = Frames.draw(f)?
+            let all = Frames.read(.Shown)?
+            let (a, c) = (green_of(all.view_of(), 0), green_of(all.view_of(), 320))
+            if !(a > c + 0.5) { std.test.fail_msg("the left view has it in its mirror and the right one has not, and they are $a and $c green") }
+        }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "the time of a frame of several views begins with that frame" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { timed: true }) } {
+        let b = Bench.new()?
+        let f = walked(b)
+        // With nothing to draw that is for all views alike, a frame begins with what its first view begins with.
+        f.parts.shadows = false
+        Frames.sized(Size { width: 476, height: 600 }, RECKONED_AT_MOST)?
+        let v = view_of(f, 1, [0.0, 0.0, 1.0, 1.0])
+        let second = View { key: 2, at: [0.6, 0.6, 0.35, 0.35], ..v }
+        // One alone; one with another over it; two of which none takes all of the picture.
+        let ways: Vec<Vec<View>> = [[v], [v, second], [View { at: [0.0, 0.0, 0.5, 1.0], ..v }, second]]
+        for way in ways {
+            f.views = way.clone()
+            for _ in 0u32..6 {
+                let _ = Frames.draw(f)?
+                let took = Frames.times().chip
+                if !(took > 0.0 && took < 60000.0) { std.test.fail_msg("a frame of ${way.len()} views took $took milliseconds") }
+            }
+        }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+fn ahead_of(p: OfView) -> f32 {
+    let i = ((p.size.height / 2) * p.size.width + p.size.width / 2).to_u64() * 4
+    f32.from_bits(p.bytes[i].to_u32() | (p.bytes[i + 1].to_u32() << 8) | (p.bytes[i + 2].to_u32() << 16) | (p.bytes[i + 3].to_u32() << 24))
+}
+test "a view's own pictures are read by its key, each as large as that view" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        let v = view_of(f, 7, [0.0, 0.0, 1.0, 1.0])
+        let near = View { key: 9, at: [0.5, 0.0, 0.5, 0.5], ..v }
+        near.camera.eye.z -= 1.0
+        f.views = [v, near]
+        let _ = Frames.draw(f)?
+        let whole = small().inner
+        let .Some(first) = Frames.read_of(7, .Solid)? else { fail GpuError { why: "the first view is not read" } }
+        let .Some(second) = Frames.read_of(9, .Solid)? else { fail GpuError { why: "the second view is not read" } }
+        assert first.size == whole && first.bytes == Frames.read(.Solid)?
+        assert second.size == Size { width: whole.width / 2, height: whole.height / 2 } && second.bytes.len() == second.size.dots() * 4
+        // What is ahead of the middle is a metre nearer to the second.
+        assert ahead_of(second) > ahead_of(first)
+        assert Frames.read_of(8, .Solid)? is .None
+        f.views = [v]
+        let _ = Frames.draw(f)?
+        assert Frames.read_of(9, .Solid)? is .None
+        assert (try Frames.read_of(7, .Shown)) is .Err(e) && e.why.contains("in its place on the whole")
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "what cannot be a view is refused in words" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { plain: true }) } {
+        let b = Bench.new()?
+        let f = bare(b)
+        let v = view_of(f, 1, [0.0, 0.0, 1.0, 1.0])
+        f.views = [v, v]
+        assert (try Frames.draw(f)) is .Err(e) && e.why.contains("two views have the key 1")
+        f.views = [v, View { key: 2, to: .Some(ImageId { index: 5 }), ..v }]
+        assert (try Frames.draw(f)) is .Err(e) && e.why.contains("picture 5")
+        f.views = [View { key: i, ..v } for i in 0u64..VIEWS.to_u64() + 1]
+        assert (try Frames.draw(f)) is .Err(e) && e.why.contains("over the budget")
+        f.views = []
+        assert Frames.draw(f)?.views == 0
+        // A frame whose every view is off is a dark picture.
+        f.views = [View { at: [0.0, 0.0, 0.0, 0.0], ..v }]
+        assert Frames.draw(f)?.views == 0 && mean_of(Frames.read(.Shown)?) == [0.0, 0.0, 0.0]
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a view that asks for less has less, and what another asks for is there for it" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(small(), How { own: true }) } {
+        let b = Bench.new()?
+        let f = everything(b)
+        let half = Size { width: small().output.width / 2, height: small().output.height }
+        let (whole, right) = (view_of(f, 1, [0.0, 0.0, 1.0, 1.0]), view_of(f, 2, [0.5, 0.0, 0.5, 1.0]))
+        f.views = [whole, right]
+        let first = cut_out({ let _ = Frames.draw(f)?; Frames.read(.Shown)? }, small().output, half.width, 0, half)
+        let all = Frames.weighed()
+        // The one under it needs no lamp and no shadow, and the other has both as before.
+        f.cut = true
+        f.views[0].lit = .Some(.Nothing)
+        f.views[0].parts.shadows = false
+        let drew = Frames.draw(f)?
+        assert drew.packs.lamps > 0 && drew.packs.held > 0
+        assert cut_out(Frames.read(.Shown)?, small().output, half.width, 0, half) == first
+        // A drawing of the place: one pass over the things themselves, whose dots are never kept from frame to frame.
+        let less = Parts { shadows: false, fog: false, reflections: false, transparents: false, occlusion: false, bloom: false, focus: false, streaks: false, mirrors: false, star: false }
+        for i in 0..2u64 { f.views[i] = View { parts: less, lit: .Some(.Nothing), enlarge: .Some(.Plain), finer: .Some(true), bloom: Bloom { strength: 0.0 }, focus: Focus {}, shutter: Shutter {}, ..f.views[i] } }
+        let _ = Frames.draw(f)?
+        let drawn = Frames.weighed()
+        if !(drawn.written() * 5 < all.written()) { std.test.fail_msg("two drawings write ${drawn.written()} bytes and two whole pictures ${all.written()}") }
+        for p in drawn.passes { if !(p.pass == "things" || p.pass == "last look") { std.test.fail_msg("a drawing has a pass of ${p.pass}") } }
+        // It is what a frame's only picture is that asks for the same, but for the rounding on the way.
+        let seen = Frames.read(.Shown)?
+        let g = f.clone()
+        g.views.clear()
+        g.parts = less
+        g.lit = .Nothing
+        g.enlarge = .Plain
+        g.finer = true
+        g.bloom = Bloom { strength: 0.0 }
+        f.views = [f.views[0]]
+        let (one, alone) = ({ let _ = Frames.draw(f)?; Frames.read(.Shown)? }, { let _ = Frames.draw(g)?; Frames.read(.Shown)? })
+        let (n, most) = apart_by(one, alone, 6)
+        if n > one.len() / 50 { std.test.fail_msg("$n bytes of a drawing are up to $most from the same drawing in a frame of its own") }
+        assert mean_of(seen)[0] > 0.0
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}

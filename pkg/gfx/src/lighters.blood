@@ -1,46 +1,50 @@
 /// The passes that light something, each in two forms: the plain one draws every frame that asks for none of what came later, and draws it as it always
-/// did, to the dot; the wide one knows skies, mirrors that are planar and the rest. Both are made with the layer (D-110), and a frame is
-/// drawn by one of them.
+/// did, to the dot; the wide one knows skies, mirrors that are planar and the rest. A frame is drawn by one of them, and only what is needed of that one is made.
 namespace gfx
 
 @derive(Copy)
-struct Lighters { fog_fill: bgpu.ComputePipeline, lighting: bgpu.RenderPipeline, clear: bgpu.RenderPipeline, particles: bgpu.RenderPipeline }
+struct Lighters { fog_fill: Option<bgpu.ComputePipeline> = .None, lighting: Option<bgpu.RenderPipeline> = .None, clear: Option<bgpu.RenderPipeline> = .None, particles: Option<bgpu.RenderPipeline> = .None }
 
 @derive(Copy)
 struct LightLayouts { lit: bgpu.BindGroupLayout, kept: bgpu.BindGroupLayout, fill: bgpu.BindGroupLayout, mesh: bgpu.BindGroupLayout, over: bgpu.BindGroupLayout, pools: bgpu.BindGroupLayout }
 
+fn Works.light_layouts(w: Works) -> LightLayouts { LightLayouts { lit: w.lit_layout, kept: w.kept_layout, fill: w.fill_layout, mesh: w.mesh_layout, over: w.over_layout, pools: w.pools_layout } }
+
 /// Whether a frame asks for anything that the plain form does not know.
-fn Frame.is_wide(f: Frame) -> bool { f.domed() || f.is_mirrored() || f.has_pictures() || f.starlit() || f.has_flesh() }
+fn Frame.is_wide(f: Frame) -> bool { f.domed() || f.is_mirrored() || f.has_pictures() || f.starlit() || f.has_flesh() || f.has_round_shadow() }
+
+/// Whether a lamp to all sides asks for a shadow.
+fn Frame.has_round_shadow(f: Frame) -> bool { for l in f.lamps { if l.kind is .Round && l.shadow is .Wanted(_) { return f.parts.shadows } }; false }
 
 fn Frame.has_flesh(f: Frame) -> bool { for m in f.materials { if m.skin > 0.0 { return true } }; false }
 fn Frame.has_pictures(f: Frame) -> bool { for p in f.pools { if p.look is .Pictures { return true } }; false }
 
-fn Lighters.new(d: bgpu.Device, form: str, l: LightLayouts, mut faults: Vec<str>) -> Lighters needs { bgpu.Gpu, std.Log } {
-    let lighting_module = module_of(d, "lighting", [form.clone(), GLOBALS_WGSL, FULL_WGSL, SHADE_WGSL, SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NEAR_WGSL, OPEN_WGSL, LIGHTING_WGSL], mut faults)
-    let fill_module = module_of(d, "fog fill", [form.clone(), GLOBALS_WGSL, SHADE_WGSL, SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, FOG_FILL_WGSL], mut faults)
-    let clear_module = module_of(d, "clear", [form.clone(), GLOBALS_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, SHADE_WGSL, SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, OVER_WGSL, CLEAR_WGSL], mut faults)
-    let particles_module = module_of(d, "particles", [form.clone(), GLOBALS_WGSL, SHADE_WGSL, SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, OVER_WGSL, PARTICLES_WGSL], mut faults)
-    let solid = bgpu_types.PrimitiveState { cull_mode: .Some(.Back) }
-    let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) }
-    let tested = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.GreaterEqual) }
-    let laid: Option<bgpu_types.BlendState> = .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING)
-    let fog_fill = d.create_compute_pipeline(label: "fog fill", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.fill)])), module: fill_module, entry_point: "fill")
-    let lighting = d.create_render_pipeline(
-        label: "lighting", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.kept)])),
-        vertex: .{ module: lighting_module, entry_point: "vs_full" },
-        fragment: .Some(.{ module: lighting_module, entry_point: "fs_lighting", targets: [.Some(.{ format: LIGHT })] }),
-    )
-    let clear = d.create_render_pipeline(
-        label: "clear", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.mesh), .Some(l.over)])),
-        vertex: .{ module: clear_module, entry_point: "vs_mesh" },
-        fragment: .Some(.{ module: clear_module, entry_point: "fs_clear", targets: [.Some(.{ format: LIGHT }), .Some(.{ format: LOOSE })] }),
-        primitive: solid, depth_stencil: .Some(nearer),
-    )
-    let particles = d.create_render_pipeline(
-        label: "particles", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.pools), .Some(l.over)])),
-        vertex: .{ module: particles_module, entry_point: "vs_particle" },
-        fragment: .Some(.{ module: particles_module, entry_point: "fs_particle", targets: [.Some(.{ format: LIGHT, blend: laid }), .Some(.{ format: LOOSE, blend: laid })] }),
-        depth_stencil: .Some(tested),
-    )
-    Lighters { fog_fill, lighting, clear, particles }
+fn Lighters.want(mut k: Lighters, d: bgpu.Device, w: Works, form: str, n: Needs, mut faults: Vec<str>) needs { bgpu.Gpu, std.Log } {
+    if !n.unlit && k.lighting is .None {
+        let m = module_of(d, "lighting", [form.clone(), GLOBALS_WGSL, FULL_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NEAR_WGSL, OPEN_WGSL, LIGHTING_WGSL], mut faults)
+        k.lighting = .Some(full_of(d, "lighting", [w.lit_layout, w.kept_layout], m, "fs_lighting", [LIGHT]))
+    }
+    if n.fog && k.fog_fill is .None {
+        let m = module_of(d, "fog fill", [form.clone(), GLOBALS_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, FOG_FILL_WGSL], mut faults)
+        k.fog_fill = .Some(compute_of(d, "fog fill", [w.lit_layout, w.fill_layout], m, "fill"))
+    }
+    if n.clear && k.clear is .None {
+        let m = module_of(d, "clear", [form.clone(), GLOBALS_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, OVER_WGSL, CLEAR_WGSL], mut faults)
+        k.clear = .Some(d.create_render_pipeline(
+            label: "clear", layout: .Some(layout_of(d, [w.lit_layout, w.mesh_layout, w.over_layout])),
+            vertex: .{ module: m, entry_point: "vs_mesh" },
+            fragment: .Some(.{ module: m, entry_point: "fs_clear", targets: [.Some(.{ format: LIGHT }), .Some(.{ format: LOOSE })] }),
+            primitive: solid_faces(), depth_stencil: .Some(nearer_wins()),
+        ))
+    }
+    if n.motes && k.particles is .None {
+        let m = module_of(d, "particles", [form.clone(), GLOBALS_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, OVER_WGSL, PARTICLES_WGSL], mut faults)
+        let laid: Option<bgpu_types.BlendState> = .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING)
+        k.particles = .Some(d.create_render_pipeline(
+            label: "particles", layout: .Some(layout_of(d, [w.lit_layout, w.pools_layout, w.over_layout])),
+            vertex: .{ module: m, entry_point: "vs_particle" },
+            fragment: .Some(.{ module: m, entry_point: "fs_particle", targets: [.Some(.{ format: LIGHT, blend: laid }), .Some(.{ format: LOOSE, blend: laid })] }),
+            depth_stencil: .Some(where_nothing_is()),
+        ))
+    }
 }

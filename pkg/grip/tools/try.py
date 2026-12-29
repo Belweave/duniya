@@ -29,7 +29,7 @@ def new(base, name):
 
 
 def eye(g, more=""):
-    """Where the player's camera is and what stands before it. Not the lit picture: after going back the figure begins its step anew."""
+    """Where the player's camera is and what stands before it. The lit picture after going back is held by `pkg/kit/tools/faults.py --only back`."""
     at = do(g, "look" + more)["report"]["camera"]["again"]
     return at, do(g, f"look --plain --view {at}{more}")["hash"]
 

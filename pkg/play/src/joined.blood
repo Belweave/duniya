@@ -1,0 +1,85 @@
+/// Joints that a game makes: the host's side of `api.World.join` and its kin, over `phys.World.join`. A joint's number is made of where bbox3d keeps it and of the tick it was made in, which lies
+/// in bbox3d's state with it: so nothing is kept here, a rewind brings back what was there, and a number that is old names nothing.
+namespace play
+
+/// How many joints a world has room for: with more, two bodies are not joined.
+pub const JOINTS_MOST: u32 = 256
+/// The tick's part of a number, its lowest 24 bits: two days and more of play.
+const TICK_BITS: u64 = 0xFF_FFFF
+
+fn joint_number(j: phys.Joint, tag: u64) -> u64 { (tag & TICK_BITS) << 40 | ((j.handle.generation - 1) & 0xFFFF).to_u64() << 24 | (j.handle.index & 0xFF_FFFF).to_u64() }
+
+/// The joint of a number, if it is there.
+fn Stage.joint_of(s: Stage, number: u64) -> Option<phys.Joint> {
+    if number == api.NO_JOINT { return .None }
+    let j = phys.Joint { handle: core.Handle { index: (number & 0xFF_FFFF).to_u32(), generation: (s.world[0].physics.number_of().to_u32() << 16 | ((number >> 24) & 0xFFFF).to_u32()) + 1 } }
+    let tag = try s.world[0].physics.joint_tag(j)
+    match tag { .Ok(t) => if t & TICK_BITS == number >> 40 { .Some(j) } else { .None }, .Err(_) => .None }
+}
+
+fn Stage.join(mut s: Stage, how: api.Join) -> u64 {
+    let ways = [phys.JoinKind.Weld, .Hinge, .Ball, .Slide, .Rod, .Wheel]
+    let (q, at) = (phys.Quat { x: how.turn.x, y: how.turn.y, z: how.turn.z, w: how.turn.w }, vec3(how.at))
+    let long = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if how.kind.to_u64() >= ways.len() || how.kind == api.ROD || !(std.f32.abs(long - 1.0) < 0.001) || !finite([at.x, at.y, at.z, q.x, q.y, q.z, q.w, how.low, how.high, how.swings, how.damps]) { return api.NO_JOINT }
+    let (fa, fb) = (s.frame_on(how.a, at, q), s.frame_on(how.b, at, q))
+    s.joins(how.a, how.b, phys.Join { kind: ways[how.kind.to_u64()], a: s.of(how.a), b: s.of(how.b), frame_a: fa, frame_b: fb, limited: how.limited, meets: how.meets, low: how.low, high: how.high, swings: how.swings, damps: how.damps })
+}
+fn Stage.rod(mut s: Stage, a: u64, b: u64, at_a: api.V3, at_b: api.V3, low: f32, high: f32, swings: f32, damps: f32) -> u64 {
+    if !finite([at_a.x, at_a.y, at_a.z, at_b.x, at_b.y, at_b.z, low, high, swings, damps]) || low < 0.0 || high <= 0.0 { return api.NO_JOINT }
+    let (fa, fb) = (s.frame_on(a, vec3(at_a), phys.Quat {}), s.frame_on(b, vec3(at_b), phys.Quat {}))
+    s.joins(a, b, phys.Join { kind: .Rod, a: s.of(a), b: s.of(b), frame_a: fa, frame_b: fb, limited: low < high, low, high, rest: high, swings, damps })
+}
+/// A place and a turn of the world as they lie on a body now.
+fn Stage.frame_on(s: Stage, body: u64, at: phys.Vec3, q: phys.Quat) -> phys.Frame {
+    let b = s.of(body)
+    let (Result.Ok(p), Result.Ok(r)) = (try s.world[0].physics.position(b), try s.world[0].physics.rotation(b)) else { return phys.Frame {} }
+    let back = phys.Quat { x: 0.0 - r.x, y: 0.0 - r.y, z: 0.0 - r.z, w: r.w }
+    phys.Frame { at: turned(back, phys.Vec3.new(at.x - p.x, at.y - p.y, at.z - p.z)), turn: after(back, q) }
+}
+fn turned(q: phys.Quat, v: phys.Vec3) -> phys.Vec3 {
+    let (x, y, z) = (2.0 * (q.y * v.z - q.z * v.y), 2.0 * (q.z * v.x - q.x * v.z), 2.0 * (q.x * v.y - q.y * v.x))
+    phys.Vec3.new(v.x + q.w * x + q.y * z - q.z * y, v.y + q.w * y + q.z * x - q.x * z, v.z + q.w * z + q.x * y - q.y * x)
+}
+/// The turn `b` and then `a`.
+fn after(a: phys.Quat, b: phys.Quat) -> phys.Quat {
+    phys.Quat { x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z }
+}
+fn Stage.joins(mut s: Stage, a: u64, b: u64, how: phys.Join) -> u64 {
+    if !s.holds(a) || !s.holds(b) || !(s.is_loose(a) || s.is_loose(b)) || s.world[0].physics.joints() >= JOINTS_MOST { return api.NO_JOINT }
+    let tick = s.world[0].tick
+    match try s.world[0].physics.join(phys.Join { tag: tick, ..how }) { .Ok(j) => { s.note(.Join, s.sort(b), b); joint_number(j, tick) }, .Err(_) => api.NO_JOINT }
+}
+/// Whether a body can be one of the two: one the game may name, or a piece of the level that stands or goes where it is told.
+fn Stage.holds(s: Stage, body: u64) -> bool { s.knows(body) || (sim.serial_of(body) == 0 && body != api.NO_BODY && s.world[0].physics.holds(s.of(body))) }
+
+fn Stage.is_loose(s: Stage, body: u64) -> bool { (try s.world[0].physics.kind(s.of(body))) is .Ok(k) && k == phys.BodyKind.Dynamic }
+
+fn Stage.unjoin(mut s: Stage, number: u64) -> bool { if s.joint_of(number) is .Some(j) { (try s.world[0].physics.unjoin(j)) is .Ok(_) } else { false } }
+fn Stage.joint_now(s: Stage, number: u64) -> api.Joint {
+    let .Some(j) = s.joint_of(number) else { return api.Joint {} }
+    match try s.world[0].physics.joint_now(j) { .Ok(n) => api.Joint { known: true, at: n.at, speed: n.speed, force: n.force, torque: n.torque }, .Err(_) => api.Joint {} }
+}
+fn Stage.run_joint(mut s: Stage, number: u64, speed: f32, most: f32) -> bool {
+    if !finite([speed, most]) || most < 0.0 { return false }
+    if s.joint_of(number) is .Some(j) { (try s.world[0].physics.run_joint(j, speed, most)) is .Ok(_) } else { false }
+}
+fn Stage.aim_joint(mut s: Stage, number: u64, to: f32, swings: f32, damps: f32, most: f32) -> bool {
+    if !finite([to, swings, damps, most]) || swings < 0.0 || damps < 0.0 || most < 0.0 { return false }
+    if s.joint_of(number) is .Some(j) { (try s.world[0].physics.aim_joint(j, to, swings, damps, most)) is .Ok(_) } else { false }
+}
+
+/// It is told as the push that it comes to in a tick.
+fn Stage.force(mut s: Stage, body: u64, force: api.V3, torque: api.V3) -> bool {
+    if !s.knows(body) || !finite([force.x, force.y, force.z, torque.x, torque.y, torque.z]) { return false }
+    let done = (try s.world[0].physics.force(s.of(body), vec3(force), vec3(torque))) is .Ok(_)
+    if done { s.pushed(.Push, body, api.V3 { x: force.x * sim.DT, y: force.y * sim.DT, z: force.z * sim.DT }) }
+    done
+}
+
+fn Stage.set_weight(mut s: Stage, body: u64, w: api.Weight) -> bool {
+    if !s.knows(body) || !finite([w.kg, w.middle.x, w.middle.y, w.middle.z, w.heft.x, w.heft.y, w.heft.z]) { return false }
+    let done = (try s.world[0].physics.set_weight(s.of(body), phys.Weight { kg: w.kg, middle: vec3(w.middle), heft: vec3(w.heft) })) is .Ok(_)
+    if done { s.note(.Kind, s.sort(body), body) }
+    done
+}

@@ -43,6 +43,7 @@ def live(page):
         tap("w"); holds(0, 0, 0); holds(0, 0)                                    # both sit down
         t.key("w", True); t.key("a", True); holds(0, 1, s=0.8)                   # and go, at the same time
         t.key("a", False); t.key("w", False); holds(0, 0, 0); holds(0, 0)        # the horn
+        tap("v"); time.sleep(0.4)                                                # a picture for each, and a map
         tap("k"); tap("j"); tap("j"); t.eval("pad = null, 0"); time.sleep(0.4)   # another key, and the pad is pulled out
         for k in ("Escape", "ArrowDown", "Enter"): tap(k)
         t.until("window.done", 20)
@@ -60,6 +61,7 @@ def main(a):
         r = subprocess.run(["./duniya", *words, "--json"], cwd=at, env=env, capture_output=True, text=True)
         try: q = json.loads(r.stdout)
         except ValueError: q = {"ok": False, "error": {"code": "no answer", "what": r.stdout + r.stderr}}
+        do.unsure = json.dumps(q.get("not_checked") or [])
         if refused is None:
             if not q.get("ok"): hold(" ".join(words), False, q.get("error"))
             return q.get("result") or {}
@@ -104,6 +106,38 @@ def main(a):
         g = then(700); hold("it is back in its seat, and drives and hoots", g["there"] == [True, True] and g["hoots"] == 2, g)
         p = do("look", "--session", "again", "--pad"); shutil.copy2(p["lit"]["full"], kept / "two-pad.png")
 
+        # ---- several pictures in one: which there are, where each stands, one of them alone; and none of it is in the world
+        def panes(tick, *names):
+            g = then(tick); p = do("look", "--session", "again"); rows = {q["name"]: q for q in p.get("panes", [])}
+            hold(f"{len(names)} pictures in one: {', '.join(names)}", list(rows) == list(names), (g["views"], list(rows)))
+            return p, rows
+        seen = lambda r, least=1: {t["name"].split("/")[-1] for t in r["things"] if t["dots"] >= least}
+        if sys.platform == "darwin":
+            p, q = panes(742, "foot", "cart", "map"); shutil.copy2(p["lit"]["full"], kept / "views-two-and-a-map.png")
+            # Panes that nobody has seen before are as settled in the first look as in a later one. More than one later one: a busy chip's picture may differ by a hair.
+            # A picture's file has the beginning of its sum in its name.
+            named = lambda r: Path(r["lit"]["full"]).name
+            later = [named(do("look", "--session", "again")) for _ in range(3)]
+            hold("the first look at new panes is the picture of every later one", named(p) in later, (named(p), later))
+            near = lambda part, want: len(part) == 4 and all(abs(x - y) < 0.01 for x, y in zip(part, want))
+            hold("each stands where the game says", near(q["foot"]["part"], [0, 0, 0.497, 1]) and near(q["cart"]["part"], [0.503, 0, 0.497, 1]) and near(q["map"]["part"], [0.39, 0.7, 0.22, 0.27]), {k: v["part"] for k, v in q.items()})
+            hold("the one on foot is seen in both", all("nobody" not in q[k]["player"] and q[k]["report"]["things"] for k in ("foot", "cart")), {k: q[k]["player"] for k in q})
+            one = do("look", "--pane", "cart", "--session", "again"); shutil.copy2(one["lit"]["full"], kept / "views-the-cart-alone.png")
+            shape = lambda r: r["width"] / r["height"]
+            hold("a look at one of them is of that one, as it stands there", abs(shape(one["report"]) - shape(q["cart"]["report"])) < 0.02 and "cart" in seen(q["cart"]["report"], 50) <= seen(one["report"]), (one["report"]["width"], one["report"]["height"], q["cart"]["report"]["width"], q["cart"]["report"]["height"]))
+            p, q = panes(786, "foot", "cart", "pond", "map"); shutil.copy2(p["lit"]["full"], kept / "views-four.png")
+        else:
+            # Without the deferred frame there is one picture and not several: `look` has to say which one it is and what the others are called, and each is had by its name.
+            for tick, names in ((742, ("foot", "cart", "map")), (786, ("foot", "cart", "pond", "map"))):
+                then(tick); do("look", "--session", "again"); said = do.unsure
+                hold(f"where one picture is drawn of {len(names)}, the look says which", f"this is `{names[0]}` alone" in said and all(f"`{n}`" in said for n in names), said)
+                if tick == 742: hold("and each is had by its name", "cart" in seen(do("look", "--pane", "cart", "--session", "again")["report"], 50) and "wheel-1" in seen(do("look", "--pane", "map", "--session", "again")["report"]), said)
+        then(742)
+        one = do("look", "--pane", "shed", "--session", "again"); shutil.copy2(one["lit"]["full"], kept / "views-what-the-board-shows.png")
+        hold("what the board on the wall shows is another place", "top" in seen(one["report"]) and not seen(one["report"]) & {"cart", "player", "lantern-2"}, seen(one["report"]))
+        do("look", "--pane", "nobody", "--session", "again", refused=["no pane `nobody`", "`foot`, `cart`, `map`, `shed`"])
+        hold("nobody looks into a world that changes it", s["hash"] == do("rewind", "--to", str(s["ticks"]), "--session", "again")["hash"], s)
+
         # ---- the same by commands, each in the words of the game
         do("load", "--replace")
         do("step", "1"); do("step", "10", "--letters", "Bo\\n"); g = state(); hold("letters by a command", g["name"] == "Bo" and g["named"], g)
@@ -138,6 +172,7 @@ def main(a):
             hold("the page heard letters", g["name"] == "Mia" and g["named"], g)
             hold("it heard two at once, by keys and by a pad, and the pad go", g["hoots"] == 1 and g["cart"]["x"] < 2.5 and g["there"] == [True, False], g)
             hold("it heard the pointer with its ray, a click, and left the mouse free", g["lit"] == [False, True, False] and not locked, (g, locked))
+            hold("it went on to a picture for each", g["views"] == 1, g)
             hold("it took another key", [m["inputs"] for m in g["mine"]] == ["J"], g)
         if "--app" in a:
             app = do("app", "--tape", ".duniya/play/session.tape"); hold("the app plays the tape to the hash it was saved with", app.get("tape", "").startswith("the same hash"), app)

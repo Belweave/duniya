@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True  # leave no __pycache__ in the tree
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phys", "tools"))
 import planting
 
+NEAREST = "a sound is heard by the nearest of several who listen, from their side, and no louder for the others"
 EXACT = "a sound starts on its exact sample and comes out as it went in"
 CUT = "rendering does not depend on how time is cut"
 LOUD = "sixty-four loud voices never clip"
@@ -47,6 +48,8 @@ QOA = "qoa keeps a sound close at a fifth of the size, and one hash on every kin
 LOOPED = "a loop keeps its ends, and what is silent stays zeros"
 SHORT = "a packed sound that is cut short anywhere is refused in words, and none asks for more memory than its bytes can fill"
 PLANTS = [
+    ("of several who listen the first is asked for every sound", "mixer.blood", "if d < near { near = d; out = l }", "if d < near { near = d }", NEAREST, "sound.hum_for at"),
+    ("the mix goes on with the first alone", "mix.blood", "if m.slots[i].placed && !m.others.is_empty() {", "if m.slots[i].placed && m.others.len() > 90 {", NEAREST, "hum_for(2) == near"),
     ("a packed sound is guessed a hair otherwise", "qoa.blood", "let d = residual >> 4", "let d = residual >> 5", QOA, "hashes"),
     ("how a sound loops is lost in the packing", "qoa.blood", 'b.push_str("LOOP")', 'b.push_str("loop")', LOOPED, "q.loop_start == 11"),
     ("a packed sound that ends early is a shorter one", "qoa.blood", 'if more == 0 { return .Err(', 'if more == 0 { u.whole = true; break }\n        if more == 0 { return .Err(', SHORT, ""),

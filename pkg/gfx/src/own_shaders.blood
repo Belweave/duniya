@@ -11,6 +11,12 @@ pub enum ShaderKind {
     Surface,
     /// `fn last_look(at: ShownAt, colour: vec3<f32>) -> vec3<f32>`: what a dot of the picture shows, from what it would. Words come after it.
     Last,
+    /// `fn curve_of(at: ShownAt, light: vec3<f32>) -> vec3<f32>`: the same place at the end, but it is given the light itself, times the exposure and with glare and grade in it, as much over 1 as it
+    /// is, and what it answers is what is shown. The engine's own bend from light to picture is then not there.
+    Curve,
+    /// `fn light_of(at: Made, lamp: Arrives, look: vec3<f32>) -> vec3<f32>`: what a surface throws to the eye of one lamp's light (`LitBy.Own`). `lamp.towards` is the way to the lamp, `lamp.light` what
+    /// arrives, with its shadow in it, on a surface that faces it; `look` goes from the eye to the place.
+    Light,
 }
 
 /// Where a surface gives more than a fifth of white by itself, that light is all it shows: no lamp is seen on it there.
@@ -88,7 +94,7 @@ fn own_surface(in: Seen) -> Surface {
     var made: Made;
     made.base = s.base; made.normal = s.normal; made.rough = s.rough; made.metal = s.metal;
     // As it is there: a sign's letters, a painted light. `s.shine` is that picture, and means nothing where there is none.
-    made.glow = m.own_glow.rgb * select(vec3<f32>(1.0), s.shine, m.own_glow.w > 1.5);
+    made.glow = m.own_glow.rgb * select(vec3<f32>(1.0), s.shine, m.own_glow.w > 1.5) * select(in.lit, vec3<f32>(1.0), m.own_glow.w > 1.5);
     made = surface_of(at, made);
     s.base = sound3(made.base, 0.0, 1.0);
     let n = sound3(made.normal, -1.0, 1.0);
@@ -124,8 +130,8 @@ const OWN_LAST_WGSL: str = "
 @group(2) @binding(0) var last_depth: texture_depth_2d;
 @group(2) @binding(1) var last_normal: texture_2d<f32>;
 
-// Where on the picture, 0 to 1 from the upper left; the same in dots, and how many there are; the four numbers.
-struct ShownAt { uv: vec2<f32>, px: vec2<f32>, size: vec2<f32>, seconds: f32, own: vec4<f32> };
+// Where on the picture, 0 to 1 from the upper left; the same in dots of the screen, and how many there are; the four numbers; how many dots were reckoned.
+struct ShownAt { uv: vec2<f32>, px: vec2<f32>, size: vec2<f32>, seconds: f32, own: vec4<f32>, dots: vec2<f32> };
 fn last_dot(uv: vec2<f32>) -> vec2<i32> { return clamp(vec2<i32>(uv * g.inner.xy), vec2<i32>(0), vec2<i32>(g.inner.xy) - vec2<i32>(1)); }
 // Metres ahead of the camera; a million where nothing is.
 fn ahead_at(uv: vec2<f32>) -> f32 { let d = textureLoad(last_depth, last_dot(uv), 0); return select(1000000.0, ahead_of(d), d > 0.0); }
@@ -143,7 +149,7 @@ const OWN_SHOWN_WGSL: str = "
 @fragment
 fn fs_last(in: Shown) -> @location(0) vec4<f32> {
     var at: ShownAt;
-    at.uv = in.uv; at.px = in.clip.xy; at.size = g.shown.xy; at.seconds = g.eye.w; at.own = g.last;
+    at.uv = in.uv; at.px = select(in.clip.xy - vec2<f32>(g.star_dot.w, g.star_deep.w), in.uv * g.shown.xy, g.star_deep.w < -90000.0); at.size = g.shown.xy; at.seconds = g.eye.w; at.own = g.last; at.dots = g.inner.xy;
     var shown = shown_light(in.uv);
     let made = last_look(at, shown);
     shown = clamp(select(shown, made, made == made), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -152,10 +158,28 @@ fn fs_last(in: Shown) -> @location(0) vec4<f32> {
 }
 "
 
-/// One shader as it is drawn by: its pipelines, or why it has none.
-@derive(Copy)
-struct DrawnBy { surface: Option<bgpu.RenderPipeline> = .None, reflect: Option<bgpu.RenderPipeline> = .None, last: Option<bgpu.RenderPipeline> = .None, last_window: Option<bgpu.RenderPipeline> = .None }
-struct OwnShader { of: Shader, by: DrawnBy, wrong: str }
+/// The same for a curve of the game's own: `shown_light` is then the light itself (`open_of`).
+const OWN_CURVE_WGSL: str = "
+fn last_look(at: ShownAt, colour: vec3<f32>) -> vec3<f32> { return curve_of(at, colour); }
+"
+
+/// One shader: its text on the chip, and the pipelines that draw by it, each made when something first needs it. `wrong` is why it cannot be drawn by.
+struct OwnShader {
+    of: Shader
+    module: Option<bgpu.ShaderModule> = .None
+    /// For a surface: in the kept pictures, with how a dot moved among them and without; and in a flat mirror.
+    surface: [Option<bgpu.RenderPipeline>; 2] = [.None; 2]
+    reflect: Option<bgpu.RenderPipeline> = .None
+    /// For what comes last: to the picture, and to a window or a film; by the film's curve, and with none.
+    last: [Option<bgpu.RenderPipeline>; 2] = [.None; 2]
+    last_window: [Option<bgpu.RenderPipeline>; 2] = [.None; 2]
+    /// For light: over the kept pictures.
+    light: Option<bgpu.RenderPipeline> = .None
+    /// What comes last asks for other dots of the picture; and for how far off and which way they are.
+    asks: bool = false
+    looks_round: bool = false
+    wrong: str = ""
+}
 
 fn lines_in(parts: [str]) -> u32 { let n: u32 = 0; for p in parts { for i in 0..p.len() { if p.byte(i) == 10 { n += 1 } } }; n }
 
@@ -181,45 +205,75 @@ fn module_with(d: bgpu.Device, s: Shader, before: [str], after: [str]) -> Result
     match try { wrong(d, "compiling the shader `${s.name}`")? } { .Ok(_) => .Ok(m), .Err(e) => .Err(e.why.clone()) }
 }
 
+const SURFACE_BEFORE: [str; 7] = [GLOBALS_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, GBUFFER_WGSL, OWN_NOISE_WGSL, OWN_SURFACE_WGSL]
+
+/// Reads one, and says what is wrong with it. No pipeline is made yet.
 fn Studio.own_shader(s: Studio, of: Shader) -> OwnShader needs { bgpu.Gpu, std.Log } {
-    let (w, by) = (s.works, DrawnBy {})
-    let asked = match of.kind { .Surface => "fn surface_of(", .Last => "fn last_look(" }
-    if !of.code.contains(asked) { return OwnShader { of: of.clone(), by, wrong: "the shader `${of.name}` has no `$asked..)`" } }
-    match of.kind {
-        .Surface => {
-            let solid = bgpu_types.PrimitiveState { cull_mode: .Some(.Back) }
-            let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) }
-            let kept = module_with(s.device, of, [GLOBALS_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, GBUFFER_WGSL, OWN_NOISE_WGSL, OWN_SURFACE_WGSL], [OWN_ASKED_WGSL, OWN_GBUFFER_WGSL])
-            let m = match kept { .Ok(m) => m, .Err(why) => return OwnShader { of: of.clone(), by, wrong: why.clone() } }
-            by.surface = .Some(s.device.create_render_pipeline(
-                label: of.name.clone(), layout: .Some(s.device.create_pipeline_layout(bind_group_layouts: [.Some(w.globals_layout), .Some(w.mesh_layout)]))
-                vertex: .{ module: m, entry_point: "vs_mesh" }, fragment: .Some(.{ module: m, entry_point: "fs_gbuffer_own", targets: [.Some(.{ format: BASE }), .Some(.{ format: NORMAL }), .Some(.{ format: KIND }), .Some(.{ format: MOVED })] })
-                primitive: solid, depth_stencil: .Some(nearer)
-            ))
-            let mirrored = module_with(s.device, of, [WIDE_FORM, GLOBALS_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, SHADE_WGSL, SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, REFLECT_WGSL, OWN_NOISE_WGSL, OWN_SURFACE_WGSL], [OWN_ASKED_WGSL, OWN_REFLECT_WGSL])
-            let r = match mirrored { .Ok(m) => m, .Err(why) => return OwnShader { of: of.clone(), by: DrawnBy {}, wrong: why.clone() } }
-            by.reflect = .Some(s.device.create_render_pipeline(
-                label: of.name.clone(), layout: .Some(s.device.create_pipeline_layout(bind_group_layouts: [.Some(w.lit_layout), .Some(w.mesh_layout)]))
-                vertex: .{ module: r, entry_point: "vs_mesh" }, fragment: .Some(.{ module: r, entry_point: "fs_reflect_own", targets: [.Some(.{ format: LIGHT })] }), primitive: solid, depth_stencil: .Some(nearer)
-            ))
-        },
-        .Last => {
-            let made = module_with(s.device, of, [GLOBALS_WGSL, GRADE_WGSL, FRAME_TONEMAP_WGSL, OWN_NOISE_WGSL, OWN_LAST_WGSL], [OWN_SHOWN_WGSL])
-            let m = match made { .Ok(m) => m, .Err(why) => return OwnShader { of: of.clone(), by, wrong: why.clone() } }
-            by.last = .Some(s.last_pipeline(of.name, m, SHOWN))
-            if w.tonemap_window is .Some(_) {
-                // A film has none of the noise that hides a screen's bands.
-                let other = if s.how.film && s.surface is .None { match module_with(s.device, of, [GLOBALS_WGSL, GRADE_WGSL, FRAME_TONEMAP_WGSL, OWN_NOISE_WGSL, OWN_LAST_WGSL], [still_of(OWN_SHOWN_WGSL)]) { .Ok(x) => x, .Err(why) => return OwnShader { of: of.clone(), by, wrong: why.clone() } } } else { m }
-                by.last_window = .Some(s.last_pipeline(of.name, other, w.window_format))
-            }
-        },
+    let out = OwnShader { of: of.clone() }
+    let asked = match of.kind { .Surface => "fn surface_of(", .Last => "fn last_look(", .Curve => "fn curve_of(", .Light => "fn light_of(" }
+    if !of.code.contains(asked) { out.wrong = "the shader `${of.name}` has no `$asked..)`"; return out }
+    out.looks_round = of.code.contains("ahead_at(") || of.code.contains("normal_at(") || of.code.contains("place_at(")
+    out.asks = out.looks_round || of.code.contains("colour_at(")
+    let read = match of.kind {
+        .Surface => module_with(s.device, of, SURFACE_BEFORE, [OWN_ASKED_WGSL, OWN_GBUFFER_WGSL]),
+        .Last => module_with(s.device, of, [GLOBALS_WGSL, GRADE_WGSL, FRAME_TONEMAP_WGSL, OWN_NOISE_WGSL, OWN_LAST_WGSL], [OWN_SHOWN_WGSL]),
+        .Curve => module_with(s.device, of, [GLOBALS_WGSL, GRADE_WGSL, open_of(FRAME_TONEMAP_WGSL), OWN_NOISE_WGSL, OWN_LAST_WGSL], [OWN_CURVE_WGSL, OWN_SHOWN_WGSL]),
+        .Light => module_with(s.device, of, own_light_before(), [OWN_LIT_WGSL, OWN_LIGHTING_WGSL]),
     }
-    match try { wrong(s.device, "making the shader `${of.name}` ready")? } { .Ok(_) => OwnShader { of: of.clone(), by, wrong: "" }, .Err(e) => OwnShader { of: of.clone(), by: DrawnBy {}, wrong: e.why.clone() } }
+    match read { .Ok(m) => { out.module = .Some(m) }, .Err(why) => { out.wrong = why.clone() } }
+    out
+}
+
+/// Makes the pipelines of the game's own shaders that a frame needs and are not there. What is wrong with one that shows only here is kept in it, and it is drawn as if it were not.
+fn Studio.want_own(s: Studio, mut g: Going, n: Needs, curve: Curve) needs { bgpu.Gpu, std.Log } {
+    if g.shaders.is_empty() { return }
+    let all = std.mem.take(mut g.shaders)
+    let (w, d, moves, c): (Works, view bgpu.Device, u64, u64) = (s.works, s.device, if n.moves() { 0 } else { 1 }, if curve is .Film { 0 } else { 1 })
+    for x in mut all {
+        let .Some(m) = x.module else { continue }
+        match x.of.kind {
+            .Surface => {
+                if !n.short && x.surface[moves] is .None {
+                    let to: Vec<Option<bgpu_types.ColorTargetState>> = [.Some(.{ format: BASE }), .Some(.{ format: NORMAL }), .Some(.{ format: KIND })]
+                    if n.moves() { to.push(.Some(.{ format: MOVED })) }
+                    x.surface[moves] = .Some(d.create_render_pipeline(label: x.of.name.clone(), layout: .Some(meshes_layout(d, w)), vertex: .{ module: m, entry_point: "vs_mesh" }, fragment: .Some(.{ module: m, entry_point: "fs_gbuffer_own", targets: to }), primitive: solid_faces(), depth_stencil: .Some(nearer_wins())))
+                }
+                if n.mirrors && x.reflect is .None {
+                    match module_with(d, x.of, [WIDE_FORM, GLOBALS_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, REFLECT_WGSL, OWN_NOISE_WGSL, OWN_SURFACE_WGSL], [OWN_ASKED_WGSL, OWN_REFLECT_WGSL]) {
+                        .Ok(r) => { x.reflect = .Some(d.create_render_pipeline(label: x.of.name.clone(), layout: .Some(layout_of(d, [w.lit_layout, w.mesh_layout])), vertex: .{ module: r, entry_point: "vs_mesh" }, fragment: .Some(.{ module: r, entry_point: "fs_reflect_own", targets: [.Some(.{ format: LIGHT })] }), primitive: solid_faces(), depth_stencil: .Some(nearer_wins()))) },
+                        .Err(why) => { x.wrong = why.clone(); x.module = .None },
+                    }
+                }
+            },
+            .Last | .Curve => {
+                let c = if x.of.kind is .Curve { 0 } else { c }
+                // A last look over a straight picture is another text.
+                let m = if c == 0 || x.last[1] is .Some(_) { m } else { match module_with(d, x.of, [GLOBALS_WGSL, GRADE_WGSL, straight_of(FRAME_TONEMAP_WGSL), OWN_NOISE_WGSL, OWN_LAST_WGSL], [OWN_SHOWN_WGSL]) { .Ok(o) => o, .Err(_) => m } }
+                if x.last[c] is .None && !n.window { x.last[c] = .Some(s.last_pipeline(x.of.name, m, SHOWN)) }
+                if x.last_window[c] is .None && n.window && w.window_format is .Some(format) {
+                    // A film has none of the noise that hides a screen's bands.
+                    let still = if !w.film { m } else {
+                        let text = if x.of.kind is .Curve { open_of(FRAME_TONEMAP_WGSL) } else if c == 0 { FRAME_TONEMAP_WGSL } else { straight_of(FRAME_TONEMAP_WGSL) }
+                        match module_with(d, x.of, [GLOBALS_WGSL, GRADE_WGSL, text, OWN_NOISE_WGSL, OWN_LAST_WGSL], if x.of.kind is .Curve { [OWN_CURVE_WGSL, still_of(OWN_SHOWN_WGSL)] } else { ["", still_of(OWN_SHOWN_WGSL)] }) { .Ok(o) => o, .Err(_) => m }
+                    }
+                    x.last_window[c] = .Some(s.last_pipeline(x.of.name, still, format))
+                }
+            },
+            .Light => if !n.short && n.unlit && x.light is .None { x.light = .Some(full_of(d, x.of.name, [w.lit_layout, w.kept_layout], m, "fs_lighting_own", [LIGHT])) },
+        }
+        if x.wrong.is_empty() { if try { wrong(d, "making the shader `${x.of.name}` ready")? } is .Err(e) { x.wrong = e.why.clone(); x.module = .None } }
+    }
+    g.shaders = move all
+}
+/// What the last pass is drawn by when the frame names one: nothing where that has a fault.
+fn OwnShader.shows(x: OwnShader, window: bool, curve: Curve) -> Option<bgpu.RenderPipeline> {
+    let c: u64 = if x.of.kind is .Curve || curve is .Film { 0 } else { 1 }
+    if window { x.last_window[c] } else { x.last[c] }
 }
 fn Studio.last_pipeline(s: Studio, name: str, m: bgpu.ShaderModule, format: bgpu_types.TextureFormat) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
     let w = s.works
     s.device.create_render_pipeline(
-        label: name.clone(), layout: .Some(s.device.create_pipeline_layout(bind_group_layouts: [.Some(w.globals_layout), .Some(w.shown_layout), .Some(w.last_layout)]))
+        label: name.clone(), layout: .Some(layout_of(s.device, [w.globals_layout, w.shown_layout, w.last_layout]))
         vertex: .{ module: m, entry_point: "vs_show" }, fragment: .Some(.{ module: m, entry_point: "fs_last", targets: [.Some(.{ format: format })] })
     )
 }
@@ -227,16 +281,16 @@ fn Studio.last_pipeline(s: Studio, name: str, m: bgpu.ShaderModule, format: bgpu
 /// Takes a place's shaders in the stead of those that were there. One whose text is the same is not compiled again. What is wrong with any, in words.
 fn Studio.take_shaders(s: Studio, mut g: Going, all: Vec<Shader>) -> Vec<str> needs { bgpu.Gpu, std.Log } {
     let old = std.mem.take(mut g.shaders)
+    g.shorts.clear()
     let out: Vec<str> = []
     for i in 0..all.len() {
         if i >= SHADERS.to_u64() { out.push("the shader `${all[i].name}` is one too many: there is room for $SHADERS"); continue }
         let kept: Option<OwnShader> = .None
         for o in old { if o.of == all[i] { kept = .Some(o.clone()) } }
-        let one = kept ?? s.own_shader(all[i])
-        if !one.wrong.is_empty() { out.push(one.wrong.clone()) }
-        g.shaders.push(one)
+        g.shaders.push(kept ?? s.own_shader(all[i]))
     }
+    for x in g.shaders { if !x.wrong.is_empty() { out.push(x.wrong.clone()) } }
     g.pack.shaders.clear()
-    for x in g.shaders { g.pack.shaders.push(x.by.surface is .Some(_)) }
+    for x in g.shaders { g.pack.shaders.push(x.of.kind is .Surface && x.module is .Some(_)) }
     out
 }

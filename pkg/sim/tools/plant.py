@@ -38,6 +38,8 @@ BYTES = "every number of a water and of a depth is in the bytes, and one that is
 GO = "people come and go by the tape: a seat is left, its walker stands still, and another sits down in it"
 SITS = "who sits where is in the snapshot: going back brings it back, and what cannot be is refused and changes nothing"
 HELD = "what is held costs one byte a tick and what happened is over in the next"
+PIECES = "a tape in the game's words is read in pieces of whatever length as it is read whole, and is refused where that is"
+HOURS = "hours of either form are read in pieces: a look that turns in every tick, and what sixteen can play fits whatever its length"
 WORDED = "what the hands did in the game's words is read back as it was after any other, and said in no other way"
 MANY_TAPE = "a tape of many goes to bytes and back, record for record, and one of one seat is what it always was"
 CHANGED = "what an input changed is read back as it was, for every part of it, and said in no other way"
@@ -68,17 +70,28 @@ PLANTS = [
      "    apply_edits(mut w, record.edits)?\n    steer_seats(mut w)?\n",
      "    steer_seats(mut w)?\n    apply_edits(mut w, record.edits)?\n",
      "an edit is applied before its tick's input", "(1.0f32 + 5.0f32 * TURN_STEP)"),
-    ("an edit is dropped when a tape is read", "tape.blood",
-     "            t.edits.push(e)\n            next += 1\n", "            if next > 0 { t.edits.push(e) }\n            next += 1\n",
-     "a tape goes to bytes and back, record for record, and has one hash", "back.edit_count() == t.edit_count()"),
+    ("every edit that is read is the first one", "tape.blood",
+     "    if kind != EDIT_PLACE_WALKER && w_bits != 0 { fail .NotCanonical }\n    t.edits.push(e)\n", "    if kind != EDIT_PLACE_WALKER && w_bits != 0 { fail .NotCanonical }\n    t.edits.push(if t.edits.is_empty() { e } else { t.edits[0] })\n",
+     "a tape goes to bytes and back, record for record, and has one hash", "same_record(t.at(tick), back.at(tick))"),
     ("the tape's file changes: turn is written before the buttons", "tape.blood",
      "            out.push_byte(i.buttons)\n            out.push_byte(i.turn.to_u8())\n", "            out.push_byte(i.turn.to_u8())\n            out.push_byte(i.buttons)\n",
      "the committed tape is what the generator makes from its seed", "assert encoded(made).view_of() == on_disk.view_of()"),
     ("a NaN let through onto the tape", "tape.blood",
      "        if !e.is_finite() { fail .NotFinite }\n        if e.seat_past", "        if e.seat_past",
      "a float on the tape that is not finite is refused, on the way in and on the way out", "assert refused_push(mut t, Input {}, [nan])"),
+    ("a record is cut in two where a piece ends", "tape.blood",
+     "(data.len - at >= most || last)", "(data.len > at)",
+     "a tape that is read in pieces, of whatever length, is the tape that is read whole, and is refused where that is", "returned error sim.BadTape"),
+    ("what the actions are called is cut in two where a piece ends", "tape.blood",
+     "(data.len - at >= 10 + WORDS_MOST || last)", "(data.len > at)", PIECES, "returned error sim.BadTape"),
+    ("a tick of the new form is taken to be no longer than one of the old", "tape.blood",
+     "(if r.acts { ACTS_MOST } else { CHANGE_MOST })", "CHANGE_MOST", PIECES, "returned error sim.BadTape"),
+    ("a long play of many is read only up to what always fits", "tape.blood",
+     "std.num.max(INPUTS_KEPT, 4 * length)", "INPUTS_KEPT", HOURS, "8388608 < 25920000"),
+    ("a few bytes ask for all the memory there is", "tape.blood",
+     "seats.to_u64() > INPUTS_KEPT || ", "", HOURS, ""),
     ("a NaN let through when a tape is read", "tape.blood",
-     "            if !e.is_finite() { fail .NotFinite }\n", "",
+     "    if !e.is_finite() { fail .NotFinite }\n    if e.seat_past", "    if e.seat_past",
      "a float on the tape that is not finite is refused, on the way in and on the way out", "assert refused(bad) == Option.Some(BadTape.NotFinite)"),
     ("a session's edits are not in the world: an edit does nothing", "step.blood",
      "        .PushBody { body, impulse } => w.physics.push(body, impulse)?,\n", "        .PushBody { body, impulse } => { let _ = w.physics.mass(body)? }\n",

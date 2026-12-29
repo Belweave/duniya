@@ -160,18 +160,37 @@ pub fn TapeFile.encode(level: str, start: u64, saved: Option<Saved>, images: [Im
 
 /// The file that `encode` wrote, or a file of version 1. Anything else is refused.
 pub fn TapeFile.parse(data: [u8]) -> TapeFile fails { BadTapeFile } {
+    let (r, at) = ReadingFile.begin(data, data.len)?
+    at += r.take(data[at..data.len])?
+    r.end()?
+}
+
+/// A tape file that is read in pieces, as `sim.Reading` is: a session of days is hundreds of megabytes.
+pub struct ReadingFile {
+    priv level: str
+    priv start: u64
+    priv saved: Option<Saved>
+    priv images: Vec<ImageAt>
+    priv tape: sim.Reading
+}
+
+/// So much of a file must be in its first piece, or all of it: the head with the most images, and the tape's own.
+pub const FIRST_PIECE: u64 = 131072
+
+/// Reads all that stands before the ticks, of a file of `length` bytes. The answer has how many bytes that took.
+pub fn ReadingFile.begin(data: [u8], length: u64) -> (ReadingFile, u64) fails { BadTapeFile } requires data.len <= length && (data.len == length || data.len >= FIRST_PIECE) {
     if data.len < 9 { fail .TooShort }
     for i in 0..7u64 { if data[i] != FILE_MAGIC[i] { fail .NotATapeFile } }
     let old = data[7] == VERSION_ONE
     if !old && data[7] != FILE_MAGIC[7] { fail .OtherVersion }
-    let length = data[8].to_u64()
-    if length == 0 || length > 32 { fail .BadLevelName }
-    if data.len < 9 + length + 8 { fail .TooShort }
+    let named = data[8].to_u64()
+    if named == 0 || named > 32 { fail .BadLevelName }
+    if data.len < 9 + named + 8 { fail .TooShort }
     // A byte that is no text becomes a mark that `good_level` refuses.
-    let level = std.text.from_utf8_lossy(data[9..9 + length])
+    let level = std.text.from_utf8_lossy(data[9..9 + named])
     if !good_level(level) { fail .BadLevelName }
-    let start = std.bytes.load_u64_le(data, 9 + length)
-    let at = 17 + length
+    let start = std.bytes.load_u64_le(data, 9 + named)
+    let at = 17 + named
     let saved: Option<Saved> = .None
     let images: Vec<ImageAt> = []
     if !old {
@@ -196,7 +215,21 @@ pub fn TapeFile.parse(data: [u8]) -> TapeFile fails { BadTapeFile } {
             at += 24
         }
     }
-    let tape = try { sim.Tape.parse(data[at..data.len])? } catch { why => fail BadTapeFile.BadTape { why: why } }
+    let (tape, used) = try { sim.Reading.begin(data[at..data.len], length - at)? } catch { why => fail BadTapeFile.BadTape { why: why } }
+    (ReadingFile { level: level, start: start, saved: saved, images: images, tape: move tape }, at + used)
+}
+
+/// Reads what the piece holds of the ticks and answers how many bytes that was; 0 of a piece that is not the last asks for a longer one.
+pub fn ReadingFile.take(mut r: ReadingFile, data: [u8]) -> u64 fails { BadTapeFile } requires data.len <= r.left() {
+    try { r.tape.take(data)? } catch { why => fail BadTapeFile.BadTape { why: why } }
+}
+
+/// How many bytes of the file are not taken yet.
+pub fn ReadingFile.left(r: ReadingFile) -> u64 { r.tape.left() }
+
+pub fn ReadingFile.end(move r: ReadingFile) -> TapeFile fails { BadTapeFile } {
+    let ReadingFile { level, start, saved, images, tape: reading } = move r
+    let tape = try { sim.Reading.end(move reading)? } catch { why => fail BadTapeFile.BadTape { why: why } }
     // Held once, here, with the tape's length known: every id, the order of the ticks, the end.
     if !good_images(images.view_of(), tape.len()) { fail .BadImages }
     if saved is .Some(s) { if s.tick > tape.len() { fail .BadSaved } }

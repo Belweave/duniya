@@ -19,7 +19,7 @@ A scene of a game becomes a take that a film studio reads, the take a project of
 - **What a person changed stays.** Beside a project lies a copy of it as the engine put it there (`NAME.duniya.json`). What is other than in the copy is somebody's, field by field. Once a clip of the
   engine's lies elsewhere in time, all of the order in time is theirs.
 - **The way back is exact for the camera, and for nothing else.** A shot's camera hangs on the shot's own clock, so a piece of it is the same wherever it comes. The rain, a lamp that flickers and whoever
-  breathes hang on the game's. In a yard where nothing of that is seen, the scene that came back is the cut picture for picture, 285 of 285, to the byte (`tools/try.py`, Apple M4).
+  breathes hang on the game's. In a yard where nothing of that is seen, the scene that came back is the cut picture for picture, 285 of 285, to the byte (`tools/try.py`, Apple M4). On a chip that other programs draw with, now and then one of them has a few dots off beside the edges of triangles; `tools/try.py` lets that through, says so with `KEPT`, and lays both pictures into `out/films-red`.
 
 ## What the files are
 

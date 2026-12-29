@@ -52,7 +52,8 @@ with its straight edges on multiples of 64. Look at both sizes: a line of 5 dots
 ## Where a session goes
 
 `~/Library/Application Support/IDENTIFIER/`: `session.tape` and `session.log` every 30 seconds and at the end, `run.txt` for the last
-run. Never beside the program: a bundle is signed, and one that is written into is broken. With no `HOME` nothing is kept, and
+run. The nine plays before are kept beside it, `session-1` the latest and `session-9` the oldest (`PLAYS_KEPT`): a play moves them on when it writes for the
+first time, so one that ends before that, or in which no tick was made, moves nothing. Never beside the program: a bundle is signed, and one that is written into is broken. With no `HOME` nothing is kept, and
 `run.txt`'s absence is the only sign. To play a player's session where the game is made:
 
 ```sh

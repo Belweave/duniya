@@ -37,6 +37,7 @@ class Half:
         try: a = json.loads(r.stdout)
         except ValueError: a = {"ok": False, "error": {"code": "no_receipt", "what": r.stdout + r.stderr}}
         if not (a.get("ok") if want == "ok" else (a.get("error") or {}).get("code") == want): self.hold(line, False, a.get("error", a))
+        self.unsure = a.get("not_checked") or []
         return a.get("result") or a.get("error") or {}
 
     def edit(self, file, change):
@@ -200,7 +201,8 @@ def piece(g):
     """Every piece of MORE.md, put in in its order as the page says, each taken by a swap and seen to do what it says."""
     page = (g.at / "MORE.md").read_text()
     code = re.findall(r"^```blood\n(.*?)^```", page, re.M | re.S)
-    if not g.hold("the page has its thirty pieces of code", len(code) == 30, len(code)): return
+    if not g.hold("the page has its thirty-one pieces of code", len(code) == 31, len(code)): return
+    lantern = code.pop(next(n for n, c in enumerate(code) if "round_shadow" in c))
     behind = lambda mark: lambda new: lambda old: old.replace(mark, mark + new, 1)
     before = lambda mark: lambda new: lambda old: old.replace(mark, new + mark, 1)
     instead = lambda line: lambda new: lambda old: re.sub(line, lambda _: new, old, count=1, flags=re.M)
@@ -255,6 +257,10 @@ def piece(g):
     then = g.do("look")
     g.hold("the player is dressed anew where they stood, and is another in the picture", first["hash"] != then["hash"] and (then.get("lit") or {}).get("player", "seen") in ("seen", "partly-hidden") and math.dist([was[k] for k in "xz"], [g.do("show player")["position"][k] for k in "xz"]) < 0.3, then.get("lit"))
 
+    # ---- a lantern that throws shadows all round: the world goes on, the picture is another, and it has its maps and is not shut in
+    was = g.do("look"); g.edit("light.blood", lamps(lantern)); g.taken("kept"); then = g.do("look")
+    drawn = was["hash"] != then["hash"] if sys.platform == "darwin" else "none of the game's lamps" in json.dumps(g.unsure).lower()    # without the deferred frame no lamp is drawn, and look has to say so
+    g.hold("the lantern burns in the same world, has its maps, and nothing shuts it in", drawn and "post" not in json.dumps([(then.get("lit") or {}).get(k) for k in ("asks", "cut_short")]), then.get("lit"))
     # ---- a lift, and one who is sent where there is no way
     put((18, "level", pieces), (19, "game", state), (20, "game", end_of("happens")), (21, "game", instead(r"^    if g\.folk\.goes\(.*\n"))); g.taken("restarted")
     did, high = [], 0.0
@@ -368,7 +374,7 @@ def held(g, code):
         def eye(): at = g.do("look")["report"]["camera"]["again"]; return at, g.do(f"look --plain --view {at}")["hash"]
         s = g.do("step 90 --walk forward"); a = g.do("look")["hash"]; again = g.do("look")["hash"]; was_seen = eye()
         g.do("rewind --to 60"); g.do("step 30"); back = eye()
-        # Not the lit picture after going back: the figure begins its step anew there.
+        # The lit picture after going back is held by `faults.py --only back`.
         ends.append((s["hash"], s["player"]["at"], a)); g.hold("the same tick has the same picture, and after going back the same camera before the same things", a == again and was_seen == back, (a, again, was_seen, back))
     g.hold("a hand on the camera is seen, and the world knows nothing of it", ends[0][:2] == ends[1][:2] and ends[0][2] != ends[1][2], ends)
     feel.write_text(was); (g.at / "game/src/game.blood").write_text(state)

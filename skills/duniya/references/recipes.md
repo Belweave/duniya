@@ -326,10 +326,113 @@ Degrees are about the model's own x, y and z: y is up and z is where its front i
 `.turned(kit.at(0.0, steer, 0.0)).by_its_own()`: about the axes that the part has in the file. `show` says where each part turns; one whose origin lies elsewhere than its hinge is told
 `.through(kit.at(..))`. It is a picture and nothing else: what one bumps into stays as it was, and no state and no tape holds it. A name that the file does not have is refused with those it has.
 
+## Things the game makes and shows
+
+Coins, bullets, cards, notes that fall, foes: what comes and goes is no piece of the level. The level names the forms there are, and after each tick the game hands over a list of what is there now:
+which form, a number of its own, and where. Here eight coins turn in the air until somebody walks through them.
+
+`level.blood`, into `kit.Level`:
+
+```blood
+        forms: [kit.pillar(kit.at(0.0, -0.02, 0.0), 0.17, 0.04, kit.Stuff { rough: 0.3, ..kit.WHITE }).turned(kit.at(90.0, 0.0, 0.0)).named("coin")]
+```
+
+`game.blood`, into `State`:
+
+```blood
+    /// The coins that were taken, by number.
+    taken: Vec<u64> = [],
+```
+
+`game.blood`, at the end of `happens`:
+
+```blood
+    for i in 0u64..8 { if !g.taken.contains(i) && coin_at(i).sub(kit.player()).length() < 1.2 { g.taken.push(i); g.say.plays(.Click, coin_at(i), 0.6) } }
+```
+
+`coins.blood`, a new file:
+
+```blood
+namespace game
+
+fn coin_at(i: u64) -> kit.V3 { kit.at(-4.2 + 0.7 * i.to_f32(), 1.1, 1.2) }
+
+fn coins(g: State) -> Vec<kit.Shown> needs { api.World } {
+    let turn = api.World.tick().to_f32() * 3.0
+    [kit.shown("coin", i, coin_at(i)).turned(kit.at(0.0, turn + 20.0 * i.to_f32(), 0.0)).tinted(kit.rgb(1.0, 0.62, 0.16)) for i in 0u64..8 if !g.taken.contains(i)]
+}
+```
+
+`door.blood`, into `table`:
+
+```blood
+    kit.shows<State>(mut t) { g => coins(g) }
+```
+
+```sh
+./duniya step 20
+./duniya list
+./duniya show shown/coin-3
+./duniya look --view from:-1.8,1.9,-2.2:at:-1.8,1.0,1.2
+```
+
+The number is how one is known from tick to tick: the picture has it on its way between two, and one whose number is new is simply there. `.sized(..)` makes it larger or flat, `.glows(0.4)` dims
+what its stuff glows, `.seen_to(40.0)` leaves it out from afar, `.jumps()` says that it was never between here and where it was, `.moves(kit.model_part(..))` turns a part of a form that is a model,
+and `kit.shown_as("crate", 1, body)` lies as a body does that `api.World.make_box` made. All of one form are one mesh and one draw, so three thousand are no matter for the picture; the list costs the
+game about a third of a millisecond for each thousand. It is a picture and no more: nobody bumps into it, and no state, tape or hash has it. A form's name that the level does not have is refused by
+`load`, and said by the `step` or `swap` after which the game first asked for it.
+
+## A map in a corner, and a screen that shows another place
+
+A picture can be made of several, and each is a line: what it looks through, and where it stands. The first here is the player's own, the second a map from above in a corner, and the third is no part of
+the picture: a camera in the alley, whose picture stands on a screen in the yard. It is drawn only while somebody sees that screen.
+
+`level.blood`, into `let all`:
+
+```blood
+        kit.box(kit.at(-0.9, 1.75, 1.6), kit.at(1.5, 0.94, 0.06), kit.IRON).named("monitor").shows(.View)
+        kit.box(kit.at(-0.9, 0.64, 1.6), kit.at(0.08, 1.28, 0.08), kit.IRON)
+```
+
+`panes.blood`, a new file:
+
+```blood
+namespace game
+
+fn panes(_g: State) -> Vec<kit.Pane> { [
+    kit.pane("me").of(0)
+    kit.pane("map").part(0.74, 0.04, 0.23, 0.36).through(kit.eye(kit.at(0.0, 30.0, 0.0), kit.at(0.0, 0.0, 0.0)).flat(16.0)).without([.Fog, .Weather, .Glare, .Mirrors])
+    kit.pane("alley").on("monitor").through(kit.eye(kit.at(-1.6, 3.4, 7.2), kit.at(0.4, 0.6, 13.0)).wide(60.0))
+] }
+```
+
+`door.blood`, into `table`:
+
+```blood
+    kit.panes<State>(mut t) { g => panes(g) }
+```
+
+```sh
+./duniya step 20
+./duniya look
+./duniya look --view from:-1.5,1.9,-1.4:at:-0.9,1.7,1.6
+./duniya look --pane map
+./duniya look --pane alley
+```
+
+Two at one screen are two such lines: `kit.pane("left").part(0.0, 0.0, 0.497, 1.0).of(0)` and `kit.pane("right").part(0.503, 0.0, 0.497, 1.0).of(1)`, each behind the walker of its seat, or
+`.sees(kit.View { about: .Some(g.cart), through: true, .. })` behind anything else (`through`, or the camera stands on the body it is about). `kit.cell(i, beside, under, gap)` is a field of a grid.
+The list is new after each tick, so a part that is a number of the game's slides, and one that is not in it is gone. A mark is laid in one of them by `.seen_in("left")`: it stays off that player's
+figure, and its arrow stands at that part's rim. Who has a seat hears; of two who hear one sound the nearer does. Each part costs what its dots cost, and what it is `without` it does not pay for;
+shadow maps, figures and shapes are made once for all. A map that is `.without([.Light, .Smooth, ..])` and the rest of the list is a drawing in plain colours, in one pass, and in a corner costs next to nothing.
+`kit.pane_under(panes(g), p.x, p.y)` says which one a pointer is in. A mirror to drive by is `.on("mirror").mirrors()` through `kit.in_mirror(eye, middle, out)`. None of it is in the state or on a
+tape: `film --pane map` films one of them from a tape that knows nothing of it.
+
 ## When it is too much
 
-`look` says `TOO MUCH`, with what to do: more than six cones that want shadows in one view, too many triangles, too much rain. A level holds 800 pieces, 64
-lamps, 24 effects and 32 pictures (a pattern counts two, a sign or a window one); more is refused by name. `quality` in `LIGHT` goes from 3 to 0 for a slower machine.
+`look` says `TOO MUCH`, with what to do: more than six cones that want shadows in one view, too many triangles, too much rain. A level holds 800 pieces (what the game
+shows by `kit.shows` is none of them and has no limit), 64 lamps, 24 effects and 32 pictures (a pattern counts two, a sign or a window one); more is refused by name. `fine: lighter(1)` in `LIGHT`, up to 3, is
+for a slower machine, and `ms` in `kit.Fine` has the dots follow the time.
 
 `film` says what a frame takes: `./duniya film out/look.mp4 --ticks 120` and read `cost`. A frame at 60 a second has 13.5 ms; the corner takes 9.7 on an
 Apple M3. Other work on the machine makes it more.

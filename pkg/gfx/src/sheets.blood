@@ -1,0 +1,361 @@
+/// The pictures that a frame draws on, by the part of the frame that wants them. `plans` says of each part which pictures it has: they are made by it and they are
+/// weighed by it. A part's are made when a frame first needs them and given back when none has for `KEPT_FOR` frames. In the place of what is not there the shaders are
+/// given a single dot, which they never look at.
+namespace gfx
+
+/// How many frames in a row have to do without a part before its pictures are given back: what comes and goes with a turn of the head is not made anew each time.
+pub const KEPT_FOR: u32 = 240
+
+/// What has pictures of its own.
+@derive(Copy, Eq, Show)
+pub enum Leaf {
+    /// The four kept pictures of what is seen, each for itself, and how far off it is.
+    Base, Normal, Kind, Motion, Depth
+    /// Light before the upscale; a copy of it from before what is clear was laid over it, which the next frame's mirrors look into too; and one of the depth.
+    Light, LightCopy, DepthCopy
+    /// Where the history is not to be trusted.
+    Loose
+    Fog
+    /// What a ray for each dot found, and how far; and what holding that still goes by.
+    Rays, Settled
+    Corners
+    /// Behind the flat mirrors.
+    Behind
+    /// What goes by the frames before: what MetalFX writes, or our own two pictures by turns.
+    Time
+    /// What the lens knows of each small square; the soft half and what it is joined to; and what is drawn out.
+    Lens, Soft, Streaks
+    Glare
+    /// The shadow maps that the lamps of a place share, made when one asks for a shadow. They are no larger for a larger picture.
+    Maps
+    /// What is shown where there is no window.
+    Shown
+    /// What a short frame is drawn with: how far off things are, for as long as the pass lasts, and the finer dots that are laid together at its end.
+    Flat
+}
+const LEAVES: [Leaf; 22] = [.Base, .Normal, .Kind, .Motion, .Depth, .Light, .LightCopy, .DepthCopy, .Loose, .Fog, .Rays, .Settled, .Corners, .Behind, .Time, .Lens, .Soft, .Streaks, .Glare, .Maps, .Shown, .Flat]
+fn Leaf.at(p: Leaf) -> u64 { for i in 0..LEAVES.len() { if LEAVES[i] == p { return i } }; 0 }
+
+fn Needs.has(n: Needs, p: Leaf) -> bool {
+    if n.none { return p is .Shown && !n.window || p is .Maps && n.lends }
+    match p {
+        .Base | .Kind => !n.short,
+        .Normal => !n.short || n.looks_round,
+        .Motion => !n.short && n.moves(),
+        .Depth => !n.short || n.kept_depth(),
+        .Light => !n.short || n.two_steps,
+        .LightCopy => n.rays || n.clear,
+        .DepthCopy => n.clear || n.motes,
+        .Loose => n.over_time || n.clear || n.motes,
+        .Fog => n.fog, .Rays => n.rays, .Settled => n.settle, .Corners => n.corners, .Behind => n.mirrors, .Time => n.over_time, .Glare => n.glare, .Maps => (n.casts || n.lends) && !n.beside,
+        .Lens => n.soft || n.streaks, .Soft => n.soft, .Streaks => n.streaks,
+        .Shown => !n.window && !n.beside,
+        .Flat => n.short && (!n.kept_depth() || n.samples > 1),
+    }
+}
+
+/// One picture: its size, what a dot is, and what is done with it.
+struct Plan { label: str, w: u32, h: u32, deep: u32 = 0, layers: u32 = 0, levels: u32 = 1, format: bgpu_types.TextureFormat, usage: u32, samples: u32 = 1 }
+
+/// The bytes of one dot. Only what is in `plans`.
+fn dot_bytes(f: bgpu_types.TextureFormat) -> u64 { match f { .Rgba16Float => 8, .R8Unorm => 1, .Depth16Unorm => 2, _ => 4 } }
+fn Plan.bytes(p: Plan) -> u64 { if p.usage & bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT != 0 { return 0 }
+    let dots: u64 = 0
+    for l in 0..p.levels { dots += (p.w >> l).to_u64() * (p.h >> l).to_u64() }
+    dots * std.num.max(p.deep, 1).to_u64() * std.num.max(p.layers, 1).to_u64() * p.samples.to_u64() * dot_bytes(p.format)
+}
+
+/// The pictures of a part.
+fn plans(p: Leaf, s: Sizes, cells: [u32; 3], n: Needs) -> Vec<Plan> {
+    let (seen, read, out): (u32, u32, u32) = (bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING, bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST, bgpu_types.TextureUsages.COPY_SRC)
+    let (i, o) = (s.inner, s.output)
+    let (hw, hh) = (std.num.max(i.width / 2, 1), std.num.max(i.height / 2, 1))
+    match p {
+        .Base => [Plan { label: "base", w: i.width, h: i.height, format: BASE, usage: seen }], .Normal => [Plan { label: "normal", w: i.width, h: i.height, format: NORMAL, usage: seen }], .Kind => [Plan { label: "kind", w: i.width, h: i.height, format: KIND, usage: seen }], .Motion => [Plan { label: "motion", w: i.width, h: i.height, format: MOVED, usage: seen | out }]
+        .Depth => [Plan { label: "depth", w: i.width, h: i.height, format: DEPTH, usage: seen | out }], .Light => [Plan { label: "light", w: i.width, h: i.height, format: LIGHT, usage: seen | out }], .LightCopy => [Plan { label: "light, copied", w: i.width, h: i.height, format: LIGHT, usage: read }]
+        .DepthCopy => [Plan { label: "depth, copied", w: i.width, h: i.height, format: DEPTH, usage: read | out | bgpu_types.TextureUsages.RENDER_ATTACHMENT }], .Loose => [Plan { label: "loose", w: i.width, h: i.height, format: LOOSE, usage: seen }]
+        .Fog => [Plan { label: "fog", w: cells[0], h: cells[1], deep: cells[2], format: LIGHT, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.STORAGE_BINDING } for _ in 0..3u32]
+        .Rays => [Plan { label: l.clone(), w: hw, h: hh, format: LIGHT, usage: u } for (l, u) in [("mirror", seen | out), ("rays", seen | out)]]
+        .Settled => [Plan { label: l.clone(), w: hw, h: hh, format: LIGHT, usage: u } for (l, u) in [("traced", seen), ("mirror, before", read), ("rays, before", read)]]
+        .Behind => [Plan { label: "planar", w: n.behind.width, h: n.behind.height, layers: n.behinds, levels: MIRROR_LEVELS, format: LIGHT, usage: seen }, Plan { label: "planar, depth", w: n.behind.width, h: n.behind.height, format: DEPTH, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT }]
+        .Corners => [Plan { label: l.clone(), w: hw, h: hh, format: OPEN, usage: seen } for l in ["occlusion, ragged", "occlusion"]]
+        // What MetalFX writes must also be something a shader may write.
+        .Time => if n.scaled { [Plan { label: "light, enlarged", w: o.width, h: o.height, format: LIGHT, usage: seen | bgpu_types.TextureUsages.STORAGE_BINDING }] } else { [Plan { label: "light, over time", w: o.width, h: o.height, format: LIGHT, usage: seen } for _ in 0..2u32] }
+        .Lens => [Plan { label: "lens, squares", w: (i.width + LENS_TILE - 1) / LENS_TILE, h: (i.height + LENS_TILE - 1) / LENS_TILE, format: LIGHT, usage: seen } for _ in 0..2u32]
+        .Soft => [Plan { label: "soft", w: w, h: h, format: LIGHT, usage: seen } for (w, h) in [(std.num.max(o.width / 2, 1), std.num.max(o.height / 2, 1)), (std.num.max(o.width / 2, 1), std.num.max(o.height / 2, 1)), (o.width, o.height)]]
+        .Streaks => [Plan { label: "drawn out", w: o.width, h: o.height, format: LIGHT, usage: seen }]
+        .Glare => [{ let b = bloom_size(o, l); Plan { label: "bloom", w: b.width, h: b.height, format: LIGHT, usage: seen } } for l in 0..BLOOM_LEVELS]
+        .Maps => [Plan { label: "shadow maps", w: s.shadow_dots, h: s.shadow_dots, layers: s.shadows, format: map_format(), usage: seen }]
+        .Shown => [Plan { label: "shown", w: o.width, h: o.height, format: SHOWN, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | out }]
+        // They never leave a chip that draws in tiles: no memory is behind them there.
+        .Flat => {
+            let (passing, all): (u32, Vec<Plan>) = (bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT, [])
+            if !n.kept_depth() || n.samples > 1 { all.push(Plan { label: "depth, passing", w: i.width, h: i.height, format: DEPTH, usage: passing, samples: n.samples }) }
+            if n.samples > 1 { all.push(Plan { label: "finer dots", w: i.width, h: i.height, format: if n.two_steps { LIGHT } else { n.to }, usage: passing, samples: n.samples }) }
+            all
+        },
+    }
+}
+
+/// A part's pictures as they are on the chip.
+struct Made { pictures: Vec<bgpu.Texture> = [], views: Vec<bgpu.TextureView> = [], plans: Vec<Plan> = [], idle: u32 = 0 }
+
+/// One dot of each kind, for a place in a group that has nothing to show; and a group, for a pass that is not there.
+@derive(Copy) struct Blanks { flat: bgpu.TextureView, deep: bgpu.TextureView, depth: bgpu.TextureView, maps: bgpu.TextureView, group: bgpu.BindGroup }
+fn Blanks.new(d: bgpu.Device, group: bgpu.BindGroup) -> Blanks needs { bgpu.Gpu, std.Log } {
+    let one = bgpu_types.Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+    let bind = bgpu_types.TextureUsages.TEXTURE_BINDING
+    Blanks {
+        flat: d.create_view(d.create_texture(label: "nothing", size: one, format: LIGHT, usage: bind)), deep: d.create_view(d.create_texture(label: "nothing", size: one, dimension: .D3, format: LIGHT, usage: bind))
+        depth: d.create_view(d.create_texture(label: "nothing", size: one, format: DEPTH, usage: bind | bgpu_types.TextureUsages.RENDER_ATTACHMENT))
+        maps: d.create_view(d.create_texture(label: "nothing", size: one, format: map_format(), usage: bind | bgpu_types.TextureUsages.RENDER_ATTACHMENT), dimension: .Some(.D2Array)), group
+    }
+}
+
+/// What the frame draws on now, and what names it.
+struct Sheets {
+    sizes: Sizes
+    /// What all that is drawn on these is drawn with: the layer's own, or for a view beside the first the same with globals and pools of its own (views.blood).
+    works: Works
+    /// Which of `PASSES` are timed, as bits. Of a frame with several views only the whole is.
+    marked: u32 = EVERY_PASS
+    cells: [u32; 3]
+    /// What the frame before needed.
+    needs: Option<Needs> = .None
+    clusters: bgpu.Buffer
+    clusters_group: bgpu.BindGroup
+    /// By `Leaf.at`; none for a part that is not there.
+    parts: Vec<Made>
+    scaler: Option<Scaler> = .None
+    /// Every dot that was reckoned is shown as a block (`Enlarge.Blocks`).
+    blocks: bool = false
+    /// Why the picture comes to its size as it does.
+    enlarged_by: str = ""
+    groups: Groups
+    /// What the lens and the flat mirrors draw on is made when a frame first asks for them, and anew when what they look at is.
+    optics: Option<OpticsSheets> = .None
+    optics_made: Vec<bgpu.AnyResource> = []
+    optics_idle: u32 = 0
+    planar: Option<PlanarSheets> = .None
+    planar_idle: u32 = 0
+    /// The far light's maps, or a single dot while there are none: nothing asks for that.
+    star: Option<StarSheets> = .None
+    star_view: bgpu.TextureView
+    /// For a view beside the first: the maps of the lamps, which the frame's own sheets have for all of them, and which making of them that is (`Going.maps_made`). A single dot where
+    /// there are none.
+    lent: bgpu.TextureView
+    lent_of: u64 = 0
+    film: Option<FilmSheets> = .None
+}
+
+/// What each pass looks at. Made anew whenever a picture comes or goes: a group is cheap and holds nothing.
+@derive(Copy)
+struct Groups {
+    lit: bgpu.BindGroup
+    kept: bgpu.BindGroup
+    /// What the last look of a game's own may ask besides the picture.
+    last: bgpu.BindGroup
+    mirror: bgpu.BindGroup
+    settle: bgpu.BindGroup
+    over: bgpu.BindGroup
+    occlude: bgpu.BindGroup
+    soften: bgpu.BindGroup
+    fill: [bgpu.BindGroup; 2]
+    sum: [bgpu.BindGroup; 2]
+    /// By turns, as our own upscale has two pictures: what it looks at; what the last pass does; what the glare is made from first. Without it both are the same.
+    upscale: [bgpu.BindGroup; 2]
+    shown: [bgpu.BindGroup; 2]
+    glare_first: [bgpu.BindGroup; 2]
+    glare_down: [bgpu.BindGroup; 5]
+    glare_up: [bgpu.BindGroup; 5]
+}
+fn Groups.all(g: Groups) -> Vec<bgpu.BindGroup> {
+    let out = [g.kept, g.last, g.mirror, g.settle, g.over, g.occlude, g.soften, g.fill[0], g.fill[1], g.sum[0], g.sum[1], g.upscale[0], g.upscale[1], g.shown[0], g.shown[1], g.glare_first[0], g.glare_first[1]]
+    for i in 0..5u64 { out.push(g.glare_down[i]); out.push(g.glare_up[i]) }
+    out
+}
+
+fn Sheets.has(t: Sheets, p: Leaf) -> bool { !t.parts[p.at()].views.is_empty() }
+/// A part's picture, or the single dot.
+fn Sheets.view_of(t: Sheets, p: Leaf, i: u64, b: Blanks) -> bgpu.TextureView {
+    let m: view Made = t.parts[p.at()]
+    if i < m.views.len() { m.views[i] } else if p is .Depth | .DepthCopy { b.depth } else if p is .Fog { b.deep } else if p is .Maps { t.lent } else { b.flat }
+}
+fn Sheets.picture(t: Sheets, p: Leaf, i: u64) -> Option<bgpu.Texture> { let m: view Made = t.parts[p.at()]; if i < m.pictures.len() { .Some(m.pictures[i]) } else { .None } }
+/// By turns, what is shown before the lens, the glare and the grade.
+fn Sheets.shown_from(t: Sheets, b: Blanks) -> [bgpu.TextureView; 2] {
+    if t.scaler is .Some(_) { let v = t.view_of(.Time, 0, b); return [v, v] }
+    if t.has(.Time) { return [t.view_of(.Time, 0, b), t.view_of(.Time, 1, b)] }
+    let v = t.view_of(.Light, 0, b)
+    [v, v]
+}
+
+fn Plan.texture(p: Plan, d: bgpu.Device) -> bgpu.Texture needs { bgpu.Gpu, std.Log } {
+    d.create_texture(label: p.label.clone(), size: .{ width: p.w, height: p.h, depth_or_array_layers: std.num.max(std.num.max(p.deep, p.layers), 1) }, mip_level_count: p.levels, dimension: if p.deep > 0 { .D3 } else { .D2 }, sample_count: p.samples, format: p.format, usage: p.usage)
+}
+
+/// The clusters and nothing else: the pictures come with the first frame.
+fn Sheets.new(d: bgpu.Device, w: Works, o: Goods, s: Sizes) -> Sheets needs { bgpu.Gpu, std.Log } {
+    let grid = s.grid()
+    let clusters = d.create_buffer(label: "clusters", size: (grid[0] * grid[1] * grid[2]).to_u64() * 16, usage: bgpu_types.BufferUsages.STORAGE)
+    let empty: Vec<Made> = [Made {} for _ in LEAVES]
+    let lit = lit_from(d, w, o, w.globals, clusters, w.blanks.flat, o.skies_view, w.blanks.maps, w.blanks.deep, w.blanks.maps)
+    // None of these is looked at before `Studio.want` has made them.
+    let none = w.blanks.group
+    let groups = Groups { lit, kept: none, last: none, mirror: none, settle: none, over: none, occlude: none, soften: none, fill: [none; 2], sum: [none; 2], upscale: [none; 2], shown: [none; 2], glare_first: [none; 2], glare_down: [none; 5], glare_up: [none; 5] }
+    Sheets { sizes: s, works: w, cells: s.fog, clusters, clusters_group: clusters_from(d, w, w.globals, clusters), parts: empty, groups, star_view: w.blanks.maps, lent: w.blanks.maps }
+}
+
+/// Every group from the pictures that are there.
+fn Sheets.grouped(t: Sheets, d: bgpu.Device, w: Works, o: Goods) -> Groups needs { bgpu.Gpu, std.Log } {
+    let b = w.blanks
+    let (depth, normal, light, light_copy) = (t.view_of(.Depth, 0, b), t.view_of(.Normal, 0, b), t.view_of(.Light, 0, b), t.view_of(.LightCopy, 0, b))
+    let planar = if t.has(.Behind) { t.view_of(.Behind, 0, b) } else { o.skies_view }
+    let from = t.shown_from(b)
+    let glares = [t.view_of(.Glare, i, b) for i in 0..BLOOM_LEVELS]
+    let (down, up): ([bgpu.BindGroup; 5], [bgpu.BindGroup; 5]) = ([bloom_from(d, w, b.flat); 5], [bloom_from(d, w, b.flat); 5])
+    for i in 0..BLOOM_LEVELS { down[i] = bloom_from(d, w, if i == 0 { from[0] } else { glares[i - 1] }); if i + 1 < BLOOM_LEVELS { up[i] = bloom_from(d, w, glares[i + 1]) } }
+    let four = [light, depth, t.view_of(.Motion, 0, b), t.view_of(.Loose, 0, b)]
+    Groups {
+        lit: lit_from(d, w, o, w.globals, t.clusters, t.view_of(.Rays, 0, b), planar, t.star_view, t.view_of(.Fog, 2, b), t.view_of(.Maps, 0, b))
+        kept: d.create_bind_group(label: "gbuffer", layout: w.kept_layout, entries: [
+            .{ binding: 0, resource: .TextureView(t.view_of(.Base, 0, b)) }, .{ binding: 1, resource: .TextureView(normal) }, .{ binding: 2, resource: .TextureView(t.view_of(.Kind, 0, b)) }, .{ binding: 3, resource: .TextureView(depth) },
+            .{ binding: 4, resource: .TextureView(t.view_of(.Corners, 1, b)) },
+        ])
+        last: d.create_bind_group(label: "last look", layout: w.last_layout, entries: [.{ binding: 0, resource: .TextureView(depth) }, .{ binding: 1, resource: .TextureView(normal) }])
+        occlude: d.create_bind_group(label: "occlusion", layout: w.occlude_layout, entries: [.{ binding: 0, resource: .TextureView(depth) }, .{ binding: 1, resource: .TextureView(normal) }])
+        soften: d.create_bind_group(label: "soften", layout: w.soften_layout, entries: [.{ binding: 0, resource: .TextureView(t.view_of(.Corners, 0, b)) }])
+        mirror: d.create_bind_group(label: "mirror", layout: w.mirror_layout, entries: [
+            .{ binding: 0, resource: .TextureView(depth) }, .{ binding: 1, resource: .TextureView(normal) }, .{ binding: 2, resource: .TextureView(t.view_of(.Kind, 0, b)) },
+            .{ binding: 3, resource: .TextureView(light_copy) }, .{ binding: 4, resource: .Sampler(w.smooth) },
+        ])
+        settle: d.create_bind_group(label: "settle", layout: w.settle_layout, entries: [
+            .{ binding: 0, resource: .TextureView(depth) }, .{ binding: 1, resource: .TextureView(normal) }, .{ binding: 2, resource: .TextureView(t.view_of(.Settled, 0, b)) }, .{ binding: 3, resource: .TextureView(t.view_of(.Rays, 1, b)) },
+            .{ binding: 4, resource: .TextureView(t.view_of(.Settled, 1, b)) }, .{ binding: 5, resource: .TextureView(t.view_of(.Settled, 2, b)) }, .{ binding: 6, resource: .Sampler(w.smooth) },
+        ])
+        over: d.create_bind_group(label: "behind", layout: w.over_layout, entries: [.{ binding: 0, resource: .TextureView(light_copy) }, .{ binding: 1, resource: .TextureView(t.view_of(.DepthCopy, 0, b)) }])
+        fill: if t.has(.Fog) { t.fills(d, w) } else { [b.group; 2] }
+        sum: if t.has(.Fog) { t.sums(d, w) } else { [b.group; 2] }
+        upscale: if t.has(.Time) && t.scaler is .None { [upscale_from(d, w, four, from[1]), upscale_from(d, w, four, from[0])] } else { [b.group; 2] }
+        shown: [shown_of(d, w, t.blocks, from[0], glares[0]), shown_of(d, w, t.blocks, from[1], glares[0])]
+        glare_first: [bloom_from(d, w, from[0]), bloom_from(d, w, from[1])]
+        glare_down: down, glare_up: up
+    }
+}
+/// Two grids by turns, one the frame before's and one that is written; and from the one that was written the sum, in the third.
+fn Sheets.fills(t: Sheets, d: bgpu.Device, w: Works) -> [bgpu.BindGroup; 2] needs { bgpu.Gpu, std.Log } {
+    let g = [t.view_of(.Fog, i, w.blanks) for i in 0u64..3]
+    let of = [d.create_bind_group(label: "fog fill", layout: w.fill_layout, entries: [.{ binding: 0, resource: .TextureView(g[i]) }, .{ binding: 1, resource: .TextureView(g[1 - i]) }, .{ binding: 2, resource: w.boxes.as_entire_binding() }]) for i in 0u64..2]
+    [of[0], of[1]]
+}
+fn Sheets.sums(t: Sheets, d: bgpu.Device, w: Works) -> [bgpu.BindGroup; 2] needs { bgpu.Gpu, std.Log } {
+    let g = [t.view_of(.Fog, i, w.blanks) for i in 0u64..3]
+    let of = [d.create_bind_group(label: "fog sum", layout: w.sum_layout, entries: [.{ binding: 0, resource: .TextureView(g[1 - i]) }, .{ binding: 1, resource: .TextureView(g[2]) }]) for i in 0u64..2]
+    [of[0], of[1]]
+}
+
+fn Sheets.give_back(mut t: Sheets, d: bgpu.Device, i: u64) needs { bgpu.Gpu, std.Log, Fx } {
+    let m = std.mem.replace(mut t.parts[i], Made {})
+    if LEAVES[i] is .Time { if t.scaler is .Some(s) { s.close() }; t.scaler = .None }
+    for v in m.views { d.drop(bgpu.AnyResource.TextureView(v)) }
+    for x in m.pictures { d.drop(bgpu.AnyResource.Texture(x)) }
+}
+
+/// Makes the pictures that a frame needs and are not there, and gives back those that nobody has needed for a while; with `at_once`, those that this frame does not need. Answers which came
+/// anew, by their bits: what went by the frame before has nothing to go by in those.
+fn Studio.want(s: Studio, mut g: Going, n: Needs, cells: [u32; 3], at_once: bool) -> u32 needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    let o = g.stock()?
+    let (came, goes): (u32, Vec<u64>) = (0, [])
+    let .Some(t) = std.mem.replace(mut g.sheets, .None) else { fail GpuError { why: "there is no picture to draw on: the last change of size failed" } }
+    // The same as in the frame before, as nearly always: nothing is looked at twice.
+    let same = t.needs == .Some(n) && t.cells == cells
+    t.needs = .Some(n)
+    for i in 0..LEAVES.len() {
+        let there = !t.parts[i].views.is_empty()
+        if n.has(LEAVES[i]) {
+            t.parts[i].idle = 0
+            if same && there { continue }
+            let p = plans(LEAVES[i], t.sizes, cells, n)
+            // The air may be cut into other cells, a flat mirror or the lens into other parts.
+            if there && t.parts[i].plans.len() == p.len() && !apart_in_size(t.parts[i].plans, p) { continue }
+            if !p.is_empty() || there { goes.push(i) }
+        } else if there {
+            t.parts[i].idle += 1
+            if at_once || t.parts[i].idle > KEPT_FOR { goes.push(i) }
+        }
+    }
+    if n.mirrors { t.planar_idle = 0 } else { t.planar_idle += 1 }
+    if n.soft || n.streaks { t.optics_idle = 0 } else { t.optics_idle += 1 }
+    let planar_goes = t.planar is .Some(_) && !n.mirrors && (at_once || t.planar_idle > KEPT_FOR)
+    let optics_goes = !t.optics_made.is_empty() && !n.soft && !n.streaks && (at_once || t.optics_idle > KEPT_FOR)
+    if goes.is_empty() && !planar_goes && !optics_goes && t.blocks == n.blocks { g.sheets = .Some(move t); return 0 }
+    t.blocks = n.blocks
+    if goes.contains(Leaf.Maps.at()) { g.maps_made += 1 }
+    // What is on its way still draws on the old ones, and bgpu does not know of what MetalFX holds.
+    let _ = try { s.device.poll()? }
+    for i in goes {
+        t.give_back(s.device, i)
+        if !n.has(LEAVES[i]) { continue }
+        came = came | 1u32 << i.to_u32()
+        let p = plans(LEAVES[i], t.sizes, cells, n)
+        for x in p { let made = x.texture(s.device); t.parts[i].pictures.push(made); t.parts[i].views.push(if x.layers > 0 { s.device.create_view(made, dimension: .Some(.D2Array)) } else { s.device.create_view(made) }) }
+        // Each is drawn by itself.
+        if LEAVES[i] is .Maps { for l in 0..p[0].layers { t.parts[i].views.push(s.device.create_view(t.parts[i].pictures[0], dimension: .Some(.D2), base_array_layer: l, array_layer_count: .Some(1))) } }
+        t.parts[i].plans = p
+    }
+    t.cells = cells
+    if came & 1u32 << Leaf.Time.at().to_u32() != 0 && n.scaled { s.scaled(mut t) }
+    // These look at what may have gone.
+    s.let_optics_go(mut t)
+    s.let_planar_go(mut t)
+    s.regroup(mut t, o)
+    g.sheets = .Some(move t)
+    wrong(s.device, "making the pictures of a frame")?
+    came
+}
+/// More layers than are wanted is no fault: a second mirror comes into view and goes again.
+fn apart_in_size(a: [Plan], b: [Plan]) -> bool {
+    for i in 0..a.len() { if a[i].w != b[i].w || a[i].h != b[i].h || a[i].deep != b[i].deep || a[i].layers < b[i].layers || a[i].samples != b[i].samples || a[i].format != b[i].format { return true } }
+    false
+}
+fn Studio.regroup(s: Studio, mut t: Sheets, o: Goods) needs { bgpu.Gpu, std.Log } {
+    let new = t.grouped(s.device, t.works, o)
+    // The first ones all name one group.
+    let old = t.groups.all()
+    old.push(t.groups.lit)
+    let gone: Vec<bgpu.BindGroup> = [s.works.blanks.group]
+    for x in old { if !gone.contains(x) { gone.push(x); s.device.drop(bgpu.AnyResource.BindGroup(x)) } }
+    t.groups = new
+}
+/// A view beside the first looks at the lamps' maps that the frame has for all of them.
+fn Studio.lend(s: Studio, mut b: Beside, maps: bgpu.TextureView, of: u64) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let (.Some(o), .Some(t)) = (b.goods, std.mem.replace(mut b.sheets, .None)) else { return }
+    if t.lent_of != of {
+        let _ = try { s.device.poll()? }
+        t.lent = maps
+        t.lent_of = of
+        // Its mirrors look at them too.
+        s.let_planar_go(mut t)
+        s.regroup(mut t, o)
+    }
+    b.sheets = .Some(move t)
+}
+fn Studio.let_optics_go(s: Studio, mut t: Sheets) needs { bgpu.Gpu, std.Log } {
+    for x in std.mem.take(mut t.optics_made) { s.device.drop(x) }
+    t.optics = .None
+    t.optics_idle = 0
+}
+fn Studio.let_planar_go(s: Studio, mut t: Sheets) needs { bgpu.Gpu, std.Log } {
+    let old = std.mem.replace(mut t.planar, .None)
+    if old is .Some(p) { for x in p.made { s.device.drop(x) } }
+    t.planar_idle = 0
+}
+
+/// Puts MetalFX between the light and the picture it writes. It was found to work when the layer was made (`Going.scales`).
+fn Studio.scaled(s: Studio, mut t: Sheets) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } {
+    let (.Some(colour), .Some(depth), .Some(motion), .Some(loose), .Some(output)) = (t.picture(.Light, 0), t.picture(.Depth, 0), t.picture(.Motion, 0), t.picture(.Loose, 0), t.picture(.Time, 0)) else { return }
+    match try { Scaler.new(s.device, s.metal, t.sizes.inner, t.sizes.output, Upscaled { colour, depth, motion, loose, output })? } {
+        .Ok(made) => { t.scaler = .Some(made); t.enlarged_by = "metalfx" },
+        .Err(e) => { t.enlarged_by = "own: ${e.why}" },
+    }
+}

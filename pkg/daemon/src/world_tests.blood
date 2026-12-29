@@ -454,6 +454,18 @@ test "probe and measure take their ticks back, and measure keeps one line with t
     }
 }
 
+/// The sessions of a daemon that ends, as the bytes of their files.
+fn ended(cell: std.sync.Shared<std.sync.Mutex<daemon.State>>) -> Vec<(str, Vec<u8>)> {
+    std.sync.Shared.with_mutex(cell) { mut st => [(n.clone(), st.tape_of(n)) for n in st.awake()] }
+}
+/// Puts one there as the next daemon finds it.
+fn put_kept(name: str, bytes: Vec<u8>) -> daemon.KeptSession needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/project/.duniya/sessions/$name.tape"
+    std.sys.Fs.make_dir_all("/project/.duniya/sessions")?
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+    daemon.KeptSession { name: name.clone(), path, bytes: bytes.len() }
+}
+
 /// The plan of a project that has a game.
 fn gameful() -> daemon.GamePlan {
     let plan = daemon.GamePlan.none("")
@@ -464,7 +476,7 @@ fn gameful() -> daemon.GamePlan {
 test "a world whose game was left out stays without it: in step, after rewind, on its tape, in the next daemon; and swap says how to have it back" {
     let first = std.sync.Shared.new_mutex(state().with_game(gameful()))
     defer std.sync.Shared.release_mutex(move first)
-    let kept: Vec<daemon.KeptSession> = []
+    let kept: Vec<(str, Vec<u8>)> = []
     let left = "left out: only physics, your edits and your input act here"
     let h = ""
     provide { daemon.Engine.Live(first.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
@@ -486,12 +498,13 @@ test "a world whose game was left out stays without it: in step, after rewind, o
         assert send(line("", "tape-save", ["tapes/bare.tape"]), first).ok
         let ran = result(send(line("", "tape-run", ["tapes/bare.tape", "--replace"]), first))?
         assert text_at(ran, "game") == left
-        kept = std.sync.Shared.with_mutex(first) { mut st => st.keep() }
+        kept = ended(first)
     }
     let second = std.sync.Shared.new_mutex(state().with_game(gameful()))
     defer std.sync.Shared.release_mutex(move second)
-    let _ = std.sync.Shared.with_mutex(second) { mut st => st.take_in(daemon.KeptSession { name: kept[0].name.clone(), bytes: kept[0].bytes.clone() }) }
     provide { daemon.Engine.Live(second.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let k = put_kept(kept[0].0, kept[0].1)?
+        assert std.sync.Shared.with_mutex(second) { mut st => st.take_in(k) }
         let woke = send(line("", "step", ["1"]), second)
         assert woke.ok && woke.json.contains(", with the game left out as before") && woke.json.contains(left)
     }
@@ -502,7 +515,7 @@ test "a session kept by one daemon is made again by replay on its first use, and
     defer std.sync.Shared.release_mutex(move first)
     let h = ""
     let ball = ""
-    let kept: Vec<daemon.KeptSession> = []
+    let kept: Vec<(str, Vec<u8>)> = []
     provide { daemon.Engine.Live(first.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
         assert send(line("", "session-new", ["a"]), first).ok
         assert send(line("", "session-new", ["idle"]), first).ok
@@ -513,18 +526,16 @@ test "a session kept by one daemon is made again by replay on its first use, and
         assert ball.contains("\"last_step\":{\"from_tick\":0,\"to_tick\":75,\"game_did\":[]}")
         // What the last step did is a report and no state: the next daemon has made no step yet.
         ball = ball.replace("{\"from_tick\":0,\"to_tick\":75,\"game_did\":[]}", "null")
-        kept = std.sync.Shared.with_mutex(first) { mut st => st.keep() }
+        kept = ended(first)
     }
     // Only a session that holds a world is kept.
-    assert kept.len() == 1 && kept[0].name == "a"
+    assert kept.len() == 1 && kept[0].0 == "a"
     let second = std.sync.Shared.new_mutex(state())
     defer std.sync.Shared.release_mutex(move second)
-    let junk = daemon.KeptSession { name: "junk", bytes: std.bytes.of_str("this is no tape") }
-    let odd = daemon.KeptSession { name: "../odd", bytes: kept[0].bytes.clone() }
-    let again = daemon.KeptSession { name: "a", bytes: kept[0].bytes.clone() }
-    let taken = std.sync.Shared.with_mutex(second) { mut st => (st.take_in(move again), st.take_in(move junk), st.take_in(move odd)) }
-    assert taken == (true, true, false)
     provide { daemon.Engine.Live(second.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let (again, junk) = (put_kept("a", kept[0].1)?, put_kept("junk", std.bytes.of_str("this is no tape"))?)
+        let odd = daemon.KeptSession { name: "../odd", path: again.path.clone(), bytes: again.bytes }
+        assert std.sync.Shared.with_mutex(second) { mut st => (st.take_in(again), st.take_in(junk), st.take_in(odd)) } == (true, true, false)
         // It is listed at once, asleep; status does not wake it.
         let status = send(line("", "status", []), second)
         assert status.json.contains("\"name\":\"a\",\"calls\":0,\"idle_s\":0,\"level\":\"\",\"tick\":0,\"asleep\":true")
@@ -549,25 +560,56 @@ test "a session kept by one daemon is made again by replay on its first use, and
 test "the tape of a session that cannot be made again is handed on once, and is set aside under a name of its own" {
     let cell = std.sync.Shared.new_mutex(state())
     defer std.sync.Shared.release_mutex(move cell)
-    let junk = daemon.KeptSession { name: "junk", bytes: std.bytes.of_str("this is no tape") }
-    assert std.sync.Shared.with_mutex(cell) { mut st => st.take_in(move junk) }
     provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let junk = put_kept("junk", std.bytes.of_str("this is no tape"))?
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.take_in(junk.clone()) }
         let lost = send(line("junk", "list", []), cell)
-        assert lost.code == "no_world" && lost.json.contains("the tape of `junk`, 15 bytes, was not written anywhere")
-    }
-    // `send` took them for its own answer, and there is no second telling.
-    assert std.sync.Shared.with_mutex(cell) { mut st => st.take_unread() }.is_empty()
-    provide { std.sys.MemFs() } {
+        assert lost.code == "no_world" && lost.json.contains("the tape of `junk`, 15 bytes, stays at /project/.duniya/sessions/junk.tape")
+        // `send` took them for its own answer, and there is no second telling.
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.take_unread() }.is_empty()
         let p = daemon.Paths.of("/project", "/home")
-        let k = daemon.KeptSession { name: "junk", bytes: std.bytes.of_str("this is no tape") }
-        let said = daemon.set_aside(p, k)
-        let file = "/project/.duniya/tapes/junk-unread-${daemon.file_hash(k.bytes.view_of())[3..11]}.tape"
+        let bytes = std.bytes.of_str("this is no tape")
+        let said = daemon.set_aside(p, junk)
+        let file = "/project/.duniya/tapes/junk-unread-${daemon.file_hash(bytes.view_of())[3..11]}.tape"
         assert said.contains(file) && said.contains("15 bytes")
-        assert (try { std.sys.Fs.read(file)? } catch { _ => [] }) == k.bytes
+        assert std.sys.Fs.read(file)? == bytes && !std.sys.Fs.exists(junk.path)?
         // Another one beside it, and not over it.
-        let other = daemon.KeptSession { name: "junk", bytes: std.bytes.of_str("nor is this") }
-        assert daemon.set_aside(p, other) != said
-        assert (try { std.sys.Fs.read(file)? } catch { _ => [] }) == k.bytes
+        assert daemon.set_aside(p, put_kept("junk", std.bytes.of_str("nor is this"))?) != said
+        assert std.sys.Fs.read(file)? == bytes
+        // And one that is dropped before anybody used it is handed on too.
+        let other = put_kept("other", std.bytes.of_str("a tape or none"))?
+        assert std.sync.Shared.with_mutex(cell) { mut st => st.take_in(other) }
+        assert send(line("", "session-drop", ["other"]), cell).json.contains("the tape of `other`, 14 bytes, stays at")
+    }
+}
+
+test "a daemon that ends writes its worlds, and goes over no tape that it did not play: one in the way is moved, one that nobody woke stays, a stranger's is left" {
+    let cell = std.sync.Shared.new_mutex(state())
+    defer std.sync.Shared.release_mutex(move cell)
+    let folder = "/project/.duniya/sessions"
+    provide { daemon.Engine.Live(cell.share()), daemon.Stage.None, daemon.Files.In(PROJECT.clone()), std.sys.MemFs(), std.sys.Clock.Fixed } {
+        assert send(line("", "load", ["gym"]), cell).ok && send(line("", "step", ["3"]), cell).ok
+        let made = ended(cell)[0].1.clone()
+        for name in ["asleep", "played", "gone"] { let k = put_kept(name, made)?; assert std.sync.Shared.with_mutex(cell) { mut st => st.take_in(k) } }
+        assert send(line("played", "step", ["4"]), cell).ok && send(line("gone", "step", ["4"]), cell).ok
+        assert send(line("", "session-drop", ["gone"]), cell).ok
+        // This daemon never took these two: one is called as a session of it is, the other as none can be.
+        let foreign = std.bytes.of_str("not taken by this daemon")
+        let _ = put_kept("main", foreign)?
+        std.sys.Fs.write_atomic("$folder/Main copy.tape", foreign.view_of())?
+        let p = daemon.Paths.of("/project", "/home")
+        let said = std.sync.Shared.with_mutex(cell) { mut st => daemon.write_sessions(p, mut st) }
+        assert said.contains("kept 2 session(s)") && said.contains("main") && said.contains("played") && !said.contains("NOT")
+        assert std.sys.Fs.read("$folder/asleep.tape")? == made && std.sys.Fs.read("$folder/Main copy.tape")? == foreign
+        assert daemon.read_tape("$folder/main.tape")?.tape.len() == 3 && daemon.read_tape("$folder/played.tape")?.tape.len() == 7
+        assert !std.sys.Fs.exists("$folder/gone.tape")?
+        assert std.sys.Fs.read("/project/.duniya/tapes/main-unread-${daemon.file_hash(foreign.view_of())[3..11]}.tape")? == foreign
+        // Two saves under one name are two files, and the receipt says where the first one is.
+        assert send(line("", "tape-save", ["tapes/kept.tape"]), cell).json.contains("\"before\":null")
+        assert send(line("", "tape-save", ["tapes/kept.tape"]), cell).json.contains("\"before\":null")
+        assert send(line("", "step", ["1"]), cell).ok
+        let second = result(send(line("", "tape-save", ["tapes/kept.tape"]), cell))?
+        assert daemon.read_tape(text_at(second, "before"))?.tape.len() == 3 && daemon.read_tape("/project/tapes/kept.tape")?.tape.len() == 4
     }
 }
 

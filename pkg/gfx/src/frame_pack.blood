@@ -33,11 +33,16 @@ pub struct Packs {
     /// Lamps whose light can be seen, and those left out because there were more than `LAMPS_AT_ONCE`.
     pub lamps: u32 = 0
     pub lamps_left_out: u32 = 0
-    /// Cones that asked for a map, maps that are held, maps drawn again in this frame, and the triangles in those.
+    /// Lamps that asked for a shadow and those that have one, maps drawn again in this frame, and the triangles in those.
     pub asked: u32 = 0
     pub held: u32 = 0
     pub redrawn: u32 = 0
     pub cast_triangles: u64 = 0
+    /// Maps that all who asked would take together, and the first few of those lamps that have none.
+    pub maps_wanted: u32 = 0
+    /// Maps there are.
+    pub maps: u32 = 0
+    pub without: [Option<u32>; 4] = [Option<u32>.None; 4]
 }
 
 /// The bytes of a frame, and what is kept from one frame to the next. One is made at the start and used for every frame.
@@ -59,11 +64,18 @@ pub struct FramePack {
     /// What has holes.
     pub cut: Runs = Runs {}
     /// What is drawn into each map, for those that are drawn again.
-    pub cast_runs: [Runs; 8] = [Runs {}; 8]
-    pub cast_cuts: [Runs; 8] = [Runs {}; 8]
-    pub redraw: [bool; 8] = [false; 8]
-    pub held: [Held; 8] = [Held {}; 8]
+    pub cast_runs: Vec<Runs> = []
+    pub cast_cuts: Vec<Runs> = []
+    pub redraw: Vec<bool> = []
+    /// As many as there are maps, and these three with it.
+    pub held: Vec<Held> = []
     pub packs: Packs = Packs {}
+    /// What the frame needs, by what whoever draws it knows (`given`); the fog's cells; the dots of the far light's maps.
+    pub needs: Needs = Needs {}
+    given: Given = Given { images: Images {} }
+    pub cells: [u32; 3] = [0; 3]
+    pub star_dots: u32 = 0
+    pub lit: LitBy = .Lamps
     /// Particles to draw of each pool.
     pub pool_counts: Vec<u32> = []
     pub pool_looks: Vec<PoolLook> = []
@@ -72,6 +84,16 @@ pub struct FramePack {
     pub number: u32 = 0
     /// Whether the frame before left its lit picture, and its fog, for this one to look at.
     priv lit_before: bool = false
+    /// The shape of what the picture is shown as, when that is not the shape of what is reckoned (views.blood).
+    pub shape: Option<Size> = .None
+    /// The other cameras of a frame that has several: a lamp is lit, and has its map, when any of them sees its light.
+    pub others: Vec<Lens> = []
+    /// Whether any of them is lit by lamps, and whether any has shadows.
+    for_others: [bool; 2] = [false; 2]
+    /// Which of the frame's views it is, as a bit of `Thing.hidden_in`.
+    pub view_bit: u32 = 1
+    /// Where its part of the picture begins, in dots from the left and from the top.
+    pub corner: [f32; 2] = [0.0, 0.0]
     priv mirror_before: bool = false
     priv fog_before: bool = false
     priv seconds_before: f32 = 0.0
@@ -99,6 +121,11 @@ pub struct FramePack {
     priv order: Vec<u32> = []
     priv starts: Vec<u32> = []
     priv asks: Vec<Asks> = []
+    /// Lamps to all sides that asked in the frame before.
+    priv asked_before: Vec<u32> = []
+    priv asked_now: Vec<u32> = []
+    /// What stands about one such lamp: each thing's number and a bit for every face that sees it.
+    priv about: Vec<(u32, u32)> = []
     priv chosen: Vec<(f32, u32)> = []
 }
 
@@ -186,16 +213,22 @@ fn in_cone(apex: V3, axis: V3, sin: f32, cos: f32, far: f32, centre: V3, radius:
     across * cos - along * sin <= radius
 }
 
-/// A shadow map's view from its lamp: a square a little wider than the cone. Depth is as in `far_to_none`.
-pub fn cast_view(l: Lamp) -> [f32; 16] {
-    let .Cone { towards, outer, .. } = l.kind else { return [0.0; 16] }
+/// A shadow map's view from its lamp: a square a little wider than the cone, or than the quarter turn that `face` of a lamp to all sides has. Depth is as in `far_to_none`.
+pub fn cast_view(l: Lamp, face: u32, dots: u32) -> [f32; 16] {
+    let .Cone { towards, outer, .. } = l.kind else {
+        let (ahead, k, near) = (face_ahead(face), 1.0 / face_side(dots), map_near(FACE_NEAR, l.radius))
+        let side = ahead.cross(if std.f32.abs(ahead.y) > 0.95 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) })
+        let lens = Lens { eye: l.position, ahead, side, up: side.cross(ahead), scale_x: k, scale_y: k, near, far: l.radius }
+        return m4_mul(far_to_none(k, k, near), lens.view())
+    }
     let ahead = towards.unit()
     let lean = if std.f32.abs(ahead.y) > 0.95 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
     let side = ahead.cross(lean).unit()
     let up = side.cross(ahead)
     let (s, c) = core.maths.sin_cos(std.f32.min(outer * 1.03, 1.35))
-    let lens = Lens { eye: l.position, ahead, side, up, scale_x: c / s, scale_y: c / s, near: CAST_NEAR, far: l.radius }
-    m4_mul(far_to_none(c / s, c / s, CAST_NEAR), lens.view())
+    let near = map_near(CAST_NEAR, l.radius)
+    let lens = Lens { eye: l.position, ahead, side, up, scale_x: c / s, scale_y: c / s, near, far: l.radius }
+    m4_mul(far_to_none(c / s, c / s, near), lens.view())
 }
 /// Nothing nearer to a lamp than this throws a shadow.
 const CAST_NEAR: f32 = 0.05
@@ -245,7 +278,7 @@ fn FramePack.triangles(k: FramePack, spans: [SolidSpan], r: Runs) -> u64 {
 /// Refuses what the sizes have no room for, and what names a mesh, a material or a picture that is not there.
 fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) fails { GpuError } {
     let s = k.sizes
-    for (what, has, most) in [("things", f.things.len(), s.things), ("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools), ("roofs", f.roofs.len(), ROOFS), ("boxes that shut the sky out", f.shut.len(), SHUTS), ("mirrors", f.mirrors.len(), MIRRORS)] {
+    for (what, has, most) in [("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools), ("roofs", f.roofs.len(), ROOFS), ("boxes that shut the sky out", f.shut.len(), SHUTS), ("mirrors", f.mirrors.len(), MIRRORS)] {
         if has > most.to_u64() { fail GpuError { why: "$has $what is over the budget of $most" } }
     }
     for i in 0..f.things.len() {
@@ -253,7 +286,9 @@ fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) 
         if t.solid.index.to_u64() >= spans.len() { fail GpuError { why: "thing $i names mesh ${t.solid.index} and there are ${spans.len()}" } }
         if t.material.to_u64() >= f.materials.len() { fail GpuError { why: "thing $i names material ${t.material} and there are ${f.materials.len()}" } }
     }
+    if f.reckon.fault() is .Some(why) { fail GpuError { why } }
     if f.last is .Some(l) && l.shader.index.to_u64() >= k.shaders.len() { fail GpuError { why: "the frame's last look names shader ${l.shader.index} and there are ${k.shaders.len()}" } }
+    if f.lit is .Own(l) && l.index.to_u64() >= k.shaders.len() { fail GpuError { why: "the frame's light names shader ${l.index} and there are ${k.shaders.len()}" } }
     for i in 0..f.materials.len() {
         if f.materials[i].shader is .Some(s) && s.index.to_u64() >= k.shaders.len() { fail GpuError { why: "material $i names shader ${s.index} and there are ${k.shaders.len()}" } }
         for named in [f.materials[i].picture, f.materials[i].detail, f.materials[i].glow_picture, f.materials[i].surface] {
@@ -276,12 +311,10 @@ fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) 
 pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Images, jitter: [f32; 2]) fails { GpuError } {
     k.refuse(f, laid, images)?
     k.refuse_bends(f, laid)?
-    let s = k.sizes
-    if f.cut { k.number = 0 }
-    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }
-    let cut = k.number == 0
-    let lens = f.camera.lens(s.inner)
-    let was = if cut { lens } else { f.camera_before.lens(s.inner) }
+    k.given.images = images
+    k.given.own_surfaces = false
+    for x in k.shaders { if x { k.given.own_surfaces = true } }
+    let (lens, was, cut) = k.begin(f)
     let spans = std.mem.take(mut k.spans)
     spans.clear()
     for x in laid { spans.push(x) }
@@ -309,15 +342,67 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
         put_place(mut k.things, t.now)
         put_place(mut k.things, if cut { t.now } else { t.before })
         let c = t.now.scale
-        put3(mut k.things, v3(1.0 / std.f32.max(c.x * c.x, 0.000001), 1.0 / std.f32.max(c.y * c.y, 0.000001), 1.0 / std.f32.max(c.z * c.z, 0.000001)), 0.0)
-        for x in [t.material, i.to_u32(), spans[t.solid.index.to_u64()].old, 0u32] { k.things.push_u32_le(x) }
+        put3(mut k.things, v3(1.0 / std.f32.max(c.x * c.x, 0.000001), 1.0 / std.f32.max(c.y * c.y, 0.000001), 1.0 / std.f32.max(c.z * c.z, 0.000001)), 1.0 - std.f32.clamp(t.lit, 0.0, 1.0))
+        for x in [t.material, i.to_u32(), spans[t.solid.index.to_u64()].old, tint_word(t.tint)] { k.things.push_u32_le(x) }
     }
-    let by: [bool; 8] = [false; 8]
+    k.pack_seen(f, spans, lens)
+    k.pack_lamps(f, spans, lens, cut)
+    k.pack_star(f, spans, lens)
+    k.pack_rest(f)
+    k.pack_view(f, lens, was, cut, jitter)
+    k.spans = move spans
+}
+
+/// Packs one more view of the frame that `of` was packed from: what it sees, its pools and its globals. Lamps, their maps, things, materials and figures are the frame's, and
+/// lie on the chip already.
+fn FramePack.pack_beside(mut k: FramePack, of: FramePack, f: Frame, jitter: [f32; 2]) {
+    k.follows(of)
+    let (lens, was, cut) = k.begin(f)
+    k.order.clear()
+    for i in of.order { k.order.push(i) }
+    k.spans.clear()
+    for x in of.spans { k.spans.push(x) }
+    k.held.clear()
+    for h in of.held { k.held.push(h) }
+    k.packs = Packs { things: of.packs.things, lamps: of.packs.lamps, lamps_left_out: of.packs.lamps_left_out, asked: of.packs.asked, held: of.packs.held }
+    k.runs.clear()
+    k.lists.clear()
+    let spans = std.mem.take(mut k.spans)
+    k.pack_seen(f, spans, lens)
+    k.pack_star(f, spans, lens)
+    k.pack_view(f, lens, was, cut, jitter)
+    k.spans = move spans
+}
+
+/// What the place has, as the frame's own knows it.
+fn FramePack.follows(mut k: FramePack, of: FramePack) {
+    k.given.images = of.given.images
+    k.given.own_surfaces = of.given.own_surfaces
+    k.skies = of.skies.clone()
+    k.shaders = of.shaders.clone()
+}
+
+/// What a frame needs, its camera and that of the one before, and whether the picture has nothing to do with what was drawn before.
+fn FramePack.begin(mut k: FramePack, f: Frame) -> (Lens, Lens, bool) {
+    k.needs = f.needs(k.sizes, k.given)
+    k.cells = f.cells(k.sizes)
+    k.lit = f.lit
+    k.star_dots = f.star_dots()
+    if f.cut { k.number = 0 }
+    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }
+    let shape = k.shape ?? k.sizes.inner
+    let lens = f.camera.lens(shape)
+    (lens, if k.number == 0 { lens } else { f.camera_before.lens(shape) }, k.number == 0)
+}
+
+/// What one camera sees: the things in its picture and in the mirrors that are in it.
+fn FramePack.pack_seen(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Lens) {
+    let (by, bit): ([bool; 8], u32) = ([false; 8], k.view_bit)
     for i in 0..std.num.min(k.shaders.len(), 8) { by[i] = k.shaders[i] }
-    k.opaque = k.gather(f, { (i: u64) -> bool => f.is_whole(i) && f.shaded_by(i, by) == 8 && ball_seen(f, spans, lens, i) })
-    for x in 0..8u64 { k.shaded[x] = if by[x] { k.gather(f, { (i: u64) -> bool => f.shaded_by(i, by) == x && ball_seen(f, spans, lens, i) }) } else { Runs {} } }
-    k.cut = k.gather(f, { (i: u64) -> bool => f.is_cut(i) && ball_seen(f, spans, lens, i) })
-    k.clear = if f.parts.transparents { k.gather(f, { (i: u64) -> bool => f.materials[f.things[i].material.to_u64()].clear > 0.0 && ball_seen(f, spans, lens, i) }) } else { Runs {} }
+    k.opaque = k.gather(f, { (i: u64) -> bool => f.is_whole(i) && f.shaded_by(i, by) == 8 && ball_seen(f, spans, lens, i, bit) })
+    for x in 0..8u64 { k.shaded[x] = if by[x] { k.gather(f, { (i: u64) -> bool => f.shaded_by(i, by) == x && ball_seen(f, spans, lens, i, bit) }) } else { Runs {} } }
+    k.cut = k.gather(f, { (i: u64) -> bool => f.is_cut(i) && ball_seen(f, spans, lens, i, bit) })
+    k.clear = if f.parts.transparents { k.gather(f, { (i: u64) -> bool => f.materials[f.things[i].material.to_u64()].clear > 0.0 && ball_seen(f, spans, lens, i, bit) }) } else { Runs {} }
     for x in 0..8u64 {
         for i in k.shaded[x].from..k.shaded[x].to { k.packs.seen += k.runs[i].count }
         k.packs.triangles += k.triangles(spans, k.shaded[x])
@@ -330,15 +415,18 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
     find_mirrors(f, lens, mut k.behinds)
     for i in 0..k.behinds.len() {
         let l = k.behinds[i].lens
-        k.behind_runs[i] = k.gather(f, { (j: u64) -> bool => f.is_whole(j) && f.shaded_by(j, by) == 8 && ball_seen(f, spans, l, j) })
-        for x in 0..8u64 { k.behind_shaded[i * 8 + x] = if by[x] { k.gather(f, { (j: u64) -> bool => f.shaded_by(j, by) == x && ball_seen(f, spans, l, j) }) } else { Runs {} } }
-        k.behind_cuts[i] = k.gather(f, { (j: u64) -> bool => f.is_cut(j) && ball_seen(f, spans, l, j) })
+        k.behind_runs[i] = k.gather(f, { (j: u64) -> bool => f.is_whole(j) && f.shaded_by(j, by) == 8 && ball_seen(f, spans, l, j, bit) })
+        for x in 0..8u64 { k.behind_shaded[i * 8 + x] = if by[x] { k.gather(f, { (j: u64) -> bool => f.shaded_by(j, by) == x && ball_seen(f, spans, l, j, bit) }) } else { Runs {} } }
+        k.behind_cuts[i] = k.gather(f, { (j: u64) -> bool => f.is_cut(j) && ball_seen(f, spans, l, j, bit) })
     }
-    k.pack_lamps(f, spans, lens, cut)
-    k.pack_star(f, spans, lens)
+}
+
+/// What the chip is told of one camera: its pools, and its globals with all else that is said there.
+fn FramePack.pack_view(mut k: FramePack, f: Frame, lens: Lens, was: Lens, cut: bool, jitter: [f32; 2]) {
+    let (s, n) = (k.sizes, k.needs)
     // How fast the camera goes. A step in time that is none, or that is longer than a tenth of a second, says nothing of it.
     let step = f.seconds - k.seconds_before
-    k.pack_rest(f, lens, if cut || step <= 0.0 || step > 0.1 { v3(0.0, 0.0, 0.0) } else { lens.eye.sub(was.eye).scale(1.0 / step) })
+    k.pack_pools(f, lens, if cut || step <= 0.0 || step > 0.1 { v3(0.0, 0.0, 0.0) } else { lens.eye.sub(was.eye).scale(1.0 / step) })
     k.seconds_before = f.seconds
 
     k.globals.clear()
@@ -353,16 +441,16 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
     let (w, h) = (s.inner.width.to_f32(), s.inner.height.to_f32())
     for x in [lens.scale_x, lens.scale_y, lens.near, lens.far, lens.eye.x, lens.eye.y, lens.eye.z, f.seconds, w, h, 1.0 / w, 1.0 / h, 0.0 - jx, 0.0 - jy, f.camera.exposure, f.ambient.hidden_within] { put(mut k.globals, x) }
     let grid = s.grid()
-    let bits = (if f.parts.shadows { PART_SHADOWS } else { 0 }) | (if f.parts.fog { PART_FOG } else { 0 }) | (if f.parts.reflections { PART_REFLECTIONS } else { 0 }) | (if k.lit_before && !cut { PART_BEFORE } else { 0 })
-        | (if f.parts.contact { PART_CONTACT } else { 0 }) | (if f.parts.soft_shadows { PART_SOFT_SHADOWS } else { 0 }) | (if f.hides() { PART_OCCLUSION } else { 0 }) | (if f.glares() { PART_BLOOM } else { 0 }) | (if f.graded() { PART_GRADE } else { 0 })
-        | (if f.settles() { PART_SETTLE } else { 0 }) | (if k.mirror_before && !cut { PART_MIRRORED } else { 0 }) | (if f.parts.fewer_looks { PART_FEWER } else { 0 }) | (if f.domed() { PART_SKY } else { 0 })
-    for x in [grid[0], grid[1], grid[2], s.tile, k.packs.lamps, f.fog.boxes.len().to_u32(), k.number, bits, s.fog[0], s.fog[1], s.fog[2], s.shadow_dots] { k.globals.push_u32_le(x) }
+    let bits = (if f.parts.shadows { PART_SHADOWS } else { 0 }) | (if n.fog { PART_FOG } else { 0 }) | (if n.rays { PART_REFLECTIONS } else { 0 }) | (if k.lit_before && !cut { PART_BEFORE } else { 0 })
+        | (if f.parts.contact { PART_CONTACT } else { 0 }) | (if f.parts.soft_shadows { PART_SOFT_SHADOWS } else { 0 }) | (if n.corners { PART_OCCLUSION } else { 0 }) | (if f.glares() { PART_BLOOM } else { 0 }) | (if f.graded() { PART_GRADE } else { 0 })
+        | (if n.settle { PART_SETTLE } else { 0 }) | (if k.mirror_before && !cut { PART_MIRRORED } else { 0 }) | (if f.parts.fewer_soft { PART_FEWER_SOFT } else { 0 }) | (if f.parts.fewer_rays { PART_FEWER_RAYS } else { 0 }) | (if f.parts.fewer_focus { PART_FEWER_FOCUS } else { 0 }) | (if f.parts.fewer_streaks { PART_FEWER_STREAKS } else { 0 }) | (if f.domed() { PART_SKY } else { 0 })
+    for x in [grid[0], grid[1], grid[2], s.tile, k.packs.lamps, f.fog.boxes.len().to_u32(), k.number, bits, k.cells[0], k.cells[1], k.cells[2], s.shadow_dots] { k.globals.push_u32_le(x) }
     for x in [f.fog.near, f.fog.far, if cut || !k.fog_before { 1.0 } else { f.fog.fresh }, f.fog.density, f.fog.low_density, f.fog.low_from, 1.0 / std.f32.max(f.fog.low_height, 0.01), MIRROR_FRESH] { put(mut k.globals, x) }
     for c in [f.fog.colour, f.ambient.from_above, f.ambient.from_below, f.sky] { put_colour(mut k.globals, c, 0.0) }
     k.casts.clear()
-    for m in 0u64..8 {
+    for m in 0..MAPS_AT_MOST.to_u64() {
         let at: [f32; 16] = [0.0; 16]
-        if k.held[m].lamp is .Some(id) { for l in f.lamps { if l.id == id { at = cast_view(l) } } }
+        if m < k.held.len() && k.held[m].lamp is .Some(id) { for l in f.lamps { if l.id == id { at = cast_view(l, k.held[m].face, s.shadow_dots) } } }
         put_m4(mut k.globals, at)
         put_m4(mut k.casts, at)
         for _ in 0..CAST_BYTES / 4 - 16 { k.casts.push_u32_le(0) }
@@ -377,24 +465,39 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
     let behind = f.mirror_size(s.inner)
     put_mirrors(mut k.globals, k.behinds, behind)
     for x in (match f.last { .Some(l) => l.own, .None => [0.0f32; 4] }) { put(mut k.globals, x) }
-    put_star(mut k.globals, mut k.star_casts, f, k.star)
+    put_star(mut k.globals, mut k.star_casts, f, k.star, k.corner)
     for i in 0..k.behinds.len() {
         if k.behind_globals.len() <= i { k.behind_globals.push([]) }
         view_behind(k.globals, k.behinds[i], i, behind, s.tile, jitter, mut k.behind_globals[i])
     }
     // Its first frame after a cut has nothing in it yet: that one is not laid on.
-    k.mirror_before = f.settles() && bits & PART_BEFORE != 0
-    k.lit_before = f.parts.reflections
-    k.fog_before = f.parts.fog
+    k.mirror_before = n.settle && bits & PART_BEFORE != 0
+    k.lit_before = n.rays
+    k.fog_before = n.fog
     k.number = k.number.wrapping_add(1)
-    k.spans = move spans
 }
 
-/// Whether a ball is in the picture, or in a mirror that is.
+/// A thing's tint in four bytes; 0 is white, which nearly every thing is.
+fn tint_word(c: Colour) -> u32 { if c.r == 1.0 && c.g == 1.0 && c.b == 1.0 { 0 } else { std.num.max(shared(c), 1 << 27) } }
+/// The pictures that this went by are new, and hold nothing of the frame before.
+fn FramePack.forgets_mirror(mut k: FramePack) { k.lit_before = false; k.mirror_before = false }
+fn FramePack.forgets_air(mut k: FramePack) { k.fog_before = false }
+/// Nothing is on the shadow maps of lamps: they came anew.
+fn FramePack.forgets_maps(mut k: FramePack) { for h in mut k.held { h.shows = 0 } }
+
+/// Whether a ball is in the picture, or in a mirror that is, or in another view of the same frame.
 fn FramePack.is_seen(k: FramePack, lens: Lens, centre: V3, radius: f32) -> bool {
     if lens.sees(centre, radius) { return true }
     for i in 0..k.behinds.len() { if k.behinds[i].lens.sees(centre, radius) { return true } }
+    for l in k.others { if l.sees(centre, radius) { return true } }
     false
+}
+/// Metres from a place so far ahead of the camera, 0 being the camera's own; of several cameras that see the ball about it, from the nearest.
+fn FramePack.far_from(k: FramePack, lens: Lens, centre: V3, radius: f32, ahead: f32) -> f32 {
+    let far = centre.sub(lens.eye.add(lens.ahead.scale(ahead))).length()
+    if !k.others.is_empty() && !lens.sees(centre, radius) { far = std.f32.MAX }
+    for l in k.others { if l.sees(centre, radius) { far = std.f32.min(far, centre.sub(l.eye.add(l.ahead.scale(ahead))).length()) } }
+    far
 }
 
 /// Which of the game's own shaders draws a thing; 8 for none, or for one that could not be compiled.
@@ -418,65 +521,88 @@ fn stands_in(f: Frame, spans: [SolidSpan], l: Lamp, axis: V3, sin: f32, cos: f32
     t.casts && in_cone(l.position, axis, sin, cos, l.radius, centre, radius)
 }
 
-fn ball_seen(f: Frame, spans: [SolidSpan], lens: Lens, i: u64) -> bool {
+fn ball_seen(f: Frame, spans: [SolidSpan], lens: Lens, i: u64, view: u32) -> bool {
+    if f.things[i].hidden_in & view != 0 { return false }
     let (centre, radius) = ball_of(f.things[i].now, spans[f.things[i].solid.index.to_u64()])
     lens.sees(centre, radius)
 }
 
+const AMID: f32 = 0.6
+
 fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Lens, cut: bool) {
-    let maps = if f.parts.shadows { k.sizes.shadows } else { 0 }
+    let maps = if f.parts.shadows || k.for_others[1] { k.sizes.shadows.to_u64() } else { 0 }
+    if k.held.len() != maps {
+        k.held = Vec.filled(maps, Held {})
+        k.redraw = Vec.filled(maps, false)
+        k.cast_runs = Vec.filled(maps, Runs {})
+        k.cast_cuts = Vec.filled(maps, Runs {})
+    }
     // Who asks for a map, and how large it is on the picture.
     k.asks.clear()
+    k.asked_now.clear()
+    // Lamps that light nothing want nothing.
+    let unseen = f.lit is .Nothing && !k.needs.casts && !k.for_others[0]
     for l in f.lamps {
+        if unseen { continue }
         let .Wanted(priority) = l.shadow else { continue }
-        let .Cone { .. } = l.kind else { continue }
+        let round = l.kind is .Round
+        let wants = if round { FACES } else { 1 }
         let (centre, radius) = l.ball(true)
-        if !k.is_seen(lens, centre, radius) { continue }
+        if !k.is_seen(lens, centre, radius) {
+            // One to all sides keeps its maps while nobody else wants them: nothing would hold its light back when one looks round again.
+            if round && maps_of(k.held, l.id) > 0 { k.asks.push(Asks { lamp: l.id, priority: 0, size: 0.0, maps: wants }) }
+            continue
+        }
         // A dark one may keep a map that nobody else wants: its light comes back with its shadow, and a flicker draws nothing anew.
-        if l.is_dark() { k.asks.push(Asks { lamp: l.id, priority: 0, size: 0.0 }); continue }
+        if l.is_dark() { k.asks.push(Asks { lamp: l.id, priority: 0, size: 0.0, maps: wants }); continue }
         k.packs.asked += 1
-        k.asks.push(Asks { lamp: l.id, priority, size: radius / std.f32.max(centre.sub(lens.eye).length(), radius) })
+        k.packs.maps_wanted += wants
+        k.packs.maps = k.held.len().to_u32()
+        let at_once = round && !k.asked_before.contains(l.id)
+        if round { k.asked_now.push(l.id) }
+        // One stands in the light of many lamps to all sides at once, half of them behind one's back: those count from a place ahead, half as far as they reach, and as large as can be
+        // only within `AMID` of their reach.
+        let far = k.far_from(lens, centre, radius, if round { radius * 0.5 } else { 0.0 })
+        let whole = if round { radius * AMID } else { radius }
+        k.asks.push(Asks { lamp: l.id, priority, size: whole / std.f32.max(far, whole), maps: wants, at_once, far: if round { far } else { 0.0 } })
     }
-    deal_maps(mut k.held, maps, mut k.asks, cut, { (id: u32) -> bool => has_lamp(f.lamps, id) })
-    if maps == 0 { k.held = [Held {}; 8] }
+    std.mem.swap(mut k.asked_before, mut k.asked_now)
+    deal_maps(mut k.held, mut k.asks, cut, { (id: u32) -> bool => has_lamp(f.lamps, id) })
+    for a in k.asks { if a.size > 0.0 && maps_of(k.held, a.lamp) > 0 { k.packs.held += 1 } }
+    // The first of those with none, as they come one before the other.
+    let last: Option<Asks> = .None
+    for n in 0u64..4 {
+        let next: Option<Asks> = .None
+        for a in k.asks {
+            if a.size <= 0.0 || maps_of(k.held, a.lamp) > 0 { continue }
+            if last is .Some(x) && !x.before(a) { continue }
+            if next is .Some(x) && !a.before(x) { continue }
+            next = .Some(a)
+        }
+        if next is .Some(a) { k.packs.without[n] = .Some(a.lamp) } else { break }
+        last = next
+    }
 
     // What stands in each map's cone, and whether that is what the map shows already.
-    for m in 0u64..8 {
+    for m in 0..maps {
         k.redraw[m] = false
         k.cast_runs[m] = Runs {}
         k.cast_cuts[m] = Runs {}
+    }
+    for m in 0..maps {
         let .Some(id) = k.held[m].lamp else { continue }
         for l in f.lamps {
             if l.id != id { continue }
             // The map of a dark lamp rests, whatever goes by: what it shows is told when there is light to see it by.
             if l.is_dark() { continue }
-            k.packs.held += 1
-            let .Cone { towards, outer, .. } = l.kind else { continue }
+            let .Cone { towards, outer, .. } = l.kind else { if k.held[m].face == 0 { k.pack_faces(f, spans, lens, l) }; continue }
             let axis = towards.unit()
             let (sin, cos) = core.maths.sin_cos(std.f32.min(outer * 1.03 * 1.4143, 1.5))
             let shows = shape_of(Place { position: l.position, scale: axis }, 1, outer.to_bits().to_u64())
             let (runs, listed) = (k.runs.len(), k.lists.len())
             let its = k.gather(f, { (i: u64) -> bool => f.is_whole(i) && stands_in(f, spans, l, axis, sin, cos, i) })
             let cuts = k.gather(f, { (i: u64) -> bool => f.is_cut(i) && stands_in(f, spans, l, axis, sin, cos, i) })
-            for r in its.from..cuts.to {
-                for j in 0..k.runs[r].count { shows = shape_of(f.things[word(k.lists, (k.runs[r].first + j).to_u64() * 4).to_u64()].now, k.runs[r].solid, shows) }
-                // A figure that stands otherwise throws another shadow.
-                if spans[k.runs[r].solid.to_u64()].from > 0 { shows = mixed(shows, spans[k.runs[r].solid.to_u64()].stamp) }
-            }
-            // 0 is a map that shows nothing yet.
-            if shows == 0 { shows = 1 }
-            if shows == k.held[m].shows {
-                // Nothing moved: the map stays, and its list is taken back.
-                k.runs.truncate(runs)
-                k.lists.truncate(listed)
-                continue
-            }
-            k.held[m].shows = shows
-            k.redraw[m] = true
-            k.cast_runs[m] = its
-            k.cast_cuts[m] = cuts
-            k.packs.redrawn += 1
-            k.packs.cast_triangles += k.triangles(spans, Runs { from: its.from, to: cuts.to })
+            k.draw_if_new(f, spans, m, shows, its, cuts, runs, listed)
         }
     }
 
@@ -487,7 +613,7 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
         if l.is_dark() { continue }
         let (centre, radius) = l.ball(l.shadow is .Wanted(_))
         if radius <= 0.0 || !k.is_seen(lens, centre, radius) { continue }
-        k.chosen.push((radius / std.f32.max(centre.sub(lens.eye).length(), 0.1), i.to_u32()))
+        k.chosen.push((radius / std.f32.max(k.far_from(lens, centre, radius, 0.0), 0.1), i.to_u32()))
     }
     while k.chosen.len() > LAMPS_AT_ONCE.to_u64() {
         let least: u64 = 0
@@ -502,16 +628,20 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
     for (_, i) in k.chosen {
         let l = f.lamps[i.to_u64()]
         let (map, weight): (f32, f32) = (-1.0, 0.0)
-        for m in 0u64..8 { if k.held[m].lamp == .Some(l.id) {
+        // The six maps of a lamp to all sides, six bits for each: a float holds three of them to the last bit.
+        let faces: [u32; 2] = [0, 0]
+        for m in 0..maps { if k.held[m].lamp == .Some(l.id) {
             map = m.to_f32()
             weight = std.f32.smoothstep(0.0, 1.0, k.held[m].weight)
+            let face = k.held[m].face
+            faces[(face / 3).to_u64()] |= m.to_u32() << (face % 3 * 6)
         } }
         put3(mut k.lamps, l.position, l.radius)
         put_colour(mut k.lamps, l.colour, map)
         match l.kind {
             .Round => {
                 put3(mut k.lamps, v3(0.0, -1.0, 0.0), -2.0)
-                for x in [1.0f32, 0.0, 1000000.0, l.in_fog] { put(mut k.lamps, x) }
+                for x in if map < 0.0 { [1.0f32, 0.0, 1000000.0, l.in_fog] } else { [faces[0].to_f32(), weight, faces[1].to_f32(), l.in_fog] } { put(mut k.lamps, x) }
             }
             .Cone { towards, inner, outer } => {
                 let (_, c) = core.maths.sin_cos(outer)
@@ -526,10 +656,80 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
     }
 }
 
+/// The maps of a lamp to all sides, each on its own: one whose light falls on nothing that is seen is left as it is, and one in which nothing moved too.
+fn FramePack.pack_faces(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Lens, l: Lamp) {
+    let (side, seen) = (face_side(k.sizes.shadow_dots), 0u32)
+    for face in 0..FACES {
+        let sees = lens.sees_face(l.position, face, l.radius)
+        for i in 0..k.behinds.len() { sees = sees || k.behinds[i].lens.sees_face(l.position, face, l.radius) }
+        for x in k.others { sees = sees || x.sees_face(l.position, face, l.radius) }
+        if sees { seen |= 1 << face }
+    }
+    if seen == 0 { return }
+    // One look over all things for the six of them.
+    k.about.clear()
+    for i in k.order {
+        let t = f.things[i.to_u64()]
+        if !t.casts { continue }
+        let (centre, radius) = ball_of(t.now, spans[t.solid.index.to_u64()])
+        let (d, bits) = (centre.sub(l.position), 0u32)
+        for face in 0..FACES { if seen & 1 << face != 0 && in_face(face, side, l.radius, d, radius) { bits |= 1 << face } }
+        if bits != 0 { k.about.push((i, bits)) }
+    }
+    for m in 0..k.held.len() {
+        if k.held[m].lamp != .Some(l.id) { continue }
+        let bit = 1u32 << k.held[m].face
+        if seen & bit == 0 { continue }
+        let shows = shape_of(Place { position: l.position, scale: face_ahead(k.held[m].face) }, 1, 6)
+        let (runs, listed) = (k.runs.len(), k.lists.len())
+        let its = k.gather_about(f, bit, false)
+        let cuts = k.gather_about(f, bit, true)
+        k.draw_if_new(f, spans, m, shows, its, cuts, runs, listed)
+    }
+}
+/// As `gather`, of what stands about a lamp and one of its faces sees: what is whole, or what has holes.
+fn FramePack.gather_about(mut k: FramePack, f: Frame, face: u32, cut: bool) -> Runs {
+    let (from, solid) = (k.runs.len(), std.u32.MAX)
+    for (i, bits) in k.about {
+        if bits & face == 0 || !(if cut { f.is_cut(i.to_u64()) } else { f.is_whole(i.to_u64()) }) { continue }
+        let its = f.things[i.to_u64()].solid.index
+        if its != solid {
+            solid = its
+            k.runs.push(DrawRun { solid, first: (k.lists.len() / 4).to_u32(), count: 0 })
+        }
+        k.lists.push_u32_le(i)
+        let last = k.runs.len() - 1
+        k.runs[last].count += 1
+    }
+    Runs { from, to: k.runs.len() }
+}
+/// Has a map drawn if what stands in it is not what it shows; else takes the list of it back, `runs` and `listed` being where that began.
+fn FramePack.draw_if_new(mut k: FramePack, f: Frame, spans: [SolidSpan], m: u64, lamp: u64, its: Runs, cuts: Runs, runs: u64, listed: u64) {
+    let shows = lamp
+    for r in its.from..cuts.to {
+        for j in 0..k.runs[r].count { shows = shape_of(f.things[word(k.lists, (k.runs[r].first + j).to_u64() * 4).to_u64()].now, k.runs[r].solid, shows) }
+        // A figure that stands otherwise throws another shadow.
+        if spans[k.runs[r].solid.to_u64()].from > 0 { shows = mixed(shows, spans[k.runs[r].solid.to_u64()].stamp) }
+    }
+    // 0 is a map that shows nothing yet.
+    if shows == 0 { shows = 1 }
+    if shows == k.held[m].shows {
+        // Nothing moved: the map stays.
+        k.runs.truncate(runs)
+        k.lists.truncate(listed)
+        return
+    }
+    k.held[m].shows = shows
+    k.redraw[m] = true
+    k.cast_runs[m] = its
+    k.cast_cuts[m] = cuts
+    k.packs.redrawn += 1
+    k.packs.cast_triangles += k.triangles(spans, Runs { from: its.from, to: cuts.to })
+}
+
 /// Whether the light from all around is kept from anything in this frame.
 fn Frame.hides(f: Frame) -> bool { f.parts.occlusion && f.ambient.hidden_within > 0.0 }
 
-fn Frame.settles(f: Frame) -> bool { f.parts.reflections && f.parts.settle }
 /// How much of each frame's mirror is new; the rest is the frame before's.
 const MIRROR_FRESH: f32 = 0.1
 
@@ -541,8 +741,8 @@ fn has_lamp(lamps: [Lamp], id: u32) -> bool {
 /// Metres that something goes to the side for each metre it falls; none for what does not fall.
 fn leans(side: f32, up: f32) -> f32 { if up < -0.05 { side / (0.0 - up) } else { 0.0 } }
 
-/// Materials, fog boxes, roofs and particle pools.
-fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
+/// Materials, fog boxes and roofs.
+fn FramePack.pack_rest(mut k: FramePack, f: Frame) {
     k.materials.clear()
     for m in f.materials {
         put_colour(mut k.materials, m.base, m.rough)
@@ -552,7 +752,7 @@ fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
         for x in [m.wet, m.porosity, m.clear, m.bump, m.repeats, 1.0 / std.f32.max(m.water_size, 0.001), m.thin, std.f32.max(m.skin, 0.0)] { put(mut k.materials, x) }
         for named in [m.picture, m.detail] { k.materials.push_u32_le(match named { .Some(p) => p.index + 1, .None => 0 }) }
         k.materials.push_u32_le(match m.glow_picture { .Some(p) => p.index + 1, .None => if own { 1 } else { 0 } })
-        k.materials.push_u32_le(0)
+        k.materials.push_u32_le(if m.dims { 1 } else { 0 })
         put_brought(mut k.materials, m)
         for x in m.own { put(mut k.materials, x) }
         // 2 with a picture of its glow: the place for one is taken by its shader either way, so without it nothing would say that there is none.
@@ -570,13 +770,17 @@ fn FramePack.pack_rest(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
         put3(mut k.roofs, r.across.scale(1.0 / std.f32.max(r.across.dot(r.across), 0.000001)), 0.0)
         put3(mut k.roofs, r.along.scale(1.0 / std.f32.max(r.along.dot(r.along), 0.000001)), 0.0)
     }
+}
+
+/// The particle pools as one camera has them: some of them go with it, and `goes` is how fast that is.
+fn FramePack.pack_pools(mut k: FramePack, f: Frame, lens: Lens, goes: V3) {
     k.pools.clear()
     k.pool_counts.clear()
     k.pool_looks.clear()
     for p in f.pools {
         let weight = std.f32.clamp(p.weight, 0.0, 1.0)
         let there = p.count.to_f32() * weight
-        let drawn = if f.parts.transparents { std.f32.ceil(there).to_u32() } else { 0 }
+        let drawn = if f.parts.transparents && f.parts.particles { std.f32.ceil(there).to_u32() } else { 0 }
         k.pool_counts.push(std.num.min(drawn, p.count))
         k.pool_looks.push(p.look)
         let (corner, half, shift) = match p.within {

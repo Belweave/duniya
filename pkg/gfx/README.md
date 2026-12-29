@@ -18,6 +18,7 @@ pkg/gfx/tools/look.sh --fault no-light   # the planted fault: prints check=FAIL-
 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/gfx
 python3 pkg/gfx/tools/plant.py           # plants each fault in turn and shows the named test catching it (in a scratch copy only)
 pkg/gfx/tools/frame.sh                   # the deferred frame: pictures with each part left out, and milliseconds by part
+pkg/gfx/tools/weigh.sh                   # what each part of the picture moves and holds, counted
 pkg/gfx/tools/frame.sh --film            # its silent films, for a person to judge ghosting, shimmer and rain
 ```
 
@@ -107,7 +108,7 @@ provide { std.Unsafe } { provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen)
 
 ## The same scene gives the same bytes
 
-On one machine, run after run and device after device, `render` gives the same bytes (a test proves it, and
+On one machine whose chip is not shared, run after run and device after device, `render` gives the same bytes (a test proves it, and
 `look.sh` twice prints the same hash). Between machines they may differ: another GPU or driver fills edges, rounds
 shader arithmetic, derivatives and the sRGB curve differently, and another bgpu or OS shader compiler may order
 arithmetic differently. Everything before the chip (`pack`, the camera, the meshes) uses `core.maths` and integers.
@@ -325,10 +326,71 @@ a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
 | `Roof` | A flat piece that no drop, flake or ring is seen under: `centre`, and `across` and `along` from there to the middles of two sides. Held against the way each one fell, so wind drives rain in at the side. At most `ROOFS`, 48, in `Frame.roofs`. | `gfx.Roof { centre: c, across: gfx.v3(2.0, 0.0, 0.0), along: gfx.v3(0.0, 0.0, 1.5) }` |
 | `Bloom` | The glare round what is brighter than a picture can show: `strength` 0 (none), `from` 1, `wide` 0.65. | `gfx.Bloom { strength: 0.12 }` |
 | `Grade` | The last word on colour, before the tone curve: `contrast` 1, `saturation` 1, `shadows` and `lights` (tints), `vignette` 0, `grain` 0. | `gfx.Grade { contrast: 1.08, vignette: 0.25 }` |
-| `Parts` | `shadows`, `fog`, `reflections`, `settle`, `transparents`, `contact`, `soft_shadows`, `occlusion`, `bloom`, `focus`, `streaks`, `mirrors`, `star`, `fine_star`: leave one out, for a quality setting or to time it. `fewer_looks` halves the looks into soft shadows and mirrors. | `parts: gfx.Parts { fog: false }` |
+| `Parts` | `shadows`, `fog`, `reflections`, `settle`, `transparents`, `contact`, `soft_shadows`, `occlusion`, `bloom`, `focus`, `streaks`, `mirrors`, `star`, `fine_star`: leave one out, for a slower machine or to time it. `fewer_soft`, `fewer_rays`, `fewer_focus`, `fewer_streaks` have half as many looks into soft shadows, mirrors, the lens and what is drawn out. | `parts: gfx.Parts { fog: false }` |
 | `Sizes.at_quality(step)`, `Parts.at_quality(step)` | Looks for time in fixed steps, `FULL_QUALITY` 3 to `LEAST_QUALITY` 0. What each step takes is in `src/quality.blood`. The sizes are for a new layer; the parts may change from frame to frame. | `gfx.Sizes {}.at_quality(1)` |
 | `costs(frames, at)`, `Cost` | What each part adds to a game's own frames, in ms of the chip. For a tool: it waits for every frame, and a chip with little to do slows its clock and then says too little. | `gfx.costs(160, { (i: u32) -> gfx.Frame => .. })?` |
 | `SHADOW_FADE` | Frames a shadow takes to come or go: 10. | |
+
+### A frame has only what it needs
+
+What a frame does not ask for has no pass, no picture and no shader; nor has what it asks for and nothing in the place would show: mirrors where all is matt, air where there is none. It is told from the frame
+alone (`src/needs.blood`), and each case is exact: the picture without the part is the same to the dot. Pictures come when a frame first needs them and go when none has for `KEPT_FOR` frames, shaders come once and stay.
+What it all moves and holds is counted by the same lists that make it, and `weight_tests.blood` holds the table to the letter and against the chip's own count. On a phone's screen, 2556 by 1179
+(`pkg/gfx/tools/weigh.sh`; what is held is without the place's meshes and surfaces, and without a picture that is shown where there is no window):
+
+| What is there | written, MB | read, MB | held, MB |
+|---|---|---|---|
+| `lit: .Nothing`, every dot of the screen | 12.1 | 0.0 | 0.0 |
+| the same, 1.07 million dots reckoned | 20.6 | 24.1 | 8.5 |
+| the game's own few lines for each lamp, every dot | 12.3 | 0.0 | 0.0 |
+| and each dot laid together from four | 12.3 | 0.0 | 0.0 |
+| and a last look that asks which way things face | 60.6 | 48.2 | 48.2 |
+| our lamps and nothing else, 1.07 million dots | 37.8 | 41.2 | 25.6 |
+| our light and smooth over time | 67.2 | 83.5 | 79.2 |
+| our light and a cone's shadow, all in it moving | 39.9 | 43.3 | 31.9 |
+| our light and a lantern's shadows, all about it moving | 44.1 | 43.3 | 31.9 |
+| our light and air | 54.8 | 58.2 | 51.2 |
+| our light and mirror rays | 50.6 | 57.2 | 38.5 |
+| our light and settled mirrors | 57.0 | 72.2 | 44.9 |
+| our light and corners | 39.9 | 45.5 | 27.8 |
+| our light and flat mirror | 40.5 | 43.9 | 28.3 |
+| our light and glass | 64.5 | 66.8 | 39.5 |
+| our light and particles | 56.0 | 58.3 | 31.0 |
+| our light and soft lens | 74.0 | 113.5 | 61.8 |
+| our light and drawn out | 66.2 | 73.9 | 54.0 |
+| our light and glare | 41.9 | 52.4 | 27.7 |
+| all of these at once | 196.2 | 273.9 | 201.7 |
+
+The shadow maps are there when a lamp first asks for one, all of them at once, and go as the rest does: here 12 of 512 dots a side, 6 MB; the 12 of 1024 that a place with one lantern has are 25 MB. A lamp in whose light nothing
+moves draws none of them anew, and writes nothing for them. A place where no lamp asks has none.
+
+| Name | What it is | Example |
+|---|---|---|
+| `Frame.reckon`, `Reckon` | How many dots: `most` (0: as `Sizes` says), and with `least` and `ms` as many of them as keep a window's frame under so many milliseconds of the chip. It goes down within half a second and up a step at a time after seconds of ease, and not for a while after it had to go down, longer each time. Only `present` does this; `draw`, `film` and what is read back have `most`. | `reckon: gfx.Reckon { most: 1000000, least: 300000, ms: 12.0 }` |
+| `Frames.steady()`, `Frames.took(ms)` | How that went, and `.words()` for a receipt; and a time that is told instead of the chip's own, for a test or a machine whose chip keeps none. | `gfx.Frames.steady().words()` |
+| `Frame.lit`, `LitBy` | What light does to a surface: `.Lamps` (ours), `.Nothing` (each its own colour), `.Own(shader)`: the caller's `light_of` for each lamp that reaches a dot. With no air, glass, particles, glare or lens in it such a frame is one pass over the things, straight to what is shown. | `lit: .Own(gfx.ShaderId { index: 0 })` |
+| `Frame.enlarge`, `Enlarge` | How it comes to its size: `.OverTime` (MetalFX or ours), `.Plain`, `.Blocks`. | `enlarge: .Plain` |
+| `Frame.curve`, `Curve` | From light to picture: `.Film` or `.Straight`. The caller's own is a shader of kind `.Curve`, named by `Frame.last`. | `curve: .Straight` |
+| `Frame.finer` | Each dot of such a one-pass frame from four: smooth edges with nothing kept, and in tiles no byte more. | `finer: true` |
+| `Fog.cells` | Into how many cells the air is cut; 0 each: as `Sizes.fog`. | `cells: [80, 52, 32]` |
+| `Frames.ready(frames)` | Has all shaders made that frames like these need, and the first one's pictures. A place says it while it loads, a frame for each look it can take on; what was not said is made when it is first drawn. | `gfx.Frames.ready([now, storm])?` |
+| `Frames.weighed()`, `Weighed`, `weight_table(sizes)` | What the last frame moved, pass by pass, and holds; how many pictures the chip has and what it set aside for them; the table above for any size. | `gfx.Frames.weighed().written()` |
+
+### Several views
+
+`Frame.views` has up to `VIEWS`, 8, looks at one frame (`src/views.blood`); empty is one picture through `Frame.camera`. How it works and what it costs: [chapter 13](../../docs/design/13-rendering.md#20-several-views-of-one-frame-d-188).
+
+```blood
+let left = gfx.View { key: 1, camera: a, camera_before: a_was, at: [0.0, 0.0, 0.497, 1.0] }
+let right = gfx.View { key: 2, camera: b, camera_before: b_was, at: [0.503, 0.0, 0.497, 1.0], dots: 0.5 }
+let map = gfx.View { key: 3, camera: above, camera_before: above, at: [0.4, 0.7, 0.2, 0.28], lit: .Some(.Nothing), enlarge: .Some(.Plain), finer: .Some(true), parts: less }
+let screen = gfx.View { key: 4, camera: elsewhere, camera_before: elsewhere, to: .Some(picture), shape: 1.6 }
+frame.views = [left, right, map, screen]
+```
+
+`key` is what it keeps from frame to frame under, `at` its place in shares of the picture, a later one over an earlier one; one of no width is not drawn. `to` puts it on a picture that a material wears (`glow_picture`), drawn only
+when that is seen; `shown` says as what: `.Seen` a screen, `.Light` an opening, `.Turned` a mirror. `deep` is how often it is drawn in itself. `Thing.hidden_in` has a bit for each view that a thing is not seen in (`View.bit`).
+`Frames.read_of(key, which)` reads one back. `Drew.views` says how many were drawn.
 
 ### A look of one's own
 
@@ -345,7 +407,7 @@ All of it is off until a frame asks, and a frame that does not is drawn to the d
 | `Frame.star`, `Star` | One far light, a sun or a moon: `towards`, `colour`, `wide`, `shadows`, `reach`, `maps` 1 to 3, `dots`, `in_fog`, `contact`, `seen`. (`Sun` is the small renderer's.) | `star: .Some(gfx.Star { towards: up, colour: c })` |
 | `Frame.mirrors`, `Mirror` | Flat things in which one sees what the screen does not show: `centre`, `across`, `along`. At most `MIRRORS`, 2, each a scene drawn once more at `mirror_part` of the size. | `mirrors: [gfx.Mirror { centre: c, across: a, along: b }]` |
 | `Material.skin`, `Material.inside` | How far light goes in (1 a face, 3 wax) and what of it comes out again. | `skin: 1.0` |
-| `Shader`, `ShaderKind`, `Frames.shaders(all)` | WGSL of the caller's own, `.Surface` or `.Last`, at most `SHADERS`, 8. Compiled there and then. Gives back a sentence for each that is refused, with what is wrong and in which of its lines; none if all are good. | `gfx.Frames.shaders([mine])` |
+| `Shader`, `ShaderKind`, `Frames.shaders(all)` | WGSL of the caller's own, `.Surface`, `.Light`, `.Last` or `.Curve`, at most `SHADERS`, 8. Compiled there and then. Gives back a sentence for each that is refused, with what is wrong and in which of its lines; none if all are good. | `gfx.Frames.shaders([mine])` |
 | `Material.shader`, `Material.own` | A surface by the caller's function, and four numbers for it. | `shader: .Some(gfx.ShaderId { index: 0 })` |
 | `Frame.last`, `Last` | The caller's last word over the picture, before words are drawn. | `last: .Some(gfx.Last { shader: id })` |
 
@@ -390,13 +452,13 @@ What a glTF material needs beside the above (`src/brought.blood`, `src/copies.bl
 | `FramesBelow` | What the real layer needs under it; provide it in the same `provide`. | above |
 | `Sizes` | Every size there is: `inner` 1280×832, `output` 2560×1664, `tile`, `slices`, `fog`, `shadows` 3, `shadow_dots` 1024, room for meshes and pictures of two sizes (`images` of `image_dots`, `large` of `large_dots`), and the most of each thing in a frame. | `gfx.Sizes { shadows: 2 }` |
 | `s.grid()`, `s.fault()` | The clusters across, down and deep; why these sizes cannot be. | `gfx.Sizes {}.fault() is .None` |
-| `MAPS_AT_MOST`, `LAMPS_AT_ONCE` | 8 shadow maps; 128 lamps lit in one picture, the largest first (`Packs.lamps_left_out` counts the rest). | |
+| `MAPS_AT_MOST`, `LAMPS_AT_ONCE` | 32 shadow maps, for cones one each and for lamps to all sides six; 128 lamps lit in one picture, the largest first (`Packs.lamps_left_out` counts the rest). | |
 | `s.shown_at(size)` | These sizes for a window: all of its dots reckoned up to 1280 by 832 of them (`RECKONED_AT_MOST`), and from there on enlarged, three times each way at most. | `gfx.Sizes {}.shown_at(size).inner` |
-| `How` | `to`: `.OffScreen`, or a window (`host.Window.target()`). `timed`: each frame is waited for and timed. `plain`: no upscale over time and no jitter. `own`: our own upscale even where there is MetalFX. | `gfx.How { timed: true }` |
-| `Drew` | What `draw` did: `packs`, `particles`, `words`, `metalfx`, `pipelines`. | `pipelines` is `gfx.PIPELINES.len()` after every frame; two more with a window: the tone map and the words in its format |
+| `How` | `to`: `.OffScreen`, or a window (`host.Window.target()`). `timed`: each frame is waited for and timed. `plain`: no upscale over time and no jitter. `own`: our own upscale even where there is MetalFX. `reads`: depth and motion are kept for `Frames.read` also where the frame has no use for them. | `gfx.How { timed: true }` |
+| `Drew` | What `draw` did: `packs`, `particles`, `words`, `metalfx`, `pipelines`. | `pipelines` is the same after every frame that needs what the one before did |
 | `Packs` | Counts: `things`, `seen`, `triangles`, `lamps`, `lamps_left_out`, `asked`, `held`, `redrawn`, `cast_triangles`. | `drew.packs.held` |
 | `Frames.enlarged_by()` | `metalfx`; or `own: ` or `plain: ` and why. | `own: MetalFX is only on Metal` |
-| `Times`, `PASSES`, `PIPELINES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the passes and the pipelines. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
+| `Times`, `PASSES` | Milliseconds by the chip's own clock (the package reads no other) for each pass, -1 for one that did not run; the names of the passes. On Metal the passes overlap: a part's cost is the frame with it less the frame without. | `gfx.Frames.times().chip` |
 | `Which` | What can be read back: `.Shown`, `.Motion`, `.Depth`, `.Light`. Slow: the frame is waited for. | `gfx.Frames.read(.Shown)?` |
 
 A frame over a budget, or one that names a mesh, material or picture that is not there, is refused with the number.
@@ -409,7 +471,10 @@ instead. `present` follows the window: at a new size the pictures are made anew 
 one the window did not take. A test holds that a window is given the bytes of the picture off screen, at two sizes and back; it
 does so on a view of AppKit's that is in no window, so what no test sees is the system's last step, the picture on the glass.
 
-**The same bytes again.** With `plain` the same frames after a cut give the same bytes. MetalFX keeps a little of its
+**The same bytes again.** On a chip that does nothing else, `plain` and the same frames after a cut give the same bytes. On one that
+other programs draw with, about one frame in seven hundred at 1376×774 has a few dots off, beside the edges of triangles: there the chip
+takes the slope between two dots now from the one triangle and now from the next (docs/lessons.md). Hold two pictures against each other as
+`by_edges` of `pkg/cut/tools/try.py` does, or draw again. MetalFX keeps a little of its
 own over its reset: in the proof place a repeat differs by 0.07 steps of a byte a dot.
 
 **Off Metal**, on Linux and in a browser, the picture is enlarged by our own upscale over time (`src/upscale.blood`, one pass of
@@ -450,9 +515,9 @@ from Bones, an engine in Blood under the MIT licence: [COPIED.md](COPIED.md) say
 | `FramePack`, `SolidSpan`, `DrawRun`, `Runs` | The packed bytes and lists; where a mesh lies; what is drawn at a call. |
 | `far_to_none`, `Lens.sees`, `cast_view` | Reversed depth without an end (near over metres); whether a ball is in the picture; a cone's own view. |
 | `halton`, `jitter_of`, `JITTERS` | Where in its dot each of 32 frames looks. |
-| `Held`, `Asks`, `deal_maps` | Which cone has which shadow map, and how a shadow comes and goes. |
+| `Held`, `Asks`, `deal_maps` | Which lamp has which shadow maps, one for a cone and six for a lamp to all sides, and how a shadow comes and goes. |
 | `frame_text`, `FRAME_LAYOUT_WGSL` | A shader's whole text; the structs they share. |
-| `PART_SHADOWS`, `PART_FOG`, `PART_REFLECTIONS`, `PART_CONTACT`, `PART_SOFT_SHADOWS`, `PART_OCCLUSION`, `PART_BLOOM`, `PART_GRADE`, `PART_SETTLE`, `PART_MIRRORED`, `PART_FEWER`, `PART_BEFORE`, `POOL_SHIFT` | Bits the shaders and the packing agree on. |
+| `PART_SHADOWS`, `PART_FOG`, `PART_REFLECTIONS`, `PART_CONTACT`, `PART_SOFT_SHADOWS`, `PART_OCCLUSION`, `PART_BLOOM`, `PART_GRADE`, `PART_SETTLE`, `PART_MIRRORED`, `PART_FEWER_SOFT`, `PART_FEWER_RAYS`, `PART_FEWER_FOCUS`, `PART_FEWER_STREAKS`, `PART_BEFORE`, `POOL_SHIFT` | Bits the shaders and the packing agree on. |
 | `FRAME_GLOBALS_BYTES`, `LAMP_BYTES`, `THING_BYTES`, `MATERIAL_BYTES`, `SOLID_POINT_BYTES`, `FOG_BOX_BYTES`, `POOL_BYTES`, `CAST_BYTES` | Struct sizes. A test reads the shaders' own structs and holds every member to its place. |
 | `Fx` | The few foreign calls behind MetalFX. It is in `FramesBelow`; nobody else needs it. |
 
@@ -506,7 +571,7 @@ The program itself has a package of its own since Blood 0.0.26 (`program/`). Wit
 
 In neither path: sound. Pictures and models from files come in through [`props`](../props/README.md).
 
-In the deferred path: baked light and probes, a shadow for a lamp that shines to all sides, light that spreads under skin from dot to dot, hair, eyes, open water, UI,
+In the deferred path: baked light and probes, light that spreads under skin from dot to dot, hair, eyes, open water, UI,
 ids of what is under a dot, and shaders that move points.
 
 bgpu v0.1.3 traps on Metal when a bind group has fewer buffers than the one before it

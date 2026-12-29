@@ -1,6 +1,6 @@
-/// Which cones have a shadow map (chapter 13, section 11). At most `Sizes.shadows` at once, by priority and then by size
-/// on the picture; a shadow comes and goes over `SHADOW_FADE` frames; a map is drawn again only when its lamp or
-/// something in its cone moved, came or went. It is presentation: nothing in a simulation may read it.
+/// Which lamps have shadow maps (chapter 13, section 11): one for a cone, and six for a lamp to all sides, one for each side of a box about it. All come from one
+/// pool of `Sizes.shadows`, given by priority and then by size on the picture; a shadow comes and goes over `SHADOW_FADE` frames; a map is drawn again only
+/// when its lamp or something that it sees moved, came or went. It is presentation: nothing in a simulation may read it.
 namespace gfx
 
 /// One shadow map and who has it.
@@ -8,42 +8,66 @@ namespace gfx
 pub struct Held {
     /// The lamp's id, if the map is somebody's.
     pub lamp: Option<u32> = .None
+    /// Which of the six ways it looks, for a lamp to all sides: `face_ahead`.
+    pub face: u32 = 0
     /// How much of the shadow is seen, 0 to 1.
     pub weight: f32 = 0.0
     /// What the map shows, as one number: the lamp and all that stood in its cone when it was drawn.
     pub shows: u64 = 0
 }
 
-/// A cone that asks for a map.
+/// A lamp that asks for its maps: all of them, or it has none. Of two that are as large on the picture the one that is nearer to what is looked at comes first (`far`). `at_once`: its light was not in the picture before, so nobody sees its shadow come.
 @derive(Copy, Eq, Show)
-pub struct Asks { pub lamp: u32, pub priority: u32, pub size: f32 }
+pub struct Asks { pub lamp: u32, pub priority: u32, pub size: f32, pub maps: u32 = 1, pub at_once: bool = false, pub far: f32 = 0.0 }
 
-/// A cone that has a map keeps it until another is this much larger: two of one size do not take it from each other in turn.
+/// Bits of a dot of every shadow map, of lamps and of suns: 16 or 32. All chips smooth 16 of them, an iPhone smooths 32 only from the A17 on, and 16 are half the bytes to write and to read.
+/// 32 say how far it is more finely, which counts far from a lamp; so with 16 a map begins a little further from its lamp (`map_near`).
+const MAP_BITS: u32 = 16
+fn map_format() -> bgpu_types.TextureFormat { if MAP_BITS == 16 { .Depth16Unorm } else { .Depth32Float } }
+
+/// Where a lamp's map begins, in metres: at `least`, and with 16 bits no nearer than a part of its reach. A map holds `near / ahead`, in steps of one in 65,535, so at the reach a place is
+/// known to a quarter of a hundredth of the way to it: less than the shaders allow for before they call a surface shadowed by itself.
+fn map_near(least: f32, reach: f32) -> f32 { if MAP_BITS == 16 { std.f32.max(least, reach * 0.003) } else { least } }
+
+/// The maps of a lamp to all sides.
+pub const FACES: u32 = 6
+
+/// A lamp that has its maps keeps them until another is this much larger: two of one size do not take them from each other in turn.
 const KEEPS: f32 = 1.15
 
 /// Whether `a` comes before `b`.
 fn Asks.before(a: Asks, b: Asks) -> bool {
     if a.priority != b.priority { return a.priority > b.priority }
     if a.size != b.size { return a.size > b.size }
+    if a.far != b.far { return a.far < b.far }
     a.lamp < b.lamp
 }
 
-/// Moves the maps on by one frame. `asks` is every cone of this frame that wants one and is in the picture; it is put in
-/// order. `lit` says whether a lamp is still in the frame at all. At a `cut` everything is given out anew, at full weight.
-pub fn deal_maps(mut held: [Held; 8], maps: u32, mut asks: Vec<Asks>, cut: bool, lit: (u32) -> bool) {
-    if cut { held = [Held {}; 8] }
-    for a in mut asks { for h in held { if h.lamp == .Some(a.lamp) { a.size = a.size * KEEPS } } }
-    // The first few to the front; the rest need no order.
-    let first = std.num.min(maps.to_u64(), asks.len())
-    for i in 0..first {
-        let best = i
-        for k in i + 1..asks.len() { if asks[k].before(asks[best]) { best = k } }
+fn maps_of(held: [Held], lamp: u32) -> u32 {
+    let n: u32 = 0
+    for h in held { if h.lamp == .Some(lamp) { n += 1 } }
+    n
+}
+
+/// Moves the maps on by one frame. `asks` is every lamp of this frame that wants a shadow and is in the picture; it is put in
+/// order, and `held` is as long as there are maps. `lit` says whether a lamp is still in the frame at all. At a `cut` everything is given out anew, at full weight.
+pub fn deal_maps(mut held: Vec<Held>, mut asks: Vec<Asks>, cut: bool, lit: (u32) -> bool) {
+    if cut { for h in mut held { h = Held {} } }
+    for a in mut asks { if maps_of(held, a.lamp) > 0 { a.size = a.size * KEEPS } }
+    // Those that have maps to the front, the first first; the rest need no order. One that wants more than are left is passed over, and a smaller wish after it is not.
+    let (first, left) = (0u64, held.len().to_u32())
+    while left > 0 {
+        let best = asks.len()
+        for k in first..asks.len() { if asks[k].maps <= left && (best == asks.len() || asks[k].before(asks[best])) { best = k } }
+        if best == asks.len() { break }
         let taken = asks[best]
-        asks[best] = asks[i]
-        asks[i] = taken
+        asks[best] = asks[first]
+        asks[first] = taken
+        left -= taken.maps
+        first += 1
     }
     let step = 1.0 / SHADOW_FADE.to_f32()
-    for m in 0..maps.to_u64() {
+    for m in 0..held.len() {
         let .Some(lamp) = held[m].lamp else { continue }
         if !lit(lamp) {
             held[m] = Held {}
@@ -56,16 +80,66 @@ pub fn deal_maps(mut held: [Held; 8], maps: u32, mut asks: Vec<Asks>, cut: bool,
         if !stays && held[m].weight < step * 0.5 { held[m] = Held {} }
     }
     for i in 0..first {
-        let has = false
-        for h in held { if h.lamp == .Some(asks[i].lamp) { has = true } }
-        if has { continue }
-        for m in 0..maps.to_u64() {
-            if held[m].lamp is .None {
-                held[m] = Held { lamp: .Some(asks[i].lamp), weight: if cut { 1.0 } else { step }, shows: 0 }
-                break
-            }
+        let (a, has) = (asks[i], maps_of(held, asks[i].lamp))
+        if has == a.maps { continue }
+        // It was a cone and now shines to all sides, or the other way round.
+        if has > 0 { for m in 0..held.len() { if held[m].lamp == .Some(a.lamp) { held[m] = Held {} } } }
+        let free: u32 = 0
+        for m in 0..held.len() { if held[m].lamp is .None { free += 1 } }
+        // Not a part of them: where one is missing the light would go through walls, up to a straight edge.
+        if free < a.maps { continue }
+        let face: u32 = 0
+        for m in 0..held.len() {
+            if face == a.maps { break }
+            if held[m].lamp is .Some(_) { continue }
+            held[m] = Held { lamp: .Some(a.lamp), face, weight: if cut || a.at_once { 1.0 } else { step }, shows: 0 }
+            face += 1
         }
     }
+}
+
+/// The ways the six maps look: along x and against it, along y and against it, along z and against it. The shader's `face_of` counts them the same.
+fn face_ahead(face: u32) -> V3 {
+    let k: f32 = if face & 1 == 0 { 1.0 } else { -1.0 }
+    match face >> 1 { 0 => v3(k, 0.0, 0.0), 1 => v3(0.0, k, 0.0), _ => v3(0.0, 0.0, k) }
+}
+
+/// Dots of a face's map that lie beyond its quarter turn on each side. A look into a map goes up to six dots to the side of the place it is for, and there it
+/// must find what the next map would have said, so that no line shows where two of them meet.
+const FACE_RIM: f32 = 8.0
+/// Nothing nearer to such a lamp than this throws a shadow: it stands in the middle of a lantern, whose bars are a hand's breadth off.
+const FACE_NEAR: f32 = 0.01
+
+/// How far to the side a face sees, for each metre ahead.
+fn face_side(dots: u32) -> f32 { let half = dots.to_f32() * 0.5; half / std.f32.max(half - FACE_RIM, half * 0.5) }
+
+/// Whether a ball reaches into what a face sees. `d` is its middle from the lamp.
+fn in_face(face: u32, side: f32, far: f32, d: V3, radius: f32) -> bool {
+    if d.dot(d) > (far + radius) * (far + radius) { return false }
+    let (a, u, w) = match face >> 1 { 0 => (d.x, d.y, d.z), 1 => (d.y, d.z, d.x), _ => (d.z, d.x, d.y) }
+    let along = if face & 1 == 0 { a } else { 0.0 - a }
+    let out = radius * std.f32.sqrt(1.0 + side * side)
+    along >= 0.0 - radius && std.f32.abs(u) - along * side <= out && std.f32.abs(w) - along * side <= out
+}
+
+/// Whether a camera sees any of what a face lights: no side of the picture has all of it outside.
+fn Lens.sees_face(l: Lens, at: V3, face: u32, far: f32) -> bool {
+    let ahead = face_ahead(face)
+    let (side, up) = (v3(ahead.y, ahead.z, ahead.x), v3(ahead.z, ahead.x, ahead.y))
+    // The point of it and the four corners of a square that lies behind all of it. A little is added: the picture is moved by a part of a dot from frame to frame.
+    let from = at.sub(l.eye)
+    let (near, left, right, low, high) = (true, true, true, true, true)
+    for (a, b) in [(0.0f32, 0.0f32), (-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+        let p = if a == 0.0 { from } else { from.add(ahead.scale(far)).add(side.scale(a * far * 1.02)).add(up.scale(b * far * 1.02)) }
+        let (z, x, y) = (p.dot(l.ahead), p.dot(l.side) * l.scale_x, p.dot(l.up) * l.scale_y)
+        let edge = std.f32.max(z, 0.0) * 0.02 + 0.05
+        near = near && z < 0.0
+        left = left && z + x < 0.0 - edge
+        right = right && z - x < 0.0 - edge
+        low = low && z + y < 0.0 - edge
+        high = high && z - y < 0.0 - edge
+    }
+    !(near || left || right || low || high)
 }
 
 /// Mixes a number into what a map shows.

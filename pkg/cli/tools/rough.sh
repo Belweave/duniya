@@ -340,6 +340,30 @@ except subprocess.TimeoutExpired:
     quiet.kill()
 check("and ends by itself, taking its port file with it", ended and quiet.returncode == 0 and not os.path.exists(os.path.join(Q, ".duniya", "daemon")))
 
+# 11b. a session that takes longer to make again than the quiet time: whoever asked has gone meanwhile, and somebody else waits at the door
+R = project("long-work")
+duniya(R, "load")
+ticks, began = 0, time.time()
+while time.time() - began < 3.0:
+    duniya(R, "step", "36000")
+    ticks += 36000
+duniya(R, "daemon-stop")
+busy = subprocess.Popen([BIN, "daemon", "--why", "rough.sh, to work long", "--quiet-limit-s", "1"], cwd=R, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(0.4)
+asked, began = subprocess.Popen([BIN, "list"], cwd=R, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), time.time()
+time.sleep(0.3)
+asked.kill()
+asked.wait()
+code, out = duniya(R, "status", "--json")
+took = time.time() - began
+check("a daemon that worked for longer than its quiet time answers who waited meanwhile, and has the work",
+      took > 1.2 and code == 0 and json.loads(out)["result"].get("pid") == busy.pid and f'"tick":{ticks}' in out, f"{took:.1f} s, {ticks} ticks: {out[:900]}")
+duniya(R, "daemon-stop")
+try:
+    busy.wait(timeout=8)
+except subprocess.TimeoutExpired:
+    busy.kill()
+
 # 12. two projects do not share a daemon
 A, B = project("alpha"), project("beta")
 duniya(A, "count", "--by", "3")

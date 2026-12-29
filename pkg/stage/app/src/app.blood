@@ -22,13 +22,16 @@ pub fn begin(j: ship.Journal) -> stage.Begun needs { ship.Linked, api.Ask, play.
     try { stage.begun(move image, play.Setup { sources: none, rehearser: [], files: j.place.packs.clone() }, clips, .None)? } catch { stage.NoPlace { why } => fail Stop { why } }
 }
 
-/// The session as a tape file in the player's folder: whoever makes the game plays it again with `duniya tape-run FILE --outside`.
-pub fn kept(j: ship.Journal, level: str, start: u64, r: stage.Run) -> bool needs { std.sys.Fs } {
+/// The session as a tape file in the player's folder: whoever makes the game plays it again with `duniya tape-run FILE --outside`. The plays before it stand beside it
+/// (`Journal.makes_way`). One in which no tick was made is no play, and what is there stays.
+pub fn kept(mut j: ship.Journal, level: str, start: u64, r: stage.Run) -> bool needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     let n = r.hashes.len()
-    let saved: Option<world.Saved> = if n == 0 { .None } else { .Some(world.Saved { tick: n, hash: r.hashes[n - 1] }) }
+    if n == 0 { return false }
+    j.makes_way()
+    let saved = Option.Some(world.Saved { tick: n, hash: r.hashes[n - 1] })
     world.TapeFile.encode(level, start, saved, [world.ImageAt { from_tick: 0, id: built.APP.half.clone() }], r.tape, mut out)
-    j.place.keep("session.tape", out.view_of().to_vec())
+    j.place.keep("${ship.SESSION}.tape", out.view_of().to_vec())
 }
 
 /// Plays a tape file and holds it to the hash it was saved with. `each` is asked after every tick.
@@ -50,19 +53,16 @@ fn replay(at: str, mut j: ship.Journal, mut r: stage.Run, s: play.Session, start
 }
 
 /// Plays a tape file and keeps what it sounds like from the tick `from` on as `listen.wav`, with no loudspeaker: the samples of `duniya listen`, whose ears
-/// are the same and begin as late. That command goes back to where it begins, and there everybody stands still for a moment and takes the next step from there: so
-/// it is here, or the feet would come down on other ticks.
+/// are the same and begin as late (`Ear.follows`): everybody goes on in the step they are in.
 pub fn listened(a: ship.Asked, from: u64, mut j: ship.Journal, mut r: stage.Run, s: play.Session, start: u64) needs { api.Ask, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let ears: Vec<stage.Ear> = []
     replay(a.replay, mut j, mut r, s, start) { mut run =>
         let look = camera.Look {}
         if stage.look_in(run.tape.at(run.tape.len() - 1).input(0)) is .Some(l) { look = l }
         if run.say.looks is .Some(to) { look = stage.look_to(to) }
-        if run.room.world.tick + 1 == from { run.settle() }
         if run.room.world.tick < from { return }
         if ears.is_empty() { ears.push(stage.Ear.new(run.room, from, std.u32.MAX.to_u64())) }
-        let seen = run.look(look, 1.0, sim.DT)
-        ears[0].tick(run, seen)
+        ears[0].follows(mut run, look)
     }?
     if ears.is_empty() { fail Stop { why: "the tape ends before tick $from" } }
     let clip = ears[0].clip("a tape")
@@ -84,7 +84,7 @@ fn by_pad(at: str, mut j: ship.Journal, mut r: stage.Run, s: play.Session, level
         frame.number += 1
     }
     if !h.broke.is_empty() { fail Stop { why: h.broke.clone() } }
-    let there = kept(j, level, start, r)
+    let there = kept(mut j, level, start, r)
     j.say("session ticks=${r.tape.len()} last=${hex(r.hashes[r.hashes.len() - 1])} kept=$there")
 }
 
@@ -93,8 +93,9 @@ pub fn unseen(a: ship.Asked, mut j: ship.Journal, mut r: stage.Run, s: play.Sess
     if !a.pad.is_empty() { by_pad(a.pad, mut j, mut r, s, level, start)? } else if !a.replay.is_empty() { replay(a.replay, mut j, mut r, s, start) { mut _run => () }? }
 }
 
-/// What the window shows first, through the window's own path but for the window: off screen, at the window's size, once the light has settled, with what the game puts on the screen.
-pub fn first(mut j: ship.Journal, mut r: stage.Run, s: play.Session) needs { gfx.Frames, api.Ask, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+/// What the window shows first, through the window's own path but for the window: off screen, at the window's size, once the light has settled, with what the game puts on the screen. `reckoned`
+/// goes before what the light says of its dots, unless it is 0.
+pub fn first(mut j: ship.Journal, mut r: stage.Run, s: play.Session, reckoned: u64 = 0) needs { gfx.Frames, api.Ask, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
     let lit = stage.Stage.new(r)
     lit.put()?
     for why in lit.shade() { j.say("it is drawn without: $why") }
@@ -109,6 +110,7 @@ pub fn first(mut j: ship.Journal, mut r: stage.Run, s: play.Session) needs { gfx
         let seen = r.look(look, 1.0, sim.DT)
         let f = lit.frame(r, seen, look, 1.0, false, stage.Corner {})
         f.seconds += (i.to_f32() - early) * sim.DT
+        if reckoned > 0 { f.reckon = gfx.Reckon { most: reckoned } }
         if words.over(mut r, s, stage.Looked { seen, t: 1.0 }, r.in_hand(), h.pause, gfx.Frames.sizes().output, .None) { gfx.Frames.write(mut words.canvas)? }
         let _ = gfx.Frames.draw(f)?
     }
@@ -137,10 +139,10 @@ fn in_window(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mu
     lit.put()?
     j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
     let words = stage.Speech.new()
-    host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
+    let ran = host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
         match turn(mut j, mut h, mut aloud, mixer, mut r, s, mut frame, began) {
             .Some(l) => {
-                if h.is_due(r) { let _ = kept(j, level, start, r) }
+                if h.is_due(r) { let _ = kept(mut j, level, start, r) }
                 let why = words.over_lit(mut r, s, l, h, frame.size)
                 if !why.is_empty() { j.say("STOPPED $why"); return host.NextFrame.Quit }
                 host.NextFrame.Show(lit.frame(r, l.seen, h.look, l.t, h.capsule, stage.Corner {}))
@@ -148,6 +150,8 @@ fn in_window(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mu
             .None => host.NextFrame.Quit,
         }
     })?
+    stage.dots_told { said => j.say(said) }
+    ran
 }
 
 /// The files that the level and its light name, a line each, models, pictures and skies: what `pkg/ship` puts into the bundle beside the program before it is sealed. None of them is read.
@@ -211,7 +215,7 @@ pub fn main() -> u8 {
         } }
         let _ = std.sync.Mutex.into_inner(move mixer)
         s.close()
-        let there = kept(j, level, start, r)
+        let there = kept(mut j, level, start, r)
         j.say("session ticks=${r.tape.len()} kept=$there")
         match ran {
             .None => stopped(mut j, "the window's run never began"),

@@ -1,4 +1,4 @@
-/// What a place brings to the chip: its meshes, pictures and bones, and the lists a frame fills with things and materials. It is apart from the pipelines and
+/// What a place brings to the chip: its meshes, pictures and bones, how many shadow maps its lamps share, and the lists a frame fills with things and materials. It is apart from the pipelines and
 /// from what is as large as the picture, so a layer that outlives one place can be given room for the next (`Frames.make_room`).
 namespace gfx
 
@@ -10,6 +10,8 @@ fn Sizes.stocked(s: Sizes, more: Sizes) -> Sizes {
         skinned: std.num.max(s.skinned, more.skinned), bends: std.num.max(s.bends, more.bends), bones: std.num.max(s.bones, more.bones)
         // Pictures are what is dear: no more of them than are wanted.
         images: more.images, image_dots: more.image_dots, large: more.large, large_dots: more.large_dots, skies: more.skies, sky_dots: more.sky_dots
+        // And neither more nor fewer shadow maps: a place looks the same whatever stood here before it.
+        shadows: more.shadows, shadow_dots: more.shadow_dots
         ..s
     }
 }
@@ -46,9 +48,7 @@ fn Goods.new(d: bgpu.Device, w: Works, s: Sizes) -> Goods needs { bgpu.Gpu, std.
     let storage = bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST
     let points = d.create_buffer(label: "points", size: s.points.to_u64() * SOLID_POINT_BYTES, usage: storage)
     let corners = d.create_buffer(label: "corners", size: s.corners.to_u64() * 4, usage: bgpu_types.BufferUsages.INDEX | bgpu_types.BufferUsages.COPY_DST)
-    let things = d.create_buffer(label: "things", size: s.things.to_u64() * THING_BYTES, usage: storage)
-    // Every thing once for the camera, once for each map of a lamp or of the far light, and once for each mirror.
-    let lists = d.create_buffer(label: "lists", size: s.things.to_u64() * (1 + s.shadows.to_u64() + MIRRORS.to_u64() + STAR_MAPS.to_u64()) * 4, usage: storage)
+    let (things, lists) = lists_for(d, s)
     let materials = d.create_buffer(label: "materials", size: s.materials.to_u64() * MATERIAL_BYTES, usage: storage)
     let skins = d.create_buffer(label: "skins", size: std.num.max(s.skinned, 1).to_u64() * SKIN_BYTES, usage: storage)
     let bones = d.create_buffer(label: "bones", size: std.num.max(s.bones, 1).to_u64() * BONE_BYTES, usage: storage)
@@ -65,19 +65,44 @@ fn Goods.new(d: bgpu.Device, w: Works, s: Sizes) -> Goods needs { bgpu.Gpu, std.
     ]
     Goods {
         points, corners, things, lists, materials, skins, bones, jobs, work, pictures, large, views, skies, skies_view: d.create_view(skies, dimension: .Some(.D2Array))
-        mesh_group: d.create_bind_group(label: "meshes", layout: w.mesh_layout, entries: [
-            .{ binding: 0, resource: points.as_entire_binding() }, .{ binding: 1, resource: things.as_entire_binding() }, .{ binding: 2, resource: lists.as_entire_binding() },
-            .{ binding: 3, resource: materials.as_entire_binding() }, .{ binding: 4, resource: .TextureView(views[0]) }, .{ binding: 5, resource: .TextureView(views[1]) },
-            .{ binding: 6, resource: .Sampler(w.wrap) }, .{ binding: 7, resource: .TextureView(w.water_view) }, .{ binding: 8, resource: .TextureView(views[2]) }, .{ binding: 9, resource: .TextureView(views[3]) },
-        ])
-        pools_group: d.create_bind_group(label: "pools", layout: w.pools_layout, entries: [
-            .{ binding: 0, resource: w.pools.as_entire_binding() }, .{ binding: 1, resource: w.roofs.as_entire_binding() }, .{ binding: 2, resource: .TextureView(views[0]) }, .{ binding: 3, resource: .TextureView(views[2]) }, .{ binding: 4, resource: .Sampler(w.smooth) },
-        ])
+        mesh_group: mesh_group_of(d, w, points, things, lists, materials, views)
+        pools_group: pools_from(d, w, views)
         skin_group: d.create_bind_group(label: "skin", layout: w.skin_layout, entries: [
             .{ binding: 0, resource: points.as_entire_binding() }, .{ binding: 1, resource: skins.as_entire_binding() }, .{ binding: 2, resource: bones.as_entire_binding() },
             .{ binding: 3, resource: jobs.as_entire_binding() }, .{ binding: 4, resource: work.as_entire_binding() },
         ])
     }
+}
+/// The things of a frame, and which of them each pass draws: every thing once for the camera, once for each map of a lamp or of the far light, and once for each mirror.
+fn lists_for(d: bgpu.Device, s: Sizes) -> (bgpu.Buffer, bgpu.Buffer) needs { bgpu.Gpu, std.Log } {
+    let storage = bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST
+    (d.create_buffer(label: "things", size: s.things.to_u64() * THING_BYTES, usage: storage), d.create_buffer(label: "lists", size: s.things.to_u64() * (1 + s.shadows.to_u64() + MIRRORS.to_u64() + STAR_MAPS.to_u64()) * 4, usage: storage))
+}
+fn mesh_group_of(d: bgpu.Device, w: Works, points: bgpu.Buffer, things: bgpu.Buffer, lists: bgpu.Buffer, materials: bgpu.Buffer, views: [bgpu.TextureView; 4]) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    d.create_bind_group(label: "meshes", layout: w.mesh_layout, entries: [
+        .{ binding: 0, resource: points.as_entire_binding() }, .{ binding: 1, resource: things.as_entire_binding() }, .{ binding: 2, resource: lists.as_entire_binding() },
+        .{ binding: 3, resource: materials.as_entire_binding() }, .{ binding: 4, resource: .TextureView(views[0]) }, .{ binding: 5, resource: .TextureView(views[1]) },
+        .{ binding: 6, resource: .Sampler(w.wrap) }, .{ binding: 7, resource: .TextureView(w.water_view) }, .{ binding: 8, resource: .TextureView(views[2]) }, .{ binding: 9, resource: .TextureView(views[3]) },
+    ])
+}
+/// Room for so many things in one frame, twice as many as were asked for last: only the two lists that hold them are made anew, and nothing that is drawn is lost.
+fn Studio.things_fit(s: Studio, mut g: Going, many: u64) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if many <= g.pack.sizes.things.to_u64() { return }
+    let o = g.stock()?
+    let sizes = Sizes { things: std.num.max(g.pack.sizes.things, 1024), ..g.pack.sizes }
+    while sizes.things.to_u64() < many { sizes.things *= 2 }
+    let (things, lists) = lists_for(s.device, sizes)
+    let group = mesh_group_of(s.device, s.works, o.points, things, lists, o.materials, o.views)
+    wrong(s.device, "making room for $many things")?
+    s.device.drop(bgpu.AnyResource.BindGroup(o.mesh_group))
+    for x in [o.things, o.lists] { s.device.drop(bgpu.AnyResource.Buffer(x)) }
+    g.goods = .Some(Goods { things, lists, mesh_group: group, ..o })
+    g.pack.sizes.things = sizes.things
+}
+fn pools_from(d: bgpu.Device, w: Works, views: [bgpu.TextureView; 4]) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    d.create_bind_group(label: "pools", layout: w.pools_layout, entries: [
+        .{ binding: 0, resource: w.pools.as_entire_binding() }, .{ binding: 1, resource: w.roofs.as_entire_binding() }, .{ binding: 2, resource: .TextureView(views[0]) }, .{ binding: 3, resource: .TextureView(views[2]) }, .{ binding: 4, resource: .Sampler(w.smooth) },
+    ])
 }
 /// Pictures of one size with their smaller copies; one dot when there are to be none.
 fn picture_list(d: bgpu.Device, label: str, many: u32, dots: u32) -> bgpu.Texture needs { bgpu.Gpu, std.Log } {
@@ -88,7 +113,7 @@ fn picture_list(d: bgpu.Device, label: str, many: u32, dots: u32) -> bgpu.Textur
 
 fn Goods.drop(o: Goods, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
     for x in [o.mesh_group, o.skin_group, o.pools_group] { d.drop(bgpu.AnyResource.BindGroup(x)) }
-    d.drop(bgpu.AnyResource.TextureView(o.skies_view))
+    for x in [o.skies_view] { d.drop(bgpu.AnyResource.TextureView(x)) }
     for x in o.views { d.drop(bgpu.AnyResource.TextureView(x)) }
     for x in [o.pictures, o.large, o.skies] { d.drop(bgpu.AnyResource.Texture(x)) }
     for x in [o.points, o.corners, o.things, o.lists, o.materials, o.skins, o.bones, o.jobs, o.work] { d.drop(bgpu.AnyResource.Buffer(x)) }

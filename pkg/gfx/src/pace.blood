@@ -1,0 +1,98 @@
+/// What a window's frames took by the chip's own clock, read without waiting for one: each frame leaves two marks, and they are fetched two frames later, when that frame is known to be over.
+/// None of this is there for a game whose dots do not follow the time (steady.blood).
+namespace gfx
+
+/// Marks for so many frames at once: two on their way to the chip, one whose marks are on their way back, one to spare.
+const PACES: u64 = 4
+@derive(Copy) struct Pace { sets: [bgpu.QuerySet; 4], out: [bgpu.Buffer; 4], back: [bgpu.Buffer; 4]
+    /// 0 is free, 1 has marks, 2 is on its way back.
+    is: [u8; 4] = [0; 4]
+    turn: u64 = 0
+    /// When the frame before this one was over: what a frame waited for that one is not its own.
+    over: u64 = 0 }
+
+fn Pace.new(d: bgpu.Device) -> Pace needs { bgpu.Gpu, std.Log } {
+    let sets = [d.create_query_set(label: "pace", ty: .Timestamp, count: 2) for _ in 0..PACES]
+    let out = [d.create_buffer(label: "pace", size: 16, usage: bgpu_types.BufferUsages.QUERY_RESOLVE | bgpu_types.BufferUsages.COPY_SRC) for _ in 0..PACES]
+    let back = [d.create_buffer(label: "pace, copied", size: 16, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ) for _ in 0..PACES]
+    Pace { sets: [sets[0], sets[1], sets[2], sets[3]], out: [out[0], out[1], out[2], out[3]], back: [back[0], back[1], back[2], back[3]] }
+}
+
+/// Takes what has come back, sends for the marks of the frame that is surely over, and says where this one is to leave its own. After `wait_for_room`, which is what makes the frame before the
+/// last one over.
+fn Studio.paced(s: Studio, mut g: Going, f: Frame) -> Option<bgpu.QuerySet> needs { bgpu.Gpu, std.Log } {
+    if !s.clock || s.how.timed || g.told || !f.reckon.follows() { return .None }
+    let d: view bgpu.Device = s.device
+    let p = g.pace ?? Pace.new(d)
+    p.turn += 1
+    for i in 1..PACES + 1 {
+        let k = (p.turn + i) % PACES
+        if p.is[k] != 2 { continue }
+        match d.map_status(p.back[k]) {
+            .Mapped(_) => {
+                if try { d.read_mapped(p.back[k])? } is .Ok(bytes) {
+                    let (begun, over) = (std.num.max(long(bytes, 0), p.over), long(bytes, 8))
+                    // A chip that was asleep gives marks that make no sense.
+                    if over > begun { let _ = g.steady.took((over - begun).to_f32() * s.period / 1000000.0); p.over = over }
+                }
+                d.unmap(p.back[k])
+                p.is[k] = 0
+            },
+            .Failed(_) => { d.unmap(p.back[k]); p.is[k] = 0 },
+            _ => {},
+        }
+    }
+    let gone = (p.turn + PACES - 2) % PACES
+    if p.is[gone] == 1 {
+        let e = d.create_command_encoder()
+        e.resolve_query_set(p.sets[gone], 0..2, p.out[gone], 0)
+        e.copy_buffer_to_buffer(p.out[gone], 0, p.back[gone], 0, .Some(16))
+        let _ = d.submit([e.finish()])
+        let _ = d.map_async(p.back[gone], .Read)
+        p.is[gone] = 2
+    }
+    let now = p.turn % PACES
+    let free = p.is[now] == 0
+    if free { p.is[now] = 1 }
+    g.pace = .Some(p)
+    if free { .Some(p.sets[now]) } else { .None }
+}
+
+/// How many dots a window's frame has: what it asks for, or what the time allows of that.
+fn Going.dots(mut g: Going, f: Frame) -> u64 {
+    if !f.reckon.follows() { return f.reckon.most }
+    g.steady.asked(f.reckon)
+    g.steady.dots()
+}
+/// The picture is of so many dots from this frame on; 0 is as the layer was told (`Frames.sized`). What is as large as what is shown stays, with the history that our own enlarging goes by: a
+/// change is not seen as a cut.
+fn Studio.reckons(s: Studio, mut g: Going, dots: u64) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    let most = if dots == 0 { g.asked } else { dots }
+    if most == g.pack.sizes.reckoned { return }
+    let to = Sizes { reckoned: most, ..g.pack.sizes }.shown_at(g.pack.sizes.output)
+    if to.fault() is .Some(why) { fail GpuError { why } }
+    s.resized(mut g, to)?
+}
+/// What is drawn on is of these sizes from here on. The place's budgets are as they were. What went by the frame before is kept where it is still of the right size (`Studio.want`).
+fn Studio.resized(s: Studio, mut g: Going, to: Sizes) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    let same = to.inner == g.pack.sizes.inner && to.output == g.pack.sizes.output
+    g.pack.sizes = to
+    let .Some(t) = std.mem.replace(mut g.sheets, .None) else { fail GpuError { why: "there is no picture to draw on: the last change of size failed" } }
+    if !same {
+        // What is on its way still draws on the old ones.
+        let _ = try { s.device.poll()? }
+        t.needs = .None
+        // What MetalFX made is for one size only.
+        if t.scaler is .Some(_) { t.give_back(s.device, Leaf.Time.at()) }
+        s.device.drop(bgpu.AnyResource.BindGroup(t.clusters_group))
+        let (old, grid) = (t.clusters, to.grid())
+        t.clusters = s.device.create_buffer(label: "clusters", size: (grid[0] * grid[1] * grid[2]).to_u64() * 16, usage: bgpu_types.BufferUsages.STORAGE)
+        t.clusters_group = clusters_from(s.device, t.works, t.works.globals, t.clusters)
+        s.let_optics_go(mut t)
+        s.let_planar_go(mut t)
+        s.regroup(mut t, g.stock()?)
+        s.device.drop(bgpu.AnyResource.Buffer(old))
+    }
+    t.sizes = to
+    g.sheets = .Some(move t)
+}

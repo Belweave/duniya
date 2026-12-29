@@ -54,6 +54,37 @@ P_SAID = "a part or a model that is not there is said in words"
 RAIN = "rain wets a model under the open sky"
 TOLD = "a swap says which parts of which model"
 LONG = "an animal, which has a skeleton and is longer"
+FORTH = "pkg/stage/src/forth"
+F_WAY = "what a game shows is drawn on its way between two ticks"
+F_JUMPS = "one that is somewhere at once was never between"
+F_BODY = "a game is told how a body is turned and spins"
+F_WORDS = "a form that is not there, a number that is there twice"
+F_WORLD = "another form is the same world"
+F_AGAIN = "asked again for the same tick"
+F_MANY = "many that come and go are found again"
+F_TOOK = "a form that a swap brings is said by its name"
+F_POST = "a lamp on a brought post shines past it"
+G_TINT = "a thing's tint and its part of a glow"
+G_ROOM = "a frame of more things than there was room for"
+V_TYRE = "a tyre holds best a little before it slides"
+V_KART = "a kart for hire on a plain"
+V_LOCK = "wheels that do not lock stop sooner"
+V_MOTOR = "a motor pulls by its curve"
+V_AXLES = "weight lies on axles as on a beam"
+V_STEPS = "a body in small steps goes on as a thrown one"
+V_SEA = "a sea is as high as its waves"
+V_HULL = "a boat lies in the water by its weight"
+V_FIN = "a fin lifts to its side"
+V_SAIL = "a screw pulls hardest at a stand"
+V_FLY = "what is held steady comes to what the hand wants"
+V_PILOT = "somebody who flies never pulls a wing past where it lets go"
+V_ALONG = "who goes along a line gets on"
+V_PACE = "a good driver's line stays on the road"
+V_DRIVER = "who drives steers at the line"
+V_HELD = "two bodies are held as was said"
+V_REFUSED = "what cannot be joined is not"
+V_FORCE = "a force holds a body up through a tick"
+F_PAINT = "a form of a stuff that nothing had before"
 # (what the fault is, package, file, text to find, text to put, what must catch it)
 PLANTS = [
     ("roughness is taken from red", "props", LOOK, "[p.rgba[i * 4 + 1].to_f32() / 255.0 * k.rough", "[p.rgba[i * 4].to_f32() / 255.0 * k.rough", CRATE),
@@ -134,12 +165,63 @@ PLANTS = [
     ("part: what is no number is drawn", "stage", S_PARTS, "if p.fault() is .Some(why) {", "if p.fault() is .Some(why) && why.is_empty() {", P_SAID),
     ("wet: a roof keeps nothing dry", "stage", S_PARTS, "if a.abs() <= 1.0 && b.abs() <= 1.0 &&", "if false &&", RAIN),
     ("wet: the game's word for a material is not heard", "stage", S_PARTS, "for (name, w) in m.wets { if", "for (name, w) in m.wets { if false &&", RAIN),
-    ("wet: two of one file are wet alike", "stage", S_PARTS, "s.brought[n][i].material = mine", "s.materials[from.to_u64()] = s.materials[mine.to_u64()]", RAIN),
+    ("wet: two of one file are wet alike", "stage", S_PARTS, "its[i].material = mine", "s.materials[from.to_u64()] = s.materials[mine.to_u64()]", RAIN),
     ("long: an animal is its rest's triangles", "props", SHAPE, "(asked is .ByRule && b.jointed) { return b.long", "(asked is .ByRule && false) { return b.long", LONG),
     ("long: its slab is as wide as it is long", "props", SHAPE, "let half = std.f32.max(if along_x { wide_x } else { wide_z }, r)", "let half = r", LONG),
     ("swap: the parts a game moves are not told", "stage", "pkg/stage/src/took", 'if p.model is .Some(m) { for n in m.parts {', 'if p.model is .Some(m) && m.parts.is_empty() { for n in m.parts {', TOLD),
     ("swap: what of a model is another is not told", "stage", "pkg/stage/src/took", 'if x == "model" {', 'if x == "mode" {', TOLD),
     ("a log does not say with which models", "walk", WITH, '["${f.hash} ${f.name}" for f in r.shelf.files]', "[]", R_MARK),
+    ('shown: it is where the last tick has it, not on its way', 'stage', FORTH, 'if t >= 1.0 || from == NONE_BEFORE { return gfx.Place', 'if true { return gfx.Place', F_WAY),
+    ('shown: a number is not looked for where the list has moved', 'stage', FORTH, '        let at = next\n        if at >= was.len || was[at] != now[i] {', '        let at = i\n        if at >= was.len {', F_MANY),
+    ('shown: one that is there twice is not told', 'stage', FORTH, '        if taken[at] { twice(i) }\n', '', F_WORDS),
+    ('shown: one that is somewhere at once slides there', 'stage', FORTH, '        if f.now[i].jumps { f.was[i] = NONE_BEFORE }\n', '', F_JUMPS),
+    ('shown: a leap in a tick of no picture is forgotten', 'stage', FORTH, '(!same && f.leapt[i] > last.tick)', '(!same && f.now[i].jumps)', F_JUMPS),
+    ('shown: a picture has nothing of the one before', 'stage', FORTH, 'let was = if cut { NONE_BEFORE }', 'let was = if true { NONE_BEFORE }', F_WAY),
+    ('shown: asked twice for a tick it stands still', 'stage', FORTH, '    if f.tick != .Some(tick) {\n', '    if true {\n', F_AGAIN),
+    ('shown: after a rewind it slides in', 'stage', FORTH, 'if tick == 0 || f.tick != .Some(tick - 1) { f.before.clear()', 'if tick == 0 { f.before.clear()', F_AGAIN),
+    ('shown: a swap leaves the forms that were', 'stage', FORTH, '    try { r.cast_forms(said.level, said.models)? } catch { NoPlace', '    try { if false { r.cast_forms(said.level, said.models)? } } catch { NoPlace', F_AGAIN),
+    ('shown: how far it is seen is not heeded', 'stage', FORTH, '(one.far > 0.0 && at.position.sub(eye).length() > one.far)', 'false', F_WAY),
+    ('shown: its tint does not reach the frame', 'stage', FORTH, 'casts: b.casts, tint: c_of(tint), lit })', 'casts: b.casts, lit })', F_WAY),
+    ('shown: a form that is not there is not told', 'stage', FORTH, 'if f.wrong.len() < 4 && !f.wrong.contains(y) { f.wrong.push(y.clone()) }', 'if false { f.wrong.push(y.clone()) }', F_WORDS),
+    ('shown: a form of more pieces is the first of them', 'stage', FORTH, '        for b in c.bits {\n', '        for b in c.bits.view_of()[0..1] {\n', F_WAY),
+    ('shown: forms are of the world', 'stage', "pkg/stage/src/brought", 'of_str("${s.level.standing()}")', 'of_str("${s.level}")', F_WORLD),
+    ('shown: the forms of a swap are not told', 'stage', "pkg/stage/src/took", 'one_by_one("form", forms_rows(was), forms_rows(now))', 'one_by_one("form", forms_rows(was), forms_rows(was))', F_TOOK),
+    ('shown: a tint is not packed', 'gfx', PACK, 'spans[t.solid.index.to_u64()].old, tint_word(t.tint)]', 'spans[t.solid.index.to_u64()].old, 0]', G_TINT),
+    ('shown: a part of a glow is not packed', 'gfx', PACK, '1.0 - std.f32.clamp(t.lit, 0.0, 1.0))', '0.0)', G_TINT),
+    ('shown: a frame has no room for more things than it began with', 'gfx', "pkg/gfx/src/goods", 'while sizes.things.to_u64() < many { sizes.things *= 2 }', 'while false { sizes.things *= 2 }', G_ROOM),
+    ('body: a push at a place is one at its middle', 'stage', "pkg/play/src/stage", 's.world[0].physics.push_at(s.of(body), vec3(impulse), vec3(place))', 's.world[0].physics.push(s.of(body), vec3(impulse))', F_BODY),
+    ('body: the speed of a place is that of the middle', 'stage', "pkg/play/src/stage", 's.world[0].physics.velocity_at(s.of(body), vec3(place))', 's.world[0].physics.linear_velocity(s.of(body))', F_BODY),
+    ('body: a slope is counted from a wall', 'stage', "pkg/kit/src/ask", 'std.f32.atan2(across, up)', 'std.f32.atan2(up, across)', F_BODY),
+    ('body: a ray does not say which piece', 'stage', "pkg/kit/src/ask", 'if h.piece.to_u64() < l.pieces.len() { .Some(h.piece.to_u64()) }', 'if h.piece.to_u64() < 1 { .Some(h.piece.to_u64()) }', F_BODY),
+    ('body: a point stays where its part was at rest', 'stage', "pkg/kit/src/shown", 'if own.known && own.place == up.place { at', 'if false { at', F_BODY),
+    ("body: a lamp's own post of a file is in its way", 'stage', "pkg/stage/src/lamps", '{ return r.modelled[i].with == r.light.names[place] }', '{ return false }', F_POST),
+    ('drive: a tyre never lets go', 'kit', "pkg/kit/src/drives", 'core.maths.sin(c * core.maths.atan2(b * slip, 1.0))', 'std.f32.min(slip, 1.0)', V_TYRE),
+    ('drive: what a tread keeps is not heeded', 'kit', "pkg/kit/src/drives", 'u.road.lets_go * (1.0 - t.keeps)', 'u.road.lets_go', V_TYRE),
+    ('drive: a spring has no damper', 'kit', "pkg/kit/src/drives", 'let damper = 2.0 * d.damps', 'let damper = 0.0 * d.damps', V_KART),
+    ("drive: the ground's grip is not asked", 'kit', "pkg/kit/src/drives", 'w.grip = t.grip * u.road.grip *', 'w.grip = t.grip *', V_KART),
+    ('drive: the hand to the right turns it to the left', 'kit', "pkg/kit/src/drives", '(0.0 - within(hand, -1.0, 1.0)) * s.reach(', 'within(hand, -1.0, 1.0) * s.reach(', V_KART),
+    ('drive: wheels lock', 'kit', "pkg/kit/src/drives", 'if most < brake { brake + (most - brake) * help } else { brake }', 'brake', V_LOCK),
+    ('drive: tied wheels turn as they like', 'kit', "pkg/kit/src/drives", '    wheels[one].turns -= j * a\n', '', V_LOCK),
+    ('drive: it changes no gear', 'kit', "pkg/kit/src/drives", 'if s.gear < top && shaft', 'if false && shaft', V_MOTOR),
+    ('drive: a brake never becomes going back', 'kit', "pkg/kit/src/drives", 'if goes_back && s.waits > 0.2 {', 'if false {', V_MOTOR),
+    ('drive: weight lies on every axle alike', 'kit', "pkg/kit/src/drives", '[kg * (q - s * z) / (n * q - s * s) for z in axles]', '[kg / n for _ in axles]', V_AXLES),
+    ('drive: as much steering at speed as at a stand', 'kit', "pkg/kit/src/drives", '    s.most + (std.f32.min(holds, s.most) - s.most) * s.eases\n', '    s.most\n', V_AXLES),
+    ('drive: a push beside the middle does not turn it', 'kit', "pkg/kit/src/drives", 'r.torque = r.torque.add(place.sub(r.pose.at).cross(force)) }', '}', V_STEPS),
+    ('float: a sea stands still', 'kit', "pkg/kit/src/floats", '- quick * seconds) / w.long', '- quick * 0.0) / w.long', V_SEA),
+    ('float: a hull is borne at its middle', 'kit', "pkg/kit/src/floats", 'r.push(at(0.0, heavy * FALLS * volume, 0.0), held)', 'r.pushes(at(0.0, heavy * FALLS * volume, 0.0))', V_HULL),
+    ('float: a fin never lets go', 'kit', "pkg/kit/src/floats", 'let gone = eased(within((degrees.abs() - f.lets_go) / 8.0, 0.0, 1.0))', 'let gone: f32 = 0.0', V_FIN),
+    ('float: a sail draws into the wind', 'kit', "pkg/kit/src/floats", 'let full = eased(within((from.abs() - 9.0) / 15.0, 0.0, 1.0))', 'let full: f32 = 1.0', V_SAIL),
+    ('fly: it is held at the wrong bank', 'kit', "pkg/kit/src/flies", 'within((bank - r.bank()) * k', 'within((r.bank() - bank) * k', V_FLY),
+    ('fly: a pilot pulls a wing until it lets go', 'kit', "pkg/kit/src/flies", '* soft - steep * 0.2\n', '* soft\n', V_PILOT),
+    ('course: who cuts across gets on', 'kit', "pkg/kit/src/course", '        if j == a.at || l.from(j, p) >= l.from(a.at, p) { break }\n        a.gone += ', '        if j == a.at || a.gone > 9000.0 { break }\n        a.gone += ', V_ALONG),
+    ('course: the wrong way is not told', 'kit', "pkg/kit/src/course", 'wrong: a.wrong > 0.5', 'wrong: false', V_ALONG),
+    ('course: a bend is taken at any pace', 'kit', "pkg/kit/src/course", 'v[i] = std.f32.min(v[i], root(v[j] * v[j] + 2.0 * brakes', 'v[i] = std.f32.max(v[i], root(v[j] * v[j] + 2.0 * brakes', V_PACE),
+    ('course: nobody is kept off', 'kit', "pkg/kit/src/course", '    d.pass = nearer(d.pass, want, dt * 5.0)\n', '    d.pass = 0.0\n', V_DRIVER),
+    ('joint: a hinge has no end', 'play', "pkg/phys/src/joints", 'enable_limit: j.limited, lower_angle: j.low, upper_angle: j.high, enable_spring', 'enable_limit: false, lower_angle: j.low, upper_angle: j.high, enable_spring', V_HELD),
+    ('joint: an old number names the next joint', 'play', "pkg/play/src/joined", 'if t & TICK_BITS == number >> 40 { .Some(j) } else { .None }', '.Some(j)', V_HELD),
+    ('joint: two that stand are joined', 'play', "pkg/play/src/joined", '!(s.is_loose(a) || s.is_loose(b)) || ', '', V_REFUSED),
+    ('joint: a force is given at once', 'play', "pkg/phys/src/world", 'w.inner.apply_force_to_center(id, v3(force), true)?;', 'w.inner.apply_linear_impulse_to_center(id, v3(force.scale(0.016666668)), true)?;', V_FORCE),
+    ('shown: a new stuff is not painted', 'stage', "pkg/stage/src/took", '    if a.patterns != b.patterns ||', '    if false ||', F_PAINT),
 ]
 
 def main():

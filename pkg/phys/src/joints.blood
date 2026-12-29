@@ -1,0 +1,155 @@
+/// What holds two bodies together: `World.join`, for joints that come and go while a world runs. All that a joint is lies in bbox3d's own state, `tag` too, so a world that went back
+/// has the joints of then, under the handles of then. A joint goes with either of its bodies.
+namespace phys
+
+/// What is left free between the two. The frames say where and which way.
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    /// Nothing: they are as one, or sway by the spring.
+    Weld,
+    /// They turn about the z axis of the frames. The limits are radians; the spring turns it to `rest`.
+    Hinge,
+    /// They turn about a point: `high` is how far the z axes may lean apart, in radians.
+    Ball,
+    /// The second goes along the x axis of the first frame and does not turn. The limits are metres; the spring takes it to `rest`.
+    Slide,
+    /// Two points keep a distance: `rest` metres; between `low` and `high` if it is limited, as a rope does with `low` 0; or by the spring about `rest`.
+    Rod,
+    /// The second is a wheel: up and down along the x axis of the first frame, by the spring and within the limits; it spins about the z axis of the second, and is steered about that x axis.
+    Wheel,
+}
+@derive(Copy, Eq, Show)
+pub struct Join {
+    pub kind: JoinKind = .Weld
+    pub a: Body
+    pub b: Body
+    pub frame_a: Frame = Frame {}
+    pub frame_b: Frame = Frame {}
+    pub limited: bool = false
+    pub low: f32 = 0.0
+    pub high: f32 = 0.0
+    pub rest: f32 = 0.0
+    /// Swings a second of the spring, 0 for none; and how soon it is over, 1 at once.
+    pub swings: f32 = 0.0
+    pub damps: f32 = 0.0
+    /// Whether the two collide with each other.
+    pub meets: bool = false
+    /// A number of the caller's, kept with it.
+    pub tag: u64 = 0
+}
+/// A joint as it is after a step.
+@derive(Copy, Eq, Show)
+pub struct JointNow {
+    /// How far it is turned (a hinge, a wheel's steering) in radians, or gone or apart (a slide, a rod) in metres.
+    pub at: f32 = 0.0
+    /// How fast a wheel spins, in radians a second, and a slide goes, in m/s.
+    pub speed: f32 = 0.0
+    /// What it holds with, in newtons and newton metres.
+    pub force: f32 = 0.0
+    pub torque: f32 = 0.0
+}
+
+priv fn joint_id(w: World, j: Joint) -> bbox3d.JointId fails { Refusal } {
+    bbox3d.JointId { index1: j.handle.index.to_i32(), world: w.number, generation: generation(j.handle, w.number)? }
+}
+
+pub fn World.join(mut w: World, j: Join) -> Joint fails { Refusal } {
+    if !(j.low <= j.high) || j.swings < 0.0 || j.damps < 0.0 || j.a == j.b { fail .Invalid }
+    let base = joint_base(w, j.a, j.b, j.frame_a, j.frame_b)?
+    base.user_data = j.tag
+    base.collide_connected = j.meets
+    let sprung = j.swings > 0.0
+    let id = try {
+        match j.kind {
+            .Weld => w.inner.create_weld_joint(bbox3d.WeldJointDef { base, linear_hertz: j.swings, angular_hertz: j.swings, linear_damping_ratio: j.damps, angular_damping_ratio: j.damps })?,
+            .Hinge => w.inner.create_revolute_joint(bbox3d.RevoluteJointDef { base, enable_limit: j.limited, lower_angle: j.low, upper_angle: j.high, enable_spring: sprung, hertz: j.swings, damping_ratio: j.damps, target_angle: j.rest })?,
+            .Ball => w.inner.create_spherical_joint(bbox3d.SphericalJointDef { base, enable_cone_limit: j.limited, cone_angle: j.high })?,
+            .Slide => w.inner.create_prismatic_joint(bbox3d.PrismaticJointDef { base, enable_limit: j.limited, lower_translation: j.low, upper_translation: j.high, enable_spring: sprung, hertz: j.swings, damping_ratio: j.damps, target_translation: j.rest })?,
+            // A rope is a spring of no strength with an end.
+            .Rod => w.inner.create_distance_joint(bbox3d.DistanceJointDef { base, length: j.rest, enable_spring: sprung || j.limited, hertz: j.swings, damping_ratio: j.damps, enable_limit: j.limited, min_length: j.low, max_length: j.high })?,
+            .Wheel => w.inner.create_wheel_joint(bbox3d.WheelJointDef { base, enable_suspension_spring: sprung, suspension_hertz: j.swings, suspension_damping_ratio: j.damps, enable_suspension_limit: j.limited, lower_suspension_limit: j.low, upper_suspension_limit: j.high })?,
+        }
+    } catch { e => fail refused(e) }
+    joint_of(id)
+}
+/// Takes a joint away. What it held wakes.
+pub fn World.unjoin(mut w: World, j: Joint) fails { Refusal } {
+    let id = joint_id(w, j)?
+    try { w.inner.destroy_joint(id, true)? } catch { e => fail refused(e) }
+}
+/// The tag it was made with.
+pub fn World.joint_tag(w: World, j: Joint) -> u64 fails { Refusal } { let id = joint_id(w, j)?; try { w.inner.joint_user_data(id)? } catch { e => fail refused(e) } }
+/// The number this world was made with: a part of its handles.
+pub fn World.number_of(w: World) -> u16 { w.number }
+/// How many joints there are.
+pub fn World.joints(w: World) -> u32 { w.inner.counters().joint_count.to_u32() }
+/// How many joints a body has.
+pub fn World.joints_at(w: World, b: Body) -> u32 fails { Refusal } { let id = body_id(w, b)?; try { w.inner.joint_count(id)?.to_u32() } catch { e => fail refused(e) } }
+
+pub fn World.joint_now(w: World, j: Joint) -> JointNow fails { Refusal } {
+    let id = joint_id(w, j)?
+    try {
+        let now = JointNow { force: w.inner.joint_constraint_force(id)?.length(), torque: w.inner.joint_constraint_torque(id)?.length() }
+        match w.inner.joint_type(id)? {
+            .Revolute => now.at = w.inner.revolute_angle(id)?,
+            .Prismatic => { now.at = w.inner.prismatic_translation(id)?; now.speed = w.inner.prismatic_speed(id)? },
+            .Distance => now.at = w.inner.distance_current_length(id)?,
+            .Wheel => { now.at = w.inner.wheel_steering_angle(id)?; now.speed = w.inner.wheel_spin_speed(id)? },
+            _ => {},
+        }
+        now
+    } catch { e => fail refused(e) }
+}
+/// Its motor: a hinge or a wheel to `speed` radians a second with no more than `most` newton metres, a slide or a rope to so many m/s with so many newtons. With `most` 0 it has none.
+pub fn World.run_joint(mut w: World, j: Joint, speed: f32, most: f32) fails { Refusal } {
+    let id = joint_id(w, j)?
+    let on = most > 0.0
+    try {
+        match w.inner.joint_type(id)? {
+            .Revolute => { w.inner.enable_revolute_motor(id, on)?; w.inner.set_revolute_motor_speed(id, speed)?; w.inner.set_max_revolute_motor_torque(id, most)? },
+            .Prismatic => { w.inner.enable_prismatic_motor(id, on)?; w.inner.set_prismatic_motor_speed(id, speed)?; w.inner.set_max_prismatic_motor_force(id, most)? },
+            .Distance => { w.inner.enable_distance_motor(id, on)?; w.inner.set_distance_motor_speed(id, speed)?; w.inner.set_max_distance_motor_force(id, most)? },
+            .Wheel => { w.inner.enable_wheel_spin_motor(id, on)?; w.inner.set_wheel_spin_motor_speed(id, speed)?; w.inner.set_max_wheel_spin_torque(id, most)? },
+            _ => fail bbox3d.WorldError.WrongJointType,
+        }
+        w.inner.wake_joint_bodies(id)?
+    } catch { e => fail refused(e) }
+}
+/// Where it is to be: a hinge turned so far and a slide gone so far, by a spring of so many swings a second; a rod or a rope so long; a wheel steered so far, with no more than `most` newton metres.
+pub fn World.aim_joint(mut w: World, j: Joint, to: f32, swings: f32, damps: f32, most: f32) fails { Refusal } {
+    let id = joint_id(w, j)?
+    try {
+        match w.inner.joint_type(id)? {
+            .Revolute => { w.inner.enable_revolute_spring(id, swings > 0.0)?; w.inner.set_revolute_spring_hertz(id, swings)?; w.inner.set_revolute_spring_damping_ratio(id, damps)?; w.inner.set_revolute_target_angle(id, to)? },
+            .Prismatic => { w.inner.enable_prismatic_spring(id, swings > 0.0)?; w.inner.set_prismatic_spring_hertz(id, swings)?; w.inner.set_prismatic_spring_damping_ratio(id, damps)?; w.inner.set_prismatic_target_translation(id, to)? },
+            .Distance => {
+                w.inner.set_distance_length(id, to)?
+                if w.inner.is_distance_limit_enabled(id)? { w.inner.set_distance_length_range(id, w.inner.distance_min_length(id)?, to)? }
+            },
+            .Wheel => { w.inner.enable_wheel_steering(id, true)?; w.inner.set_wheel_steering_hertz(id, swings)?; w.inner.set_wheel_steering_damping_ratio(id, damps)?; w.inner.set_max_wheel_steering_torque(id, most)?; w.inner.set_wheel_target_steering_angle(id, to)? },
+            _ => fail bbox3d.WorldError.WrongJointType,
+        }
+        w.inner.wake_joint_bodies(id)?
+    } catch { e => fail refused(e) }
+}
+
+// ---- how a body's weight lies
+
+/// Its kilograms, where the middle of them is from its origin, and how hard it is to turn about that middle along its own x, y and z, in kg m².
+@derive(Copy, Eq, Show)
+pub struct Weight { pub kg: f32 = 0.0, pub middle: Vec3 = Vec3 {}, pub heft: Vec3 = Vec3 {} }
+pub fn World.weight(w: World, b: Body) -> Weight fails { Refusal } {
+    let id = body_id(w, b)?
+    let m = try { w.inner.body_mass_data(id)? } catch { e => fail refused(e) }
+    Weight { kg: m.mass, middle: from_v3(m.center), heft: Vec3.new(m.inertia.cx.x, m.inertia.cy.y, m.inertia.cz.z) }
+}
+/// Gives a loose body another weight than its shapes have. It stays until a shape or the kind of the body is changed.
+pub fn World.set_weight(mut w: World, b: Body, m: Weight) fails { Refusal } {
+    let id = body_id(w, b)?
+    if !(m.kg > 0.0 && m.heft.x > 0.0 && m.heft.y > 0.0 && m.heft.z > 0.0) { fail .Invalid }
+    let turns = bbox3d.Matrix3 { cx: bbox3d.Vec3.new(m.heft.x, 0.0, 0.0), cy: bbox3d.Vec3.new(0.0, m.heft.y, 0.0), cz: bbox3d.Vec3.new(0.0, 0.0, m.heft.z) }
+    try {
+        if w.inner.body_type(id)? != .Dynamic { fail bbox3d.WorldError.InvalidInput }
+        w.inner.set_mass_data(id, bbox3d.MassData { mass: m.kg, center: v3(m.middle), inertia: turns })?
+    } catch { e => fail refused(e) }
+}

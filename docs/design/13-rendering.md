@@ -81,7 +81,7 @@ A picture for glow, the size of water and light through a thin thing are a few l
 thin cloth with a wide shadowed lamp behind it 0.73, rain 0.51 (6,142 particles), mist 0.49, steam 0.39, smoke 0.37, fire 0.32, dust 0.28 (2,500), snow 0.25 (7,600), glass 0.23, sparks 0.20, a sign lit by a picture 0.16, fireflies 0.13, a paper lantern 0.12, wet ground 0.07, the grade 0.02.
 What is large on the picture is dear, not what is many.
 
-**Quality in steps** (D-166). One number takes the same things away in the same order for every game: `Sizes.at_quality`, `Parts.at_quality`. The same film, the same way, milliseconds:
+**Steps for a slower machine** (D-166). A game's light has a word for each part since D-187, and the steps are functions in its own files. For whoever draws with `gfx` alone there are `Sizes.at_quality` and `Parts.at_quality`. The same film, the same way, milliseconds:
 
 | Step | What goes | median | 99th of 100 |
 |---|---|---|---|
@@ -348,9 +348,9 @@ At night there is no sun, many lamps that can be baked, and a few lights that mo
 
 - A light part says `shadow: Never` or `shadow: Wanted(priority)`.
 - Presentation gives a shadow map to at most **N = 3** `Wanted` spots, by priority, then by size on
-  screen. N is a budget in `gfx`. The grey room asks for six: it is a small place that nothing else is drawn in. Three spots took 1.29 to 1.76 ms of the 1.8 in the alley.
+  screen. A lamp to all sides takes six (section 18). N is a budget in `gfx`. The grey room asks for six: it is a small place that nothing else is drawn in. Three spots took 1.29 to 1.76 ms of the 1.8 in the alley.
 - A shadow fades in and out over about ten frames. Nothing switches in one frame (section 9).
-- A spot's map is 1024² and is redrawn only when the light, or something in its cone, moved. With
+- A spot's map is 1024² of 16 bits and is redrawn only when the light, or something in its cone, moved. With
   no sun, the 1.8 ms shadow line pays for the spots. In a level with a sun they share it and N falls.
 - `lint` is to fail a chunk in which more than N lights of the top priority can be seen from one place,
   and to say where.
@@ -585,10 +585,99 @@ stall has room for more. At quality 1 all of it fits.
 **On a page** all of it is there: the test yard's tape came to the hash of the Mac in Chrome 159 with no window, and its last picture was 0.6 of 255 apart in the mean. At 1920x1200 one frame followed the other in 16.7 ms, 17.6 for the 99th of 100, and in 8.1 with no rate to keep (Apple M4, December 2026, on a quiet machine). Two things differ. The upscale is our own, as
 everywhere but on Metal. And a browser tells of a shader's fault some frames later and does not say whose it was, so there the picture stops and the small renderer goes on; on the Mac the line is named. Find the fault there first.
 
-**A round lamp's shadow** is not built. It would be six maps, one for each side of a cube, drawn in every frame in which something near it moved, and six of the eight places for maps. Three cones' maps cost the proof place 1.1 ms, drawn and looked into softly, so six would be about 2.1 (reckoned from that, on the Apple M4; not measured). A lamp that hangs under a
-ceiling is a cone of 148 degrees, which has one map and leaves the ceiling dark; that is what to use.
+**A lamp to all sides throws shadows when its game asks for it** (`round_shadow`, D-183). It has six maps, one to each side of a cube, a little wider than a quarter turn so that a soft look near an edge stays in its own map: there are no seams. Each map rests by itself, by a hash of the lamp and of what it sees, and a side that lights nothing in the picture is not drawn.
+Cones and lanterns have their maps out of one store, 1 to 32 of them, whose number and dots the light file says. What is asked for is ranked by its priority and then by how large its light is in the picture; for a lantern that is reckoned from a place half its reach ahead of the camera, so that of several one stands among, those ahead come first. A lamp has all
+its maps or none. Who has none is named in the receipt. The store is there from the first lamp that asks and is given back as every picture is (D-187): a place where none asks has none. A light of the game's own (`light_of`) is handed a lantern's light with its shadow in it, as a
+cone's is.
 
-## 19. Sources
+**All shadow maps have 16 bits a dot** (`MAP_BITS`), those of suns too. Every chip smooths them, where an iPhone smooths 32 only from the A17 on, and they are half the bytes. A lamp's map begins at 3 thousandths of its reach and no nearer than before, so that at its reach a place is known to a quarter of a hundredth of the way.
+Against 32 bits, in 18 pictures of five places (the starter's yard, a lantern in it, a street with a lantern that reaches 34 m and a beam that reaches 70, the Pump House, Marble at noon): 0.01 to 0.10 of 255 apart in the mean, at most 0.05 per cent of the dots more than 8 of 255, all of them on the edges of shadows, and no speckle and no gap. A map that is drawn has one pass, cleared
+at its beginning, and a map that rests has none.
+
+What it costs the chip, in milliseconds a frame (MacBook Air M3, off screen, a film at 1920x1200, December 2026, on a quiet machine). Lanterns at rest cost the looking into their maps; those that move, swinging on a wire, have all six drawn anew every tick.
+
+| Things near | No lamp | One, no shadow | One, at rest | One, moving | Four, no shadow | Four, at rest | Four, moving |
+|---|---|---|---|---|---|---|---|
+| 20 | 8.33 | 8.38 | 9.33 | 9.62 | 8.53 | 10.86 | 11.90 |
+| 300 | 8.77 | 8.82 | 9.88 | 10.03 | 8.95 | 11.59 | 12.66 |
+
+The table was taken while the maps had 32 bits. With 16 it was timed only on a busy machine, 300 things and nine films each: the quickest were 11.33 against 11.57 for four at rest and 12.35 against 12.65 for four that move.
+
+With `bulb: 0.0`, a sharp shadow that is looked up without the search for its width, one at rest is 9.02 and four are 9.73. A place with no such lamp takes what it took before (8.32 and 8.79), and its pictures are the same to the byte. A small thing near a wide lamp is the hard case: the limit on how much of a lamp one thing may hide, which cones have, gave a post's
+shadow a hard edge three metres on, so a lantern looks over more of its lamp and has a limit of its own.
+
+## 19. A frame pays only for what it uses (D-187)
+
+**What is absent is not there.** `Frame.needs` (`pkg/gfx/src/needs.blood`) tells from the frame alone what must be there: a yes or a no for each extra. The pictures (`sheets.blood`), the pipelines (`kits.blood`), the bits
+that the shaders ask and the count of bytes all go by it, so none can say another thing than the next. An extra is needed when the frame asks for it and something in the place shows it. Each such case is exact: from a
+roughness of 0.6 on a surface mirrors nothing at all, so where the smoothest dot of the smoothest thing is over that no ray is sent; a picture that makes a surface smoother is looked at once, when it is brought. Marble,
+the Pump House and the test yard are drawn to the dot as they were before, by our own upscale and by MetalFX.
+
+**When it is made.** Pictures come with the first frame that needs them and go when none has for 240 frames, so a turn of the head makes nothing anew. Shaders come once. A place hands over, while it loads, a frame for
+each look that it can turn into, with every effect going on, and one with all of them together: no pipeline is made while somebody plays (D-110), and a test draws a storm, steam and a lens to see that.
+
+**The count.** The bytes that each pass writes and reads and that all pictures hold are a table, in the README of [`gfx`](../../pkg/gfx/README.md#a-frame-has-only-what-it-needs) and to the letter in `weight_tests.blood`.
+The same test draws each row and asks the chip how many pictures it has and how many bytes it set aside for them.
+
+**A light of the game's own, or none.** Two more kinds of shader beside those of section 18: what a surface throws back of one lamp's light, and the curve from light to picture. With either no light of ours is
+reckoned: the engine still finds which lamps reach a dot and whether a shadow lies there. If the frame then has no air, glass, particles, glare or lens it is short (`short.blood`): one pass over the things, light and
+curve and words in it, straight to the screen; each dot from four if edges are to be smooth, which in tiles moves no byte more. Enlarged, or with a last look that asks for other dots, it is two passes. With any of our
+extras the same functions light the long frame.
+
+**What it costs.** One yard, four light files, off screen on an Apple M4 on a quiet machine (29 December 2026): the median of the chip's time for ten moments of one tape, each after 27 frames; bytes counted.
+
+| The yard's light | 1920x1200, ms | to and from memory, MB | held for the frame, MB | 2556x1179, our own upscale, ms |
+|---|---|---|---|---|
+| ours, as `duniya new` has it: rain, air, wet ground, glare | 7.61 | 117 + 131 | 111 | 6.88 |
+| a cartoon of its own light, three steps and ink | 1.7 | 37 + 40 | 37 | 2.04 |
+| one bit, 230,400 dots as blocks | 0.52 | 16 + 13 | 16 | 1.14 |
+| no light, every dot from four | 0.37 | 9 + 0 | 9 | 0.46 |
+
+The first row was 7.71 ms with the program before (four turns each, 7.4 to 8.1 and 7.3 to 7.9), the Pump House 8.1 and 8.2 before and after, Marble 7.0 before and 6.5 after: it has no air and, for most of its way, nothing clear, so it gives back 57 MB. No phone has timed any of it.
+
+**Dots that follow the time.** Between a least and a most of the game's own, held under so many milliseconds (`steady.blood`). The chip's own marks of a frame are fetched two frames later, so nothing waits; what a frame waited for the one before is not counted
+as its own. Twenty-four frames are looked at together and three quarters of them must be quick enough. Too slow: down at once, as far as the dots alone say, ten steps from most to least. Easy for two seconds and a half: up by one step,
+an eighth of the dots or less. After it had to go down nothing goes up for ten seconds, and for twice as long each time that it has to again soon after, up to five minutes: a place that is heavy and light by turns of five seconds has 15 changes in ten minutes and not 120, and ends with what its heavy part bears. Our own upscale does it, for its history is as large as the screen and lives on through a change;
+MetalFX is made for one size. The window says at its end what was chosen and how often. `look`, a take and the judge of a tape always have the most.
+
+## 20. Several views of one frame (D-188)
+
+A frame can name up to eight views (`gfx.Frame.views`, `views.blood`): each a camera, a place as shares of the picture, what of a frame it wants (its `Parts`, and a light, a curve and a way to its size of its own), or a
+picture that something in the world wears. A later one lies over an earlier one. One of no width costs nothing. With none the frame is what it was, and one view of the whole picture is that frame to the byte.
+
+**Once a frame:** figures are bent, things, materials and lamps are handed over, and lamps' maps are drawn. A lamp is chosen by the view that sees it best, and has its map if any view wants shadows. The maps lie on the frame's own `Sheets` and are lent to the views (`Studio.lend`); of a lamp to all sides those of its six are drawn that light something in any view, once for all of them. **Once a view:** which
+things lie in it, the lamps' clusters, the maps of the far light (they lie round where one looks from), air, mirrors, corners, glare, and what is kept from one frame to the next. Each view has its own `Sheets`, so what it
+does without has no picture and no pass (section 19), and what weighs a frame weighs all of its views.
+
+**Dots.** All views together have as many reckoned as one picture has: each is as fine as the whole would be. The view that takes the whole picture is enlarged as a frame's only one is; the others by our own upscale, for
+a scaler of MetalFX takes a quarter of a second to make and a view may come and go. While a view grows or shrinks it is drawn at the size it has and drawn out; when it has rested for eight frames its pictures are made
+for the new size. What is not drawn for 120 frames is given back.
+
+**A screen in the world** is drawn before what looks at it, and only when some view sees something that wears it. A screen that is seen in itself is drawn again for each depth, up to the number that is said (four at most), and
+beyond it is dark. Each is laid into the place's own album with its smaller copies, so it is looked at as every other picture is: a mirror, and later the far side of a door, take the light itself and are not bent twice.
+
+**A drawing.** A view with no light, nothing kept over time and none of the extras is one pass over the things, each dot from four: a map in a corner costs next to nothing.
+
+**What it cannot do yet.** Things are sorted out for each view by its own camera, so four views of a place with very many things draw each up to four times. Smoke and rain are as many in each view as in one picture. A view in the
+world is not seen in a flat mirror's picture anew: the mirror shows what the screen shows. `present` tells what the chip took for the whole, not for each view.
+
+**What it takes.** `pkg/gfx/tools/views.sh`: the proof place on a picture of 1920 by 1200, 1306 by 816 of its dots reckoned, frames back to back on a quiet M3, 200 of each in five rounds that take turns. Milliseconds of the chip, the middle
+one and what one of ten is over:
+
+| | whole | without shadows, haze, small things, mirrors, corners, glare and blur |
+|---|---|---|
+| one, nothing said | 8.5 (9.2) | |
+| one, named | 8.2 (8.6) | 4.7 (4.9) |
+| two beside each other | 7.7 (8.0) | 3.7 (6.6) |
+| two and a map in a corner | 7.7 (7.9) | |
+| four | 8.9 (9.1) | 4.2 (4.2) |
+| four at half the dots | 6.8 (7.0) | |
+| four drawn and not lit | | 4.0 (4.0) |
+
+So the dots are what costs, and they are shared out: four pictures take a twentieth more than one. Two take less than one: they are enlarged by our own way and not by MetalFX, there is a gap, and the second looks at another part of the place;
+which of these it is was not taken apart. A map in a corner is lost in the noise. But four drawings that fill the picture take nearly what four that are lit and have no extras do: a drawing is worth it for a small picture, not for a large one.
+
+## 21. Sources
 
 - Iwanicki, "Lighting Technology of The Last of Us", SIGGRAPH 2013.
 - Doghramachi, "Lighting Technology of The Last of Us Part II"; Saraswat, "Low-Level Optimizations"; Kovalovs, "Volumetric Effects"; Brinck and Tang, "The Technical Art", all of The Last of Us Part II, SIGGRAPH 2020.

@@ -27,6 +27,8 @@ COMES_LATE = "a sound that comes while the game is played: a loop comes in where
 MOUSE = "the mouse is taken only in a game that it turns the look of, and let go when that changes"
 NAMED = "a lamp that a game speaks of is meant by its name in the light that is drawn, and one that is gone is not dimmed"
 GOES_ON = "a world goes on when only what is seen is another, and what is on the chip is put there again"
+LIKELY = "all shaders of a place are made while it loads: none in its first frame, and none when what may come to it does"
+WORDS = "each word of what is reckoned is one thing of the frame, and with nothing said a frame is as it always was"
 ITEMS = "what a light has another of is said by name, and nothing is said of what is as it was"
 RAN = "a scene that ran is read as it ran: each shot over its own ticks, also the one that followed somebody"
 OWN_POST = "a cone with no shadow goes past what it is with, its own post, and what cuts another off is said by name"
@@ -50,8 +52,59 @@ BEHIND = "a mark over the head of somebody behind is at the foot, and goes along
 QUIET = "a picture whose words are those of the one before asks for no memory"
 MENU = "a game's menu: to go on makes no mark, a choice of the game's is a button in the next tick's record, and leaving ends the loop"
 
+SEATS_LOOK = "each has the camera of its seat, turned by the hands of that seat, and one with an eye of its own is where it is told"
+SLIDES = "a part slides between two ticks with its camera, a new one is simply there, and one that is gone takes nothing with it"
+TOLD = "a frame is told each with its part and what it goes without, knows it again in the next picture, and has none without a list"
+SCREENS = "a piece shows what a camera sees, a mirror as bright as it is, and with no camera on it it is dark"
+SCENE_ALL = "a scene that has the picture has all of it, and what stands in the world stays"
+OWN_EYES = "whoever's eyes a picture has is not in that one, and is in all the others"
+MARKED = "a mark stands in its own part, at that part's rim and by that part's camera, and one for a pane that is not there is not there"
+POINTER = "a pointer's ray is that of the picture it is over, also of one without perspective"
+EARS = "each that hears has its ears on its own player's head, or at what it is about, and one that has nobody hears if it is told to"
+NOT_TAKEN = "a list with a fault in it is not taken, and what is wrong is said by name"
+ALONE = "one of them alone has the whole of a picture, a screen as if one stood before it, and from a place of the asker's own there is one picture with the screens as they were"
+SETTLES = "a picture by itself goes on from its first frame in every pane, also in one that has just come"
+LESS_OF_IT = "what a pane is told to do without is not made, and only for that pane"
+CHANGED = "whoever takes a new image is told which panes are new, gone, elsewhere, seen otherwise or drawn otherwise"
+HANDED = "a game hands them over after each tick, and no hash and no tape knows of it"
+
 # (what the fault is, file, text to find, text to put, the test that must catch it, why it fails)
+FORMS_CAST = "what a game shows throws its shadow into the faces of a lantern: one that moves has the maps drawn that see it, one that rests lets them rest, and a form that is new after a swap throws one too"
+FROM_NOWHERE = "gone back to an earlier tick, or on to a later one, nothing that a game shows slides in: no shown thing, no part of a model, no lamp"
+STEPS = "who goes back to a tick is in the step they were in there, with everybody else, and so are those of the ticks after it"
+MIDDLE = "a run that is heard from its middle on has the sounds of the whole one, each at its tick and its place, whether it was played to there or gone back to"
+NOTHING_BEHIND = "where one begins to listen the camera has nothing behind it, whoever looked before"
+KEEPS = "no more is kept of how everybody stood than the daemon can go back, and of another figure nothing"
+L_ASKS = "a lamp to all sides throws shadows when it is asked to, as soft as its bulb is large, and one that is not asked throws none"
+L_MAPS = "a place has as many maps as its lanterns take beside six for its cones, or as many and as fine as its light says"
+L_NAMES = "lamps that have no map are told by name, with how many maps there are and what to do"
+L_STORE = "a light that wants another store of maps has it at once, in a window and in the daemon, and one that does not leaves the chip as it is"
+L_WITH = "what is with a lantern throws no shadow of it, and one that is shut in by what is not is told, with what shuts it in"
+L_MOVES = "a lantern that swings and one that is carried throw shadows from where they are"
+
 PLANTS = [
+    ("panes: every seat looks where the first does", "panes.blood", "if p.seat is .Some(s) { r.look_of(s) } else { look }", "look", SEATS_LOOK, "panes_tests.blood"),
+    ("panes: all are behind the first walker", "panes.blood", "        it.whose = whose\n", "        it.whose = 0\n", SEATS_LOOK, "the second is seen from"),
+    ("panes: a part leaps from tick to tick", "panes.blood", "{ r.panes_before[k] } else { p }", "{ p } else { p }", SLIDES, "r.split[0].at =="),
+    ("panes: another shot is glided to", "panes.blood", "b.shot == e.shot && r.hurried == 0 { b }", "r.hurried == 0 { b }", SLIDES, "60.0"),
+    ("panes: a camera's past is that of its place in the list", "panes.blood", "{ if k == key { was = .Some(c) } }", "{ if was is .None { was = .Some(c) } }", TOLD, "camera_before"),
+    ("panes: what a pane goes without is drawn", "panes.blood", "    v.parts = parts_without(all, lacks, flat)\n", "    v.parts = parts_without(all, [], flat)\n", TOLD, "!q.fog"),
+    ("panes: a screen keeps its last picture", "panes.blood", "fn Stage.dark_screens(mut s: Stage, mut f: gfx.Frame) {\n", "fn Stage.dark_screens(mut s: Stage, mut f: gfx.Frame) {\n    if true { s.eyes.clear(); return }\n", SCREENS, "brightest_of(dark"),
+    ("panes: a mirror is not turned about", "panes.blood", "if x.mirrors { .Turned } else { .Seen }", "if false { .Turned } else { .Seen }", SCREENS, "is .Turned"),
+    ("panes: a scene is one picture beside others", "panes.blood", "        if scene && p.on.is_empty() { continue }\n", "", SCENE_ALL, "r.split.len() == 2"),
+    ("panes: whoever's eyes one has is nowhere", "panes.blood", "{ out = out | gfx.View.bit(n) } }\n", "{ out = 255 } }\n", OWN_EYES, "and not in"),
+    ("panes: a mark is laid out in the first of them", "speech.blood", "{ at = seats[k]; there = true }", "{ at = seats[0]; there = true }", MARKED, "of right is at"),
+    ("panes: a click goes through the first lens", "panes.blood", "    let i = r.split_at(x, y) ?? 0\n", "    let i: u64 = 0\n", POINTER, "behind the camera of right"),
+    ("panes: the rays of a flat one begin at its far eye", "seats.blood", "if lens.near > 1.0 { lens.eye.add(way.scale(lens.near)) } else { lens.eye }", "lens.eye", POINTER, "in map"),
+    ("panes: one pair of ears for all", "heard.blood", "} else { m.others.push(sound.Listener { head: m.listener.head, ..e }) }", "}", EARS, "listen and not"),
+    ("panes: whoever drives hears on foot", "panes.blood", "{ .Some(k3c(way_between(all[i].view_before.about ?? b, b, t))) } else { .None }", "{ .None } else { .None }", EARS, "they listen at"),
+    ("panes: a list with a fault is taken", "panes.blood", "if r.panes_wrong.is_empty() { move said }", "if true { move said }", NOT_TAKEN, "does not say"),
+    ("panes: one alone keeps its part of the picture", "panes.blood", "    it.at = [0.0, 0.0, 1.0, 1.0]\n", "", ALONE, "r.split[0].at =="),
+    ("panes: from elsewhere there are no screens", "panes.blood", "    r.split.push(Split { seen })\n    for x in move rest { r.split.push(x) }\n", "    r.split.push(Split { seen })\n", ALONE, "r.split[0].seen == right"),
+    ("panes: a pane that has just come never settles", "filming.blood", "    then.goes_on()\n", "    then.cut = false\n", SETTLES, "begins anew"),
+    ("panes: a drawing is lit all the same", "panes.blood", "{ v.lit = .Some(.Nothing); v.finer", "{ v.finer", LESS_OF_IT, "f.views[1].lit =="),
+    ("panes: that one is gone is not told", "panes.blood", "if !there { out.push(", "if false { out.push(", CHANGED, "is gone"),
+    ("panes: they are not asked for when another holds the world", "asks.blood", "    r.takes_panes(move panes, seats_of(w))\n", "    let _ = panes.len()\n", HANDED, "p.r.panes == held"),
     ("a pan is taken for a yaw", "shots.blood", "let a = 180.0 - yaw.to_f64() * DEGREES;", "let a = yaw.to_f64() * DEGREES;", WAYS, "sub(look.ahead())"),
     ("the horizon leans to the other side", "draw.blood", "up.scale(c).add(p.look.right().scale(s))", "up.scale(c).sub(p.look.right().scale(s))", WAYS, "0.19"),
     ("a shot stands still between two ticks", "shots.blood", "f.ticks.to_f64() - 1.0 + t.to_f64()", "f.ticks.to_f64()", WHOLE, "its step changes by"),
@@ -77,7 +130,7 @@ PLANTS = [
     ("the arrow at the rim is a stroke", "speech.blood", "tail: long * u * 0.72 })", "tail: long * u * 0.1 })", RIM, "the arrow is"),
     ("who is behind and taller than one's eyes is pointed to at the top", "speech.blood", "(x, y - std.f32.min(deep, 0.0) * within.h * 6.0)", "(x, y)", BEHIND, "dots above the foot"),
     ("a phone's notch is not kept clear of", "speech.blood", "w.canvas.safe = safe\n", "w.canvas.safe = text.rect(0.0, 0.0, size.width.to_f32(), size.height.to_f32())\n", SAFE, "dots at the left"),
-    ("what stands on the screen is laid out anew in every picture", "speech.blood", "    let lens: Option<gfx.Lens> = if w.sight.camera", "    let more: Vec<f32> = Vec.with_capacity<f32>(4)\n    more.push(1.0)\n    let lens: Option<gfx.Lens> = if w.sight.camera", QUIET, "heap_budget_exceeded"),
+    ("what stands on the screen is laid out anew in every picture", "speech.blood", "    let all = text.rect(0.0, 0.0, wide, high)\n", "    let more: Vec<f32> = Vec.with_capacity<f32>(4)\n    more.push(1.0)\n    let all = text.rect(0.0, 0.0, wide, high)\n", QUIET, "heap_budget_exceeded"),
     ("a choice of the game's presses nothing", "hand.blood", "{ h.seats.presses = 1u64 << bit }", "{ h.seats.presses = 0 }", MENU, "the ticks' buttons are"),
     ("the press that sits one down acts at once", "seats.blood", "a.seats[i] = Seated { by: .Some(t), kind, look, mute: std.u64.MAX }", "a.seats[i] = Seated { by: .Some(t), kind, look }", TWO, "a[0].pressed == 0"),
     ("the second to come has the first one's seat", "seats.blood", "if a.seats[i].by is .None && free is .None { free = .Some(i) }", "if free is .None { free = .Some(i) }", TWO, "!b[1].away"),
@@ -100,7 +153,7 @@ PLANTS = [
     ("every game takes the mouse", "hand.blood", "frame.hold_pointer = h.held && turns && !free", "frame.hold_pointer = h.held", MOUSE, "it is taken"),
     ("a loop on somebody who is not there yet is all round", "own.blood", "if at is .None && s.heard is .On { .. } { at = .Some(phys.Vec3 {}) }", "", ON, "it is not at a place"),
     ("a lamp is meant by its place in a list", "took.blood", "if r.meant.is_empty() { return said }", "if true { return said }", NAMED, "r.dims[2]"),
-    ("a shader is not seen to be another", "brought.blood", "if s.seen.is_empty() && s.light.shaders.is_empty() && s.screen.mark == 0 { return s.mark() }", "if s.seen.is_empty() { return s.mark() }", GOES_ON, "chip_mark"),
+    ("a shader is not seen to be another", "brought.blood", "if s.seen.is_empty() && s.light.shaders.is_empty() && s.screen.mark == 0 && s.level.forms.is_empty() && usual { return s.mark() }", "if s.seen.is_empty() { return s.mark() }", GOES_ON, "chip_mark"),
     ("a lamp ends at its own post", "lamps.blood", "{ b => !r.is_with(place, b) }", "{ _b => true }", OWN_POST, "lamp 0 hangs 3.2 m over the ground"),
     ("a light is asked for at a piece's middle only", "../../kit/src/ask.blood", "for i in 0..SPOTS {", "for i in 0..1u32 {", FALLS, "the torch shines on tile"),
     ("a model is asked for by what is over it too", "../../kit/src/ask.blood", "!h.known && up < 0.1", "false", FALLS, "shines on"),
@@ -109,7 +162,35 @@ PLANTS = [
     ("a named thing goes with a hand", "place.blood", "{ if !p.name.is_empty() {\n            return", "{ if false {\n            return", IN_HAND, "a named glass in the hand"),
     ("one waits for a bridge for ever", "../../kit/src/ways.blood", "{ h.trip = .NoWay }", "{ h.trip = .Waits }", CUT, "its stops were [0, 1]"),
     ("what stands still is taken for what comes", "../../kit/src/ways.blood", "const STANDS_STILL: f32 = 0.05", "const STANDS_STILL: f32 = -1.0", CUT, "its stops were [0, 1]"),
+    ("what a place can turn into is not said while it loads", "likely.blood", "    for t in light.turns { moods.push(t.mood) }\n", "", LIKELY, "pipelines, and there were"),
+    ("a word of what is reckoned changes two things", "likely.blood", "occlusion: f.corners", "occlusion: f.corners && f.touching", WORDS, "changes 2 things"),
+    ("a swap says that something is finer and not what", "took.blood", "`fine.$x` is ${as_written(field_of(b, x))}, and was ${as_written(field_of(a, x))}", "another `fine`", ITEMS, "fine.corners"),
     ("a text ends a field where it has a bracket", "took.blood", "else if c == 34 { quoted = true }", "else if c == 1 { quoted = true }", ITEMS, "another code"),
+    ("a lantern's word is not heard", "place.blood", "round_shadow: p.round_shadow,", "", L_ASKS, "f.lamps[1].shadow is .Wanted(1)"),
+    ("every bulb is as large as another", "place.blood", ", bulb: p.bulb\n", "\n", L_ASKS, "f.lamps[2].source == 0.3"),
+    ("a lantern asks for no more maps than a cone", "../../kit/src/lanterns.blood", "if p.round_shadow { n += 6 }", "if p.round_shadow { n += 1 }", L_MAPS, "two lanterns have"),
+    ("how fine a light's maps are is not heard", "lit.blood", "shadow_dots: s.map_dots, large_dots", "large_dots", L_MAPS, "said.shadow_dots == 512"),
+    ("a lamp with no map is told by its number", "bears.blood", "let i = id.to_u64() - 1", "let i = id.to_u64() + 1000", L_NAMES, "what is said is"),
+    ("another store of maps waits for the next beginning", "lit.blood", "    if anew || had != (s.maps, s.map_dots) { s.put()? }\n", "    if anew { s.put()? }\n", L_STORE, "are asked for"),
+    ("the meshes of a form that is new after a swap stay off the chip", "lit.blood", "    if anew || had != (s.maps, s.map_dots) { s.put()? }\n", "    if had != (s.maps, s.map_dots) { s.put()? }\n", FORMS_CAST, ""),
+    ("what a game shows throws no shadow", "forth.blood", "casts: m.clear == 0.0 }) }", "casts: false }) }", FORMS_CAST, "it moved a hand's breadth"),
+    ("the parts of a model slide in after a rewind", "steps.blood", "    r.parts.before = r.parts.now.clone()\n", "", FROM_NOWHERE, "on their way from another time"),
+    ("what a game shows slides in from the tick before, though that was in another time", "steps.blood", "    r.forth.comes_from_nowhere()\n", "", FROM_NOWHERE, "on their way from another time"),
+    ("a lamp comes on or goes out after a rewind", "steps.blood", "    r.dims_before = r.dims.clone()\n", "", FROM_NOWHERE, "on their way from another time"),
+    ("the daemon does not see that a store of maps is another", "brought.blood", "let usual = maps == SHADOWS &&", "let usual = true || maps == SHADOWS &&", GOES_ON, "more.chip_mark()"),
+    ("a lantern is shut in by what is with it", "shut_in.blood", "if !t.casts ||", "if", L_WITH, "what is shut in is said as"),
+    ("a lantern is never shut in", "shut_in.blood", "const SHUT: f32 = 0.5", "const SHUT: f32 = 1.5", L_WITH, "what is shut in is said as"),
+    ("who goes back begins their step anew", "steps.blood", "for s in r.stood { if s.tick == tick {", "for s in r.stood { if false {", STEPS, "somebody stands otherwise"),
+    ("only the player is in the step they were in", "steps.blood", "        r.others[i].figure = move figure\n", "        let _ = move figure\n", STEPS, "somebody stands otherwise"),
+    ("the legs are not where they were", "steps.blood", "m.legs = p.legs; ", "", STEPS, "somebody stands otherwise"),
+    ("how one stood in another future is believed", "steps.blood", "r.stood[r.stood.len() - 1].tick >= tick", "r.stood[r.stood.len() - 1].tick > tick + 100000", STEPS, "joints(r) == other"),
+    ("a world that is put aside forgets how everybody stood", "steps.blood", "for s in r.aside { if s.tick == tick {", "for s in r.aside { if false {", STEPS, "joints(r) == there"),
+    ("how everybody stood is kept without end", "steps.blood", "if r.stood.len() >= STOOD_KEEP {", "if false {", KEEPS, "r.stood.len() == STOOD_KEEP"),
+    ("everybody stands still where one begins to listen", "listen.blood", "r.cam = camera.Follow {}; r.handing = camera.Handing {} }", "r.settle(); r.cam = camera.Follow {}; r.handing = camera.Handing {} }", MIDDLE, "and in the whole at"),
+    ("a foot that is in the air where one begins to listen comes down unheard", "heard.blood", "    if r.figure is .Some(f) { h.up = f.legs.up }\n", "", MIDDLE, "and in the whole at"),
+    ("how long a foot has been up is not gone back to", "steps.blood", "m.legs = p.legs; ", "let up = m.legs.up; m.legs = p.legs; m.legs.up = up; ", MIDDLE, "gone back to there and heard"),
+    ("somebody else's foot in the air is not known of", "steps.blood", "        r.others[i].legs = legs\n", "        let up = r.others[i].legs.up\n        r.others[i].legs = legs\n        r.others[i].legs.up = up\n", MIDDLE, "gone back to there and heard"),
+    ("one listens with the camera of before", "listen.blood", "    if e.at.is_empty() { r.cam = camera.Follow {}; r.handing = camera.Handing {} }\n", "", NOTHING_BEHIND, "a.cam.at == b.cam.at"),
 ]
 
 planting.main("pkg/stage", "pkg/stage/src/", PLANTS)

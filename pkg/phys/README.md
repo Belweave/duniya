@@ -75,6 +75,9 @@ let at = w.position(crate)?                                     // a phys.Vec3
 | `World.set_tells(b, on)` | whether what meets the body from now on is told (`Material.tells` of every shape it has) | `w.set_tells(crate, true)?` |
 | `World.push(b, impulse)` | an impulse through the centre of mass; wakes the body | `w.push(crate, phys.Vec3.new(0.0, 80.0, 0.0))?` |
 | `World.push_at(b, impulse, point)` | an impulse at a point of the world, which also turns it | `w.push_at(crate, j, hit.point)?` |
+| `World.join(j)`, `Join`, `.unjoin`, `.joint_now`, `.run_joint`, `.aim_joint` | a joint that comes and goes while a world runs: a weld, a hinge, a ball, a slide, a rod or a rope, a wheel; its motor; where it is to be. It lies in the state | `w.join(phys.Join { kind: .Rod, a: hook, b: load, limited: true, high: 4.0, rest: 4.0 })?` |
+| `World.weight(b)`, `.set_weight(b, m)` | kilograms, where their middle is, how hard it is to turn | `w.set_weight(lorry, phys.Weight { kg: 18000.0, middle: low, heft })?` |
+| `World.force(b, force, torque)` | newtons that act through the whole of the next step | `w.force(kart, up, phys.Vec3 {})?` |
 | `World.twist(b, impulse)` | an impulse that only turns the body | `w.twist(crate, phys.Vec3.new(0.0, 2.0, 0.0))?` |
 
 Every call that can be refused fails with `phys.Refusal`: `.Stale` (the handle names nothing: never

@@ -11,6 +11,7 @@ pkg/kit/tools/try.sh              # a stranger's trial: every command the new fo
 python3 pkg/kit/tools/recipes.py  # every recipe of the skill put into a new yard, built, drawn (--keep DIR for the pictures; it wants a Mac)
 python3 pkg/kit/tools/corner.py   # a street corner of 145 lines (tools/corner/) in a new game: walked round, looked at, timed; --page in a browser too
 python3 pkg/kit/tools/words.py    # one yard in three dresses and in none: WORDS.md's two put in, looked at on three screens, and the same world to the last bit
+python3 pkg/kit/tools/drives.py   # what drives, sails and flies: 114 numbers in their bands, and the same bits as the other machines
 python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test must catch
 ```
 
@@ -19,33 +20,41 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `level.blood` | `Level`, `Piece`, `Stuff`; `slab`, `box`, `ball`, `pillar`, `stairs`, `mark`; `Pool`, `WATER`, `DARK_WATER`; what a piece can do: `.goes()`, `.loose(kg)`, `.air()`, `.turned(..)` |
 | `model.blood` | `kit.model(FILE, PLACE)`: a `.glb` of the game's folder as a piece; `.plays`, `.scaled`, `.bumps`, `.underfoot`, `.by_origin`, `.any_size`, `.wet`; `Level.models` |
 | `parts.blood` | The parts of a model that the game moves, by their names in the file: `.parts` in the level, `model_part(..)` with `.turned`, `.about`, `.moved`, `.through`, `.by_its_own`; and `model_parts`, the line in `door.blood` that hands them over |
+| `shown.blood` | What the game makes and shows, with or without a body: `Level.forms`, `form`, `shown`, `shown_as` with `.turned`, `.lies`, `.sized`, `.tinted`, `.glows`, `.seen_to`, `.jumps`, `.moves`; and `shows`, the line in `door.blood` that hands them over. `Pose`: where a body (`pose_of`, `pose`) or a named point of a model (`point_in`) is, `.place`, `.way`, `.from_here`, `.holds`; `both`, one turn after another |
 | `shapes.blood` | `lathe`, `bowl`, `pot`, `pipe`, `cable`, `cloth`, `face`, `boards`, `roof`; `mesh` and `painted` for a shape and a picture of your own |
 | `dress.blood` | things of several pieces, for `kit.add(mut all, ..)`: `sign`, `window`, `lantern`, `awning`, `post`; and `tube` |
 | `light.blood` | `Light`, `Lamp`, `Look` (air, rain, grade, glare), `Change` (what of it another value has when the game says so) |
+| `lanterns.blood` | `LampMaps`: how many maps of shadows the lamps of a light share, and how fine they are |
 | `effects.blood` | `effect`, `Swarm`, `Shine`, `Haze`: particles of a game's own, for the light's `effects`; and `smoke`, `steam`, `fire`, `puff`, `sparks`, `dust`, `fireflies`, `mist`, which are such values and no more |
 | `shot.blood` | A camera that somebody holds: `kit.shot(..)` for a scene, `kit.Held` for a view |
 | `sky.blood`, `sun.blood`, `lens.blood` | `skies` and `indoors`; the look's `sun` and `sun_maps`; `focus`: `holds_on`, `holds_at`, `holds_ahead` |
 | `own.blood`, `noise.blood` | `Own`: skies and paints by the game's functions, handed over by `makes`; `Dot`; `value`, `gradient`, `simplex`, `cells`, `layered`, `ridged_n`, `warped`, those with `_n` with no seam |
-| `shaders.blood` | `surface_shader`, `last_look`: WGSL of the game's own, `Piece.shaded`, `Light.everything` |
+| `shaders.blood` | `surface_shader`, `light_shader`, `curve_shader`, `last_look`: WGSL of the game's own, `Piece.shaded`, `Light.everything` |
 | `say.blood` | `Say`: prompts, lines, sounds and dimmed lamps, as a part of the game's state |
 | `words.blood` | What stands on the screen, as plain values: `Part` (words, numbers, caps of keys, bars, rings, strokes, pictures, rows, columns, plates), `Mark` (where it stands and what it does there), `Screen` with its menu; and `draws`, the line in `door.blood` that hands them over. Without it nothing is drawn |
 | `people.blood` | `Person`, `person(..)` in the level, and `you()`, the player; what they wear (`Wear`, `.with`, `.of`, `.dressed`; `NIGHT` is the player's who is told nothing); `Folk` in the state: `begin`, `noise`, `opens`, `forgets`, `says`; `puts` |
 | `ways.blood` | How they get about: `Folk.heads` (`Headed`: `.Goes`, `.There`, `.NoWay`, `.Waits`), `goes`, `follows`, `flees`, `circles`, `goes_round`, `turns`, `faces`, `looks_round`, `ground`; `Walk`, `Round`; and ground that moves: `.rests()`, `.rests_by(..)`, `.rests_swung(..)`, `.rests_turned(..)` |
 | `senses.blood` | What they see and hear, for any mind: `Eyes`, `sees`, `sees_person`, `sees_torchlight`, `player_sees`; `Folk.hears`; `Gauge`; `Trace` |
+| `drives.blood` | What is driven, in parts that a game puts together: `small_steps` with a `Rig` to push, `Wheel` and `Rolling`, `Tread`, `Road`, `sway`, `ties`, `Motor`, `Steering`, `Belt`, `.air`, `.hovers` ([COPIED.md](COPIED.md)) |
+| `floats.blood`, `flies.blood` | `Sea` with waves, `hull` and `.floats`, `Fin` (a keel, a rudder, a wing), `screw`, `Sail`; `wing`, `.rotor`, `.steadied`, `Pilot` |
+| `course.blood` | `line`, a road of places: `.cut`, `.paced`, `Along` (how far, laps, gates, the wrong way, begin again), `Driver` who drives it with a player's `Pedals` |
+| `joints.blood` | `join`: a weld, a hinge, a ball, a slide, a rope, a rod, a spring, a wheel |
 | `hunter.blood` | One who hunts, whole, over those parts and nothing else: `Hunter`, `Hunting`, `hunt`. **Copy it and change it** (a new game has it in `minds/`); `Folk.hunts` runs it as it is |
 | `ask.blood` | What a game asks the world: `between`, `is_clear`, `in_cone`, `is_seen`; water (`fills`, `water_level`, `depth_of`, `stepped_in_water`, `stands_on`) |
+| `fine.blood` | `Light.fine`: every part of the picture and how fine it is, each a word of its own (`dots`, `dots_least`, `ms`, `enlarged`, `corners`, `mirrored` ..); `lit`: our lamps, nothing, or the game's own shader; `curve` |
 | `lamps.blood` | Lamps that move, beside those that swing on a wire (`light.blood`): `.turns`, `.carried`, `Say.moves`; `lamp_now`, `lamp_shines_at`, `lamp_shines_on` |
 | `scene.blood` | `Scene`, a table of acts by the second (`after(1.0).looks(..)`), and `Playing`, how far one is |
 | `sounds.blood` | `sound(..)`, WAV files of the game's own: `.at`, `.on`, `.everywhere`, `.speech`; `Say.plays_own`, `Say.loud` |
 | `hands.blood` | What the player's hands do, in the game's own words: `Hands` with its actions (`button`, `axis`, `stick`, `look`), the `way`s to do them (`by`) and how many `seats`; `hand(HANDS, seat)`, which reads one (`.pressed`, `.down`, `.ago`, `.axis`, `.stick`, `.go`, `.pointer`, `.typed`, `.types`, `.heard`, `.here`); keys of the player's own (`rebinds`, `with`); `INPUTS`, every key and button by its name |
 | `walk.blood` | From the hand to the legs in parts: `Go`, the styles `by_look`, `by_way`, `by_screen`, `by_wheel`, and `steps`. A game takes one, or fills in a `Steps` itself |
 | `view.blood` | `View`, the camera as plain numbers; `feel`, the line in `door.blood` that hands both over |
+| `panes.blood` | Several pictures in one: `Pane` (`pane(NAME)` with `.part`, `.fills`, `.of`, `.sees`, `.through`, `.on`, `.mirrors`, `.deep`, `.dots`, `.without`, `.hears`, `.body`), `Eye` (`eye(FROM, AT)` with `.wide`, `.flat`, `.leans`, `.up_is`, `.shot`), `Lack`; `cell`, a field of a grid; `in_mirror`; `pane_under`, which one a pointer is in; and `panes`, the line in `door.blood` that hands them over. Without it there is one picture, as before |
 | `footing.blood` | Edges: `round_corners`, `keeps_off`, and `Footing`, which remembers where one stood well |
 | `body.blood` | A player who is no person: `becomes`; and what a game does with a loose thing: `pushes`, `speed_of`, `puts_piece`, `lies_in`, `hit` |
 | `torch.blood` | A torch in the hand, for a game that has one: `Torch`, `shines_at`, `shines_on` |
 | `do.blood` | `slide`, `swing`, `turns`, `turned_about`, `stands_in`, `away`, `throws`; and `game`, which puts into an image's table what is the same in every game |
 | `tools/yard/` | the worked example of all that: a guard on his round, a bottle to throw, a gate, a pool that drains, a scene at the start. A check and no game |
-| `tools/two/` | two at one screen: one on foot by half a keyboard, one in a cart by a pad, a lantern that is clicked on, a name that is typed, a key of one's own (`tools/two.py`). A check and no game |
+| `tools/two/` | two at one screen: one on foot by half a keyboard, one in a cart by a pad, a lantern that is clicked on, a name that is typed, a key of one's own; and one picture, two with a map in the middle, or four, with a board on the wall that shows another place (`tools/two.py`). A check and no game |
 | `starter/` | the new game, as `duniya new` copies it. `{{NAME}}` and its like are filled in then |
 
 **How a level reaches the engine.** `kit.game` names the entries `kit.level` and `kit.light` in the image's table, and they answer with these values.
@@ -80,4 +89,4 @@ faces and pictures of WORDS.md's two dresses lie in `words/`, for the test; a ne
 
 **What a field costs.** `Say` and `Me` leave out of their text what was never said, so a game from before a word was added has the hashes it had.
 
-**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 15.
+**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 19.

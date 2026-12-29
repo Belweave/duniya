@@ -19,8 +19,9 @@ changes, only this game's own code is built, in under a second or two.
 | `WORDS.md` | what words can be made of and where they can stand, and two games' worth of it that nobody would take for one another |
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `FILM.md` | a scene filmed for a film studio, cut there by hand, and brought back as code |
+| `DRIVES.md`, `drives/` | a kart, a lorry with its trailer, a boat on waves, two aeroplanes, a helicopter: a file each, to be copied into `game/src/` and changed; a road, and rivals who drive it. Nothing the game reads |
 | `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
-| `LOOKS.md` | a look of its own: a lens, a sky, a sun or a moon, mirrors, skin, surfaces and particles of your own, a cartoon. Nothing the game reads |
+| `LOOKS.md` | a look of its own: a lens, a sky, a sun or a moon, mirrors, skin, surfaces and particles of your own, a cartoon, a light of your own or none at all, and how much of the picture is reckoned. Nothing the game reads |
 | `app.json`, `app/icon.png` | the name and the icon of the finished app or page |
 
 ## The round
@@ -87,8 +88,8 @@ Stairs are many pieces, so they are put in one by one, under the list and just a
         kit.Lamp { name: "failing", at: kit.at(5.6, 2.5, -2.4), to: .Some(kit.at(5.4, 0.0, -2.2)), colour: kit.rgb(26.0, 24.0, 15.0), wide: 120.0, flicker: 0.9 }
 ```
 
-`flicker` is from 0, steady, to 1, about to fail. A lamp with `to` is a cone and throws shadows. One without shines to all sides, throws none and
-goes through walls. One that is to be dark at first has `waits: true`, and burns when the game says so: `g.say.dims(LIGHT, "failing", 1.0)`, in every tick.
+`flicker` is from 0, steady, to 1, about to fail. A lamp with `to` is a cone and throws shadows. One without shines to all sides; it goes
+through walls and throws none, unless it has `round_shadow: true` (`MORE.md`). One that is to be dark at first has `waits: true`, and burns when the game says so: `g.say.dims(LIGHT, "failing", 1.0)`, in every tick.
 
 **3. A door that opens when somebody steps before it.** In `level.blood`, into the same list: the door, and a mark that nobody sees.
 
@@ -149,6 +150,8 @@ the time wears on whoever plays. You cannot hear them: `./duniya listen` says wh
 ```
 
 `film` is silent, ten seconds at most, and wants `ffmpeg`. `app` wants a Mac and makes `out/{{NAME}}.app`, which needs neither the engine nor this folder.
+What somebody plays in it is kept in their `~/Library/Application Support/`, in the folder that has the app's identifier: `session.tape`, and the nine plays before
+it as `session-1.tape`, the latest of them, to `session-9.tape`. Put one that you were sent into this folder, and `./duniya tape-run FILE` plays it.
 
 **A page for a browser:** `./duniya page` makes a folder in `out/` that any web server can show, from any path. It says how large it is, in which browser it was
 tried and how to look at it here. Its sound begins at the first click or key, as every browser wants it. It wants a keyboard and a mouse or a gamepad, and a browser with

@@ -1,0 +1,699 @@
+/// Several looks at one frame: two to four seats at one screen, a map in a corner, a picture in the picture, a camera whose picture stands on a screen in the world, a mirror to
+/// drive by. A frame names them (`Frame.views`), each with its camera, its place and what it asks for.
+///
+/// What is the same for all of them is made once a frame: the figures as they stand, the things, the materials, the lamps with their shadow maps. What hangs on where one looks
+/// from is each view's own: what lies in its picture, the fog's grid, what is mirrored, the maps of the far light, and all that is kept from one frame to the next.
+///
+/// All of them together have as many dots reckoned as one picture has. The first is drawn as a frame's only one is when it takes the whole picture; the others are enlarged by our
+/// own upscale, for a scaler of MetalFX takes a quarter of a second and more to make, and a view may come and go.
+namespace gfx
+
+/// One look at a frame.
+@derive(Copy, Eq, Show)
+pub struct View {
+    /// Which one it is, from frame to frame: what it keeps is kept under this. No two of a frame have the same.
+    pub key: u64
+    pub camera: Camera
+    pub camera_before: Camera
+    /// This one has nothing to do with what it showed before.
+    pub cut: bool = false
+    /// Where it stands on the picture, as shares of it: from the left, from the top, how wide, how high. A later one lies over an earlier one. Nothing of it is drawn when it has
+    /// no width, no height, or lies outside.
+    pub at: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    /// Not on the picture but in the world: it becomes this picture, and whatever wears that shows it. It is drawn only while something that is seen wears it.
+    pub to: Option<ImageId> = .None
+    pub shown: Screened = Screened.Seen
+    /// For one in the world, how wide what wears it is over how high.
+    pub shape: f32 = 1.0
+    /// What wears it has its pictures' lowest row first, as the forms of a place have; a form out of a glTF file has the highest first.
+    pub foot_first: bool = false
+    /// How many times such a one is drawn when it is seen in itself or in another like it. Deeper in, the screen is dark. At most `DEEPEST`.
+    pub deep: u32 = 1
+    /// How many dots are reckoned for it, as a part of what a place of its size has.
+    pub dots: f32 = 1.0
+    pub parts: Parts = Parts {}
+    /// The mirrors it looks into, those that matter most first. With none it has the frame's.
+    pub mirrors: [Option<Mirror>; 2] = [.None, .None]
+    pub bloom: Bloom = Bloom {}
+    pub grade: Grade = Grade {}
+    pub focus: Focus = Focus {}
+    pub shutter: Shutter = Shutter {}
+    pub last: Option<Last> = .None
+    /// What light does to a surface in it, how it comes to its size and how light becomes what is shown; with none of them as the frame has it.
+    pub lit: Option<LitBy> = .None
+    pub enlarge: Option<Enlarge> = .None
+    pub curve: Option<Curve> = .None
+    pub finer: Option<bool> = .None
+}
+
+/// What a picture in the world is of.
+@derive(Copy, Eq, Show)
+pub enum Screened {
+    /// The picture as one would see it, with the exposure, the grade and the curve: a screen.
+    Seen,
+    /// The light itself, to be seen as if there were nothing there but an opening: times the exposure, and a quarter of that, so that four times what is white has room. What wears
+    /// it glows by `4 / exposure`.
+    Light,
+    /// The same from right to left: a mirror.
+    Turned,
+}
+
+/// How many views a frame can have.
+pub const VIEWS: u32 = 8
+/// How deep pictures in the world can be in one another.
+pub const DEEPEST: u32 = 4
+/// The least a view is wide and high, in dots.
+const VIEW_LEAST: u32 = 16
+/// Frames that a view's place has to be of one size before what it is drawn on is made for that size; until then what there is is drawn out or together.
+const VIEW_RESTS: u32 = 8
+/// Frames for which what a view had is kept when it is gone.
+const VIEW_KEPT: u64 = 120
+
+/// Where a view would lie on the picture that is drawn with its lowest row first (`star_deep.w`; the shaders ask whether it is under -90000).
+const FOOT_FIRST: f32 = -100000.0
+
+/// Its bit in `Thing.hidden_in`.
+pub fn View.bit(at: u64) -> u32 { 1u32 << at.to_u32() }
+
+/// A place on the picture, in dots.
+@derive(Copy, Eq)
+struct Framed { x: i32, y: i32, size: Size }
+
+/// Where it is on a picture of `whole`. Two that share an edge in shares of the picture share it in dots.
+fn View.framed(v: View, whole: Size) -> Option<Framed> {
+    let (w, h) = (whole.width.to_f32(), whole.height.to_f32())
+    let (x0, y0, x1, y1) = (std.f32.round(v.at[0] * w), std.f32.round(v.at[1] * h), std.f32.round((v.at[0] + v.at[2]) * w), std.f32.round((v.at[1] + v.at[3]) * h))
+    if !(x1 - x0 >= VIEW_LEAST.to_f32() && y1 - y0 >= VIEW_LEAST.to_f32()) || x1 <= 0.0 || y1 <= 0.0 || x0 >= w || y0 >= h || x1 - x0 > w * 2.0 || y1 - y0 > h * 2.0 { return .None }
+    .Some(Framed { x: x0.to_i32(), y: y0.to_i32(), size: Size { width: (x1 - x0).to_u32(), height: (y1 - y0).to_u32() } })
+}
+
+/// One view as this frame draws it: which of the frame's, how deep in others, under what key, and where.
+@derive(Copy)
+struct Called { view: u64, level: u32, key: u64, framed: Framed, dots: u32 }
+
+/// Whether anything that this camera sees wears a picture.
+fn Frame.wears(f: Frame, spans: [SolidSpan], image: ImageId, lens: Lens, bit: u32) -> bool {
+    for i in 0..f.things.len() {
+        let m = f.materials[f.things[i].material.to_u64()]
+        if (m.glow_picture == .Some(image) || m.picture == .Some(image)) && ball_seen(f, spans, lens, i, bit) { return true }
+    }
+    false
+}
+
+/// It goes on from the frame before, and so does every view of it. For who draws one moment again and again until its light has settled: what a view says of a cut is of the first time.
+pub fn Frame.goes_on(mut f: Frame) {
+    f.cut = false
+    for i in 0..f.views.len() { f.views[i].cut = false }
+}
+/// The frame as one of its views has it.
+fn Frame.look_through(mut f: Frame, of: Frame, v: View) {
+    f.camera = v.camera
+    f.camera_before = v.camera_before
+    f.parts = v.parts
+    f.bloom = v.bloom
+    f.grade = v.grade
+    f.focus = v.focus
+    f.shutter = v.shutter
+    f.last = v.last
+    f.lit = v.lit ?? of.lit
+    f.enlarge = v.enlarge ?? of.enlarge
+    f.curve = v.curve ?? of.curve
+    f.finer = v.finer ?? of.finer
+    // What the frame has, and not what the view before this one had.
+    f.mirrors.clear()
+    if v.mirrors[0] is .None { for m in of.mirrors { f.mirrors.push(m) } }
+    for m in v.mirrors { if m is .Some(x) { f.mirrors.push(x) } }
+}
+
+/// What is wrong with a frame's views, or nothing.
+fn Frame.wrong_views(f: Frame, images: Images, shaders: u64) -> Option<str> {
+    if f.views.len() > VIEWS.to_u64() { return .Some("${f.views.len()} views is over the budget of $VIEWS") }
+    for i in 0..f.views.len() {
+        let v = f.views[i]
+        for j in 0..i { if f.views[j].key == v.key { return .Some("two views have the key ${v.key}") } }
+        if v.key >= 1u64 << 60 { return .Some("view $i has the key ${v.key}: it must be less than ${1u64 << 60}") }
+        if v.last is .Some(l) && l.shader.index.to_u64() >= shaders { return .Some("the last look of view $i names shader ${l.shader.index} and there are $shaders") }
+        if v.lit is .Some(.Own(l)) && l.index.to_u64() >= shaders { return .Some("the light of view $i names shader ${l.index} and there are $shaders") }
+        if v.to is .Some(p) && !p.is_there(images.small, images.large) { return .Some("view $i is for picture ${p.index}, which is not there") }
+        if v.to is .Some(_) && !(v.shape > 0.05 && v.shape < 20.0) { return .Some("view $i is on a screen that is ${v.shape} times as wide as it is high") }
+    }
+    .None
+}
+
+/// All that one view has beside the first: what is as large as its picture, what it packs, and the chip's buffers that a view fills.
+struct Beside {
+    key: u64
+    pack: FramePack
+    goods: Option<Goods> = .None
+    sheets: Option<Sheets> = .None
+    screen: Option<Screen> = .None
+    /// MetalFX never enlarges it; and whether nothing was kept that its enlarging could go by (`Going`).
+    scales: bool = false
+    anew: bool = false
+    /// The size that was last asked for and since how many frames, and the frame it was last drawn in.
+    asked: Option<Sizes> = .None
+    still: u32 = 0
+    seen: u64 = 0
+    /// What was made for it beside its sheets, in the order it can be let go of.
+    made: Vec<bgpu.AnyResource> = []
+}
+
+/// The sizes of one that is `out` dots large, beside a whole of `all`.
+fn Sizes.beside(all: Sizes, out: Size, dots: f32) -> Sizes {
+    let k = std.f32.clamp(all.inner.width.to_f32() / all.output.width.to_f32() * std.f32.sqrt(std.f32.clamp(dots, 0.0, 1.0)), 1.0 / ENLARGED_AT_MOST, 1.0)
+    // The fog's cells stay as large on the picture as they are on the whole one, and no fewer than give it a shape.
+    let part = std.f32.clamp(std.f32.sqrt(out.dots().to_f32() / all.output.dots().to_f32()), 0.3, 1.0)
+    Sizes { inner: Size { width: side_at(out.width, k), height: side_at(out.height, k) }, output: out, fog: [cells_of(all.fog[0], part), cells_of(all.fog[1], part), all.fog[2]], ..all }
+}
+
+fn cells_of(n: u32, part: f32) -> u32 { std.num.max((n.to_f32() * part / 8.0).to_u32() * 8, 8) }
+
+/// The layer's works with globals and pools of their own.
+fn Works.beside(w: Works, d: bgpu.Device, s: Sizes, mut made: Vec<bgpu.AnyResource>) -> Works needs { bgpu.Gpu, std.Log } {
+    let uniform = bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST
+    let globals = d.create_buffer(label: "globals of a view", size: FRAME_GLOBALS_BYTES, usage: uniform)
+    let pools = d.create_buffer(label: "pools of a view", size: std.num.max(s.pools, 1).to_u64() * POOL_BYTES, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    let group = d.create_bind_group(label: "globals of a view", layout: w.globals_layout, entries: [.{ binding: 0, resource: globals.as_entire_binding() }])
+    made.push(.BindGroup(group))
+    made.push(.Buffer(globals))
+    made.push(.Buffer(pools))
+    Works { globals, pools, globals_group: group, ..w }
+}
+
+/// The place's goods with a list of what is seen of its own.
+fn Goods.beside(o: Goods, d: bgpu.Device, w: Works, s: Sizes, mut made: Vec<bgpu.AnyResource>) -> Goods needs { bgpu.Gpu, std.Log } {
+    // Every thing once for the camera, once for each map of the far light and once for each mirror.
+    let lists = d.create_buffer(label: "lists of a view", size: s.things.to_u64() * (1 + MIRRORS.to_u64() + STAR_MAPS.to_u64()) * 4, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    let (mesh_group, pools_group) = (mesh_group_of(d, w, o.points, o.things, lists, o.materials, o.views), pools_from(d, w, o.views))
+    made.push(.BindGroup(mesh_group))
+    made.push(.BindGroup(pools_group))
+    made.push(.Buffer(lists))
+    Goods { lists, mesh_group, pools_group, ..o }
+}
+
+/// Copies the light of a view into a picture that something in the world wears, and halves it.
+const SCREEN_WGSL: str = "
+@group(1) @binding(0) var larger: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+@fragment
+fn fs_light(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    var uv = pos.xy * g.shown.zw;
+    if (g.star_dot.w > 0.5) { uv.x = 1.0 - uv.x; }
+    if (g.star_deep.w < -90000.0) { uv.y = 1.0 - uv.y; }
+    let c = textureSampleLevel(larger, smooth_sampler, uv, 0.0).rgb * (g.jitter.z * 0.25);
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+@fragment
+fn fs_halve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(larger, smooth_sampler, pos.xy * 2.0 / vec2<f32>(textureDimensions(larger)), 0.0).rgb, 1.0);
+}
+"
+@derive(Copy)
+struct ScreenWorks { light: bgpu.RenderPipeline, halve: bgpu.RenderPipeline }
+fn ScreenWorks.new(d: bgpu.Device, w: Works) -> ScreenWorks needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let faults: Vec<str> = []
+    let module = module_of(d, "screens", [GLOBALS_WGSL, FULL_WGSL, SCREEN_WGSL], mut faults)
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    let layout = layout_of(d, [w.globals_layout, w.bloom_layout])
+    let made: Vec<bgpu.RenderPipeline> = []
+    for (label, entry) in [("screen, light", "fs_light"), ("screen, halved", "fs_halve")] {
+        made.push(d.create_render_pipeline(label: label.clone(), layout: .Some(layout), vertex: .{ module: module, entry_point: "vs_full" }, fragment: .Some(.{ module: module, entry_point: entry.clone(), targets: [.Some(.{ format: SHOWN })] })))
+    }
+    ScreenWorks { light: made[0], halve: made[1] }
+}
+
+/// A square picture with its smaller copies, as a picture of the place's is, that a view is drawn on before it takes that one's stead.
+struct Screen { texture: bgpu.Texture, dots: u32, views: Vec<bgpu.TextureView>, halves: Vec<bgpu.BindGroup>, made: Vec<bgpu.AnyResource> }
+fn Screen.new(d: bgpu.Device, w: Works, dots: u32) -> Screen needs { bgpu.Gpu, std.Log } {
+    let texture = d.create_texture(label: "screen", size: .{ width: dots, height: dots, depth_or_array_layers: 1 }, mip_level_count: levels_of(dots), format: .Rgba8Unorm, view_formats: [SHOWN], usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_SRC)
+    let views: Vec<bgpu.TextureView> = [d.create_view(texture, format: .Some(SHOWN), base_mip_level: i, mip_level_count: .Some(1)) for i in 0..levels_of(dots)]
+    let halves: Vec<bgpu.BindGroup> = [bloom_from(d, w, views[i]) for i in 0..views.len() - 1]
+    let made: Vec<bgpu.AnyResource> = []
+    for x in halves { made.push(.BindGroup(x)) }
+    for x in views { made.push(.TextureView(x)) }
+    made.push(.Texture(texture))
+    Screen { texture, dots, views, halves, made }
+}
+/// A picture of nothing with its copies: what a screen shows that is too deep in others.
+@derive(Copy)
+struct Blank { texture: bgpu.Texture, dots: u32 }
+
+/// Puts a picture and its copies in the stead of one of the place's.
+fn lay_in(mut e: bgpu.CommandEncoder, from: bgpu.Texture, dots: u32, o: Goods, to: ImageId) needs { bgpu.Gpu, std.Log } {
+    let (texture, layer) = if to.index >= LARGE { (o.large, to.index - LARGE) } else { (o.pictures, to.index) }
+    for level in 0..levels_of(dots) {
+        let n = dots >> level
+        e.copy_texture_to_texture(.{ texture: from, mip_level: level }, .{ texture: texture, mip_level: level, origin: .{ z: layer } }, .{ width: n, height: n, depth_or_array_layers: 1 })
+    }
+}
+
+/// The frame before had several views and this one has one: what that one kept is of long ago.
+fn Going.alone(mut g: Going) {
+    g.whole_key = .None
+    g.pack.others.clear()
+    g.pack.shape = .None
+    g.pack.for_others = [false; 2]
+    g.turns.clear()
+    g.dark.clear()
+    if g.kept_whole { return }
+    g.kept_whole = true
+    g.pack.number = 0
+    g.pack.star = [NO_BOX; 3]
+}
+
+/// Puts what a view has of its own in the place of what the first has, and back: all that draws a view then draws this one.
+fn Going.trade(mut g: Going, mut b: Beside) {
+    std.mem.swap(mut g.pack, mut b.pack)
+    std.mem.swap(mut g.goods, mut b.goods)
+    std.mem.swap(mut g.sheets, mut b.sheets)
+    std.mem.swap(mut g.scales, mut b.scales)
+    std.mem.swap(mut g.anew, mut b.anew)
+}
+
+fn Studio.let_view_go(s: Studio, move b: Beside) needs { bgpu.Gpu, std.Log, Fx } {
+    let Beside { sheets, screen, made, .. } = move b
+    if sheets is .Some(t) { s.drop_sheets(move t) }
+    if screen is .Some(x) { for y in x.made { s.device.drop(y) } }
+    for x in made { s.device.drop(x) }
+}
+fn Studio.let_views_go(s: Studio, mut g: Going) needs { bgpu.Gpu, std.Log, Fx } {
+    let all = std.mem.take(mut g.besides)
+    let blanks = std.mem.take(mut g.blanks)
+    if all.is_empty() && blanks.is_empty() { return }
+    let _ = try { s.device.poll()? }
+    for b in move all { s.let_view_go(move b) }
+    for b in blanks { s.device.drop(bgpu.AnyResource.Texture(b.texture)) }
+}
+
+/// Which views this frame draws, those in the world first and the deepest of them before all. And which screens are dark while those of a level are drawn.
+fn turns_of(f: Frame, spans: [SolidSpan], sizes: Sizes, mut dark: Vec<(u32, u64)>) -> Vec<Called> {
+    let out: Vec<Called> = []
+    for i in 0..f.views.len() { if f.views[i].to is .None && f.views[i].framed(sizes.output) is .Some(framed) { out.push(Called { view: i, level: 0, key: f.views[i].key, framed, dots: 0 }) } }
+    let from: u64 = 0
+    for level in 1..DEEPEST + 2 {
+        let (first, last) = (from, out.len())
+        for i in 0..f.views.len() {
+            let v = f.views[i]
+            let .Some(image) = v.to else { continue }
+            let seen = false
+            for x in first..last {
+                let t = out[x]
+                seen = seen || f.wears(spans, image, f.views[t.view].camera.lens(t.shape(f)), View.bit(t.view))
+            }
+            if !seen { continue }
+            if level > std.num.min(std.num.max(v.deep, 1), DEEPEST) { dark.push((level - 1, i)); continue }
+            let dots = sizes.dots_of(image)
+            out.push(Called { view: i, level, key: v.key | level.to_u64() << 60, framed: Framed { x: 0, y: 0, size: Size { width: dots, height: dots } }, dots })
+        }
+        from = last
+        if out.len() == last { break }
+    }
+    out
+}
+/// The shape of what it is shown as.
+fn Called.shape(t: Called, f: Frame) -> Size { if t.level == 0 { t.framed.size } else { Size { width: (f.views[t.view].shape * 1000.0).to_u32(), height: 1000 } } }
+
+/// What a view has of its own, made if it is not there and of another size if it must be. It may wait for the chip.
+fn Studio.want_beside(s: Studio, mut g: Going, mut b: Beside, t: Called, v: View, cut: bool) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    let want = g.pack.sizes.beside(t.framed.size, v.dots)
+    if b.asked == .Some(want) { b.still += 1 } else { b.asked = .Some(want); b.still = 0 }
+    if b.sheets is .Some(_) {
+        if b.pack.sizes == want || (!cut && b.pack.number > 0 && b.still < VIEW_RESTS) { return }
+        g.trade(mut b)
+        let done = try { s.resized(mut g, want)? }
+        g.trade(mut b)
+        done?
+        return
+    }
+    let made: Vec<bgpu.AnyResource> = []
+    let w = s.works.beside(s.device, want, mut made)
+    let o = g.stock()?.beside(s.device, w, want, mut made)
+    b.pack.sizes = want
+    b.goods = .Some(o)
+    b.sheets = .Some(Sheets.new(s.device, w, o, want))
+    if t.dots > 0 { b.screen = .Some(Screen.new(s.device, w, t.dots)) }
+    b.made = move made
+    wrong(s.device, "making what a view of ${want.output.width}x${want.output.height} is drawn on")?
+}
+
+/// Has all there that a frame of several views needs, once it was found to be one that can be drawn: `Studio.prepare` for each of them. It may wait for the chip.
+fn Studio.prepare_views(s: Studio, mut g: Going, f: Frame, window: bool, film: bool) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    if f.wrong_views(g.images, g.pack.shaders.len()) is .Some(why) { fail GpuError { why } }
+    g.pack.refuse(f, g.spans, g.images)?
+    let dark: Vec<(u32, u64)> = []
+    let turns = turns_of(f, g.spans, g.pack.sizes, mut dark)
+    // The first that is there is drawn on what a frame's only view is, if it is as large as that.
+    let whole = !turns.is_empty() && turns[0].level == 0 && turns[0].framed == Framed { x: 0, y: 0, size: g.pack.sizes.output }
+    if whole { g.alone(); g.whole_key = .Some(turns[0].key) } else { g.kept_whole = false; g.whole_key = .None }
+    // What the views have of their own names the list of things there was.
+    if f.things.len() > g.pack.sizes.things.to_u64() { s.let_views_go(mut g) }
+    let one = f.clone()
+    one.views.clear()
+    // Whether any of them has shadows of lamps: those are drawn once, on the frame's own maps.
+    let lends = false
+    for t in turns {
+        one.look_through(f, f.views[t.view])
+        if one.needs(g.pack.sizes, Given { laid: true, ..s.given(g, one, false, false) }).casts { lends = true; break }
+    }
+    if whole { one.look_through(f, f.views[turns[0].view]) }
+    g.pack.given = Given { laid: true, beside: !whole, lends, ..s.given(g, one, window, film) }
+    if whole { s.prepare_given(mut g, one, false)? } else {
+        let came = s.want(mut g, Needs { none: true, window, lends }, g.pack.sizes.fog, false)?
+        if came & 1u32 << Leaf.Maps.at().to_u32() != 0 { g.pack.forgets_maps() }
+    }
+    let (maps, made) = (g.laid()?.view_of(.Maps, 0, s.works.blanks), g.maps_made)
+    let all = std.mem.take(mut g.besides)
+    let done = try { s.prepare_besides(mut g, mut all, turns, f, mut one, whole, window, film, maps, made)? }
+    // Those that nobody has asked for in a while.
+    let (kept, gone): (Vec<Beside>, Vec<Beside>) = ([], [])
+    for b in move all { if g.frames - b.seen > VIEW_KEPT { gone.push(move b) } else { kept.push(move b) } }
+    g.besides = move kept
+    if !gone.is_empty() {
+        let _ = try { s.device.poll()? }
+        for b in move gone { s.let_view_go(move b) }
+    }
+    done?
+    for (_, i) in dark { if f.views[i].to is .Some(image) { s.want_blank(mut g, image)? } }
+    g.turns = move turns
+    g.dark = move dark
+}
+fn Studio.prepare_besides(s: Studio, mut g: Going, mut all: Vec<Beside>, turns: Vec<Called>, f: Frame, mut one: Frame, whole: bool, window: bool, film: bool, maps: bgpu.TextureView, made: u64) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    for n in 0..turns.len() {
+        if whole && n == 0 { continue }
+        let (t, v) = (turns[n], f.views[turns[n].view])
+        let at = all.len()
+        for i in 0..all.len() { if all[i].key == t.key { at = i; break } }
+        if at == all.len() { all.push(Beside { key: t.key, pack: FramePack { sizes: g.pack.sizes }, seen: g.frames }) }
+        // Not drawn in the last frame, it has nothing of the last frame.
+        if all[at].seen != g.frames { all[at].pack.number = 0; all[at].pack.star = [NO_BOX; 3] }
+        s.want_beside(mut g, mut all[at], t, v, f.cut || v.cut)?
+        if v.to is .Some(_) && g.screens is .None { g.screens = .Some(ScreenWorks.new(s.device, s.works)?) }
+        s.lend(mut all[at], maps, made)?
+        all[at].pack.follows(g.pack)
+        one.look_through(f, v)
+        g.trade(mut all[at])
+        g.pack.given = Given { laid: true, beside: true, ..s.given(g, one, window && t.level == 0, film && t.level == 0) }
+        let done = try { s.prepare_given(mut g, one, false)? }
+        g.trade(mut all[at])
+        done?
+    }
+}
+/// The shaders of a frame of several views.
+fn Studio.ready_views(s: Studio, mut g: Going, f: Frame, window: bool) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if f.wrong_views(g.images, g.pack.shaders.len()) is .Some(why) { fail GpuError { why } }
+    g.pack.refuse(f, g.spans, g.images)?
+    let one = f.clone()
+    one.views.clear()
+    for v in f.views {
+        one.look_through(f, v)
+        // Any of them may come to take the whole picture.
+        let its = Given { laid: true, ..s.given(g, one, window && v.to is .None, false) }
+        for by in [its, Given { scaled: false, ..its }] { s.tools(mut g, one, one.needs(g.pack.sizes, by))? }
+        if v.to is .Some(_) && g.screens is .None { g.screens = .Some(ScreenWorks.new(s.device, s.works)?) }
+    }
+}
+
+/// How one of a frame's views is laid on the picture. `asks` when it is by a last look of the game's own.
+@derive(Copy)
+struct Posed { framed: Framed, globals: bgpu.BindGroup, from: bgpu.BindGroup, last_group: bgpu.BindGroup, by: Option<bgpu.RenderPipeline>, asks: bool }
+fn Called.posed(t: Called, sheets: Sheets, from: bgpu.BindGroup, by: Option<bgpu.RenderPipeline>, plain: Option<bgpu.RenderPipeline>) -> Posed {
+    Posed { framed: t.framed, globals: sheets.works.globals_group, from, last_group: sheets.groups.last, by: if by is .Some(_) { by } else { plain }, asks: by is .Some(_) }
+}
+
+/// Draws a frame with several views that was made ready (`prepare_views`), the last pass to `to`.
+fn Studio.draw_views(s: Studio, mut g: Going, f: Frame, to: Glass) -> Drew needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    let words = g.words.spend(g.pack.sizes.output)?
+    let (turns, dark, whole) = (g.turns.clone(), g.dark.clone(), g.whole_key is .Some(_))
+    let one = f.clone()
+    one.views.clear()
+    g.pack.others.clear()
+    for t in turns { g.pack.others.push(f.views[t.view].camera.lens(t.shape(f))) }
+    g.pack.for_others = [false; 2]
+    if !turns.is_empty() {
+        let v = f.views[turns[0].view]
+        one.look_through(f, v)
+        one.cut = f.cut || (whole && v.cut)
+        g.pack.view_bit = View.bit(turns[0].view)
+        g.pack.shape = if whole { .None } else { .Some(turns[0].shape(f)) }
+        // Lamps and their shadows are there for whoever wants them.
+        for t in turns {
+            let x = f.views[t.view]
+            g.pack.for_others = [g.pack.for_others[0] || !((x.lit ?? f.lit) is .Nothing), g.pack.for_others[1] || x.parts.shadows]
+        }
+    }
+    let cut = one.cut || g.pack.number == 0
+    let number = if cut { 0 } else { g.pack.number.wrapping_add(f.uncounted) }
+    let (turn, jitter) = ((number % 2).to_u64(), if s.how.plain || !(one.enlarge is .OverTime) { [0.0f32, 0.0] } else { jitter_of(number) })
+    let anew = cut || g.anew
+    g.anew = false
+    s.things_fit(mut g, f.things.len())?
+    g.pack.pack(one, g.spans, g.images, jitter)?
+    g.pack.view_bit = 1
+    s.fill(g.laid()?.works, g.pack, g.stock()?)
+    g.frames += 1
+    let all = std.mem.take(mut g.besides)
+    let drew = try { s.draw_turns(mut g, mut all, turns, dark, f, mut one, to, words, whole, (turn, jitter, anew))? }
+    g.besides = move all
+    drew?
+}
+
+/// A view whose buffers are filled: which of `Going.besides` is its own (none for the first when it takes the whole), by turns, and whether its enlarging has nothing to go by.
+@derive(Copy)
+struct Ready { at: Option<u64>, turn: u64, anew: bool }
+
+fn Studio.draw_turns(s: Studio, mut g: Going, mut all: Vec<Beside>, turns: Vec<Called>, dark: Vec<(u32, u64)>, f: Frame, mut one: Frame, to: Glass, words: Inked, whole: bool, main: (u64, [f32; 2], bool)) -> Drew needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    let (turn, jitter, main_anew) = main
+    let packs = g.pack.packs
+    if !whole { packs.seen = 0; packs.triangles = 0 }
+    // All that can fail comes first; from there on it is only written down for the chip.
+    let ready: Vec<Ready> = []
+    for n in 0..turns.len() {
+        if whole && n == 0 {
+            one.look_through(f, f.views[turns[0].view])
+            s.want_optics(mut g, one)?
+            s.want_star(mut g, one)?
+            s.want_mirrors(mut g)?
+            ready.push(Ready { at: .None, turn, anew: main_anew })
+            continue
+        }
+        let (t, v) = (turns[n], f.views[turns[n].view])
+        let at = all.len()
+        for i in 0..all.len() { if all[i].key == t.key { at = i; break } }
+        if at == all.len() { fail GpuError { why: "view ${t.view} was not made ready" } }
+        all[at].seen = g.frames
+        let cut = f.cut || v.cut || all[at].pack.number == 0
+        let number = if cut { 0 } else { all[at].pack.number.wrapping_add(f.uncounted) }
+        one.look_through(f, v)
+        one.cut = cut
+        all[at].pack.view_bit = View.bit(t.view)
+        all[at].pack.shape = .Some(t.shape(f))
+        all[at].pack.corner = if t.level == 0 { [t.framed.x.to_f32(), t.framed.y.to_f32()] } else { [if v.shown is .Turned { 1.0 } else { 0.0 }, if v.foot_first { FOOT_FIRST } else { 0.0 }] }
+        all[at].pack.pack_beside(g.pack, one, if s.how.plain || !(one.enlarge is .OverTime) { [0.0, 0.0] } else { jitter_of(number) })
+        packs.seen += all[at].pack.packs.seen
+        packs.triangles += all[at].pack.packs.triangles
+        packs.cast_triangles += all[at].pack.packs.cast_triangles
+        let anew = cut || all[at].anew
+        all[at].anew = false
+        g.trade(mut all[at])
+        let done = try { s.stock_beside(mut g, one)? }
+        g.trade(mut all[at])
+        done?
+        ready.push(Ready { at: .Some(at), turn: (number % 2).to_u64(), anew })
+    }
+    // Only the whole is timed: from the first pass that works, be it one that all views share or the first of whichever view is drawn first, to the last. Not from a pass of its own: one
+    // that does nothing, or stands before nothing that waits for it, is left out by the chip or done when it likes.
+    let (opens, deepest): (Option<u64>, u32) = (.None, 0)
+    for n in 0..turns.len() { if ready[n].at is .Some(at) && (opens is .None || turns[n].level > deepest) { opens = .Some(at); deepest = turns[n].level } }
+    for b in 0..all.len() {
+        let its = std.mem.replace(mut all[b].sheets, .None)
+        if its is .Some(t) { t.marked = if opens == .Some(b) { BEGINS } else { 0 }; all[b].sheets = .Some(t) }
+    }
+    let first = std.mem.replace(mut g.sheets, .None)
+    if first is .Some(t) { t.marked = if opens is .None { SHARED | BEGINS } else { SHARED }; g.sheets = .Some(t) }
+    let (o, main_sheets) = (g.stock()?, g.laid()?)
+
+    let e = s.device.create_command_encoder()
+    to.begins(mut e)
+    let marked = s.record_shared(mut e, g.pack, o, main_sheets, g.kits, g.pack.spans) & SHARED
+    let posed: Vec<Option<Posed>> = [.None for _ in turns]
+    let onto_screen = Glass { view: to.view, words: s.works.brush.pipeline }
+    for back in 0..DEEPEST + 1 {
+        let level = DEEPEST - back
+        for (at, i) in dark { if at == level && f.views[i].to is .Some(image) { g.darken(mut e, o, image) } }
+        for n in 0..turns.len() {
+            let (t, r) = (turns[n], ready[n])
+            let .Some(at) = r.at else { continue }
+            if t.level != level { continue }
+            let b: view Beside = all[at]
+            let v = f.views[t.view]
+            one.look_through(f, v)
+            let .Some(its) = b.goods else { continue }
+            let .Some(sheets) = b.sheets else { continue }
+            let (from, drawn) = s.record_view(mut e, g, b.pack, its, sheets, one, r, to, t.level == 0 && to.unseen)
+            if opens == .Some(at) { marked = marked | drawn & BEGINS }
+            if t.level == 0 && to.unseen { continue }
+            if t.level == 0 { posed[n] = .Some(t.posed(sheets, from, one.last_by(g.shaders, to), to.plainly(g.kits, one.curve))); continue }
+            // On a picture of its own, which then takes the stead of the one that is worn.
+            let .Some(screens) = g.screens else { continue }
+            let .Some(x) = b.screen else { continue }
+            let onto = e.begin_render_pass(label: "screen", color_attachments: [.Some(.{ view: x.views[0], ops: .{ load: .Clear(DARK) } })])
+            if v.shown is .Seen {
+                let p = t.posed(sheets, from, one.last_by(g.shaders, onto_screen), onto_screen.plainly(g.kits, one.curve))
+                if p.by is .Some(by) { onto.set_pipeline(by) }
+                if p.asks { onto.set_bind_group(2, p.last_group) }
+                onto.set_bind_group(1, from)
+            } else {
+                onto.set_pipeline(screens.light)
+                onto.set_bind_group(1, sheets.groups.glare_first[r.turn])
+            }
+            onto.set_bind_group(0, sheets.works.globals_group)
+            onto.draw(0..3)
+            onto.end(mut e)
+            for m in 0..x.halves.len() {
+                let halve = e.begin_render_pass(label: "screen, halved", color_attachments: [.Some(.{ view: x.views[m + 1], ops: .{ load: .Clear(DARK) } })])
+                halve.set_pipeline(screens.halve)
+                halve.set_bind_group(0, sheets.works.globals_group)
+                halve.set_bind_group(1, x.halves[m])
+                halve.draw(0..3)
+                halve.end(mut e)
+            }
+        }
+        // All of one depth look at what the depth before made, and only then take its stead.
+        for n in 0..turns.len() {
+            let t = turns[n]
+            if t.level != level || t.level == 0 { continue }
+            let .Some(at) = ready[n].at else { continue }
+            if all[at].screen is .Some(x) && f.views[t.view].to is .Some(image) { lay_in(mut e, x.texture, x.dots, o, image) }
+        }
+    }
+    let metalfx = false
+    if whole {
+        one.look_through(f, f.views[turns[0].view])
+        let (from, drawn): (bgpu.BindGroup, u32) = if main_sheets.scaler is .Some(scaler) && !g.pack.needs.short {
+            let drawn = s.record(mut e, g.pack, o, main_sheets, g.kits, g.pack.spans, g.shaders)
+            let _ = s.device.submit([e.finish()])
+            let _ = scaler.encode(jitter, main_anew, false)?
+            e = s.device.create_command_encoder()
+            metalfx = true
+            if to.unseen { (main_sheets.groups.shown[turn], drawn) } else { (s.record_late(mut e, main_sheets, g.kits, one, turn).0, drawn) }
+        } else { s.record_view(mut e, g, g.pack, o, main_sheets, one, ready[0], to, to.unseen) }
+        if opens is .None { marked = marked | drawn & BEGINS }
+        if !to.unseen { posed[0] = .Some(turns[0].posed(main_sheets, from, one.last_by(g.shaders, to), to.plainly(g.kits, one.curve))) }
+    }
+    if !to.unseen { s.record_posed(mut e, g.pack.sizes.output, posed, to, words) }
+    let drew = if to.unseen {
+        let sent = s.device.submit([e.finish()])
+        wrong(s.device, "drawing a frame of several views")?
+        g.sent = [g.sent[1], sent]
+        Drew { packs }
+    } else { s.sends(mut g, move e, marked | 512, .None, to, words)? }
+    g.times = Times { chip: g.times.chip }
+    let after = std.mem.replace(mut g.sheets, .None)
+    if after is .Some(t) { t.marked = EVERY_PASS; g.sheets = .Some(t) }
+    Drew { packs, metalfx, views: turns.len().to_u32(), ..drew }
+}
+
+/// One view up to its last pass, enlarged by our own upscale if at all: what that pass looks at, and which of `PASSES` were drawn.
+fn Studio.record_view(s: Studio, mut e: bgpu.CommandEncoder, g: Going, k: FramePack, o: Goods, t: Sheets, one: Frame, r: Ready, to: Glass, unseen: bool) -> (bgpu.BindGroup, u32) needs { bgpu.Gpu, std.Log } {
+    if k.needs.short {
+        let drawn = s.record_before(mut e, k, o, t, g.kits, k.spans) | 4
+        s.record_shorts(mut e, g, k, o, t, one, to, Inked {})
+        return (t.groups.shown[0], drawn)
+    }
+    let drawn = s.record(mut e, k, o, t, g.kits, k.spans, g.shaders)
+    let _ = s.record_own(mut e, t, g.kits, r.turn, r.anew)
+    if unseen { return (t.groups.shown[r.turn], drawn) }
+    let (from, more) = s.record_late(mut e, t, g.kits, one, r.turn)
+    (from, drawn | more)
+}
+
+/// What one view beside the first gives the chip, and what it wants there; what `g` holds is its own now.
+fn Studio.stock_beside(s: Studio, mut g: Going, one: Frame) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    s.fill(g.laid()?.works, g.pack, g.stock()?)
+    s.want_optics(mut g, one)?
+    s.want_star(mut g, one)?
+    s.want_mirrors(mut g)?
+}
+
+/// What the last frame moved and holds, all its views together. Counted when somebody asks.
+fn Going.weigh(g: Going) -> Weighed {
+    let maps: u64 = 0
+    for x in g.pack.redraw { if x { maps += map_bytes(g.pack.sizes.shadow_dots) } }
+    let out = g.pack.weigh(if g.kept_whole { g.pack.needs } else { Needs { none: true, window: g.pack.needs.window, lends: g.pack.needs.lends } }, maps)
+    if g.turns.is_empty() { return out }
+    for b in g.besides {
+        if b.seen != g.frames { continue }
+        let its = b.pack.weigh(b.pack.needs, 0)
+        for p in its.passes {
+            let there = false
+            for i in 0..out.passes.len() { if out.passes[i].pass == p.pass { out.passes[i].written += p.written; out.passes[i].read += p.read; there = true; break } }
+            if !there { out.passes.push(Weight { pass: p.pass.clone(), written: p.written, read: p.read }) }
+        }
+        out.held += its.held
+        out.pictures += its.pictures
+    }
+    out
+}
+/// The same of one of them; `maps` is what of lamps' maps was drawn anew.
+fn FramePack.weigh(k: FramePack, needs: Needs, maps: u64) -> Weighed {
+    let all = maps
+    if !needs.none { for i in 0..3u64 { if k.star[i].redraw { all += map_bytes(k.star_dots) } } }
+    needs.weighed(k.sizes, k.cells, all, k.behinds.len().to_u32())
+}
+
+/// One of the pictures of a view of the last frame.
+fn Studio.read_of(s: Studio, mut g: Going, view: u64, which: Which) -> Option<OfView> needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if which is .Shown { fail GpuError { why: "what is shown of a view is in its place on the whole" } }
+    if g.kept_whole && g.whole_key == .Some(view) { return .Some(OfView { size: g.pack.sizes.inner, bytes: s.read(g, which)? }) }
+    let all = std.mem.take(mut g.besides)
+    let out: Option<OfView> = .None
+    let wrong: Option<GpuError> = .None
+    for i in 0..all.len() {
+        if all[i].key != view || all[i].seen != g.frames || all[i].sheets is .None { continue }
+        g.trade(mut all[i])
+        match try { s.read(g, which)? } { .Ok(bytes) => out = .Some(OfView { size: g.pack.sizes.inner, bytes }), .Err(e) => wrong = .Some(e) }
+        g.trade(mut all[i])
+        break
+    }
+    g.besides = move all
+    if wrong is .Some(e) { fail e }
+    out
+}
+
+/// The last pass: every view in its place, a later one over an earlier one, and `words` over all of them.
+fn Studio.record_posed(s: Studio, mut e: bgpu.CommandEncoder, whole: Size, posed: Vec<Option<Posed>>, to: Glass, words: Inked) needs { bgpu.Gpu, std.Log } {
+    let show = e.begin_render_pass(label: "tonemap", color_attachments: [.Some(.{ view: to.view, ops: .{ load: .Clear(DARK) } })], timestamp_writes: if to.pace is .Some(_) { to.over() } else { s.works.mark(9, true, true) })
+    let (w, h) = (whole.width.to_i32(), whole.height.to_i32())
+    for x in posed {
+        let .Some(l) = x else { continue }
+        let .Some(by) = l.by else { continue }
+        let p = l.framed
+        let (x0, y0, x1, y1) = (std.num.max(p.x, 0), std.num.max(p.y, 0), std.num.min(p.x + p.size.width.to_i32(), w), std.num.min(p.y + p.size.height.to_i32(), h))
+        show.set_viewport(p.x.to_f32(), p.y.to_f32(), p.size.width.to_f32(), p.size.height.to_f32(), 0.0, 1.0)
+        show.set_scissor_rect(x0.to_u32(), y0.to_u32(), (x1 - x0).to_u32(), (y1 - y0).to_u32())
+        show.set_pipeline(by)
+        if l.asks { show.set_bind_group(2, l.last_group) }
+        show.set_bind_group(0, l.globals)
+        show.set_bind_group(1, l.from)
+        show.draw(0..3)
+    }
+    show.set_viewport(0.0, 0.0, whole.width.to_f32(), whole.height.to_f32(), 0.0, 1.0)
+    show.set_scissor_rect(0, 0, whole.width, whole.height)
+    s.works.brush.draw(mut show, to.words, words)
+    show.end(mut e)
+}
+
+fn Sizes.dots_of(s: Sizes, image: ImageId) -> u32 { if image.index >= LARGE { s.large_dots } else { s.image_dots } }
+/// A picture of nothing as large as this one, made at the first need.
+fn Studio.want_blank(s: Studio, mut g: Going, image: ImageId) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let dots = g.pack.sizes.dots_of(image)
+    for b in g.blanks { if b.dots == dots { return } }
+    // What nobody has written is nothing: the chip's own promise.
+    g.blanks.push(Blank { dots, texture: s.device.create_texture(label: "blank", size: .{ width: dots, height: dots, depth_or_array_layers: 1 }, mip_level_count: levels_of(dots), format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.COPY_SRC | bgpu_types.TextureUsages.COPY_DST) })
+    wrong(s.device, "making a dark picture")?
+}
+/// Makes a picture that is worn dark.
+fn Going.darken(g: Going, mut e: bgpu.CommandEncoder, o: Goods, image: ImageId) needs { bgpu.Gpu, std.Log } {
+    let dots = g.pack.sizes.dots_of(image)
+    for b in g.blanks { if b.dots == dots { lay_in(mut e, b.texture, dots, o, image) } }
+}

@@ -71,7 +71,7 @@ fn StarBox.holds(b: StarBox, p: V3, radius: f32) -> bool {
 
 /// What stands in each map's box, and whether that is what the map shows already.
 fn FramePack.pack_star(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Lens) {
-    let many = if f.starlit() && f.parts.shadows && f.star is .Some(s) { s.many() } else { 0 }
+    let many = if k.needs.star && f.parts.shadows && f.star is .Some(s) { s.many() } else { 0 }
     let dots = f.star_dots()
     for i in 0..STAR_MAPS {
         let at = i.to_u64()
@@ -104,17 +104,18 @@ fn in_box(f: Frame, spans: [SolidSpan], b: StarBox, i: u64) -> bool {
 }
 
 /// What the shaders are told of it.
-fn put_star(mut out: Vec<u8>, mut casts: Vec<u8>, f: Frame, boxes: [StarBox; 3]) {
+fn put_star(mut out: Vec<u8>, mut casts: Vec<u8>, f: Frame, boxes: [StarBox; 3], corner: [f32; 2]) {
     let s = if f.starlit() { f.star ?? NO_STAR } else { NO_STAR }
     let many: u32 = 0
     for b in boxes { if b.shows != 0 { many += 1 } }
     put3(mut out, s.towards.unit(), core.maths.sin_cos(std.f32.clamp(s.wide, 0.0, 0.5) * 0.5).0)
     put_colour(mut out, s.colour, s.in_fog)
     for x in [many.to_f32(), f.star_dots().to_f32(), s.contact, s.seen] { put(mut out, x) }
+    // The fourth of each says where the view's part of the picture begins (views.blood).
     for b in boxes { put(mut out, b.dot) }
-    put(mut out, 0.0)
+    put(mut out, corner[0])
     for b in boxes { put(mut out, b.deep) }
-    put(mut out, 0.0)
+    put(mut out, corner[1])
     casts.clear()
     for b in boxes {
         put_m4(mut out, b.at)
@@ -153,7 +154,7 @@ fn star_through(i: i32, p: vec3<f32>, n: vec3<f32>, loose: f32) -> f32 {
     let turn = grain(dot_now) * 6.2831853;
     if (on(PART_SOFT_SHADOWS) && wide > 0.0) {
         let around = clamp(wide * 10.0 / dot_wide, 1.5, 90.0) / g.star_how.y;
-        let looks = select(STAR_LOOKS, STAR_LOOKS / 2u, on(PART_FEWER));
+        let looks = select(STAR_LOOKS, STAR_LOOKS / 2u, on(PART_FEWER_SOFT));
         for (var k = 0u; k < looks; k++) {
             let uv = at.xy + spread_over(k, f32(looks), turn * 0.1) * around;
             let z = textureLoad(star_maps, vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.9999)) * g.star_how.y), i, 0);
@@ -162,7 +163,7 @@ fn star_through(i: i32, p: vec3<f32>, n: vec3<f32>, loose: f32) -> f32 {
     }
     // From rim to middle, in dots of the map; never less than one and a half, which hides the dots themselves.
     let soft = clamp(select(0.0, part / max(hit, 1.0), hit > 0.0) * g.star_deep[i] * wide * 0.5 / dot_wide, 1.5, 90.0);
-    let taps = select(select(6u, STAR_TAPS, soft > 2.0), 5u, on(PART_FEWER));
+    let taps = select(select(6u, STAR_TAPS, soft > 2.0), 5u, on(PART_FEWER_SOFT));
     var lit = 0.0;
     for (var k = 0u; k < taps; k++) {
         let o = spread_over(k, f32(taps), turn) * soft;
@@ -211,7 +212,7 @@ fn star_seen(way: vec3<f32>) -> vec3<f32> {
 struct StarSheets { dots: u32, many: u32, all: bgpu.TextureView, each: Vec<bgpu.TextureView>, groups: Vec<bgpu.BindGroup>, casts: bgpu.Buffer, made: Vec<bgpu.AnyResource> }
 
 fn StarSheets.new(d: bgpu.Device, w: Works, dots: u32, many: u32) -> StarSheets needs { bgpu.Gpu, std.Log } {
-    let t = d.create_texture(label: "star maps", size: .{ width: dots, height: dots, depth_or_array_layers: many }, format: DEPTH, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let t = d.create_texture(label: "star maps", size: .{ width: dots, height: dots, depth_or_array_layers: many }, format: map_format(), usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
     let casts = d.create_buffer(label: "star casts", size: STAR_MAPS.to_u64() * CAST_BYTES, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
     let each = [d.create_view(t, dimension: .Some(.D2), base_array_layer: i, array_layer_count: .Some(1)) for i in 0..many]
     let groups = [d.create_bind_group(label: "star cast", layout: w.globals_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: casts, offset: i.to_u64() * CAST_BYTES, size: .Some(64) }) }]) for i in 0..many]
@@ -234,15 +235,13 @@ fn Studio.want_star(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log
     if !same {
         let _ = try { s.device.poll()? }
         // The groups that name the old maps go with them; the mirrors' are made anew when there are any.
-        s.device.drop(bgpu.AnyResource.BindGroup(t.lit_group))
-        let mirrors = std.mem.replace(mut t.planar, .None)
-        if mirrors is .Some(p) { for x in p.made { s.device.drop(x) } }
+        s.let_planar_go(mut t)
         let old = std.mem.replace(mut t.star, .None)
         if old is .Some(x) { for y in x.made { s.device.drop(y) } }
-        let new = StarSheets.new(s.device, s.works, dots, many)
+        let new = StarSheets.new(s.device, t.works, dots, many)
         t.star_view = new.all
         t.star = .Some(move new)
-        t.lit_group = lit_from(s.device, s.works, o, s.works.globals, t.clusters, t.mirror_view, o.skies_view, t.star_view)
+        s.regroup(mut t, o)
         for i in 0..3u64 { if g.pack.star[i].shows != 0 && !g.pack.star[i].redraw { g.pack.star[i].shows = 0 } }
     }
     g.sheets = .Some(move t)
@@ -250,7 +249,7 @@ fn Studio.want_star(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log
 }
 
 /// Draws the maps that something moved in, or that moved.
-fn Studio.record_star(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, spans: [SolidSpan]) -> bool needs { bgpu.Gpu, std.Log } {
+fn Studio.record_star(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: Kits, spans: [SolidSpan]) -> bool needs { bgpu.Gpu, std.Log } {
     let .Some(m) = t.star else { return false }
     let (first, last, any): (u64, u64, bool) = (3, 0, false)
     for i in 0..3u64 { if k.star[i].redraw && i < m.each.len() { first = std.num.min(first, i); last = i; any = true } }
@@ -259,13 +258,13 @@ fn Studio.record_star(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Go
     for i in first..last + 1 {
         let b = k.star[i]
         if !b.redraw { continue }
-        let cast = e.begin_render_pass(label: "star cast", color_attachments: [], depth_stencil_attachment: .Some(.{ view: m.each[i], depth_ops: .Some(.{ load: .Clear(0.0f32) }) }), timestamp_writes: s.mark_part(15, i == first, i == last))
-        cast.set_pipeline(s.works.cast)
+        let cast = e.begin_render_pass(label: "star cast", color_attachments: [], depth_stencil_attachment: .Some(.{ view: m.each[i], depth_ops: .Some(.{ load: .Clear(0.0f32) }) }), timestamp_writes: t.marks(15, i == first, i == last))
+        if by.cast is .Some(p) { cast.set_pipeline(p) }
         cast.set_bind_group(0, m.groups[i])
         cast.set_bind_group(1, o.mesh_group)
         cast.set_index_buffer(o.corners, .Uint32)
         draw_runs(mut cast, k, spans, b.runs)
-        if b.cuts.to > b.cuts.from { cast.set_pipeline(s.works.cast_cut); draw_runs(mut cast, k, spans, b.cuts) }
+        if b.cuts.to > b.cuts.from && by.cast_cut is .Some(p) { cast.set_pipeline(p); draw_runs(mut cast, k, spans, b.cuts) }
         cast.end(mut e)
     }
     true

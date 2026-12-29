@@ -6,10 +6,6 @@ namespace gfx
 /// The timed parts of a frame, in the order they run.
 pub const PASSES: [str; 16] = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map", "occlusion", "bloom", "skin", "lens", "mirrors", "star maps"]
 
-/// Every pipeline there is; a layer that has a window has two of them twice, once for the window's format: the tone map and the words.
-/// All are made when the layer is, none while frames are drawn (D-110).
-pub const PIPELINES: [str; 36] = ["clusters", "cast", "gbuffer", "nothing", "fog fill", "fog sum", "mirror", "lighting", "clear", "particles", "tonemap", "occlusion", "soften", "bloom, first", "bloom, down", "bloom, up", "settle", "upscale", "words", "cut", "cast cut", "skin", "tiles", "tiles, near", "focus, halved", "focus", "focus, joined", "streaks", "fog fill, wide", "lighting, wide", "clear, wide", "particles, wide", "planar", "planar, cut", "planar, beyond", "mirror, halved"]
-
 /// What was done for one frame.
 @derive(Copy, Eq, Show)
 pub struct Drew {
@@ -20,8 +16,10 @@ pub struct Drew {
     pub words: u32 = 0
     /// Whether the picture was enlarged by MetalFX. If not, `Frames.enlarged_by` says why.
     pub metalfx: bool = false
-    /// Pipelines that exist after this frame: the same number after every one.
+    /// Pipelines that exist after this frame: the same number after every one that needs the same.
     pub pipelines: u32 = 0
+    /// Views that were drawn, those on screens in the world too, each as often as it is seen in others. 0 for a frame that names none.
+    pub views: u32 = 0
 }
 
 /// Milliseconds by the chip's own clock, if the layer was made with `timed`. This package reads no other clock. -1 is a part that did not run.
@@ -75,6 +73,11 @@ pub service Frames {
     /// frame with words says so each time, and one without costs nothing. `Canvas.begin` was given the size of the picture (`Sizes.output`, the
     /// window's). One canvas for as long as the layer lives.
     fn write(mut words: text.Canvas) fails { GpuError };
+    /// Has all shaders made that frames like these need, and the first one's pictures; and gives back what pictures that one does without. A place says while it loads which frames may come, one
+    /// for each look it can take on, so that nothing is compiled while it is played; a frame that needs more than was said has it made then and there. After `shaders`.
+    fn ready(like: Vec<Frame>) fails { GpuError };
+    /// What the last frame moved between the chip and memory, pass by pass, and what its pictures hold: counted, not measured. Beside it, what the chip itself says it has.
+    fn weighed() -> Weighed;
     fn draw(f: Frame) -> Drew fails { GpuError };
     /// Draws a frame to the window the layer was given (`How.to`), of `size` dots, and shows it at the display's next
     /// refresh. When `size` is not the frame before's, the pictures are made anew at `Sizes.shown_at` and the frame is a cut.
@@ -88,13 +91,20 @@ pub service Frames {
     fn filmed() -> Vec<u8> fails { GpuError };
     /// Does what `present` does and also reads back what the window was given: red, green, blue, 255 for each dot.
     fn present_and_read(f: Frame, size: Size) -> Option<Vec<u8>> fails { GpuError };
+    /// What the frame that was shown last took, by somebody who knows it better than the chip's own clock: from then on only that is gone by (`Frame.reckon`). And how that went so far.
+    fn took(ms: f32);
+    fn steady() -> Steady;
     /// `metalfx`, or `plain: ` and why.
     fn enlarged_by() -> str;
     /// What the last frame took.
     fn times() -> Times;
     /// One of the last frame's pictures, by rows from the top.
     fn read(which: Which) -> Vec<u8> fails { GpuError };
+    /// The same of one of its views (`View.key`), before it was laid on the whole: all but `Shown`, which only the whole has. None when that one was not drawn.
+    fn read_of(view: u64, which: Which) -> Option<OfView> fails { GpuError };
 }
+/// A picture of one view: how many dots are reckoned for that one.
+pub struct OfView { pub size: Size, pub bytes: Vec<u8> }
 
 /// Where a mesh would lie after those that are there, and the ball that holds it.
 fn span_of(s: Solid, spans: [SolidSpan], sizes: Sizes) -> SolidSpan fails { GpuError } {
@@ -200,6 +210,7 @@ pub layer Frames.TestBox(room: Sizes): Frames {
     fn draw(f: Frame) -> Drew fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, Drew>(kept, { (mut k: Boxed) -> Drew =>
             let words = k.words.spend(k.pack.sizes.output)?
+            k.reckons(f.reckon.most)
             k.pack.pack(f, k.spans, k.images, [0.0, 0.0])?
             Drew { packs: k.pack.packs, words: words.items.to_u32() }
         })
@@ -215,6 +226,7 @@ pub layer Frames.TestBox(room: Sizes): Frames {
             let to = Sizes { reckoned, ..k.pack.sizes }.shown_at(size)
             if to.fault() is .Some(why) { fail GpuError { why } }
             k.pack.sizes = to
+            k.asked = reckoned
             k.pack.number = 0
             k.films = 0
         })
@@ -233,8 +245,13 @@ pub layer Frames.TestBox(room: Sizes): Frames {
             Vec.filled(k.pack.sizes.output.dots() * 8, 0x38u8)
         })
     }
+    fn ready(like: Vec<Frame>) fails { GpuError } { for f in like { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.pack.refuse(f, k.spans, k.images)? }) } }
+    fn weighed() -> Weighed { std.sync.Shared.with_mutex<Boxed, Weighed>(kept, { (mut k: Boxed) -> Weighed => k.pack.needs.weighed(k.pack.sizes, k.pack.cells, 0, k.pack.behinds.len().to_u32()) }) }
+    fn took(ms: f32) { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => let _ = k.steady.took(ms) }) }
+    fn steady() -> Steady { std.sync.Shared.with_mutex<Boxed, Steady>(kept, { (mut k: Boxed) -> Steady => k.steady }) }
     fn enlarged_by() -> str { "plain: a test box draws nothing" }
     fn times() -> Times { Times {} }
+    fn read_of(_view: u64, _which: Which) -> Option<OfView> fails { GpuError } { .None }
     fn read(which: Which) -> Vec<u8> fails { GpuError } {
         let room = std.sync.Shared.with_mutex<Boxed, Sizes>(kept, { (mut k: Boxed) -> Sizes => k.pack.sizes })
         let (dots, bytes): (u64, u64) = match which { .Shown => (room.output.dots(), 4), .Motion | .Depth | .Solid => (room.inner.dots(), 4), .Light => (room.inner.dots(), 8) }
@@ -248,8 +265,9 @@ fn FramePack.next_sky(k: FramePack, d: Dome) fails { GpuError } {
     if k.skies.len() >= k.sizes.skies.to_u64() { fail GpuError { why: "there is room for ${k.sizes.skies} skies and all of it is taken" } }
 }
 
-struct Boxed { pack: FramePack, spans: Vec<SolidSpan> = [], images: Images = Images {}, words: Written = Written {}, films: u64 = 0 }
-fn Boxed.shared(sizes: Sizes) -> std.sync.Shared<std.sync.Mutex<Boxed>> { std.sync.Shared.new_mutex<Boxed>(Boxed { pack: FramePack { sizes } }) }
+struct Boxed { pack: FramePack, spans: Vec<SolidSpan> = [], images: Images = Images {}, words: Written = Written {}, films: u64 = 0, asked: u64 = 0, steady: Steady = Steady {} }
+fn Boxed.shared(sizes: Sizes) -> std.sync.Shared<std.sync.Mutex<Boxed>> { std.sync.Shared.new_mutex<Boxed>(Boxed { pack: FramePack { sizes }, asked: sizes.reckoned }) }
+fn Boxed.reckons(mut k: Boxed, dots: u64) { let most = if dots == 0 { k.asked } else { dots }; if most != k.pack.sizes.reckoned { k.pack.sizes = Sizes { reckoned: most, ..k.pack.sizes }.shown_at(k.pack.sizes.output) } }
 /// What `present` does but for the drawing: the sizes follow the window, and the frame is packed.
 fn Boxed.show(mut k: Boxed, f: Frame, size: Size) -> bool fails { GpuError } {
     if size.dots() == 0 { return false }
@@ -259,6 +277,8 @@ fn Boxed.show(mut k: Boxed, f: Frame, size: Size) -> bool fails { GpuError } {
         k.pack.sizes = to
         k.pack.number = 0
     }
+    if f.reckon.follows() { k.steady.asked(f.reckon) }
+    k.reckons(if f.reckon.follows() { k.steady.dots() } else { f.reckon.most })
     let _ = k.words.spend(size)?
     k.pack.pack(f, k.spans, k.images, [0.0, 0.0])?
     true

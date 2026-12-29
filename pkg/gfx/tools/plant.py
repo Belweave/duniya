@@ -49,6 +49,16 @@ F_FADE = "a shadow goes over ten frames and the next one comes over ten, and two
 F_REDRAW = "a shadow map is drawn again when something in its cone moved, and not when something outside it did"
 F_SEEN = "what is outside the picture is left out, things of one mesh lie together, and each is there once"
 F_AGAIN = "what comes after a cut is the same whatever came before it"
+V_MIRRORS = "each view looks into its own mirrors, and one that names none into the frame's"
+V_SCREEN = "a view on a screen in the world is what the screen shows, drawn only while somebody sees the screen"
+V_DEEP = "a screen that is seen on itself stops as deep as it says, and is dark there"
+V_HIDDEN = "a thing can be hidden from one view and still be there for the others, with its shadow"
+V_CAMERA = "each view has its own camera, a later one lies over an earlier one, and between them there is nothing"
+V_TIME = "the time of a frame of several views begins with that frame"
+V_READ = "a view's own pictures are read by its key, each as large as that view"
+V_ROUND = "a lamp to all sides has its shadows in two views at once, and its maps are drawn once for both"
+V_LESS = "a view that asks for less has less, and what another asks for is there for it"
+V_ONE = "one view of the whole picture is the picture of a frame that names none, to the byte"
 F_CUT = "a cut forgets the frame before: nothing has moved, and the camera has not either"
 F_MEMORY = "packing a frame asks for no memory once the lists have grown"
 F_ASKED = "a warm frame asks for memory only as often as bgpu does by itself"
@@ -57,7 +67,19 @@ F_JITTER = "the jitter meets every part of a dot, and what is seen in a dot is w
 F_MOTION = "a dot's motion is where its place was on the picture before, for a camera that moves and a thing that moves and turns"
 F_LIGHT = "every dot has the light that all lamps in reach give it, added one after another on the processor"
 F_GLOW = "what glows is as bright as its material says, and the screen shows it by the tone map's curve and the exposure"
-F_PIPES = "every pipeline is made before the first frame and none after it, whatever a frame has in it"
+F_PIPES = "what was made ready is all there is, whatever of it a frame has in it"
+N_TABLE = "the table of what each part of the picture moves and holds is what it was"
+N_FREE = "an extra that is not asked for adds nothing to a frame, and one that is adds only what it is made of"
+N_CHIP = "the chip holds the pictures that the table counts and no other, each alone and all together, and gives them back"
+N_MADE = "no shader is there before something needs it, and each is made once"
+N_OWN = "a frame with a light of the game's own, or none, draws whatever is in the place, in one step, in two, finer, and over the kept pictures"
+N_DIMS = "one thing's tint and how much of its glow it has are seen by whatever light: in one step, and over the kept pictures"
+N_READS = "whoever will ask how far off things are changes no dot of what is shown"
+S_STAYS = "a slow chip is brought under the time in half a second and stays there for ten minutes with hardly a step"
+S_TURNS = "a place that is heavy and light by turns has no dots that go up and down with it"
+S_BACK = "when the chip gets slower the dots go down at once, and when it is quick again they come back a step at a time"
+S_WINDOW = "the dots of a window's frames follow the time that is told, with the light of the frame before kept; a picture that is drawn to be looked at has all of them"
+S_CLOCK = "a window's frames are timed by the chip's own clock, and not one is waited for"
 F_TIMES = "a timed frame says what each part that ran took, and says of a part that did not run that it did not"
 F_DISCARD = "no shader throws a dot away: it would cost the chip its early depth test"
 F_BEHIND = "what stands in a cone is dark behind it and nowhere else, and its shadow goes with it"
@@ -127,10 +149,22 @@ L_THIN = "light comes through what is thin and not through what is thick, in the
 L_FLESH = "light goes further round what it enters, red further than blue, no brighter where it falls straight, and what does not say so has none of it"
 L_PICTURE = "a particle of a picture shows it upright and as large as it says, only where the picture is, turns when told, and goes through a film in its life"
 
+R_SIDES = "a lamp to all sides that asks for shadows has them on every side, above and below, with no seam where its maps meet"
+R_OWN = "a light of the game's own has a lantern's shadows by the same word as ours, a cartoon's and one of one bit, in one step and with air in it"
+N_AGAIN = "shadow maps that were given back are drawn whole when a lamp asks again, and after pictures of another size they are what they were"
+R_WIDE = "a wide lamp to all sides has shadows that are sharp beside what throws them and soft further off, across the edges of its maps too, and no light where all of it is hidden"
+R_POST = "the shadow of a thin post near a wide lamp is as soft on a far wall as the lamp seen past the post is"
+R_RESTS = "each of the six maps of a lamp to all sides rests by itself: only the one in which something moved is drawn again"
+R_UNSEEN = "a side of a lamp whose light falls on nothing that is seen is not drawn, and is the moment it is looked at"
+R_POOL = "one pool of maps serves cones and lamps to all sides alike: six or none for the one, what is left for the other, and who has none is named"
+R_COMES = "a lamp to all sides that comes into the picture has its shadow at once, and one that was out of it keeps its maps while nobody wants them"
+R_HAZE = "haze about a lamp to all sides is dark behind what stands in its light"
+R_AMONG = "of lamps to all sides that one stands among, those ahead have the maps, and of those with none the largest are named first"
+
 PLANTS = [
     ("a drum's lower end is seen from inside", "mesh.blood", "else { [a, a + 1, first + across] }", "else { [a, first + across, a + 1] }", "test", WINDING, "assert turn.dot(na.add(nb).add(nc)) > 0.0"),
     ("words: they are drawn before the picture and not after it", "frames_bgpu.blood",
-     "    show.draw(0..3)\n    s.works.brush.draw(mut show, to.words, words)\n", "    s.works.brush.draw(mut show, to.words, words)\n    show.set_pipeline(to.tonemap)\n    show.set_bind_group(0, s.works.globals_group)\n    show.set_bind_group(1, from)\n    show.draw(0..3)\n",
+     "    show.draw(0..3)\n    t.works.brush.draw(mut show, to.words, words)\n", "    t.works.brush.draw(mut show, to.words, words)\n    if plain is .Some(q) { show.set_pipeline(q) }\n    show.set_bind_group(0, t.works.globals_group)\n    show.set_bind_group(1, from)\n    show.draw(0..3)\n",
      "test", W_FRAME, "the furthest byte is"),
     ("words: a second chip is sent only the letters that are new to the canvas", "words.blood",
      "if w.has_letters { c.atlas.changed() } else { Option.Some((0u32, text.ATLAS)) }", "c.atlas.changed()",
@@ -142,10 +176,11 @@ PLANTS = [
      "    let n = w.items\n    w.items = 0\n", "    let n = w.items\n",
      "test", W_FRAME, "assert Frames.draw(f)?.words == 0"),
     ("words: they are blended as if their colours were not yet weighed", "words.blood",
-     "BlendState.PREMULTIPLIED_ALPHA_BLENDING", "BlendState.ALPHA_BLENDING",
+     "module: module, entry_point: \"fs_words\", targets: [.Some(.{ format: format, blend: .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING)",
+     "module: module, entry_point: \"fs_words\", targets: [.Some(.{ format: format, blend: .Some(bgpu_types.BlendState.ALPHA_BLENDING)",
      "test", W_SMALL, "the furthest byte is"),
     ("words: the small renderer forgets them in a window", "bgpu.blood",
-     "tonemap, words: over }, words)", "tonemap, words: over }, 0)",
+     "by: .Some(tonemap), words: over }, words)", "by: .Some(tonemap), words: over }, Inked {})",
      "test", W_WINDOW, "assert bytes_apart(bytes, render(test_scene(0.6), sizes.output)?.colour) == 0"),
     ("words: those of another size are stretched over the picture", "words.blood",
      "if n > 0 && w.size != size {", "if false {",
@@ -242,6 +277,45 @@ PLANTS = [
     ("the way through a dot is a metre long, not a metre ahead", "camera.blood",
      "    l.ahead.add(l.side.scale(right)).add(l.up.scale(upward))", "    l.ahead.add(l.side.scale(right)).add(l.up.scale(upward)).unit()",
      "test", THROUGH, "assert near(spot.depth, d, d * 0.0001)"),
+    ("views: a view with no mirrors of its own has those of the view before it", "views.blood",
+     "    f.mirrors.clear()\n    if v.mirrors[0] is .None { for m in of.mirrors { f.mirrors.push(m) } }\n", "    if v.mirrors[0] is .Some(_) { f.mirrors.clear() }\n",
+     "test", V_MIRRORS, "has it in its mirror"),
+    ("views: a screen in the world stands on its head", "frame_shaders.blood",
+     "select(1.0 - p.y, p.y, g.star_deep.w < -90000.0)", "1.0 - p.y",
+     "test", V_SCREEN, "above the middle it is"),
+    ("views: a screen that nobody sees is drawn", "views.blood",
+     "            if !seen { continue }\n            if level >", "            if level >",
+     "test", V_SCREEN, "views == 1"),
+    ("views: a screen in itself goes on for ever as the first one", "views.blood",
+     "if level > std.num.min(std.num.max(v.deep, 1), DEEPEST) {", "if level > DEEPEST {",
+     "test", V_DEEP, ""),
+    ("views: what is hidden from one view is hidden from none", "frame_pack.blood",
+     "    if f.things[i].hidden_in & view != 0 { return false }\n", "",
+     "test", V_HIDDEN, ""),
+    ("views: what several views left is taken for this frame's own past", "views.blood",
+     "    g.pack.number = 0\n    g.pack.star = [NO_BOX; 3]\n}", "}",
+     "test", V_ONE, "== first"),
+    ("views: a view looks where the first one does", "views.blood",
+     "    f.camera = v.camera\n    f.camera_before", "    f.camera_before",
+     "test", V_CAMERA, ""),
+    ("views: the pass that a frame of one named view begins with is not marked", "views.blood",
+     "if opens is .None { SHARED | BEGINS } else { SHARED }", "SHARED",
+     "test", V_TIME, "milliseconds"),
+    ("views: the lamps are there only if the frame's own view has them", "views.blood",
+     "g.pack.for_others = [g.pack.for_others[0] || !((x.lit ?? f.lit) is .Nothing), g.pack.for_others[1] || x.parts.shadows]", "g.pack.for_others = [false; 2]",
+     "test", V_LESS, "drew.packs"),
+    ("views: a lantern's maps are drawn only where the first one looks", "frame_pack.blood",
+     "        for x in k.others { sees = sees || x.sees_face(l.position, face, l.radius) }\n", "",
+     "test", V_ROUND, "maps are drawn for two views"),
+    ("views: the maps of lamps are lent to nobody", "sheets.blood",
+     "    if t.lent_of != of {", "    if t.lent_of > 900 {",
+     "test", V_ROUND, "light comes through a ball"),
+    ("views: each has maps of its own", "sheets.blood",
+     ".Maps => (n.casts || n.lends) && !n.beside,", ".Maps => n.casts || n.lends,",
+     "test", V_ROUND, "with.held =="),
+    ("views: a view's picture is read from the first one", "views.blood",
+     "        if all[i].key != view || all[i].seen", "        if all[i].seen",
+     "test", V_READ, ""),
     ("frame: a ball is inside out", "solids.blood",
      "core.maths.sin_cos(u * core.maths.TAU)\n        let (sb", "core.maths.sin_cos(0.0 - u * core.maths.TAU)\n        let (sb",
      "test", F_MESH, "assert outward(Solid.ball(2.0)"),
@@ -258,14 +332,14 @@ PLANTS = [
      "    if across > radius * std.f32.sqrt(l.scale_x * l.scale_x + 1.0) { return false }\n", "",
      "test", F_SEEN, "!seen[i]"),
     ("frame: a cut keeps the camera of the frame before", "frame_pack.blood",
-     "let was = if cut { lens } else {", "let was = if false { lens } else {",
+     "(lens, if k.number == 0 { lens } else {", "(lens, if false { lens } else {",
      "test", F_CUT, "assert k.globals[64..128] == k.globals[128..192]"),
     ("frame: a list is made anew each frame", "frame_pack.blood",
      "    k.asks.clear()\n", "    k.asks = []\n",
      "test", F_MEMORY, "heap_budget_exceeded"),
     ("frame: one thing more than there is room for is let through", "frame_pack.blood",
      "if has > most.to_u64() {", "if has > most.to_u64() + 1 {",
-     "test", F_BUDGET, 'e.why.contains("40 things")'),
+     "test", F_BUDGET, 'e.why.contains("2 lamps is over the budget of 1")'),
     ("frame: the picture is moved the way of the jitter and not against it", "frame_pack.blood",
      "lens.near, 0.0 - jx, 0.0 - jy), view))", "lens.near, jx, jy), view))",
      "test", F_JITTER, "-0.3, 0.001)"),
@@ -297,10 +371,10 @@ PLANTS = [
      "vec3<f32>(0.0)) * g.jitter.z;", "vec3<f32>(0.0));",
      "test", F_GLOW, "by the curve"),
     ("frame: a pipeline is made while frames are drawn", "frames_bgpu.blood",
-     "    s.fill(g.pack, g.stock()?)\n", "    s.fill(g.pack, g.stock()?)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
-     "test", F_PIPES, "assert drew.pipelines.to_u64() == PIPELINES.len()"),
+     "    s.fill(g.laid()?.works, g.pack, g.stock()?)\n", "    s.fill(g.laid()?.works, g.pack, g.stock()?)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
+     "test", F_PIPES, "assert drew.pipelines == all"),
     ("frame: the frame's bytes are sent to the chip forty times", "frames_bgpu.blood",
-     "    s.fill(g.pack, g.stock()?)\n", "    for _ in 0u32..40 { s.fill(g.pack, g.stock()?) }\n",
+     "    s.fill(g.laid()?.works, g.pack, g.stock()?)\n", "    for _ in 0u32..40 { s.fill(g.laid()?.works, g.pack, g.stock()?) }\n",
      "test", F_ASKED, "heap_budget_exceeded"),
     ("frame: a part that did not run is given the time it took when it last did", "frames_bgpu.blood",
      "if drawn & (1u32 << p.to_u32()) == 0 || (p == 8 && metalfx) { continue }", "if (p == 8 && metalfx) || p == 7 { continue }",
@@ -342,7 +416,7 @@ PLANTS = [
      'seen * s.base * through', 'seen * through',
      "test", F_GLASS, 'assert glass[0] > 0.45'),
     ("frame: glass writes no depth", "lighters.blood",
-     '        primitive: solid, depth_stencil: .Some(nearer),\n    )\n    let particles', '        primitive: solid, depth_stencil: .Some(tested),\n    )\n    let particles',
+     '            primitive: solid_faces(), depth_stencil: .Some(nearer_wins()),', '            primitive: solid_faces(), depth_stencil: .Some(where_nothing_is()),',
      "test", F_GLASS, 'assert with == clean'),
     ("frame: a pool's particles are switched off, not faded", "particles.blood",
      '(p.more.y - f32(i)) / p.more.z, 0.0, 1.0)', '(p.more.y - f32(i)) / 0.001, 0.0, 1.0)',
@@ -375,11 +449,11 @@ PLANTS = [
      "let held = select(was, middle + (was - middle) / out_by, out_by > 1.0);", "let held = was;",
      "test", F_GONE, "of it is still there"),
     ("frame: our own upscale goes on over a cut", "frames_bgpu.blood",
-     '    if cut {\n        let empty = e.begin_render_pass(label: "forget"', '    if false {\n        let empty = e.begin_render_pass(label: "forget"',
+     '    if anew {\n        let empty = e.begin_render_pass(label: "forget"', '    if false {\n        let empty = e.begin_render_pass(label: "forget"',
      "test", F_GONE, "== once"),
     ("frame: a cut goes on counting frames, and the jitter with them", "frame_pack.blood",
-     "    if f.cut { k.number = 0 }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let cut = k.number == 0\n",
-     "    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let cut = f.cut || k.number == 0\n",
+     "    if f.cut { k.number = 0 }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    (lens, if k.number == 0 { lens } else { f.camera_before.lens(shape) }, k.number == 0)\n",
+     "    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    let cut = f.cut || k.number == 0\n    (lens, if cut { lens } else { f.camera_before.lens(shape) }, cut)\n",
      "test", F_AGAIN, "are not what they were"),
     # What frame.sh itself checks. "frame.sh" runs it for its pictures; "frame.sh times" for its times too, and needs a quiet machine.
     ("frame: the proof's picture is black", "proof_place.blood",
@@ -389,8 +463,8 @@ PLANTS = [
      "shadow: .Wanted(1), in_fog: 1.4, contact", "shadow: .Never, in_fog: 1.4, contact",
      "frame.sh", "full", "too little is in it"),
     ("frame: a cut goes on counting frames, as the proof draws it", "frame_pack.blood",
-     "    if f.cut { k.number = 0 }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let cut = k.number == 0\n",
-     "    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let cut = f.cut || k.number == 0\n",
+     "    if f.cut { k.number = 0 }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    (lens, if k.number == 0 { lens } else { f.camera_before.lens(shape) }, k.number == 0)\n",
+     "    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    let cut = f.cut || k.number == 0\n    (lens, if cut { lens } else { f.camera_before.lens(shape) }, cut)\n",
      "frame.sh", "again", "a second time differs by"),
     ("frame: no lamp looks at its shadow map", "frame_shaders.blood",
      "if (l.shape.y > 0.0 && on(PART_SHADOWS)) {", "if (l.shape.y > 1000.0 && on(PART_SHADOWS)) {",
@@ -402,7 +476,7 @@ PLANTS = [
      "if (on(PART_REFLECTIONS)) {", "if (on(PART_REFLECTIONS) && g.counts.w == 0u) {",
      "frame.sh", "reflections", "differs by"),
     ("frame: particles are counted and not drawn", "frames_bgpu.blood",
-     "        if particles > 0 {\n", "        if particles > 1000000 {\n",
+     "        if particles > 0 && lights.particles", "        if particles > 1000000 && lights.particles",
      "frame.sh", "rain", "differs by"),
     ("frame: glass is counted and not drawn", "frames_bgpu.blood",
      "let clear_things = k.clear.to > k.clear.from", "let clear_things = k.clear.to > k.clear.from + 1000000",
@@ -411,8 +485,8 @@ PLANTS = [
      "MetalFX.framework/MetalFX\"", "MetalFX.framework/MetalFY\"",
      "frame.sh", "upscale", "this system has no MetalFX.framework"),
     ("frame: a pipeline is made while the proof's frames are drawn", "frames_bgpu.blood",
-     "    s.fill(g.pack, g.stock()?)\n", "    s.fill(g.pack, g.stock()?)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
-     "frame.sh", "steady", "after each setting: 37"),
+     "    s.fill(g.laid()?.works, g.pack, g.stock()?)\n", "    s.fill(g.laid()?.works, g.pack, g.stock()?)\n    if g.pack.number == 9 { let _ = s.device.create_compute_pipeline(label: \"late\", layout: .None, module: s.device.create_shader_module(label: \"late\", source: .Wgsl(\"@compute @workgroup_size(1) fn late() {}\")), entry_point: \"late\") }\n",
+     "frame.sh", "steady", "pipelines after each setting"),
     ("frame: the fog has four times the cells", "proof.blood",
      "} else { gfx.Sizes { images: 4 } }", "} else { gfx.Sizes { images: 4, fog: [256, 168, 100] } }",
      "frame.sh times", "time of fog", "of 0.9 ms"),
@@ -420,9 +494,9 @@ PLANTS = [
     ("frame: the march to a lamp does not hold what it meets against the surface's own plane", "shade.blood",
      "let out_of = smoothstep(least, least * 1.6, dot(view_at(px + vec2<f32>(0.5), z) - start, out));", "let out_of = 1.0;",
      "test", F_ITSELF, "the floor shades itself"),
-    ("frame: the lighting reads the depth of the frame before", "frames_bgpu.blood",
-     ".{ binding: 2, resource: .TextureView(kind_view) }, .{ binding: 3, resource: .TextureView(depth_view) },\n        .{ binding: 4, resource: .TextureView(open_view) }",
-     ".{ binding: 2, resource: .TextureView(kind_view) }, .{ binding: 3, resource: .TextureView(depth_copy_view) },\n        .{ binding: 4, resource: .TextureView(open_view) }",
+    ("frame: the lighting reads the depth of the frame before", "sheets.blood",
+     ".{ binding: 2, resource: .TextureView(t.view_of(.Kind, 0, b)) }, .{ binding: 3, resource: .TextureView(depth) },",
+     ".{ binding: 2, resource: .TextureView(t.view_of(.Kind, 0, b)) }, .{ binding: 3, resource: .TextureView(t.view_of(.DepthCopy, 0, b)) },",
      "test", F_FOOT, "further than the march goes"),
     ("frame: the march goes three times as far as it was asked to", "shade.blood",
      "let q = start + out * lift + way * (t * reach);", "let q = start + out * lift + way * (t * reach * 3.0);",
@@ -452,7 +526,7 @@ PLANTS = [
      "> 0.0002 && on(PART_CONTACT)) {", "> 1000.0 && on(PART_CONTACT)) {",
      "frame.sh", "contact", "plainly another"),
     ("frame: no lamp is wide", "frame_shaders.blood",
-     "l.more.z > 0.0 && much > FAINT", "l.more.z > 1000.0 && much > FAINT",
+     "much > FAINT && on(PART_SOFT_SHADOWS)) { held = wide_shadow(", "much > 1000000.0 && on(PART_SOFT_SHADOWS)) { held = wide_shadow(",
      "frame.sh", "soft-shadows", "plainly another"),
     ("frame: the occlusion is drawn and not looked at", "shade.blood",
      "if (!on(PART_OCCLUSION)) { return 1.0; }", "if (!on(PART_OCCLUSION) || g.counts.w != 0u) { return 1.0; }",
@@ -461,10 +535,10 @@ PLANTS = [
      "if g.sheets is .None || g.pack.sizes.output != size {", "if g.sheets is .None {",
      "test", F_WINDOW, "assert"),
     ("frame: the first frame at a new size leans on the frame before, which had another", "frames_bgpu.blood",
-     "    g.pack.sizes = sizes\n    g.pack.number = 0\n", "    g.pack.sizes = sizes\n",
+     "    g.asked = sizes.reckoned\n    g.pack.number = 0\n", "    g.asked = sizes.reckoned\n",
      "test", F_WINDOW, "assert"),
     ("frame: what is read of the window has red and blue changed over", "frames_bgpu.blood",
-     "    red_first(mut bytes, s.works.window_format)\n", "",
+     "    red_first(mut bytes, format)\n", "",
      "test", F_WINDOW, "bytes of 500x300 are not those"),
     ("frame: a large window is enlarged more than MetalFX can", "frame.blood",
      "const ENLARGED_AT_MOST: f32 = 3.0", "const ENLARGED_AT_MOST: f32 = 8.0",
@@ -591,16 +665,16 @@ PLANTS = [
      "        let l = f.lamps[i]\n        if l.is_dark() { continue }\n", "        let l = f.lamps[i]\n",
      "test", F_DARK, "a dark lamp: 1 lit"),
     ("a dark lamp's map is drawn", "frame_pack.blood",
-     "            if l.is_dark() { continue }\n            k.packs.held += 1\n", "            k.packs.held += 1\n",
+     "            if l.is_dark() { continue }\n            let .Cone", "            let .Cone",
      "test", F_DARK, "a dark lamp: 0 lit, 1 maps drawn"),
     ("a dark lamp keeps its map from one that shines", "frame_pack.blood",
-     "k.asks.push(Asks { lamp: l.id, priority: 0, size: 0.0 }); continue", "k.asks.push(Asks { lamp: l.id, priority, size: 1.0 }); continue",
+     "if l.is_dark() { k.asks.push(Asks { lamp: l.id, priority: 0, size: 0.0, maps: wants }); continue", "if l.is_dark() { k.asks.push(Asks { lamp: l.id, priority, size: 1.0, maps: wants }); continue",
      "test", F_DARK, "k.held[0].lamp == .Some(7)"),
     ("look: a glow's picture is lost under a surface function", "own_shaders.blood",
      "select(vec3<f32>(1.0), s.shine, m.own_glow.w > 1.5)", "vec3<f32>(1.0)",
      "test", L_GLOWS, "with a picture: true"),
     ("look: a surface with no picture of its glow glows as the first picture", "own_shaders.blood",
-     "m.own_glow.w > 1.5)", "m.own_glow.w > 0.5)",
+     "s.shine, m.own_glow.w > 1.5)", "s.shine, m.own_glow.w > 0.5)",
      "test", L_GLOWS, "with a picture: false"),
     ("look: a fault is said with the line of the whole text", "own_shaders.blood",
      '"line ${line - first}"', '"line $line"',
@@ -638,6 +712,70 @@ PLANTS = [
     ("look: a particle's picture has no holes", "particles.blood",
      "        a *= c.a;\n", "",
      "test", L_PICTURE, "the light is"),
+    # A frame has only what it needs, and its dots follow the time.
+    ("needs: clear air has its pictures and its passes", "needs.blood",
+     "fog: f.parts.fog && f.has_fog()", "fog: f.parts.fog",
+     "test", N_FREE, "assert g.needs"),
+    ("needs: how smooth a picture makes a thing is not asked", "needs.blood",
+     "m.rough - 0.5 * images.lean_down(p)", "m.rough",
+     "test", N_FREE, "a picture that makes a dull thing smooth"),
+    ("needs: a part that nobody asked for has a picture", "sheets.blood",
+     ".Corners => n.corners,", ".Corners => true,",
+     "test", N_TABLE, "the table is"),
+    ("needs: a picture more is made than is counted", "sheets.blood",
+     "for x in p { let made = x.texture(s.device);", "for x in p { let _ = x.texture(s.device); let made = x.texture(s.device);",
+     "test", N_CHIP, "pictures and the table counts"),
+    ("needs: what another place needed is still there in the next", "sheets.blood",
+     "if at_once || t.parts[i].idle > KEPT_FOR { goes.push(i) }", "if t.parts[i].idle > KEPT_FOR { goes.push(i) }",
+     "test", N_CHIP, "pictures and the table counts"),
+    ("needs: what a frame does without is never given back while one plays", "sheets.blood",
+     "if at_once || t.parts[i].idle > KEPT_FOR { goes.push(i) }", "if at_once { goes.push(i) }",
+     "test", N_CHIP, "pictures more than are needed"),
+    ("needs: a shader is made for whoever does not ask", "kits.blood",
+     "    if n.settle && k.settle is .None", "    if k.settle is .None",
+     "test", N_MADE, "made nothing"),
+    ("needs: lamps that light nothing have their maps drawn", "frame_pack.blood",
+     "let unseen = f.lit is .Nothing && !k.needs.casts", "let unseen = false",
+     "test", N_OWN, "assert (drew.packs.asked == 0)"),
+    ("needs: a place with no shadow has shadow maps", "sheets.blood",
+     ".Maps => (n.casts || n.lends) && !n.beside,", ".Maps => true,",
+     "test", N_TABLE, "the table is"),
+    ("needs: only a cone asks for shadow maps", "needs.blood",
+     "if l.shadow is .Wanted(_) && f.parts.shadows", "if l.shadow is .Wanted(_) && l.kind is .Cone { .. } && f.parts.shadows",
+     "test", N_TABLE, "the table is"),
+    ("needs: new shadow maps are taken to hold what the old ones did", "frames_bgpu.blood",
+     "{ g.pack.forgets_maps() }", "{}",
+     "test", N_AGAIN, "with its maps made again"),
+    ("needs: a game's own light is given the lantern's light and not its shadow", "short.blood",
+     "WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, shade_text()", "WIDE_FORM.replace(\"true\", \"false\"), GLOBALS_WGSL, FULL_WGSL, shade_text()",
+     "test", R_OWN, "no ball throws a shadow"),
+    ("needs: finer dots are left out for whoever asks for the depth", "needs.blood",
+     "n.samples = if f.finer && !n.looks_round { 4 }", "n.samples = if f.finer && !n.looks_round && !n.read { 4 }",
+     "test", N_READS, "is another when somebody will read"),
+    ("needs: what one thing's glow is less by is lost where the game lights", "short.blood",
+     "materials[m].pictures.z > 0u || materials[m].pictures.w > 0u", "materials[m].pictures.z > 0u",
+     "test", N_DIMS, "with air"),
+    ("steady: a step that was too much is tried again at once", "steady.blood",
+     "        s.alone = s.alone_was\n", "        s.alone = 0\n",
+     "test", S_TURNS, "changes in ten minutes"),
+    ("steady: it waits no longer the second time", "steady.blood",
+     "{ std.num.min(s.alone_was * 2, LEFT_ALONE_MOST) }", "{ LEFT_ALONE }",
+     "test", S_TURNS, "changes in ten minutes"),
+    ("steady: one late frame is a reason", "steady.blood",
+     "    all[n * 3 / 4]\n", "    all[n - 1]\n",
+     "test", S_STAYS, "13.0 * 0.9"),
+    ("steady: the dots come back all at once", "steady.blood",
+     "    let to = s.step - 1\n    s.goes(to)", "    let to: u32 = 0\n    s.goes(to)",
+     "test", S_BACK, "< 1.16"),
+    ("steady: a picture to be looked at has the window's dots", "frames_bgpu.blood",
+     "    s.reckons(mut g, f.reckon.most)?\n    s.prepare_all(mut g, f, false, false)?", "    let dots = g.dots(f)\n    s.reckons(mut g, dots)?\n    s.prepare_all(mut g, f, false, false)?",
+     "test", S_WINDOW, "> 590000"),
+    ("steady: a change of dots forgets the light of the frames before", "pace.blood",
+     "    g.pack.sizes = to\n", "    g.pack.sizes = to\n    g.anew = true; g.pack.number = 0\n",
+     "test", S_WINDOW, "a change of dots moved the picture"),
+    ("steady: no frame's marks are sent for", "pace.blood",
+     "    if p.is[gone] == 1 {", "    if p.is[gone] == 9 {",
+     "test", S_CLOCK, "s.timed > 40"),
     # The steps of quality, and what the parts cost.
     ("quality: a lower step is enlarged past what the scaler takes", "quality.blood",
      "side_at(s.output.width, 1.0 / ENLARGED_AT_MOST)", "1",
@@ -646,10 +784,10 @@ PLANTS = [
      "let out = p\n    if step < 3", "let out = Parts {}\n    if step < 3",
      "test", F_STEPS, "off.at_quality(step)"),
     ("quality: a wide lamp's shadow takes all its looks", "shade.blood",
-     "select(WIDE_LOOKS, WIDE_LOOKS / 2u, on(PART_FEWER));\n    let taps = select(WIDE_TAPS, WIDE_TAPS / 2u, on(PART_FEWER))", "WIDE_LOOKS;\n    let taps = WIDE_TAPS",
+     "select(WIDE_LOOKS, WIDE_LOOKS / 2u, on(PART_FEWER_SOFT));\n    let taps = select(WIDE_TAPS, WIDE_TAPS / 2u, on(PART_FEWER_SOFT))", "WIDE_LOOKS;\n    let taps = WIDE_TAPS",
      "test", F_FEWER, "the shadow: 0 dots changed"),
     ("quality: a mirror takes all its looks", "mirror.blood",
-     "select(MIRROR_LOOKS, MIRROR_LOOKS / 2u, on(PART_FEWER))", "MIRROR_LOOKS",
+     "select(MIRROR_LOOKS, MIRROR_LOOKS / 2u, on(PART_FEWER_RAYS))", "MIRROR_LOOKS",
      "test", F_FEWER, "the mirror: 0 dots changed"),
     ("quality: the cost of the fog is taken with the fog on", "quality.blood",
      "5 => out.parts.fog = false,", "5 => {}",
@@ -657,11 +795,37 @@ PLANTS = [
     ("quality: a layer that times nothing tells costs", "quality.blood",
      "if ms < 0.0 { fail", "if ms < -99.0 { fail",
      "test", F_COSTS, "nobody took"),
+    ("lantern: two of its maps are the wrong way about", "shade.blood",
+     "select(1u, 0u, way.x > 0.0)", "select(0u, 1u, way.x > 0.0)", "test", R_SIDES, "light comes through a ball"),
+    ("lantern: a map of 16 bits begins as near as one of 32", "shadow_maps.blood",
+     "std.f32.max(least, reach * 0.003)", "least", "test", "a place at the end of a lamp's reach is known in its map to less than a look allows for, whatever the lamp", "of the way"),
+    ("lantern: a map ends where the next begins", "shadow_maps.blood",
+     "const FACE_RIM: f32 = 8.0", "const FACE_RIM: f32 = 0.0", "test", "a look into a lantern's map from where the next one begins, six dots to the side, still falls on that map, however fine it is", "the next map begins"),
+    ("lantern: every map has all that stands about", "frame_pack.blood",
+     "if bits & face == 0 || !(if cut", "if !(if cut", "test", R_RESTS, "of the balls"),
+    ("lantern: a map is drawn that lights nothing seen", "frame_pack.blood",
+     "        if sees { seen |= 1 << face }", "        if sees || true { seen |= 1 << face }", "test", R_UNSEEN, "k.packs.redrawn <= 5"),
+    ("lantern: one has a part of its maps", "shadow_maps.blood",
+     "        if free < a.maps { continue }\n", "", "test", R_POOL, "maps_of(held, lamp) == 0"),
+    ("lantern: its shadow comes slowly when one turns to it", "shadow_maps.blood",
+     "if cut || a.at_once { 1.0 }", "if cut { 1.0 }", "test", R_COMES, "k.held[0].weight == 1.0"),
+    ("lantern: one that is behind one's back gives its maps away", "frame_pack.blood",
+     "if round && maps_of(k.held, l.id) > 0 {", "if false {", "test", R_COMES, "k.packs.redrawn == 0"),
+    ("lantern: what stands near it throws a hard shadow", "shade.blood",
+     "i % 2u == 1u)\", \"0.985\"", "i % 2u == 1u)\", \"0.85\"", "test", R_POST, "a post 0.3 m from the lamp"),
+    ("lantern: a wide one is a point", "frame_shaders.blood",
+     "much > FAINT && on(PART_SOFT_SHADOWS)) { held = wide_round(", "much > 1000000.0 && on(PART_SOFT_SHADOWS)) { held = wide_round(", "test", R_WIDE, "dots lie on a soft edge"),
+    ("lantern: haze knows nothing of its shadows", "frame_shaders.blood",
+     "} else if (WIDE && l.shape.y > 0.0 && on(PART_SHADOWS)) {", "} else if (WIDE && loose > 0.5 && l.shape.y > 0.0 && on(PART_SHADOWS)) {", "test", R_HAZE, "the haze behind a board"),
+    ("lantern: the ones behind one's back come first", "frame_pack.blood",
+     "k.far_from(lens, centre, radius, if round { radius * 0.5 } else { 0.0 })", "k.far_from(lens, centre, radius, 0.0)", "test", R_AMONG, "the maps went to"),
+    ("lantern: those with none are named in any order", "frame_pack.blood",
+     "            if next is .Some(x) && !a.before(x) { continue }\n", "", "test", R_AMONG, "is named before nearer ones"),
 ]
 
-# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures, of brought surfaces, five of a film, and fifteen of the looks (sky, sun, lens, streaks, mirrors, skin, shaders). One door leads all of them to it
+# The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures, of brought surfaces, five of a film, fifteen of the looks (sky, sun, lens, streaks, mirrors, skin, shaders), three of things that a game shows, sixteen of several views, ten of what a frame needs, four more of lamps to all sides, and two of dots that follow the time. One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 5 + 15
+ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 5 + 15 + 3 + 10 + 2 + 16 + 4
 
 
 def run(args):

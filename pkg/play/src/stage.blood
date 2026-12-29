@@ -27,6 +27,8 @@ struct Stage {
     minds: Vec<Minds>,
     /// The first action the game asked for that its hands do not name, and as what: 0 a button, 1 an axis, 2 a stick.
     no_action: Option<(api.Name, u32)>,
+    /// One: what the game may ask of its level's pieces and models.
+    about: Vec<Lay>,
 }
 
 /// The number a game holds for a body of the level: the handle's two halves in one word. 0 names none. One that was made has
@@ -55,7 +57,7 @@ fn stage_new(bodies: [phys.Body]) -> u64 fails { phys.Refusal } {
     }
     let world: Vec<sim.World> = Vec.with_capacity<sim.World>(1)
     world.push(spare()?)
-    std.hot.box_new(Stage { world: move world, bodies: bodies.to_vec(), offered: move offered, lent: false, tally: [Tally.new()], minds: Vec.with_capacity<Minds>(1), no_action: .None })
+    std.hot.box_new(Stage { world: move world, bodies: bodies.to_vec(), offered: move offered, lent: false, tally: [Tally.new()], minds: Vec.with_capacity<Minds>(1), no_action: .None, about: [Lay {}] })
 }
 
 /// The key of the stage's box, made once. `std.hot.try_with_box<Stage, _>` makes one on every
@@ -178,14 +180,24 @@ fn controls_of(i: sim.Input) -> api.Controls {
 }
 
 const EMPTY: api.Seat = api.Seat { taken: false, walker: 0 }
-const NO_HIT: api.Hit = api.Hit { known: false, body: api.NO_BODY, point: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, normal: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, part: 1.0 }
+const NO_HIT: api.Hit = api.Hit { known: false, body: api.NO_BODY, point: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, normal: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, part: 1.0, piece: api.NO_PIECE }
+const UNTURNED: api.Turned = api.Turned { known: false, turn: api.UPRIGHT, spin: api.V3 { x: 0.0, y: 0.0, z: 0.0 } }
+const NO_NODE: api.Node = api.Node { known: false, place: api.NO_NODE, parent: api.NO_NODE, at: api.V3 { x: 0.0, y: 0.0, z: 0.0 }, turn: api.UPRIGHT }
 
 fn Stage.asking(s: Stage, a: api.Asking) -> phys.Asking { phys.Asking { layers: a.layers, but: s.of(a.but), loose: a.loose } }
 
 fn Stage.hit_of(s: Stage, found: Option<phys.RayHit>) -> api.Hit {
     let .Some(h) = found else { return NO_HIT }
-    let body = if (try s.world[0].physics.body_of_shape(h.shape)) is .Ok(b) { s.world[0].number_of_body(b) } else { api.NO_BODY }
-    api.Hit { known: true, body, point: v3(h.point), normal: v3(h.normal), part: h.fraction }
+    let (body, piece) = if (try s.world[0].physics.body_of_shape(h.shape)) is .Ok(b) { (s.world[0].number_of_body(b), s.piece_of(b)) } else { (api.NO_BODY, api.NO_PIECE) }
+    api.Hit { known: true, body, point: v3(h.point), normal: v3(h.normal), part: h.fraction, piece }
+}
+/// Which piece of the level a body is. A level's bodies are made in the order of its pieces, so the place to look first is the body's own.
+fn Stage.piece_of(s: Stage, b: phys.Body) -> u32 {
+    let all: view Vec<phys.Body> = s.about[0].pieces
+    let at = b.handle.index.to_u64()
+    for k in [at, at.wrapping_sub(1)] { if k < all.len() && all[k] == b { return k.to_u32() } }
+    for i in 0..all.len() { if all[i] == b { return i.to_u32() } }
+    api.NO_PIECE
 }
 
 /// Changes the numbers of the walker at `place`. False when there is none, or when `f` says no.
@@ -233,6 +245,25 @@ layer api.World.OnStage(stage: u64): api.World {
             }
         }
     }
+    fn turn(body: u64) -> api.Turned {
+        on_stage<api.Turned>(stage, UNTURNED) { mut s =>
+            if !s.knows(body) { UNTURNED } else {
+                let b = s.of(body)
+                match (try s.world[0].physics.rotation(b), try s.world[0].physics.angular_velocity(b)) {
+                    (.Ok(q), .Ok(w)) => api.Turned { known: true, turn: api.Q4 { x: q.x, y: q.y, z: q.z, w: q.w }, spin: v3(w) },
+                    _ => UNTURNED,
+                }
+            }
+        }
+    }
+    fn speed_at(body: u64, place: api.V3) -> api.Reading {
+        on_stage<api.Reading>(stage, UNKNOWN) { mut s =>
+            if !s.knows(body) || !finite([place.x, place.y, place.z]) { UNKNOWN } else {
+                let speed = try s.world[0].physics.velocity_at(s.of(body), vec3(place))
+                if speed is .Ok(v) { reading(v) } else { UNKNOWN }
+            }
+        }
+    }
     fn mass(body: u64) -> api.Mass {
         on_stage<api.Mass>(stage, NO_MASS) { mut s =>
             if !s.knows(body) { NO_MASS } else {
@@ -241,6 +272,19 @@ layer api.World.OnStage(stage: u64): api.World {
             }
         }
     }
+    fn weight(body: u64) -> api.Weight {
+        on_stage<api.Weight>(stage, api.Weight { known: false }) { mut s =>
+            if !s.knows(body) { return api.Weight { known: false } }
+            match try s.world[0].physics.weight(s.of(body)) { .Ok(w) => api.Weight { kg: w.kg, middle: v3(w.middle), heft: v3(w.heft) }, .Err(_) => api.Weight { known: false } }
+        }
+    }
+    fn set_weight(body: u64, weight: api.Weight) -> bool { on_stage<bool>(stage, false) { mut s => s.set_weight(body, weight) } }
+    fn join(how: api.Join) -> u64 { on_stage<u64>(stage, api.NO_JOINT) { mut s => s.join(how) } }
+    fn rod(a: u64, b: u64, at_a: api.V3, at_b: api.V3, low: f32, high: f32, swings: f32, damps: f32) -> u64 { on_stage<u64>(stage, api.NO_JOINT) { mut s => s.rod(a, b, at_a, at_b, low, high, swings, damps) } }
+    fn unjoin(joint: u64) -> bool { on_stage<bool>(stage, false) { mut s => s.unjoin(joint) } }
+    fn joint(joint: u64) -> api.Joint { on_stage<api.Joint>(stage, api.Joint {}) { mut s => s.joint_now(joint) } }
+    fn run_joint(joint: u64, speed: f32, most: f32) -> bool { on_stage<bool>(stage, false) { mut s => s.run_joint(joint, speed, most) } }
+    fn aim_joint(joint: u64, to: f32, swings: f32, damps: f32, most: f32) -> bool { on_stage<bool>(stage, false) { mut s => s.aim_joint(joint, to, swings, damps, most) } }
     fn push(body: u64, impulse: api.V3) -> bool {
         on_stage<bool>(stage, false) { mut s =>
             if !s.knows(body) { false } else {
@@ -248,6 +292,27 @@ layer api.World.OnStage(stage: u64): api.World {
                 if done { s.pushed(.Push, body, impulse) }
                 done
             }
+        }
+    }
+    fn push_at(body: u64, impulse: api.V3, place: api.V3) -> bool {
+        on_stage<bool>(stage, false) { mut s =>
+            if !s.knows(body) || !finite([place.x, place.y, place.z]) { false } else {
+                let done = (try s.world[0].physics.push_at(s.of(body), vec3(impulse), vec3(place))) is .Ok(_)
+                if done { s.pushed(.Push, body, impulse) }
+                done
+            }
+        }
+    }
+    fn node(model: u32, name: u64) -> api.Node {
+        on_stage<api.Node>(stage, NO_NODE) { mut s =>
+            if model.to_u64() < s.about[0].models.len() { for (n, at) in s.about[0].models[model.to_u64()] { if n == name { return at } } }
+            NO_NODE
+        }
+    }
+    fn node_at(model: u32, place: u32) -> api.Node {
+        on_stage<api.Node>(stage, NO_NODE) { mut s =>
+            let (m, k) = (model.to_u64(), place.to_u64())
+            if m < s.about[0].models.len() && k < s.about[0].models[m].len() { s.about[0].models[m][k].1 } else { NO_NODE }
         }
     }
     fn twist(body: u64, impulse: api.V3) -> bool {
@@ -259,6 +324,7 @@ layer api.World.OnStage(stage: u64): api.World {
             }
         }
     }
+    fn force(body: u64, force: api.V3, torque: api.V3) -> bool { on_stage<bool>(stage, false) { mut s => s.force(body, force, torque) } }
     fn tick() -> u64 { on_stage<u64>(stage, 0) { mut s => s.world[0].tick } }
     fn draw() -> u64 { on_stage<u64>(stage, 0) { mut s => s.world[0].draw() } }
 

@@ -264,7 +264,132 @@ draws without it. What each function is given stands in `./duniya words Shader`.
 ./duniya look
 ```
 
+## A light of your own
+
+The cartoon above is laid over our light: all of that is still reckoned. This one is in its stead. `lit` names a function that says what a surface throws back of one lamp's light; the engine finds the lamps that
+reach a dot, and their shadows, and nothing else is there: no air, no mirrors, no glare, nothing kept from frame to frame. The ink asks which way things look (`normal_at`), so the picture is drawn once and inked once.
+Rain, smoke, glass, air and a lens go with a light of your own too; the picture is then made in more steps, and costs more.
+
+`light.blood`, a new file:
+
+```blood
+/// THE LIGHT: a cartoon's. Three steps from each lamp, a black line where one thing ends.
+namespace game
+
+const TOON: str = "
+fn light_of(at: Made, lamp: Arrives, look: vec3<f32>) -> vec3<f32> {
+    let falls = dot(at.normal, lamp.towards);
+    let step3 = 0.35 * step(0.02, falls) + 0.35 * step(0.35, falls) + 0.3 * step(0.8, falls);
+    let much = max(lamp.light.r, max(lamp.light.g, lamp.light.b));
+    return at.base * lamp.light / max(much, 0.001) * step3 * 0.5 * floor(min(much * 2.0, 3.0));
+}
+"
+const INK: str = "
+fn last_look(at: ShownAt, colour: vec3<f32>) -> vec3<f32> {
+    let ahead = ahead_at(at.uv);
+    if (ahead > 100000.0) { return colour; }
+    var edge = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let to = at.uv + at.own.x / at.dots * vec2<f32>(f32(i & 1) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0);
+        edge = max(edge, max(smoothstep(0.03, 0.06, abs(ahead_at(to) - ahead) / ahead), smoothstep(0.5, 0.8, 1.0 - dot(normal_at(to), normal_at(at.uv)))));
+    }
+    return colour * (1.0 - edge);
+}
+"
+
+pub const LIGHT: kit.Light = kit.Light {
+    lamps: [
+        kit.Lamp { name: "lantern", at: kit.at(-2.35, 2.45, 5.4), to: .Some(kit.at(-1.7, 0.0, 3.6)), colour: kit.rgb(30.0, 14.5, 5.0), wide: 140.0, soft: 0.8, reach: 12.0, glass: 0.0 }
+        kit.Lamp { name: "high", at: kit.at(-6.5, 5.4, -2.6), to: .Some(kit.at(0.3, 0.2, -0.4)), colour: kit.rgb(48.0, 78.0, 104.0), wide: 50.0, soft: 0.5, reach: 20.0, glass: 0.1 }
+        kit.Lamp { name: "alley", at: kit.at(0.0, 3.6, 12.4), to: .Some(kit.at(0.0, 0.2, 6.6)), colour: kit.rgb(88.0, 46.0, 17.0), wide: 96.0, soft: 0.6, reach: 20.0, glass: 0.08 }
+    ]
+    // `kit.BARE` is a look with no air and no camera in it. The second of `shaders` has the last word: lines of one dot.
+    look: kit.Look { above: kit.rgb(0.16, 0.18, 0.26), below: kit.rgb(0.10, 0.09, 0.10), sky: kit.rgb(0.03, 0.05, 0.14), last_is: 2, last: [1.0, 0.0, 0.0, 0.0], ..kit.BARE }
+    shaders: [kit.light_shader("toon", TOON), kit.last_look("ink", INK)]
+    lit: .Own("toon")
+    curve: .Straight
+    fine: kit.Fine { enlarged: .Plain, soft_shadows: .None }
+}
+```
+
+```sh
+./duniya look
+```
+
+## One bit
+
+A dot is dark or it is light, and as large as three of the screen's. `curve_of` is given the light itself and answers what is shown; ours is then not there.
+
+`light.blood`, a new file:
+
+```blood
+/// THE LIGHT: dark or light, and nothing between.
+namespace game
+
+const PLAIN: str = "
+fn light_of(at: Made, lamp: Arrives, look: vec3<f32>) -> vec3<f32> { return at.base * lamp.light * max(dot(at.normal, lamp.towards), 0.0); }
+"
+const BIT: str = "
+fn curve_of(at: ShownAt, light: vec3<f32>) -> vec3<f32> {
+    let bright = pow(dot(light, vec3<f32>(0.3, 0.6, 0.1)), 0.45);
+    let p = vec2<u32>(at.uv * at.dots);
+    let x = p.x ^ p.y;
+    // Eight by eight dots, each with a threshold of its own.
+    let t = ((x & 1u) << 5u) | ((p.y & 1u) << 4u) | ((x & 2u) << 2u) | ((p.y & 2u) << 1u) | ((x & 4u) >> 1u) | ((p.y & 4u) >> 2u);
+    return mix(vec3<f32>(0.01, 0.01, 0.02), vec3<f32>(0.75, 0.70, 0.55), step((f32(t) + 0.5) / 64.0, bright));
+}
+"
+
+pub const LIGHT: kit.Light = kit.Light {
+    lamps: [
+        kit.Lamp { name: "lantern", at: kit.at(-2.35, 2.45, 5.4), to: .Some(kit.at(-1.7, 0.0, 3.6)), colour: kit.rgb(30.0, 14.5, 5.0), wide: 140.0, soft: 0.8, reach: 12.0, glass: 0.0 }
+        kit.Lamp { name: "high", at: kit.at(-6.5, 5.4, -2.6), to: .Some(kit.at(0.3, 0.2, -0.4)), colour: kit.rgb(48.0, 78.0, 104.0), wide: 50.0, soft: 0.5, reach: 20.0, glass: 0.1 }
+        kit.Lamp { name: "alley", at: kit.at(0.0, 3.6, 12.4), to: .Some(kit.at(0.0, 0.2, 6.6)), colour: kit.rgb(88.0, 46.0, 17.0), wide: 96.0, soft: 0.6, reach: 20.0, glass: 0.08 }
+    ]
+    look: kit.Look { above: kit.rgb(0.05, 0.05, 0.05), below: kit.rgb(0.02, 0.02, 0.02), sky: kit.rgb(0.0, 0.0, 0.0), last_is: 2, ..kit.BARE }
+    shaders: [kit.light_shader("plain", PLAIN), kit.curve_shader("bit", BIT)]
+    lit: .Own("plain")
+    fine: kit.Fine { dots: 230400, enlarged: .Blocks, soft_shadows: .None }
+}
+```
+
+```sh
+./duniya look
+```
+
+## No light at all
+
+Everything is the colour that its stuff has, day and night. The lamps are there for what one hears of them and for the people who see by them; none is reckoned for the picture, and no shadow. It is one pass over
+the things, straight to the screen: the least a picture can cost.
+
+`light.blood`, a new file:
+
+```blood
+/// THE LIGHT: none. Flat colours with smooth edges.
+namespace game
+
+pub const LIGHT: kit.Light = kit.Light {
+    lamps: [
+        kit.Lamp { name: "lantern", at: kit.at(-2.35, 2.45, 5.4), to: .Some(kit.at(-1.7, 0.0, 3.6)), colour: kit.rgb(30.0, 14.5, 5.0), wide: 140.0, soft: 0.8, reach: 12.0, glass: 0.0 }
+        kit.Lamp { name: "high", at: kit.at(-6.5, 5.4, -2.6), to: .Some(kit.at(0.3, 0.2, -0.4)), colour: kit.rgb(48.0, 78.0, 104.0), wide: 50.0, soft: 0.5, reach: 20.0, glass: 0.1 }
+        kit.Lamp { name: "alley", at: kit.at(0.0, 3.6, 12.4), to: .Some(kit.at(0.0, 0.2, 6.6)), colour: kit.rgb(88.0, 46.0, 17.0), wide: 96.0, soft: 0.6, reach: 20.0, glass: 0.08 }
+    ]
+    look: kit.Look { sky: kit.rgb(0.10, 0.16, 0.30), ..kit.BARE }
+    lit: .Nothing
+    curve: .Straight
+    // Every dot of the screen, each laid together from four.
+    fine: kit.Fine { dots: 9000000, enlarged: .Plain, smooth_edges: true }
+}
+```
+
+```sh
+./duniya look
+```
+
 ## What it costs
 
-On an Apple M4 at 1920×1200 the parts add what section 18 of the engine's `docs/design/13-rendering.md` says in one table. `quality` in `LIGHT` takes them away in this order: at 2 half the looks of the lens, the shadows and the mirrors; at 1 the
-drawn-out movement, the planar mirrors, half the dots of the sun's maps each way and the shade in corners; at 0 the soft focus, soft shadows and every mirror. The sky, your own surfaces, particles and shaders stay at every step.
+On an Apple M4 at 1920×1200 the parts add what section 18 of the engine's `docs/design/13-rendering.md` says in one table. What is not asked for is not there: no time, no memory, no
+shader. Neither is what is asked for and nothing in the place shows, as mirrors where all is matt. `fine` in `LIGHT` has a word for each part of it (`./duniya words Fine`), and the function `lighter` at the end of
+`light.blood` puts them together in steps for a slower machine; it is yours. Sky, your own surfaces, particles and shaders have no word there: leave them out where they are.
+
+`fine: kit.Fine { dots: 1064960, dots_least: 300000, ms: 12.0 }` has a window reckon as many dots as keep the chip under 12 ms, seldom changed and by little. `look`, films and tapes always have `dots`.

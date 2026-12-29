@@ -34,7 +34,7 @@ const LENS_TILE: u32 = 32
 /// What the largest `most` comes to at 832 dots of height.
 pub const WIDEST_BLUR: f32 = 0.038
 
-/// How often a dot looks round itself: over the opening of the lens, and along a streak. With `Parts.fewer_looks` half as often.
+/// How often a dot looks round itself: over the opening of the lens, and along a streak. With `Parts.fewer_focus` and `fewer_streaks` half as often.
 const FOCUS_LOOKS: u32 = 30
 const STREAK_LOOKS: u32 = 10
 
@@ -155,7 +155,7 @@ fn fs_soft(in: Passed) -> @location(0) vec4<f32> {
     let high = 0.5 * g.shown.y;
     let reach = textureSampleLevel(tiles, smooth_sampler, in.uv, 0.0).z;
     if (reach * high < 0.6) { return vec4<f32>(mine.rgb, 0.0); }
-    let looks = select(FOCUS_LOOKS, FOCUS_LOOKS / 2u, on(PART_FEWER));
+    let looks = select(FOCUS_LOOKS, FOCUS_LOOKS / 2u, on(PART_FEWER_FOCUS));
     let size = vec2<f32>(textureDimensions(seen));
     let shape = vec2<f32>(g.shown.y * g.shown.z, 1.0) * reach;
     // Half of the way from one ring of looks to the next, in dots.
@@ -224,7 +224,7 @@ fn fs_streak(in: Passed) -> @location(0) vec4<f32> {
     let there = textureLoad(depth, at, 0);
     let ahead = ahead_of(there);
     let own = length(streak_at(at, there) * g.shown.xy);
-    let looks = select(STREAK_LOOKS, STREAK_LOOKS / 2u, on(PART_FEWER));
+    let looks = select(STREAK_LOOKS, STREAK_LOOKS / 2u, on(PART_FEWER_STREAKS));
     var all = 1.0 / max(own, 0.5);
     var sum = mine * all;
     for (var i = 0u; i < looks; i++) {
@@ -247,9 +247,10 @@ fn fs_streak(in: Passed) -> @location(0) vec4<f32> {
 }
 "
 
-/// The pipelines, made with the layer as all are.
+/// The pipelines: what both parts of the lens need, and each part's own once it is asked for.
 @derive(Copy)
-struct OpticsWorks { layout: bgpu.BindGroupLayout, tiles: bgpu.RenderPipeline, near_tiles: bgpu.RenderPipeline, halve: bgpu.RenderPipeline, soft: bgpu.RenderPipeline, join: bgpu.RenderPipeline, streak: bgpu.RenderPipeline }
+struct OpticsWorks { layout: bgpu.BindGroupLayout, passes: bgpu.PipelineLayout, module: bgpu.ShaderModule, tiles: bgpu.RenderPipeline, near_tiles: bgpu.RenderPipeline, soft: Option<SoftWorks> = .None, streak: Option<bgpu.RenderPipeline> = .None }
+@derive(Copy) struct SoftWorks { halve: bgpu.RenderPipeline, soft: bgpu.RenderPipeline, join: bgpu.RenderPipeline }
 
 fn OpticsWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, mut faults: Vec<str>) -> OpticsWorks needs { bgpu.Gpu, std.Log } {
     let fragment = bgpu_types.ShaderStages.FRAGMENT
@@ -259,18 +260,17 @@ fn OpticsWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, mut faults: Ve
     ])
     let module = module_of(d, "optics", [GLOBALS_WGSL, "const LENS_TILE: i32 = $LENS_TILE;\nconst FOCUS_LOOKS: u32 = ${FOCUS_LOOKS}u;\nconst STREAK_LOOKS: u32 = ${STREAK_LOOKS}u;\n", OPTICS_WGSL], mut faults)
     let passes = d.create_pipeline_layout(bind_group_layouts: [.Some(globals), .Some(layout)])
-    let made: Vec<bgpu.RenderPipeline> = []
-    for (label, entry) in [("tiles", "fs_tiles"), ("tiles, near", "fs_near_tiles"), ("focus, halved", "fs_halve"), ("focus", "fs_soft"), ("focus, joined", "fs_join"), ("streaks", "fs_streak")] {
-        made.push(d.create_render_pipeline(
-            label: label.clone(), layout: .Some(passes)
-            vertex: .{ module: module, entry_point: "vs_optics" },
-            fragment: .Some(.{ module: module, entry_point: entry.clone(), targets: [.Some(.{ format: LIGHT })] }),
-        ))
-    }
-    OpticsWorks { layout, tiles: made[0], near_tiles: made[1], halve: made[2], soft: made[3], join: made[4], streak: made[5] }
+    OpticsWorks { layout, passes, module, tiles: optics_of(d, passes, module, "tiles", "fs_tiles"), near_tiles: optics_of(d, passes, module, "tiles, near", "fs_near_tiles") }
+}
+fn optics_of(d: bgpu.Device, passes: bgpu.PipelineLayout, m: bgpu.ShaderModule, label: str, entry: str) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
+    d.create_render_pipeline(label: label.clone(), layout: .Some(passes), vertex: .{ module: m, entry_point: "vs_optics" }, fragment: .Some(.{ module: m, entry_point: entry.clone(), targets: [.Some(.{ format: LIGHT })] }))
+}
+fn OpticsWorks.want(mut k: OpticsWorks, d: bgpu.Device, n: Needs) needs { bgpu.Gpu, std.Log } {
+    if n.soft && k.soft is .None { k.soft = .Some(SoftWorks { halve: optics_of(d, k.passes, k.module, "focus, halved", "fs_halve"), soft: optics_of(d, k.passes, k.module, "focus", "fs_soft"), join: optics_of(d, k.passes, k.module, "focus, joined", "fs_join") }) }
+    if n.streaks && k.streak is .None { k.streak = .Some(optics_of(d, k.passes, k.module, "streaks", "fs_streak")) }
 }
 
-/// What the passes write and read, as large as the picture. `[2]` is by turns, as our own upscale has two pictures.
+/// What the passes write and read, from `Sheets`; the single dot for what this frame has no pass of. `[2]` is by turns, as our own upscale has two pictures.
 struct OpticsSheets {
     tiles: bgpu.TextureView, near_tiles: bgpu.TextureView, half: bgpu.TextureView, soft: bgpu.TextureView
     /// Where what is in focus is joined, and where the streaks go.
@@ -283,37 +283,27 @@ struct OpticsSheets {
     glare: [bgpu.BindGroup; 2]
 }
 
-fn OpticsSheets.new(d: bgpu.Device, w: Works, t: Sheets, mut made: Vec<bgpu.AnyResource>) -> OpticsSheets needs { bgpu.Gpu, std.Log } {
-    let (inner, output) = (t.sizes.inner, t.sizes.output)
-    let small = Size { width: (inner.width + LENS_TILE - 1) / LENS_TILE, height: (inner.height + LENS_TILE - 1) / LENS_TILE }
-    let halved = Size { width: std.num.max(output.width / 2, 1), height: std.num.max(output.height / 2, 1) }
-    let views: Vec<bgpu.TextureView> = []
-    let sheets: Vec<bgpu.Texture> = []
-    for size in [small, small, halved, halved, output, output] {
-        let one = d.create_texture(label: "optics", size: .{ width: size.width, height: size.height, depth_or_array_layers: 1 }, format: LIGHT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
-        sheets.push(one)
-        views.push(d.create_view(one))
-    }
+fn OpticsSheets.new(d: bgpu.Device, w: Works, k: OpticsWorks, t: Sheets, mut made: Vec<bgpu.AnyResource>) -> OpticsSheets needs { bgpu.Gpu, std.Log } {
     let groups: Vec<bgpu.BindGroup> = []
+    let (b, lit, from) = (w.blanks, t.view_of(.Light, 0, w.blanks), t.shown_from(w.blanks))
+    let views = [t.view_of(.Lens, 0, b), t.view_of(.Lens, 1, b), t.view_of(.Soft, 0, b), t.view_of(.Soft, 1, b), t.view_of(.Soft, 2, b), t.view_of(.Streaks, 0, b)]
     // What each looks at: the picture, the tiles, the soft one. A pass is never given what it writes.
     for (seen, tiles, soft) in [
-        (t.light_view, t.light_view, t.light_view), (t.light_view, views[0], t.light_view), (views[2], views[1], t.light_view)
-        (t.shown_from[0], views[1], t.light_view), (t.shown_from[1], views[1], t.light_view)
-        (t.shown_from[0], views[1], views[3]), (t.shown_from[1], views[1], views[3]), (views[4], views[1], t.light_view)
+        (lit, lit, lit), (lit, views[0], lit), (views[2], views[1], lit)
+        (from[0], views[1], lit), (from[1], views[1], lit)
+        (from[0], views[1], views[3]), (from[1], views[1], views[3]), (views[4], views[1], lit)
     ] {
-        groups.push(d.create_bind_group(label: "optics", layout: w.optics.layout, entries: [
-            .{ binding: 0, resource: .TextureView(seen) }, .{ binding: 1, resource: .Sampler(w.smooth) }, .{ binding: 2, resource: .TextureView(t.depth_view) },
-            .{ binding: 3, resource: .TextureView(t.motion_view) }, .{ binding: 4, resource: .TextureView(tiles) }, .{ binding: 5, resource: .TextureView(soft) },
+        groups.push(d.create_bind_group(label: "optics", layout: k.layout, entries: [
+            .{ binding: 0, resource: .TextureView(seen) }, .{ binding: 1, resource: .Sampler(w.smooth) }, .{ binding: 2, resource: .TextureView(t.view_of(.Depth, 0, b)) },
+            .{ binding: 3, resource: .TextureView(t.view_of(.Motion, 0, b)) }, .{ binding: 4, resource: .TextureView(tiles) }, .{ binding: 5, resource: .TextureView(soft) },
         ]))
     }
-    let show = [shown_of(d, w, views[4], t.bloom_views[0]), shown_of(d, w, views[5], t.bloom_views[0])]
+    let show = [shown_of(d, w, false, views[4], t.view_of(.Glare, 0, b)), shown_of(d, w, false, views[5], t.view_of(.Glare, 0, b))]
     let glare = [bloom_from(d, w, views[4]), bloom_from(d, w, views[5])]
     // In the order they can be let go of.
     for x in groups { made.push(.BindGroup(x)) }
     for x in show { made.push(.BindGroup(x)) }
     for x in glare { made.push(.BindGroup(x)) }
-    for x in views { made.push(.TextureView(x)) }
-    for x in sheets { made.push(.Texture(x)) }
     OpticsSheets {
         tiles: views[0], near_tiles: views[1], half: views[2], soft: views[3], joined: views[4], streaked: views[5]
         tiles_from: groups[0], near_from: groups[1], soft_from: groups[2], halve_from: [groups[3], groups[4]], streak_from: [groups[3], groups[4]], join_from: [groups[5], groups[6]], streak_joined: groups[7]
@@ -324,40 +314,40 @@ fn OpticsSheets.new(d: bgpu.Device, w: Works, t: Sheets, mut made: Vec<bgpu.AnyR
 /// Makes what a frame wants for the first time. Nothing of it is there for a game that never asks.
 fn Studio.want_optics(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log } fails { GpuError } {
     if !f.is_soft() && !f.is_streaked() { return }
+    let .Some(k) = g.kits.optics else { return }
     let .Some(t) = std.mem.replace(mut g.sheets, .None) else { return }
     if t.optics is .None {
         let made: Vec<bgpu.AnyResource> = []
-        t.optics = .Some(OpticsSheets.new(s.device, s.works, t, mut made))
-        // These name what the others are views of, so they go first.
-        made.append_move(std.mem.take(mut t.made))
-        t.made = move made
+        t.optics = .Some(OpticsSheets.new(s.device, t.works, k, t, mut made))
+        t.optics_made = move made
     }
     g.sheets = .Some(move t)
     wrong(s.device, "making the pictures of the lens")?
 }
 
-fn Studio.lens_pass(s: Studio, mut e: bgpu.CommandEncoder, pipeline: bgpu.RenderPipeline, from: bgpu.BindGroup, to: bgpu.TextureView, first: bool, last: bool) needs { bgpu.Gpu, std.Log } {
-    let pass = e.begin_render_pass(label: "lens", color_attachments: [.Some(.{ view: to, ops: .{ load: .Clear(DARK) } })], timestamp_writes: s.mark_part(13, first, last))
+fn Sheets.lens_pass(t: Sheets, mut e: bgpu.CommandEncoder, pipeline: bgpu.RenderPipeline, from: bgpu.BindGroup, to: bgpu.TextureView, first: bool, last: bool) needs { bgpu.Gpu, std.Log } {
+    let pass = e.begin_render_pass(label: "lens", color_attachments: [.Some(.{ view: to, ops: .{ load: .Clear(DARK) } })], timestamp_writes: t.marks(13, first, last))
     pass.set_pipeline(pipeline)
-    pass.set_bind_group(0, s.works.globals_group)
+    pass.set_bind_group(0, t.works.globals_group)
     pass.set_bind_group(1, from)
     pass.draw(0..3)
     pass.end(mut e)
 }
 
 /// Records the passes a frame asks for. What comes of it: where the glare and the last pass look, or nothing if there was none.
-fn Studio.record_optics(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, f: Frame, turn: u64) -> Option<(bgpu.BindGroup, bgpu.BindGroup)> needs { bgpu.Gpu, std.Log } {
+fn Studio.record_optics(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, by: Kits, f: Frame, turn: u64) -> Option<(bgpu.BindGroup, bgpu.BindGroup)> needs { bgpu.Gpu, std.Log } {
     let .Some(o) = t.optics else { return .None }
-    let (soft, streaked, w) = (f.is_soft(), f.is_streaked(), s.works.optics)
+    let .Some(w) = by.optics else { return .None }
+    let (soft, streaked) = (f.is_soft(), f.is_streaked())
     if !soft && !streaked { return .None }
-    s.lens_pass(mut e, w.tiles, o.tiles_from, o.tiles, true, false)
-    s.lens_pass(mut e, w.near_tiles, o.near_from, o.near_tiles, false, false)
-    if soft {
-        s.lens_pass(mut e, w.halve, o.halve_from[turn], o.half, false, false)
-        s.lens_pass(mut e, w.soft, o.soft_from, o.soft, false, false)
-        s.lens_pass(mut e, w.join, o.join_from[turn], o.joined, false, !streaked)
+    t.lens_pass(mut e, w.tiles, o.tiles_from, o.tiles, true, false)
+    t.lens_pass(mut e, w.near_tiles, o.near_from, o.near_tiles, false, false)
+    if soft && w.soft is .Some(w) {
+        t.lens_pass(mut e, w.halve, o.halve_from[turn], o.half, false, false)
+        t.lens_pass(mut e, w.soft, o.soft_from, o.soft, false, false)
+        t.lens_pass(mut e, w.join, o.join_from[turn], o.joined, false, !streaked)
     }
-    if streaked { s.lens_pass(mut e, w.streak, if soft { o.streak_joined } else { o.streak_from[turn] }, o.streaked, false, true) }
+    if streaked && w.streak is .Some(streaks) { t.lens_pass(mut e, streaks, if soft { o.streak_joined } else { o.streak_from[turn] }, o.streaked, false, true) }
     let at: u64 = if streaked { 1 } else { 0 }
     .Some((o.show[at], o.glare[at]))
 }

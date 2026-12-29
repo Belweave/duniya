@@ -1,0 +1,134 @@
+/// Tests of who goes back in time: everybody is in the step they were in (steps.blood).
+namespace stage
+
+/// Where every joint of everybody is.
+fn joints(r: Run) -> Vec<anim.V3> {
+    let out: Vec<anim.V3> = []
+    if r.figure is .Some(m) { for p in m.now.places { out.push(p) }; for p in m.before.places { out.push(p) } }
+    for o in r.others { for p in o.now.places { out.push(p) }; for p in o.before.places { out.push(p) } }
+    out
+}
+/// Walks, goes aside with the legs turned under the body, stands, and runs.
+fn strolls(tick: u64) -> sim.Input { if tick < 40 { sim.Input { move_y: 60 } } else if tick < 96 { sim.Input { move_x: 90, move_y: 20 } } else if tick < 110 { at_rest() } else { sim.Input { move_y: 127 } } }
+
+test "who goes back to a tick is in the step they were in there, with everybody else, and so are those of the ticks after it" {
+    let r = dressed_run(a_crowd())?
+    r.keeps = true
+    let kept: Vec<sim.Snapshot> = []
+    let seen: Vec<Vec<anim.V3>> = [joints(r)]
+    for tick in 0u64..200 {
+        r.tick_alone(strolls(tick))?
+        if (tick + 1) % STOOD_EVERY == 0 { let s = sim.Snapshot.new(); r.room.world.snapshot(sim.Game.none(), mut s)?; kept.push(move s) }
+        seen.push(joints(r))
+    }
+    // The newest first, and then further back: what was kept of an earlier tick is not lost by going to a later one.
+    for n in [2u64, 1, 0] {
+        r.room.world.restore(sim.Game.none(), kept[n])?
+        r.goes_back()
+        for tick in (n + 1) * STOOD_EVERY..200 {
+            if joints(r) != seen[tick] { std.test.fail_msg("gone back to tick ${(n + 1) * STOOD_EVERY}, somebody stands otherwise at tick $tick than they stood") }
+            r.tick_alone(r.tape.at(r.room.world.tick).input(0))?
+        }
+    }
+    // Another way on from there: at a tick that both have, everybody stands as in the last of them.
+    r.room.world.restore(sim.Game.none(), kept[0])?
+    r.goes_back()
+    r.tape.truncate(60)
+    for _ in 0u32..60 { r.tick_alone(sim.Input { move_y: -90 })? }
+    let (other, snap) = (joints(r), sim.Snapshot.new())
+    assert other != seen[120]
+    r.room.world.snapshot(sim.Game.none(), mut snap)?
+    for _ in 0u32..30 { r.tick_alone(at_rest())? }
+    r.room.world.restore(sim.Game.none(), snap)?
+    r.goes_back()
+    assert joints(r) == other
+    // A tick of which nothing is kept, and a world that is put aside there.
+    for _ in 0u32..13 { r.tick_alone(sim.Input { move_y: 60 })? }
+    let there = joints(r)
+    r.room.world.snapshot(sim.Game.none(), mut snap)?
+    r.put_aside()
+    for _ in 0u32..9 { r.tick_alone(sim.Input { move_y: 60 })? }
+    r.room.world.restore(sim.Game.none(), snap)?
+    r.goes_back()
+    assert joints(r) == there
+}
+
+test "no more is kept of how everybody stood than the daemon can go back, and of another figure nothing" {
+    let r = dressed_run(a_crowd())?
+    r.keeps = true
+    for tick in 0u64..STOOD_EVERY * (STOOD_KEEP + 3) { r.tick_alone(strolls(tick % 200))? }
+    assert r.stood.len() == STOOD_KEEP && r.stood[STOOD_KEEP - 1].tick == r.room.world.tick && r.stood[0].tick == STOOD_EVERY * 4
+    r.takes_figure(figure_for(r.room.world, [])?)
+    assert r.stood.is_empty() && r.aside.is_empty()
+    // A host that never goes back keeps nothing.
+    let w = dressed_run(a_crowd())?
+    for tick in 0u64..61 { w.tick_alone(strolls(tick))? }
+    assert w.stood.is_empty()
+}
+
+/// One tick of a crowd in which all go somewhere: the player by a stick, the others a way of their own, each at another speed.
+fn all_go(mut r: Run) fails { Stopped } {
+    let tick = r.room.world.tick
+    for i in 1..r.room.world.walkers.len() {
+        let w = r.room.world.walkers[i]
+        w.wish = if tick % 90 < 45 { v(1.0, 0.0, 0.0) } else { v(-1.0, 0.0, 0.0) }
+        w.wish_speed = 1.1 + 0.7 * i.to_f32()
+        r.room.world.walkers[i] = w
+    }
+    r.tick_alone(strolls(tick))?
+}
+/// Goes on to tick `to`, and hears it from tick `from` on.
+fn listened_from(mut r: Run, from: u64, to: u64) -> Ear fails { Stopped } {
+    while r.room.world.tick + 1 < from { all_go(mut r)? }
+    let e = Ear.new(r.room, from, to)
+    while r.room.world.tick < to { all_go(mut r)?; e.follows(mut r, camera.Look {}) }
+    move e
+}
+
+test "a run that is heard from its middle on has the sounds of the whole one, each at its tick and its place, whether it was played to there or gone back to" {
+    let l = a_crowd()
+    l.steps = 1.0
+    let (r, kept, aside) = (dressed_run(l)?, sim.Snapshot.new(), sim.Snapshot.new())
+    let whole = listened_from(mut r, 1, 130)?
+    let steps_of_all = [b for b in whole.heard.began if b.what is .Step(_)].len()
+    if steps_of_all < 20 { std.test.fail_msg("four who walk and run took $steps_of_all steps") }
+    // The daemon's run, which keeps how everybody stood.
+    let back = dressed_run(l)?
+    back.keeps = true
+    while back.room.world.tick < 130 { all_go(mut back)?; if back.room.world.tick == 60 { back.room.world.snapshot(sim.Game.none(), mut kept)? } }
+    // Whatever everybody's feet do there: up, down, or just coming down.
+    for k in 0u64..12 {
+        let from = 61 + 2 * k
+        let played = dressed_run(l)?
+        let a = listened_from(mut played, from, 130)?
+        back.room.world.restore(sim.Game.none(), kept)?
+        back.goes_back()
+        // From the second time on the world is put aside there, goes on, and is gone back to; and somebody has looked another way meanwhile.
+        if k > 0 {
+            while back.room.world.tick + 1 < from { all_go(mut back)? }
+            back.room.world.snapshot(sim.Game.none(), mut aside)?
+            back.put_aside()
+            for _ in 0u32..7 { all_go(mut back)? }
+            back.room.world.restore(sim.Game.none(), aside)?
+            back.goes_back()
+            let _ = back.look(camera.Look { yaw: 2.0, pitch: 0.3 }, 1.0, sim.DT)
+        }
+        let b = listened_from(mut back, from, 130)?
+        let want = [(x.tick, x.what, x.at) for x in whole.heard.began if x.tick >= from && x.what is .Step(_)]
+        let same = a.samples == b.samples
+        for (how, e) in [("played to there", a), ("gone back to there", b)] {
+            let got = [(x.tick, x.what, x.at) for x in e.heard.began if x.what is .Step(_)]
+            if got != want { std.test.fail_msg("$how and heard from tick $from on, the steps are at ${[x.0 for x in got]}, and in the whole at ${[x.0 for x in want]}") }
+        }
+        if !same { std.test.fail_msg("heard from tick $from on, one that was gone back to has other samples than one that was played to there") }
+    }
+}
+
+/// While a scene holds the picture the ears are where its eye is, on the way there by the camera: so what the camera did before must not be heard.
+test "where one begins to listen the camera has nothing behind it, whoever looked before" {
+    let (a, b) = (dressed_run(a_crowd())?, dressed_run(a_crowd())?)
+    for _ in 0u32..30 { all_go(mut a)?; all_go(mut b)?; let _ = b.look(camera.Look { yaw: 2.0, pitch: 0.3 }, 1.0, sim.DT) }
+    let _ = listened_from(mut a, 31, 31)?
+    let _ = listened_from(mut b, 31, 31)?
+    assert a.cam.at == b.cam.at && a.cam.eye == b.cam.eye && a.cam.looked == b.cam.looked
+}

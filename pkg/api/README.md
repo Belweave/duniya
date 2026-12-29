@@ -36,9 +36,15 @@ pub service World {
     fn body(place: u32) -> u64                   // the number of the body at `place`; NO_BODY past the end
     fn position(body: u64) -> Reading
     fn velocity(body: u64) -> Reading
+    fn turn(body: u64) -> Turned                 // Turned { known, turn, spin }: how it lies, and how it spins, radians a second
+    fn speed_at(body: u64, place: V3) -> Reading // how fast that place of it goes, its spin counted
     fn mass(body: u64) -> Mass
     fn push(body: u64, impulse: V3) -> bool      // through the centre of mass, kg m/s
+    fn push_at(body: u64, impulse: V3, place: V3) -> bool    // the same at a place of the world: it turns the body too
     fn twist(body: u64, impulse: V3) -> bool     // an impulse that only turns the body
+    fn force(body: u64, force: V3, torque: V3) -> bool       // newtons through all of this tick: what holds a body up or drives it
+    fn weight(body: u64) -> Weight               // Weight { known, kg, middle, heft }: how its weight lies
+    fn set_weight(body: u64, weight: Weight) -> bool
     fn tick() -> u64                             // the tick being made
     fn draw() -> u64                             // the world's chance: the only chance a game may use
 
@@ -76,7 +82,7 @@ pub service World {
     fn no_action(name: Name, kind: u32)          // the game asked for an action it never named: the host stops the tick and says so
     fn steer(walker: u32, wish: V3, part: f32, jump: bool) -> bool   // what a walker wants in this tick, in place of the input's
     fn face(walker: u32, facing: f32) -> bool
-    fn ray(from: V3, along: V3, who: Asking) -> Hit
+    fn ray(from: V3, along: V3, who: Asking) -> Hit                    // Hit.piece: which of the level's pieces it is, or NO_PIECE
     fn ball(from: V3, radius: f32, along: V3, who: Asking) -> Hit
 
     // bodies of the game's own
@@ -87,6 +93,18 @@ pub service World {
     fn remove(body: u64) -> bool                 // one the game made; never one of the level
     fn set_velocity(body: u64, velocity: V3, spin: V3) -> bool
     fn put_body(body: u64, at: V3, turn: Q4) -> bool                   // elsewhere at once, with the speed it has
+
+    // joints: the words of `pkg/kit` for them are `kit.join`
+    fn join(how: Join) -> u64                    // WELD, HINGE, BALL, SLIDE, WHEEL, as the two stand now; NO_JOINT if it cannot be
+    fn rod(a: u64, b: u64, at_a: V3, at_b: V3, low: f32, high: f32, swings: f32, damps: f32) -> u64    // a rod, a rope, a spring
+    fn unjoin(joint: u64) -> bool
+    fn joint(joint: u64) -> Joint                // Joint { known, at, speed, force, torque }
+    fn run_joint(joint: u64, speed: f32, most: f32) -> bool
+    fn aim_joint(joint: u64, to: f32, swings: f32, damps: f32, most: f32) -> bool
+
+    // the named points of the level's models, at rest: the words of `pkg/kit` for it are `kit.point_in`
+    fn node(model: u32, name: u64) -> Node
+    fn node_at(model: u32, place: u32) -> Node
 
     // those who walk by themselves: the words of `pkg/kit` for it are `kit.Folk`
     fn put_walker(walker: u32, feet: V3, facing: f32) -> bool          // elsewhere at once; false if there is no room

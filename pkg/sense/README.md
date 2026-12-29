@@ -100,7 +100,7 @@ of the picture. With no thing but a ground they look at a ball of five metres ab
 | `bad_thing` | A thing's position is not a number. |
 | `bad_size` | A side of the picture is 0 or over `MOST_DOTS`. |
 | `no_such_thing`, `two_such_things` | `View.Behind` names none of the things, or more than one. |
-| `bad_view` | A camera that looks at where it stands, whose up is along its way, whose angle is not between 0.01 and 3.1, whose near is not above 0 or whose far is not beyond near, or that holds something that is not a number. |
+| `bad_view` | A camera that looks at where it stands, whose up is along its way, whose angle is not between 0.001 and 3.1, whose near is not above 0 or whose far is not beyond near, or that holds something that is not a number. |
 | `gpu` | The renderer refused: more than 4096 things, or the chip failed. `why` is `gfx.GpuError`'s. |
 
 No adapter at all is not a `sense.Error`: it is `gfx.GpuError` from providing `gfx.Gpu.Bgpu`, before any look.

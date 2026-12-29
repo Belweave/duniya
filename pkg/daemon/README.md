@@ -95,7 +95,7 @@ always had.
 | command | what it does |
 |---|---|
 | `load [LEVEL] [--replace] [--without-game]` | builds the level at tick 0 in the call's session, with the project's game or with it left out. With no name: the game's own place, or `gym` |
-| `list` | every thing by name, the level's and then those the game made, with kind, position, awake |
+| `list` | every thing by name, the level's and then those the game made, with kind, position, awake; and how many of each form the game shows |
 | `show THING` | one thing: position, rotation, velocity, revision, edits waiting, what the game did to it in the last step |
 | `move THING --to X,Y,Z` | puts a body or a walker somewhere |
 | `push THING --by X,Y,Z` | an impulse on a moving body |
@@ -116,9 +116,9 @@ needs the whole registry.
 
 **A game's own place** ([D-168](../../docs/decisions.md)). When `game/package.blood` names the package `kit`, the level and the light are asked of the game's image, and
 `stage` makes a world of them. Beside the world a `stage.Run` follows it, tick by tick, for all that is only seen: the figure, the torch, the words, how bright the
-lamps are. It is lent the world for that and gives it back; none of it is in a hash or on a tape. After a rewind the figure stands where the walker is and walks on
-from there. `swap` asks the new image for its place first: with another light the world goes on under it; with another level the place is begun anew, after a fresh
-world of it has run 30 ticks in a second process, and the old tape is kept under `.duniya/tapes/`. The deferred frame has a device of its own, made at the first lit look. What a lit look says is counted from the picture that it saved: the brightness from its colours, and what is seen and what hides it from how far away each of its dots is (`sense.read_drawn`). The same tick gives the same lit picture again, but not after going back: the world and the camera are the same there, and the player's figure begins its step anew.
+lamps are. It is lent the world for that and gives it back; none of it is in a hash or on a tape. After a rewind everybody stands in the step they were in: how they
+stood is kept beside the snapshots (`stage`'s `steps.blood`). What the game shows, the parts of its models, its lamps, its camera and its screen are where they are at that tick, and come from nowhere. `swap` asks the new image for its place first: with another light the world goes on under it; with another level the place is begun anew, after a fresh
+world of it has run 30 ticks in a second process, and the old tape is kept under `.duniya/tapes/`. The deferred frame has a device of its own, made at the first lit look. What a lit look says is counted from the picture that it saved: the brightness from its colours, and what is seen and what hides it from how far away each of its dots is (`sense.read_drawn`). The same tick gives the same lit picture again, also after going back. Not always to the last bit: about one look in thirty, on a chip that others use too, has some dots that are off by up to 17 of 255.
 What is on the chip alone (shaders, pictures of a stuff) is put there again and the world goes on.
 
 **Whose light** (`src/drawn.blood`). A tick is computed by the image that its tape names; what is drawn is one light for the whole session, that of the newest image. So `rewind` to
@@ -151,6 +151,10 @@ has one; and it is never of a second body. `list` and `look` have them after the
 system made one and in which tick (`made_by`); a name whose body is gone is refused, and the refusal says that. There can be 128,
 so `list` gives 40 of them a row, and `moved` 12, and `made` counts the rest. `step`'s `made` says how many came and went.
 `pkg/cli/tools/made.sh` shows all of it with a real image.
+
+**What the game shows** (`src/shown.blood`) by `kit.shows` is called `shown/coin-3`: its form and its number. It is a picture and no thing of the world, so `move` and `push` do not know it, and it is in no
+hash. `list` counts it by form, `show` says where one is, how fast it goes and how large it is, and `look` names up to 120 of those on the picture, each form its share. A name that is not there is `wrong` in
+the answer of the `step` or `swap` after which the game asked for it; `load` refuses it.
 
 **The game left out.** `load gym --without-game` makes a world whose tape names no image. That is all there
 is to it, so a rewind, the tape, `tape-run` and the next daemon keep it so, and nothing had to be added to a
@@ -302,7 +306,7 @@ loader and the device. `pkg/mcp` and `pkg/world` were granted nothing new.
 
 ## A session that outlives its daemon
 
-When a daemon ends, by `daemon-stop` or by its quiet period, it writes the tape of each
+When a daemon ends, by `daemon-stop` or by its quiet period, and every half minute while it is used, it writes the tape of each
 session that holds a world to `.duniya/sessions/<name>.tape`, before it lets go of the port.
 The next daemon lists those sessions at once, asleep. The first command that needs a
 session's world makes it again by replaying the tape from tick 0, and that one receipt carries
@@ -312,8 +316,21 @@ session. Three things do not come back: edits that had not been stepped, a world
 behind the end of its tape (it comes back at the end), and the test box's counter.
 
 A tape that this engine cannot play (another engine or another `kit` made it, or the file is damaged) is set aside before
-the answer goes out, as `.duniya/tapes/<session>-unread-<hash>.tape`, and that receipt names the file. The session then holds no world,
-and what this daemon writes when it ends goes over nothing. A tape of more than 64 MB is not read at all.
+the answer goes out, as `.duniya/tapes/<session>-unread-<hash>.tape`, and that receipt names the file. The session then holds no world.
+So is the tape of a session that is dropped before anybody used it here.
+
+A tape is read a megabyte at a time and has no longest length. What it costs is its ticks: a few bytes of memory each where
+the hands do what they did a tick before, some 200 for each player where they do not, twice that for a moment while the list of them grows; and the time to play them, 50 to 100
+microseconds each in a new game on an M3. One of 20 hours of play was there after 7 minutes and took 2.2 GB at most, 0.9 afterwards; one of 40 hours, with the look turning in every
+tick, after 14 minutes, 4.3 GB at most and 1.5 afterwards. A session is woken however long that takes. The first call that needs it says after 30 s that the daemon is still at work, and `status` waits for it.
+
+**No tape is written over or taken away that was not played here.** A daemon that ends writes the sessions that hold a world. A
+session nobody woke keeps the file it has; a file in the way that this daemon did not play is set aside first, and if that cannot be done
+it stays and the daemon's log says that the session was not written; a file whose name is no session's is left alone. `tape-save` and `swap`
+move another tape that is in their file beside it, as `NAME-<hash>.tape`, and the receipt of `tape-save` says so (`before`). A window that opens does the
+same with the tape of the play before (`.duniya/play/session-<hash>.tape`). What does take a tape away is what somebody asks for in
+those words: `session-drop` of a session that was used, `load --replace`, `tape-run --replace`, and a step after a `rewind`, which begins
+another way from there; each says so in its receipt.
 
 ## What ends a daemon
 
@@ -329,6 +346,7 @@ each session its level, its tick and whether it is asleep.
 |---|---|
 | one line | 1 MiB; a longer one is refused with `line_too_long` and the connection closed |
 | half a line | let go after 10 s (`--stall-ms`) with no answer |
+| sessions are written | every 30 s while they are used (`--keep-ms`), and at the end: a game whose code brings the daemon down takes at most that with it |
 | fronts at once | 64 |
 | quiet period | 900 s |
 | one `step` | 36,000 ticks (ten minutes of the world) |

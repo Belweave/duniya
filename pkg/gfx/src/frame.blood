@@ -61,6 +61,12 @@ pub struct Thing {
     pub before: Place
     /// Whether it throws a shadow. A lamp's own glass should not.
     pub casts: bool = true
+    /// In which of the frame's views it is not seen, a bit for each in their order (`View.bit`); a frame with one view and nothing said is the first. It throws its shadow in all of them.
+    pub hidden_in: u32 = 0
+    /// Its colours and its glow are multiplied by this, and its glow by `lit` too, 0 to 1: things of one mesh and one material need not look alike. An opaque material
+    /// that glows without a picture of its glow must say so (`Material.dims`), or its glow is the same in all of its things.
+    pub tint: Colour = Colour { r: 1.0, g: 1.0, b: 1.0 }
+    pub lit: f32 = 1.0
 }
 
 /// A thing that stands still.
@@ -80,6 +86,8 @@ pub struct Material {
     /// Where it gives that light, and in what colour: `glow` is multiplied by this picture, as `base` is by `picture`. Black is
     /// where it gives none. A sign, a paper lantern, a wall with its windows lit: one mesh and one material each.
     pub glow_picture: Option<ImageId> = .None
+    /// The glow may be less, or of another colour, in one thing than in another (`Thing.lit`, `Thing.tint`).
+    pub dims: bool = false
     /// How wet it is, 0 to 1. Water gathers in the hollows of what faces up, and runs down the rest.
     pub wet: f32 = 0.0
     /// How large the water's shapes are: 1 is a street, with puddles some metres wide; 0.1 is the same on a model a tenth the size.
@@ -115,7 +123,7 @@ pub struct Material {
 
 @derive(Copy, Eq, Show)
 pub enum LampKind {
-    /// Light to all sides. It never has a shadow.
+    /// Light to all sides. With a shadow it takes six maps, one for each side of a box about it.
     Round,
     /// A cone about `towards`. `inner` and `outer` are angles from its middle in radians: full light up to the first,
     /// none from the second on. `outer` is at most 1.3.
@@ -125,8 +133,8 @@ pub enum LampKind {
 @derive(Copy, Eq, Show)
 pub enum Shadow {
     Never,
-    /// A shadow map if one of the `Sizes.shadows` is free: a higher priority comes first, then the cone that is larger on
-    /// the picture. A shadow comes and goes over `SHADOW_FADE` frames.
+    /// Shadow maps if there are as many left of the `Sizes.shadows` as it takes: a higher priority comes first, then the lamp whose light is larger on
+    /// the picture. A cone takes one, a lamp to all sides six or none. A shadow comes and goes over `SHADOW_FADE` frames.
     Wanted(u32),
 }
 
@@ -154,7 +162,7 @@ pub struct Lamp {
     /// lamps that things are seen under, a hand's breadth or two.
     pub contact: f32 = 0.0
     /// How far the lamp itself goes from its middle to its rim, in metres. Its shadow is then sharp beside what throws it and soft further off. 0 is a
-    /// point: a shadow as sharp as its map everywhere. Only for a cone with a shadow.
+    /// point: a shadow as sharp as its map everywhere. Only for a lamp with a shadow.
     pub source: f32 = 0.0
 }
 
@@ -196,6 +204,8 @@ pub struct Fog {
     pub far: f32 = 60.0
     /// How much of each frame's fog is new; the rest is the frame before's.
     pub fresh: f32 = 0.1
+    /// How many cells it is cut into across, down and deep; 0 each: as the layer's sizes say. Fewer are cheaper, and light in the air gets softer edges.
+    pub cells: [u32; 3] = [0; 3]
 }
 
 @derive(Copy, Eq, Show)
@@ -318,6 +328,8 @@ pub struct Parts {
     pub settle: bool = true
     /// Glass and what else is `clear`, and the particle pools.
     pub transparents: bool = true
+    /// The particle pools by themselves: rain, snow, smoke.
+    pub particles: bool = true
     /// `Lamp.contact`, `Lamp.source` and `Ambient.hidden_within`: with these off a frame is as if all of them were 0.
     pub contact: bool = true
     pub soft_shadows: bool = true
@@ -332,8 +344,11 @@ pub struct Parts {
     /// `Frame.star`; and whether its maps have all of the dots that it asks for, or half as many each way.
     pub star: bool = true
     pub fine_star: bool = true
-    /// Half as many looks into soft shadows and into what is mirrored: a little more ragged, and quicker.
-    pub fewer_looks: bool = false
+    /// Half as many looks into soft shadows, into what is mirrored, over the opening of the lens, along what is drawn out: each a little more ragged, and quicker.
+    pub fewer_soft: bool = false
+    pub fewer_rays: bool = false
+    pub fewer_focus: bool = false
+    pub fewer_streaks: bool = false
 }
 
 /// Everything one frame is drawn from.
@@ -377,6 +392,16 @@ pub struct Frame {
     pub shutter: Shutter = Shutter {}
     /// The last word over the whole picture, by a function of the game's own.
     pub last: Option<Last> = .None
+    /// How many dots are reckoned (steady.blood). What light does to a surface, how the picture comes to its size, and how light becomes what a screen shows (needs.blood).
+    pub reckon: Reckon = Reckon {}
+    pub lit: LitBy = .Lamps
+    pub enlarge: Enlarge = .OverTime
+    pub curve: Curve = .Film
+    /// Each dot of a short frame is laid together from four: edges are smooth with nothing kept from frame to frame, and where the chip draws in tiles it is nearly free.
+    pub finer: bool = false
+    /// Several looks at it (views.blood), each in its part of the picture or on a screen that stands in the world. With any here, what this frame says of a camera, of its parts
+    /// and of its lens is not asked: each view says its own. With none it is one picture through `camera`.
+    pub views: Vec<View> = []
 }
 
 /// A flat piece, leaning or not, that no drop, flake or ring of a pool is seen under: `across` and `along` go from its middle to the middles of
@@ -405,7 +430,8 @@ pub struct Sizes {
     pub slices: u32 = 24
     /// The fog's cells across, down and deep.
     pub fog: [u32; 3] = [160, 104, 64]
-    /// How many cones can have a shadow at once (at most `MAPS_AT_MOST`), and how wide each one's map is.
+    /// How many shadow maps there are for all lamps (at most `MAPS_AT_MOST`), and how many dots each has across. A cone takes one of them and a lamp to all sides six. One of
+    /// 1024 takes 4 MB.
     pub shadows: u32 = 3
     pub shadow_dots: u32 = 1024
     /// Room on the chip for meshes and pictures.
@@ -420,8 +446,9 @@ pub struct Sizes {
     /// Skies, and how wide each is, a power of two from 256 on. One takes 2.7 bytes for each dot of its width squared: 2.8 MB at 1024. None are there until asked for.
     pub skies: u32 = 0
     pub sky_dots: u32 = 1024
-    /// The most of each that one frame may hold. A frame with more is refused with the number.
+    /// So many things there is room for at first. A frame with more gets it: these lists grow.
     pub things: u32 = 4096
+    /// The most of each that one frame may hold. A frame with more is refused with the number.
     pub materials: u32 = 256
     pub lamps: u32 = 512
     pub fog_boxes: u32 = 32
@@ -432,8 +459,8 @@ pub struct Sizes {
     pub bones: u32 = 0
 }
 
-/// The most shadow maps there can be: the shader's list of them is this long.
-pub const MAPS_AT_MOST: u32 = 8
+/// The most shadow maps there can be: the shader's list of them is this long, and every list there is one of each for.
+pub const MAPS_AT_MOST: u32 = 32
 /// Of the lamps of a frame at most this many are lit in one picture: those whose light can be seen, the largest first.
 pub const LAMPS_AT_ONCE: u32 = 128
 

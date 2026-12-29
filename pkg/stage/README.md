@@ -32,6 +32,8 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `asks.blood` | What a game's image is asked for: its place, and after each tick what it says. And a fresh world of an image, tried for some ticks in a second process |
 | `brought.blood` | Models of files: those of a game's own level (`kit.model`), read once with the level and kept beside it (`Said.models`), and those that a program brings (`Room.bring`) |
 | `parts.blood` | The parts of a level's models as the game moves them, from its words after a tick to a picture between two; and how wet rain makes a model |
+| `forth.blood` | What the game shows beside the level's things (`kit.shows`): its forms, one mesh and one material each, and where each one shown is in a picture between two ticks, by its number |
+| `panes.blood` | The several pictures that a game's picture is made of (`kit.panes`): each one's view or eye between two ticks, its part, its seat, what it goes without, the screens in the world that show one, and what `swap` says of a change |
 | `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
 | `seen.blood`, `covers.blood`, `shaded.blood` | A game's own skies, surfaces and shaders: from its functions or its files to what the frame reads, once, before the place is made |
 | `shots.blood`, `held.blood`, `reader.blood` | A camera that somebody holds ([`pkg/grip`](../grip/README.md)): the shots of a scene, worked out once; whoever follows somebody and the hand on the view, a tick at a time; and what is wrong with a move, in words |
@@ -39,6 +41,8 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `roofs.blood` | Which pieces and brought models of a level keep rain and snow off: what is still, larger than a beam and over one's head |
 | `mood.blood` | The look of a light between what it is and what it turns into, and its smoke, rain and glare |
 | `bears.blood` | What a place asks of a frame beside what one bears, in words: `look`'s `TOO MUCH` |
+| `shut_in.blood` | A lantern that what stands round it keeps dark: worked out from the picture's own meshes, for `look`'s `cut_short` |
+| `steps.blood` | How everybody stood a second ago and the seconds before, for a host that goes back in time: in the step they were in, and not at the beginning of one |
 | `gait.blood` | The clips of the figure that needs no file: it stands, walks, goes back and runs |
 | `screen.blood` | What a game's `Screen` stands on in this very picture: where each mark's place and thing are, how large, and the player's figure; and the engine's rooms, which build a `Screen` themselves |
 | `speech.blood` | From a `Screen` to `text`'s canvas: measured, laid out in rows and columns, kept inside the safe picture and off the player's figure, held at the rim, with threads and tails. A picture whose words are those of the one before asks for no memory: 1.6 µs for 71 pieces, and 2.9 µs when a number changes (Apple M3 at work beside others, Blood 0.0.25, `--release`) |

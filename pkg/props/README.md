@@ -143,6 +143,7 @@ A small part inside a larger one's box, as a hoop on a barrel, is joined to it. 
 |---|---|
 | `Shelf`, `Budget`, `Put`, `Standing`, `Kept` | The level's models; what they may take; how one stands; one that stands; a file |
 | `Shelf.put`; or `.take(file, bytes)` and `.stand(world, file, how)`, which read nothing; `.line(i)`, `.mark(hash)`, `.stock(store)`, `.room(sizes)`, `.images()`, `.picture_bytes()` | above |
+| `Shelf.cast(file, how)`, `.mold_places(..)`, `.mold_bends(..)` | A model that is shown anywhere, any number of times, and stands nowhere: no body, no thing on the shelf |
 | `Kept.notes()` | A file's faults, what the reader left behind, what is not shown |
 | `Files` | The service that reads: `.Folder(root)`, `.Held(files)`; `stamp` is another number when a file was written again. A tick has none, so no tick can read a file |
 | `line_of(text)` | A line of a level |

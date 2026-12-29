@@ -2,15 +2,15 @@
 /// is for. A session's world is dropped with its seat.
 namespace daemon
 
-/// What one session owns: at most one world, or the bytes of one that an earlier daemon
+/// What one session owns: at most one world, or where the tape of one is that an earlier daemon
 /// kept, and the test box's counter.
 pub struct Seat {
     priv counter: daemon.CounterBox,
     /// The loaded world: none or one. A list, because Blood copies what an `Option` holds
     /// when it is matched, and a world is not to be copied.
     priv scenes: Vec<daemon.Scene>,
-    /// A tape file's bytes from `.duniya/sessions/`, until the first use replays them.
-    priv kept: Vec<u8>,
+    /// A tape file in `.duniya/sessions/`, until the first use replays it. One or none.
+    priv kept: Vec<daemon.KeptSession>,
     /// How many times a world was put here: the revision `load` and `tape-run` report.
     priv loads: u64,
 }
@@ -38,21 +38,23 @@ priv fn current_at(st: daemon.State) -> u64 fails { cmd.Refusal } {
 priv fn woken_at(mut st: daemon.State) -> u64 needs { daemon.Stage } fails { cmd.Refusal } {
     let i = current_at(st)?
     if !st.sessions[i].seat.asleep() { return i }
-    let data = std.mem.take(mut st.sessions[i].seat.kept)
+    let kept = st.sessions[i].seat.kept[0].clone()
+    st.sessions[i].seat.kept = []
     let name = st.sessions[i].name.clone()
-    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try daemon.Scene.play(data.view_of(), .None, 0, false, st.game)
+    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try { daemon.Scene.play(Stage.tape(kept.path)?, .None, 0, false, st.game)? }
     match move made {
         .Ok(pair) => {
             let (scene, played) = move pair
             let without = if scene.left_out() { ", with the game left out as before" } else { "" }
             st.sessions[i].seat.scenes.push(move scene)
             st.sessions[i].seat.loads = st.sessions[i].seat.loads + 1
+            st.played.push(name.clone())
             st.notes.push("session `$name` was kept by an earlier daemon and has been made again by replay: level `${played.level}`, ${played.to_tick} ticks replayed, state hash ${played.hash}$without")
         },
         .Err(refusal) => {
             st.notes.push("session `$name` was kept by an earlier daemon and could NOT be made again; it now holds no world. ${refusal.code}: ${refusal.what}")
             // An engine that is another one must not write over what it cannot read.
-            st.unread.push(daemon.KeptSession { name, bytes: data })
+            st.unread.push(kept)
         },
     }
     i
@@ -113,7 +115,7 @@ priv fn world_load(mut st: daemon.State, level: str, replace: bool, without_game
     loaded
 }
 
-priv fn world_play(mut st: daemon.State, data: Vec<u8>, until: Option<u64>, every: u64, anew: bool, replace: bool, light: daemon.LightFrom) -> (u64, daemon.Played) needs { daemon.Stage } fails { cmd.Refusal } {
+priv fn world_play(mut st: daemon.State, move file: world.TapeFile, until: Option<u64>, every: u64, anew: bool, replace: bool, light: daemon.LightFrom) -> (u64, daemon.Played) needs { daemon.Stage } fails { cmd.Refusal } {
     let i = woken_at(mut st)?
     let was: u64 = 0
     if !st.sessions[i].seat.scenes.is_empty() {
@@ -121,7 +123,7 @@ priv fn world_play(mut st: daemon.State, data: Vec<u8>, until: Option<u64>, ever
         was = st.sessions[i].seat.scenes[0].tick()
     }
     // The tape is replayed in a world of its own first: a tape that is refused leaves the session as it was.
-    let (scene, played) = daemon.Scene.play(data.view_of(), until, every, anew, st.game, light)?
+    let (scene, played) = daemon.Scene.play(move file, until, every, anew, st.game, light)?
     let_go(mut st.sessions[i].seat)
     st.sessions[i].seat.scenes.push(move scene)
     st.sessions[i].seat.loads = st.sessions[i].seat.loads + 1
@@ -130,42 +132,44 @@ priv fn world_play(mut st: daemon.State, data: Vec<u8>, until: Option<u64>, ever
 
 // ---- kept across daemons
 
-/// One session as it is written under `.duniya/sessions/` when a daemon ends.
+/// A session that an earlier daemon wrote under `.duniya/sessions/` when it ended: its tape file, which says the level's name, the hash of its tick 0, and the tape.
+@derive(Eq)
 pub struct KeptSession {
     pub name: str,
-    /// A tape file: the level's name, the hash of its tick 0, and the tape.
-    pub bytes: Vec<u8>,
+    pub path: str,
+    pub bytes: u64,
 }
 
-/// Every session that holds a world, as the bytes to keep. Edits not yet stepped are not on
+/// The sessions that hold a world, by name: what a daemon has to write when it ends. Edits not yet stepped are not on
 /// a tape and are not kept; a world that stood behind the end of its tape comes back at the end.
-pub fn State.keep(s: daemon.State) -> Vec<daemon.KeptSession> {
-    let out: Vec<daemon.KeptSession> = []
-    for k in s.sessions {
-        if !k.seat.scenes.is_empty() {
-            out.push(daemon.KeptSession { name: k.name.clone(), bytes: k.seat.scenes[0].tape_bytes() })
-        } else if !k.seat.kept.is_empty() {
-            out.push(daemon.KeptSession { name: k.name.clone(), bytes: k.seat.kept.clone() })
-        }
-    }
-    out
+pub fn State.awake(s: daemon.State) -> Vec<str> { [k.name.clone() for k in s.sessions if !k.seat.scenes.is_empty()] }
+
+/// The tape of one of them, as a file's bytes.
+pub fn State.tape_of(s: daemon.State, name: str) -> Vec<u8> {
+    for k in s.sessions { if k.name == name && !k.seat.scenes.is_empty() { return k.seat.scenes[0].tape_bytes() } }
+    []
 }
+
+/// Says that the file of a session holds what this daemon played, and no more.
+fn State.play_kept(mut s: daemon.State, name: str) { if !s.has_played(name) { s.played.push(name.clone()) } }
+
+/// Whether the file that is kept of this session was played here, or written, so that nothing is lost with it.
+pub fn State.has_played(s: daemon.State, name: str) -> bool { s.played.contains(name) }
 
 /// Takes in a session an earlier daemon kept. It is listed at once and made again on first
-/// use. A name that is not a session's name is not taken; the bytes are held against the
-/// tape file's layout when they are replayed, not before.
+/// use. A name that is not a session's name is not taken; the file is not read before it is replayed.
 pub fn State.take_in(mut s: daemon.State, move k: daemon.KeptSession) -> bool {
-    if !daemon.good_name(k.name) || k.bytes.is_empty() { return false }
-    let daemon.KeptSession { name, bytes } = move k
+    if !daemon.good_name(k.name) || k.bytes == 0 { return false }
+    let name = k.name.clone()
     for held in mut s.sessions {
         if held.name == name {
             if !held.seat.scenes.is_empty() { return false }
-            held.seat.kept = move bytes
+            held.seat.kept = [k]
             return true
         }
     }
     let seat = daemon.Seat.fresh()
-    seat.kept = move bytes
+    seat.kept = [k]
     s.sessions.push(Kept { name, calls: 0, last_ms: s.now_ms, seat })
     true
 }

@@ -10,8 +10,10 @@ const NEAR_STEPS: u32 = 12
 const WIDE_LOOKS: u32 = 12
 const WIDE_TAPS: u32 = 16
 
-/// For every shader that lights: the dot that is being lit, and the wide shadow. It stands before LIGHT_WGSL.
-const SHADE_WGSL: str = "
+/// For every shader that lights: the dot that is being lit, and the wide shadow, for both kinds of lamp. It stands before LIGHT_WGSL.
+fn shade_text() -> str { "$DOT_WGSL${wide_text(false)}$FACE_WGSL${wide_text(true)}" }
+
+const DOT_WGSL: str = "
 // The dot that is lit, for the grain of what looks around it; and how much of the light from all around reaches it.
 var<private> dot_now: vec2<f32>;
 var<private> open_now: f32 = 1.0;
@@ -24,12 +26,23 @@ fn spread_over(i: u32, n: f32, turn: f32) -> vec2<f32> {
     return vec2<f32>(cos(a), sin(a)) * sqrt((f32(i) + 0.5) / n);
 }
 
+"
+
+/// The wide shadow, in two forms: `wide_shadow` for a cone, which looks into its one map, and `wide_round` for a lamp to all sides, whose every look goes to the map
+/// that lies its way. A cone does not ask about what stands in the last seventh of the way to it, which is most often what it hangs in; a lamp to all sides does, for its own post is
+/// among what throws the longest shadows, and what it hangs in is not in its maps when it is `.with` it.
+fn wide_text(round: bool) -> str {
+    let head = if round { "fn wide_round(l: Lamp" } else { "fn wide_shadow(map: i32" }
+    let first = if round { "    var map = map_of(l, p - c);\n    var m = g.maps[map];\n" } else { "    let m = g.maps[map];\n" }
+    let each = if round { "        map = map_of(l, way);\n        m = g.maps[map];\n" } else { "" }
+    // Half of its looks go near the lamp, and one that finds something is believed sooner, for a thin thing is met by few.
+    let (reach, near_it, sure) = if round { ("select(0.2 + 0.4 * fract(f32(i) * 0.618034), 0.6 + 0.28 * fract(f32(i) * 0.618034), i % 2u == 1u)", "0.985", "0.0, 0.08") } else { ("0.7 * fract(f32(i) * 0.618034)", "0.85", "0.03, 0.22") }
+    "
 // How much of a lamp that is `source` metres wide passes what stands in its map: towards points spread over it, where the light
 // passes the depth of whatever stands in the way (Fernando 2005). `narrow` is the answer for a lamp that is a point; it holds where
 // nothing is found, or only what touches the surface, for there the edge is as sharp as the map.
-fn wide_shadow(map: i32, c: vec3<f32>, axis: vec3<f32>, source: f32, p: vec3<f32>, n: vec3<f32>, narrow: f32) -> f32 {
-    let m = g.maps[map];
-    let dots = f32(g.cells.w);
+${head}, c: vec3<f32>, axis: vec3<f32>, source: f32, p: vec3<f32>, n: vec3<f32>, narrow: f32) -> f32 {
+${first}    let dots = f32(g.cells.w);
     let dist = length(p - c);
     let per = 2.0 / (length(vec3<f32>(m[0].x, m[1].x, m[2].x)) * dots);
     let start = p + n * (dist * per * 1.5 + 0.004);
@@ -43,12 +56,12 @@ fn wide_shadow(map: i32, c: vec3<f32>, axis: vec3<f32>, source: f32, p: vec3<f32
     var found = 0u;
     // Every dot looks in the same directions, for else neighbours find different things in the way and the shadow gets
     // stripes. The small turn hides where one look begins to find something.
-    let looks = select(WIDE_LOOKS, WIDE_LOOKS / 2u, on(PART_FEWER));
-    let taps = select(WIDE_TAPS, WIDE_TAPS / 2u, on(PART_FEWER));
+    let looks = select(WIDE_LOOKS, WIDE_LOOKS / 2u, on(PART_FEWER_SOFT));
+    let taps = select(WIDE_TAPS, WIDE_TAPS / 2u, on(PART_FEWER_SOFT));
     for (var i = 0u; i < looks; i++) {
         let q = spread_over(i, f32(looks), turn * 0.04);
-        let way = mix(at, side * q.x + up * q.y, 0.1 + 0.7 * fract(f32(i) * 0.618034));
-        let s = m * vec4<f32>(c + way, 1.0);
+        let way = mix(at, side * q.x + up * q.y, 0.1 + $reach);
+${each}        let s = m * vec4<f32>(c + way, 1.0);
         let uv = vec2<f32>(s.x, -s.y) / max(s.w, 0.0001) * 0.5 + vec2<f32>(0.5);
         if (s.w <= 0.0 || any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { continue; }
         let z = textureLoad(shadow_maps, vec2<i32>(uv * dots), map, 0);
@@ -56,7 +69,7 @@ fn wide_shadow(map: i32, c: vec3<f32>, axis: vec3<f32>, source: f32, p: vec3<f32
         // Whatever stands there counts as far as the way from the surface through it ends on the lamp.
         let there = way * (near / (z * s.w));
         let gone = dot(at - there, at) / dot(at, at);
-        if (dot(there - at, n) < 0.01 * dist * gone + 0.002 || gone < 0.004 || gone > 0.85) { continue; }
+        if (dot(there - at, n) < 0.01 * dist * gone + 0.002 || gone < 0.004 || gone > $near_it) { continue; }
         found += 1u;
         let o = at + (there - at) / gone;
         let e = max(abs(dot(o, side)), abs(dot(o, up))) / (source * source);
@@ -72,7 +85,7 @@ fn wide_shadow(map: i32, c: vec3<f32>, axis: vec3<f32>, source: f32, p: vec3<f32
     for (var i = 0u; i < taps; i++) {
         let q = spread_over(i, f32(taps), turn);
         let way = mix(at, side * q.x + up * q.y, part);
-        let s = m * vec4<f32>(c + way, 1.0);
+${each}        let s = m * vec4<f32>(c + way, 1.0);
         let uv = vec2<f32>(s.x, -s.y) / max(s.w, 0.0001) * 0.5 + vec2<f32>(0.5);
         if (s.w <= 0.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { lit += 1.0; continue; }
         // The surface is a plane: `t` times the way lies on it, and that is how deep it is there.
@@ -83,7 +96,23 @@ fn wide_shadow(map: i32, c: vec3<f32>, axis: vec3<f32>, source: f32, p: vec3<f32
         lit += textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, map, near / (deep * 0.996));
     }
     // One tap that slips through is not light.
-    return mix(narrow, clamp(lit / f32(taps) * 1.1 - 0.05, 0.0, 1.0), smoothstep(0.03, 0.22, hit / f32(looks)));
+    return mix(narrow, clamp(lit / f32(taps) * 1.1 - 0.05, 0.0, 1.0), smoothstep($sure, hit / f32(looks)));
+}
+"
+}
+
+/// Which map of a lamp to all sides looks a way: `face_ahead` counts the ways the same, and `FramePack.pack_lamps` puts the six numbers into two.
+const FACE_WGSL: str = "
+fn face_of(way: vec3<f32>) -> u32 {
+    let a = abs(way);
+    if (a.x >= a.y && a.x >= a.z) { return select(1u, 0u, way.x > 0.0); }
+    if (a.y >= a.z) { return select(3u, 2u, way.y > 0.0); }
+    return select(5u, 4u, way.z > 0.0);
+}
+fn map_of(l: Lamp, way: vec3<f32>) -> i32 {
+    let face = face_of(way);
+    let three = u32(select(l.shape.x, l.shape.z, face >= 3u));
+    return i32((three >> (face % 3u * 6u)) & 63u);
 }
 "
 
