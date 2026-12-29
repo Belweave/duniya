@@ -1,6 +1,6 @@
 #!/bin/sh
 # The real game half joined to the real world, shown end to end on this machine: the room
-# host (pkg/play/src/room.blood) runs the committed tape of sim.testworld with the image of
+# host (pkg/play/program/src/room.blood) runs the committed tape of sim.testworld with the image of
 # game/ as the game half, and every case below is a run of that host. macOS or Linux.
 #
 #   try.sh               every case, the times, then `GREEN: every case held` (exit 0) or

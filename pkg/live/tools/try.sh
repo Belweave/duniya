@@ -1,6 +1,6 @@
 #!/bin/sh
 # The hot swap, shown end to end on this machine: pkg/live builds the game/ image, the stand-in
-# host (pkg/live/src/standin.blood) runs it, and every case below is a run of that host.
+# host (pkg/live/program/src/standin.blood) runs it, and every case below is a run of that host.
 #
 #   try.sh               every case, then the times. Ends `GREEN: every case held` (exit 0)
 #                        or `RED: ...` (exit 1). Times are numbers, not checks.

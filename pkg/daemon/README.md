@@ -22,7 +22,7 @@ project lies. A front finds it through the small file `<project>/.duniya/daemon`
 
 ```json
 {"pid":41233,"socket":"/run/user/1000/duniya-9c1f0e5a77b2d310.sock","machine":"linux-x86_64",
- "version":"0.1.0+blood0.0.25","started":"2026-12-26T21:14:03Z","why":"started for `count` in session `main`, asked by cli (pid 41230)"}
+ "version":"0.1.0+blood0.0.26","started":"2026-12-26T21:14:03Z","why":"started for `count` in session `main`, asked by cli (pid 41230)"}
 ```
 
 One daemon per project is kept by a lock the kernel holds (on `.duniya/.lock.lock`), not by
@@ -104,7 +104,7 @@ always had.
 | `look [--view VIEW] [--cut NAME] [--plain] ..` | in a game's own place what the player sees, lit, small, with full-size cuts; else a picture of what can move. And a report counted from its dots |
 | `swap` | the game's sources as they are now, from the next tick on |
 | `tape-save FILE [--outside]` | the tape as a file |
-| `tape-run FILE [--until TICK] [--every N] [--replace] [--outside]` | a tape replayed in this session |
+| `tape-run FILE [--until TICK] [--every N] [--anew] [--replace] [--outside]` | a tape replayed in this session; with `--anew` only its inputs, on the game as it is in its sources now |
 | `probe [--ticks N]` | how fast this world steps here, once; the ticks are taken back |
 | `measure [--rounds N] [--ticks N]` | the same, repeated, and one line added to `metrics/step.jsonl` |
 
@@ -204,6 +204,11 @@ does not have or that begins in another state. A tape file also holds the tick i
 at with the hash reported there: `tape-run` says `same_as_saved` (true, or null when the
 replay stopped before that tick) and refuses with `hash_differs` when the replay comes to
 that tick in another state.
+
+With `--anew` the inputs are played on the game as its sources are now, not on the images the
+tape names. Neither those images nor the tape's own beginning is asked for, and another end is
+not refused: `same_as_saved` is false. So one tape plays a whole game again after every change;
+[`tools/games.py`](../../tools/games.py) does that before a merge.
 
 ## look
 

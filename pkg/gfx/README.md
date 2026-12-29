@@ -385,7 +385,7 @@ What a glTF material needs beside the above (`src/brought.blood`, `src/copies.bl
 | `Frames.make_room(sizes)` | Room for a level that wants more than the layer was opened with: meshes, pictures, bones. What was put there before is gone, so stock it again, also when nothing had to grow. No pipeline is made | above |
 | `Frames.Bgpu(sizes, how)` | The real layer. Every pipeline is made here and none later. | above |
 | `Frames.present(frame, size)` | Draws a frame to the window of `How.to`, `size` dots large, and waits for the display. `.Skipped` if the window took none. | `gfx.Frames.present(frame, size)? is .Presented` |
-| `Frames.write(canvas)`, `Gpu.write(canvas)` | Words over the next picture of either path, drawn or presented, and over that one only: a filled [`text.Canvas`](../text/README.md), begun at the picture's own size. They go on last, in the last pass, after the upscale. More than `WORDS_AT_MOST` (2048) boxes and letters, or a canvas of another size, are refused. With no canvas nothing is written or drawn. | `canvas.begin(2560, 1664); canvas.prompt(action); gfx.Frames.write(mut canvas)?` |
+| `Frames.write(canvas)`, `Gpu.write(canvas)` | Words over the next picture of either path, drawn or presented, and over that one only: a filled [`text.Canvas`](../text/README.md), begun at the picture's own size. They go on last, in the last pass, after the upscale. More than `WORDS_AT_MOST` (4096) boxes and letters, or a canvas of another size, are refused. With no canvas nothing is written or drawn. | `canvas.begin(2560, 1664); let _ = canvas.words(t, room, style); gfx.Frames.write(mut canvas)?` |
 | `Frames.TestBox(sizes)` | No chip: packs and refuses as the real one does, and draws one flat grey. | `provide { gfx.Frames.TestBox(gfx.Sizes {}) } { .. }` |
 | `FramesBelow` | What the real layer needs under it; provide it in the same `provide`. | above |
 | `Sizes` | Every size there is: `inner` 1280×832, `output` 2560×1664, `tile`, `slices`, `fog`, `shadows` 3, `shadow_dots` 1024, room for meshes and pictures of two sizes (`images` of `image_dots`, `large` of `large_dots`), and the most of each thing in a frame. | `gfx.Sizes { shadows: 2 }` |
@@ -495,12 +495,12 @@ The deferred path's tests draw at two sizes. They pass on an Apple M3 and on llv
 | Grant | Why |
 |---|---|
 | `.Env` | bgpu reads `WGPU_*` environment settings; its packages are granted it and nothing else. |
-| `.Stdio`, `.Fs` | Only for the small program `gfx.look.main`, which prints lines and writes PNG files. The library uses neither. |
+| `.Stdio`, `.Fs` | Only for `src/proof.blood`, the part of the small program `gfx.look.main` that is kept here: it prints lines and writes PNG files. The rest of the library uses neither. |
 | `allow_ffi` on `bgpu`, `bgpu_core`, `bgpu_hal`, `bgpu_metal` | They call the system's graphics API. The last two are named to reach the Metal objects behind a texture and the queue. |
 | `ffi`: `dlopen`, `dlsym`, `@indirect` | MetalFX is opened by its path while the program runs, on macOS only. Nothing foreign is linked. |
 
 Because a package's grants bound all of it, anything that depends on `gfx` must grant it `.Stdio` and `.Fs` too.
-A home for tool programs outside engine packages would take those two away again.
+The program itself has a package of its own since Blood 0.0.26 (`program/`). With `proof.blood` moved there too, those two would go.
 
 ## Not here
 

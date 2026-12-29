@@ -71,7 +71,7 @@ def main(a):
         hold("it loads", do(base / name, "load").get("ok"))
         return base / name
 
-    b = subprocess.run(["blood", "build", "--release", "props.made.main", "-o", base / "made"], cwd=ROOT, capture_output=True, text=True)
+    b = subprocess.run(["blood", "build", "--release", "props.maker.main", "-o", base / "made"], cwd=ROOT, capture_output=True, text=True)
     if not hold("the maker of models builds", b.returncode == 0, b.stdout + b.stderr): return 1
     subprocess.run([base / "made", base / "models", "512"], capture_output=True)
     try:

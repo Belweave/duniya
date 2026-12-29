@@ -22,6 +22,11 @@ pub fn Picture.rgba(p: Picture) -> Vec<u8> {
 }
 
 fn covered(outside: f32) -> f32 { (0.5 - outside).clamp(0.0, 1.0) }
+/// How much a shadow covers so far outside of what throws it.
+fn shaded(outside: f32, soft: f32) -> f32 {
+    let u = (1.0 - outside / soft).clamp(0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
 /// How many dots inside the letter's edge a place of the atlas is, between its four nearest texels.
 fn inside(texels: [u8], x: f32, y: f32, reach: f32) -> f32 {
     let most = (ATLAS - 1).to_f32()
@@ -35,41 +40,157 @@ fn inside(texels: [u8], x: f32, y: f32, reach: f32) -> f32 {
     let low = texels[at + down].to_f32() * (1.0 - fx) + texels[at + down + right].to_f32() * fx
     (up * (1.0 - fy) + low * fy - 128.0) / 127.0 * reach
 }
-/// How much of a dot an item covers; `x` and `y` are from the item's top left corner to the dot's middle.
-fn Item.covers(i: Item, texels: [u8], x: f32, y: f32) -> f32 {
-    if i.kind is .Plate {
-        let bx = (x - i.w * 0.5).abs() - i.w * 0.5 + i.reach
-        let by = (y - i.h * 0.5).abs() - i.h * 0.5 + i.reach
-        let (cx, cy) = (std.f32.max(bx, 0.0), std.f32.max(by, 0.0))
-        return covered((cx * cx + cy * cy).sqrt() + std.f32.min(std.f32.max(bx, by), 0.0) - i.reach)
-    }
-    let (tx, ty) = (i.uw / i.w, i.vh / i.h)
-    let (u, v) = (i.u + x * tx, i.v + y * ty)
-    if tx <= 1.4 { return covered(-inside(texels, u, v, i.reach)) }
-    let k: f32 = 0.0
-    for (ex, ey) in [(-0.25f32, -0.25f32), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] { k += covered(-inside(texels, u + ex * tx, v + ey * ty, i.reach) * 1.6) * 0.25 }
-    k
+/// A number from 0 to 1 for a corner of a grid, always the same one.
+fn strewn(x: i32, y: i32, seed: u32) -> f32 {
+    let h = (x.to_u32()).wrapping_mul(0x8da6b343) ^ (y.to_u32()).wrapping_mul(0xd8163841) ^ seed.wrapping_mul(0xcb1ab31f)
+    h = (h ^ h >> 13).wrapping_mul(0x5bd1e995)
+    h = h ^ h >> 15
+    (h & 0xffff).to_f32() / 65535.0
 }
-/// Draws items over the picture, in their order.
-pub fn Picture.draw(mut p: Picture, items: [Item], atlas: Atlas) {
+/// The same between the corners, smoothly.
+fn strewn_at(x: f32, y: f32, seed: u32) -> f32 {
+    let (x0, y0) = (x.floor(), y.floor())
+    let (fx, fy) = (x - x0, y - y0)
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy))
+    let (ix, iy) = (x0.to_i32(), y0.to_i32())
+    let up = std.f32.lerp(strewn(ix, iy, seed), strewn(ix + 1, iy, seed), sx)
+    let low = std.f32.lerp(strewn(ix, iy + 1, seed), strewn(ix + 1, iy + 1, seed), sx)
+    std.f32.lerp(up, low, sy)
+}
+/// How far outside a triangle a place is.
+fn off_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    let turn: f32 = if (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) < 0.0 { -1.0 } else { 1.0 }
+    let (near, within) = (1.0e12f32, 1.0e12f32)
+    for (s, e) in [(a, b), (b, c), (c, a)] {
+        let (ex, ey, px, py) = (e.0 - s.0, e.1 - s.1, p.0 - s.0, p.1 - s.1)
+        let t = ((px * ex + py * ey) / std.f32.max(ex * ex + ey * ey, 1.0e-6)).clamp(0.0, 1.0)
+        let (dx, dy) = (px - ex * t, py - ey * t)
+        near = std.f32.min(near, dx * dx + dy * dy)
+        within = std.f32.min(within, turn * (ex * py - ey * px))
+    }
+    if within > 0.0 { -near.sqrt() } else { near.sqrt() }
+}
+/// How far outside a plate a place is, from its middle.
+fn Item.off_plate(i: Item, x: f32, y: f32) -> f32 {
+    let (hx, hy) = (i.w * 0.5, i.h * 0.5)
+    let (bx, by) = (x.abs() - hx + i.reach, y.abs() - hy + i.reach)
+    let (cx, cy) = (std.f32.max(bx, 0.0), std.f32.max(by, 0.0))
+    let d = (cx * cx + cy * cy).sqrt() + std.f32.min(std.f32.max(bx, by), 0.0) - i.reach
+    if i.uw > 0.0 {
+        // The tail leaves the side that its tip is furthest from, as near to the tip as the corners allow.
+        let up = i.v.abs() - hy >= i.u.abs() - hx
+        let room = std.f32.max((if up { hx } else { hy }) - i.reach - i.uw, 0.0)
+        let foot = (if up { i.u } else { i.v }).clamp(-room, room)
+        let deep = std.f32.min(i.uw, std.f32.min(hx, hy))
+        let side = if up { hy - deep } else { hx - deep }
+        let tri = if up {
+            let s = if i.v < 0.0 { -side } else { side }
+            off_triangle((x, y), (foot - i.uw, s), (foot + i.uw, s), (i.u, i.v))
+        } else {
+            let s = if i.u < 0.0 { -side } else { side }
+            off_triangle((x, y), (s, foot - i.uw), (s, foot + i.uw), (i.u, i.v))
+        }
+        d = std.f32.min(d, tri)
+    }
+    if i.rough > 0.0 {
+        let cell = std.f32.max(i.rough * 2.2, 2.0)
+        let n = strewn_at(x / cell, y / cell, i.which & 0xffff) * 0.7 + strewn_at(x / cell * 2.7, y / cell * 2.7, (i.which & 0xffff) + 1) * 0.3
+        let much = if i.which & ENDS != 0 { (1.0 - (hx - x.abs()) / (i.rough * 3.0)).clamp(0.0, 1.0) } else { 1.0 }
+        d += (n * 2.0 - 1.0) * i.rough * much
+    }
+    d
+}
+/// How far outside a ring, or a part of one, a place is.
+fn Item.off_ring(i: Item, x: f32, y: f32) -> f32 {
+    let r = i.w * 0.5
+    let d = ((x * x + y * y).sqrt() - r + i.reach * 0.5).abs() - i.reach * 0.5
+    // A disc has no hole that a dot could fall into.
+    if i.reach >= r - 0.01 { d = (x * x + y * y).sqrt() - r }
+    if i.uw > 0.5 { d } else { std.f32.max(d, y.abs() * i.v - x * i.u) }
+}
+/// Where in a picture, in texels from its rim, a place `t` of `size` dots is, with a border that keeps its shape.
+fn along(t: f32, size: f32, texels: f32, border: f32, wide: f32) -> f32 {
+    let w = std.f32.min(wide, size * 0.5)
+    if border <= 0.0 || w <= 0.0 { return t / size * texels }
+    if t < w { return t / wide * border }
+    if t > size - w { return texels - (size - t) / wide * border }
+    border + (t - w) / std.f32.max(size - w * 2.0, 0.001) * (texels - border * 2.0)
+}
+
+/// What an item is at a dot: light, already as weak as it covers, and how much it covers. `x` and `y` are from the item's middle to the dot's, on the picture.
+fn Item.shows(i: Item, atlas: Atlas, sheet: Sheet, light: [f32], fill: [f32; 4], line: [f32; 4], dx: f32, dy: f32) -> [f32; 4] {
+    let (x, y) = (dx * i.cos + dy * i.sin, dy * i.cos - dx * i.sin)
+    x += i.slant * y
+    match i.kind {
+        .Plate | .Ring => {
+            let d = if i.kind is .Plate { i.off_plate(x, y) } else { i.off_ring(x, y) }
+            if i.soft > 0.0 { return times(fill, shaded(d, i.soft)) }
+            let k = covered(d)
+            if i.edge <= 0.0 { return times(fill, k) }
+            let within = std.f32.min(covered(d + i.edge), k)
+            let (a, b) = (times(fill, within), times(line, k - within))
+            [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+        },
+        .Letter => {
+            if x.abs() > i.w * 0.5 || y.abs() > i.h * 0.5 { return [0.0, 0.0, 0.0, 0.0] }
+            let (tx, ty) = (i.uw / i.w, i.vh / i.h)
+            let (u, v) = (i.u + (x + i.w * 0.5) * tx, i.v + (y + i.h * 0.5) * ty)
+            let texels: view [u8] = atlas.texels.view_of()
+            if i.soft > 0.0 { return times(fill, shaded(-inside(texels, u, v, i.reach) - i.edge, i.soft)) }
+            if tx <= 1.4 { return times(fill, covered(-inside(texels, u, v, i.reach) - i.edge)) }
+            let k: f32 = 0.0
+            for (ex, ey) in [(-0.25f32, -0.25f32), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] { k += covered((-inside(texels, u + ex * tx, v + ey * ty, i.reach) - i.edge) * 1.6) * 0.25 }
+            times(fill, k)
+        },
+        .Picture => {
+            let (hx, hy) = (i.w * 0.5, i.h * 0.5)
+            let r = std.f32.min(i.edge, std.f32.min(hx, hy))
+            let (bx, by) = (x.abs() - hx + r, y.abs() - hy + r)
+            let (cx, cy) = (std.f32.max(bx, 0.0), std.f32.max(by, 0.0))
+            let k = covered((cx * cx + cy * cy).sqrt() + std.f32.min(std.f32.max(bx, by), 0.0) - r)
+            if k <= 0.0 { return [0.0, 0.0, 0.0, 0.0] }
+            let u = (along(x + hx, i.w, i.uw, i.rough, i.reach) - 0.5).clamp(0.0, i.uw - 1.0)
+            let v = (along(y + hy, i.h, i.vh, i.rough, i.reach) - 0.5).clamp(0.0, i.vh - 1.0)
+            let (x0, y0) = (u.floor(), v.floor())
+            let (fx, fy) = (u - x0, v - y0)
+            let sum = [0.0f32, 0.0, 0.0, 0.0]
+            for (ox, oy, w) in [(0.0f32, 0.0f32, (1.0 - fx) * (1.0 - fy)), (1.0, 0.0, fx * (1.0 - fy)), (0.0, 1.0, (1.0 - fx) * fy), (1.0, 1.0, fx * fy)] {
+                let (px, py) = (std.f32.min(x0 + ox, i.uw - 1.0) + i.u, std.f32.min(y0 + oy, i.vh - 1.0) + i.v)
+                let at = (py.to_u64() * SHEET.to_u64() + px.to_u64()) * 4
+                let a = sheet.texels[at + 3].to_f32() / 255.0 * w
+                for n in 0..3u64 { sum[n] = sum[n] + light[sheet.texels[at + n].to_u64()] * a }
+                sum[3] = sum[3] + a
+            }
+            // `fill` is as weak as it covers already.
+            [sum[0] * fill[0] * k, sum[1] * fill[1] * k, sum[2] * fill[2] * k, sum[3] * fill[3] * k]
+        },
+    }
+}
+fn times(c: [f32; 4], k: f32) -> [f32; 4] { [c[0] * k, c[1] * k, c[2] * k, c[3] * k] }
+fn lit(packed: u32) -> [f32; 4] {
+    let c = unpack(packed)
+    [light_of(c.r) * c.a, light_of(c.g) * c.a, light_of(c.b) * c.a, c.a]
+}
+/// Draws what is on a canvas over the picture, in its order.
+pub fn Picture.draw(mut p: Picture, c: Canvas) {
     let light: Vec<f32> = Vec.with_capacity(256)
     for n in 0..256u32 { light.push(light_of(n.to_f32() / 255.0)) }
-    let texels: view [u8] = atlas.texels.view_of()
-    for i in items {
-        let c = unpack(i.fill)
-        let fill = [light_of(c.r), light_of(c.g), light_of(c.b)]
+    for i in c.items {
+        let (fill, line) = (lit(i.fill), lit(i.line))
+        let (rx, ry) = i.reaches()
+        let (hx, hy) = (i.cos.abs() * rx + i.sin.abs() * ry, i.sin.abs() * rx + i.cos.abs() * ry)
         // The dots whose middle lies in the box.
-        let x0 = (i.x - 0.5).ceil().clamp(0.0, p.w.to_f32()).to_u64()
-        let x1 = (i.x + i.w - 0.5).ceil().clamp(0.0, p.w.to_f32()).to_u64()
-        let y0 = (i.y - 0.5).ceil().clamp(0.0, p.h.to_f32()).to_u64()
-        let y1 = (i.y + i.h - 0.5).ceil().clamp(0.0, p.h.to_f32()).to_u64()
+        let x0 = (i.x - hx - 0.5).ceil().clamp(0.0, p.w.to_f32()).to_u64()
+        let x1 = (i.x + hx - 0.5).ceil().clamp(0.0, p.w.to_f32()).to_u64()
+        let y0 = (i.y - hy - 0.5).ceil().clamp(0.0, p.h.to_f32()).to_u64()
+        let y1 = (i.y + hy - 0.5).ceil().clamp(0.0, p.h.to_f32()).to_u64()
         for y in y0..y1 { for x in x0..x1 {
-            let a = i.covers(texels, x.to_f32() + 0.5 - i.x, y.to_f32() + 0.5 - i.y) * c.a
-            if a <= 0.0 { continue }
+            let s = i.shows(c.atlas, c.sheet, light, fill, line, x.to_f32() + 0.5 - i.x, y.to_f32() + 0.5 - i.y)
+            if s[3] <= 0.0 { continue }
             let at = (y * p.w.to_u64() + x) * 3
             for k in 0..3u64 {
                 let under = light[p.rgb[at + k].to_u64()]
-                p.rgb[at + k] = (shown_of(under * (1.0 - a) + fill[k] * a) * 255.0 + 0.5).to_u8()
+                p.rgb[at + k] = (shown_of(under * (1.0 - s[3]) + s[k]) * 255.0 + 0.5).to_u8()
             }
         } }
     }

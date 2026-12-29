@@ -78,6 +78,8 @@ def main(a):
         r = subprocess.run([PROGRAM, "new", "yard", "--json"], cwd=base, env=env, capture_output=True, text=True)
         if not hold("new `yard`", r.returncode == 0, r.stdout + r.stderr): return 1
         shutil.copytree(ROOT / "pkg/looks/tools/yard", at / "game/src", dirs_exist_ok=True)
+        # Its state is another than the starter's, and it puts nothing on the screen: only the look is looked at.
+        (at / "game/src/words.blood").unlink()
         plate(at / "pictures")
         do("load"); do("step 60")
         if red: return 1

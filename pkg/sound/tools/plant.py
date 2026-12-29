@@ -118,8 +118,8 @@ DEVICE = [
     ("the taker reckons its place from the filler's counter, which moves meanwhile", "sound_ring.blood", "    let at = r.count(TAKEN, RELAXED)\n", "    let at = r.count(WRITTEN, ACQUIRE) - r.waiting()\n", THREADS, "wrong.load(.Relaxed) == 0"),
     ("the feeder hands over a part twice", "sound.blood", "            Speakers.play(part)\n", "            Speakers.play(part)\n            if given == 0 { Speakers.play(part) }\n", KEPT, "Speakers.state().played == 5120"),
     ("the feeder asks for memory", "sound.blood", "            let part: [f32; 256] = [0.0; 256]\n", "            let part: Vec<f32> = Vec.filled(256, 0.0f32)\n", KEPT, BUDGET),
-    ("the scene's wall never slides shut: it is open from the first step", "sound_scene.blood", ".clamp(0.0, 4.0) }", ".clamp(3.9, 4.0) }", SCENE, "open - shut > 8.0"),
-    ("the receipt keeps quiet about nobody having listened", "sound_tool.blood", "nobody listened: the faults", "the faults", SAYS, "said.contains(\"nobody listened\")"),
+    ("the scene's wall never slides shut: it is open from the first step", "../sound_tool/src/sound_scene.blood", ".clamp(0.0, 4.0) }", ".clamp(3.9, 4.0) }", SCENE, "open - shut > 8.0"),
+    ("the receipt keeps quiet about nobody having listened", "../sound_tool/src/sound_tool.blood", "nobody listened: the faults", "the faults", SAYS, "said.contains(\"nobody listened\")"),
     ("the device wants its full measure however much waits", "sound_mac.blood", "o.ahead - std.num.min(o.ring.waiting(), o.ahead)", "o.ahead", WANTS, "o.wants() == 300"),
 ]
 

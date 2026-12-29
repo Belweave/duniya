@@ -213,6 +213,7 @@ priv fn refused_place(why: str) -> cmd.Refusal { not(.GameRefused, "the game's p
 priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<sound.Clip>) -> (sim.World, world.Names, Vec<phys.Body>, stage.Run) fails { cmd.Refusal } {
     let room = try { stage.placed(said.level, said.light, said.models, said.seen)? } catch { stage.NoPlace { why } => fail refused_place(why) }
     room.own = own.clone()
+    room.screen = said.screen.clone()
     let names = names_of(said.level, room)?
     let named = room.named.clone()
     let began: Option<stage.Run> = try stage.Run.start(move room)
@@ -220,6 +221,7 @@ priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<sound.Clip>) -> (sim
     let run = got
     run.figure = .Some(try { stage.figure_for(run.room.world, clips)? } catch { stage.NoPlace { why } => fail refused_place(why) })
     run.keeps = true
+    run.frame = frame_of(OnScreen {})
     let world = no_world()?
     std.mem.swap(mut world, mut run.room.world)
     (move world, move names, move named, move run)
@@ -229,6 +231,12 @@ priv fn stood_up(said: stage.Said, clips: Vec<u8>, own: Vec<sound.Clip>) -> (sim
 
 /// The size the deferred frame is drawn at. A look gives it back smaller, and cuts out of it as it is.
 pub const LIT: gfx.Size = gfx.Size { width: 1920, height: 1200 }
+/// What sort of screen a place is looked at on: how large, with a pad in the hand, and with the game standing at such an entry of its menu.
+@derive(Copy, Eq) pub struct OnScreen { pub size: gfx.Size = LIT, pub pad: bool = false, pub menu: Option<u32> = .None }
+priv fn OnScreen.device(x: daemon.OnScreen) -> stage.Device { if x.pad { .Pad } else { .Keys } }
+priv fn frame_of(x: daemon.OnScreen) -> kit.Frame { stage.frame_for(x.size, x.device(), if x.menu is .Some(n) { text.Pause { on: true, at: n.to_u64() } } else { text.Pause {} }) }
+/// Has the game say its screen for a picture of another size than the one before.
+priv fn screen_as(mut s: daemon.Scene, x: daemon.OnScreen) needs { daemon.Stage } { if !s.shown.is_empty() && !s.sessions.is_empty() { Stage.screen(s.sessions[0], mut s.world, mut s.shown[0], frame_of(x)) } }
 /// How many frames lead up to the one that is kept: its shadows have come then, and the light and the fog have settled.
 priv const LEAD: u64 = 28
 
@@ -240,8 +248,11 @@ pub struct LitSight {
     pub frames: Vec<gfx.Frame>
     /// The same view for the small renderer: it says which dot is what, and is the picture itself where no deferred frame can be had.
     pub small: gfx.Scene
-    pub say: kit.Say
-    pub keys: Vec<kit.Bind> = []
+    /// What stands on the screen, and the faces and pictures it is made of.
+    pub laid: stage.Laid
+    pub screen: stage.Dressing
+    pub size: gfx.Size
+    pub device: stage.Device
     /// The things as a report counts them, from the same camera.
     pub ask: sense.Ask
     pub player: u32
@@ -256,10 +267,12 @@ pub struct LitSight {
 pub fn Scene.is_place(s: daemon.Scene) -> bool { !s.place.is_empty() }
 
 /// The place as a picture is drawn from it. `view` is empty for what the player sees. `on_chip` is the mark of what the chip holds, 0 for nothing.
-pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on_chip: u64) -> daemon.LitSight fails { cmd.Refusal } {
+pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.OnScreen, on_chip: u64) -> daemon.LitSight needs { daemon.Stage } fails { cmd.Refusal } {
     let sight = s.sight(session)?
     let ask = sense.Ask.of(move sight.things)
-    ask.size = gfx.Size { width: LIT.width / 2, height: LIT.height / 2 }
+    let size = on.size
+    ask.size = gfx.Size { width: size.width / 2, height: size.height / 2 }
+    screen_as(mut s, on)
     let look = look_now(s)
     let asked: Option<gfx.Camera> = if view.is_empty() { .None } else {
         let v = sense.View.from_text(view) ?? .Fit
@@ -277,7 +290,7 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on_chip: u6
     // An edit that no tick has taken yet is on the picture as well.
     if !s.waiting.is_empty() { let _ = beside<()>(mut s) { mut r => r.settle() } }
     let lamp_places: Vec<gfx.V3> = []
-    let drawn = beside<(Vec<gfx.Frame>, gfx.Scene, gfx.Camera, kit.Say)>(mut s) { mut r =>
+    let drawn = beside<(Vec<gfx.Frame>, gfx.Scene, gfx.Camera, stage.Laid)>(mut s) { mut r =>
         for i in 0..r.room.light.lamps.len() { lamp_places.push(r.lamp_place(i, 1.0)) }
         // The player's own camera, as if it had stood there for long: the same tick gives the same picture whatever was looked at before.
         r.cam = camera.Follow {}
@@ -301,12 +314,13 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on_chip: u6
         let small = r.shown(seen, 1.0, false)
         let eye = frames[0].camera
         small.camera = eye
-        (move frames, move small, eye, r.say.clone())
+        (move frames, move small, eye, if asked is .None { r.laid(seen, 1.0) } else { stage.Laid {} })
     }
     let put: Option<stage.Stage> = if on_chip == mark { .None } else { .Some(lit.clone()) }
     s.lit.push(move lit)
+    screen_as(mut s, OnScreen {})
     let .Some(all) = move drawn else { fail stopped("the place has nothing that follows it") }
-    let (frames, small, eye, say) = move all
+    let (frames, small, eye, laid) = move all
     ask.view = .Exact(eye)
     let rows = s.names.rows()
     let me: u32 = 0
@@ -316,5 +330,5 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on_chip: u6
     for t in s.shown[0].room.shelf.things { bodies.push(t.body) }
     let props = ["" for _ in 0..bodies.len()]
     for r in rows { if r.thing is .Body { body } { for i in 0..props.len() { if bodies[i] == body { props[i] = r.name.clone() } } } }
-    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, say: move say, keys: s.shown[0].keys.clone(), ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, words: view.is_empty() }
+    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, laid: move laid, screen: s.shown[0].room.screen.clone(), size, device: on.device(), ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, words: view.is_empty() }
 }

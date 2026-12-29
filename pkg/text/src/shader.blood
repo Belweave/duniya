@@ -3,31 +3,50 @@
 namespace text
 
 /// Group 0: binding 0 the items (storage, read), 1 the picture's width and height in dots (uniform, 16 bytes: two floats and two
-/// zeros), 2 the atlas (`R8Unorm`). Six corners an item, one instance an item.
+/// zeros), 2 the atlas (`R8Unorm`), 3 the sheet of pictures (`Rgba8UnormSrgb`; one dot when there are none). Six corners an item, one instance an item.
 /// It mixes the texels itself: a chip's sampler may round as it likes, and with Linux's software driver a letter's faint edge was up to 44 of 255 off.
 /// Blend: one, one minus source alpha.
 pub const WORDS_WGSL: str = "
-struct Item { place: vec4<f32>, texels: vec4<f32>, reach: f32, fill: u32, kind: u32, none: u32 };
+struct Item { place: vec4<f32>, texels: vec4<f32>, turn: vec4<f32>, reach: f32, edge: f32, rough: f32, none: f32, fill: u32, line: u32, kind: u32, which: u32 };
 @group(0) @binding(0) var<storage, read> items: array<Item>;
 @group(0) @binding(1) var<uniform> picture: vec4<f32>;
 @group(0) @binding(2) var atlas: texture_2d<f32>;
+@group(0) @binding(3) var sheet: texture_2d<f32>;
 
-struct Corner { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) which: u32, @location(1) @interpolate(flat) fill: vec4<f32> };
+struct Corner { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) which: u32, @location(1) @interpolate(flat) fill: vec4<f32>, @location(2) @interpolate(flat) line: vec4<f32> };
 
 fn light_of(x: vec3<f32>) -> vec3<f32> {
     return select(pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), x / 12.92, x <= vec3<f32>(0.04045));
+}
+fn lit(packed: u32) -> vec4<f32> {
+    let c = unpack4x8unorm(packed);
+    return vec4<f32>(light_of(c.rgb) * c.a, c.a);
 }
 
 @vertex
 fn vs_words(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Corner {
     let it = items[i];
-    let corner = vec2<f32>(f32((0x32u >> v) & 1u), f32((0x2cu >> v) & 1u));
-    let p = it.place.xy + corner * it.place.zw;
-    let c = unpack4x8unorm(it.fill);
-    return Corner(vec4<f32>(p.x / picture.x * 2.0 - 1.0, 1.0 - p.y / picture.y * 2.0, 0.0, 1.0), i, vec4<f32>(light_of(c.rgb) * c.a, c.a));
+    let corner = vec2<f32>(f32((0x32u >> v) & 1u), f32((0x2cu >> v) & 1u)) * 2.0 - 1.0;
+    var half = it.place.zw * 0.5;
+    if (it.kind != 1u) {
+        if (it.kind == 0u && it.texels.z > 0.0) {
+            // The tip of its tail, and the tail's foot where that is wider than the side it leaves.
+            let up = abs(it.texels.y) - half.y >= abs(it.texels.x) - half.x;
+            half = max(half, max(abs(it.texels.xy), select(vec2<f32>(0.0, it.texels.z), vec2<f32>(it.texels.z, 0.0), up)));
+        }
+        half += it.turn.w + 1.0 + select(0.0, it.rough, it.kind == 0u);
+    }
+    half.x += abs(it.turn.z) * half.y;
+    let q = corner * half;
+    let p = it.place.xy + vec2<f32>(q.x * it.turn.x - q.y * it.turn.y, q.x * it.turn.y + q.y * it.turn.x);
+    return Corner(vec4<f32>(p.x / picture.x * 2.0 - 1.0, 1.0 - p.y / picture.y * 2.0, 0.0, 1.0), i, lit(it.fill), lit(it.line));
 }
 
 fn cover(outside: f32) -> f32 { return clamp(0.5 - outside, 0.0, 1.0); }
+fn shaded(outside: f32, soft: f32) -> f32 {
+    let u = clamp(1.0 - outside / soft, 0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
 fn texel(p: vec2<i32>) -> f32 { return textureLoad(atlas, p, 0).r * 255.0; }
 fn inside(at: vec2<f32>, reach: f32) -> f32 {
     let last = vec2<i32>(textureDimensions(atlas)) - 1;
@@ -39,28 +58,117 @@ fn inside(at: vec2<f32>, reach: f32) -> f32 {
     let low = mix(texel(vec2<i32>(p.x, q.y)), texel(q), f.x);
     return (mix(up, low, f.y) - 128.0) / 127.0 * reach;
 }
+fn strewn(p: vec2<i32>, seed: u32) -> f32 {
+    var h = (bitcast<u32>(p.x) * 0x8da6b343u) ^ (bitcast<u32>(p.y) * 0xd8163841u) ^ (seed * 0xcb1ab31fu);
+    h = (h ^ (h >> 13u)) * 0x5bd1e995u;
+    h = h ^ (h >> 15u);
+    return f32(h & 0xffffu) / 65535.0;
+}
+fn strewn_at(p: vec2<f32>, seed: u32) -> f32 {
+    let f = p - floor(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let i = vec2<i32>(floor(p));
+    return mix(mix(strewn(i, seed), strewn(i + vec2<i32>(1, 0), seed), s.x), mix(strewn(i + vec2<i32>(0, 1), seed), strewn(i + vec2<i32>(1, 1), seed), s.x), s.y);
+}
+fn off_side(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, turn: f32) -> vec2<f32> {
+    let e = b - a;
+    let q = p - a;
+    let d = q - e * clamp(dot(q, e) / max(dot(e, e), 1e-6), 0.0, 1.0);
+    return vec2<f32>(dot(d, d), turn * (e.x * q.y - e.y * q.x));
+}
+fn off_triangle(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {
+    let turn = select(1.0, -1.0, (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) < 0.0);
+    let d = min(off_side(p, a, b, turn), min(off_side(p, b, c, turn), off_side(p, c, a, turn)));
+    return select(sqrt(d.x), -sqrt(d.x), d.y > 0.0);
+}
+fn off_box(q: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    let b = abs(q) - half + r;
+    return length(max(b, vec2<f32>(0.0))) + min(max(b.x, b.y), 0.0) - r;
+}
+fn off_plate(it: Item, q: vec2<f32>) -> f32 {
+    let half = it.place.zw * 0.5;
+    var d = off_box(q, half, it.reach);
+    let tail = it.texels.z;
+    if (tail > 0.0) {
+        let tip = it.texels.xy;
+        let up = abs(tip.y) - half.y >= abs(tip.x) - half.x;
+        let room = max(select(half.y, half.x, up) - it.reach - tail, 0.0);
+        let foot = clamp(select(tip.y, tip.x, up), -room, room);
+        let deep = min(tail, min(half.x, half.y));
+        if (up) {
+            let s = select(half.y - deep, deep - half.y, tip.y < 0.0);
+            d = min(d, off_triangle(q, vec2<f32>(foot - tail, s), vec2<f32>(foot + tail, s), tip));
+        } else {
+            let s = select(half.x - deep, deep - half.x, tip.x < 0.0);
+            d = min(d, off_triangle(q, vec2<f32>(s, foot - tail), vec2<f32>(s, foot + tail), tip));
+        }
+    }
+    if (it.rough > 0.0) {
+        let cell = max(it.rough * 2.2, 2.0);
+        let seed = it.which & 0xffffu;
+        let n = strewn_at(q / cell, seed) * 0.7 + strewn_at(q / cell * 2.7, seed + 1u) * 0.3;
+        let much = select(1.0, clamp(1.0 - (half.x - abs(q.x)) / (it.rough * 3.0), 0.0, 1.0), (it.which & 0x10000u) != 0u);
+        d += (n * 2.0 - 1.0) * it.rough * much;
+    }
+    return d;
+}
+fn off_ring(it: Item, q: vec2<f32>) -> f32 {
+    let r = it.place.z * 0.5;
+    var d = abs(length(q) - r + it.reach * 0.5) - it.reach * 0.5;
+    if (it.reach >= r - 0.01) { d = length(q) - r; }
+    return select(max(d, abs(q.y) * it.texels.y - q.x * it.texels.x), d, it.texels.z > 0.5);
+}
+fn along(t: f32, size: f32, texels: f32, border: f32, wide: f32) -> f32 {
+    let w = min(wide, size * 0.5);
+    if (border <= 0.0 || w <= 0.0) { return t / size * texels; }
+    if (t < w) { return t / wide * border; }
+    if (t > size - w) { return texels - (size - t) / wide * border; }
+    return border + (t - w) / max(size - w * 2.0, 0.001) * (texels - border * 2.0);
+}
+fn print(it: Item, at: vec2<f32>) -> vec4<f32> {
+    let c = textureLoad(sheet, vec2<i32>(min(at, it.texels.zw - 1.0) + it.texels.xy), 0);
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
 
 @fragment
 fn fs_words(in: Corner) -> @location(0) vec4<f32> {
     let it = items[in.which];
-    let q = in.clip.xy - it.place.xy;
-    var k = 0.0;
-    if (it.kind == 0u) {
-        let b = abs(q - it.place.zw * 0.5) - it.place.zw * 0.5 + it.reach;
-        k = cover(length(max(b, vec2<f32>(0.0))) + min(max(b.x, b.y), 0.0) - it.reach);
-    } else {
+    let d = in.clip.xy - it.place.xy;
+    var q = vec2<f32>(d.x * it.turn.x + d.y * it.turn.y, d.y * it.turn.x - d.x * it.turn.y);
+    q.x += it.turn.z * q.y;
+    let soft = it.turn.w;
+    let half = it.place.zw * 0.5;
+    if (it.kind == 1u) {
+        if (abs(q.x) > half.x || abs(q.y) > half.y) { return vec4<f32>(0.0); }
         let to = it.texels.zw / it.place.zw;
-        let at = it.texels.xy + q * to;
-        if (to.x > 1.4) {
-            // Small words: four looks within the dot keep thin strokes even.
-            let e = to * 0.25;
-            for (var i = 0u; i < 4u; i++) {
-                k += cover(-inside(at + (vec2<f32>(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0) * e, it.reach) * 1.6) * 0.25;
-            }
-        } else {
-            k = cover(-inside(at, it.reach));
+        let at = it.texels.xy + (q + half) * to;
+        if (soft > 0.0) { return in.fill * shaded(-inside(at, it.reach) - it.edge, soft); }
+        if (to.x <= 1.4) { return in.fill * cover(-inside(at, it.reach) - it.edge); }
+        // Small words: four looks within the dot keep thin strokes even.
+        var k = 0.0;
+        let e = to * 0.25;
+        for (var i = 0u; i < 4u; i++) {
+            k += cover((-inside(at + (vec2<f32>(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0) * e, it.reach) - it.edge) * 1.6) * 0.25;
         }
+        return in.fill * k;
     }
-    return in.fill * k;
+    if (it.kind == 3u) {
+        let k = cover(off_box(q, half, min(it.edge, min(half.x, half.y))));
+        if (k <= 0.0) { return vec4<f32>(0.0); }
+        let t = q + half;
+        let b = clamp(vec2<f32>(along(t.x, it.place.z, it.texels.z, it.rough, it.reach), along(t.y, it.place.w, it.texels.w, it.rough, it.reach)) - 0.5, vec2<f32>(0.0), it.texels.zw - 1.0);
+        let p = floor(b);
+        let f = b - p;
+        let up = mix(print(it, p), print(it, p + vec2<f32>(1.0, 0.0)), f.x);
+        let low = mix(print(it, p + vec2<f32>(0.0, 1.0)), print(it, p + vec2<f32>(1.0, 1.0)), f.x);
+        return mix(up, low, f.y) * in.fill * k;
+    }
+    var o = 0.0;
+    if (it.kind == 0u) { o = off_plate(it, q); } else { o = off_ring(it, q); }
+    if (soft > 0.0) { return in.fill * shaded(o, soft); }
+    let k = cover(o);
+    if (it.edge <= 0.0) { return in.fill * k; }
+    let within = min(cover(o + it.edge), k);
+    return in.fill * within + in.line * (k - within);
 }
 "

@@ -2,7 +2,7 @@
 /// On a machine with no adapter these tests fail and name what is missing; none is skipped.
 namespace text
 
-/// The most items of a frame: a subtitle of three long lines and a menu come to about 250.
+/// The most items of a frame here.
 const MOST_ITEMS: u64 = 2048
 
 /// What is made once: the pipeline for a target's format, and the buffers and the atlas that a frame is copied into.
@@ -15,12 +15,13 @@ struct Brush {
     atlas: bgpu.Texture
 }
 /// `format` is the target's, and sRGB.
-fn Brush.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Brush needs { bgpu.Gpu, std.Log } {
+fn Brush.new(d: bgpu.Device, format: bgpu_types.TextureFormat, sheet: Sheet) -> Brush needs { bgpu.Gpu, std.Log } {
     let both = bgpu_types.ShaderStages.VERTEX | bgpu_types.ShaderStages.FRAGMENT
     let layout = d.create_bind_group_layout(label: "words", entries: [
         .{ binding: 0, visibility: both, ty: .Buffer { ty: .Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: .None } },
         .{ binding: 1, visibility: both, ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .None } },
         .{ binding: 2, visibility: both, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } },
+        .{ binding: 3, visibility: both, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } },
     ])
     let module = d.create_shader_module(label: "words", source: .Wgsl(WORDS_WGSL))
     let over = bgpu_types.BlendComponent { src_factor: .One, dst_factor: .OneMinusSrcAlpha, operation: .Add }
@@ -32,9 +33,12 @@ fn Brush.new(d: bgpu.Device, format: bgpu_types.TextureFormat) -> Brush needs { 
     let items = d.create_buffer(label: "words", size: MOST_ITEMS * ITEM_BYTES, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
     let picture = d.create_buffer(label: "words' picture", size: 16, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
     let atlas = d.create_texture(label: "letters", size: .{ width: ATLAS, height: ATLAS, depth_or_array_layers: 1 }, format: .R8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    let all = bgpu_types.Extent3d { width: if sheet.high > 0 { SHEET } else { 1 }, height: std.num.max(sheet.high, 1), depth_or_array_layers: 1 }
+    let pictures = d.create_texture(label: "pictures", size: all, format: .Rgba8UnormSrgb, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    if sheet.high > 0 { d.write_texture(.{ texture: pictures }, sheet.texels, .{ bytes_per_row: .Some(SHEET * 4), rows_per_image: .Some(sheet.high) }, all) }
     let group = d.create_bind_group(label: "words", layout: layout, entries: [
         .{ binding: 0, resource: items.as_entire_binding() }, .{ binding: 1, resource: picture.as_entire_binding() },
-        .{ binding: 2, resource: .TextureView(d.create_view(atlas)) },
+        .{ binding: 2, resource: .TextureView(d.create_view(atlas)) }, .{ binding: 3, resource: .TextureView(d.create_view(pictures)) },
     ])
     Brush { pipeline, group, items, picture, atlas }
 }
@@ -72,7 +76,7 @@ fn on_chip(mut c: Canvas, under: Picture) -> Picture needs { bgpu.Gpu, std.Log }
     let size = bgpu_types.Extent3d { width: under.w, height: under.h, depth_or_array_layers: 1 }
     let shown = d.create_texture(label: "shown", size: size, format: .Rgba8UnormSrgb, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC | bgpu_types.TextureUsages.COPY_DST)
     d.write_texture(.{ texture: shown }, under.rgba(), .{ bytes_per_row: .Some(under.w * 4), rows_per_image: .Some(under.h) }, size)
-    let brush = Brush.new(d, .Rgba8UnormSrgb)
+    let brush = Brush.new(d, .Rgba8UnormSrgb, c.sheet)
     let bytes: Vec<u8> = []
     let n = brush.fill(d, mut c, mut bytes)
     let e = d.create_command_encoder()
@@ -112,22 +116,26 @@ fn apart(a: Picture, b: Picture) -> (u64, u64) {
     }
     (most, many)
 }
-/// The bound: no byte of the chip's picture is further than this from the software's, and no more than one in a hundred thousand
-/// is further than 1. Seen with Metal on an Apple M3 and with Vulkan's software driver on Linux: 2, and 2 bytes of a picture.
+/// The bound: no byte of the chip's picture is further than this from the software's, and no more than one in ten thousand
+/// is further than 1. Seen with Metal on an Apple M3 and with Vulkan's software driver on Linux: 2, and 2 bytes of a picture. With Vulkan on an Intel HD 4600,
+/// where everything lies on everything: 3, and 5 to 7 in a hundred thousand, for each layer that is blended rounds once more.
 const FURTHEST: u64 = 3
+const FEW: u64 = 10_000
 
 fn alike(w: u32, h: u32) needs { bgpu.Gpu, std.Log, std.test.Asserts } fails { bgpu.Error } {
-    for paused in [false, true] {
+    for (paused, all) in [(false, false), (true, false), (false, true)] {
         let c = Canvas.new()
         c.begin(w, h)
+        if all { everything(mut c) } else {
         let _ = c.subtitle(french(), 200)
         c.prompt(ouvrir())
         let _ = c.pause(pause_fr(), Pause { on: paused, at: 1 })
+        }
         let under = ramp(w, h)
         let soft = Picture { w, h, rgb: under.rgb.clone() }
-        soft.draw(c.items, c.atlas)
+        soft.draw(c)
         let (most, many) = apart(soft, on_chip(mut c, under)?)
-        if most > FURTHEST || many * 100_000 > soft.rgb.len() { std.test.fail_msg("$w by $h, paused $paused: the furthest byte is $most off, and $many of ${soft.rgb.len()} are more than one off") }
+        if most > FURTHEST || many * FEW > soft.rgb.len() { std.test.fail_msg("$w by $h, paused $paused, everything $all: the furthest byte is $most off, and $many of ${soft.rgb.len()} are more than one off") }
         // Something was drawn that could have differed.
         assert apart(soft, under).1 > 50_000
     }

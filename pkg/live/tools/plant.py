@@ -28,7 +28,7 @@ ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 
 SWAP = "pkg/live/src/swap.blood"
 SESSION = "pkg/live/src/session.blood"
-STANDIN = "pkg/live/src/standin.blood"
+STANDIN = "pkg/live/program/src/standin.blood"
 
 # name, what the fault is, file, text to find, text to put, test that catches it, case that catches it
 PLANTS = [
@@ -60,6 +60,12 @@ PLANTS = [
      "FILLED BELOW", "FILLED BELOW",
      "an image that asks for a service the host lacks, or another definition of it, is refused at the door", "definition"),
     # ---- caught by tests alone
+    ("names-its-blood", "the compiler is started without being told its version", "pkg/live/src/make.blood",
+     r'BLOOD_TOOLCHAIN=\"$${BLOOD_TOOLCHAIN:-$$0}\" exec', "exec",
+     "the compiler is told the version the sources pin, whoever set one already keeps it, and one that is not there is said so", None),
+    ("last-word", "the pin is named over what somebody has set in BLOOD_TOOLCHAIN", "pkg/live/src/make.blood",
+     "$${BLOOD_TOOLCHAIN:-$$0}", "$$0",
+     "the compiler is told the version the sources pin, whoever set one already keeps it, and one that is not there is said so", None),
     ("kept-said-carried", "a receipt says carried for a state that stayed in its box", SWAP,
      "outcome: if b.carried { .Carried { rows: b.rows } } else { .Kept },", "outcome: if !b.carried { .Carried { rows: b.rows } } else { .Kept },",
      "a changed constant: the state stays in its box, the hash is the same on both sides, the next tick is new code", None),

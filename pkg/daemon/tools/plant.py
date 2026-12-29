@@ -16,6 +16,7 @@ COLD = "a cold start: no world, then load, list, show, move and step, each recei
 NUMBERS = "what is not three finite numbers never reaches the world"
 EDITS = "an edit the world cannot do is refused, changes nothing, and leaves the tape alone"
 REPLAY = "a tape replayed in another session comes to the same hash at the same tick as the run that recorded it"
+ANEW = "a tape that no longer comes to its hash is refused, and with --anew its inputs play all the same and the answer says which it was"
 REWIND = "rewind comes back to the hash first seen at a tick, and step comes forward again to the same"
 WOKEN = "a body moved while it sleeps is woken, so it falls from where it was put, and a replay wakes it too"
 OLD_TAPE = "a tape recorded before a move could wake counts the push behind the move as part of it"
@@ -148,6 +149,12 @@ PLANTS = [
     ("world: a name that is not written as one is repeated in the refusal", "scene.blood",
      "    if !world.good_name(name) {", "    if false {",
      "test", EDITS),
+    ("world: with --anew another end is refused all the same", "scene.blood",
+     "                if h != at.hash && !anew {", "                if h != at.hash {",
+     "test", ANEW),
+    ("world: with --anew the answer calls another end the same", "scene.blood",
+     "                same = .Some(h == at.hash)", "                same = .Some(true)",
+     "test", ANEW),
     ("world: an edit is written into the tape at every tick after it", "scene.blood",
      "the tick could not be written into the tape\") }\n        s.waiting.clear()", "the tick could not be written into the tape\") }",
      "test", REPLAY),
@@ -161,7 +168,7 @@ PLANTS = [
      "buttons: if jump { sim.BUTTON_JUMP } else { 0 }", "buttons: 0",
      "test", REPLAY),
     ("world: a tape stopped half way loses its rest", "scene.blood",
-     "    s.tape = move tape\n    s.images = move images\n    let run:", "    s.tape = move tape\n    s.images = move images\n    if end < s.tape.len() { s.world.tick = 0; s.tape = sim.Tape.new() }\n    let run:",
+     "    if !anew { s.images = move images }\n    let run:", "    if !anew { s.images = move images }\n    if end < s.tape.len() { s.world.tick = 0; s.tape = sim.Tape.new() }\n    let run:",
      "test", REPLAY),
     ("world: tape-run leaves the hash between out of its list", "scene.blood",
      "        if every > 0 && s.world.tick % every == 0 && s.world.tick < end {", "        if every > 0 && s.world.tick % (every * 2) == 0 && s.world.tick < end {",
@@ -188,7 +195,7 @@ PLANTS = [
      "        if st.sessions[i].seat.scenes[0].touched() && !replace { fail kept_refusal(st, i, \"running a tape\") }", "        if false { fail kept_refusal(st, i, \"running a tape\") }",
      "test", KEPT),
     ("world: a tape of a gym that began in another state is played", "scene.blood",
-     "    if s.start != start {", "    if false {",
+     "    if s.start != start && !anew {", "    if false {",
      "test", KEPT),
     ("world: --until past the end of the tape is taken as the end", "scene.blood",
      "    let end = until ?? tape.len()\n", "    let end = if (until ?? tape.len()) > tape.len() { tape.len() } else { until ?? tape.len() }\n",
@@ -257,10 +264,10 @@ PLANTS = [
      "PROJECT_FILE))?", "\"no-such-file\"))?",
      "test", PROJECT),
     ("world: the version names another Blood than the workspace pins", "engine.blood",
-     "+blood0.0.25\"", "+blood0.0.23\"",
+     "+blood0.0.26\"", "+blood0.0.23\"",
      "test", "the version names the Blood that the workspace pins"),
     ("world: a second place makes the game half", "seat.blood",
-     "    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try daemon.Scene.play(data.view_of(), .None, 0, st.game)", "    let _ = sim.Game.none()\n    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try daemon.Scene.play(data.view_of(), .None, 0, st.game)",
+     "    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try daemon.Scene.play(data.view_of(), .None, 0, false, st.game)", "    let _ = sim.Game.none()\n    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try daemon.Scene.play(data.view_of(), .None, 0, false, st.game)",
      "test", FRAME),
     ("world: a command reads the clock for itself in the tick path", "scene.blood",
      "priv fn tick_once(mut s: daemon.Scene, input: sim.Input) -> bool needs { daemon.Stage } fails { cmd.Refusal } {\n", "priv fn tick_once(mut s: daemon.Scene, input: sim.Input) -> bool needs { daemon.Stage } fails { cmd.Refusal } {\n    let _ = std.sys.Clock.now()\n",
@@ -296,7 +303,7 @@ PLANTS = [
      "        first_seen: match first { .Some(seen) => .Some(hash_text(seen)), .None => .None },", "        first_seen: match first { .Some(seen) => .Some(hash_text(seen)), .None => .Some(\"\") },",
      "test", "rewind comes back to the hash first seen at a tick, and step comes forward again to the same"),
     ("the session: a replay that comes to another hash than the tape was saved with is taken", "scene.blood",
-     "                if h != at.hash {\n                    fail not(.HashDiffers, \"the tape was saved at tick", "                if false {\n                    fail not(.HashDiffers, \"the tape was saved at tick",
+     "                if h != at.hash && !anew {\n                    fail not(.HashDiffers, \"the tape was saved at tick", "                if false {\n                    fail not(.HashDiffers, \"the tape was saved at tick",
      "test", "a world that has ticks is not dropped without --replace, and a tape runs only on its own level"),
     ("the session: tape-save does not write the hash the world has", "scene.blood",
      "            .Some(hash) => .Some(world.Saved { tick: s.world.tick, hash }),", "            .Some(hash) => .None,",

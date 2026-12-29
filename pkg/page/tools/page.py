@@ -171,6 +171,20 @@ def lay(app, program, notices, new):
     return {**parts, "index.html": "index.html", "notices.txt": "notices.txt"}
 
 
+def for_this_machine(ws, entry, out, *how):
+    """Builds the game's own program, which the page's package uses. Blood (0.0.26) takes what another package uses for no program: that package
+    is out of the workspace meanwhile."""
+    f, aside = ws / "workspace.blood", ws.parent / "page-aside"
+    was = f.read_text(); shutil.rmtree(aside, ignore_errors=True); (ws / "page").rename(aside)
+    try: f.write_text(was.replace('        "page",\n', "")); build(ws, entry, out, *how)
+    finally: aside.rename(ws / "page"); f.write_text(was)
+
+
+def names_a_file(source):
+    """Whether a game's source names a file that the page has to carry: a model, a picture, a sky, or a face for its words."""
+    return bool(re.search(r"kit\.model\(|\.(glb|png|hdr|ttf|otf)\b", source))
+
+
 def make(manifest, out, half=None):
     # One at a time in the scratch folder: a second one of this checkout waits here, and until this process ends.
     global turn
@@ -181,8 +195,8 @@ def make(manifest, out, half=None):
     half = Path(half).resolve() if half else app["half"] and (app["folder"] / app["half"]).resolve()
     ws, used, the_id = workspace(app, half)
     # A level says which files it has only when it runs: the same program is made for this machine and asked. Only a game that names one waits for that.
-    if app["program"] != app["folder"] and any(re.search(r"kit\.model\(|\.(glb|png|hdr)\b", f.read_text()) for f in half.glob("*.blood")):
-        build(ws, app["entry"], SCRATCH / "asked")
+    if app["program"] != app["folder"] and any(names_a_file(f.read_text()) for f in half.glob("*.blood")):
+        for_this_machine(ws, app["entry"], SCRATCH / "asked")
         ship.models_of_level(app, SCRATCH / "asked")
     # A page has no sound yet, and a visitor would wait for these. When it has one, this goes, and so does the line for it in `stage.sounds_of`.
     silent = [p for p in app["packs"] if p["file"].endswith(".wav")]
@@ -216,7 +230,7 @@ def twin(manifest):
     app, ws = read(manifest), SCRATCH / "workspace"
     at = SCRATCH / "twin.app/Contents"
     shutil.rmtree(SCRATCH / "twin.app", ignore_errors=True); (at / "MacOS").mkdir(parents=True); (at / "Resources").mkdir()
-    build(ws, app["entry"], at / "MacOS/twin", "--release")
+    for_this_machine(ws, app["entry"], at / "MacOS/twin", "--release")
     for p in app["packs"]: shutil.copyfile(app["folder"] / p["file"], at / "Resources" / Path(p["file"]).name)
     print(f"twin {at / 'MacOS/twin'}")
     return 0

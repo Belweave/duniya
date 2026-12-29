@@ -47,7 +47,7 @@ curl -fsSLO https://github.com/Belweave/duniya/raw/HEAD/tools/install/install.sh
 | macOS on Apple silicon | Everything there is. Needs the Xcode Command Line Tools |
 | Linux x86-64 | The world, a game's rules, the daemon and the MCP server. No window, no lit picture, no app |
 
-The installer fetches Blood 0.0.25 if you do not have it.
+The installer fetches Blood 0.0.26 if you do not have it.
 
 ## Make a game of your own
 

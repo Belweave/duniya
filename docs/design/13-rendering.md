@@ -53,7 +53,7 @@ together measured 1.74 ms in the alley (980,000 triangles, seven lamps) and abou
 million triangles, 64 lights), so their two lines of 2.0 have room for real materials.
 
 **Built** (`pkg/gfx`, `Frames.draw`; its [README](../../pkg/gfx/README.md)): G-buffer, clusters and lighting, shadowed spots, fog, reflections, rain, splashes and
-glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); bloom and a grade, a picture for glow, light through thin things, a mirror that settles, fire, smoke, snow and the like, and quality in steps (D-166); surfaces with holes and glTF's materials, and figures bent on the chip (D-167); and the same frame in a window. the lens, skies, a far light, planar mirrors, light into skin and a game's own surfaces, particles and shaders (D-174, section 18). Not built: the bake and its lookup, capsule shadows, morphs on the chip, hair and eyes, UI.
+glass, MetalFX, the last pass; ambient occlusion, the shade where things touch and the soft shadow of a wide lamp (D-159); bloom and a grade, a picture for glow, light through thin things, a mirror that settles, fire, smoke, snow and the like, and quality in steps (D-166); surfaces with holes and glTF's materials, and figures bent on the chip (D-167); the same frame in a window; and the lens, skies, a far light, planar mirrors, light into skin and a game's own surfaces, particles and shaders (D-174, section 18). Not built: the bake and its lookup, capsule shadows, morphs on the chip, hair and eyes, type that stands in the scene (section 16).
 
 **Timed** (macOS 27.0.1, load 3.8 before and 4.0 after; 355,000 triangles, 51 lamps, 3 shadow maps, 9,960 particles): the whole frame
 **8.12 ms** of 12.7 (before D-159), the 99th of 100 frames 8.62. G-buffer and lighting 2.60 of 4.0, shadows 0.44 of 1.8, fog 0.55 of 0.9, reflections 0.33 of 0.9, transparents 0.66 of 0.7, the last pass 0.45 of 1.3, the upscale 2.94 of 3.1.
@@ -384,7 +384,7 @@ One pass, the 0.9 ms line of section 2. The screen-space rays are built; the pro
 
 ## 13. Water (D-128)
 
-*The simulation's half is built, the drawing is not.*
+*The simulation's half is built. Of the drawing, a flat face at the water's level is: clear or dark, with ripples in its surface, and it can be a planar mirror (section 18). The copy, what is bent under water, absorption by depth and the wake rings are not.*
 
 The simulation holds the water; presentation draws it. The part is in chapter 12, section 8.
 
@@ -408,7 +408,7 @@ of depth). The alley did it through bgpu v0.1.3 with a copy. Left open: a camera
 
 ## 14. Fog (D-129)
 
-*Built in `pkg/gfx`, without the physics ray for unshadowed spots.*
+*Built in `pkg/gfx`. The ray for spots without a shadow is asked by `pkg/stage`, when the place is made and when a lamp moves.*
 
 - **Measure along the ray, not along the camera's axis.** A cell's length is the true length of its ray; with depth alone the fog was about 40 per cent too thin at the picture's corners.
 - **A grid of cells in view space**, about 160×104×64, filled by a
@@ -467,7 +467,7 @@ gives one fixed grid of points through a whole clip, which this format needs.
 
 ## 16. Type and UI (D-139)
 
-*Not built.*
+*Not built, but for the words of the last part.*
 
 - **No font system at run time.** A line of type is an asset. Baku sets it in Blender from a font
   file and exports a mesh, or a distance-field texture for a quad, with its recipe (chapter 14).

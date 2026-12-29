@@ -27,7 +27,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 HOME = Path.home()
 SCRATCH = Path(tempfile.gettempdir()).resolve() / ("duniya-ship-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:10])
+def toolchain(): return re.search(r'toolchain:\s*"([^"]+)"', (ROOT / "workspace.blood").read_text()).group(1)
 ENV = dict(os.environ, PATH=f"{HOME}/.blood/bin{os.pathsep}{os.environ.get('PATH', '')}")
+# Blood refuses a package that pins an older Blood than the machine's default unless it is named here. Whoever has set it keeps the last word.
+ENV["BLOOD_TOOLCHAIN"] = os.environ.get("BLOOD_TOOLCHAIN") or toolchain()
 # What a game is made with and never shipped with: the daemon and all that speaks to it.
 LEFT_OUT = {"daemon", "cli", "cmd", "mcp", "jsonrpc", "headless", "sense"}
 # Words that are in a program only if it can run a compiler, answer an agent, or be a project's daemon. All three are in bin/duniya.
@@ -156,9 +159,6 @@ def put_half(app, half, half_id, ws):
     (ws / "half/package.blood").write_text(f'Package {{\n    name: "game"\n    deps: [Dep {{ name: "api", allow_ffi: true }}{more}]\n' + '    caps: []\n    ffi: Ffi { symbols: ["duniya_image", "@indirect"] }\n}\n')
     text = lambda s: json.dumps(s, ensure_ascii=False).replace("$", "\\$")
     (ws / "app/src/built.blood").write_text(f'namespace built\n\npub const APP: ship.Built = ship.Built {{ name: {text(app["name"])}, identifier: {text(app["identifier"])}, version: {text(app["version"])}, half: "{half_id}", models: {str(bool(app.get("models"))).lower()} }}\n')
-
-
-def toolchain(): return re.search(r'toolchain:\s*"([^"]+)"', (ROOT / "workspace.blood").read_text()).group(1)
 
 
 def half_id_of(app, half):

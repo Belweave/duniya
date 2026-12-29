@@ -52,7 +52,7 @@ grep -q '^replay ticks_that_differ=0 of [1-9]' "$out/ship-back.txt" && grep -q '
 
 # The same room with models in it: the app carries them, and has the development build's world. They are made here, in code, and are nobody's.
 models=$scratch/models; list=$models/models.txt; mkdir -p "$models"
-blood build --release props.made.main -o "$scratch/made" > "$out/build-made.log" 2>&1 && "$scratch/made" "$models" 128 > /dev/null || red="$red models-not-made"
+blood build --release props.maker.main -o "$scratch/made" > "$out/build-made.log" 2>&1 && "$scratch/made" "$models" 128 > /dev/null || red="$red models-not-made"
 printf 'crate.glb at=0.9,0,1.4 loose\nbarrel.glb at=-1.2,0,2 loose\ntable.glb at=-3,0,4 turned=0.4\nplant.glb at=3,0,1\nlantern.glb at=-3,0.77,4 loose\n' > "$list"
 echo "Made by pkg/props (src/made.blood), under Duniya's own licence." > "$models/credits.txt"
 printf '10\n170 left=-0.56,0.83\n40\n' > "$models/to-it.pad"

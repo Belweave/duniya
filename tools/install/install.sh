@@ -52,13 +52,15 @@ main() {
     say "getting the source into $dir"
     git clone --quiet "$repo" "$dir" || die "could not clone $repo"
   fi
-  git -C "$dir" submodule update --quiet --init --recursive || die "could not get the two libraries under vendor/"
+  "$dir/tools/vendor.sh" --get || die "could not get the two libraries under vendor/"
   dir=$(cd "$dir" && pwd)
 
   # 2. Blood, at the version the project itself names
   want=$(sed -n 's/^ *toolchain: *"\([0-9.]*\)".*/\1/p' "$dir/workspace.blood")
   [ -n "$want" ] || die "$dir/workspace.blood names no Blood version"
   PATH="$HOME/.blood/bin:$PATH"; export PATH
+  # named, so that a newer Blood that is the machine's default does not refuse this one
+  BLOOD_TOOLCHAIN=${BLOOD_TOOLCHAIN:-$want}; export BLOOD_TOOLCHAIN
   if ! (cd "$dir" && blood --version 2>/dev/null) | grep -q "^blood $want "; then
     say "installing Blood $want into ~/.blood"
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

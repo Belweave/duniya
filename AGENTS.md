@@ -33,7 +33,7 @@ You do not know this language from training. Run `blood guide` first, and `blood
 
 ## The same bits
 
-The world must come out the same, bit for bit, on an arm64 Mac and on x86-64 Linux. The hashes of recorded tapes are kept in `pkg/*/out/`, one file for each kind of machine, and the gate compares them. If your change moves a hash, say why, and have both kinds of machine agree before it goes in. Sine, cosine, arctangent and square root in the simulation come from `core.maths` and from nowhere else.
+The world must come out the same, bit for bit, on an arm64 Mac and on x86-64 Linux. The hashes of recorded tapes are kept in `pkg/*/out/`, one file for each kind of machine, and the gate compares them. If your change moves a hash, say why, and have both kinds of machine agree before it goes in. Two whole games are played again as well, from the first tick to the last, on the code as it is now (`tools/games.py`); a hash of theirs that was meant to change is written down with its reason, `--record NAME --why "..."`, and nothing else writes it. Sine, cosine, arctangent and square root in the simulation come from `core.maths` and from nowhere else.
 
 ## Leaving work
 

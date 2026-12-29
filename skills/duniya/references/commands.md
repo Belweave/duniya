@@ -40,6 +40,8 @@ duniya session-new replay
 duniya tape-run tapes/try-1.tape --every 100 --session replay
 ```
 
+After you have changed the game, `duniya tape-run tapes/try-1.tape --anew --replace` plays the same inputs on the game as it is now. `same_as_saved` says whether the same things happened. A changed picture leaves it true.
+
 **All or nothing.** A file of command lines, one a line, without the word `duniya`. If one is refused, the world is put back:
 
 ```sh

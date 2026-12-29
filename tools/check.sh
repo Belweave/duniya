@@ -11,8 +11,8 @@
 #   tools/check.sh --full       now and then, on a machine with nothing else to do: every step, and the times are judged.
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
-#   tools/check.sh --only NAME  one step by its short name (clock, check, tests, bits, program,
-#                               lint, one, world, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
+#   tools/check.sh --only NAME  one step by its short name (clock, pages, vendor, check, tests, bits, program,
+#                               lint, one, world, games, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
@@ -22,6 +22,9 @@ export BLOOD_TEST_TIMEOUT_MS=180000
 # A shell that is not a login shell (ssh HOST command) may not have blood on its path.
 command -v blood >/dev/null 2>&1 || PATH="$HOME/.blood/bin:$PATH"
 export PATH
+# Blood refuses a checkout that pins an older Blood than the machine's default unless it is named. Whoever has set it keeps the last word.
+[ -n "${BLOOD_TOOLCHAIN:-}" ] || BLOOD_TOOLCHAIN=$(sed -n 's/^ *toolchain: *"\([0-9.]*\)".*/\1/p' workspace.blood)
+export BLOOD_TOOLCHAIN
 plants=0
 only=""
 level=merge
@@ -103,6 +106,12 @@ same_world() {
     git diff --quiet -- pkg/cli/out || { echo "this run's hashes differ from this machine's committed file"; return 1; }
 }
 
+# Two whole games, Marble and the Pump House, by the inputs that once brought them to their ends, on the game and the engine as they are now: every
+# eleventh or twenty-fourth tick's hash and the last, the same on every machine. The picture alone may change and nothing here does. A game that broke is
+# named with the tick. A hash that was meant to change is written down with its reason (tools/games.py --record), never by itself.
+# Planted faults: tools/games_test.py: a millimetre in the mover, a rule of each game, a written hash.
+games() { DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B tools/games.py; }
+
 # Read the counts, not the exit code: a run with tests refused or skipped is a failure.
 # Planted faults: a failing assert; and CC=/nonexistent, which makes every test "refused".
 # With --quick only the packages a change can have broken are tested, and Blood may answer from its cache.
@@ -172,8 +181,8 @@ driven() {
         last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "$script: GREEN"*) ;; *) echo "$out" | grep -E 'MISMATCH|FAIL|not ok' | head -20; return 1 ;; esac
     done
-    # What the game did, told apart from physics, and the bodies a game makes. Planted faults: pkg/daemon and pkg/play, plant.py.
-    for script in who-moved made; do
+    # What the game did, told apart from physics; the bodies a game makes; a Blood newer than ours on the machine. Planted faults: pkg/daemon and pkg/play, plant.py.
+    for script in who-moved made newer-blood; do
         out=$(DUNIYA_BIN="$(pwd)/bin/duniya" "pkg/cli/tools/$script.sh" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "GREEN: "*) ;; *) echo "$out" | tail -20; return 1 ;; esac
     done
@@ -204,7 +213,7 @@ stranger() {
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" pkg/kit/tools/try.sh $how 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     # What a stranger is shown of dressing a place: each recipe put where its page says, and the corner of a street in 145 lines.
-    for one in recipes corner; do
+    for one in recipes corner words; do
         out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B "pkg/kit/tools/$one.py" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "GREEN: "*|"NOT RUN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     done
@@ -263,12 +272,16 @@ page() {
 }
 
 step clock   "the world has no hidden clock"           no_hidden_clock
+# Every link and path that a page names leads somewhere. Planted faults: six, in `--plants`, which runs first.
+pages() { python3 -B tools/pages.py --plants && python3 -B tools/pages.py; }
+step pages   "what a page names is there"               pages
 # A folder of the maintainers' own, not in a published copy, has a check of its own.
 [ ! -d private ] || step private "what stays in private/ stays there" private/tools/check.sh
+step vendor  "the two libraries, with our patches"     tools/vendor.sh
 step check   "types and ownership"                     blood check pkg examples tools/motion
 step tests   "tests, by their counts"                  tests
 if [ "$level" = quick ]; then
-    left_out "bits program lint one world driven picture stranger held films swap play sense" "--quick"
+    left_out "bits program lint one world games driven picture stranger held films swap play sense" "--quick"
     echo "QUICK: $(tools/host.sh), $(blood --version). This is not the gate."
     exit 0
 fi
@@ -287,6 +300,7 @@ else
     left_out one "nothing that makes the commands changed since origin/main"
 fi
 step world   "the same world through the program"      same_world
+step games   "two whole games, from the first tick to the last" games
 step driven  "the program, driven and handled roughly" driven
 step picture "a picture off screen, and the same in the dark" picture
 step stranger "a game of one's own, as a stranger makes it" stranger

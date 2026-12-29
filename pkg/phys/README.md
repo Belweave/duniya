@@ -3,7 +3,8 @@
 A physics world behind handles. The rest of the engine names bodies by `phys.Body` (a
 `core.Handle` in a wrapper) and holds positions as `phys.Vec3`; it never imports bbox3d.
 
-- A world steps **on the calling thread only**. There is no task pool.
+- A world steps **on the calling thread only**, by decision (D-179). bbox3d's `step_threads` gives the same bits through `phys`, but
+  begins to pay at about 1,500 awake bodies, and a game can have 188 loose ones.
 - **It knows no game.** How high a step is, how steep is too steep, what a layer means, what a hit
   does: fields of a definition with a plain default for a test room, set by whoever makes the thing.
 - `caps: [.Scheduler]`, and only because bbox3d's own package declares it: Blood refuses the

@@ -10,6 +10,7 @@ python3 pkg/kit/tools/life.py     # people, water, a scene, sounds, lamps: the w
 pkg/kit/tools/try.sh              # a stranger's trial: every command the new folder's AGENTS.md names, in a copy of the engine
 python3 pkg/kit/tools/recipes.py  # every recipe of the skill put into a new yard, built, drawn (--keep DIR for the pictures; it wants a Mac)
 python3 pkg/kit/tools/corner.py   # a street corner of 145 lines (tools/corner/) in a new game: walked round, looked at, timed; --page in a browser too
+python3 pkg/kit/tools/words.py    # one yard in three dresses and in none: WORDS.md's two put in, looked at on three screens, and the same world to the last bit
 python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test must catch
 ```
 
@@ -26,6 +27,7 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `own.blood`, `noise.blood` | `Own`: skies and paints by the game's functions, handed over by `makes`; `Dot`; `value`, `gradient`, `simplex`, `cells`, `layered`, `ridged_n`, `warped`, those with `_n` with no seam |
 | `shaders.blood` | `surface_shader`, `last_look`: WGSL of the game's own, `Piece.shaded`, `Light.everything` |
 | `say.blood` | `Say`: prompts, lines, sounds and dimmed lamps, as a part of the game's state |
+| `words.blood` | What stands on the screen, as plain values: `Part` (words, numbers, caps of keys, bars, rings, strokes, pictures, rows, columns, plates), `Mark` (where it stands and what it does there), `Screen` with its menu; and `draws`, the line in `door.blood` that hands them over. Without it nothing is drawn |
 | `people.blood` | `Person`, `person(..)` in the level, and `you()`, the player; what they wear (`Wear`, `.with`, `.of`, `.dressed`; `NIGHT` is the player's who is told nothing); `Folk` in the state: `begin`, `noise`, `opens`, `forgets`, `says`; `puts` |
 | `ways.blood` | How they get about: `Folk.heads` (`Headed`: `.Goes`, `.There`, `.NoWay`, `.Waits`), `goes`, `follows`, `flees`, `circles`, `goes_round`, `turns`, `faces`, `looks_round`, `ground`; `Walk`, `Round`; and ground that moves: `.rests()`, `.rests_by(..)`, `.rests_swung(..)`, `.rests_turned(..)` |
 | `senses.blood` | What they see and hear, for any mind: `Eyes`, `sees`, `sees_person`, `sees_torchlight`, `player_sees`; `Folk.hears`; `Gauge`; `Trace` |
@@ -67,8 +69,12 @@ was not timed). A game's lamps and sounds are only shown and heard: no hash know
 ways (Apple M4) everybody who could get there did, everybody who could not was told so within half a second, nobody fell and nobody walked where it is closed. 45 times somebody was on the spot for more than half a
 second, at most 1.6: where two squeeze by, and on some flights of stairs, where the mover is held up by something that was not found yet.
 
+**What stands on the screen is asked for and never kept.** `kit.draws` puts two asks into the image's table: which files, and, after a tick, the `Screen` for this frame's shape, device and pause. The function gets the
+state to read and cannot change it, so no hash and no tape knows of it. A prompt and a line are still said through `Say`, which is state: that is what `step` reports. What they look like is `words.blood` of the game. The
+faces and pictures of WORDS.md's two dresses lie in `words/`, for the test; a new game gets the code and not the files.
+
 **What people wear** is only drawn: `pkg/stage` sews it once when the place is made and bends it in every picture. No state holds it and no hash knows of it.
 
 **What a field costs.** `Say` and `Me` leave out of their text what was never said, so a game from before a word was added has the hashes it had.
 
-**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 10.
+**`FORM`** is the number of these words. A program and an image that were made from different forms refuse each other in words. Raise it when a field changes its meaning. It is 11.

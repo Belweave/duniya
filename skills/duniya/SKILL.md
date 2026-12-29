@@ -33,6 +33,7 @@ runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./
 
 **Decide first how it feels, and do not take the yard's feel for the engine's.** `game/src/feel.blood` holds the camera, the keys and the walk, and `FEEL.md` has six others to put in as they
 stand: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and somebody's hand on the camera, for a game that wants one. A game that keeps the yard's camera, coat and light is the yard again.
+**Decide as early what its words look like.** The engine puts nothing on the screen: the prompt, a line, a bar, the menu are a few functions of the game's own in its `words.blood`, and `WORDS.md` shows two games' worth of them that have nothing in common. A game that keeps the yard's words is the yard again.
 When a level stands, `./duniya roam` goes everywhere in it by itself and says where one falls out and where one gets stuck.
 When a scene stands, step until it is over and `./duniya shots` says what is wrong with its camera: you cannot see a jerk in a still. To have it cut by hand in a film studio and back as code: `take`, `cut`, `cut-back` ([commands](references/commands.md)).
 

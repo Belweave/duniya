@@ -37,7 +37,8 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `mood.blood` | The look of a light between what it is and what it turns into, and its smoke, rain and glare |
 | `bears.blood` | What a place asks of a frame beside what one bears, in words: `look`'s `TOO MUCH` |
 | `gait.blood` | The clips of the figure that needs no file: it stands, walks, goes back and runs |
-| `speech.blood` | The words of such a game over a picture, in the words of the device in the hand |
+| `screen.blood` | What a game's `Screen` stands on in this very picture: where each mark's place and thing are, how large, and the player's figure; and the engine's rooms, which build a `Screen` themselves |
+| `speech.blood` | From a `Screen` to `text`'s canvas: measured, laid out in rows and columns, kept inside the safe picture and off the player's figure, held at the rim, with threads and tails. A picture whose words are those of the one before asks for no memory: 1.6 µs for 71 pieces, and 2.9 µs when a number changes (Apple M3 at work beside others, Blood 0.0.25, `--release`) |
 | `app/` | The program that a game of one's own ships as (`duniya app`, `pkg/ship`); `app/page/` is the same on a page (`duniya page`, `pkg/page`) |
 | `handover.blood` | How smooth the way from play to a scene and back is |
 

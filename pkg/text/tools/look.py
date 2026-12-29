@@ -21,6 +21,8 @@ WANTED = [
     ("bright", "story-1280-chip", (1280, 720), "fr", "story", "chip"),
     ("dark", "pause-1280-chip", (1280, 720), "fr", "pause", "chip"),
     ("bright", "story-narrow-chip", (600, 1000), "fr", "story", "chip"),
+    ("bright", "all-1280-soft", (1280, 720), "en", "all", "soft"),
+    ("dark", "all-1280-chip", (1280, 720), "en", "all", "chip"),
     ("bright", "pause-narrow-chip", (600, 1000), "fr", "pause", "chip"),
 ]
 

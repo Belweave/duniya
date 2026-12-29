@@ -278,6 +278,12 @@ nothing; a swap that changes the state's type is `carried rows=N`; the tape is s
 the ticks across the first swap give the same hashes again; and the saved file, replayed in
 a fresh session, ends on the hash it was saved with and on the image the last swap named.
 
+### newer-blood.sh
+
+`pkg/cli/tools/newer-blood.sh` puts a stand-in in front of the real `blood`: a newer one, which refuses an older pin unless `BLOOD_TOOLCHAIN` names
+it. A game must load and take an edit all the same, a version that is not installed must be refused with the command that installs it, and what
+somebody has set in `BLOOD_TOOLCHAIN` must stay. `BLOOD_TOOLCHAIN=local` uses the Blood that is there, whatever the pin. About ten seconds.
+
 ### who-moved.sh
 
 `pkg/cli/tools/who-moved.sh` stacks two crates by the figure and steps two seconds, with nothing but the program's own

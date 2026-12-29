@@ -309,8 +309,8 @@ there, and `--time --width 320 --height 200` the smaller one.
     Dep { name: "sense", allow_ffi: true, caps: [.Env, .Stdio, .Fs] }
 
 `.Env` and `allow_ffi` are `gfx`'s and bgpu's (the system's graphics API, and `WGPU_*` settings). `.Stdio` and
-`.Fs` are there for two small programs only, `gfx.look.main` and `sense.try.main`: the library prints nothing and
-writes nothing. The depending package also needs `gfx` among its own deps to name `gfx.Shape`, `gfx.v3` and `gfx.Gpu`.
+`.Fs` are `gfx`'s too, for the part of its program that it still holds; `sense.try.main` is a package of its own
+(`program/`). The library prints nothing and writes nothing. The depending package also needs `gfx` among its own deps to name `gfx.Shape`, `gfx.v3` and `gfx.Gpu`.
 
 ## Tests and plants
 

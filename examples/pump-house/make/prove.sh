@@ -1,6 +1,7 @@
 #!/bin/sh
 # Plays the whole game by its inputs, from the first tick to behind the ending, saves the tape, and plays the tape twice, each time in a new world.
 # Run it in the game's folder. It opens no window and makes no sound, and drops what the session `main` held.
+# A new tape wants new hashes, with their reason: `tools/games.py --record pump-house --why "..."` in the engine's folder.
 set -e
 s() { duniya step "$@" --json | grep -oE '"told":\[[^]]*\]|"code":"[^"]*"' | grep -v '\[\]' || true; }
 tap() { s 2 --torch; s 2; }          # a held button is pressed once: let go of it before the next press

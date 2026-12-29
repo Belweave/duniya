@@ -270,8 +270,8 @@ true. What one character remembers of it is sixteen numbers, and lies in the sna
 
 ### Space
 
-- A navmesh baked from collision. *Built.* What moves is not in it: walkers and crates are told to the steering as circles, and gone round as they come. The local grid for dynamic
-  blockers is not built, so a passage that crates shut is walked up to before that is known.
+- A navmesh baked from collision. *Built.* What moves is not in it: walkers are told to the steering as circles, and gone round as they come. Crates and what else stands about cut the mesh anew where they stand
+  (`nav.Moment`, D-173), so a passage that they shut is known to be shut before anybody walks there.
 - **The mesh never changes while a game runs**, so all worlds and threads read one. What opens and shuts is a door, a bit in the world's state.
 - **It says where to go and moves nobody.** Its answer is a wish: a direction and a push, which a walker takes as it takes a stick. So a hunter has the player's
   legs, steps, slopes and falls, and none that the player has not.
@@ -338,7 +338,8 @@ followed one is drawn thinner instead of being hidden.
 
 ## 4. Cinematics
 
-Not built.
+Built: a scene that takes the picture and the figures from the player and gives them back with no cut, which whoever skips it leaves with the same world (D-156); a camera in it that somebody holds (D-175); and a way to a film
+studio and back (D-176). Not built: acted clips on a common mark, and what this section says of Baku.
 
 - A **sequence** is tracks of clips per actor, camera, sound, events and visibility, all relative
   to a locator. Authored in Blender through Baku.
@@ -350,7 +351,7 @@ Not built.
 ## 5. Sound (D-117, D-157)
 
 Built: the mixer, the judge behind `listen` and the way to a Mac's loudspeaker ([`pkg/sound`](../../pkg/sound/README.md), chapter 16, section 5). They stand on code of our own, ported from Bones, and not on Blood's
-`audio` package as the text below still plans. Not built: everything that ties sound to the world, so logical events, occlusion by the world's rays, barks, music's states, streaming, and `listen` as a command.
+`audio` package as the text below still plans. Built too: `listen` as a command, steps, gates and lamps that are heard, rooms that ring, walls that muffle, a game's own sounds from files, and what somebody in the game hears, apart from it. Not built: barks, music's states, streaming.
 
 - **Two layers.** Logical sound events are simulation: they are what AI hears. Audible sound is
   presentation. Keeping them apart is why sound designers at Naughty Dog could change audio without changing AI.
@@ -367,7 +368,7 @@ Built: the mixer, the judge behind `listen` and the way to a Mac's loudspeaker (
 
 ### Occlusion, weather and music (D-143)
 
-*Not built.*
+*Built otherwise, and only in part: one ray from the ears to each voice when it is heard, outside the tick, and one loss for every wall. The rest is not built.*
 
 - **Occlusion is cast by the simulation.** In the `logical-sound` phase, two rays per audible
   voice from the listener, a fixed count per tick. Each surface a ray crosses adds its material's

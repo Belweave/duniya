@@ -1,16 +1,16 @@
 # Lessons
 
-Mistakes we made, so that you need not. One line each, for whoever writes Blood, an engine, or checks for one. The numbers were taken in December 2026 with Blood 0.0.24 and 0.0.25.
+Mistakes we made, so that you need not. One line each, for whoever writes Blood, an engine, or checks for one. The numbers were taken in December 2026 with Blood 0.0.24 to 0.0.26.
 
 ## Blood
 
-- **Build and test before you say it works.** A clean `blood check` is not a build.
+- **Build and test before you say it works.** A clean `blood check` is not a build. On Blood 0.0.26 it passed four programs that `blood build` refused: a `main` that asks for more than its package may, in a package that others use, and a C symbol that `package.blood` does not name.
 - **Read the counts of `blood test`, not its exit code.** It ended with 0 and said `executed=0 refused=362`, because no C compiler was on the path. A run with refused or skipped tests is a failure.
 - **Two `blood` commands at once in one checkout can make tests come out as refused.** Run them one after another, or give each a checkout of its own.
 - **Blood takes every `.blood` file under a package's folder as its source.** Copies left in an `out/` folder gave `duplicate_definition`. Scratch goes outside the checkout, or into a folder with its own `package.blood`.
 - **A member of a workspace must be a real folder inside the checkout.** A path upward and a symbolic link are both refused.
 - **A missing `allow_ffi` shows up in the wrong package.** A package that names `Dep { name: "api" }` without `allow_ffi: true` checks clean, and the tests of `api` are refused instead ([blood#2623](https://github.com/anomalyco/blood/issues/2623)).
-- **A `@c_symbol` and a provided layer's call do not go in one test.** A test that reads the address of a C symbol in place, and also calls through a layer, was refused by the back end: `multiple definition of local value named 'cfa_0'` ([blood#8580](https://github.com/anomalyco/blood/issues/8580)). Read the address in a function of its own.
+- **A `@c_symbol` and a provided layer's call do not go in one test.** A test that reads the address of a C symbol in place, and also calls through a layer, was refused by the back end: `multiple definition of local value named 'cfa_0'` ([blood#8580](https://github.com/anomalyco/blood/issues/8580)). Mended in Blood 0.0.26; before it, read the address in a function of its own.
 - **A derive on a function sees its signature and its doc comment, never its body.**
 - **What a deriver is handed can depend on what the folder built before.** The `needs` row of one function came in two orders from one commit ([blood#8538](https://github.com/anomalyco/blood/issues/8538)). Sort what you write out for a reader. Do not say "it differs by machine" until a fresh folder on the same machine has been tried.
 - **To move a linear value out of a field, use `std.mem.replace`.** `move r.step` is refused, and the first message does not say so.
@@ -20,6 +20,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **`f(clock())` asks the clock before `f` waits.** A build that took 1.7 s was reported as 2 ms. Hand the clock over, and ask it when the work is done.
 - **"First-party" does not mean pure Blood.** Blood's `ui` package carries C and Objective-C. Read what a package links.
 - **A newer compiler can close a gap that an older library leaned on.** Before you call it a compiler's fault, try the smallest form on both versions.
+- **A new default Blood can stop finished programs that build with an older one.** Blood 0.0.26 as the machine's default refused every package that pins 0.0.25, so games made the week before would not start. A program that starts `blood` names the version it was made with in `BLOOD_TOOLCHAIN`, unless somebody has set it already.
 
 ## Hot swap
 
@@ -34,6 +35,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A NaN has different bits on x86-64 and arm64**, `ffc00000` and `7fc00000`. Two machines that agree on every number still disagree on a hash that holds one.
 - **bbox3d and `std` do not agree on `sin` and `atan2`.** Each is the same on every chip, and they differ from each other. Use one, from one module.
 - **bbox3d stays on one thread under 256 awake bodies.** A test of its thread pool with a small world tests nothing unless you call `set_work_sizes(WorkSizes.LEAST)`.
+- **Time a step at the pace of a game.** Ticks one after the other keep threads awake that in a game have gone to sleep. And look at the 99th beside other work: a thread that is put aside holds up all the others.
+- **A state's hash can differ where the world does not.** bbox3d's snapshot holds its own count `sat_cache_hits`, and a world that was loaded counts otherwise with boxes or hulls on uneven triangles. Compare where bodies are before you look for a fault of physics.
 - **Text from a script is not text from a tape.** The direction of a look is rounded on its way to the tape, so the same tick drawn from each differs in its picture while every hash agrees. Compare pictures of two replays.
 
 - **A hash that folds two numbers with an exclusive or gives nought for two that are the same.** One crate over the border of two tiles was the same number to both, and what hung on it was taken for unchanged. Stir the first before the second comes in.
@@ -47,6 +50,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A planted fault can be caught by the wrong rule.** One went red because the shortened `PATH` had lost `grep`. Read why a check went red before you count it as proof.
 - **A table of planted faults must build the program it judges.** One used a program that was an hour old and lacked the rule under test, so a sound check looked blind.
 - **A runner of planted faults that is killed leaves its fault in the tree.** Read `git status` after it. Never `git add -A` while one runs.
+- **A line of code that is there twice is a fault that can no longer be planted.** Run a package's planted faults again after you change the package.
 - **Ask the truth of somebody else.** Whether there is a way was asked of physics on a lattice and not of the mesh that was on trial. It found doorways that the mesh had shut by where its voxels fell.
 - **A word that never says anything looks like one with nothing to say.** `kit.stands_on` was always empty, because bodies are numbered from 1; it stood in a test that only called it.
 - **To prove that something is absent, first find it where it is present.** We searched a program for a word that was never in any program, so the rule could not fail.
@@ -55,6 +59,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A limit that ends a hang must be far above what a busy machine takes.** 20 s was too short for a session of 18 s.
 - **A script that waits for "tick 180" hangs when a busy machine prints 181.** Wait for that tick or a later one.
 - **A check must prove that its subject happened.** The first test of skipping a scene passed, though the scene never began.
+- **A walk that loads rooms proves nothing unless it says which came and which went.** One test's player had never left the first two.
 - **Two builds of a game that share a scratch folder mix their sources.** The wrong image is then kept under a right id, and a planted fault "survived" by that.
 - **A comparison with not-a-number is false.** `d > limit` passed while the thing was nowhere. Ask `!(d < limit)`.
 - **Delete the old picture before you draw the new one.** After a failed shader the old file was judged as the new.
@@ -65,6 +70,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A script that works on Linux has not worked on macOS until it has run there.** There is no `/proc`, `wc -l` pads its number, and `/bin/sh` is bash 3.2, which broke on an odd backtick inside `$( )`. `/bin/bash -n` finds that in a second.
 - **On macOS, a program copied over an existing copy of itself is killed at its next start** ("Code Signature Invalid"). Copy it to a new name and move it into place.
 - **zsh does not split a variable into words.** `for v in "check a.json"; do program $v` gave the program one word, which it took for a file and opened a window for. Write such a loop for `bash`, and give a program that has a window a subcommand first, always.
+- **In zsh, `$RANDOM` inside `$(...)` repeats.** Do not make a name with it that must be the only one.
+- **A script takes its scratch from `TMPDIR` and its caches from `XDG_CACHE_HOME`**, never from a path of its own under the home folder. Another machine has other rules.
 - **`pgrep -f WORD` in a script given on the command line finds the script itself**, so a wait for other work never ends.
 - **Every `rm` names its folder as `"${X:?}/build"`.** A lost variable once made it `rm -rf /build`.
 
@@ -81,6 +88,9 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **An idle chip slows its clock until the work nearly fills the frame**, so the GPU times of a paced run hide a saving. Compare costs at full clock, and judge smoothness by late frames.
 - **Measure full screen, as the player starts it.** A window had a third fewer dots.
 - **Time a mend while it does its work.** One for turning was timed with a still camera, and called free.
+- **To compare two builds on a busy machine, count cycles and instructions, and run them by turns.** Instructions a tick stayed within 0.1% where cycles varied by half.
+- **Measure the speed before you take a setting for size.** `--opt=s` made the program a fifth smaller and the tick 15% slower.
+- **A back end that is chosen by a value while the program runs is linked, used or not.** Only a constant that is known when it is built takes it out.
 
 ## Metal
 
@@ -102,6 +112,11 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **Motion counts everything that carries a thing**, or the last pass smears it.
 - **Limit a light as one colour, by its strongest part.** Limited colour by colour, oak turned green.
 - **A missing value must look wrong on purpose**, not quietly plain.
+- **Draw once before the first tick.** The first picture of a game crashed, and only the window's own frames showed it.
+- **With rays, store the true answer of a shadow even on a face that is turned away.** Its neighbours read it, and an edge got white dots.
+- **One normal for the ray and for the sum.** Two gave dark specks.
+- **A ray meets what bends as it is drawn**, not as a thinned copy.
+- **With rays, one scene can draw to a few different pictures.** Draw it several times, and compare the sets.
 
 ## Characters and cameras
 
@@ -110,6 +125,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **Hold cloth against the walk itself, not against poses you made up.** A coat passed five invented poses, and on real stairs the knee came higher than the hip and through it.
 - **A foot that must be let go is lifted, not slid.** Sliding in an about-turn fell from 94 to 0.4 cm a second.
 - **When a clip must end facing one way, correct its turn at every tick.** The blend at its start eats a part of the turn.
+- **Measure a turn at several moments of the stride.** One tape faced its way in 0.85 s, and others never came round.
 - **When you feel for the ground ahead, take off the slope you stand on**, or every slope is a step.
 - **Look ahead by distance, not by time.** By time you miss thin things at speed.
 - **Measure play alone before you set a bound for a hand-over.** 40 mm a tick was written down for the hips, and the figure does 126 with no scene at all.
@@ -131,3 +147,11 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 - **A branch that is never taken still moves dots.** A shader's compiler orders its sums otherwise once more code stands beside them. If old pictures must hold to the dot, build the new thing into a second form of the shader and leave the first alone.
 - **A mirror's near plane needs a skin.** Cut off exactly at the surface, a pale strip showed at the foot of every wall that stands in it. Four millimetres took it away but for a line one dot high at the flattest angle.
+- **An arrow was a hairline on the chip and an arrow in the test.** The software painter and the shader both cut a tail that is wider than its plate, each to another box. A twin only holds what its picture has in it: every new shape goes into the picture that both draw.
+- **A judge that reckons with upright boxes finds fault with everything that is turned.** Two rows of a card at three degrees "lay over each other". Ask places of the picture whether they lie in both, and keep the boxes for finding out quickly that nothing touches.
+- **What is behind the camera projects upside down.** A mark over a man behind the player was held at the top of the picture, for his head is higher than one's eyes. Behind, only the side counts, and the further behind, the nearer to the middle of the foot.
+- **A recipe's constant was a new game's constant.** Every file of a game is one namespace, and a page said `const INK` where the starter's own words file said it too: the recipe no longer built. What a starter's file names, no page may name; `recipes.py` puts every page into a new game and finds it.
+- **"It never jumps" was held by a test in which it was never seen to move.** The picture in which a prompt changes sides is blank, and the test forgot at a blank picture what came before: a change made at once passed. The planted fault told. A test of a movement says also that the movement happened.
+- **A page asked a game for its files only if it named a model or a picture.** Marble brought letters and nothing else, so its page stopped at the first picture, while the app, the look and the film were well. A new kind of file is tried in every way that a game goes out.
+- **An app's picture of itself had no words, and nobody had missed them.** It is drawn beside the window's own way, and what the window learnt it had not. It was seen only because the picture was held beside `look`'s of the same tick.
+- **A tape plays the image that made it.** A picture looked at over an old tape shows the old words. Load anew after a change of what is only seen.

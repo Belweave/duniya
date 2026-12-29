@@ -49,7 +49,7 @@ let w = built.world
 if live.asked(args) is .Some(a) { return play.rehearse(a, move w, built.moving) }   // see "The rehearsal"
 
 let s = play.start(play.Setup {
-    sources: live.Sources { api: "pkg/api/src", game: "game/src", scratch, toolchain: "0.0.25", kept },
+    sources: live.Sources { api: "pkg/api/src", game: "game/src", scratch, toolchain: "0.0.26", kept },
     rehearser: [std.sys.Process.self_path()?],
     bodies: built.moving.clone(),                 // what the game may name, in this order
 }) { => std.sys.Clock.now() }?

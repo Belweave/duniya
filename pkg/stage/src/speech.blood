@@ -1,4 +1,5 @@
-/// The words of a game that says them with `kit.Say`, and its pause menu, over a picture. A prompt names the key or the button of the device used last.
+/// What a game has on its screen (`kit.Screen`), measured, laid out and put on a canvas for one picture. What it looks like is all the game's; what is worked out here is
+/// how large everything is, where it stands, that it keeps off the player and stays inside, and what is written on the key or the button of the device used last.
 namespace stage
 
 /// What is written on the key or the button. A program does not know who made a pad, so it says both names. A key is the first of the game's that does it.
@@ -18,25 +19,447 @@ fn letter_of(keys: Vec<kit.Bind>, k: kit.Key) -> str {
     "?"
 }
 
-/// The canvas, kept from picture to picture, and the menu.
-pub struct Speech { pub canvas: text.Canvas, menu: text.Menu }
-pub fn Speech.new() -> Speech { Speech { canvas: text.Canvas.new(), menu: text.Menu { title: "Paused", entries: ["Go on", "Leave"] } } }
+/// The canvas, kept from picture to picture, with the game's faces and pictures on it, and which marks have gone to which side of the player.
+pub struct Speech {
+    pub canvas: text.Canvas
+    /// What the canvas is dressed with (`Dressing.mark`), and the names of the faces and pictures by their numbers.
+    priv dressed: u64 = 0
+    priv faces: Vec<str> = []
+    priv pictures: Vec<str> = []
+    /// Files that a screen named and that were not there: said by `look`.
+    lacks: Vec<str> = []
+    priv sides: Vec<Side> = []
+    /// Where the anchor of the mark that is being drawn is, for the tails of its plates.
+    priv anchor: Option<text.Spot> = .None
+    priv keys: Vec<kit.Bind> = []
+    priv device: Device = .Keys
+    sight: Standing = Standing {}
+    /// How many dots at each side of a picture a phone's corners and its notch may hide: left, top, right, foot.
+    insets: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+/// Which side of the player's figure a mark has gone to, and how far it is seen while it changes over.
+@derive(Copy) priv struct Side { name: u64, at: u8 = 0, next: u8 = 0, seen: f32 = 1.0, used: bool = true }
+pub fn Speech.new() -> Speech { Speech { canvas: text.Canvas.new() } }
 
-/// Puts what is said on the canvas, for a picture of `size`. Answers whether there is a word on it.
-pub fn Speech.put(mut w: Speech, s: kit.Say, keys: Vec<kit.Bind>, device: Device, pause: text.Pause, size: gfx.Size) -> bool {
+/// Lays the game's faces and pictures ready, once for each set of them.
+pub fn Speech.dress(mut w: Speech, d: Dressing) {
+    if d.mark == w.dressed { return }
+    w.canvas = text.Canvas.new()
+    w.dressed = d.mark
+    w.faces.clear()
+    w.pictures.clear()
+    for f in d.files {
+        if is_face(f.file) {
+            if text.Font.parse(f.file, f.bytes.clone()) is .Ok(font) { let _ = w.canvas.atlas.add(font.clone()); w.faces.push(f.file.clone()) }
+        } else if (try picture_in(f.file, f.bytes)) is .Ok(p) {
+            if w.canvas.sheet.add(f.file, p.w, p.h, p.pixels) is .Some(_) { w.pictures.push(f.file.clone()) }
+        }
+    }
+}
+fn Speech.face(mut w: Speech, file: str) -> u32 {
+    if file.is_empty() { return 0 }
+    for i in 0..w.faces.len() { if w.faces[i] == file { return i.to_u32() + 1 } }
+    w.lack(file)
+    0
+}
+fn Speech.lack(mut w: Speech, file: str) { if !w.lacks.contains(file) { w.lacks.push(file.clone()) } }
+fn Speech.print(mut w: Speech, file: str) -> Option<u32> {
+    for i in 0..w.pictures.len() { if w.pictures[i] == file { return .Some(i.to_u32()) } }
+    w.lack(file)
+    .None
+}
+
+fn colour_of(t: kit.Tone) -> text.Colour { text.rgba(t.hex, std.f32.clamp(t.covers, 0.0, 1.0)) }
+fn aligned(s: kit.Side) -> text.Align { match s { .Start => .Left, .Middle => .Centre, .End => .Right } }
+/// The share of the room left over that lies before a thing.
+fn before_it(s: kit.Side) -> f32 { match s { .Start => 0.0, .Middle => 0.5, .End => 1.0 } }
+fn Speech.style(mut w: Speech, i: kit.Ink, digits: bool) -> text.Style {
+    let u = w.canvas.unit
+    text.Style {
+        size: i.size * u, colour: colour_of(i.tone), align: aligned(i.lies), line: i.line, even: i.even, face: w.face(i.face), apart: i.apart, digits, slant: i.slant
+        edge: i.edge * u, edge_colour: colour_of(i.edge_tone), shade: colour_of(i.shade), soft: i.soft * u, drop: text.spot(i.right * u, i.down * u)
+    }
+}
+
+// ---- how large -----------------------------------------------------------------------------
+
+fn narrower(most: f32, units: f32, u: f32) -> f32 { if units > 0.0 { std.f32.min(most, units * u) } else { most } }
+/// How much room a part takes, in dots, with its plate, if its lines may be `most` wide.
+fn Speech.size(mut w: Speech, p: kit.Part, most: f32) -> text.Spot {
+    let u = w.canvas.unit
+    let (px, py) = if p.plate is .Some(b) { (b.pad * u * 2.0, b.pad_high * u * 2.0) } else { (0.0f32, 0.0f32) }
+    let s = w.inner(p, narrower(most, p.most, u) - px)
+    text.spot(std.f32.max(s.x + px, p.wide * u), std.f32.max(s.y + py, p.high * u))
+}
+fn Speech.inner(mut w: Speech, p: kit.Part, most: f32) -> text.Spot {
+    let u = w.canvas.unit
+    match p.is {
+        .Words { text: said, ink, digits } => { let s = w.style(ink, digits); let (a, b) = w.canvas.measure(said, s, std.f32.max(most, 1.0)); text.spot(a, b) },
+        .Cap { key, ink } => { let s = w.style(ink, false); let word = key_word(key, w.device, w.keys); let (a, b) = w.canvas.measure(word, s, 0.0); text.spot(std.f32.max(a, b), b) },
+        .Bar { long, thick, up, .. } => if up { text.spot(thick * u, long * u) } else { text.spot(long * u, thick * u) },
+        .Ring { wide, .. } => text.spot(wide * u, wide * u),
+        .Lines { points, .. } => { let (x, y) = (0.0f32, 0.0f32); for q in points { x = std.f32.max(x, q.x); y = std.f32.max(y, q.y) }; text.spot(x * u, y * u) },
+        .Picture { file, wide, high, .. } => { let shape: f32 = if w.print(file) is .Some(n) { w.canvas.sheet.shape(n) } else { 1.0 }; text.spot(wide * u, if high > 0.0 { high * u } else { wide * u / shape }) },
+        .Space { .. } => text.spot(0.0, 0.0),
+        .Row { gap, parts } => {
+            let (x, y, left) = (0.0f32, 0.0f32, most)
+            for i in 0..parts.len() {
+                let s = w.size(parts[i], left)
+                let g = if i > 0 { gap * u } else { 0.0 }
+                x += s.x + g
+                left -= s.x + gap * u
+                y = std.f32.max(y, s.y)
+            }
+            text.spot(x, y)
+        },
+        .Column { gap, parts } => {
+            let (x, y) = (0.0f32, 0.0f32)
+            for i in 0..parts.len() { let s = w.size(parts[i], most); x = std.f32.max(x, s.x); y += s.y + if i > 0 { gap * u } else { 0.0 } }
+            text.spot(x, y)
+        },
+        .Pile { parts } => {
+            let (x, y) = (0.0f32, 0.0f32)
+            for q in parts { let s = w.size(q, most); x = std.f32.max(x, s.x); y = std.f32.max(y, s.y) }
+            text.spot(x, y)
+        },
+    }
+}
+/// How many things of a row or a column take what is left over.
+fn fillers(parts: Vec<kit.Part>) -> u64 {
+    let n: u64 = 0
+    for p in parts { if p.is is .Space { fills } { if fills { n += 1 } } }
+    n
+}
+/// Whether a part grows with the room it is given.
+fn stretches(p: kit.Part) -> bool { if p.is is .Row { parts, .. } { fillers(parts) > 0 } else { false } }
+
+// ---- put down ------------------------------------------------------------------------------
+
+/// Draws a part into the room it was given. Its lines may be `most` wide, as when it was measured.
+fn Speech.lay(mut w: Speech, p: kit.Part, room: text.Rect, most: f32) {
+    let u = w.canvas.unit
+    let was = w.canvas.way
+    if p.seen <= 0.0 { return }
+    if p.right != 0.0 || p.down != 0.0 { let (x, y) = was.at(p.right * u, p.down * u); w.canvas.way.x = x; w.canvas.way.y = y }
+    if p.turn != 0.0 || p.grown != 1.0 { w.canvas.way = w.canvas.way.turned(room.x + room.w * 0.5, room.y + room.h * 0.5, p.turn, p.grown) }
+    w.canvas.way.seen = was.seen * std.f32.min(p.seen, 1.0)
+    let (r, width) = (room, narrower(most, p.most, u))
+    if p.plate is .Some(b) {
+        w.plate(b, room)
+        r = room.grown(0.0 - b.pad * u, 0.0 - b.pad_high * u)
+        width -= b.pad * u * 2.0
+    }
+    w.lay_inner(p, r, width)
+    w.canvas.way = was
+}
+fn Speech.plate(mut w: Speech, b: kit.Plate, room: text.Rect) {
+    let u = w.canvas.unit
+    if !b.picture.is_empty() {
+        if w.print(b.picture) is .Some(n) { w.canvas.picture(room, n, colour_of(b.tone), b.round * u, b.border, b.wide * u) }
+        return
+    }
+    let tip = text.spot(0.0, 0.0)
+    let tail: f32 = 0.0
+    if b.tail > 0.0 && w.anchor is .Some(a) {
+        // Where the mark's place is from the plate's middle, before the plate is turned and scaled.
+        let way = w.canvas.way
+        let (mx, my) = way.at(room.x + room.w * 0.5, room.y + room.h * 0.5)
+        let (dx, dy) = ((a.x - mx) / way.scale, (a.y - my) / way.scale)
+        let (x, y) = (dx * way.cos + dy * way.sin, dy * way.cos - dx * way.sin)
+        // From where it leaves the plate it is no longer than it may be.
+        let k = std.f32.max(x.abs() / (room.w * 0.5), y.abs() / (room.h * 0.5))
+        if k > 1.05 {
+            let (ex, ey) = (x / k, y / k)
+            let long = std.f32.hypot(x - ex, y - ey)
+            let part = std.f32.min(b.tail_long * u / std.f32.max(long, 0.001), 1.0)
+            tip = text.spot(ex + (x - ex) * part, ey + (y - ey) * part)
+            tail = b.tail * u
+        }
+    }
+    w.canvas.board(room, text.Board {
+        fill: colour_of(b.tone), round: b.round * u, edge: b.edge * u, edge_colour: colour_of(b.edge_tone), shade: colour_of(b.shade), soft: b.soft * u, drop: text.spot(b.right * u, b.down * u)
+        tip, tail, rough: b.rough * u, ends: b.torn, seed: b.seed
+    })
+}
+/// A box of `s` in a room that may be larger.
+fn placed_in(room: text.Rect, s: text.Spot, how: kit.Side) -> text.Rect { text.rect(room.x + (room.w - s.x) * before_it(how), room.y + (room.h - s.y) * 0.5, s.x, s.y) }
+/// Words into a box as large as they are. The canvas breaks them for `width` and puts the block into it by how its lines lie.
+fn Speech.write(mut w: Speech, said: str, s: text.Style, box: text.Rect, width: f32) {
+    let more = if width > 0.0 { width - box.w } else { 0.0 }
+    let x = match s.align { .Left => box.x, .Centre => box.x - more * 0.5, .Right => box.x - more }
+    let _ = w.canvas.words(said, text.rect(x, box.y, if width > 0.0 { width } else { 0.0 }, box.h), if width > 0.0 { s } else { text.Style { align: .Left, ..s } })
+}
+fn Speech.lay_inner(mut w: Speech, p: kit.Part, room: text.Rect, most: f32) {
+    let u = w.canvas.unit
+    match p.is {
+        .Words { text: said, ink, digits } => {
+            let s = w.style(ink, digits)
+            let width = std.f32.max(most, 1.0)
+            let (a, b) = w.canvas.measure(said, s, width)
+            w.write(said, s, placed_in(room, text.spot(a, b), p.lies), width)
+        },
+        .Cap { key, ink } => {
+            let s = w.style(ink, false)
+            let word = key_word(key, w.device, w.keys)
+            let (a, b) = w.canvas.measure(word, s, 0.0)
+            w.write(word, s, placed_in(room, text.spot(a, b), .Middle), 0.0)
+        },
+        .Bar { part, long, thick, tone, back, up } => {
+            let r = placed_in(room, if up { text.spot(thick * u, long * u) } else { text.spot(long * u, thick * u) }, p.lies)
+            let k = std.f32.clamp(part, 0.0, 1.0)
+            let round = thick * u * 0.5
+            if back.covers > 0.0 { w.canvas.plate(r, colour_of(back), round) }
+            if k > 0.0 { w.canvas.plate(if up { text.rect(r.x, r.y + r.h * (1.0 - k), r.w, r.h * k) } else { text.rect(r.x, r.y, r.w * k, r.h) }, colour_of(tone), round) }
+        },
+        .Ring { part, from, wide, thick, tone, back } => {
+            let r = placed_in(room, text.spot(wide * u, wide * u), p.lies)
+            if back.covers > 0.0 && part < 1.0 { w.canvas.ring(r, thick * u, 0.0, 1.0, text.Board { fill: colour_of(back) }) }
+            w.canvas.ring(r, thick * u, from, part, text.Board { fill: colour_of(tone) })
+        },
+        .Lines { points, thick, tone, shade, soft } => {
+            let s = w.inner(p, most)
+            let r = placed_in(room, s, p.lies)
+            for i in 1..points.len() { w.canvas.line(text.spot(r.x + points[i - 1].x * u, r.y + points[i - 1].y * u), text.spot(r.x + points[i].x * u, r.y + points[i].y * u), thick * u, colour_of(tone), colour_of(shade), soft * u) }
+        },
+        .Picture { file, tone, round, .. } => {
+            let s = w.inner(p, most)
+            if w.print(file) is .Some(n) { w.canvas.picture(placed_in(room, s, p.lies), n, colour_of(tone), round * u, 0.0, 0.0) }
+        },
+        .Space { .. } => {},
+        .Row { gap, parts } => {
+            let s = w.inner(p, most)
+            let n = fillers(parts)
+            let over = std.f32.max(room.w - s.x, 0.0)
+            let (x, left) = (room.x, most)
+            for i in 0..parts.len() {
+                let a = w.size(parts[i], left)
+                if parts[i].is is .Space { fills } { if fills { x += over / n.to_f32() } }
+                w.lay(parts[i], text.rect(x, room.y + (room.h - a.y) * before_it(p.lies), a.x, a.y), left)
+                x += a.x + gap * u
+                left -= a.x + gap * u
+            }
+        },
+        .Column { gap, parts } => {
+            let s = w.inner(p, most)
+            let n = fillers(parts)
+            let over = std.f32.max(room.h - s.y, 0.0)
+            let y = room.y
+            for i in 0..parts.len() {
+                let a = w.size(parts[i], most)
+                if parts[i].is is .Space { fills } { if fills { y += over / n.to_f32() } }
+                let wide = if stretches(parts[i]) { room.w } else { a.x }
+                w.lay(parts[i], text.rect(room.x + (room.w - wide) * before_it(p.lies), y, wide, a.y), most)
+                y += a.y + gap * u
+            }
+        },
+        .Pile { parts } => for q in parts { let a = w.size(q, most); w.lay(q, placed_in(room, a, p.lies), most) },
+    }
+}
+
+// ---- where ---------------------------------------------------------------------------------
+
+const LEFT: u8 = 1
+const RIGHT: u8 = 2
+const ABOVE: u8 = 3
+const BELOW: u8 = 4
+/// How long a mark takes to go out on one side of the player, and to come back on the other, in seconds.
+const OVER_TO: f32 = 0.12
+
+/// Where a mark's box goes to be off the figure on one side, and whether there is room for it.
+fn beside(box: text.Rect, f: text.Rect, side: u8, within: text.Rect) -> (text.Rect, bool) {
+    let to = match side {
+        1 => text.rect(std.f32.min(box.x, f.x - box.w), box.y, box.w, box.h)
+        2 => text.rect(std.f32.max(box.x, f.right()), box.y, box.w, box.h)
+        3 => text.rect(box.x, std.f32.min(box.y, f.y - box.h), box.w, box.h)
+        _ => text.rect(box.x, std.f32.max(box.y, f.bottom()), box.w, box.h)
+    }
+    let kept = inside(to, within)
+    (kept, kept == to || kept.cut(f).w <= 0.5 || kept.cut(f).h <= 0.5)
+}
+fn inside(r: text.Rect, within: text.Rect) -> text.Rect {
+    // What is too large for its room begins where the room does.
+    text.Rect { x: std.f32.max(std.f32.min(r.x, within.right() - r.w), within.x), y: std.f32.max(std.f32.min(r.y, within.bottom() - r.h), within.y), ..r }
+}
+fn far(a: text.Rect, b: text.Rect) -> f32 { std.f32.hypot(a.x - b.x, a.y - b.y) }
+
+/// Keeps a mark's box off the figure: it is pushed along as far as it has to be, so that it moves no faster than the picture does. When the other side has become much
+/// nearer it goes out here and comes back there, and never crosses the figure. How far it is seen meanwhile is the second answer.
+fn Speech.off(mut w: Speech, name: u64, box: text.Rect, f: text.Rect, within: text.Rect, seconds: Option<f32>) -> (text.Rect, f32) {
+    let k = w.sides.len()
+    for i in 0..w.sides.len() { if w.sides[i].name == name { k = i } }
+    let touches = box.cut(f).w > 0.0 && box.cut(f).h > 0.0
+    if k == w.sides.len() { w.sides.push(Side { name }) }
+    let s = w.sides[k]
+    s.used = true
+    if !touches {
+        w.sides[k] = Side { name, seen: if seconds is .Some(dt) { std.f32.min(s.seen + dt / OVER_TO, 1.0) } else { 1.0 } }
+        return (box, w.sides[k].seen)
+    }
+    let (best, least) = (0u8, 1.0e9f32)
+    let mine: f32 = 1.0e9
+    for side in [LEFT, RIGHT, ABOVE, BELOW] {
+        let (to, fits) = beside(box, f, side, within)
+        if !fits { continue }
+        // Beside somebody is a better place than over their head, and that a better one than at their feet.
+        let d = far(to, box) * (if side == ABOVE { 1.3 } else if side == BELOW { 1.8 } else { 1.0 })
+        if side == s.at { mine = d }
+        if d < least { least = d; best = side }
+    }
+    if best == 0 { w.sides[k] = s; return (box, s.seen) }
+    let step = if seconds is .Some(dt) { dt / OVER_TO } else { 1.0e9 }
+    if s.at == 0 || seconds is .None { s.at = best; s.next = best; s.seen = if seconds is .None { 1.0 } else { s.seen } }
+    else if mine > least * 1.35 + 24.0 * w.canvas.unit { s.next = best }
+    if s.next != s.at {
+        s.seen -= step
+        if s.seen <= 0.0 || mine >= 1.0e9 { s.seen = 0.0; s.at = s.next }
+    } else { s.seen = std.f32.min(s.seen + step, 1.0) }
+    w.sides[k] = s
+    (beside(box, f, s.at, within).0, s.seen)
+}
+
+/// From the middle of `within` towards a place, as far as its rim: what is ahead and inside stays where it is.
+fn at_rim(x: f32, y: f32, deep: f32, within: text.Rect) -> (text.Spot, bool) {
+    let (mx, my) = (within.x + within.w * 0.5, within.y + within.h * 0.5)
+    // Behind the camera `x` and `y` only say which way: down along the side it is on and to the middle of the foot when it is right behind, also when it is higher than one's eyes.
+    let (dx, dy) = if deep < 0.05 { (x, y - std.f32.min(deep, 0.0) * within.h * 6.0) } else { (x - mx, y - my) }
+    let k = std.f32.max(dx.abs() / std.f32.max(within.w * 0.5, 1.0), dy.abs() / std.f32.max(within.h * 0.5, 1.0))
+    if deep >= 0.05 && k <= 1.0 { return (text.spot(x, y), false) }
+    if k < 0.0001 { return (text.spot(mx, within.bottom()), true) }
+    (text.spot(mx + dx / k, my + dy / k), true)
+}
+
+/// Puts a game's screen on the canvas, for a picture of `size` dots, and answers whether there is anything on it. `sight` in here says where everything is; `seconds` is the
+/// time since the picture before, and none for a picture that has none before it.
+pub fn Speech.put(mut w: Speech, screen: kit.Screen, keys: Vec<kit.Bind>, device: Device, size: gfx.Size, seconds: Option<f32>) -> bool {
     w.canvas.begin(size.width, size.height)
-    if s.left > 0 { let _ = w.canvas.subtitle(text.Line { who: s.who.clone(), words: s.line.clone(), from: 0, until: 1 }, 0) }
-    if s.prompt is .Some(p) { w.canvas.prompt(text.Action { key: key_word(p.key, device, keys), does: p.does.clone() }) }
-    let _ = w.canvas.pause(w.menu, pause)
+    w.lacks.clear()
+    if w.keys != keys { w.keys = keys.clone() }
+    w.device = device
+    let (wide, high, u) = (size.width.to_f32(), size.height.to_f32(), w.canvas.unit)
+    let safe = text.rect(w.insets[0], w.insets[1], wide - w.insets[0] - w.insets[2], high - w.insets[1] - w.insets[3])
+    w.canvas.safe = safe
+    let lens: Option<gfx.Lens> = if w.sight.camera is .Some(c) { .Some(c.lens(size)) } else { .None }
+    if lens is .Some(l) && w.sight.figure is .Some(f) { w.canvas.figure = f.shown(l, size) }
+    for s in mut w.sides { s.used = false }
+    for i in 0..screen.marks.len() {
+        let m: view kit.Mark = screen.marks[i]
+        let s = if i < w.sight.places.len() { w.sight.places[i] } else { Stood { seen: m.seen, grown: m.grown, turn: m.turn } }
+        if s.seen <= 0.003 || s.grown <= 0.0 { continue }
+        w.mark(m, s, lens, size, safe, u, seconds)
+    }
+    for i in 0..w.sides.len() { let n = w.sides.len() - 1 - i; if !w.sides[n].used { let _ = try w.sides.swap_remove(n) } }
     !w.canvas.items.is_empty()
 }
 
-/// The words over the next picture of the deferred frame, or of the small renderer. Why not, or nothing.
-pub fn Speech.over_lit(mut w: Speech, r: Run, device: Device, pause: text.Pause, size: gfx.Size) -> str needs { gfx.Frames } {
-    if size.dots() == 0 || !w.put(r.say, r.keys, device, pause, size) { return "" }
+fn Speech.mark(mut w: Speech, m: kit.Mark, s: Stood, lens: Option<gfx.Lens>, size: gfx.Size, safe: text.Rect, u: f32, seconds: Option<f32>) {
+    let still = w.canvas.way
+    if m.at is .All {
+        let all = text.rect(0.0, 0.0, size.width.to_f32(), size.height.to_f32())
+        w.canvas.way = text.Way { seen: still.seen * std.f32.min(s.seen, 1.0), ..still }
+        w.canvas.opens(m.name, .None, m.covers)
+        w.lay(m.is, all, all.w)
+        w.canvas.closes()
+        w.canvas.way = still
+        return
+    }
+    let within = safe.grown(0.0 - m.margin * u, 0.0 - m.margin * u)
+    let own = w.size(m.is, within.w)
+    let (bw, bh) = (own.x * s.grown, own.y * s.grown)
+    let seen = std.f32.min(s.seen, 1.0)
+    let anchor: Option<text.Spot> = .None
+    let (at, out) = (text.spot(0.0, 0.0), false)
+    let moves = false
+    match m.at {
+        .On { x, y } => { at = text.spot(within.x + within.w * x, within.y + within.h * y) },
+        _ => {
+            let (.Some(l), true) = (lens, s.known) else { return }
+            moves = true
+            let (x, y, deep) = shown_at(l, size, s.at)
+            match m.rim {
+                .Goes => {
+                    if deep < 0.05 { return }
+                    // It goes out over the last stretch before its place leaves the picture.
+                    let off = std.f32.max(std.f32.max(0.0 - x, x - size.width.to_f32()), std.f32.max(0.0 - y, y - size.height.to_f32()))
+                    seen = seen * std.f32.clamp(1.0 - off / (50.0 * u), 0.0, 1.0)
+                    if seen <= 0.003 { return }
+                    at = text.spot(x, y)
+                    anchor = .Some(at)
+                },
+                .Stays | .Points { .. } => {
+                    let (to, gone) = at_rim(x, y, deep, within)
+                    at = to
+                    out = gone
+                    if !gone { anchor = .Some(to) }
+                },
+            }
+        },
+    }
+    let arrow: f32 = if m.rim is .Points { long, .. } { long * u } else { 0.0 }
+    let room = if arrow > 0.0 { within.grown(0.0 - arrow, 0.0 - arrow) } else { within }
+    let box = text.rect(at.x - bw * m.own_x + m.right * u, at.y - bh * m.own_y + m.down * u, bw, bh)
+    box = inside(box, if m.at is .On { .. } { within } else { room })
+    if m.off_player is .Some(gap) && w.canvas.figure is .Some(f) {
+        let (to, part) = w.off(api.name_hash(m.name), box, f.grown(gap * u, gap * u), room, seconds)
+        box = to
+        seen = seen * part
+        if seen <= 0.003 { return }
+    }
+    // What stands on the screen stands on whole dots; what goes with the world glides.
+    if !moves && m.off_player is .None { box.x = (box.x + 0.5).floor(); box.y = (box.y + 0.5).floor() }
+    let middle = text.spot(box.x + bw * 0.5, box.y + bh * 0.5)
+    w.canvas.way = text.Way { seen: seen * still.seen, ..still }
+    if m.thread is .Some(t) && anchor is .Some(a) { w.thread(t, box, a, u) }
+    let about: Option<text.Rect> = if s.bulk is .Some(b) && lens is .Some(l) && !(m.at is .Over { name: "player", .. }) { b.shown(l, size) } else { .None }
+    w.canvas.opens(m.name, about, m.covers)
+    if out && m.rim is .Points { long, tone } {
+        // An arrow on that side of the mark where its place is.
+        let (dx, dy) = (at.x - (within.x + within.w * 0.5), at.y - (within.y + within.h * 0.5))
+        let far = std.f32.max(std.f32.hypot(dx, dy), 0.001)
+        let (nx, ny) = (dx / far, dy / far)
+        let k = std.f32.min(if nx.abs() > 0.001 { bw * 0.5 / nx.abs() } else { 1.0e9 }, if ny.abs() > 0.001 { bh * 0.5 / ny.abs() } else { 1.0e9 })
+        let foot = k + long * u * 0.12
+        w.canvas.way.x = middle.x + nx * foot
+        w.canvas.way.y = middle.y + ny * foot
+        w.canvas.way.cos = nx
+        w.canvas.way.sin = ny
+        w.canvas.board(text.rect(-0.5, -0.5, 1.0, 1.0), text.Board { fill: colour_of(tone), tip: text.spot(long * u * 0.88, 0.0), tail: long * u * 0.72 })
+        w.canvas.way = text.Way { seen: seen * still.seen, ..still }
+    }
+    w.anchor = anchor
+    w.canvas.way.x = middle.x - own.x * 0.5
+    w.canvas.way.y = middle.y - own.y * 0.5
+    if s.turn != 0.0 || s.grown != 1.0 { w.canvas.way = w.canvas.way.turned(own.x * 0.5, own.y * 0.5, s.turn, s.grown) }
+    w.lay(m.is, text.rect(0.0, 0.0, own.x, own.y), within.w)
+    w.canvas.closes()
+    w.anchor = .None
+    w.canvas.way = still
+}
+/// A line from the nearest place of a mark's rim to where its thing is.
+fn Speech.thread(mut w: Speech, t: kit.Thread, box: text.Rect, a: text.Spot, u: f32) {
+    let from = text.spot(std.f32.clamp(a.x, box.x, box.right()), std.f32.clamp(a.y, box.y, box.bottom()))
+    if std.f32.hypot(a.x - from.x, a.y - from.y) > 4.0 * u { w.canvas.line(from, a, t.thick * u, colour_of(t.tone), colour_of(t.shade), t.soft * u) }
+    if t.dot > 0.0 {
+        let r = text.rect(a.x - t.dot * u * 0.5, a.y - t.dot * u * 0.5, t.dot * u, t.dot * u)
+        w.canvas.ring(r, t.dot * u, 0.0, 1.0, text.Board { fill: colour_of(t.tone), shade: colour_of(t.shade), soft: t.soft * u })
+    }
+}
+
+/// The screen of a run over the next picture of the deferred frame. The game is asked for it anew when the picture is another one than it was told of. Why it could not, or nothing.
+pub fn Speech.over_lit(mut w: Speech, mut r: Run, s: play.Session, l: Looked, h: Hand, size: gfx.Size) -> str needs { gfx.Frames, api.Ask } {
+    if size.dots() == 0 || !w.over(mut r, s, l, h.device, h.pause, size, .Some(h.seconds)) { return "" }
     if (try gfx.Frames.write(mut w.canvas)) is .Err(e) { e.why.clone() } else { "" }
 }
-pub fn Speech.over_small(mut w: Speech, r: Run, device: Device, pause: text.Pause, size: gfx.Size) -> str needs { gfx.Gpu } {
-    if size.dots() == 0 || !w.put(r.say, r.keys, device, pause, size) { return "" }
-    if (try gfx.Gpu.write(mut w.canvas)) is .Err(e) { e.why.clone() } else { "" }
+/// What `over_lit` puts on the canvas. With no `seconds` it is a picture for itself, and nothing in it is on its way.
+pub fn Speech.over(mut w: Speech, mut r: Run, s: play.Session, l: Looked, device: Device, pause: text.Pause, size: gfx.Size, seconds: Option<f32>) -> bool needs { api.Ask } {
+    w.dress(r.room.screen)
+    r.screen_for(s, frame_for(size, device, pause))
+    r.sight(l.seen, l.t, mut w.sight)
+    w.put(r.screen, r.keys, device, size, seconds)
 }
+/// The same of what somebody else laid ready, and of files that are `dress`ed already.
+pub fn Speech.lays(mut w: Speech, l: Laid, device: Device, size: gfx.Size, seconds: Option<f32>) -> bool {
+    w.sight = l.standing.clone()
+    w.put(l.screen, l.keys, device, size, seconds)
+}
+/// Files that a screen names and that are not in the list of `kit.draws`: words fall back to the engine's plain face, and a picture is left out.
+pub fn Speech.lacking(w: Speech) -> Vec<str> { ["`$f` is not in the list of files that `kit.draws` is given in door.blood" for f in w.lacks] }

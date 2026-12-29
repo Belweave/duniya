@@ -4,8 +4,9 @@ namespace text
 
 /// `Cut`: more words than room, a word broken inside, or words off the picture. `Overlap`: over or under something else.
 /// `Faint`: too little contrast over the worst picture that could lie behind. `Missing`: a letter that was not drawn.
-/// `Small`: too few dots. `Brief`: gone before it can be read.
-@derive(Copy, Eq, Show) pub enum Fault { Cut, Overlap, Faint, Missing, Small, Brief }
+/// `Small`: too few dots. `Brief`: gone before it can be read. And of the things that `Canvas.opens` names: `OnFigure`: it lies over the player's figure.
+/// `OnThing`: it hides what it is about. `Unsafe`: outside of what a phone surely shows. `SamePlace`: two of them on one place.
+@derive(Copy, Eq, Show) pub enum Fault { Cut, Overlap, Faint, Missing, Small, Brief, OnFigure, OnThing, Unsafe, SamePlace }
 /// Something wrong, and a sentence that says which words, what and by how much.
 pub struct Problem { pub fault: Fault, pub text: str }
 
@@ -15,6 +16,11 @@ pub const LEAST_CONTRAST: f32 = 4.5
 pub const LEAST_DOTS: f32 = 14.0
 /// Letters a second that a reader is asked to take in at most, and the shortest a line may stand. Ours, chosen and not measured.
 pub const MOST_LETTERS_A_SECOND: u64 = 20
+/// A thing may lie over this share of the player's figure, and over this share of what it is about.
+pub const FIGURE_COVERED: f32 = 0.06
+/// Over the head, the upper sixth of the figure, it may lie over this share of that alone: a line across a face is little of the whole.
+pub const HEAD_COVERED: f32 = 0.15
+pub const THING_COVERED: f32 = 0.35
 const TICKS_A_SECOND: u64 = 60
 const LEAST_TICKS: u64 = 60
 
@@ -40,21 +46,74 @@ fn code(n: u32) -> str {
     out
 }
 
-/// The darkest and the brightest that can lie behind `at`, given that the picture may be anything from black to white:
-/// `items` are the plates and letters that were put down before the words.
-fn ground(items: [Item], before: u64, at: Rect) -> (f32, f32) {
-    let (lo, hi) = (0.0f32, 1.0f32)
-    for i in 0..before {
-        let p = items[i]
-        if !(p.kind is .Plate) { continue }
-        let r = rect(p.x, p.y, p.w, p.h)
-        let common = r.cut(at)
+/// Whether all four corners of `r`, laid down by `w`, are on the body of a plate or a picture, however either is turned.
+fn Item.under(i: Item, r: Rect, w: Way) -> bool {
+    for (cx, cy) in [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())] {
+        let (px, py) = w.at(cx, cy)
+        let (dx, dy) = (px - i.x, py - i.y)
+        let (x, y) = (dx * i.cos + dy * i.sin, dy * i.cos - dx * i.sin)
+        if x.abs() > i.w * 0.5 + 0.5 || y.abs() > i.h * 0.5 + 0.5 { return false }
+    }
+    true
+}
+/// The upright box around `r` once `w` has laid it down.
+fn Way.box(w: Way, r: Rect) -> Rect {
+    if w == (Way {}) { return r }
+    let (x, y) = w.at(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    let (hx, hy) = (r.w * 0.5 * w.scale, r.h * 0.5 * w.scale)
+    let (a, b) = (w.cos.abs() * hx + w.sin.abs() * hy, w.sin.abs() * hx + w.cos.abs() * hy)
+    rect(x - a, y - b, a * 2.0, b * 2.0)
+}
+/// Whether a place of the picture lies in the box `r` as it was put down, more than a dot from its rim. Upright boxes around what is turned touch long before the things do.
+fn Way.holds(w: Way, r: Rect, x: f32, y: f32) -> bool {
+    let (dx, dy) = ((x - w.x) / w.scale, (y - w.y) / w.scale)
+    let (px, py) = (dx * w.cos + dy * w.sin, dy * w.cos - dx * w.sin)
+    px > r.x + 1.0 && py > r.y + 1.0 && px < r.right() - 1.0 && py < r.bottom() - 1.0
+}
+/// Whether something is so at any of 32 by 32 places of a box.
+fn any_place(r: Rect, is_so: |f32, f32| -> bool) -> bool {
+    for k in 0..1024u64 { if is_so(r.x + ((k % 32).to_f32() + 0.5) / 32.0 * r.w, r.y + ((k / 32).to_f32() + 0.5) / 32.0 * r.h) { return true } }
+    false
+}
+/// The darkest and the brightest of a part of a picture, a fiftieth of it at each end left out. `.None` for no picture.
+fn behind(dots: [u8], w: u64, h: u64, box: Rect) -> Option<(f32, f32)> {
+    if dots.is_empty() { return .None }
+    let part = box.cut(rect(0.0, 0.0, w.to_f32(), h.to_f32()))
+    if part.w < 1.0 || part.h < 1.0 { return .None }
+    let count: [u64; 256] = [0; 256]
+    let n: u64 = 0
+    for y in part.y.to_u64()..part.bottom().to_u64() { for x in part.x.to_u64()..part.right().to_u64() {
+        let at = (y * w + x) * 4
+        let light = unpack(dots[at].to_u32() | dots[at + 1].to_u32() << 8 | dots[at + 2].to_u32() << 16).luminance()
+        // As steps that the eye takes for even.
+        count[std.num.min((std.f32.sqrt(light) * 255.0 + 0.5).to_u64(), 255)] += 1
+        n += 1
+    } }
+    if n == 0 { return .None }
+    let (lo, hi, sum) = (0u64, 255u64, 0u64)
+    while lo < 255 && (count[lo] + sum) * 50 <= n { sum += count[lo]; lo += 1 }
+    sum = 0
+    while hi > lo && (count[hi] + sum) * 50 <= n { sum += count[hi]; hi -= 1 }
+    let (a, b) = (lo.to_f32() / 255.0, hi.to_f32() / 255.0)
+    .Some((a * a, b * b))
+}
+/// The darkest and the brightest that can lie behind words. With no picture to look at it may be anything from black to white:
+/// the plates and pictures that were put down before them, and what the letters have at their own rim.
+fn Canvas.ground(c: Canvas, m: Mark, box: Rect, dots: [u8]) -> (f32, f32) {
+    let (lo, hi) = behind(dots, c.w.to_u64(), c.h.to_u64(), box) ?? (0.0f32, 1.0f32)
+    for i in 0..m.first {
+        let p = c.items[i]
+        if p.kind is .Letter | .Ring || p.soft > 0.0 { continue }
+        let common = p.box().cut(box)
         if common.w <= 0.5 || common.h <= 0.5 { continue }
         let fill = unpack(p.fill)
-        let light = fill.luminance()
-        let (a, b) = (lo + (light - lo) * fill.a, hi + (light - hi) * fill.a)
+        let (dark, bright, covers) = if p.kind is .Picture {
+            let q: view Print = c.sheet.prints[p.which.to_u64()]
+            (q.dark * fill.luminance(), q.bright * fill.luminance(), fill.a * q.thin)
+        } else { (fill.luminance(), fill.luminance(), fill.a) }
+        let (a, b) = (lo + (dark - lo) * covers, hi + (bright - hi) * covers)
         // A plate that ends under the words leaves some of them on what was there before.
-        if r.holds(at) {
+        if p.under(m.at, m.way) {
             lo = a
             hi = b
         } else {
@@ -62,7 +121,8 @@ fn ground(items: [Item], before: u64, at: Rect) -> (f32, f32) {
             hi = std.f32.max(hi, b)
         }
     }
-    (lo, hi)
+    let light = m.around.luminance()
+    (lo + (light - lo) * m.around.a, hi + (light - hi) * m.around.a)
 }
 /// The least contrast that words of `ink` can have on a ground between `lo` and `hi`.
 fn least_contrast(ink: Colour, lo: f32, hi: f32) -> f32 {
@@ -74,7 +134,9 @@ fn least_contrast(ink: Colour, lo: f32, hi: f32) -> f32 {
 }
 
 /// Looks over the words of this frame. An empty list is a pass.
-pub fn Canvas.check(c: Canvas) -> Vec<Problem> {
+pub fn Canvas.check(c: Canvas) -> Vec<Problem> { c.check_on([]) }
+/// The same over this one picture, red, green, blue and 255 by rows from the top, as it is with nothing on it: what is faint is faint on this one.
+pub fn Canvas.check_on(c: Canvas, dots: [u8]) -> Vec<Problem> {
     let out: Vec<Problem> = []
     let picture = rect(0.0, 0.0, c.w, c.h)
     for n in 0..c.marks.len() {
@@ -84,8 +146,9 @@ pub fn Canvas.check(c: Canvas) -> Vec<Problem> {
         if l.broken { out.push(Problem { fault: .Cut, text: "$name has a word longer than its line of ${tenths(m.room.w)} dots; the word is broken" }) }
         // Words that were given no width have a room as wide as they are.
         let room = if m.room.w > 0.0 { m.room } else { Rect { x: m.at.x, w: m.at.w, ..m.room } }
+        let box = m.way.box(m.at)
         if m.at.h > room.h + 1.0 || m.at.w > room.w + 1.0 { out.push(Problem { fault: .Cut, text: "$name needs ${tenths(m.at.w)} by ${tenths(m.at.h)} dots and has room for ${tenths(room.w)} by ${tenths(room.h)}" }) }
-        if !picture.holds(m.at) { out.push(Problem { fault: .Cut, text: "$name leaves the picture: it stands at ${tenths(m.at.x)}, ${tenths(m.at.y)} (0.0 if it begins outside) and takes ${tenths(m.at.w)} by ${tenths(m.at.h)} dots" }) }
+        if !picture.holds(box) { out.push(Problem { fault: .Cut, text: "$name leaves the picture: it stands at ${tenths(box.x)}, ${tenths(box.y)} (0.0 if it begins outside) and takes ${tenths(box.w)} by ${tenths(box.h)} dots" }) }
         if m.size < LEAST_DOTS { out.push(Problem { fault: .Small, text: "$name is ${tenths(m.size)} dots an em, needs ${tenths(LEAST_DOTS)}" }) }
         if !l.missing.is_empty() {
             let which: str = ""
@@ -93,21 +156,97 @@ pub fn Canvas.check(c: Canvas) -> Vec<Problem> {
             out.push(Problem { fault: .Missing, text: "$name has letters that are not in the face:$which" })
         }
         if m.lost > 0 { out.push(Problem { fault: .Missing, text: "$name lacks ${m.lost} letters: the atlas is full" }) }
-        let (lo, hi) = ground(c.items, m.first, m.at)
+        let (lo, hi) = c.ground(m, box, dots)
         let has = least_contrast(m.colour, lo, hi)
-        if has < LEAST_CONTRAST { out.push(Problem { fault: .Faint, text: "$name can have a contrast of ${tenths(has)} to 1 over some picture, needs ${tenths(LEAST_CONTRAST)}" }) }
+        // What is coming or going is judged when it is there.
+        if m.way.seen > 0.99 && has < LEAST_CONTRAST { out.push(Problem { fault: .Faint, text: "$name can have a contrast of ${tenths(has)} to 1 ${if dots.is_empty() { "over some picture" } else { "on this picture" }}, needs ${tenths(LEAST_CONTRAST)}" }) }
         for i in m.last..c.items.len() {
             let p = c.items[i]
-            if !(p.kind is .Plate) { continue }
-            let common = rect(p.x, p.y, p.w, p.h).cut(m.at)
-            if common.w > 2.0 && common.h > 2.0 { out.push(Problem { fault: .Overlap, text: "$name is under a plate that was put down later: ${tenths(common.w)} by ${tenths(common.h)} dots of it" }) }
+            if !(p.kind is .Plate | .Picture) || p.soft > 0.0 || p.fill >> 24 == 0 { continue }
+            let common = p.box().cut(box)
+            if common.w > 2.0 && common.h > 2.0 && any_place(common, { x, y => m.way.holds(m.at, x, y) && p.covers(x, y) }) { out.push(Problem { fault: .Overlap, text: "$name is under a plate that was put down later: ${tenths(common.w)} by ${tenths(common.h)} dots of it" }) }
         }
         for k in n + 1..c.marks.len() {
-            let common = c.marks[k].at.cut(m.at)
-            if common.w > 2.0 && common.h > 2.0 { out.push(Problem { fault: .Overlap, text: "$name and ${quoted(c.kept[c.marks[k].kept].text)} lie over each other by ${tenths(common.w)} by ${tenths(common.h)} dots" }) }
+            let o = c.marks[k]
+            let common = o.way.box(o.at).cut(box)
+            if common.w > 2.0 && common.h > 2.0 && any_place(common, { x, y => m.way.holds(m.at, x, y) && o.way.holds(o.at, x, y) }) { out.push(Problem { fault: .Overlap, text: "$name and ${quoted(c.kept[c.marks[k].kept].text)} lie over each other by ${tenths(common.w)} by ${tenths(common.h)} dots" }) }
         }
     }
+    c.check_things(mut out)
     out
+}
+/// A share as a whole number of hundredths, never 0 for something.
+fn hundredths(x: f32) -> u64 { std.num.max((x * 100.0 + 0.5).to_u64(), 1) }
+fn Rect.size(r: Rect) -> f32 { r.w * r.h }
+/// What of a box the items of a group lie over, 0 to 1: its dots in a grid of 24 by 24.
+fn Canvas.lies_over(c: Canvas, g: Group, on: Rect) -> f32 {
+    let n: u64 = 0
+    for k in 0..576u64 {
+        let (x, y) = (on.x + ((k % 24).to_f32() + 0.5) / 24.0 * on.w, on.y + ((k / 24).to_f32() + 0.5) / 24.0 * on.h)
+        for i in g.first..g.last { if c.items[i].covers(x, y) { n += 1; break } }
+    }
+    n.to_f32() / 576.0
+}
+/// Whether an item lies over a place in more than a breath. A letter counts with the whole of its box.
+fn Item.covers(i: Item, x: f32, y: f32) -> bool {
+    if i.soft > 0.0 || i.fill >> 24 < 20 && !(i.edge > 0.0 && i.line >> 24 >= 20) { return false }
+    let (dx, dy) = (x - i.x, y - i.y)
+    let (px, py) = (dx * i.cos + dy * i.sin, dy * i.cos - dx * i.sin)
+    let off = match i.kind { .Plate => i.off_plate(px, py), .Ring => i.off_ring(px, py), _ => std.f32.max(px.abs() - i.w * 0.5, py.abs() - i.h * 0.5) + if i.kind is .Letter { i.reach } else { 0.0 } }
+    // A plate that is only a line covers no more than that.
+    off <= 0.0 && (i.fill >> 24 >= 20 || off > -i.edge)
+}
+/// The box around the items of a group; of no size when there are none.
+fn Canvas.group_box(c: Canvas, g: Group) -> Rect {
+    let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for i in g.first..g.last {
+        let p = c.items[i]
+        if p.soft > 0.0 { continue }
+        // The room that a letter's picture has around it is not the letter.
+        let r = if p.kind is .Letter { p.box().grown(-p.reach, -p.reach) } else { p.box() }
+        x0 = std.f32.min(x0, r.x)
+        y0 = std.f32.min(y0, r.y)
+        x1 = std.f32.max(x1, r.right())
+        y1 = std.f32.max(y1, r.bottom())
+    }
+    if x1 < x0 { rect(0.0, 0.0, 0.0, 0.0) } else { rect(x0, y0, x1 - x0, y1 - y0) }
+}
+/// What `opens` and `closes` made one thing of: whether it stands in the way.
+fn Canvas.check_things(c: Canvas, mut out: Vec<Problem>) {
+    for n in 0..c.groups.len() {
+        let g = c.groups[n]
+        let name: view str = c.names[g.name]
+        let box = c.group_box(g)
+        if box.w <= 0.0 { continue }
+        if g.covers { continue }
+        if !c.safe.holds(box) { out.push(Problem { fault: .Unsafe, text: "`$name` leaves the safe picture: it reaches from ${tenths(box.x)}, ${tenths(box.y)} to ${tenths(box.right())}, ${tenths(box.bottom())}, and safe is ${tenths(c.safe.x)}, ${tenths(c.safe.y)} to ${tenths(c.safe.right())}, ${tenths(c.safe.bottom())}" }) }
+        if c.figure is .Some(f) && f.size() > 0.0 && f.cut(box).size() > 0.0 {
+            let k = c.lies_over(g, f)
+            if k > FIGURE_COVERED { out.push(Problem { fault: .OnFigure, text: "`$name` covers ${hundredths(k)} % of the player's figure" }) } else {
+                let head = c.lies_over(g, Rect { h: f.h / 6.0, ..f })
+                if head > HEAD_COVERED { out.push(Problem { fault: .OnFigure, text: "`$name` covers ${hundredths(head)} % of the player's head" }) }
+            }
+        }
+        if g.about is .Some(t) && t.size() > 0.0 && t.cut(box).size() > 0.0 {
+            let k = c.lies_over(g, t)
+            if k > THING_COVERED { out.push(Problem { fault: .OnThing, text: "`$name` covers ${hundredths(k)} % of the thing it is about" }) }
+        }
+        for k in n + 1..c.groups.len() {
+            let o = c.groups[k]
+            if o.covers { continue }
+            let common = c.group_box(o).cut(box)
+            if common.w > 2.0 && common.h > 2.0 && c.lies_over(g, common) > 0.02 && c.lies_over(o, common) > 0.02 { out.push(Problem { fault: .SamePlace, text: "`$name` and `${c.names[o.name]}` are on one place: ${tenths(common.w)} by ${tenths(common.h)} dots" }) }
+        }
+    }
+}
+/// How much of the picture lies under what is on the canvas, 0 to 1: a grid of 96 by 60 places is asked.
+pub fn Canvas.covered(c: Canvas) -> f32 {
+    let n: u64 = 0
+    for k in 0..5760u64 {
+        let (x, y) = (((k % 96).to_f32() + 0.5) / 96.0 * c.w, ((k / 96).to_f32() + 0.5) / 60.0 * c.h)
+        for i in c.items { if i.covers(x, y) { n += 1; break } }
+    }
+    n.to_f32() / 5760.0
 }
 /// Draws a screen at every size and gathers what `Canvas.check` finds, each sentence led by the size. `screen` only draws:
 /// the frame is begun here.

@@ -28,7 +28,7 @@ ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", PATH=os.path.expanduser("~/.b
 SESSION = "pkg/play/src/session.blood"
 STAGE = "pkg/play/src/stage.blood"
 SWAP = "pkg/play/src/swap.blood"
-ROOM = "pkg/play/src/room.blood"
+ROOM = "pkg/play/program/src/room.blood"
 TALLY = "pkg/play/src/tally.blood"
 MADE = "pkg/sim/src/made.blood"
 

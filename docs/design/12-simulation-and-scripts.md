@@ -55,10 +55,11 @@ hashes agree (December 2026). What that rests on, and the rules it leaves:
   arm64. `sim` checks every float it snapshots and refuses a NaN by the name of its field.
 - **Thread count is not state.** One thread and the pool agree. bbox3d keeps a world with fewer
   than 256 awake bodies on the calling thread, where it is also faster (30 µs against 70 µs a
-  tick on the M3), so physics is stepped on one thread. Above that line the pool still
+  tick on the M3), so physics is stepped on one thread (D-179). For long above that line the pool
   buys nothing: with 313 awake bodies four threads take as long as one (201 µs against 196 µs
   at the median), small worlds made to use the pool take four to eight times as long, and on
-  the pool bbox3d's step allocates on every tick (an Apple M4 under load).
+  the pool bbox3d's step allocates on every tick (an Apple M4 under load). At 60 ticks a second it begins to pay at about
+  1,500 awake boxes: 1.1 ms on one thread, 0.8 on three (an Apple M4, December 2026).
 - Every system in the simulation is written against the tape, not the world outside.
 
 Shown on seven tapes of 10,000 ticks with the same hashes on a Haswell, an M3 and an M4: a triangle-mesh
@@ -322,7 +323,7 @@ Every ray below is cast by count per tick, round-robin, never by time (section 1
 ## 8. Water, the surge and things that move by rule (D-128, D-132, D-133)
 
 *Built in `phys`, `sim` and `api`, but for what "Not there" lists: the same hashes on an M3 and a Haswell
-over 6,000 ticks of a level made for it. How it is drawn is not built. "The trial" is a run of 10,000-tick
+over 6,000 ticks of a level made for it. How it is drawn is in chapter 13, section 13. "The trial" is a run of 10,000-tick
 tapes on a Haswell, an M3 and an M4 that was made before the engine's own code (December 2026).*
 
 Everything here is simulation: it decides motion, what AI hears, or what is on the tape. How it is

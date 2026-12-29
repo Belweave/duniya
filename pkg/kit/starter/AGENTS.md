@@ -12,9 +12,11 @@ changes, only this game's own code is built, in under a second or two.
 | `game/src/light.blood` | the lamps, the sky and the sun if you give it any, the lens, how dark the dark is, mist, rain, steam and smoke, how the picture is graded, and what of it changes when something happens |
 | `game/src/feel.blood` | how it feels in the hand: the camera, the keys, how the body goes. Decide it first |
 | `game/src/game.blood` | what happens, in every tick, sixty times a second |
+| `game/src/words.blood` | what stands on the screen: the prompt, a line, what there is to do, the menu when the game is stopped. The engine puts nothing there. `WORDS.md` first |
 | `game/src/door.blood` | the names of what the engine calls. Nothing to change until you add a system |
 | `props/` | models of your own, if you bring any: see below |
 | `FEEL.md` | other feels, each to put in as it stands: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and the edges of a level |
+| `WORDS.md` | what words can be made of and where they can stand, and two games' worth of it that nobody would take for one another |
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `FILM.md` | a scene filmed for a film studio, cut there by hand, and brought back as code |
 | `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
@@ -43,6 +45,7 @@ Change a file, then:
 - **What does the game think?** `game-state` says every field of `State` as it is now, `game-state NAME` one of them.
 - **Go somewhere:** `step 400 --to gate`, or `--to 2.5,-1`. It goes straight and does not walk round things, and the camera turns that way too. **Do what a prompt says:** `step 30 --use-it`.
 - **Go back:** `rewind --to 0`, then `step` makes the same ticks again. A `step` with an input starts another future.
+- **The words are on every look.** Under `ON THE SCREEN` stands what cannot be read or is in the way. On another screen: `look --screen 1170x2532`; with a pad: `--pad`; with the menu open: `--menu 0`.
 - **See it from elsewhere:** `look --view from:4,3,-6:at:0,1,2`, `--view above`. **See everything in plain day:** `look --plain`.
 - **What can be put in:** `./duniya words` lists every shape, stuff, lamp and effect with what it is for; `./duniya words Lamp` says every field of one, in its
   unit. `RECIPES.md` shows the richest of them at work: read it before you dress a place.
@@ -53,7 +56,7 @@ Change a file, then:
 Blood is a new language: do not write it from memory. `blood guide` is two pages, and the files here show all that a small game needs.
 A list has one item a line, with no comma needed at a line's end; a number for a length is written `2.0`, not `2`; a count becomes a length with `.to_f32()`, for there is no `as`.
 
-**The yard is nobody's game.** Its light, its camera, its coat and its keys are there so that something is; a game of yours that still has them after an hour is this one again. What the engine
+**The yard is nobody's game.** Its light, its camera, its coat, its keys and its words are there so that something is; a game of yours that still has them after an hour is this one again. What the engine
 insists on is little: ticks, things and a picture.
 
 ## Six things, step by step

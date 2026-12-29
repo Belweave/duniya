@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plays the whole game by its inputs, from the first tick to home, saves the tape, and plays the tape twice, each time in a new world. Run it in the game's folder, with
-`duniya` on the path. It opens no window, makes no sound, and drops what the session `main` held. Exit: 0 it came home and both are the same."""
+`duniya` on the path. It opens no window, makes no sound, and drops what the session `main` held. Exit: 0 it came home and both are the same.
+A new tape wants new hashes, with their reason: `tools/games.py --record marble --why "..."` in the engine's folder."""
 import json, math, subprocess, sys
 
 

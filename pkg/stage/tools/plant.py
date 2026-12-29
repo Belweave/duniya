@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plant one fault at a time in what pkg/stage does with held cameras and show that the named test catches it, for the reason named.
+"""Plant one fault at a time in what pkg/stage does with held cameras and with what stands on the screen, and show that the named test catches it, for the reason named.
 
 Run from the repository root:  python3 pkg/stage/tools/plant.py [WORD]
 With WORD, only the plants whose name contains it are run. What "caught" means is in
@@ -24,6 +24,14 @@ SEEN = "who should be seen is missed when they leave the picture and when someth
 GLIDE = "a glide of plain looks is read too: one that takes its time has nothing, and one that jerks is a fault with what mends it"
 RAN = "a scene that ran is read as it ran: each shot over its own ticks, also the one that followed somebody"
 
+OFF = "a prompt keeps off the player while the camera goes all the way round, and never jumps where it is seen"
+RIM = "a mark whose place is out of sight stays at the rim, points there, or goes"
+SAFE = "corners and shares are those of the safe picture, on every screen, and what is large is kept inside"
+ROWS = "rows and columns: what fills takes what is left, a cap is square, and a part that is turned moves nothing beside it"
+BEHIND = "a mark over the head of somebody behind is at the foot, and goes along the rim without a leap"
+QUIET = "a picture whose words are those of the one before asks for no memory"
+MENU = "a game's menu: to go on makes no mark, a choice of the game's is a button in the next tick's record, and leaving ends the loop"
+
 # (what the fault is, file, text to find, text to put, the test that must catch it, why it fails)
 PLANTS = [
     ("a pan is taken for a yaw", "shots.blood", "let a = 180.0 - yaw.to_f64() * DEGREES;", "let a = yaw.to_f64() * DEGREES;", WAYS, "sub(look.ahead())"),
@@ -45,6 +53,14 @@ PLANTS = [
     ("the picture's edges do not lean with it", "reader.blood", "let (s, c) = core.maths.sin_cos(p.roll)", "let (s, c) = core.maths.sin_cos(0.0 * p.roll)", SEEN, "it leans"),
     ("a glide is held against no limits", "reader.blood", "bloodgrip.Limits.general()", "bloodgrip.Limits.general().eased(1000.0)", GLIDE, "glide 0.00"),
     ("a shot is read over the ticks of the one before", "reader.blood", "ticks_in(s.acts[i].when) <= at { out", "ticks_in(s.acts[i].when) + 5 <= at { out", RAN, " to "),
+    ("a prompt lies where its place is, player or not", "speech.blood", "    if m.off_player is .Some(gap) &&", "    if false && m.off_player is .Some(gap) &&", OFF, "the prompt lies over the player"),
+    ("a prompt goes over to the other side at once", "speech.blood", "const OVER_TO: f32 = 0.12", "const OVER_TO: f32 = 0.0001", OFF, "all at once"),
+    ("a mark at the rim is where the picture ends", "speech.blood", "let room = if arrow > 0.0 { within.grown(0.0 - arrow, 0.0 - arrow) } else { within }", "let room = text.rect(-900.0, -900.0, 9000.0, 9000.0)", RIM, "leaves the"),
+    ("the arrow at the rim is a stroke", "speech.blood", "tail: long * u * 0.72 })", "tail: long * u * 0.1 })", RIM, "the arrow is"),
+    ("who is behind and taller than one's eyes is pointed to at the top", "speech.blood", "(x, y - std.f32.min(deep, 0.0) * within.h * 6.0)", "(x, y)", BEHIND, "dots above the foot"),
+    ("a phone's notch is not kept clear of", "speech.blood", "w.canvas.safe = safe\n", "w.canvas.safe = text.rect(0.0, 0.0, size.width.to_f32(), size.height.to_f32())\n", SAFE, "dots at the left"),
+    ("what stands on the screen is laid out anew in every picture", "speech.blood", "    let lens: Option<gfx.Lens> = if w.sight.camera", "    let more: Vec<f32> = Vec.with_capacity<f32>(4)\n    more.push(1.0)\n    let lens: Option<gfx.Lens> = if w.sight.camera", QUIET, "heap_budget_exceeded"),
+    ("a choice of the game's presses nothing", "hand.blood", "goes_on = true; h.presses = k.bit()", "goes_on = true; h.presses = 0", MENU, "the ticks' buttons are"),
 ]
 
 planting.main("pkg/stage", "pkg/stage/src/", PLANTS)

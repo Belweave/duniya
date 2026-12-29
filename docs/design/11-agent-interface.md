@@ -249,7 +249,7 @@ made from the program itself. A command of two parts may be typed as two words (
 | `set`, `add`, `remove`, `move` | `move`, `push` | an edit to the session's world, done at once and written into the tape with the next tick; a sleeping body is woken. Not a numbered revision of placement |
 | `apply FILE`, `run FILE.blood` | `run FILE` | a file of command lines, all or nothing in one session. There is no form in Blood |
 | `undo`, `redo`, `snapshot`, `restore` | `rewind` | `rewind N` or `--to TICK` goes back, and `step` comes forward along the kept tape. The four are not built |
-| `sim --tape T --until MOMENT` | `tape-run FILE --until TICK --every N` | by tick, with state hashes. Moments are not built |
+| `sim --tape T --until MOMENT` | `tape-run FILE --until TICK --every N` | by tick, with state hashes; `--anew` plays the inputs on the game as it is now. Moments are not built |
 | `step N`, `rewind N` | the same | `step` takes `--walk`, `--turn`, `--jump` and more as the player's input for those ticks, `--to` a place to walk to, and `--fresh` to leave the tape's future. It says what the game did apart from what physics did: which systems, to which things, how much |
 | `tape record`, `tape cut`, `tape splice` | `tape-save FILE` | a session always records; `tape-save` writes it. Cut and splice are not built |
 | `look` | `look` | above |
@@ -284,7 +284,7 @@ Every command, on every surface, answers with the same envelope:
   "proof":   [ { "kind": "picture", "path": "out/look/0412.png", "hash": "b3:91c2…" } ],
   "not_checked": [ "nobody has looked at this picture", "sound was not rendered" ],
   "next":    [ "judge", "pick" ],
-  "took_us": 212000, "machine": "macos-arm64", "version": "0.1.0+blood0.0.25"
+  "took_us": 212000, "machine": "macos-arm64", "version": "0.1.0+blood0.0.26"
 }
 ```
 

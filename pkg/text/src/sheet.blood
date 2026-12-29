@@ -1,0 +1,103 @@
+/// The pictures of a game's screen, all on one sheet: four bytes a dot, sRGB and how much it covers. Each lies there at its own size and at halves of it, so
+/// that a large one shown small does not flicker.
+namespace text
+
+/// The sheet is this wide, and at most this high.
+pub const SHEET: u32 = 2048
+const SHEET_HIGH: u32 = 4096
+
+/// A picture's place at one size, in texels.
+@derive(Copy) priv struct Cell { u: u32, v: u32, w: u32, h: u32 }
+/// One picture. `dark`, `bright` and `thin` are what the judge knows of its middle: its darkest and brightest light and the least that it covers.
+priv struct Print { name: str, sizes: Vec<Cell>, dark: f32, bright: f32, thin: f32 }
+
+pub struct Sheet {
+    /// `high` rows of `SHEET` dots.
+    pub texels: Vec<u8> = []
+    pub high: u32 = 0
+    /// Another number for a sheet with other pictures; 0 for an empty one.
+    pub mark: u64 = 0
+    prints: Vec<Print> = []
+    x: u32 = 0
+    y: u32 = 0
+    tall: u32 = 0
+}
+/// Lays a picture of `w` by `h` on the sheet, four bytes a dot by rows from the top. `.None` when there is no room for it.
+pub fn Sheet.add(mut s: Sheet, name: str, w: u32, h: u32, rgba: [u8]) -> Option<u32> {
+    if w == 0 || h == 0 || w + 1 > SHEET || rgba.len() < w.to_u64() * h.to_u64() * 4 { return .None }
+    let made = Print { name: name.clone(), sizes: [], dark: 1.0, bright: 0.0, thin: 1.0 }
+    for y in h / 4..std.num.max(h - h / 4, h / 4 + 1) { for x in w / 4..std.num.max(w - w / 4, w / 4 + 1) {
+        let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+        let c = Colour { r: rgba[at].to_f32() / 255.0, g: rgba[at + 1].to_f32() / 255.0, b: rgba[at + 2].to_f32() / 255.0 }
+        let light = c.luminance()
+        made.dark = std.f32.min(made.dark, light)
+        made.bright = std.f32.max(made.bright, light)
+        made.thin = std.f32.min(made.thin, rgba[at + 3].to_f32() / 255.0)
+    } }
+    let now: Vec<u8> = Vec.with_capacity(rgba.len())
+    now.push_bytes(rgba[0..w.to_u64() * h.to_u64() * 4])
+    let (wide, high) = (w, h)
+    loop {
+        let .Some(spot) = s.place(wide, high) else { return .None }
+        for y in 0..high.to_u64() {
+            let (to, from, n) = (((spot.v.to_u64() + y) * SHEET.to_u64() + spot.u.to_u64()) * 4, y * wide.to_u64() * 4, wide.to_u64() * 4)
+            for k in 0..n { s.texels[to + k] = now[from + k] }
+        }
+        made.sizes.push(spot)
+        if std.num.min(wide, high) < 16 { break }
+        now = halved(now, wide, high)
+        wide = wide / 2
+        high = high / 2
+    }
+    s.prints.push(move made)
+    s.mark = std.hash.xxh64(s.texels.view_of(), 0)
+    .Some((s.prints.len() - 1).to_u32())
+}
+fn Sheet.place(mut s: Sheet, w: u32, h: u32) -> Option<Cell> {
+    if s.x + w + 1 > SHEET {
+        s.x = 0
+        s.y += s.tall + 1
+        s.tall = 0
+    }
+    if s.y + h > SHEET_HIGH { return .None }
+    let spot = Cell { u: s.x, v: s.y, w, h }
+    s.x += w + 1
+    s.tall = std.num.max(s.tall, h)
+    if s.y + h > s.high {
+        for _ in 0..(s.y + h - s.high).to_u64() * SHEET.to_u64() { s.texels.push_u32_le(0) }
+        s.high = s.y + h
+    }
+    .Some(spot)
+}
+/// Half as large each way: four dots become one, in light, and one that covers more counts for more.
+fn halved(from: [u8], w: u32, h: u32) -> Vec<u8> {
+    let light: Vec<f32> = Vec.with_capacity(256)
+    for n in 0..256u32 { light.push(light_of(n.to_f32() / 255.0)) }
+    let out: Vec<u8> = Vec.with_capacity((w / 2 * (h / 2) * 4).to_u64())
+    for y in 0..(h / 2).to_u64() { for x in 0..(w / 2).to_u64() {
+        let (sum, all) = ([0.0f32, 0.0, 0.0], 0.0f32)
+        for (dx, dy) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] {
+            let at = ((y * 2 + dy) * w.to_u64() + x * 2 + dx) * 4
+            let a = from[at + 3].to_f32() / 255.0
+            for k in 0..3u64 { sum[k] = sum[k] + light[from[at + k].to_u64()] * a }
+            all += a
+        }
+        for k in 0..3u64 { out.push(if all > 0.0 { (shown_of(sum[k] / all) * 255.0 + 0.5).clamp(0.0, 255.0).to_u8() } else { 0 }) }
+        out.push((all * 0.25 * 255.0 + 0.5).to_u8())
+    } }
+    out
+}
+/// How wide a picture is for its height.
+pub fn Sheet.shape(s: Sheet, picture: u32) -> f32 {
+    if picture.to_u64() >= s.prints.len() { return 1.0 }
+    let p = s.prints[picture.to_u64()].sizes[0]
+    p.w.to_f32() / p.h.to_f32()
+}
+/// The size to take when one dot shows `k` texels of the largest, and how many halves that is.
+fn Sheet.size_for(s: Sheet, picture: u32, k: f32) -> (Cell, u64) {
+    let sizes: view Vec<Cell> = s.prints[picture.to_u64()].sizes
+    let n: u64 = 0
+    let left = k
+    while left > 1.5 && n + 1 < sizes.len() { left = left * 0.5; n += 1 }
+    (sizes[n], n)
+}

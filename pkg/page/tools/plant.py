@@ -68,6 +68,8 @@ def in_folder(work):
     ]
     clean = page.faults(lay())
     yield "nothing planted: the folder as it is laid", "no rule", not clean
+    # Marble brings letters and nothing else, and was not asked for them: its page stopped at the first picture.
+    yield "nothing planted: a game with letters of its own is asked for its files, and one with none is not", "names_a_file", page.names_a_file((ROOT / "examples/marble/game/src/words.blood").read_text()) and not page.names_a_file("fn screen() {}")
     for what, rule, do in PLANTS:
         do(); bad = page.faults(work / "page")
         yield what, rule, any(b.startswith(rule + ":") for b in bad)

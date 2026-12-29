@@ -16,5 +16,6 @@ The mouse turns the camera and the body with it, W and S go there and back, A an
 | `game/src/` | The level, the light and what happens: 580 lines |
 | `make/props.py`, `make/sounds.py` | The models and the sounds, in plain Python. The same bytes every time, so they are not in the repository |
 | `make/prove.sh` | Plays the whole game by its inputs with no window, saves `tapes/whole-game.tape` and plays that twice. The hashes must agree |
+| `tapes/whole-game.hashes` | What the whole game comes to, tick by tick. `tools/games.py` of the engine plays the tape again before every merge and holds it against this |
 
 **Weak:** one can run through people, and nobody swims: over one's head one is put back on the edge. There is no way to begin again but to load it anew.

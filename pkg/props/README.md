@@ -47,7 +47,7 @@ What goes wrong is a `props.Refused`: `file`, `code`, `what`, `next`. Print `tex
 ```sh
 blood test pkg/props                             # on models made in code (src/made.blood): nobody's is needed
 python3 pkg/props/tools/plant.py                 # planted faults, each of which a test must catch (in a copy)
-blood build --release props.made.main -o made && ./made DIR 1024      # eleven GLB files to play with: crate, barrel, lantern, plant, table, a figure, ..
+blood build --release props.maker.main -o made && ./made DIR 1024      # eleven GLB files to play with: crate, barrel, lantern, plant, table, a figure, ..
 ```
 
 ## What the frame is given

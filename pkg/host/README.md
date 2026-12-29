@@ -19,7 +19,7 @@ keyboard, so it does not steal keys from whoever is typing. Nothing in `blood te
 ## A window and a loop
 
 ```blood
-// Inside a program's main, on its first thread. The whole of it, working, is src/demo.blood.
+// Inside a program's main, on its first thread. The whole of it, working, is program/src/demo.blood.
 provide { std.Unsafe } { provide { host.System } {
     let window = match try { host.Window.open(title: "game", width: 960, height: 600)? } {
         .Ok(w) => move w
@@ -152,7 +152,7 @@ to the whole way it went, to the quarter dot.
 | Grant | Why |
 |---|---|
 | `.Env` | bgpu and the window code read the environment (`WGPU_*`, the Linux display). |
-| `.Stdio`, `.Fs` | `gfx` must be granted them (its `look` program uses them), and `host.demo.main` prints one line, looks for the stop file, and writes the PNG of the frame it read back. The library uses neither. |
+| `.Stdio`, `.Fs` | `gfx` must be granted them. The library uses neither. `host.demo.main`, a package of its own (`program/`), prints one line, looks for the stop file, and writes the PNG of the frame it read back. |
 | `ffi` symbols | The gamepad and the held pointer find Apple's frameworks with `dlopen` and `dlsym`, as the window does. The window code calls the system's window API. They are the vendored window package's list, and `duniya_host_quit`, which the system calls when the program is asked to quit. |
 
 ## Two things to know

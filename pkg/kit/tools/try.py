@@ -136,7 +136,7 @@ def models(g, engine, quick):
     """What the page says of a model of one's own, with two that are made in code: its two lines, a file written again, one cut short, and the app that carries them."""
     line = [t for kind, t in blocks((g.at / "AGENTS.md").read_text()) if kind == "blood"][9]
     made = engine.parent / "models"
-    b = run(["blood", "build", "--release", "props.made.main", "-o", engine / "bin/made"], engine); hold("the maker of models builds", b.returncode == 0, b.stdout + b.stderr)
+    b = run(["blood", "build", "--release", "props.maker.main", "-o", engine / "bin/made"], engine); hold("the maker of models builds", b.returncode == 0, b.stdout + b.stderr)
     run([engine / "bin/made", made, "256"], engine); here = g.at / "props"; here.mkdir()
     into_level = into("let all: Vec<kit.Piece> = [\n")
     g.edit("level.blood", into_level(line))

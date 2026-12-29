@@ -25,7 +25,7 @@ checkout, under the system's temporary folder, and is removed at the end.
 
 ## What it may reach, and why
 
-`package.blood`: `entry: "live.standin.main"`, `caps: [.Fs, .Process, .Clock, .Stdio, .Env]`, `ffi` symbols
+`package.blood`: `caps: [.Fs, .Process, .Clock, .Stdio, .Env]`, `ffi` symbols
 `dlopen`, `dlsym`, `@indirect`, `live_*`; the dependency `api` with `allow_ffi: true`.
 
 | | reason |
@@ -39,15 +39,15 @@ checkout, under the system's temporary folder, and is removed at the end.
 | `@indirect` | call the door by its address (`api.Ask`) |
 | `live_*` | the C functions of the stand-in host (`live_standin_world`) and of the tests' doors |
 | `allow_ffi` on `api` | `api` holds the call by address between host and image |
-| `entry` | the stand-in host's `main` opens `std.Unsafe`, which only "the program's `main`" may. Once another package depends on `live` (`pkg/play` does), a `main` here counts as the program's only when the package names it as its entry; without the line `blood check pkg/live` refuses it |
+| `program/`, a package of its own | the stand-in host. Its `main` opens `std.Unsafe`, which only a program's `main` may, and a package that others depend on holds no program (Blood 0.0.26) |
 
 ## The tick loop a host writes
 
-`src/standin.blood` is the whole pattern in one file. In short:
+`program/src/standin.blood` is the whole pattern in one file. In short:
 
 ```blood
 let reload = live.Reload.new(live.Plan {
-    sources: live.Sources { api: "pkg/api/src", game: "game/src", scratch, toolchain: "0.0.25" },
+    sources: live.Sources { api: "pkg/api/src", game: "game/src", scratch, toolchain: "0.0.26" },
     rehearser: [std.sys.Process.self_path()?],      // this program, see "The rehearsal"
     rehearse_ticks: 30,
 })
@@ -78,7 +78,8 @@ reload.close()
 
 | name | what it is | example |
 |---|---|---|
-| `live.Sources` | where an image comes from and where it is made: `api`, `game`, `scratch`, `toolchain`, `entry = "game.door"`, `blood = "blood"` | `live.Sources { api, game, scratch, toolchain: "0.0.25" }` |
+| `live.Sources` | where an image comes from and where it is made: `api`, `game`, `scratch`, `toolchain`, `entry = "game.door"`, `blood = "blood"` | `live.Sources { api, game, scratch, toolchain: "0.0.26" }` |
+| `live.told(toolchain, argv)` | the words that start the compiler with its version in `BLOOD_TOOLCHAIN`, so that a newer default on the machine does not refuse the game; what somebody has set there stays | `Build.start` and `Build.to` use it: a host need not |
 | `Sources.package()`, `Sources.image(k)` | the copy's folder; the file of generation `k` (a new file every time) | `s.image(2) == "<scratch>/gen-2.dylib"` (`.so` on Linux) |
 | `Sources.kept`, `Sources.id()`, `Sources.target(k)` | with `kept` naming a folder, every image is built to `<kept>/<id><suffix>` instead, where the id is a hash of everything the image is assembled from (manifest, entry, every source file by name and bytes): the same on every machine, and sources built before are not built again | `s.id()? == "92f6f840903a5e70"` |
 | `live.image_suffix()`, `live.kept_file(folder, id)`, `live.id_of(path)` | `.dylib` or `.so` by the system; the file of a kept image; the id in a kept file's name | `live.open(live.kept_file(kept, id))?` |

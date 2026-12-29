@@ -150,7 +150,7 @@ Real-time threads (the sound callback) take no locks and allocate nothing.
 
 Measured so far, the pool does not pay at this scale. bbox3d's step on four threads is no faster
 than on one with 313 awake bodies, and four to eight times slower on small worlds (an Apple M4,
-December 2026). Eight characters' motion matching costs 0.2 ms a tick on one thread (a trial on a
+December 2026). It begins to pay at about 1,500, eight times what a game can have (D-179). Eight characters' motion matching costs 0.2 ms a tick on one thread (a trial on a
 MacBook Air M3). The simulation's phases run on the calling thread today (chapter 12, section 1).
 
 ## 9. Hot swap
@@ -254,7 +254,7 @@ symbols (Keiren 2025).
 
 ## 10. Packages
 
-`caps: []` unless stated. The packages in the second table are designed and not there; the names are proposals.
+`caps: []` unless stated. What the second table holds is designed and not there; the names are proposals.
 
 | Package | Holds | Outside access |
 |---|---|---|
@@ -281,15 +281,24 @@ symbols (Keiren 2025).
 | `mcp` (package name `mcpd`, because Blood's own package is `mcp`) | The MCP server, over Blood's `mcp`, `mcp.stdio` and `jsonrpc` | `Stdio` |
 | `cli` (package name `duniya`) | The program's front, the registry of commands, `lint` | `Fs`, `Net`, `Clock`, `Env`, `Process`, `Stdio`: everything, wired here |
 | `game/` | The sample game of the gym | none |
+| `kit` | What a game of one's own is said with: level, light, words, sounds, people, scenes | none |
+| `stage` | A place as it is played in, drawn and heard: the loop of the window, camera, figure, frame, steps | window, loudspeaker, the loader |
+| `script`, `scene` | States, tracks, waits, signals; who has the picture and the figure | none |
+| `sound` | The mixer, and the judge of a sound | none |
+| `glb`, `props`, `lookat` | A GLB file as plain data and its judge; the model as a thing in a level; a look at one file | `glb` none; the others the GPU |
+| `scenery`, `looks` | Shapes, surfaces and effects by rule; a small court on which the look is tried | the GPU |
+| `grip`, `cut` | A camera that somebody holds; a scene filmed for a film studio, and its cut back | none |
+| `net` | One player's side of a match, over a pretend line | `Scheduler`, passed on |
+| `page` | A game in a browser | the page's own services |
 
 | Designed, not there | To hold |
 |---|---|
-| `script` (built), `scene` (built) | States, tracks, waits, signals; who has the picture and the figure. Tasks are not built |
-| `ai` | Perception, skills, behaviours, posts, coordinator, navigation |
-| `cine` | Sequences |
-| `sound` | Logical events, barks; mixer and DSP |
+| more of `script` | Tasks |
+| more of `mind` | Skills, posts, the coordinator. Perception, behaviours and navigation are built |
+| `cine` | Sequences with acted clips. A scene that moves the picture and the figures and says lines is built (`scene`) |
+| more of `sound` | Barks, states of music, streams. The mixer is built |
 | `bake` | Path-traced lightmaps and probes |
-| `asset`, `stream` | glTF import, cook, packs; the wanted-set streamer |
+| `asset`, `stream` | Cook, packs; the wanted-set streamer. Reading glTF is built (`glb`) |
 | `judge`, `family` | Checks on content; services for Baku, Bloodshot and the Blood compiler |
 | `console` | The director's console |
 
