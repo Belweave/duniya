@@ -28,12 +28,15 @@ Duniya is a game engine written entirely in [Blood](https://blood-lang.org). AI 
 - **Said once.** Each command has one definition. The command line, the MCP tool and the guide are made from it.
 
 ## Get started
-### Install from a local kit
+### Download a release
 
-If you have a folder with the archive, its SHA-256 checksum and the short installer, keep them together. A kit includes the compiler for your games. Use a kit from a source you trust. The checksum catches a damaged copy.
+A [release](https://github.com/Belweave/duniya/releases) is ready to run on a Mac with Apple silicon and on Linux x86-64. The compiler for your games is in it (about 160 MB). On a Mac it wants the Xcode Command Line Tools, on Linux `clang`.
 
 ```sh
-sh /path/to/kit/install.sh
+mkdir duniya-kit && cd duniya-kit
+from=https://github.com/Belweave/duniya/releases/latest/download
+kit=duniya-$(uname -s)-$(uname -m).tar.gz
+curl -fL -O $from/$kit -O $from/$kit.sha256 -O $from/install.sh && sh install.sh
 export PATH="$HOME/.duniya/bin:$PATH"
 duniya doctor
 duniya new my-game --like hop
@@ -41,7 +44,9 @@ cd my-game
 ./duniya load && ./duniya look
 ```
 
-The installer leaves an existing `~/.duniya` alone. To remove the kit, move that folder to the trash. Your games stay in their own folders. To make a kit on the machine it will run on, run `tools/install/package.sh` in a [working checkout](CONTRIBUTING.md). The files appear in `out/ready`. The public installer below still builds from source.
+What is new in each: [CHANGELOG.md](CHANGELOG.md). A download is held against its checksum before anything is installed.
+
+The installer leaves an existing `~/.duniya` alone. To remove the kit, move that folder to the trash. Your games stay in their own folders. To make a kit on the machine it will run on, run `tools/install/package.sh` in a [working checkout](CONTRIBUTING.md). The files appear in `out/ready`. The installer below builds from source, and gets what is newest.
 
 ### Build from source
 
