@@ -1,6 +1,6 @@
 # 17 — Bringing your own
 
-*Built: the reader of GLB models, a judge of their shapes, and a tool that shows a file ([section 7](#7-the-glb-reader)). Not built: the
+*Built: the readers of GLB and FBX models, a judge of their shapes, and a tool that shows a file ([section 7](#7-the-glb-reader), [section 8](#8-the-fbx-reader)). Not built: the
 `bring` command, mending, the record of where a file came from, and every other reader but BVH. A level uses such a model by a line of its own ([`pkg/props`](../../pkg/props/README.md)). A trial of motion and
 sound was made in December 2026; section 6 has what it showed.*
 
@@ -55,9 +55,9 @@ the file in, says plainly what is wrong with it, mends what it can, and remember
 | BVH | Ours (`pkg/anim`, `tools/motion`) | Runs on 100STYLE. Bloodshot (MIT) has another to check against |
 | GLB: meshes, maps, bones, clips, morphs | Ours (`pkg/glb`), begun from the reader of Bones (MIT) | Runs: section 7 |
 | MP3 | Ours, written from the standard | Tried: ffmpeg's answer differs by 127 dB under the sound or less |
-| FBX | Ours | Not written. A GPL reader cannot go into an MIT engine, so none is read either |
+| FBX: meshes, surfaces, bones, clips, morphs | Ours (`pkg/fbx`), begun from the reader of Bones (MIT) | Runs: section 8. A GPL reader cannot go into an MIT engine, so none was read |
 
-MP3 and FBX are the large pieces that are left.
+MP3 is the large piece that is left.
 
 A film played inside the game is not covered.
 
@@ -154,3 +154,18 @@ No file from a market or from a person's own Blender was among them, none with a
 made in the tests.
 
 `pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png` prints all of this for a file and draws it.
+
+## 8. The FBX reader
+
+`pkg/fbx` turns the bytes of an FBX into those of a GLB, and that is all the engine knows of FBX (D-196). So there is one road for models and not two: the reader of section 7, its judge, a
+level's line, parts by name, clips, tapes. What was turned into something else on the way (the unit, the axes, pivots, polygons, Lambert) is said beside what was left behind.
+
+**Who runs it.** What one builds a game with, through a layer over its files ([`pkg/bring`](../../pkg/bring/README.md)), which also finds the pictures. A finished game carries the GLB and no reader.
+
+**What it was held against.** Four scenes that Baku wrote twice: every corner in one has its like in the other within 0.02 mm. What Baku does not write (other axes and units, pivots, text) is held by files
+made in the tests, with answers worked out by hand. 29 real files, the CC0 pack Adventurers by Kay Lousberg, came in with nothing refused and nothing left behind; its knight moves within 5.5 mm of its
+maker's own GLB, and that much its FBX lost when it was written. **Where a maker gives both, take the GLB**: it is smaller (3.7 MB for 20.7) and has all the keys. Files from Mixamo, Cinema 4D and Houdini were not tried.
+
+**A clip on another file's skeleton** ("without skin") is not possible, from FBX or from GLB: a model plays the clips of its own file. It would want a file of clips beside the model in a level's
+line, joints matched by name with the namespace before them taken off (`mixamorig:Hips`), each turn carried over between two rest poses, the hips' way scaled by the length of the legs, and a refusal that names the joints that are
+missing. The reader gives all it needs: the skeleton's nodes at rest, and the clip. The first table of section 3 calls this Motion.

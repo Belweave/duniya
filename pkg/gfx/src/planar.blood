@@ -115,6 +115,7 @@ fn reflected(in: Seen, s: Surface, n: vec3<f32>) -> vec4<f32> {
     let m = materials[in.material & 0xffffu];
     thin_now = m.repeats.z;
     flesh_of(m);
+    over_now = m.over;
     let l = lit_surface(in.world, n, s.base, s.rough, s.metal, in.clip.xy, in.clip.w);
     let far = beyond(in.world);
     return vec4<f32>(hazed(l.thrown + l.mirrored + m.glow.rgb * s.shine, far), far);
@@ -202,12 +203,29 @@ const AT_MIRRORS: u64 = 1600 + 64 * MAPS_AT_MOST.to_u64()
 
 /// The pipelines of it.
 @derive(Copy)
-struct PlanarWorks { reflect: bgpu.RenderPipeline, cut: bgpu.RenderPipeline, beyond: bgpu.RenderPipeline, halve: bgpu.RenderPipeline, layout: bgpu.BindGroupLayout }
+struct PlanarWorks { reflect: bgpu.RenderPipeline, cut: bgpu.RenderPipeline, beyond: bgpu.RenderPipeline, halve: bgpu.RenderPipeline, layout: bgpu.BindGroupLayout
+    /// `reflect` and `cut` for the runs of a bunch (bunch.blood).
+    together: Option<bgpu.RenderPipeline> = .None, cut_together: Option<bgpu.RenderPipeline> = .None
+}
 
-fn PlanarWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, l: LightLayouts, mut faults: Vec<str>) -> PlanarWorks needs { bgpu.Gpu, std.Log } {
+/// Under a sky that lives with that sky's text in it, for both forms.
+fn planar_text(sky: Option<str>) -> Vec<str> { lived([WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, REFLECT_WGSL], sky) }
+fn PlanarWorks.with_bunches(p: PlanarWorks, d: bgpu.Device, l: LightLayouts, sky: Option<str>, mut faults: Vec<str>) -> PlanarWorks needs { bgpu.Gpu, std.Log } {
+    let module = module_of(d, "planar, a bunch", all_together(planar_text(sky)), mut faults)
+    let meshes = d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.mesh)])
+    let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) }
+    let to: Vec<Option<bgpu_types.ColorTargetState>> = [.Some(.{ format: LIGHT })]
+    PlanarWorks {
+        together: .Some(d.create_render_pipeline(label: "planar", layout: .Some(meshes), vertex: .{ module: module, entry_point: "vs_mesh" }, fragment: .Some(.{ module: module, entry_point: "fs_reflect", targets: to.clone() }), primitive: .{ cull_mode: .Some(.Back) }, depth_stencil: .Some(nearer)))
+        cut_together: .Some(d.create_render_pipeline(label: "planar, cut", layout: .Some(meshes), vertex: .{ module: module, entry_point: "vs_mesh" }, fragment: .Some(.{ module: module, entry_point: "fs_reflect_cut", targets: to.clone() }), depth_stencil: .Some(nearer)))
+        ..p
+    }
+}
+
+fn PlanarWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, l: LightLayouts, sky: Option<str>, mut faults: Vec<str>) -> PlanarWorks needs { bgpu.Gpu, std.Log } {
     let fragment = bgpu_types.ShaderStages.FRAGMENT
     let layout = d.create_bind_group_layout(label: "mirror, halved", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }])
-    let module = module_of(d, "planar", [WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, REFLECT_WGSL], mut faults)
+    let module = module_of(d, "planar", planar_text(sky), mut faults)
     let halves = module_of(d, "mirror, halved", [GLOBALS_WGSL, FULL_WGSL, HALVE_WGSL], mut faults)
     let meshes = d.create_pipeline_layout(bind_group_layouts: [.Some(l.lit), .Some(l.mesh)])
     let nearer = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Greater) }
@@ -259,7 +277,7 @@ fn PlanarSheets.new(d: bgpu.Device, w: Works, k: PlanarWorks, o: Goods, t: Sheet
 /// What names a frame's mirrors, the first time one of them is seen. Their pictures are there already (`Studio.want`), and the main view looks at them.
 fn Studio.want_mirrors(s: Studio, mut g: Going) needs { bgpu.Gpu, std.Log } fails { GpuError } {
     if g.pack.behinds.is_empty() { return }
-    let .Some(k) = g.kits.planar else { return }
+    let .Some(k) = mirrors_of(g.kits, g.shaders, g.pack) else { return }
     let o = g.stock()?
     let .Some(t) = std.mem.replace(mut g.sheets, .None) else { return }
     if t.planar is .None && t.picture(.Behind, 0) is .Some(picture) { t.planar = .Some(PlanarSheets.new(s.device, t.works, k, o, t, picture, g.pack.needs.behind, t.parts[Leaf.Behind.at()].plans[0].layers)) }
@@ -270,7 +288,7 @@ fn Studio.want_mirrors(s: Studio, mut g: Going) needs { bgpu.Gpu, std.Log } fail
 /// Draws every mirror's picture and its copies. Before the lighting, which looks at them.
 fn Studio.record_mirrors(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: Kits, spans: [SolidSpan], own: Vec<OwnShader>) -> bool needs { bgpu.Gpu, std.Log } {
     if k.behinds.is_empty() { return false }
-    let (.Some(p), .Some(draws)) = (t.planar.clone(), by.planar) else { return false }
+    let (.Some(p), .Some(draws)) = (t.planar.clone(), mirrors_of(by, own, k)) else { return false }
     let (w, many, tile) = (t.works, k.behinds.len(), t.sizes.tile)
     let cells = ((p.size.width + tile - 1) / tile) * ((p.size.height + tile - 1) / tile) * t.sizes.slices
     for i in 0..many {
@@ -290,14 +308,13 @@ fn Studio.record_mirrors(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o:
         pass.set_bind_group(0, p.lit_groups[i])
         pass.set_bind_group(1, o.mesh_group)
         pass.set_index_buffer(o.corners, .Uint32)
-        pass.set_pipeline(draws.reflect)
-        draw_runs(mut pass, k, spans, k.behind_runs[i])
-        for x in 0..own.len() {
+        draw_runs(mut pass, k, spans, o, k.behind_runs[i], .Some(draws.reflect), draws.together)
+        for x in 0..std.num.min(own.len(), SHADERS.to_u64()) {
             let its = k.behind_shaded[i * 8 + x]
             if its.to == its.from { continue }
-            if own[x].reflect is .Some(p) { pass.set_pipeline(p); draw_runs(mut pass, k, spans, its) }
+            if own[x].reflect is .Some(_) { draw_runs(mut pass, k, spans, o, its, own[x].reflect, own[x].reflect_together) }
         }
-        if k.behind_cuts[i].to > k.behind_cuts[i].from { pass.set_pipeline(draws.cut); draw_runs(mut pass, k, spans, k.behind_cuts[i]) }
+        draw_runs(mut pass, k, spans, o, k.behind_cuts[i], .Some(draws.cut), draws.cut_together)
         pass.set_pipeline(draws.beyond)
         pass.draw(0..3)
         pass.end(mut e)

@@ -31,7 +31,12 @@ SESSION = "pkg/live/src/session.blood"
 STANDIN = "pkg/live/program/src/standin.blood"
 
 # name, what the fault is, file, text to find, text to put, test that catches it, case that catches it
+QUICK = "a session begins on an optimised image, a swap is built quickly, and what a swap left is made anew by the next session and by no other"
 PLANTS = [
+    ("quick-stays", "a session begins on the quick image that a swap left", SESSION,
+     "&& !(std.sys.Fs.exists(quick_mark(image)) ?? false) {", "&& true {", QUICK, None),
+    ("mark-stays", "the mark of a quick image stays when the optimised one is made", "pkg/live/src/make.blood",
+     "if ok && made is .Optimised {", "if false && made is .Optimised {", QUICK, None),
     ("wrong-tick", "the stand-in host takes an edit in one tick early", STANDIN,
      "            if cfg.edits[plan].at == tick {", "            if cfg.edits[plan].at == tick + 1 {",
      None, "constant"),

@@ -8,6 +8,7 @@ Each plant edits one file, runs the check it names, and puts the file back. The 
   drive  builds the program with the fault and runs pkg/cli/tools/drive.sh against it; a
          MISMATCH line of that script must hold the named text
   rough  the same with pkg/cli/tools/rough.sh; the named check of that script must fail
+  rebuilt  the same with pkg/cli/tools/rebuilt.sh; its last line must be RED and hold the named text
   same   builds the program with the fault, optimised as the real one is, and runs
          pkg/cli/tools/same.sh against it beside a copy of this machine's own hashes file
          standing in for another machine; the script's last line must be RED and hold the
@@ -120,7 +121,7 @@ def one(package, kind, catcher):
         out = p.stdout + p.stderr
         last = out.strip().splitlines()[-1] if out.strip() else ""
         return p.returncode != 0 and last.startswith("RED:") and catcher in last, 0, out
-    if kind in ("drive", "rough"):
+    if kind in ("drive", "rough", "rebuilt"):
         # The planted program is called `duniya` like the real one, in a folder of its own.
         folder = scratch(package)
         exe = os.path.join(folder, "duniya")
@@ -135,6 +136,9 @@ def one(package, kind, catcher):
             os.rmdir(folder)
         if kind == "drive":
             failed = [l for l in out.splitlines() if l.startswith("MISMATCH")]
+            hit = [l for l in failed if catcher in l]
+        elif kind == "rebuilt":
+            failed = [l for l in out.splitlines() if l.startswith("RED:")]
             hit = [l for l in failed if catcher in l]
         else:
             failed = [l.split(". ", 1)[1] for l in out.splitlines() if l.startswith("FAIL") and ". " in l]

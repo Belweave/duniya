@@ -46,8 +46,30 @@ pub struct Hand {
     holds: Grips = Grips {}
     /// Buttons that were down when the menu closed, in a room of the engine's own: they were for the menu, and the world hears of them once they have been let go.
     priv mute: u16 = 0
+    /// How late the sound is: evened out over pictures, and as it was last told, in tenths of a millisecond.
+    priv late: Option<f32> = .None
+    priv late_told: u16 = 0
+    /// The same where the game says no voices and only the hand asks.
+    priv plain: Option<f32> = .None
     /// The pad's buttons and its stick, one picture ago.
     priv pad_was: host.PadState = host.PadState {}
+    /// What the hands feel, and how strongly the player wants it: 0 is off.
+    palms: Palms = Palms {}
+    feels: f32 = 1.0
+    /// The player has just put it to something else: whoever keeps settings keeps it.
+    feels_new: bool = false
+    /// How long the shake still goes that shows how strong it is now, in seconds.
+    priv shows: f32 = 0.0
+    /// How many pictures a second: by whoever started the program, and by the player in the menu (rate.blood). And since when the menu stands still, by what last came from a hand.
+    rate_told: Option<core.Rate> = .None
+    rate_mine: Option<core.Rate> = .None
+    /// How the window last said its pictures are shown (`Hand.tells_rate`).
+    rate_said: str = ""
+    priv calm: f32 = 0.0
+    priv events_were: u64 = 0
+    priv pad_seen: host.PadState = host.PadState {}
+    /// It was put away in a hand, and no picture came since.
+    priv comes_back: bool = false
 }
 
 pub fn Hand.new() -> Hand { Hand {} }
@@ -55,6 +77,14 @@ pub fn Hand.new() -> Hand { Hand {} }
 pub fn Hand.stands(h: Hand) -> bool { h.pause.on }
 /// The player chose to leave.
 pub fn Hand.left(h: Hand) -> bool { h.leaves }
+
+/// The game is put away: it has one tick that says so (`kit.leaves`), and nothing more is known of when it is back, or whether. This is the one place where that is said, whatever tells it: a phone, a page, a window that
+/// was closed. In a hand (`by_fingers`) a game that has a menu of the engine's stands in it when it is back: nobody wants to be in the middle of what went on. One with none, or with one of its own, says in `kit.leaves` what it does.
+pub fn Hand.puts_away(mut h: Hand, mut r: Run, s: play.Session, by_fingers: bool) needs { api.Ask } fails { Stopped } {
+    if !h.broke.is_empty() || !s.asks_away() { return }
+    h.comes_back = by_fingers
+    r.puts_away(s)?
+}
 
 /// What a device has that a screen is laid out for: what of the picture it hides or keeps for itself, in dots, how many millimetres a dot is, 0 where nobody knows, and whether it says how it is held.
 @derive(Copy, Eq) pub struct OnGlass { edges: host.Edges = host.Edges {}, mm: f32 = 0.0, tilt: kit.Tilt = .None }
@@ -71,7 +101,10 @@ pub struct Looked { pub seen: camera.Seen, pub t: f32 }
 /// turns with every picture, the world only with a tick. `tick` makes one of the record it is given, and answers why if it could
 /// not: then there is no picture, and `h.broke` says why. There is none either once the player left by the menu.
 pub fn Hand.turn(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (mut Run, [sim.Input]) -> Option<Stopped>) -> Option<Looked> {
+    frame.felt.clear()
     let made = h.turns(mut r, mut frame, now, tick)
+    // While the game stands, and once it is over, nothing is felt.
+    if h.pause.on || made is .None { h.palms.stops(); h.shown_feeling(mut frame) } else { h.shows = 0.0; h.gives(r, mut frame) }
     h.regrips()
     if made is .Some(l) { h.aimed = .Some((l.seen, frame.size)) }
     made
@@ -86,23 +119,37 @@ fn Hand.turns(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (m
     let pressed = h.pressed(frame)
     let (pauses, picks) = h.touches.menu()
     pressed.pause = pressed.pause || pauses
+    if std.mem.replace(mut h.comes_back, false) && !own && !h.pause.on && !r.screen.menu.is_empty() { pressed.pause = true }
     pressed.picks = picks
     h.device = h.held_last(frame)
+    let pad_was = h.pad_was
     h.pad_was = frame.pad
     let goes_on = false
     match h.pause.step(pressed, if own { h.menu.len() } else { r.screen.menu.len() }) {
         .Entry(n) => match (if own { h.menu[n] } else { r.screen.menu[n] }) {
             .Leaves => { h.leaves = true; return .None },
             .GoesOn => { goes_on = true },
+            // The menu stays, and the next step down is one less.
+            .Feels => { h.pause.on = true; h.feels_to(if h.feels <= 0.0 { 1.0 } else { h.feels - 0.25 }) },
+            .Rate => { h.pause.on = true; h.rate_by(r, 1) },
             .Presses(name) => { goes_on = true; if h.hands.slot(name) is .Some((.Button, bit)) { h.seats.presses = 1u64 << bit } },
         },
         .GoOn => { goes_on = true },
         _ => {},
     }
+    if h.pause.on {
+        let (by, at) = (h.aside(frame, pad_was), h.pause.at)
+        let on: Option<kit.Entry> = if own { if at < h.menu.len() { .Some(h.menu[at].clone()) } else { .None } } else if at < r.screen.menu.len() { .Some(r.screen.menu[at].clone()) } else { .None }
+        if by != 0 && on is .Some(.Feels) { h.feels_to(h.feels + by.to_f32() * 0.1) }
+        if by != 0 && on is .Some(.Rate) { h.rate_by(r, by) }
+    }
+    r.feels = (h.wanted(r.say) * 100.0 + 0.5).to_u32()
     // Whatever is down now was for the menu.
     if goes_on { h.lets_go(mut frame); r.frame.paused = .None }
     let seconds = std.num.min(now - (h.last ?? now), LONGEST).to_f32() * 0.000000001
     h.seconds = seconds
+    frame.passed = seconds
+    h.says_rate(mut r, mut frame, seconds)
     if h.pause.on {
         // Time goes on and the room does not: the same picture again, and the clock is kept so that nothing is caught up with.
         frame.input.settle()
@@ -143,8 +190,12 @@ fn Hand.turns(mut h: Hand, mut r: Run, mut frame: host.Frame, now: u64, tick: (m
         }
         if r.say.looks is .Some(to) { h.look = look_to(to); if !h.seats.seats.is_empty() { h.seats.seats[0].look = h.look } }
         if r.say.let_go == .Some(true) { h.lets_go(mut frame) }
-        if r.say.rumbles is .Some(s) { h.shakes(mut frame, 0, s) }
-        for s in r.say.seat_rumbles { h.shakes(mut frame, s.seat.to_u64(), s.rumble) }
+        h.palms.late = h.late ?? h.plain ?? 0.0
+        h.palms.tick(r.say, r.lows)
+        if !h.palms.speaks() {
+            if r.say.rumbles is .Some(s) { h.shakes(mut frame, 0, s, h.wanted(r.say)) }
+            for s in r.say.seat_rumbles { h.shakes(mut frame, s.seat.to_u64(), s.rumble, h.wanted(r.say)) }
+        }
         if !r.room.speaks && r.landed > 3.5 { frame.rumble = .Some(host.Rumble { strong: std.f32.min(0.12 * r.landed, 1.0), weak: 0.2, seconds: 0.12 }) }
         // What the player skips of a scene is made at once.
         if r.hurries() { h.owed += sim.DT }
@@ -203,17 +254,85 @@ fn Hand.cuts(mut h: Hand, r: Run, mut frame: host.Frame, now: u64, free: bool) -
     let end = now - std.num.min((h.owed * 1.0e9).to_u64(), now)
     let out = h.seats.cut(h.bound, end, point, r.say.letters == .Some(true))
     if h.aimed is .Some((seen, size)) { h.touches.tell(mut out, size) { x, y => r.lens_at(seen, x, y, size) } }
+    if h.late_told != 0 { for i in 0..out.len() { if out[i].acts is .Some(a) { let b = a; b.late = h.late_told; out[i].acts = .Some(b) } } }
     // The axes and what is held go on; what happened once was in this tick.
     let typed = std.mem.take(mut frame.input.typed)
     frame.input.settle()
     frame.input.typed = typed
     out
 }
+/// Once a picture, of a game that says voices: how late what sounds is heard. `given` samples were mixed so far, `waiting` of them are still to go to the loudspeaker, and that takes `later` seconds.
+/// It is told to the game when it has become another by more than three thousandths of a second: what lies on a tape is a few of those.
+pub fn Hand.hears(mut h: Hand, r: Run, a: Aloud, given: u64, waiting: u64, later: f32) {
+    if !a.on || r.voiced.said.is_empty() || h.pause.on { return }
+    let .Some(zero) = a.heard.sounding.clock.begins() else { return }
+    let now = r.room.world.tick.to_f64() * 800.0 + (h.owed * 48000.0).to_f64()
+    let late = std.f64.clamp((zero + now - given.to_f64() + waiting.to_f64()) / 48000.0 + later.to_f64(), 0.0, 5.0).to_f32()
+    let even = if h.late is .Some(was) { was + (late - was) * core.part_by_time(0.05, h.seconds) } else { late }
+    h.late = .Some(even)
+    if (even * 10000.0 - h.late_told.to_f32()).abs() > 30.0 { h.late_told = (even * 10000.0 + 0.5).to_u32().to_u16() }
+}
+/// The same of a game that says no voices, for its hands alone: what begins in a tick is mixed at once, behind what waits for the loudspeaker.
+pub fn Hand.hears_plainly(mut h: Hand, waiting: u64, later: f32) {
+    let late = std.f32.clamp(waiting.to_f32() / 48000.0 + later, 0.0, 5.0)
+    h.plain = .Some(if h.plain is .Some(was) { was + (late - was) * core.part_by_time(0.05, h.seconds) } else { late })
+}
+/// The menu settings kept from one play to the next, one per line.
+pub const FEELS_FILE: str = "hand.txt"
+/// True once each time that the player put it to something else.
+pub fn Hand.feels_is_new(mut h: Hand) -> bool { let was = h.feels_new; h.feels_new = false; was }
+pub fn Hand.feels_kept(h: Hand) -> str { "feels ${(h.feels * 100.0 + 0.5).to_u32()}\n${match h.rate_mine { .Some(x) => "rate ${x.word()}\n", .None => "" }}" }
+/// Takes what was kept. What is no such line changes nothing.
+pub fn Hand.feels_again(mut h: Hand, kept: str) {
+    for l in kept.lines() {
+        let line = l.trim()
+        if line.starts_with("rate ") { if core.rate_of(line[5..line.len()]) is .Some(x) { h.rate_mine = .Some(x) } }
+        if !line.starts_with("feels ") { continue }
+        let n = try { std.num.parse_u64(line[6..line.len()])? } catch { _ => continue }
+        if n <= 100 { h.feels = n.to_f32() / 100.0 }
+    }
+}
+/// Puts how strongly the player wants it somewhere, in hundredths that are whole, and lets them feel how strong that is.
+fn Hand.feels_to(mut h: Hand, to: f32) {
+    let now = (std.f32.clamp(to, 0.0, 1.0) * 100.0).round() / 100.0
+    if now != h.feels { h.feels = now; h.feels_new = true }
+    h.shows = SHOWS_FOR
+}
+const SHOWS_FOR: f32 = 0.25
+/// A step to the left or to the right in the menu, -1, 0 or 1.
+fn Hand.aside(h: Hand, frame: host.Frame, was: host.PadState) -> i32 {
+    let k: view host.Input = frame.input
+    let went = host.PadState { buttons: frame.pad.buttons & ~was.buttons }
+    let left = k.was_pressed(.Left) || k.was_pressed(.Char(65)) || went.is_down(.Left) || (frame.pad.left.x < -PUSHED && was.left.x >= -PUSHED)
+    let right = k.was_pressed(.Right) || k.was_pressed(.Char(68)) || went.is_down(.Right) || (frame.pad.left.x > PUSHED && was.left.x <= PUSHED)
+    if left == right { 0 } else if left { -1 } else { 1 }
+}
+/// The shake by which the player chooses, while the game stands: that alone is felt then.
+fn Hand.shown_feeling(mut h: Hand, mut frame: host.Frame) {
+    if h.shows <= 0.0 || h.leaves { return }
+    h.shows -= h.seconds
+    let one = felt.Level { strength: 0.6 * h.feels, fine: 0.35 }
+    if h.feels > 0.0 { frame.felt.push(host.Feels { to: if h.device is .Fingers { .Glass } else { .Pad }, out: felt.Out { left: one, right: one }, seconds: h.seconds }) }
+}
+/// How strongly all of it is wanted: what the game says, if it has a setting of its own, or what the menu was put to.
+fn Hand.wanted(h: Hand, s: kit.Say) -> f32 { felt.between(s.felt_at ?? h.feels, 0.0, 1.0) }
+/// What each seat's hands feel from this picture to the next.
+fn Hand.gives(mut h: Hand, r: Run, mut frame: host.Frame) {
+    if !h.palms.speaks() { return }
+    for i in 0..h.palms.now.len() {
+        let to: host.ToHand = if h.device is .Fingers && (h.bound.seats <= 1 || h.seats.is_on_glass(h.bound, i)) { .Glass } else if h.bound.seats <= 1 { .Pad } else if h.seats.pad_of(i) is .Some(id) { .PadOne(id) } else { continue }
+        let out = h.palms.now[i].clone()
+        out.scaled(h.wanted(r.say))
+        frame.felt.push(host.Feels { to, out: move out, seconds: h.seconds })
+    }
+    h.palms.taken()
+}
 /// The shortest that a pad shakes: one tap.
 const ONE_TAP: f32 = 0.04
 /// Shakes what a seat is played with, or in a game for one what was used last: a pad, or the device under the fingers.
-fn Hand.shakes(h: Hand, mut frame: host.Frame, seat: u64, s: kit.Rumble) {
-    let r = host.Rumble { strong: std.f32.clamp(s.strong, 0.0, 1.0), weak: std.f32.clamp(s.weak, 0.0, 1.0), seconds: std.f32.clamp(s.seconds, 0.0, 5.0) }
+fn Hand.shakes(h: Hand, mut frame: host.Frame, seat: u64, s: kit.Rumble, feels: f32) {
+    if feels <= 0.0 { return }
+    let r = host.Rumble { strong: std.f32.clamp(s.strong * feels, 0.0, 1.0), weak: std.f32.clamp(s.weak * feels, 0.0, 1.0), seconds: std.f32.clamp(s.seconds, 0.0, 5.0) }
     if h.device is .Fingers && (h.bound.seats <= 1 || h.seats.is_on_glass(h.bound, seat)) { frame.knock = .Some(r); return }
     if r.seconds == 0.0 { r.seconds = ONE_TAP }
     if h.bound.seats <= 1 { frame.rumble = .Some(r) } else if h.seats.pad_of(seat) is .Some(id) { frame.rumbles.push((id, r)) }
@@ -221,6 +340,7 @@ fn Hand.shakes(h: Hand, mut frame: host.Frame, seat: u64, s: kit.Rumble) {
 /// What is in whose hands now, for what is written on the caps of a screen. Nothing is made anew while that stays.
 fn Hand.regrips(mut h: Hand) {
     h.holds.device = h.device
+    h.holds.signs = match h.pad_was.make { .Unknown => .Both, .Letters => .Letters, .Shapes => .Shapes, .Crossed => .Crossed }
     if h.bound.seats <= 1 { return }
     for i in 0..h.seats.seats.len() {
         if i >= h.holds.ways.len() { h.holds.ways.push("") }
@@ -289,8 +409,8 @@ pub fn Hand.is_due(mut h: Hand, r: Run) -> bool {
     due
 }
 
-/// Whether the player is drawn: the game's view says so, and a scene that has the picture shows everybody.
-pub fn Run.has_person(r: Run) -> bool { r.room.walks && (r.view.body || r.seen.eyes > 0.0) }
+/// Whether the player is drawn: the game's view says so, and a scene of the game's that has the picture shows everybody. A camera from outside (`take --scene`) sees who the game shows: it may draw them itself.
+pub fn Run.has_person(r: Run) -> bool { r.room.walks && (r.view.body || r.seen.eyes > 0.0 && !r.onlooks) }
 
 /// What the player sees, `t` of the way from the tick before to the last: the figure if there is one, or the capsule alone.
 pub fn Run.shown(r: Run, seen: camera.Seen, t: f32, capsule: bool) -> gfx.Scene {

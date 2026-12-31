@@ -12,6 +12,7 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | File | What it is |
 |---|---|
 | `room.blood` | `Room`: the world, its boxes with their skins and what a foot on them sounds like, the bodies a game may name, the light, how it rings |
+| `holds.blood` | How many bytes a room and its stage hold, by what they are; and how two runs of one place hold what is large once between them. What a finished game lets go of is in `goods.blood` (`Goods.shown`) |
 | `run.blood` | `Run`: a room being played. A record a tick in, the hash of every tick, and a camera's look out. No window, no clock, no file |
 | `hands.blood`, `seats.blood` | From pads, keys and a mouse to one record a seat a tick, in the words of the game's own `HANDS`: `Bound` has each at its place, `Seats` knows who took which way and which pad left its seat; `as_named` and `renamed` read a tape that was made with other hands, `heard` one of the time before games named their actions; its bytes stay |
 | `touches.blood`, `tips.blood` | Fingers between the host and the seats: whose each is, what each area of the game's screen says of them, which are told one by one; and made-up ones for `step --touch`, with what `look` advises of a thing too small or under the notch |
@@ -21,22 +22,26 @@ python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of th
 | `places.blood` | A game of several places: a room for each, one of which is the run's. Which is swapped for which when the world has gone to another |
 | `goods.blood` | What a window has on the chip of such a game: the next place made a step at a picture, and put there in the picture in which somebody comes to it |
 | `log.blood` | What a session leaves beside its tape |
+| `flight.blood` | How a play went on the machine it was played on: times by stretches, the slowest pictures and why. Plain numbers in, lines out |
 | `body.blood`, `moving.blood`, `look.blood` | The figure: its skeleton, the capsules that the grey room and the small renderer draw on it, what it is told of the walker, where it looks |
 | `lamps.blood`, `lit.blood` | How a lamp hangs, the torch, and the frame for the deferred renderer (`Stage`) |
 | `draw.blood` | The same room for the small renderer |
 | `made.blood`, `heard.blood`, `listen.blood` | Sounds made by rule; which of them is heard when; and what a run sounds like, judged with no device |
 | `others.blood` | The people beside the player: into the world, the ground as they know it, their figures, their steps, and how they look to the small renderer |
-| `clad.blood` | Everybody of a level in the deferred frame, the player too: sewn once, bent as one skin in every picture (`gfx.Frame.bends`) |
+| `clad.blood` | Everybody of a level in the deferred frame, the player too: sewn once for all who are dressed alike, and hung on their own joints in every picture (`gfx.Frame.poses`) |
+| `build.blood` | How somebody is built: what a figure of longer or shorter legs is asked, and what its bones are made larger by |
 | `sewn.blood`, `limbs.blood`, `garments.blood` | How a figure is sewn: sheets and limbs with the bones that have them; the body; and what it wears |
 | `hangs.blood` | How a coat or a skirt hangs from the hips and goes over both legs, worked out anew for each picture and kept nowhere |
 | `moved.blood` | Where a lamp that moves is in a picture, and its hum with it |
 | `own.blood` | Sounds of a game's own, from their files to their voices |
+| `voiced.blood`, `sounding.blood`, `traced.blood` | What the game says sounds after a tick, held against its level; from there to voices of the mixer, each at its sample; and what `listen` tells of each |
 | `place.blood` | From a game's own level and light (`kit`) to a `Room`; how unsteady a lamp is |
 | `asks.blood` | What a game's image is asked for: its place, and after each tick what it says. And a fresh world of an image, tried for some ticks in a second process |
 | `brought.blood` | Models of files: those of a game's own level (`kit.model`), read once with the level and kept beside it (`Said.models`), and those that a program brings (`Room.bring`) |
 | `parts.blood` | The parts of a level's models as the game moves them, from its words after a tick to a picture between two; and how wet rain makes a model |
 | `forth.blood` | What the game shows beside the level's things (`kit.shows`): its forms, one mesh and one material each, and where each one shown is in a picture between two ticks, by its number |
 | `panes.blood` | The several pictures that a game's picture is made of (`kit.panes`): each one's view or eye between two ticks, its part, its seat, what it goes without, the screens in the world that show one, and what `swap` says of a change |
+| `strides.blood` | Whether an eye leapt from one picture to the next or is only fast: by the way it was going. A leap is a cut, after which all is made anew |
 | `surfaces.blood`, `dressed.blood` | What a level's pieces look like: `scenery`'s pictures and shapes put on them, one mesh and one material for all that are alike |
 | `seen.blood`, `covers.blood`, `shaded.blood` | A game's own skies, surfaces and shaders: from its functions or its files to what the frame reads, once, before the place is made |
 | `shots.blood`, `held.blood`, `reader.blood` | A camera that somebody holds ([`pkg/grip`](../grip/README.md)): the shots of a scene, worked out once; whoever follows somebody and the hand on the view, a tick at a time; and what is wrong with a move, in words |
@@ -62,3 +67,5 @@ Nothing here reaches the world: it is handed a `Run` to read, so a tape has the 
 
 As in [`walk`](../walk/README.md#grants), whose code this was: `.Fs`, `.Process`, `.Clock` and `.Stdio` are for `bench.blood` alone, which watches
 sources, runs the compiler and says what came of it; `.Scheduler` is `phys`'s and the thread's that feeds the loudspeaker; `.Env` is `gfx`'s.
+
+For a new stage with resident scenery, use `let s = stage.Stage.new(r)`, then `s.prime()` followed by `s.put()?` before drawing. The window does this for you. The first picture carries only later additions and changes. If the chip is already serving the stage and there will be no upload, leave those changes for the next frame.

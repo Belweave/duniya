@@ -16,6 +16,25 @@ A game made by `duniya new` brings no program of its own: `duniya app` calls the
 
 The first user was the grey room: `pkg/walk/tools/ship.sh` runs all of it, and `pkg/walk/app/` is what a game has to bring.
 
+## Measuring the opening
+
+In a starter project run `./duniya app --start --json`. The receipt gives `initial` and `start`, the first run after signing and the next run.
+Each row gives microseconds for the step and since spawning the executable. The clock includes the wait before main.
+Mapping, sounds and reading the level overlap. Pipeline rows are inside the device, scenery and submission steps.
+The probe decodes the opening still, submits a real frame, hands a synthetic right key to the next tick at 17 ms, then reads the frame back.
+It opens no window or audio device. Only a run by hand can check display, the change from still to live, and input from a real controller.
+For a fresh bundle identifier and empty shader cache use `tools/turn.py tools/quiet.sh run python3 pkg/ship/tools/start.py NAME.app --cold 1 --warm 1`.
+
+The packer takes frame zero in the game itself. It saves the checked model list, reduced meshes and texture levels in a versioned file
+mapped at launch. The runtime still unpacks these arrays and rebuilds the level, physics and scenery in their original order.
+An absent file uses the original load path. A damaged file or different game half stops with a request to repack.
+When the Metal tools are installed the packer compiles the exact generated shader sources and collects a binary archive with those libraries.
+The archive is specific to the GPU. On first launch a Mac starts with the bundled archive, compiles missing pipelines
+and saves its own `opening-<game hash>.metallib` in the game's Application Support folder at shutdown. Later starts read that copy.
+A different GPU may take longer on first use. For an ad hoc development copy on the target Mac,
+run the executable with `seal` in an empty temporary HOME, copy its `Library/Application Support/IDENTIFIER/opening.metallib`
+over the copy's `Contents/Resources/opening.metallib`, then sign and verify the copy again. Only use the same build to make this file.
+
 ## What a game brings
 
 A folder with `app.json` (its keys are explained at the top of `tools/ship.py`), an icon, the credits of its packs, and a small
@@ -45,19 +64,25 @@ with its straight edges on multiples of 64. Look at both sizes: a line of 5 dots
 | `ship.here(b)`, `ship.place(b, program, home)` | `Place`: `packs`, in the bundle; `saves`, the player's folder |
 | `Place.pack(name)` | a pack, whole. One that is missing stops the program: nothing is put in its place |
 | `Place.keep(name, bytes)` | writes a file of the player's, whole or not at all |
-| `Journal.keep_session(..)` | `NAME.tape` and `NAME.log`, in the form `pkg/walk` writes and plays; `Journal.room`, set by the game, names the place it began in |
-| `Journal.new(place)`, `say(line)` | what the program says: to the terminal, and to `run.txt`, for a double click has no terminal |
-| `ship.asked(args)` | the words of a proof: `replay=TAPE`, `pictures=T,T`, `pad=FILE`, `first`. None opens a window. A double click gives none |
+| `Journal.keep_session(..)` | for a game that keeps its tape: `NAME.tape` and `NAME.log`, in the form `pkg/walk` writes and plays; `Journal.room`, set by the game, names the place it began in |
+| `Journal.new(place)`, `say(line)` | what the program says: to the terminal, and to `run.txt`, for a double click has no terminal. Of a long run the first and the last 4 kB are kept |
+| `ship.asked(args)` | the words of a proof: `replay=TAPE`, `pictures=T,T`, `pad=FILE`, `first`. `played` with a script of hands: as somebody plays, with nothing kept that they would not have. None opens a window. A double click gives none |
 
-## Where a session goes
+## What is left on a disk
 
-`~/Library/Application Support/IDENTIFIER/`: `session.tape` and `session.log` every 30 seconds and at the end, `run.txt` for the last
-run. The nine plays before are kept beside it, `session-1` the latest and `session-9` the oldest (`PLAYS_KEPT`): a play moves them on when it writes for the
+`~/Library/Application Support/IDENTIFIER/run.txt`, what the last run said, 8 kB at most. A finished game leaves no more, whoever plays it and for how long ([D-194](../../docs/decisions.md)).
+
+At the end of a play in a window `run.txt` also says how the play went on this machine (`stage.Flight`, on the Mac's app so far, not on a page or a phone): for at most 16 stretches of the way how long a
+picture was there, the program's part of it and the chip's, each as the middle one, the one that 99 of 100 are not over, and the longest; how many dots; and the ten slowest pictures over 25 ms with the
+second, the place and the reason, where one is known. It is counted in memory and written once, at the end. The chip's time is there only in a game whose dots follow it (`kit.Fine.ms`); its pace is not
+known, so `chip_busy` says what part of the time it worked.
+
+A game whose maker wants all of it (`kit.tape(mut t, .All)`) has `session.tape` and `session.log` there too, every 30 seconds and at the end. The nine plays before are kept beside it, `session-1` the latest and `session-9` the oldest (`PLAYS_KEPT`): a play moves them on when it writes for the
 first time, so one that ends before that, or in which no tick was made, moves nothing. Never beside the program: a bundle is signed, and one that is written into is broken. With no `HOME` nothing is kept, and
-`run.txt`'s absence is the only sign. To play a player's session where the game is made:
+`run.txt`'s absence is the only sign. One that keeps its last minutes in memory writes `report.tape` when the game says so or stops by a fault, one file, the newest over the one before. To play the grey room's session, or what somebody sent, where the game is made:
 
 ```sh
-pkg/walk/tools/walk.sh --replay "$HOME/Library/Application Support/com.belweave.duniya.grey-room/session.tape"
+pkg/walk/tools/walk.sh --replay FILE.tape
 ```
 
 ## How it is built, and what it is held to

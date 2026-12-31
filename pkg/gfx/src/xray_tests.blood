@@ -1,0 +1,358 @@
+/// The xray on a real chip (a software one will do), as in frame_tests.blood: what is seen in it is held against the frame's own numbers and against sums made here without any shader.
+namespace gfx
+
+/// Rows of balls with coarser meshes, near and far, on a ground; and one box.
+struct Alley { f: Frame, ball: SolidId }
+fn Alley.new() -> Alley needs { Frames } fails { GpuError } {
+    let round = Solid.ball(0.5, 24, 16)
+    round.coarsen(true)
+    let ball = Frames.add_solid(round)?
+    let box = Frames.add_solid(Solid.box(v3(1.0, 1.0, 1.0), 2))?
+    let ground = Frames.add_solid(Solid.sheet(8, 8, [120.0, 120.0], { (u: f32, v: f32) -> V3 => v3(u * 120.0 - 60.0, 0.0, 60.0 - v * 120.0) }))?
+    let camera = Camera { eye: v3(0.0, 2.2, 6.0), target: v3(0.0, 1.0, -4.0), near: 0.1, far: 200.0 }
+    let things: Vec<Thing> = [Thing.still(ground, 0, Place { position: v3(0.0, 0.0, 0.0) }), Thing.still(box, 2, Place { position: v3(-2.6, 1.0, 0.0) })]
+    for i in 0u32..10 { for s in [-1.0f32, 1.0] { things.push(Thing.still(ball, 1, Place { position: v3(s * (1.1 + i.to_f32() * 0.5), 0.5, 2.0 - i.to_f32() * i.to_f32() * 0.55) })) } }
+    let f = Frame {
+        camera, camera_before: camera, things: move things
+        materials: [Material { base: rgb(0.4, 0.4, 0.4), rough: 0.9 }, Material { base: rgb(0.7, 0.2, 0.1), rough: 0.9 }, Material { base: rgb(0.2, 0.4, 0.7), rough: 0.9 }]
+        lamps: [Lamp { id: 7, position: v3(0.0, 5.0, 3.0), colour: rgb(60.0, 55.0, 50.0), radius: 20.0 }, Lamp { id: 9, position: v3(-6.0, 3.0, -2.0), colour: rgb(5.0, 10.0, 60.0), radius: 12.0 }]
+        ambient: Ambient { from_above: rgb(0.3, 0.3, 0.35), from_below: rgb(0.1, 0.1, 0.1) }
+        sky: rgb(0.02, 0.03, 0.05), star: .Some(Star { towards: v3(0.4, 0.7, 0.5), colour: rgb(2.0, 1.9, 1.6), dots: 512 })
+        parts: Parts { fog: false, reflections: false }
+    }
+    Alley { f, ball }
+}
+fn wide() -> Sizes { Sizes { points: 120000, corners: 400000, things: 256, ..small() } }
+fn xray_dot(rgba: [u8], size: Size, x: u32, y: u32) -> [i32; 3] { let at = (y.to_u64() * size.width.to_u64() + x.to_u64()) * 4; [rgba[at].to_i32(), rgba[at + 1].to_i32(), rgba[at + 2].to_i32()] }
+fn drawn_as(mut f: Frame, x: Option<Xray>, frames: u32) -> Vec<u8> needs { Frames } fails { GpuError } {
+    f.xray = x
+    for i in 0..frames { f.cut = i == 0; let _ = Frames.draw(f)? }
+    Frames.read(.Shown)?
+}
+fn whole(v: XrayView) -> Option<Xray> { .Some(Xray.of([XrayLayer { view: v }])) }
+/// Where a picture for a person goes, if somebody asks: DUNIYA_XRAY_PICTURES is a folder.
+fn keeps(name: str, rgba: [u8], size: Size) needs { std.sys.Env, std.sys.Fs } { if std.sys.Env.var("DUNIYA_XRAY_PICTURES") is .Some(to) { let _ = try { std.sys.Fs.write("$to/$name.png", png(rgba, size))? } } }
+
+test "xray: a frame with an xray before it, or with one that only counts, is to the bit what it was" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let was = drawn_as(mut a.f, .None, 3)?
+        let made = Frames.compiled().pipelines
+        assert Frames.draw(a.f)?.counts is .None
+        // The last of them is one that is seen: before the paint a picture with none is what it is.
+        for v in [XrayView.BeforePaint, .Clay, .Effects, .Heat, .Wire] { let _ = drawn_as(mut a.f, whole(v), 2)? }
+        assert Frames.compiled().pipelines > made
+        assert drawn_as(mut a.f, .None, 3)? == was
+        assert drawn_as(mut a.f, .Some(Xray { counts: true }), 3)? == was
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "xray: counts are those of the frame's own lists, and by fineness they add up to all" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        a.f.xray = .Some(Xray { counts: true })
+        let drew = Frames.draw(a.f)?
+        let .Some(c) = drew.counts else { std.test.fail_msg("nothing was counted"); return }
+        assert c.triangles == drew.packs.triangles && c.copies == drew.packs.seen
+        let (things, triangles, kinds): (u32, u64, u32) = (0, 0, 0)
+        for i in 0u64..8 { things += c.things_by_fineness[i]; triangles += c.triangles_by_fineness[i]; if c.things_by_fineness[i] > 0 { kinds += 1 } }
+        assert things == c.copies && triangles == c.triangles
+        // And by mesh: the balls are one, whichever of their meshes each is drawn by.
+        let (draws, copies, all): (u32, u32, u64) = (0, 0, 0)
+        for m in Frames.counted_by() { draws += m.draws; copies += m.copies; all += m.triangles; if m.solid == a.ball.index { assert m.copies == c.copies - 2 && m.draws == kinds } }
+        assert draws == c.draws && copies == c.copies && all == c.triangles && Frames.counted_by().len() == 3
+        // The nearest is whole and the furthest is not.
+        assert kinds >= 3
+        assert c.left_out + c.copies == a.f.things.len().to_u32()
+        assert c.shadow_triangles > 0 && c.mesh_bytes > 0 && c.picture_bytes > 0
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "xray: in fineness each ball has the colour of the mesh that is drawn of it, and all colours are there" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let size = wide().output
+        let shown = drawn_as(mut a.f, whole(.Fineness), 1)?
+        keeps("fineness", shown, size)
+        // By the rule alone, with no shader: which of a ball's meshes is fine enough at its distance.
+        let (finest, least_red): (i32, i32) = (0, 255)
+        for i in 2..a.f.things.len() {
+            let p = a.f.things[i].now.position
+            let .Some(at) = a.f.camera.project(size, p) else { continue }
+            if !at.is_on(size) { continue }
+            let c = xray_dot(shown, size, at.x.to_u32(), at.y.to_u32())
+            // The nearest are red, and what is far is not.
+            if i < 4 { assert c[0] > c[1] * 2 && c[0] > c[2] * 2; finest += 1 }
+            if i >= a.f.things.len() - 2 { least_red = std.num.min(least_red, c[0] - std.num.max(c[1], c[2])) }
+        }
+        assert finest == 2 && least_red < 0
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "xray: the edges of the wire lie on the edges of the triangles, and between them the picture is what it was" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let size = wide().output
+        let was = drawn_as(mut a.f, .None, 1)?
+        let shown = drawn_as(mut a.f, whole(.Wire), 1)?
+        keeps("wire", shown, size)
+        // The ground has squares of 15 m, each cut from corner to corner: a dot of it that lies more than its lines are wide from all of those is the picture's own.
+        let (same, lit, on): (u32, u32, u32) = (0, 0, 0)
+        for y in size.height / 2..size.height { for qx in 0..size.width {
+            let qy = y
+            let way = a.f.camera.lens(size).through(size, qx.to_f32() + 0.5, qy.to_f32() + 0.5)
+            if way.y >= -0.02 { continue }
+            let p = a.f.camera.eye.add(way.scale(0.0 - a.f.camera.eye.y / way.y))
+            if std.f32.abs(p.x) > 55.0 || std.f32.abs(p.z) > 55.0 || a.covers(p) { continue }
+            let (u, v) = ((p.x + 60.0) / 15.0, (60.0 - p.z) / 15.0)
+            let (fu, fv) = (u - u.floor(), v - v.floor())
+            // How wide a dot is here, in squares: along the ground it is longest away from the eye.
+            let d = p.sub(a.f.camera.eye).length() 
+            let dot = 2.0 * d * d / a.f.camera.eye.y / (0.5 * size.height.to_f32() * a.f.camera.lens(size).scale_y) / 15.0
+            let near = std.f32.min(std.f32.min(fu, 1.0 - fu), std.f32.min(fv, 1.0 - fv))
+            let across = std.f32.min(std.f32.abs(fu - fv), std.f32.abs(fu + fv - 1.0))
+            let (c, b) = (xray_dot(shown, size, qx, qy), xray_dot(was, size, qx, qy))
+            let apart = std.num.max(ab(c[0] - b[0]), std.num.max(ab(c[1] - b[1]), ab(c[2] - b[2])))
+            if near > 2.0 * dot && across > 2.0 * dot { if apart != 0 { std.test.fail_msg("dot $qx,$qy is between the lines and is $apart from what it was") }; same += 1 }
+            // One that runs across the picture is as thin as a dot is long: `dot` is two of them, so nearer than a quarter of it is half a dot, where a line is still more than half there.
+            if near == std.f32.min(fv, 1.0 - fv) && near < 0.25 * dot { on += 1; if apart > 15 { lit += 1 } }
+            // One that runs away from the eye: here a dot's half is as wide as it is far ahead.
+            let half_dot = 0.5 * p.sub(a.f.camera.eye).dot(a.f.camera.lens(size).ahead) / (0.5 * size.height.to_f32() * a.f.camera.lens(size).scale_y) / 15.0
+            if std.f32.min(fu, 1.0 - fu) < 0.9 * half_dot && near < std.f32.min(fv, 1.0 - fv) { on += 1; if apart > 15 { lit += 1 } }
+        } }
+        if same < 3000 || on < 30 { std.test.fail_msg("too little was looked at: $same between the lines, $on on them") }
+        if lit * 10 < on * 9 { std.test.fail_msg("of $on dots that lie on a line $lit show it") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+fn ab(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }
+/// Whether something stands before this place of the ground, or its foot is near it.
+fn Alley.covers(a: Alley, p: V3) -> bool {
+    let to = p.sub(a.f.camera.eye)
+    let far = to.length()
+    let way = to.scale(1.0 / far)
+    for i in 1..a.f.things.len() { let c = a.f.things[i].now.position.sub(a.f.camera.eye); let along = std.f32.clamp(c.dot(way), 0.0, far); if c.sub(way.scale(along)).length() < 1.9 { return true } }
+    false
+}
+
+test "xray: several views, one of them on a screen in the world: each on the picture has its own, and the screen shows what it always does" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let size = wide().output
+        // The box wears a picture that a third view draws; and all of it stands, as a level's things do.
+        let screen = Frames.add_image(Image { rgba: Vec.filled<u8>(64 * 64 * 4, 90) })?
+        a.f.materials[2].glow_picture = .Some(screen)
+        a.f.materials[2].glow = rgb(1.0, 1.0, 1.0)
+        let stands = Standing.new()
+        for t in std.mem.take(mut a.f.things) { let _ = stands.put(t) }
+        let many = stands.len()
+        stands.into(mut a.f)
+        let half = [0.0f32, 0.0, 0.5, 1.0]
+        a.f.views = [view_of(a.f, 1, half), view_of(a.f, 2, [0.5, 0.0, 0.5, 1.0]), View { to: .Some(screen), ..view_of(a.f, 3, half) }]
+        let was = drawn_as(mut a.f, .None, 3)?
+        a.f.brought.clear()
+        a.f.views[0].xray = .Some(Xray { counts: true, ..Xray.of([XrayLayer { view: .Fineness }]) })
+        let both = drawn_as(mut a.f, .None, 3)?
+        keeps("views", both, size)
+        let right = Size { width: size.width / 2, height: size.height }
+        assert cut_out(both, size, size.width / 2, 0, right) == cut_out(was, size, size.width / 2, 0, right)
+        let (left, before) = (cut_out(both, size, 0, 0, right), cut_out(was, size, 0, 0, right))
+        let n: u32 = 0
+        for i in 0..left.len() / 4 { if ab(left[i * 4].to_i32() - before[i * 4].to_i32()) > 20 { n += 1 } }
+        assert n * 3 > right.dots().to_u32()
+        // And for all of them at once, from the frame.
+        a.f.views[0].xray = .None
+        let all = drawn_as(mut a.f, whole(.Fineness), 3)?
+        assert cut_out(all, size, 0, 0, right) == left && cut_out(all, size, size.width / 2, 0, right) != cut_out(was, size, size.width / 2, 0, right)
+        // The two on the picture say that they want none of the frame's: then all is as it was, the screen that the box wears too.
+        for i in 0u64..2 { a.f.views[i].xray = .Some(Xray {}) }
+        assert drawn_as(mut a.f, whole(.Fineness), 3)? == was
+        assert many > 20
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// An alley whose balls stand in groups and reach to all sides of the eye.
+fn round_about(mut a: Alley) -> Standing {
+    let stands = Standing.new()
+    for t in std.mem.take(mut a.f.things) { let _ = stands.put(t) }
+    for i in 0u32..160 { let t = i.to_f32() * 0.61; let _ = stands.put(Thing.still(a.ball, 1, Place { position: v3(core.maths.sin_cos(t).0 * (8.0 + i.to_f32() * 0.25), 0.5, core.maths.sin_cos(t).1 * (8.0 + i.to_f32() * 0.25)) })) }
+    stands.into(mut a.f)
+    stands
+}
+fn from_above_all() -> XrayEye { let c = Camera { eye: v3(0.0, 75.0, 40.0), target: v3(0.0, 0.0, 0.0), near: 0.1, far: 400.0 }; XrayEye { camera: c, camera_before: c } }
+
+test "xray: with a second eye the lists are those of the first to the last number, whatever the second looks at" {
+    let laid = [SolidSpan { first_corner: 0, corners: 36, first_point: 0, points: 24, centre: v3(0.0, 0.0, 0.0), radius: 0.9 }]
+    let camera = Camera { eye: v3(0.0, 2.0, 6.0), target: v3(0.0, 1.0, -4.0), near: 0.1, far: 200.0 }
+    let f = Frame { camera, camera_before: camera, things: [], materials: [Material { base: rgb(0.4, 0.4, 0.4) }], lamps: [Lamp { id: 7, position: v3(0.0, 5.0, 3.0), colour: rgb(60.0, 55.0, 50.0), radius: 20.0 }], ambient: Ambient { from_above: rgb(0.3, 0.3, 0.3), from_below: rgb(0.1, 0.1, 0.1) }, sky: rgb(0.0, 0.0, 0.0), star: .Some(Star { towards: v3(0.4, 0.7, 0.5), colour: rgb(2.0, 2.0, 2.0) }) }
+    for i in 0u32..400 { f.things.push(Thing.still(SolidId { index: 0 }, 0, Place { position: v3((i % 20).to_f32() * 6.0 - 60.0, 0.5, (i / 20).to_f32() * 6.0 - 60.0) })) }
+    let (one, two) = (FramePack { sizes: small() }, FramePack { sizes: small() })
+    try { one.pack(f, laid, Images {}, [0.0, 0.0])? } catch { GpuError { why } => std.test.fail_msg(why) }
+    f.xray = .Some(Xray { eye: .Some(XrayEye { left: .Ghost, pyramid: 30.0, ..from_above_all() }) })
+    try { two.pack(f, laid, Images {}, [0.0, 0.0])? } catch { GpuError { why } => std.test.fail_msg(why) }
+    assert one.runs == two.runs && one.lists == two.lists && one.packs == two.packs && one.lamps == two.lamps && one.star_casts == two.star_casts
+    assert one.globals != two.globals
+    // What it is told is all there is: what is drawn, and as ghosts the rest, each once.
+    let .Some(told) = two.told else { std.test.fail_msg("nothing was told"); return }
+    let ghosts: u32 = 0
+    for r in told.ghosts { ghosts += r.count }
+    assert told.counts.copies > 10 && ghosts > 10 && told.counts.copies + ghosts == 400 && told.counts.left_out == ghosts
+    // Four edges, four at its end, two frames on the way (1 and 10 m) of four, and two for its roof.
+    assert told.lines.many == 18 && told.lines.bytes.len() == 18 * LINE_BYTES
+}
+
+test "xray: the second eye sees what the first one draws and nothing else; the rest is gone, or a thin ghost" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let size = wide().output
+        let stands = round_about(mut a)
+        let first = drawn_as(mut a.f, .Some(Xray { eye: .Some(from_above_all()), counts: true, ..Xray.of([XrayLayer { view: .Crowd }]) }), 2)?
+        keeps("second-gone", first, size)
+        let lens = a.f.camera.lens(size)
+        let (seen, gone, wrong): (u32, u32, u32) = (0, 0, 0)
+        let which = ""
+        let e = from_above_all()
+        let ground = xray_dot(first, size, size.width / 2, 40)
+        let things = stands.things()
+        for t in things {
+            // The box stands over one of them.
+            if t.solid != a.ball || (std.f32.abs(t.now.position.x + 2.6) < 1.5 && std.f32.abs(t.now.position.z) < 1.5) { continue }
+            let .Some(at) = e.camera.project(size, t.now.position) else { continue }
+            if !at.is_on(size) { continue }
+            let c = xray_dot(first, size, at.x.to_u32(), at.y.to_u32())
+            // A copy is coloured and the ground is grey.
+            let coloured = std.num.max(c[0], std.num.max(c[1], c[2])) - std.num.min(c[0], std.num.min(c[1], c[2])) > 40
+            let drawn = lens.sees(t.now.position, 0.5)
+            if coloured != drawn { wrong += 1; if which.is_empty() { which = "the one at ${t.now.position.x}, ${t.now.position.z} shows ${c[0]} ${c[1]} ${c[2]} at ${at.x}, ${at.y} and drawn is $drawn" } }
+            if drawn { seen += 1 } else { gone += 1 }
+        }
+        if wrong > 0 || seen < 15 || gone < 60 { std.test.fail_msg("$wrong balls are not as the first eye has them; $seen seen and $gone not; the ground is ${ground[0]}; $which") }
+        a.f.brought.clear()
+        let ghosts = drawn_as(mut a.f, .Some(Xray { eye: .Some(XrayEye { left: .Ghost, ghost: 1.0, pyramid: 30.0, groups: true, ..e }), ..Xray.of([XrayLayer { view: .Crowd }]) }), 2)?
+        keeps("second-ghost", ghosts, size)
+        let there: u32 = 0
+        for t in things {
+            if t.solid != a.ball || lens.sees(t.now.position, 0.5) { continue }
+            let .Some(at) = e.camera.project(size, t.now.position) else { continue }
+            if !at.is_on(size) { continue }
+            let (c, b) = (xray_dot(ghosts, size, at.x.to_u32(), at.y.to_u32()), xray_dot(first, size, at.x.to_u32(), at.y.to_u32()))
+            if c[2] > b[2] + 8 { there += 1 }
+        }
+        if there * 10 < gone * 9 { std.test.fail_msg("of $gone that are not drawn $there have a ghost") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "xray: where the first eye has nothing drawn the second one sees no sky below the horizon, and above it sees it as ever" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let size = wide().output
+        a.f.sky = rgb(0.9, 0.2, 0.2)
+        // From behind the ground's rim, level: the sky above, the ground and beyond it nothing.
+        let c = Camera { eye: v3(0.0, 12.0, 90.0), target: v3(0.0, 9.0, 0.0), near: 0.1, far: 400.0 }
+        let p = drawn_as(mut a.f, .Some(Xray { eye: .Some(XrayEye { camera: c, camera_before: c }) }), 2)?
+        keeps("second-void", p, size)
+        let (up, down) = (xray_dot(p, size, size.width / 2, 20), xray_dot(p, size, size.width / 2, size.height - 6))
+        assert up[0] > 150 && up[0] > up[1] + 50
+        assert down[0] < 60 && down[0] <= down[2]
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "xray: a thing with one mesh for near and another for far is one thing, in one fineness at a time" {
+    let laid = [SolidSpan { first_corner: 0, corners: 36, first_point: 0, points: 24, centre: v3(0.0, 0.0, 0.0), radius: 0.9 }, SolidSpan { first_corner: 36, corners: 12, first_point: 24, points: 8, centre: v3(0.0, 0.0, 0.0), radius: 0.9 }]
+    let camera = Camera { eye: v3(0.0, 1.0, 0.0), target: v3(0.0, 1.0, -10.0), near: 0.1, far: 500.0 }
+    let f = Frame { camera, camera_before: camera, things: [], materials: [Material { base: rgb(0.4, 0.4, 0.4) }], lamps: [], ambient: Ambient { from_above: rgb(0.3, 0.3, 0.3), from_below: rgb(0.1, 0.1, 0.1) }, sky: rgb(0.0, 0.0, 0.0), xray: .Some(Xray { counts: true }) }
+    // Ten ahead, five of them near, and three behind.
+    for i in 0u32..13 { let z = if i < 10 { 0.0 - 10.0 - i.to_f32() * 10.0 } else { i.to_f32() }; for (solid, near, far) in [(0u32, 0.0f32, 55.0f32), (1, 55.0, 0.0)] { f.things.push(Thing { near, far, ..Thing.still(SolidId { index: solid }, 0, Place { position: v3(0.0, 1.0, z) }) }) } }
+    let k = FramePack { sizes: small() }
+    try { k.pack(f, laid, Images {}, [0.0, 0.0])? } catch { GpuError { why } => std.test.fail_msg(why) }
+    let .Some(told) = k.told else { std.test.fail_msg("nothing was told"); return }
+    let c = told.counts
+    assert c.copies == 10 && c.left_out == 3
+    assert c.things_by_fineness[0] == 5 && c.things_by_fineness[1] == 5 && c.triangles == 5 * 12 + 5 * 4
+}
+
+test "xray: a thing has the colour of what is said of its number, drawn or as a ghost, and what nobody speaks of is grey" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let size = wide().output
+        for i in 0..a.f.things.len() { a.f.things[i].number = i.to_u32() }
+        // Two balls near by: one is there and one is going. And nothing of the box.
+        a.f.states = [XrayRange { from: 2, to: 3, state: .There }, XrayRange { from: 3, to: 4, state: .Going }, XrayRange { from: 10, to: 22, state: .Wanted }]
+        assert state_in(a.f.states.view_of(), 1) is .None && state_in(a.f.states.view_of(), 5) is .None && state_in(a.f.states.view_of(), 21) == .Some(XrayState.Wanted) && state_in(a.f.states.view_of(), 22) is .None
+        let p = drawn_as(mut a.f, whole(.Memory), 1)?
+        keeps("memory", p, size)
+        let of = [[0i32; 3]; 4]
+        for i in 1u64..4 { let .Some(at) = a.f.camera.project(size, a.f.things[i].now.position) else { continue }; of[i] = xray_dot(p, size, at.x.to_u32(), at.y.to_u32()) }
+        assert of[2][1] > of[2][0] + 40 && of[2][1] > of[2][2] + 20
+        assert of[3][0] > of[3][1] + 40
+        assert ab(of[1][0] - of[1][2]) < 25
+        // Who looks on from behind sees the same colours in the ghosts of what the first eye has not.
+        a.f.camera.target = v3(0.0, 1.0, 40.0)
+        let c = Camera { eye: v3(0.0, 2.2, 6.0), target: v3(0.0, 1.0, -4.0), near: 0.1, far: 200.0 }
+        let q = drawn_as(mut a.f, .Some(Xray { eye: .Some(XrayEye { camera: c, camera_before: c, left: .Ghost, ghost: 1.0 }), ..Xray.of([XrayLayer { view: .Memory }]) }), 1)?
+        keeps("memory-ghost", q, size)
+        let (there, going) = ([0i32; 3], [0i32; 3])
+        for y in 0u32..size.height { for x in 0u32..size.width { for (i, w) in [(2u64, 0u32), (3, 1)] {
+            let .Some(at) = c.project(size, a.f.things[i].now.position) else { continue }
+            if std.f32.abs(at.x - x.to_f32()) > 12.0 || std.f32.abs(at.y - y.to_f32()) > 12.0 { continue }
+            let d = xray_dot(q, size, x, y)
+            for n in 0u64..3 { if w == 0 { there[n] += d[n] } else { going[n] += d[n] } }
+        } } }
+        assert there[1] > there[0] && going[0] > going[1]
+        // A frame that says nothing of any has none of it.
+        a.f.states = []
+        let _ = drawn_as(mut a.f, .None, 1)?
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "xray: a bird and a flake are in the edges and in the count of layers where they are seen, and hidden behind what stands before them" {
+    provide { std.sys.Host, std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(wide(), How {}) } {
+        let a = Alley.new()?
+        let size = wide().output
+        a.f.star = .None
+        let (wire, heat) = (drawn_as(mut a.f, whole(.Wire), 1)?, drawn_as(mut a.f, whole(.Heat), 1)?)
+        let one = Throng { look: .Winged, shape: [Corner { at: v3(-1.0, 0.0, 0.0) }, Corner { at: v3(1.0, 0.0, 0.0) }, Corner { at: v3(0.0, 0.0, 1.0) }] }
+        // One in the sky, wide and seen from below, and one behind the box.
+        let (free, hidden) = (v3(1.5, 6.0, -6.0), v3(-4.2, 1.0, -3.0))
+        for p in [free, hidden] { one.put(p, v3(0.0, 0.0, 0.0), 1.2, 0.0, 0.0, 1.0, 0.0) }
+        a.f.throngs = [one.clone()]
+        a.f.pools = [Pool { look: .Flakes, within: .In { centre: v3(3.0, 4.0, 0.0), half: v3(1.5, 1.0, 1.0) }, count: 60, size: 0.08 }]
+        a.f.xray = whole(.Wire)
+        a.f.cut = true
+        assert Frames.draw(Frame { xray: .Some(Xray { counts: true }), ..a.f.clone() })?.counts is .Some(c) && c.motes == 62
+        let (wire_too, heat_too) = (drawn_as(mut a.f, whole(.Wire), 1)?, drawn_as(mut a.f, whole(.Heat), 1)?)
+        keeps("motes-wire", wire_too, size)
+        keeps("motes-heat", heat_too, size)
+        let round = [(free, 40.0f32), (v3(3.0, 4.0, 0.0), 50.0), (hidden, 10.0)]
+        let (lines, laid) = ([0u32; 3], [0u32; 3])
+        for y in 0u32..size.height { for x in 0u32..size.width { for i in 0u64..3 {
+            let .Some(at) = a.f.camera.project(size, round[i].0) else { continue }
+            if std.f32.abs(at.x - x.to_f32()) > round[i].1 || std.f32.abs(at.y - y.to_f32()) > round[i].1 { continue }
+            // An edge is a line and no waver: the enlarger rounds a dot by one of 255 otherwise when something else is in the picture, on Metal 70 of these 400.
+            let (p, q) = (xray_dot(wire, size, x, y), xray_dot(wire_too, size, x, y))
+            if (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] - q[2]).abs() > 8 { lines[i] += 1 }
+            if xray_dot(heat, size, x, y) != xray_dot(heat_too, size, x, y) { laid[i] += 1 }
+        } } }
+        if lines[0] < 30 || lines[1] < 30 || laid[0] < 60 || laid[1] < 60 { std.test.fail_msg("the edges of the bird are on ${lines[0]} dots and of the flakes on ${lines[1]}; laid ${laid[0]} and ${laid[1]}") }
+        // What is behind the box has no edge there, and is laid all the same.
+        if lines[2] > 0 || laid[2] == 0 { std.test.fail_msg("behind the box: ${lines[2]} dots of edges, ${laid[2]} laid") }
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "xray: under a sky that lives clay and light alone have that sky's light, as the picture has it" {
+    provide { std.sys.Host, std.Unsafe } { let sizes = Sizes { clouds: 256, ..small() }; provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true }) } { try {
+        let b = Bench.new()?
+        assert Frames.shaders([Shader { name: "plain", kind: .Sky, code: PLAIN_SKY.clone() }]).is_empty()
+        let f = one_light(b, sizes, 4.0, 0.0)
+        f.lamps = []
+        f.things = [Thing.still(b.box, 0, Place { position: v3(0.0, 0.0, -1.0), scale: v3(9.0, 9.0, 1.0) })]
+        f.materials = [Material { base: rgb(0.5, 0.5, 0.5), rough: 1.0 }]
+        f.ambient = Ambient { from_above: rgb(0.0, 0.0, 0.0), from_below: rgb(0.0, 0.0, 0.0) }
+        f.dome = .Some(Sky { now: SkyId { index: 0 } })
+        // All light there is comes from the sky: even, and of 1; and none of it once the sky is dark.
+        for (bright, least, most) in [(1.0f32, 100i32, 255i32), (0.0, 0, 6)] { for v in [XrayView.Clay, .Lights] {
+            f.heaven = .Some(Heaven { shader: ShaderId { index: 0 }, own: numbers([(0, bright), (2, 1.0)]) })
+            let d = xray_dot(drawn_as(mut f, whole(v), 2)?, sizes.output, sizes.output.width / 2, sizes.output.height / 2)
+            if d[1] < least || d[1] > most { std.test.fail_msg("under a sky of $bright $v shows ${d[0]} ${d[1]} ${d[2]}") }
+        } }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}

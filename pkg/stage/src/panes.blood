@@ -35,12 +35,17 @@ pub struct Split {
     seen: camera.Seen
     /// So many metres high, without perspective; 0 is with it.
     flat: f32 = 0.0
+    /// From how many metres on it sees (`kit.Eye.near`).
+    near: f32 = 0.1
     /// Whose walker it is behind, if it is anybody's picture, and whether they are drawn in it.
     whose: Option<u64> = .None
     body: bool = true
     mirrors: bool = false
+    stays: bool = false
     deep: u32 = 1
     dots: f32 = 1.0
+    coarse: f32 = 1.0
+    least: f32 = 0.0
     lacks: Vec<kit.Lack> = []
     hears: bool = false
     /// Where its ears are, if on nobody's head: at a camera of the game's own, or at what its view is about.
@@ -187,7 +192,7 @@ fn Run.look_split(mut r: Run, look: camera.Look, main: camera.Seen, t: f32, seco
         all[i].fresh = false
         let own: Option<u64> = if p.seat is .Some(_) || p.eye is .None { all[i].whose } else { .None }
         let ears: Option<camera.V3> = if p.eye is .Some(_) { .Some(seen.pose.eye) } else if all[i].view.hears is .Some(h) { .Some(k3c(way_between(all[i].view_before.hears ?? h, h, t))) } else if all[i].view.about is .Some(b) { .Some(k3c(way_between(all[i].view_before.about ?? b, b, t))) } else { .None }
-        r.split.push(Split { name: p.name.clone(), at, on: p.on.clone(), seen, flat, whose: own, body: p.body ?? (if p.eye is .Some(_) { true } else { all[i].view.body }), mirrors: p.mirrors, deep: p.deep, dots: p.dots, lacks: p.lacks.clone(), hears: p.listens(), ears })
+        r.split.push(Split { name: p.name.clone(), at, on: p.on.clone(), seen, flat, near: match p.eye { .Some(e) => e.near, .None => 0.1 }, whose: own, body: p.body ?? (if p.eye is .Some(_) { true } else { all[i].view.body }), mirrors: p.mirrors, stays: p.stays, deep: p.deep, dots: p.dots, coarse: p.coarse, least: p.least, lacks: p.lacks.clone(), hears: p.listens(), ears })
     }
     r.panes = move panes
     r.eyed = move all
@@ -231,7 +236,7 @@ pub fn Laid.only(mut l: Laid, name: str) { l.screen.marks.retain { m => m.pane =
 const FAR_BACK: f32 = 100.0
 /// The camera of one of them as the frame has it.
 pub fn Split.camera(x: Split, exposure: f32 = 1.0) -> gfx.Camera {
-    let c = gfx.Camera { exposure, ..camera_of(x.seen.pose) }
+    let c = gfx.Camera { exposure, near: x.near, ..camera_of(x.seen.pose) }
     if x.flat <= 0.0 { return c }
     // From so far that nothing is smaller for being further away, with a lens as narrow; and what lies behind the place it is said to be at is not in it.
     let (ahead, back) = (c.target.sub(c.eye), FAR_BACK * x.flat)
@@ -349,19 +354,22 @@ fn Stage.likely_split(s: Stage, r: Run, mut f: gfx.Frame) {
 fn Stage.split(mut s: Stage, mut f: gfx.Frame, r: Run, t: f32, all_new: bool) {
     // A screen that no camera is on is dark, and so is one whose camera is gone.
     for x in s.screens { f.materials[x.material.to_u64()].glow = gfx.rgb(0.0, 0.0, 0.0) }
-    let eyes: Vec<(u64, gfx.Camera)> = []
+    let eyes: Vec<(u64, gfx.Camera, Strides)> = []
+    let seconds = ((r.room.world.clock() % 36000).to_f32() + t) * sim.DT
     for x in r.split {
         let camera = x.camera(f.camera.exposure)
         let key = std.hash.xxh64(std.bytes.of_str(x.name).view_of(), 0) >> 5
         let was: Option<gfx.Camera> = .None
-        for (k, c) in s.eyes { if k == key { was = .Some(c) } }
-        eyes.push((key, camera))
+        let strides = Strides {}
+        for (k, c, w) in s.eyes { if k == key { was = .Some(c); strides = w } }
+        let leapt = strides.leaps(camera.eye, seconds)
+        eyes.push((key, camera, strides))
         let before = was ?? camera
         // How far a flat one goes is no matter of how far back it is.
         let (a, b) = (camera.target.sub(camera.eye).unit(), before.target.sub(before.eye).unit())
-        let cut = all_new || was is .None || x.seen.jumped || camera.eye.sub(before.eye).length() > STRIDE || a.dot(b) < TURN || camera.near != before.near
+        let cut = all_new || was is .None || x.seen.jumped || leapt || a.dot(b) < TURN || camera.near != before.near
         let v = gfx.View {
-            key, camera, camera_before: if cut { camera } else { before }, cut, at: x.at, deep: x.deep, dots: x.dots, bloom: f.bloom, grade: f.grade
+            key, camera, camera_before: if cut { camera } else { before }, cut, at: x.at, deep: x.deep, dots: x.dots, coarse: x.coarse, least: x.least, bloom: f.bloom, grade: f.grade
             focus: if x.flat > 0.0 { gfx.Focus {} } else { r.focus(camera, t) }, shutter: f.shutter, last: f.last, foot_first: true
         }
         lacking(mut v, f.parts, x.lacks, x.flat > 0.0)
@@ -374,7 +382,9 @@ fn Stage.split(mut s: Stage, mut f: gfx.Frame, r: Run, t: f32, all_new: bool) {
                 v.shape = y.shape
                 v.shown = if x.mirrors { .Turned } else { .Seen }
                 let m = f.materials[y.material.to_u64()]
-                if x.mirrors { let k = 4.0 / camera.exposure; m.glow = gfx.rgb(k, k, k); m.base = gfx.rgb(0.0, 0.0, 0.0); m.rough = 1.0 } else { m.glow = if brightest_of(y.glow) > 0.0 { y.glow } else { gfx.rgb(1.0 / camera.exposure, 1.0 / camera.exposure, 1.0 / camera.exposure) } }
+                if !x.stays && !s.stays.is_empty() { s.stays.retain { name => name != x.on } }
+                if x.stays { v.unseen = true; v.shown = .Light; if !s.stays.contains(x.on) { s.stays.push(x.on.clone()) } }
+                else if x.mirrors { let k = 4.0 / camera.exposure; m.glow = gfx.rgb(k, k, k); m.base = gfx.rgb(0.0, 0.0, 0.0); m.rough = 1.0 } else { m.glow = if brightest_of(y.glow) > 0.0 { y.glow } else { gfx.rgb(1.0 / camera.exposure, 1.0 / camera.exposure, 1.0 / camera.exposure) } }
                 f.materials[y.material.to_u64()] = m
             }
             // Its place in the list is its bit, so it keeps it.
@@ -385,6 +395,7 @@ fn Stage.split(mut s: Stage, mut f: gfx.Frame, r: Run, t: f32, all_new: bool) {
         f.views.push(v)
     }
     s.eyes = eyes
+    s.photographs(mut f)
     // What is the frame's own is for the mirrors of a view that has none, and there is none for that.
     f.mirrors.clear()
 }
@@ -396,7 +407,13 @@ fn Run.first_camera(r: Run, exposure: f32) -> gfx.Camera {
 /// The panes are gone: their screens are dark.
 fn Stage.dark_screens(mut s: Stage, mut f: gfx.Frame) {
     for x in s.screens { f.materials[x.material.to_u64()].glow = gfx.rgb(0.0, 0.0, 0.0) }
+    s.photographs(mut f)
     s.eyes.clear()
+}
+/// Pieces that kept what a camera saw (`kit.Pane.stays`): it is their colour now, and what light there is falls on it.
+/// What is kept is a quarter of the light, so that what is brighter than white is not lost; and paper throws back a third of what it has.
+fn Stage.photographs(s: Stage, mut f: gfx.Frame) {
+    for x in s.screens { if s.stays.contains(x.name) { let m = f.materials[x.material.to_u64()]; m.base = gfx.rgb(1.25, 1.25, 1.25); m.glow = gfx.rgb(0.0, 0.0, 0.0); f.materials[x.material.to_u64()] = m } }
 }
 /// Which of a room's pieces show what a camera sees.
 fn Stage.find_screens(mut s: Stage, r: Room, made: Made) {

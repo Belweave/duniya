@@ -1,6 +1,6 @@
 # Setting up Duniya
 
-**It needs** a Mac with Apple silicon, Apple's command line tools, `git` and `curl`. The world, the daemon and the MCP server also run on x86-64 Linux, without a window and without the lit picture.
+**It needs** a Mac with Apple silicon, Apple's command line tools, `git` and `curl`. The world, the daemon and the MCP server also run on x86-64 Linux. The Bare starter can open an X11 window with Mesa llvmpipe and `play --quiet`. The lit picture is drawn there only when asked for, in some seconds (`DUNIYA_SLOW_LIGHT=1`, set before the first command).
 
 **Ask the person first.** This downloads a compiler into `~/.blood` (if the pinned one is missing) and builds for some minutes. Say where the source will go. Read the script before you run it:
 
@@ -15,7 +15,7 @@ It asks for no password and edits no shell file. Running it again updates a clea
 By hand, in a copy of the source:
 
 ```sh
-git submodule update --init --recursive
+tools/vendor.sh --get                # the two libraries, and our patches on them: without those the build is refused
 blood pkg fetch
 mkdir -p bin && blood build --release --export-rt duniya.main -o bin/duniya
 ```

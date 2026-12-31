@@ -1,0 +1,234 @@
+namespace stream
+
+/// Rows that pack to about two thirds, as real ones do at the worst.
+fn some(n: u32, wide: u32, seed: u32) -> Block { let b = std.bytes.Bytes.new(); let h = seed + 77; for i in 0..n * wide / 4 { h = stirred(h); b.push_u32_le(i * 16 + (h & 0xFFFFF)) }; Block { wide, bytes: std.bytes.Bytes.into_vec(move b) } }
+@overflow(wrap) fn stirred(h: u32) -> u32 { let x = h * 1664525 + 1013904223; x ^ x >> 13 }
+/// A row of cells along x, 64 m each, each with a floor and two finer pages.
+fn row(n: u32) -> Vec<Made> { [Made { kind: if i % 2 == 0 { "ground" } else { "rock" }, middle: spot(i.to_f32() * 64.0, 0.0, 0.0), round: 46.0, fines: [(.Some(Raw { first: some(8, 32, i), second: some(30, 4, i) }.done()), 2.0), (.Some(Raw { first: some(200, 32, i), second: some(900, 4, i) }.done()), 0.3), (.Some(Raw { first: some(3000, 32, i), second: some(12000, 4, i) }.done()), 0.0)] } for i in 0..n] }
+
+test "a page comes back to the byte, and a bit that turned is found" {
+    let r = Raw { first: some(500, 32, 3), second: some(1500, 4, 5) }
+    let d = r.done()
+    let p = Page { hash: d.hash, at: 0, packed: d.bytes.len().to_u32(), rows: d.rows, wide: d.wide, rows2: d.rows2, wide2: d.wide2 }
+    let back = p.unpacked(d.bytes.view_of())?
+    assert back.len() == r.len() && back.view_of()[0..16000] == r.first.bytes.view_of() && back.view_of()[16000..22000] == r.second.bytes.view_of()
+    assert d.bytes.len() < r.len()
+    let bad = d.bytes.clone()
+    bad[bad.len() / 2] = bad[bad.len() / 2] ^ 4
+    assert (try { p.unpacked(bad.view_of())? } is .Err(_)) && (try { p.unpacked(d.bytes.view_of()[0..40])? } is .Err(_))
+}
+test "a file says what is in it, the floors lie first and together, and a carrier brings each page" {
+    let file = bound(row(9))
+    provide { Carrier.Bytes(file.clone()) } {
+        let b = book()?
+        assert b.items.len() == 9 && b.pages.len() == 27 && b.floors == 9 && b.kinds.len() == 2
+        let end: u64 = 0
+        for i in 0u64..9 { assert b.pages[i].at == end && b.pages[i].bytes() == 8 * 32 + 120; end += b.pages[i].packed.to_u64() }
+        for i in 0u32..27 { assert b.page(i)?.len() == b.pages[i.to_u64()].bytes().to_u64() }
+        for it in b.items { assert b.fines[it.first.to_u64()].page < 9 && b.fines[it.first.to_u64()].off == 2.0 }
+    }
+    let short = file.view_of()[0..300].to_vec()
+    assert (try { opened(short.view_of())? } is .Err(_))
+    let turned = file.clone()
+    turned[60] = turned[60] ^ 1
+    assert (try { opened(turned.view_of())? } is .Err(_))
+}
+
+/// Drives past `n` cells along x and gives the keeper as it is at the end. Every step is judged: the budget held, nothing drawn that is not there, no byte more than was allowed.
+fn drive(n: u32, pace: f32, disk: Pace, room: Room, steps: u32, back: bool = false) -> Keeper {
+    let b = opened(bound(row(n)).view_of()) ?? Book {}
+    let k = b.keeper(room)
+    let d = Disk { pace: disk }
+    let w = Way { places: [spot(i.to_f32() * 10.0, 2.0, 0.0) for i in 0..n * 7], every: 10.0 }
+    for i in 0..steps {
+        let at = if !k.stands() { 0.0 } else { i.to_f32() * pace / 60.0 }
+        if back { at = w.long() - at }
+        let (p, on) = w.at(at)
+        let e = eye(p, if back { on.by(-1.0) } else { on }, 60.0, 1.6, 1200.0)
+        let says = k.step(along(w, at, if back { 0.0 - pace } else { pace }, e))
+        for a in says.asks { d.ask(a, b.pages[a.to_u64()].at, k.loads[a.to_u64()].packed) }
+        let laid: u32 = 0
+        for l in says.lays { laid += l.to - l.from; assert l.to <= k.loads[l.page.to_u64()].bytes }
+        assert laid <= room.a_step && k.receipt.held <= room.chip
+        let held: u64 = 0
+        for p in 0..k.states.len() { if !(k.states[p] is .Away) { held += k.loads[p].bytes.to_u64() } }
+        assert held == k.receipt.held
+        if k.stands() { for i in 0..k.items.len() {
+            assert k.states[k.fine(i, 0).page.to_u64()] is .There
+            assert k.states[k.fine(i, k.drawn[i].at).page.to_u64()] is .There | .Leaves
+            if k.drawn[i].of > 0 { assert k.states[k.fine(i, k.drawn[i].was).page.to_u64()] is .There | .Leaves }
+        } }
+        for c in d.passes(1.0 / 60.0) { k.came(c) }
+    }
+    move k
+}
+const TIGHT: Room = Room { chip: 2_400_000, a_step: 60_000 }
+
+test "at 160 km/h on a slow disk nothing is late, the budget holds, and what lies behind goes" {
+    let k = drive(80, 44.4, SLOW, TIGHT, 6000)
+    assert k.receipt.late_steps == 0
+    assert k.receipt.left > 60 && k.receipt.came > 200 && k.receipt.most <= TIGHT.chip && k.receipt.most > TIGHT.chip * 7 / 10
+    assert k.receipt.vain * 10 < k.receipt.came_bytes
+}
+test "a disk that is far too slow leaves places late, says where, and there is still no hole" {
+    let k = drive(80, 44.4, Pace { wait: 0.05, bytes: 40_000.0 }, TIGHT, 4000)
+    assert k.receipt.lates > 5 && !k.lates.is_empty() && k.receipt.worst > 10.0
+    for l in k.lates { assert l.dots > k.taste.late && l.steps > 0 }
+}
+test "backwards is as good as forwards" { assert drive(80, 44.4, SLOW, TIGHT, 6000, true).receipt.late_steps == 0 }
+test "one who stands for ten minutes asks for nothing more after the first seconds" {
+    let early = drive(80, 0.0, SLOW, TIGHT, 900)
+    let late = drive(80, 0.0, SLOW, TIGHT, 36000)
+    assert early.receipt.came == late.receipt.came && late.receipt.left == early.receipt.left
+}
+test "the same way and the same disk give the same steps" { let (a, b) = (drive(40, 44.4, SLOW, TIGHT, 2500), drive(40, 44.4, SLOW, TIGHT, 2500)); assert "${a.receipt}" == "${b.receipt}" && a.states == b.states && a.drawn == b.drawn }
+
+
+test "room given out and taken back comes together again, and nobody lies on anybody" {
+    let (p, held, h) = (Plot.new(100_000), Vec.new<(u32, u32)>(), 7u32)
+    for i in 0u32..4000 {
+        h = stirred(h)
+        if h % 5 < 3 || held.is_empty() {
+            let many = 1 + h / 8 % 3000
+            if p.takes(many, many > 800) is .Some(at) {
+                for (from, l) in held { assert at >= from + l || at + many <= from }
+                assert at + many <= p.long
+                held.push((at, many))
+            }
+        } else { let k = (h / 8).to_u64() % held.len(); let (at, many) = held[k]; p.gives(at, many); let _ = try held.swap_remove(k) }
+    }
+    for (at, many) in held { p.gives(at, many) }
+    assert p.long <= 100_000
+    assert p.left() == (p.long, p.long)
+}
+test "six minutes to and fro: the budget holds, places never overlap, and only a turn on the spot is late, by a hair" {
+    let b = opened(bound(row(60)).view_of())?
+    let k = b.keeper(TIGHT)
+    assert k.lies_in((TIGHT.chip / 32 * 8 / 10).to_u32(), (TIGHT.chip / 4 * 5 / 10).to_u32())
+    let (d, w, at, way) = (Disk.new(SLOW), Way { places: [spot(i.to_f32() * 10.0, 2.0, 0.0) for i in 0u32..380], every: 10.0 }, 0.0f32, 1.0f32)
+    for i in 0u32..21600 {
+        if k.stands() { at += way * 44.4 / 60.0 }
+        if at > w.long() || at < 0.0 { way = 0.0 - way; at = std.f32.clamp(at, 0.0, w.long()) }
+        let (p, on) = w.at(at)
+        let says = k.step(along(w, at, 44.4 * way, eye(p, on.by(way), 60.0, 1.6, 1200.0)))
+        for a in says.asks { d.ask(a, b.pages[a.to_u64()].at, k.loads[a.to_u64()].packed) }
+        for c in d.passes(1.0 / 60.0) { k.came(c) }
+        assert k.receipt.held <= TIGHT.chip
+        if i % 600 == 0 {
+            let all: Vec<(u32, u32)> = []
+            for p in 0..k.states.len() { if !(k.states[p] is .Away) { all.push((k.places[p].0, k.loads[p].rows)) } }
+            all.sort_unstable_by { a, b => a.0.cmp(b.0) }
+            for j in 1..all.len() { assert all[j - 1].0 + all[j - 1].1 <= all[j].0 }
+        }
+    }
+    // It turns about on the spot four times at 160 km/h; what is late then is so by a hair.
+    assert k.receipt.worst < 3.0 && k.receipt.late_steps * 40 <= k.receipt.steps
+}
+test "a thread brings what is asked for, in the order that was asked, and says of what is damaged that it is" {
+    let file = bound(row(12))
+    let b = opened(file.view_of())?
+    // A turned bit in the last page.
+    let last = file.len() - 5
+    file[last] = file[last] ^ 16
+    let r = road()
+    let (got, tries): (Vec<Came>, u32) = ([], 0)
+    provide { std.tasks.PoolTasks, Carrier.Bytes(file.clone()) } { scope {
+        let worker = fork { b.carries(r) }
+        asks(r, [5, 6, 7, 35, 0, 99])
+        while got.len() < 6 && tries < 5000 { tries += 1; for c in takes(r) { got.push(Came { page: c.page, bytes: c.bytes.clone(), why: c.why.clone() }) }; std.tasks.sleep(std.time.millis(1)) ?? () }
+        ends(r)
+        std.tasks.Task.join_ok(move worker)
+    } }
+    closes(move r)
+    let order = [c.page for c in got]
+    assert order == [5, 6, 7, 35, 0, 99]
+    for c in got { if c.page == 35 || c.page == 99 { assert !c.why.is_empty() } else { assert c.why.is_empty() && c.bytes.len() == b.pages[c.page.to_u64()].bytes().to_u64() } }
+}
+test "a page that does not come is asked for again later, and what is there goes on" {
+    let b = opened(bound(row(20)).view_of())?
+    let k = b.keeper(TIGHT)
+    let e = eye(spot(300.0, 2.0, 0.0), spot(1.0, 0.0, 0.0), 60.0, 1.6, 1200.0)
+    let refused: u64 = 0
+    for i in 0u32..1200 {
+        let says = k.step(anywhere(e, spot(0.0, 0.0, 0.0)))
+        // Until second ten nothing but the floor comes.
+        for a in says.asks { if a >= b.floors && i < 600 { k.failed(a); refused += 1 } else { k.came(a) } }
+    }
+    assert refused > 5 && refused < 200 && k.receipt.failed == refused && k.receipt.asked == 0
+    for i in 0..k.items.len() { if k.now[i] > 0.0 { assert k.fine(i, k.drawn[i].at).off * k.now[i] <= k.taste.may } }
+}
+
+test "what stands beside the picture and throws its shadow into it is wanted, and what throws it elsewhere is not" {
+    let b = opened(bound([Made { kind: "sown/x", middle: spot(100.0, 4.0, z), round: 5.0, far: 50.0, fines: [(.None, 4.0), (.Some(Raw { first: some(40, 32, 3) }.done()), 0.0)] } for z in [150.0f32, -150.0]]).view_of())?
+    let k = b.keeper(TIGHT)
+    let e = eye(spot(0.0, 2.0, 0.0), spot(1.0, 0.0, 0.0), 40.0, 1.6, 1200.0)
+    for _ in 0..60 { for a in k.step([Guess { after: 0.0, eye: e }]).asks { k.came(a) } }
+    assert k.receipt.came == 0
+    for it in mut k.items { it.throws = 160.0 }
+    k.light = spot(0.0, -0.1, -0.995)
+    for _ in 0..60 { for a in k.step([Guess { after: 0.0, eye: e }]).asks { k.came(a) } }
+    assert k.receipt.came == 1
+    for i in 0u64..2 { assert (k.drawn[i].at == 1) == (k.items[i].middle.z > 0.0) }
+}
+
+test "what is in the picture and would be missed does not go, though the room is too small for all that is wanted" {
+    // Forty stands of trees in view, each a page and nothing below it, and room for half of them.
+    // And hundreds of tufts beside them that are worth more a byte, and come into view one after another.
+    let all: Vec<Made> = [Made { kind: "sown/x", middle: spot(60.0 + i.to_f32() * 9.0, 4.0, (i % 5).to_f32() * 12.0 - 24.0), round: 6.0, fines: [(.None, 4.0), (.Some(Raw { first: some(600, 32, i) }.done()), 0.0)] } for i in 0u32..40]
+    for i in 0u32..500 { all.push(Made { kind: "sown/y", middle: spot(20.0 + i.to_f32() * 0.5, 0.0, (i % 7).to_f32() * 4.0 - 12.0), round: 2.0, far: 60.0, fines: [(.None, 1.5), (.Some(Raw { first: some(60, 32, i + 90) }.done()), 0.0)] }) }
+    let b = opened(bound(all).view_of())?
+    let k = b.keeper(Room { chip: 400_000, a_step: 60_000 })
+    let seen: Vec<bool> = Vec.filled(k.items.len(), false)
+    for step in 0u32..1500 {
+        // It goes on slowly and looks about a little.
+        let t = step.to_f32() / 60.0
+        let e = eye(spot(t * 2.0, 2.0, 0.0), spot(1.0, 0.0, 0.05 * std.f32.sin(t)), 50.0, 1.6, 1200.0)
+        for a in k.step(anywhere(e, spot(2.0, 0.0, 0.0))).asks { k.came(a) }
+        assert k.receipt.held <= 400_000
+        for i in 0..k.items.len() {
+            let there = k.drawn[i].at == 1
+            let tall = k.fine(i, 0).off * k.now[i]
+            if seen[i] && !there && k.now[i] > 0.0 && tall > k.may * 1.05 { std.test.fail_msg("step $step: stand $i went, and it is $tall dots tall where ${k.may} would do") }
+            seen[i] = there
+        }
+    }
+    assert k.receipt.came > 15
+}
+test "two files on one road: each thread brings the pages of its own, by their numbers there" {
+    let (one, two) = (bound(row(6)), bound(row(20)))
+    let (a, b) = (opened(one)?, opened(two)?)
+    let r = road()
+    let got: Vec<Came> = []
+    let wanted: Vec<u32> = [0, FILES + 3, 1, FILES + 4, 2, FILES + 2]
+    provide { std.tasks.PoolTasks } { scope {
+        let first = fork { provide { Carrier.Bytes(one.clone()) } { a.carries(r) } }
+        let second = fork { provide { Carrier.Bytes(two.clone()) } { b.carries(r, 1) } }
+        asks(r, wanted)
+        for _ in 0u32..5000 { for c in move takes(r) { got.push(move c) }; if got.len() >= 6 { break }; try { std.tasks.sleep(std.time.millis(1))? } catch { _ => break } }
+        ends(r)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+    } }
+    closes(move r)
+    assert got.len() == 6
+    for c in got {
+        let (book, p) = if c.page >= FILES { (b.clone(), c.page - FILES) } else { (a.clone(), c.page) }
+        assert c.why.is_empty() && wanted.contains(c.page) && std.hash.xxh64(c.bytes.view_of(), 0) == book.pages[p.to_u64()].hash
+    }
+}
+test "an item that is seen in many places is wanted for the one that needs it most, and one that is seen in none is not" {
+    let two = [Item { middle: Spot {}, round: 1.0, first: 0, count: 2 }, Item { middle: Spot {}, round: 1.0, first: 2, count: 2 }]
+    let k = Keeper.new(two.to_vec(), [Fine { page: 0, off: 0.1 }, Fine { page: 1, off: 0.0 }, Fine { page: 2, off: 0.1 }, Fine { page: 3, off: 0.0 }], [Load { packed: 10, bytes: 10 } for _ in 0..4])
+    k.has_floor()
+    let e = eye(spot(0.0, 0.0, 0.0), spot(0.0, 0.0, 1.0), 50.0, 1.78, 1000.0)
+    // The first is far off in one place and near in another; the second is nowhere.
+    k.balls = [[Ball { middle: spot(0.0, 0.0, 900.0), round: 1.0 }, Ball { middle: spot(0.0, 0.0, 9.0), round: 1.0 }], []]
+    let asked: Vec<u32> = []
+    for _ in 0..20 { for p in k.step([Guess { after: 0.0, eye: e }]).asks { asked.push(p) } }
+    assert asked == [1] && k.now[1] == 0.0
+    // Something that wears it twice as large needs it from twice as far.
+    let near = k.now[0]
+    k.balls[0] = [Ball { middle: spot(0.0, 0.0, 9.0), round: 1.0, much: 2.0 }]
+    for _ in 0..8 { let _ = k.step([Guess { after: 0.0, eye: e }]) }
+    assert (k.now[0] - near * 2.0).abs() < near * 0.001
+}

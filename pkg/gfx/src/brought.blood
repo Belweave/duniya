@@ -31,6 +31,11 @@ fn Images.next(n: Images, i: Image, sizes: Sizes) -> ImageId fails { GpuError } 
     let (there, room, dots) = if i.large { (n.large, sizes.large, sizes.large_dots) } else { (n.small, sizes.images, sizes.image_dots) }
     if there >= room { fail GpuError { why: "there is room for $room ${if i.large { "large " } else { "" }}pictures and all of it is taken" } }
     let bytes = dots.to_u64() * dots.to_u64() * 4
+    if !i.smaller.is_empty() {
+        if i.smaller.len() + 1 != levels_of(dots).to_u64() { fail GpuError { why: "incomplete picture pyramid" } }
+        let n = bytes
+        for level in i.smaller { n /= 4; if level.len() != n { fail GpuError { why: "wrong length of a smaller picture" } } }
+    }
     if i.rgba.len() != bytes { fail GpuError { why: "a picture of ${i.rgba.len()} bytes; every ${if i.large { "large " } else { "" }}picture is $dots dots square, which is $bytes" } }
     ImageId { index: if i.large { LARGE + there } else { there } }
 }
@@ -49,8 +54,10 @@ pub fn Sizes.picture_bytes(s: Sizes) -> u64 {
     (s.images.to_u64() * s.image_dots.to_u64() * s.image_dots.to_u64() + s.large.to_u64() * s.large_dots.to_u64() * s.large_dots.to_u64()) * 16 / 3
 }
 
-fn put_brought(mut out: Vec<u8>, m: Material) {
-    for x in [match m.surface { .Some(p) => p.index + 1, .None => 0 }, m.ends[0].bits() | m.ends[1].bits() << 2, m.cut.to_bits(), if m.skin > 0.0 { byte_part(m.inside.r) | byte_part(m.inside.g) << 8 | byte_part(m.inside.b) << 16 } else { 0 }] { out.push_u32_le(x) }
+/// Beside the ends of its pictures: `Material.whole`.
+const WHOLE_BIT: u32 = 16
+fn put_brought(mut out: Vec<u8>, f: Frame, m: Material) {
+    for x in [f.number_of(m.surface), m.ends[0].bits() | m.ends[1].bits() << 2 | if m.whole { WHOLE_BIT } else { 0 }, m.cut.to_bits(), if m.skin > 0.0 { byte_part(m.inside.r) | byte_part(m.inside.g) << 8 | byte_part(m.inside.b) << 16 } else { 0 }] { out.push_u32_le(x) }
 }
 fn byte_part(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
 
@@ -71,14 +78,72 @@ const PICTURES_WGSL: str = "
 @group(1) @binding(9) var large_details: texture_2d_array<f32>;
 
 const LARGE: u32 = 65536u;
+// The looks at a little one (drifting.blood), up to four across the footprint.
+const LITTLE: u32 = 131072u;
+const LITTLE_TENT: bool = false;
+fn little_dot(as_colour: bool, corner: vec2<i32>, layer: i32, p: vec2<i32>) -> vec4<f32> {
+    if (as_colour) { return textureLoad(pictures, corner + p, layer, 0); }
+    return textureLoad(details, corner + p, layer, 0);
+}
+fn little_copy(as_colour: bool, cell: vec2<i32>, layer: i32, level: i32, uv: vec2<f32>) -> vec4<f32> {
+    let wide = 64 >> u32(level);
+    var corner = cell;
+    if (level > 0) { corner = cell + vec2<i32>(64 - 2 * wide, 64); }
+    let at = fract(uv) * f32(wide) - vec2<f32>(0.5);
+    let low = floor(at);
+    let part = at - low;
+    let a = (vec2<i32>(low) + vec2<i32>(wide)) & vec2<i32>(wide - 1);
+    let b = (a + vec2<i32>(1)) & vec2<i32>(wide - 1);
+    let top = mix(little_dot(as_colour, corner, layer, a), little_dot(as_colour, corner, layer, vec2<i32>(b.x, a.y)), part.x);
+    let low_row = mix(little_dot(as_colour, corner, layer, vec2<i32>(a.x, b.y)), little_dot(as_colour, corner, layer, b), part.x);
+    return mix(top, low_row, part.y);
+}
+fn little_of(as_colour: bool, n: u32, uv: vec2<f32>, ux: vec2<f32>, uy: vec2<f32>) -> vec4<f32> {
+    let dots = textureDimensions(pictures).x;
+    let across = dots / 64u;
+    let each = across * (dots / 96u);
+    let i = n - LITTLE - 1u;
+    let layer = i32(i / each);
+    let which = i % each;
+    let cell = vec2<i32>(i32(which % across) * 64, i32(which / across) * 96);
+    let x = length(ux) * 64.0;
+    let y = length(uy) * 64.0;
+    let long = max(max(x, y), 0.0001);
+    let short = max(min(x, y), long * 0.25);
+    // When both ways shrink and are nearly equal, a line misses one whole direction at a seam.
+    // Split the second moment of a half-pixel tent (1/24) equally between the two axes.
+    // Giving each axis the whole spread draws too much of the opposite edge into a wrap.
+    let square = LITTLE_TENT && short >= 1.0 && long / short < 1.5;
+    let looks = select(clamp(ceil(long / short - 0.01), 1.0, 4.0), 4.0, square);
+    let along = select(uy, ux, x >= y);
+    let fine = clamp(log2(short), 0.0, 6.0);
+    let level = i32(floor(fine));
+    let between = fine - floor(fine);
+    var sum = vec4<f32>(0.0);
+    for (var k = 0.0; k < looks; k += 1.0) {
+        let quadrant = vec2<f32>(f32(u32(k) & 1u), floor(k * 0.5)) * 2.0 - vec2<f32>(1.0);
+        let across_pixel = (ux * quadrant.x + uy * quadrant.y) * sqrt(1.0 / 48.0);
+        let at = uv + select(along * ((k + 0.5) / looks - 0.5), across_pixel, square);
+        var c = little_copy(as_colour, cell, layer, level, at);
+        if (between > 0.0) { c = mix(c, little_copy(as_colour, cell, layer, level + 1, at), between); }
+        sum += c;
+    }
+    return sum / looks;
+}
 
 // Pictures are named by their number and one, and a large one by LARGE more. The slopes are taken before anything branches.
 fn colour_of(n: u32, uv: vec2<f32>, ux: vec2<f32>, uy: vec2<f32>) -> vec4<f32> {
-    if (n > LARGE) { return textureSampleGrad(large_pictures, wrap_sampler, uv, n - LARGE - 1u, ux, uy); }
+    if (n > LARGE) {
+        if (n > LITTLE) { return little_of(true, n, uv, ux, uy); }
+        return textureSampleGrad(large_pictures, wrap_sampler, uv, n - LARGE - 1u, ux, uy);
+    }
     return textureSampleGrad(pictures, wrap_sampler, uv, n - 1u, ux, uy);
 }
 fn numbers_of(n: u32, uv: vec2<f32>, ux: vec2<f32>, uy: vec2<f32>) -> vec4<f32> {
-    if (n > LARGE) { return textureSampleGrad(large_details, wrap_sampler, uv, n - LARGE - 1u, ux, uy); }
+    if (n > LARGE) {
+        if (n > LITTLE) { return little_of(false, n, uv, ux, uy); }
+        return textureSampleGrad(large_details, wrap_sampler, uv, n - LARGE - 1u, ux, uy);
+    }
     return textureSampleGrad(details, wrap_sampler, uv, n - 1u, ux, uy);
 }
 fn ended_one(x: f32, how: u32, wide: f32) -> f32 {
@@ -89,8 +154,8 @@ fn ended_one(x: f32, how: u32, wide: f32) -> f32 {
 }
 // Where on its picture a place lies, by what the picture does beyond its edge.
 fn ended(uv: vec2<f32>, how: u32, ux: vec2<f32>, uy: vec2<f32>) -> vec2<f32> {
-    if (how == 0u) { return uv; }
-    return vec2<f32>(ended_one(uv.x, how & 3u, max(abs(ux.x), abs(uy.x))), ended_one(uv.y, how >> 2u, max(abs(ux.y), abs(uy.y))));
+    if ((how & 15u) == 0u) { return uv; }
+    return vec2<f32>(ended_one(uv.x, how & 3u, max(abs(ux.x), abs(uy.x))), ended_one(uv.y, (how >> 2u) & 3u, max(abs(ux.y), abs(uy.y))));
 }
 "
 
@@ -101,8 +166,12 @@ const CUT_GBUFFER_WGSL: str = "
 fn fs_gbuffer_cut(in: Seen, @builtin(front_facing) front: bool) -> Kept {
     var s = surface(in);
     if (s.alpha < bitcast<f32>(materials[in.material & 0xffffu].brought.z)) { discard; }
-    if (!front) { s.normal = -s.normal; }
-    return kept_of(in, s);
+    let whole = (materials[in.material & 0xffffu].brought.y & 16u) != 0u;
+    if (!front && !whole) { s.normal = -s.normal; }
+    var out = kept_of(in, s);
+    // The normal of a whole may look away from the eye: the shade in corners is told so (shade.blood).
+    if (whole) { out.normal.a = WHOLE_THERE; }
+    return out;
 }
 "
 const CUT_CAST_WGSL: str = "
@@ -114,12 +183,12 @@ struct Falls { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @
 fn vs_cast_cut(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32) -> Falls {
     let it = things[lists[slot]];
     let p = points[point];
-    return Falls(cast_view * vec4<f32>(placed(it.now, vec4<f32>(p.place_u.xyz, 1.0)), 1.0), vec2<f32>(p.place_u.w, bitcast<f32>(p.turns_v.z)), it.info.x);
+    return Falls(cast_view * vec4<f32>(placed(it.now, vec4<f32>(place_now(it, point), 1.0)), 1.0), vec2<f32>(p.place_u.w, bitcast<f32>(p.turns_v.z)), it.info.x);
 }
 
 @fragment
 fn fs_cast_cut(in: Falls) {
-    let m = materials[in.material];
+    let m = materials[in.material & 0xffffu];
     let uv = in.uv * m.repeats.x;
     let ux = dpdx(uv);
     let uy = dpdy(uv);

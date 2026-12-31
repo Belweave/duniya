@@ -63,6 +63,7 @@ struct Kept {
     /// Whether the window's frames were made so that they can be read back.
     readable: bool = false
     words: Written = Written {}
+    showing: Showing = Showing {}
 }
 
 /// The open chip: everything that has to be closed, and the gear made on it.
@@ -365,14 +366,14 @@ fn Chip.present_on(c: Chip, surface: bgpu.Surface, mut kept: Kept, frame: Packed
     let words = kept.words.spend(frame.size)?
     let (.Some(tonemap), .Some(over)) = (c.gear.tonemap_window, c.gear.brush.window) else { fail GpuError { why: "this Gpu has no pipeline for the window" } }
     let fits = match surface.get_configuration() { .Some(now) => now.width == frame.size.width && now.height == frame.size.height, .None => false }
-    if !fits || (read && !kept.readable) {
+    if !fits || kept.showing.is_other() || (read && !kept.readable) {
         // Once a frame has been read the window's frames stay readable: making them anew every time would flicker.
         kept.readable = kept.readable || read
-        configure(surface, c.adapter, c.device, c.name, c.gear.window_format, frame.size, kept.readable)?
+        configure(surface, c.adapter, c.device, c.name, c.gear.window_format, frame.size, kept.readable, mut kept.showing)?
     }
     let shot = try { surface.get_current_texture(c.device)? } catch { why => {
         if why is .Lost | .Validation { fail GpuError { why: "the window gave no frame: $why" } }
-        if why is .Outdated { configure(surface, c.adapter, c.device, c.name, c.gear.window_format, frame.size, kept.readable)? }
+        if why is .Outdated { configure(surface, c.adapter, c.device, c.name, c.gear.window_format, frame.size, kept.readable, mut kept.showing)? }
         return .None
     } }
     let t = c.targets(mut kept, frame.size)
@@ -397,10 +398,29 @@ fn red_first(mut bytes: Vec<u8>, format: bgpu_types.TextureFormat) {
     }
 }
 
-/// Frames are shown at the display's own rate (`Fifo`): one a refresh, none torn, none dropped.
-fn configure(surface: bgpu.Surface, adapter: bgpu.Adapter, device: bgpu.Device, name: str, format: bgpu_types.TextureFormat, size: Size, readable: bool) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+/// How a window's frames are shown: whether they wait for the display, and what the system gave for that. None before the first.
+@derive(Copy, Eq)
+struct Showing { rate: core.Rate = .Display, by: Option<bgpu_types.PresentMode> = .None
+    /// There is no other way than to wait.
+    only: bool = false }
+/// Whether the surface has to be told anew: it was told for frames that wait and these do not, or the other way about.
+fn Showing.is_other(s: Showing) -> bool { match s.by { .Some(m) => (m is .Fifo) != s.rate.waits_for_display() && !s.only, .None => false } }
+fn Showing.words(s: Showing, offscreen: bool) -> str {
+    if offscreen { return "nothing is shown: there is no window" }
+    let .Some(m) = s.by else { return "nothing was shown yet" }
+    let how = match m { .Fifo => "each waits for the display", .Mailbox => "none waits, and the display takes the newest (Mailbox)", _ => if std.os.target() is .MacOs { "none waits for the display (display sync off)" } else { "none waits for the display (Immediate): it may tear" } }
+    "pictures=${s.rate.word()}: $how${if m is .Fifo && !s.rate.waits_for_display() { "; this window has no other way" } else { "" }}"
+}
+/// Frames are shown one a refresh, none torn, none dropped (`Fifo`), or without a wait: then the display takes the newest at its refresh (`Mailbox`), or where that is not to be had each is shown at once.
+fn way_to_show(rate: core.Rate, has: Vec<bgpu_types.PresentMode>) -> bgpu_types.PresentMode {
+    if rate.waits_for_display() { .Fifo } else if has.contains(.Mailbox) { .Mailbox } else if has.contains(.Immediate) { .Immediate } else { .Fifo }
+}
+fn configure(surface: bgpu.Surface, adapter: bgpu.Adapter, device: bgpu.Device, name: str, format: bgpu_types.TextureFormat, size: Size, readable: bool, mut showing: Showing) needs { bgpu.Gpu, std.Log } fails { GpuError } {
     let .Some(config) = surface.get_default_config(adapter, size.width, size.height) else { fail GpuError { why: "the adapter $name cannot show anything in the window" } }
-    config.present_mode = .Fifo
+    let has = surface.get_capabilities(adapter).present_modes
+    config.present_mode = way_to_show(showing.rate, has)
+    showing.by = .Some(config.present_mode)
+    showing.only = !has.contains(.Mailbox) && !has.contains(.Immediate)
     if readable {
         if surface.get_capabilities(adapter).usages & bgpu_types.TextureUsages.COPY_SRC == 0 { fail GpuError { why: "the frames of this window cannot be read back on $name" } }
         config.usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC
@@ -418,6 +438,8 @@ pub layer Gpu.Bgpu(target: Target): Gpu needs { bgpu.Gpu, std.Log } fails { GpuE
     let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
 
     fn chip() -> str { open.name.clone() }
+    fn rate(r: core.Rate) { std.sync.Shared.with_mutex<Kept, ()>(kept, { (mut k: Kept) -> () => k.showing.rate = r }) }
+    fn shown_by() -> str { std.sync.Shared.with_mutex<Kept, str>(kept, { (mut k: Kept) -> str => k.showing.words(open.surface is .None) }) }
     fn write(mut words: text.Canvas) fails { GpuError } { std.sync.Shared.with_mutex<Kept, ()>(kept, { (mut k: Kept) -> () => open.gear.brush.take(open.device, mut k.words, mut words)? }) }
     fn draw(frame: Packed) -> Drawn fails { GpuError } {
         std.sync.Shared.with_mutex<Kept, Drawn>(kept, { (mut k: Kept) -> Drawn => open.draw(mut k, frame)? })

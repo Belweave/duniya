@@ -40,7 +40,7 @@ Then where, in `screen` (`words.blood`), just before its last line. `f.fingers` 
 And the menu, which a finger chooses from by the areas that say `picks`. This takes the place of the whole function `pause`:
 
 ```blood pause
-fn pause(at: u32) -> kit.Screen {
+fn pause(at: u32, _f: kit.Frame) -> kit.Screen {
     let out = kit.Screen { menu: [.GoesOn, .Leaves], marks: [kit.over_all("veil", kit.space(0.0, 0.0).on(kit.Plate { tone: DARK.thin(0.62) }))] }
     for i in 0..2u32 {
         let (name, says) = if i == 0 { ("on", "Go on") } else { ("leave", "Leave") }
@@ -98,7 +98,7 @@ Say `g.say.wants_tilt()` in every tick in which the game wants to know how the p
 phone is turned; `"shake"` a button that a knock presses, `"shake.x"`, `.y`, `.z` how hard. `g.say.levels_tilt()` in one tick makes how it is held just then level. **The player is asked, and may say no**: `f.tilt` in `screen` is
 `.Asks`, `.Refused` or `.There`, so have another way too. An iPhone's app wants a sentence for the player in `app.json`: `"motion": "The phone is the wheel."`
 
-`g.say.rumbles = .Some(kit.Rumble { strong: 0.6, weak: 0.2, seconds: 0.0 })` is one knock in the hand, on a pad and on a phone. Where nothing can shake nothing does: an iPhone's browser has no way to.
+`g.say.rumbles = .Some(kit.Rumble { strong: 0.6, weak: 0.2, seconds: 0.0 })` is one knock in the hand, on a pad and on a phone; what lasts, and all else a hand can feel, is in `HAND.md`. Where nothing can shake nothing does: an iPhone's browser has no way to.
 
 ## How large, and where
 

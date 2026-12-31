@@ -1,0 +1,197 @@
+namespace stage
+
+// A plain of eight by eight cells of 32 m, each with a floor of two triangles, a middle form and a fine one with a bump in it.
+
+fn patch(i: u32, j: u32, n: u32) -> gfx.Solid {
+    let s = gfx.Solid.sheet(n, n, [1.0, 1.0], { (u: f32, v: f32) -> gfx.V3 => gfx.v3(i.to_f32() * 32.0 + 32.0 * u - 128.0, if n > 1 { 0.6 * std.f32.max(0.0, 1.0 - 4.0 * ((u - 0.5) * (u - 0.5) + (v - 0.5) * (v - 0.5))) } else { 0.0 }, j.to_f32() * 32.0 + 32.0 * (1.0 - v) - 128.0) })
+    s
+}
+fn page_of(s: gfx.Solid) -> stream.Packed {
+    let c = std.bytes.Bytes.new()
+    for x in s.corners { c.push_u32_le(x) }
+    stream.Raw { first: stream.Block { wide: 32, bytes: s.point_bytes() }, second: stream.Block { wide: 4, bytes: std.bytes.Bytes.into_vec(move c) } }.done()
+}
+fn plain_pages() -> Vec<u8> {
+    let all: Vec<stream.Made> = []
+    for i in 0u32..8 { for j in 0u32..8 { all.push(stream.Made { kind: "ground", middle: stream.spot(i.to_f32() * 32.0 - 112.0, 0.3, j.to_f32() * 32.0 - 112.0), round: 23.0, fines: [(.Some(page_of(patch(i, j, 1))), 0.6), (.Some(page_of(patch(i, j, 6))), 0.1), (.Some(page_of(patch(i, j, 24))), 0.0)] }) } }
+    for c in move cells.places_of(plants()) { all.push(c.made) }
+    stream.bound(all)
+}
+/// A tuft each four metres.
+fn plants() -> land.Land { let s = land.Stand { form: "tuft" }; for i in 0u32..3600 { s.all.push(land.Stood { at: kit.at((i % 60).to_f32() * 4.0 - 118.0, 0.0, (i / 60).to_f32() * 4.0 - 118.0) }) }; land.Land { stands: [s] } }
+fn plain_land() -> Vec<u8> {
+    let p = land.Part { name: "ground" }
+    for (x, z) in [(-128.0f32, -128.0f32), (128.0, -128.0), (128.0, 128.0), (-128.0, 128.0)] { p.points.push(kit.at(x, 0.0, z)); p.normals.push(kit.at(0.0, 1.0, 0.0)); p.uvs.push((x, z)); p.paints.push(kit.rgb(1.0, 1.0, 1.0)) }
+    p.corners = [0, 2, 1, 0, 3, 2]
+    land.Land { parts: [p], stands: plants().stands.clone() }.bytes()
+}
+fn plain(streams: Option<kit.Streams>) -> (kit.Level, kit.Light) {
+    (kit.Level { name: "plain", start: kit.at(0.0, 0.0, 0.0), sown: [kit.sown("land/plain.land", "tuft").seen_to(40.0).no_shadow()], forms: [kit.box(kit.at(0.0, 0.2, 0.0), kit.at(0.1, 0.4, 0.1), kit.WOOD).named("tuft")], pieces: [kit.land_part("land/plain.land", "ground", kit.EARTH).named("ground"), kit.box(kit.at(3.0, 0.5, 3.0), kit.at(1.0, 1.0, 1.0), kit.WOOD)] }, kit.Light { look: kit.Look { sun: kit.rgb(1.0, 1.0, 1.0), sun_high: 40.0 }, streams: streams.clone() })
+}
+fn on_plain(streams: Option<kit.Streams>, whole: bool) -> Run fails { NoPlace, phys.Refusal } {
+    let (level, light) = plain(streams)
+    let said = Said { level: move level, light: move light, models: [Carried { file: "land/plain.land", bytes: plain_land() }] }
+    if said.light.streams is .Some(how) {
+        provide { props.Files.Held([("land/plain.pages".clone(), plain_pages())]) } {
+            said.seen = [Seen { name: how.file.clone(), what: .Pages { of: pages_read(how)? } }]
+            if whole { said = said.with_all_pages()? }
+        }
+    }
+    Run.start(placed(said.level, said.light, said.models, said.seen)?)?
+}
+const HOW: kit.Streams = kit.Streams { file: "land/plain.pages", megabytes: 2.0, a_picture: 0.05 }
+
+/// What the ground is drawn with in this frame: how many cells at each fineness.
+fn finenesses(s: Stage) -> [u64; 3] { let out = [0u64; 3]; if s.streaming() is .Some(x) { for i in 0..x.keeper.items.len() { if x.keeper.items[i].count == 3 { out[x.keeper.drawn[i].at.to_u64()] += 1 } } }; out }
+
+test "a light that streams changes nothing of the world, and one that does not is as it was" {
+    let (with, without) = (on_plain(.Some(HOW), true)?, on_plain(.None, true)?)
+    assert with.room.mark()? == without.room.mark()?
+    assert with.room.pages is .Some(_) && without.room.pages is .None 
+    let plain = Stage.new(without)
+    assert plain.streaming() is .None
+}
+test "with all of it in memory a picture after a cut is whole at once, and every frame brings what it names" {
+    let r = on_plain(.Some(HOW), true)?
+    let s = Stage.new(r)
+    provide { gfx.Frames.TestBox(s.sizes()) } { try {
+        s.put()?
+        let look = camera.Look { yaw: 0.4 }
+        let f = s.frame(r, r.look(look, 1.0, sim.DT), look, 1.0, false, Corner {})
+        let n = finenesses(s)
+        assert f.fills.len() > 4 && n[2] > 2 && n[0] + n[1] + n[2] == 64
+        let _ = gfx.Frames.draw(f)?
+        let x = s.streaming() ?? return
+        for i in 0..x.keeper.items.len() { if x.keeper.now[i] > 0.0 { assert x.keeper.fines[(x.keeper.items[i].first + x.keeper.drawn[i].at).to_u64()].off * x.keeper.now[i] <= x.keeper.may } }
+        assert x.keeper.may < 1.5
+        assert x.keeper.receipt.held <= 2_000_000 && x.wrong.is_empty()
+        // Another chip is handed all of it.
+        s.put()?
+        let again = s.frame(r, r.look(look, 1.0, sim.DT), look, 1.0, false, Corner {})
+        let _ = gfx.Frames.draw(again)?
+    } catch { gfx.GpuError { why } => std.test.fail_msg(why) } }
+}
+fn shows(mut s: Stage, mut r: Run, yaw: f32) -> str { let look = camera.Look { yaw }; s.forget(); s.looks_anew(); let _ = s.frame(r, r.look(look, 1.0, sim.DT), look, 1.0, false, Corner {}); let n = finenesses(s); "${n[0]} ${n[1]} ${n[2]}" }
+test "the same tick gives the same frame, whatever was looked at before" {
+    let r = on_plain(.Some(HOW), true)?
+    let (a, b) = (Stage.new(r), Stage.new(r))
+    let _ = shows(mut b, mut r, 2.5)
+    let _ = shows(mut b, mut r, -1.5)
+    let (x, y) = (shows(mut a, mut r, 0.4), shows(mut b, mut r, 0.4))
+    let (p, q) = (a.streaming() ?? return, b.streaming() ?? return)
+    assert p.keeper.drawn == q.keeper.drawn && p.keeper.places == q.keeper.places
+    assert x == y && x != "64 0 0"
+}
+test "with a thread beside, the floor is there from the first picture on, and the rest comes" {
+    let r = on_plain(.Some(HOW), false)?
+    let s = Stage.new(r)
+    provide { gfx.Frames.TestBox(s.sizes()) } { try {
+        s.put()?
+        let look = camera.Look { yaw: 0.4 }
+        let paged = r.room.pages ?? return
+        let file = plain_pages()
+        let first = s.frame(r, r.look(look, 1.0, sim.DT), look, 1.0, false, Corner {})
+        let _ = gfx.Frames.draw(first)?
+        assert finenesses(s)[0] == 64 && first.fills.is_empty()
+        provide { stream.Carrier.Bytes(file.clone()) } {
+            for _ in 0..200 {
+                let wanted = s.asks()
+                let came: Vec<stream.Came> = []
+                for p in wanted { for c in paged.book.fetched([p]) { came.push(stream.Came { page: c.page, bytes: c.bytes.clone(), why: c.why.clone() }) } }
+                s.takes(move came)
+                let f = s.frame(r, r.look(look, 1.0, sim.DT), look, 1.0, false, Corner {})
+                let laid: u64 = 0
+                for x in f.fills { laid += x.bytes.len() }
+                assert laid <= 50_000
+                let _ = gfx.Frames.draw(f)?
+            }
+        }
+        assert finenesses(s)[2] > 2
+        // The chip goes to somebody else and comes back: the floor again, and then the rest.
+        s.lets_pages_go()
+        s.put()?
+        let _ = gfx.Frames.draw(s.frame(r, r.look(look, 1.0, sim.DT), look, 1.0, false, Corner {}))?
+        assert finenesses(s)[0] == 64
+    } catch { gfx.GpuError { why } => std.test.fail_msg(why) } }
+}
+fn why_of(b: Vec<u8>) -> str { provide { props.Files.Held([("land/plain.pages".clone(), b.clone())]) } { try { let _ = pages_read(HOW)?; "" } catch { NoPlace { why } => why } } }
+test "pages that are damaged or missing are refused in words" {
+    let good = plain_pages()
+    assert why_of(good).is_empty() && why_of(good.view_of()[0..500].to_vec()).contains("ends before") && why_of([1, 2, 3]).contains("ends before")
+    let bad = good.clone()
+    bad[70] = bad[70] ^ 1
+    assert why_of(bad).contains("not what was written")
+    assert (kit.Light { streams: .Some(kit.Streams { file: "x.land" }) }).fault() is .Some(_) && (kit.Light { streams: .Some(kit.Streams { megabytes: 0.0, ..HOW }) }).fault() is .Some(_)
+}
+
+fn tufts(s: Stage) -> u64 { let n: u64 = 0; for t in s.standing.things() { if t.far == 40.0 { n += 1 } }; n }
+test "what is seen from near only stands where one is, and goes with where one was" {
+    let (with, without) = (on_plain(.Some(HOW), true)?, on_plain(.None, true)?)
+    let (s, all) = (Stage.new(with), Stage.new(without))
+    assert tufts(s) == 0 && tufts(all) == 3600
+    provide { gfx.Frames.TestBox(s.sizes()) } { try {
+        s.put()?
+        let look = camera.Look { yaw: 0.4 }
+        let seen = with.look(look, 1.0, sim.DT)
+        let _ = gfx.Frames.draw(s.frame(with, seen, look, 1.0, false, Corner {}))?
+        let here = tufts(s)
+        assert here > 200 && here < 2600
+        let eye = gfx.v3(seen.pose.eye.x, seen.pose.eye.y, seen.pose.eye.z)
+        // Every one that the whole place shows in the picture stands here too, at the same place.
+        let ahead = from_camera(seen.pose.look.ahead())
+        for t in all.standing.things() { if t.far == 40.0 {
+            let d = t.now.position.sub(eye)
+            if d.length() > 39.0 || d.dot(ahead) < d.length() * 0.8 { continue }
+            let there = false
+            for u in s.standing.things() { if u.far == 40.0 && u.now == t.now && u.material == t.material { there = true } }
+            assert there
+        } }
+        let far = with.look(look, 1.0, sim.DT)
+        far.pose.eye.x += 90.0
+        for _ in 0..3 { let _ = gfx.Frames.draw(s.frame(with, far, look, 1.0, false, Corner {}))? }
+        let n: u64 = 0
+        for t in s.standing.things() { if t.far == 40.0 && t.now.position.x < eye.x - 40.0 { n += 1 } }
+        assert n == 0
+    } catch { gfx.GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "in every picture of a walk all that is near and in view stands there, with much room and with little" {
+    for much in [4.0f32, 1.5, 1.0] {
+        let (r, whole) = (on_plain(.Some(kit.Streams { megabytes: 0.0 + much, ..HOW }), true)?, on_plain(.None, true)?)
+        let (s, all) = (Stage.new(r), Stage.new(whole))
+        let near: Vec<gfx.V3> = [t.now.position for t in all.standing.things() if t.far == 40.0]
+        for step in 0u32..700 {
+            let look = camera.Look { yaw: 0.3 + 0.5 * std.f32.sin(step.to_f32() * 0.02) }
+            let seen = r.look(look, 1.0, sim.DT)
+            // Slower than a cut, across eight cells.
+            seen.pose.eye.x = -90.0 + step.to_f32() * 0.25
+            seen.pose.eye.y = 1.7
+            seen.pose.eye.z = -60.0
+            let _ = s.frame(r, seen, look, 1.0, false, Corner {})
+            let (eye, ahead) = (from_camera(seen.pose.eye), from_camera(seen.pose.look.ahead()))
+            let there: std.Set<(i32, i32)> = std.Set<(i32, i32)>.new()
+            for t in s.standing.things() { if t.far == 40.0 { let _ = there.insert(((t.now.position.x * 8.0).to_i32(), (t.now.position.z * 8.0).to_i32())) } }
+            for p in near {
+                let d = p.sub(eye)
+                if d.length() > 39.0 || d.dot(ahead) < d.length() * 0.85 { continue }
+                if !there.contains(((p.x * 8.0).to_i32(), (p.z * 8.0).to_i32())) { let x = s.streaming() ?? return; std.test.fail_msg("with $much megabytes, step $step: the tuft at ${p.x}, ${p.z}, ${d.length()} m away, is not there; may ${x.keeper.may}, held ${x.keeper.receipt.held}") }
+            }
+        }
+    }
+}
+
+test "what is told of the pages has each cell once and in its state, and no box of one that rests" {
+    let r = on_plain(.Some(HOW), true)?
+    let s = Stage.new(r)
+    let look = camera.Look { yaw: 0.4 }
+    let _ = s.frame(r, r.look(look, 1.0, sim.DT), look, 1.0, false, Corner {})
+    let states = s.page_states()
+    let (there, away, last) = (0u32, 0u32, 0u32)
+    for x in states {
+        assert x.from >= last && x.to > x.from
+        last = x.to
+        match x.state { .There => { there += 1 }, .Away => { away += 1 }, _ => std.test.fail_msg("something is under way in a picture that rests") }
+    }
+    assert there + away == states.len().to_u32() && there > 3 && away > 3
+    assert s.page_boxes().is_empty()
+}

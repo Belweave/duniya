@@ -63,10 +63,15 @@ pub extern service PhoneSystem {
     app: u64 = 0
     view_: u64 = 0
     link: u64 = 0
+    /// What the display was last asked for (`beat_of`).
+    beat: [f32; 3] = [0.0; 3]
     mode: u64 = 0
     turn: u64 = 0
     /// When the display last asked for a picture, by its own clock.
     last: f64 = 0.0
+    /// It is put away and the game was told so: not again before it has been in front. It begins so, for a program is not in front yet when it begins.
+    away_told: bool = true
+    away: bool = false
     /// All that had happened was told: the next question is that of a new frame, and waits for the display.
     told: bool = true
     width: u32 = 0
@@ -94,8 +99,18 @@ const HOLDER: std.ffi.CStr = c"DuniyaPhoneHolder"
 const ALL_EDGES: u64 = 15
 /// `UIApplicationStateBackground`.
 const AWAY: u64 = 2
-/// Pictures a second. The tick is a 60th, and more pictures than that would only warm the phone.
+const IN_FRONT: u64 = 0
+/// Pictures a second, as long as the game says nothing: more would warm the phone, and a warm phone gets slow.
 const RATE: f32 = 60.0
+/// What the fastest of their screens have, for a game that asks for more than sixty. The app's Info.plist has to allow it (`CADisableMinimumFrameDurationOnPhone`), and a phone that has less gives what it has.
+const FASTEST: f32 = 120.0
+/// What the display is asked for: the least that is still good, the most, and what is best.
+fn beat_of(rate: core.Rate, calm: bool) -> [f32; 3] {
+    let wants = match rate { .Display => RATE, .Free => FASTEST, .AtMost(n) => std.f32.min(n.to_f32(), FASTEST) }
+    if calm && !(rate is .Display) { wants = std.f32.min(wants, AT_REST.to_f32()) }
+    // A phone that is warm or saves its battery may go down to sixty.
+    [std.f32.min(wants, RATE), wants, wants]
+}
 
 fn phone_symbol(name: std.ffi.CStr) -> u64 needs { PhoneSystem } {
     // `RTLD_DEFAULT`: in everything that is loaded.
@@ -209,11 +224,19 @@ fn Phone.open(mut p: Phone) needs { PhoneSystem } fails { Error } {
     p.turn = phone_symbol(c"CFRunLoopRunInMode")
     p.link = p.get(p.get_two(p.class(c"CADisplayLink"), c"displayLinkWithTarget:selector:", holder, p.selector(c"duniyaBeat:")), c"retain")
     PhoneSystem.set_rate(p.send, p.link, p.selector(c"setPreferredFrameRateRange:"), RATE, RATE, RATE)
+    p.beat = [RATE; 3]
     // The one mode that is turned. "Common modes" would be known by its constant's address and not by its name.
     let _ = p.get_two(p.link, c"addToRunLoop:forMode:", p.get(p.class(c"NSRunLoop"), c"mainRunLoop"), p.mode)
     let (width, height) = p.dots()
     p.width = width
     p.height = height
+}
+/// The display's own beat follows what the game asks for.
+fn Phone.beats(mut p: Phone, rate: core.Rate, calm: bool) needs { PhoneSystem } {
+    let to = beat_of(rate, calm)
+    if to == p.beat { return }
+    p.beat = to
+    PhoneSystem.set_rate(p.send, p.link, p.selector(c"setPreferredFrameRateRange:"), to[0], to[1], to[2])
 }
 fn Phone.get_two(p: Phone, to: u64, name: std.ffi.CStr, x: u64, y: u64) -> u64 needs { PhoneSystem } { PhoneSystem.get_with_two(p.send, to, p.selector(name), x, y) }
 
@@ -246,12 +269,20 @@ fn Phone.next(mut p: Phone) -> Option<Event> needs { PhoneSystem } {
     .None
 }
 
-/// Turns UIKit's run loop until the display asks for a picture of a game that is seen.
+/// Turns UIKit's run loop until the display asks for a picture of a game that is seen, or until the player puts it away, once.
 fn Phone.waits(mut p: Phone) needs { PhoneSystem } {
     loop {
         let _ = PhoneSystem.turn(p.turn, p.mode, 0.25, false)
         let now = PhoneSystem.get_f64(p.send, p.link, p.selector(c"timestamp"))
-        if now != p.last && p.get(p.app, c"applicationState") != AWAY { p.last = now; break () }
+        let is = p.get(p.app, c"applicationState")
+        if is == IN_FRONT { p.away_told = false } else if !p.away_told {
+            // The first that is heard of it, while the picture still goes small: once it has gone the phone may stop the program at any moment.
+            p.away_told = true
+            p.away = true
+            p.last = now
+            break ()
+        }
+        if now != p.last && is != AWAY { p.last = now; break () }
     }
 }
 
@@ -300,6 +331,7 @@ fn Phone.feels(mut p: Phone, mut f: Frame) needs { PhoneSystem } {
     let (scale, now) = (p.scale(), p.clock())
     f.edges = p.kept_edges()
     f.by_fingers = true
+    f.put_away = std.mem.take(mut p.away)
     f.mm = 25.4 / dots_an_inch(p.get(p.get(p.class(c"UIDevice"), c"currentDevice"), c"userInterfaceIdiom") == 1, scale)
     let n = p.get(p.fingers, c"count") / OF_A_FINGER
     for i in 0..n {

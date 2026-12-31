@@ -1,0 +1,92 @@
+/// A picture that does not come: a place that loads, a game that hangs. The hum of a pad on a Mac goes on by itself then, for nobody is there to say that it is over. So a second task looks whether pictures come,
+/// and lets the pad fall silent when none did for half a second; the next picture has the hum again. Linux and a page need none of it: what they are told ends by itself after a fifth of a second.
+///
+/// The two share a page of memory: how many pictures there were, whether it was silenced, what sends messages, and the players that run. Each number is written by one side and read by the other, eight bytes at a time.
+namespace host
+
+pub shareable extern service WatchSystem {
+    @target(os: "linux", os: "macos") fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    @target(os: "linux", os: "macos") fn free(p: u64) = "free"
+    @target(os: "linux", os: "macos") fn take(@ptr mut to: [u64], from_: u64, bytes: u64) -> u64 = "memcpy"
+    @target(os: "linux", os: "macos") fn put(to: u64, @ptr from_: [u64], bytes: u64) -> u64 = "memcpy"
+    @target(os: "macos") fn lock(at: u64) = "os_unfair_lock_lock"
+    @target(os: "macos") fn unlock(at: u64) = "os_unfair_lock_unlock"
+    @target(os: "macos") fn invoke(target: u64, selector: u64) -> u64 = "blood_objc_try_msg0_ptr"
+    @target(os: "macos") fn signal(at: u64, order: i32) -> u64 = "__atomic_load_8"
+    @indirect fn stops(f: u64, to: u64, selector: u64, at: f64, error: u64) -> u64
+}
+
+/// The page, by its address; 0 where nobody watches.
+@derive(Copy) pub struct Watch { priv at: u64 = 0 }
+const PICTURES: u64 = 0
+const SILENCED: u64 = 1
+const SENDS: u64 = 2
+const STOPS: u64 = 3
+const PLAYERS: u64 = 4
+/// Two grips of eight pads.
+const WATCHED: u64 = 16
+const LOCK: u64 = PLAYERS + WATCHED * 3
+fn Watch.lock(w: Watch) needs { WatchSystem } { if std.os.target() is .MacOs { WatchSystem.lock(w.at + LOCK * 8) } }
+fn Watch.unlock(w: Watch) needs { WatchSystem } { if std.os.target() is .MacOs { WatchSystem.unlock(w.at + LOCK * 8) } }
+/// So many looks of 25 ms without a picture are half a second.
+const LOOKS: u32 = 20
+
+fn is_native() -> bool { std.os.target() is .Linux | .MacOs }
+fn Watch.new() -> Watch needs { WatchSystem } { if is_native() { return Watch { at: WatchSystem.calloc(LOCK + 1, 8) } }; Watch {} }
+fn Watch.gone(w: Watch) needs { WatchSystem } { if w.at != 0 && is_native() { WatchSystem.free(w.at) } }
+fn Watch.reads(w: Watch, i: u64) -> u64 needs { WatchSystem } { let x: [u64; 1] = [0]; if w.at != 0 && is_native() { let _ = WatchSystem.take(mut x, w.at + i * 8, 8) }; x[0] }
+fn Watch.writes(w: Watch, i: u64, n: u64) needs { WatchSystem } { let x: [u64; 1] = [n]; if w.at != 0 && is_native() { let _ = WatchSystem.put(w.at + i * 8, x, 8) } }
+
+/// For the loop, once a picture, with the players that run now. True when they were silenced since the picture before: they are to begin again.
+fn Watch.beats(w: Watch, send: u64, stops: u64, players: Vec<Long>) -> bool needs { WatchSystem } {
+    if w.at == 0 { return false }
+    w.lock()
+    w.writes(SENDS, send)
+    w.writes(STOPS, stops)
+    for i in 0..WATCHED {
+        let l = if i < players.len() { players[i] } else { Long {} }
+        w.writes(PLAYERS + i, if send == 0 { l.silence } else { l.player })
+        w.writes(PLAYERS + WATCHED + i, l.stopped)
+        w.writes(PLAYERS + 2 * WATCHED + i, l.reset)
+    }
+    w.writes(PICTURES, w.reads(PICTURES) + 1)
+    let was = w.reads(SILENCED) != 0
+    if was { w.writes(SILENCED, 0) }
+    w.unlock()
+    was
+}
+
+/// What the second task knows.
+@derive(Copy) struct Looked { pictures: u64 = 0, for_: u32 = 0 }
+/// One look of it.
+fn Watch.looks(w: Watch, mut l: Looked) needs { WatchSystem } {
+    w.lock()
+    w.check_players(mut l)
+    w.unlock()
+}
+fn Watch.check_players(w: Watch, mut l: Looked) needs { WatchSystem } {
+    let now = w.reads(PICTURES)
+    if now != l.pictures { l = Looked { pictures: now }; return }
+    l.for_ = std.num.min(l.for_ + 1, LOOKS + 1)
+    if l.for_ != LOOKS || now == 0 { return }
+    w.writes(SILENCED, 1)
+    for i in 0..WATCHED {
+        let p = w.reads(PLAYERS + i)
+        if p == 0 { continue }
+        if w.reads(SENDS) != 0 { let _ = WatchSystem.stops(w.reads(SENDS), p, w.reads(STOPS), 0.0, 0); continue }
+        if std.os.target() is .MacOs {
+            if WatchSystem.signal(w.reads(PLAYERS + WATCHED + i) + ANSWER, ACQUIRE) != 0 || WatchSystem.signal(w.reads(PLAYERS + 2 * WATCHED + i) + ANSWER, ACQUIRE) != 0 { continue }
+            let _ = WatchSystem.invoke(p, w.reads(STOPS))
+        }
+    }
+}
+
+/// Watches until `done`: a task of its own beside the window's loop, as `keep_fed` is. It ends at once where there is nothing to watch.
+pub fn watches(w: Watch, done: std.sync.Atomic<bool>) needs { WatchSystem, std.tasks.Tasks } {
+    if w.at == 0 || !(std.os.target() is .MacOs) { return }
+    let l = Looked {}
+    while !done.load(.Acquire) {
+        w.looks(mut l)
+        try { std.tasks.sleep(std.time.millis(25))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}

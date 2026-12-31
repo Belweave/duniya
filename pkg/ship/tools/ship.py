@@ -3,6 +3,7 @@
 
   ship.py APP.json [--out DIR] [--half DIR] [--models LIST]   makes DIR/NAME.app (DIR: out/ of the checkout) and prints a receipt: its size by part
   ship.py --check NAME.app                    holds a bundle against the rules below again
+  ship.py --needs                             builds nothing: reads what the programs of finished games depend on, and refuses what is only for making one
   ship.py --clean                             removes the scratch folder and its build stores
 
 APP.json lies in the folder of the game's program, a Blood package that provides `ship.Linked`; its paths are from there:
@@ -31,8 +32,8 @@ def toolchain(): return re.search(r'toolchain:\s*"([^"]+)"', (ROOT / "workspace.
 ENV = dict(os.environ, PATH=f"{HOME}/.blood/bin{os.pathsep}{os.environ.get('PATH', '')}")
 # Blood refuses a package that pins an older Blood than the machine's default unless it is named here. Whoever has set it keeps the last word.
 ENV["BLOOD_TOOLCHAIN"] = os.environ.get("BLOOD_TOOLCHAIN") or toolchain()
-# What a game is made with and never shipped with: the daemon and all that speaks to it.
-LEFT_OUT = {"daemon", "cli", "cmd", "mcp", "jsonrpc", "headless", "sense"}
+# What a game is made with and never shipped with: the daemon and all that speaks to it, and what reads an FBX, for a game carries the GLB of it.
+LEFT_OUT = {"daemon", "cli", "cmd", "mcp", "jsonrpc", "headless", "sense", "fbx", "bring", "forge", "easel", "shelf"}
 # Words that are in a program only if it can run a compiler, answer an agent, or be a project's daemon. All three are in bin/duniya.
 MAKING = {b"--emit": "a compiler", b"tools/list": "an MCP server", b".duniya/": "the daemon"}
 
@@ -72,6 +73,33 @@ def closure(first):
         f = have[n] / "package.blood"
         got[n] = have[n]; todo += [m for m in needs(f) if m not in of_blood(f)]
     return dict(sorted(got.items()))
+
+
+# The programs that are given away: the engine's own for a game of one's own, and the grey room's.
+GIVEN = ("pkg/stage/app", "pkg/walk/app")
+
+
+def light():
+    """Read in every gate, for the app itself is only made in the full one. That it sees one is asked of it first: `cli` is never shipped."""
+    try: closure(["cli"]); print("RED: `cli` was let through"); return 1
+    except Refused: pass
+    # The app picks up both short and streamed sounds. A hand-named pack goes in only once.
+    with tempfile.TemporaryDirectory() as tmp:
+        game = Path(tmp)
+        manifest = game / "app.json"
+        manifest.write_text(json.dumps({"name": "check", "identifier": "test.check", "packs": [{"file": "sounds/own.qoa"}]}))
+        (game / "sounds/radio").mkdir(parents=True)
+        for name in ["own.qoa", "radio/long.qoa", "tap.wav", "unused.txt"]:
+            (game / "sounds" / name).touch()
+        packs = app_of(manifest)["packs"]
+        if sorted(p["file"] for p in packs) != ["sounds/own.qoa", "sounds/radio/long.qoa", "sounds/tap.wav"]:
+            print(f"RED: sounds missing or doubled in app: {packs}")
+            return 1
+    for at in GIVEN:
+        try: n = len(closure([m for m in needs(ROOT / at / "package.blood") if m != "game"]))
+        except Refused as e: print(f"RED: {at}: {e}"); return 1
+        print(f"{at}: {n} packages, none of them only for making a game")
+    return 0
 
 
 def copy_sources(a, b):
@@ -355,7 +383,21 @@ def models_of_level(app, program):
         if not file.is_file(): raise Refused(f"the game names the file {name}, and it is not in {app['folder']}")
         if not (file.parent / "credits.txt").is_file():
             raise Refused(f"nobody says where {name} is from: write {Path(name).parent / 'credits.txt'} beside it, a line for each file there with who made it and on which terms it may be given away. It goes into the app's Notices.txt")
-        app["packs"].append({"file": name, "as": name, "credits": [str(Path(name).parent / "credits.txt")], "made_by": "whoever made the level"})
+        app["packs"].append({"file": as_glb(app["folder"], name) if name.lower().endswith(".fbx") else name, "as": name, "credits": [str(Path(name).parent / "credits.txt")], "made_by": "whoever made the level"})
+
+
+def as_glb(folder, name):
+    """The GLB that a level is given for an FBX of its game's folder (`pkg/bring`), in a file under the same name: so the level is the same to the last bit, and its tapes play."""
+    tool, to = SCRATCH / "fbx-to-glb", SCRATCH / "models" / name
+    if not (tool.is_file() and tool in as_glb.built):
+        b = run("blood", "build", "--release", "bring.convert.main", "-o", tool, cwd=ROOT)
+        if b.returncode: raise Refused(f"what makes a GLB of an FBX was not built:\n{b.stdout}{b.stderr}")
+        as_glb.built.add(tool)
+    to.parent.mkdir(parents=True, exist_ok=True)
+    r = run(tool, name, to, cwd=folder)
+    if r.returncode: raise Refused(f"the model {name}: {r.stdout.strip()}")
+    return str(to)
+as_glb.built = set()
 
 
 def in_bundle(pack): return pack.get("as") or Path(pack["file"]).name
@@ -370,10 +412,32 @@ def app_of(manifest):
         app.setdefault("entry", "stage_app.main"); app.setdefault("half", "game/src"); app.setdefault("packs", [])
         # The sounds of the game's own go in by themselves: the level names them, and the program reads them by their file names.
         have = {p["file"] for p in app["packs"]}
-        app["packs"] += [{"file": f, "credits": ["sounds/CREDITS.txt"], "made_by": "whoever made the game"} for f in (str(p.relative_to(manifest.parent)) for p in sorted((manifest.parent / "sounds").rglob("*.wav"))) if f not in have]
+        for p in sorted((manifest.parent / "sounds").rglob("*")):
+            if p.suffix not in (".wav", ".qoa") or not p.is_file(): continue
+            f = str(p.relative_to(manifest.parent))
+            if f not in have:
+                app["packs"].append({"file": f, "credits": ["sounds/CREDITS.txt"], "made_by": "whoever made the game"})
     if not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", app["identifier"]): raise Refused(f"{app['identifier']!r} is not a bundle identifier")
     if "/" in app["name"]: raise Refused("a name has no / in it")
     return app
+
+
+def metal_libraries(saved):
+    """Pair the compiler's libraries with bgpu's key for the exact Metal source. Runtime compilation remains the fallback."""
+    sources = sorted(saved.glob("*.metal"))
+    if not sources or run("xcrun", "--find", "metal").returncode: return
+    libraries = bytearray()
+    for source in sources:
+        if not source.stem.isdecimal(): continue
+        compiled = run("xcrun", "metal", "-fmetal-math-mode=relaxed", "-fpreserve-invariance",
+                       source.name, "-o", "library.metallib", cwd=saved)
+        if compiled.returncode:
+            print("Metal will compile at launch:", compiled.stderr[:240], file=sys.stderr)
+            return
+        data = (saved / "library.metallib").read_bytes()
+        libraries.extend(struct.pack("<QQ", int(source.stem), len(data)))
+        libraries.extend(data)
+    if libraries: (saved / "opening.air").write_bytes(libraries)
 
 
 def make(manifest, out, half=None, models=None):
@@ -405,12 +469,34 @@ def make(manifest, out, half=None, models=None):
     if listed is not None: (new / "Contents/Resources/models.txt").write_text(listed)
     (new / "Contents/Resources/Notices.txt").write_text(text)
     (new / "Contents/Resources/Icon.icns").write_bytes(icon_of(app))
+    packs = [in_bundle(p) for p in app["packs"]]
+    if listed is not None: packs.append("models.txt")
+    if app["program"] == ROOT / "pkg/stage/app":
+        # Ask the actual executable to draw frame zero without opening a window or a sound device.
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as home:
+            def prepare(step):
+                result = subprocess.run([str((new / "Contents/MacOS" / program).resolve()), step], cwd="/",
+                                        env={"HOME": home, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+                if result.returncode: raise Refused(f"the first place could not be prepared: {result.stderr or result.stdout[-800:]}")
+            prepare("bake")
+            saved = Path(home) / "Library/Application Support" / app["identifier"]
+            metal_libraries(saved)
+            for name in ("opening.bin", "opening.air", "opening.png", "opening.metallib"):
+                if name in packs: raise Refused(f"{name} is reserved for the first place")
+                # The driver's archive and frame zero must come from the very same libraries as play.
+                if name == "opening.png" and "opening.air" in packs:
+                    prepare("seal")
+                    (saved / "live.png").replace(saved / name)
+                if name in ("opening.metallib", "opening.air") and not (saved / name).is_file(): continue
+                if not (saved / name).is_file(): raise Refused(f"the first place lacks {name}")
+                shutil.copyfile(saved / name, new / "Contents/Resources" / name)
+                packs.append(name)
     (new / "Contents/Info.plist").write_bytes(plistlib.dumps({
         "CFBundleName": app["name"], "CFBundleDisplayName": app["name"], "CFBundleIdentifier": app["identifier"], "CFBundleExecutable": program,
         "CFBundleShortVersionString": app["version"], "CFBundleVersion": app["version"], "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleIconFile": "Icon", "LSMinimumSystemVersion": minimum(SCRATCH / "program"), "LSApplicationCategoryType": "public.app-category.games",
         "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
-        "DuniyaPacks": sorted([in_bundle(p) for p in app["packs"]] + (["models.txt"] if listed is not None else [])), "DuniyaHalf": the_id}))
+        "DuniyaPacks": sorted(packs), "DuniyaHalf": the_id}))
     s = run("codesign", "--force", "--sign", "-", "--identifier", app["identifier"], new)
     if s.returncode: raise Refused(f"it could not be signed: {s.stderr}")
     bad = faults(new)
@@ -423,7 +509,7 @@ def make(manifest, out, half=None, models=None):
         shutil.rmtree(final)
     new.rename(final); shutil.rmtree(new.parent)
     print(f"shipped {final}\n  half={the_id}")
-    for what, n in parts(final, program, [in_bundle(p) for p in app["packs"]]): print(f"  {n:>10,} bytes  {what}")
+    for what, n in parts(final, program, packs): print(f"  {n:>10,} bytes  {what}")
     print(f"  packages: {' '.join(used)}\n  held: files paths making credits libraries program signature; seconds={time.time() - began:.0f}")
     return 0
 
@@ -436,6 +522,7 @@ def clean():
 
 def main(a):
     if a == ["--clean"]: clean(); return 0
+    if a == ["--needs"]: return light()
     if len(a) == 2 and a[0] == "--check":
         bad = faults(a[1])
         for b in bad: print(f"NOT HELD {b}")

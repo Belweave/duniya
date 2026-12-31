@@ -1,0 +1,76 @@
+/// MESHES THAT COME AND GO. All others are put on the chip when a place begins and stay. A place that is larger than the chip's room keeps a YARD: a stretch of the lists of points and of corners with nothing in it yet,
+/// and numbers for so many meshes that are empty. A frame brings along (`Frame.fills`) what is laid there: a part of a mesh's bytes at a time, so that no picture waits for a large one; and the mesh is there from
+/// the frame on that brings its last part. Where in the yard each lies is said by who fills it, and two that lie over each other are that one's fault.
+///
+/// A mesh of the yard has a ball round it from the beginning, whatever it is filled with later, for what stands goes by that. Nothing may name one that is empty. A game that has no yard pays nothing.
+namespace gfx
+
+/// The room for them: a ball for each mesh, and how many points and corners there is room for altogether.
+pub struct Yard { pub balls: Vec<(V3, f32)> = [], pub points: u32 = 0, pub corners: u32 = 0 }
+/// Where the yard is: the number of its first mesh, the others follow; and its first point and corner in the lists of all.
+@derive(Copy, Eq, Show) pub struct YardAt { pub first: SolidId, pub point: u32, pub corner: u32 }
+
+/// Bytes for one mesh of the yard: those from `from` on of its points (`SOLID_POINT_BYTES` each) with its corners (four each) right behind them. `point` and `corner`: where they lie, counted from the yard's own first.
+pub struct Fill { pub mesh: SolidId, pub point: u32, pub points: u32, pub corner: u32, pub corners: u32, pub from: u32 = 0, pub bytes: Vec<u8> = [] }
+fn Fill.whole(f: Fill) -> u64 { f.points.to_u64() * SOLID_POINT_BYTES + f.corners.to_u64() * 4 }
+
+/// The yard behind every mesh there is. Its last span is a fence: it is no mesh, and holds the room.
+fn yard_spans(mut spans: Vec<SolidSpan>, coarser: [SolidSpan], y: Yard, sizes: Sizes) -> YardAt fails { GpuError } {
+    let (points, corners) = taken(spans, coarser)
+    if points + y.points.to_u64() > sizes.points.to_u64() || corners + y.corners.to_u64() > sizes.corners.to_u64() || spans.len() + y.balls.len() + 1 > sizes.solids.to_u64() {
+        fail GpuError { why: "a yard of ${y.balls.len()} meshes, ${y.points} points and ${y.corners} corners: there is room for ${sizes.solids}, ${sizes.points} and ${sizes.corners} in all, and ${spans.len()}, $points and $corners are taken" }
+    }
+    let at = YardAt { first: SolidId { index: spans.len().to_u32() }, point: points.to_u32(), corner: corners.to_u32() }
+    for (centre, radius) in y.balls { spans.push(SolidSpan { first_corner: at.corner, corners: 0, first_point: at.point, points: 0, centre, radius: std.f32.max(radius, 0.001) }) }
+    spans.push(SolidSpan { first_corner: at.corner, corners: y.corners, first_point: at.point, points: y.points, centre: v3(0.0, 0.0, 0.0), radius: 0.001 })
+    at
+}
+/// Why this is nothing for that yard, or none.
+fn YardAt.refuses(y: YardAt, f: Fill, spans: [SolidSpan], fence: u32) -> Option<str> {
+    let i = f.mesh.index
+    if i < y.first.index || i >= fence { return .Some("mesh $i is none of the yard's, ${y.first.index} to $fence") }
+    let room = spans[fence.to_u64()]
+    if f.point.to_u64() + f.points.to_u64() > room.points.to_u64() || f.corner.to_u64() + f.corners.to_u64() > room.corners.to_u64() { return .Some("mesh $i would lie beyond the yard's fence") }
+    if f.points == 0 || f.corners % 3 != 0 || f.from % 4 != 0 || f.bytes.len() % 4 != 0 || f.from.to_u64() + f.bytes.len() > f.whole() { return .Some("mesh $i is filled with bytes ${f.from} to ${f.from.to_u64() + f.bytes.len()} of ${f.whole()}") }
+    .None
+}
+/// The mesh is as large as it will be once all of it is laid; until then it is empty.
+fn YardAt.lays(y: YardAt, f: Fill, mut spans: Vec<SolidSpan>) {
+    let i = f.mesh.index.to_u64()
+    let there = f.from.to_u64() + f.bytes.len() == f.whole()
+    spans[i].first_point = y.point + f.point
+    spans[i].points = if there { f.points } else { 0 }
+    spans[i].first_corner = y.corner + f.corner
+    spans[i].corners = if there { f.corners } else { 0 }
+}
+/// What of the bytes are points, and what corners: each from which byte of its own on.
+fn Fill.parts(f: Fill) -> ((u64, u64, u64), (u64, u64, u64)) {
+    let (from, to, points) = (f.from.to_u64(), f.from.to_u64() + f.bytes.len(), f.points.to_u64() * SOLID_POINT_BYTES)
+    let cut = std.num.clamp(points, from, to)
+    // Of each: where in the mesh's own list, and which of the bytes.
+    ((from, 0, cut - from), (std.num.max(from, points) - points, cut - from, to - from))
+}
+
+fn Studio.add_yard(s: Studio, mut g: Going, y: Yard) -> YardAt needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let at = yard_spans(mut g.spans, g.pack.coarser, y, g.pack.sizes)?
+    g.yard = .Some((at, (g.spans.len() - 1).to_u32()))
+    at
+}
+fn Studio.fills(s: Studio, mut g: Going, all: Vec<Fill>) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if all.is_empty() { return }
+    let .Some((y, fence)) = g.yard else { fail GpuError { why: "a frame fills a mesh of a yard, and there is none (`Frames.add_yard`)" } }
+    let o = g.stock()?
+    for f in all {
+        if y.refuses(f, g.spans, fence) is .Some(why) { fail GpuError { why } }
+        let (p, c) = f.parts()
+        if p.2 > p.1 { s.device.write_buffer(o.points, (y.point + f.point).to_u64() * SOLID_POINT_BYTES + p.0, f.bytes[p.1..p.2]) }
+        if c.2 > c.1 { s.device.write_buffer(o.corners, (y.corner + f.corner).to_u64() * 4 + c.0, f.bytes[c.1..c.2]) }
+        y.lays(f, mut g.spans)
+        g.stands_sent += f.bytes.len()
+    }
+}
+fn Boxed.fills(mut k: Boxed, all: Vec<Fill>) fails { GpuError } {
+    if all.is_empty() { return }
+    let .Some((y, fence)) = k.yard else { fail GpuError { why: "a frame fills a mesh of a yard, and there is none (`Frames.add_yard`)" } }
+    for f in all { if y.refuses(f, k.spans, fence) is .Some(why) { fail GpuError { why } }; y.lays(f, mut k.spans); k.sent += f.bytes.len() }
+}

@@ -1,0 +1,76 @@
+/// Particles and throngs in the forms of an xray: the edges of their triangles, and how often they are laid on a dot. Each is placed by the very vertex stage that draws it (particles.blood, throng.blood), called by
+/// one that also says which corner of its triangle it is; so what is seen here is what the chip is asked for, rain drops and birds and puffs of smoke.
+namespace gfx
+
+@derive(Copy) struct XrayMotes { layout: bgpu.BindGroupLayout, particles: [Option<bgpu.RenderPipeline>; 2] = [.None; 2], throngs: [Option<bgpu.RenderPipeline>; 2] = [.None; 2] }
+
+/// `NAMED` is the stage that places one, and `ITS` what that answers with.
+const XRAY_MOTE_WGSL: str = "
+struct Forming { how: vec4<f32>, ink: vec4<f32>, ground: vec4<f32>, towards: vec4<f32> };
+@group(2) @binding(0) var<uniform> x: Forming;
+struct Edged { @builtin(position) clip: vec4<f32>, @location(0) bary: vec3<f32> };
+@vertex
+fn vs_edged(@builtin(vertex_index) corner: u32, @builtin(instance_index) slot: u32) -> Edged {
+    let m = NAMED(corner, slot);
+    let k = corner % 3u;
+    return Edged(m.clip, vec3<f32>(f32(k == 0u), f32(k == 1u), f32(k == 2u)));
+}
+@fragment
+fn fs_edged(in: Edged) -> @location(0) vec4<f32> {
+    let step = max(fwidth(in.bary), vec3<f32>(0.000001));
+    let off = in.bary / step;
+    let wide = x.how.y;
+    let size = 1.0 / max(step.x, max(step.y, step.z));
+    // A drop is thinner than a line: it is one then.
+    let line = (1.0 - smoothstep(wide * 0.5 - 0.5, wide * 0.5 + 0.5, min(off.x, min(off.y, off.z)))) * clamp(size / (wide * 3.0), 0.35, 1.0);
+    return vec4<f32>(x.ink.rgb * line, line);
+}
+@fragment
+fn fs_laid() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 0.0); }
+"
+/// A stage that others may call: without what makes it one that the chip calls.
+fn called(text: str, name: str) -> str { text.replace("@vertex\nfn $name(@builtin(vertex_index) corner: u32, @builtin(instance_index) slot: u32)", "fn $name(corner: u32, slot: u32)") }
+
+fn Kits.want_xray_motes(mut k: Kits, d: bgpu.Device, w: Works, n: Needs) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if !n.motes && !n.throngs { return }
+    let its = k.xray_motes ?? XrayMotes { layout: d.create_bind_group_layout(label: "xray motes", entries: [.{ binding: 0, visibility: bgpu_types.ShaderStages.FRAGMENT, ty: buffer_of(.Uniform) }]) }
+    let faults: Vec<str> = []
+    let one_more = bgpu_types.BlendComponent { src_factor: .One, dst_factor: .One, operation: .Add }
+    let summed: Option<bgpu_types.BlendState> = .Some(bgpu_types.BlendState { color: one_more, alpha: one_more })
+    let laid: Option<bgpu_types.BlendState> = .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING)
+    let before = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.GreaterEqual) }
+    let throng_layout: Option<bgpu.BindGroupLayout> = match k.throngs { .Some(t) => .Some(t.layout), .None => .None }
+    for (wanted, of_throngs, text, name, layout) in [(n.motes, false, PARTICLES_WGSL, "vs_particle", Option<bgpu.BindGroupLayout>.Some(w.pools_layout)), (n.throngs, true, THRONG_WGSL, "vs_throng", throng_layout)] {
+        let .Some(own) = layout else { continue }
+        if !wanted || (if of_throngs { its.throngs } else { its.particles })[0] is .Some(_) { continue }
+        let m = module_of(d, "xray motes", [WIDE_FORM, GLOBALS_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, OVER_NOT_WGSL, called(text, name), XRAY_MOTE_WGSL.replace("NAMED", name)], mut faults)
+        let place = layout_of(d, [w.lit_layout, own, its.layout])
+        let shape = if of_throngs { bgpu_types.PrimitiveState {} } else { MOTE_SHAPE }
+        let made: [Option<bgpu.RenderPipeline>; 2] = [.Some(drawn_finer(d, "xray motes", place, m, "vs_edged", "fs_edged", laid, before, shape)), .Some(drawn_finer(d, "xray motes laid", place, m, "vs_edged", "fs_laid", summed, nobody_nearer(), shape))]
+        if of_throngs { its.throngs = made } else { its.particles = made }
+    }
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    k.xray_motes = .Some(its)
+}
+/// What lies behind, for texts whose own fragment stages ask for it and are not used: the third group is this file's.
+const OVER_NOT_WGSL: str = "
+@group(3) @binding(0) var behind: texture_2d<f32>;
+@group(3) @binding(1) var behind_depth: texture_depth_2d;
+struct Over { @location(0) light: vec4<f32>, @location(1) loose: vec4<f32> };
+"
+/// Behind the things in the pass of a form: 0 their edges, 1 how often they are laid.
+fn draw_motes(mut pass: bgpu.RenderPass, k: FramePack, t: Sheets, o: Goods, by: Kits, which: u64, group: bgpu.BindGroup) {
+    let .Some(its) = by.xray_motes else { return }
+    pass.set_bind_group(0, t.groups.lit)
+    pass.set_bind_group(2, group)
+    if its.particles[which] is .Some(p) {
+        pass.set_pipeline(p)
+        pass.set_bind_group(1, o.pools_group)
+        for i in 0..k.pool_counts.len() { let from = i << POOL_SHIFT.to_u64(); if k.pool_counts[i] > 0 { pass.draw(0..MOTE_CORNERS, from..from + k.pool_counts[i].to_u64()) } }
+    }
+    if its.throngs[which] is .Some(p) && by.throngs is .Some(b) {
+        pass.set_pipeline(p)
+        pass.set_bind_group(1, b.group)
+        for i in 0..k.throng_runs.len() { let (r, from) = (k.throng_runs[i], i << POOL_SHIFT.to_u64()); if r.count > 0 { pass.draw(0..r.corners.to_u64(), from..from + r.count.to_u64()) } }
+    }
+}

@@ -119,6 +119,8 @@ pub struct SessionRow {
     /// Whether its world is still on disk, kept by an earlier daemon. The first command that
     /// needs the world makes it again by replaying its tape, and says so in a note.
     pub asleep: bool,
+    /// Megabytes of files, meshes, pictures, land and sounds that it holds. Sessions of one place have those once between them, and the one that was asked last has them.
+    pub holds_mb: u64,
 }
 
 /// What runs for this project, as `status` says it. With no daemon running, `running` is
@@ -208,6 +210,8 @@ pub struct State {
     priv played: Vec<str>,
     /// Where the project's game is, if it has one.
     priv game: daemon.GamePlan,
+    /// Much was let go since the last call was over (`shares.blood`).
+    priv heavy: bool,
 }
 
 pub fn State.new(project: str, pid: u64, machine: str, why: str, started: str, quiet_s: u64, port: str) -> daemon.State {
@@ -216,7 +220,7 @@ pub fn State.new(project: str, pid: u64, machine: str, why: str, started: str, q
         started: started.clone(), started_ms: 0, quiet_s, port: port.clone(),
         sessions: [kept(MAIN, 0)],
         current: MAIN, now_ms: 0, fronts: 0, calls: 0, stop: .None, notes: [], unread: [], played: [],
-        game: daemon.GamePlan.none("the daemon was told of no game"),
+        game: daemon.GamePlan.none("the daemon was told of no game"), heavy: false,
     }
 }
 
@@ -286,7 +290,7 @@ pub fn State.report(s: daemon.State) -> daemon.Report {
         let w = k.seat.row()
         rows.push(daemon.SessionRow {
             name: k.name.clone(), calls: k.calls, idle_s: idle / 1000,
-            level: w.level.clone(), tick: w.tick, asleep: k.seat.asleep(),
+            level: w.level.clone(), tick: w.tick, asleep: k.seat.asleep(), holds_mb: if k.seat.scenes.is_empty() { 0 } else { k.seat.scenes[0].holds_mb() },
         })
     }
     daemon.Report {
@@ -311,6 +315,8 @@ priv fn session_close(mut s: daemon.State, name: str) needs { daemon.Stage } fai
     if !s.has(name) {
         fail daemon.refusal(.NoSession, "no session is called `$name`; there are ${std.text.join(s.names(), ", ")}", "session-list")
     }
+    for i in 0..s.sessions.len() { if s.sessions[i].name == name { hands_on(mut s, i) } }
+    s.heavy = true
     for k in mut s.sessions {
         if k.name == name {
             // One that nobody woke has a tape that nobody here has played.
@@ -363,6 +369,8 @@ pub service WorldRead {
     fn sight() -> daemon.Sight fails { cmd.Refusal };
     /// A game's own place as a lit picture is drawn from it, `view` empty for what the player sees and `on_chip` the mark of what the chip holds; `.None` in a level that has no light of its own.
     fn lit(view: str, on: daemon.OnScreen, on_chip: u64) -> Option<daemon.LitSight> fails { cmd.Refusal };
+    /// Brings the stage back that went out with it, once the chip has it.
+    fn lit_back(mark: u64, move put: stage.Stage);
 }
 
 /// Changes the world of the session a call is for. Only a daemon holds one. Nothing behind
@@ -390,8 +398,9 @@ pub service Worlds {
     /// The third is the tape of a world that was begun anew because its level changed, as a file's bytes; empty otherwise.
     fn swap() -> (u64, daemon.Swapped, Vec<u8>) fails { cmd.Refusal };
     /// The last `n` ticks of a game's own place gone over again: as the frames of a film, and as what is heard.
-    fn reel(n: u64, pane: str, on_chip: u64) -> daemon.Reel fails { cmd.Refusal };
-    fn hear(n: u64) -> daemon.Hearing fails { cmd.Refusal };
+    fn reel(n: u64, pane: str, on_chip: u64, whole: bool) -> daemon.Reel fails { cmd.Refusal };
+    fn hear(n: u64, alone: bool) -> daemon.Hearing fails { cmd.Refusal };
+    fn feel(n: u64, seat: u32) -> daemon.Handing fails { cmd.Refusal };
     /// The scenes of the game (`take.blood`), what a take of one would hold, and the take itself: begun, one moment after another until there are none, and ended. Whoever
     /// began one and cannot end it says `take_left`.
     fn scenes() -> Vec<kit.Scene> fails { cmd.Refusal };
@@ -408,7 +417,7 @@ pub service Worlds {
 }
 
 /// The daemon's layer over its own state.
-pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Watch, Helm, Sessions, WorldRead, Worlds, Counter needs { daemon.Stage } {
+pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Watch, Helm, Sessions, WorldRead, Worlds, Counter needs { daemon.Stage, std.sys.Fs } {
     fn look() -> daemon.Seen {
         .Running { report: std.sync.Shared.with_mutex(s) { mut st => st.report() } }
     }
@@ -495,7 +504,17 @@ pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Wa
         std.sync.Shared.with_mutex(s) { mut st =>
             let i = scene_at(mut st)?
             let session = st.current.clone()
-            if !st.sessions[i].seat.scenes[0].is_place() { Option.None } else { Option.Some(daemon.Scene.lit_sight(mut st.sessions[i].seat.scenes[0], session, view, on, on_chip)?) }
+            if !st.sessions[i].seat.scenes[0].is_place() { return Option.None }
+            let sight = daemon.Scene.lit_sight(mut st.sessions[i].seat.scenes[0], session, view, on, on_chip)?
+            // Making a place ready for the chip throws much away.
+            if sight.put is .Some(_) { st.heavy = true }
+            Option.Some(move sight)
+        }
+    }
+    fn lit_back(mark: u64, move put: stage.Stage) {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let back: Option<stage.Stage> = .Some(move put)
+            for k in mut st.sessions { if k.name == st.current && !k.seat.scenes.is_empty() { let got = std.mem.take(mut back); if move got is .Some(x) { k.seat.scenes[0].lit_back(mark, move x) } } }
         }
     }
     fn play(move file: world.TapeFile, until: Option<u64>, every: u64, anew: bool, replace: bool, light: daemon.LightFrom) -> (u64, daemon.Played) fails { cmd.Refusal } {
@@ -536,26 +555,35 @@ pub layer Engine.Live(move s: std.sync.Shared<std.sync.Mutex<daemon.State>>): Wa
             let i = scene_at(mut st)?
             let before = st.sessions[i].seat.scenes[0].swaps()
             let tape = st.sessions[i].seat.scenes[0].tape_bytes()
+            leaves_copies(mut st, i)
+            st.heavy = true
             let did = daemon.Scene.swap(mut st.sessions[i].seat.scenes[0])?
             let anew = did.how == "restarted"
             (before, did, if anew { tape } else { [] })
         }
     }
-    fn reel(n: u64, pane: str, on_chip: u64) -> daemon.Reel fails { cmd.Refusal } {
+    fn reel(n: u64, pane: str, on_chip: u64, whole: bool) -> daemon.Reel fails { cmd.Refusal } {
         std.sync.Shared.with_mutex(s) { mut st =>
             let i = scene_at(mut st)?
-            daemon.Scene.reel(mut st.sessions[i].seat.scenes[0], n, pane, on_chip)?
+            st.heavy = true
+            daemon.Scene.reel(mut st.sessions[i].seat.scenes[0], n, pane, on_chip, whole)?
         }
     }
-    fn hear(n: u64) -> daemon.Hearing fails { cmd.Refusal } {
+    fn hear(n: u64, alone: bool) -> daemon.Hearing fails { cmd.Refusal } {
         std.sync.Shared.with_mutex(s) { mut st =>
             let i = scene_at(mut st)?
-            daemon.Scene.hear(mut st.sessions[i].seat.scenes[0], n)?
+            daemon.Scene.hear(mut st.sessions[i].seat.scenes[0], n, alone)?
+        }
+    }
+    fn feel(n: u64, seat: u32) -> daemon.Handing fails { cmd.Refusal } {
+        std.sync.Shared.with_mutex(s) { mut st =>
+            let i = scene_at(mut st)?
+            daemon.Scene.feel(mut st.sessions[i].seat.scenes[0], n, seat)?
         }
     }
     fn scenes() -> Vec<kit.Scene> fails { cmd.Refusal } { std.sync.Shared.with_mutex(s) { mut st => let i = scene_at(mut st)?; st.sessions[i].seat.scenes[0].scenes()? } }
     fn take_plan(ask: daemon.TakeAsk) -> cut.Plan fails { cmd.Refusal } { std.sync.Shared.with_mutex(s) { mut st => let i = scene_at(mut st)?; daemon.Scene.take_plan(mut st.sessions[i].seat.scenes[0], ask)? } }
-    fn take_begins(ask: daemon.TakeAsk, on_chip: u64) -> (cut.Plan, daemon.TakePlace) fails { cmd.Refusal } { std.sync.Shared.with_mutex(s) { mut st => let i = scene_at(mut st)?; daemon.Scene.take_begins(mut st.sessions[i].seat.scenes[0], ask, on_chip)? } }
+    fn take_begins(ask: daemon.TakeAsk, on_chip: u64) -> (cut.Plan, daemon.TakePlace) fails { cmd.Refusal } { std.sync.Shared.with_mutex(s) { mut st => let i = scene_at(mut st)?; st.heavy = true; daemon.Scene.take_begins(mut st.sessions[i].seat.scenes[0], ask, on_chip)? } }
     fn take_next() -> Vec<daemon.TakeSight> fails { cmd.Refusal } { std.sync.Shared.with_mutex(s) { mut st => let i = scene_at(mut st)?; daemon.Scene.take_next(mut st.sessions[i].seat.scenes[0])? } }
     fn take_ends() -> daemon.TakeHeard fails { cmd.Refusal } { std.sync.Shared.with_mutex(s) { mut st => let i = scene_at(mut st)?; daemon.Scene.take_ends(mut st.sessions[i].seat.scenes[0])? } }
     fn take_left() {
@@ -601,7 +629,7 @@ priv fn elsewhere(what: str) -> cmd.Refusal {
 pub layer Engine.Absent(move p: daemon.Paths): Watch, Helm, Sessions, WorldRead, Worlds, Eyes, Counter needs { std.sys.Fs } {
     fn look() -> daemon.Seen {
         let note = match daemon.read_port_file(p) {
-            .Some(f) => "a port file is left from pid ${f.pid}, started ${f.started}, and nothing listens there: that daemon ended without tidying up",
+            .Some(f) => "a port file is left from pid ${f.pid}, started ${f.started}, and nobody answered there: that daemon ended without tidying up, or, if a process of that number is there, it takes nobody in just now",
             .None => "no port file",
         }
         .Absent { project: p.project.clone(), found_by: p.found_by.clone(), note }
@@ -620,6 +648,7 @@ pub layer Engine.Absent(move p: daemon.Paths): Watch, Helm, Sessions, WorldRead,
     fn tape() -> daemon.Taped fails { cmd.Refusal } { fail elsewhere("tape-save") }
     fn sight() -> daemon.Sight fails { cmd.Refusal } { fail elsewhere("look") }
     fn lit(_view: str, _on: daemon.OnScreen, _on_chip: u64) -> Option<daemon.LitSight> fails { cmd.Refusal } { fail elsewhere("look") }
+    fn lit_back(_mark: u64, move _put: stage.Stage) {}
     fn see(_ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } { fail elsewhere("look") }
     fn on_chip() -> u64 { 0 }
     fn light(_p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { fail elsewhere("look") }
@@ -631,8 +660,9 @@ pub layer Engine.Absent(move p: daemon.Paths): Watch, Helm, Sessions, WorldRead,
     fn roam(_places: u64, _jumps: bool, _uses: bool) -> daemon.Roaming fails { cmd.Refusal } { fail elsewhere("roam") }
     fn shots(_only: str, _who: Vec<str>) -> (daemon.ShotsRead, str) fails { cmd.Refusal } { fail elsewhere("shots") }
     fn swap() -> (u64, daemon.Swapped, Vec<u8>) fails { cmd.Refusal } { fail elsewhere("swap") }
-    fn reel(_n: u64, _pane: str, _on_chip: u64) -> daemon.Reel fails { cmd.Refusal } { fail elsewhere("film") }
-    fn hear(_n: u64) -> daemon.Hearing fails { cmd.Refusal } { fail elsewhere("listen") }
+    fn reel(_n: u64, _pane: str, _on_chip: u64, _whole: bool) -> daemon.Reel fails { cmd.Refusal } { fail elsewhere("film") }
+    fn hear(_n: u64, _alone: bool) -> daemon.Hearing fails { cmd.Refusal } { fail elsewhere("listen") }
+    fn feel(_n: u64, _seat: u32) -> daemon.Handing fails { cmd.Refusal } { fail elsewhere("feel") }
     fn scenes() -> Vec<kit.Scene> fails { cmd.Refusal } { fail elsewhere("reading the scenes") }
     fn take_plan(_ask: daemon.TakeAsk) -> cut.Plan fails { cmd.Refusal } { fail elsewhere("take") }
     fn take_begins(_ask: daemon.TakeAsk, _on_chip: u64) -> (cut.Plan, daemon.TakePlace) fails { cmd.Refusal } { fail elsewhere("take") }
@@ -640,7 +670,7 @@ pub layer Engine.Absent(move p: daemon.Paths): Watch, Helm, Sessions, WorldRead,
     fn take_ends() -> daemon.TakeHeard fails { cmd.Refusal } { fail elsewhere("take") }
     fn take_left() {}
     fn film_begins(_how: daemon.TakeHow, _screen: stage.Dressing, _put: Option<stage.Stage>, _mark: u64) fails { cmd.Refusal } { fail elsewhere("take") }
-    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) fails { cmd.Refusal } { fail elsewhere("take") }
+    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) -> Option<daemon.TakeCounts> fails { cmd.Refusal } { fail elsewhere("take") }
     fn filmed(_looks: u64) -> Vec<u8> fails { cmd.Refusal } { fail elsewhere("take") }
     fn hold() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("run") }
     fn put_back() -> daemon.Sizes fails { cmd.Refusal } { fail elsewhere("run") }

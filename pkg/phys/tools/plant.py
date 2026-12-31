@@ -38,7 +38,17 @@ CRATE = "a mover that comes down on a loose crate stands on it, light or heavy, 
 
 FLIGHTS = "a mover gets up and down every flight of stairs its gait allows, at a creep and at a walk, and is never held up at an edge"
 
+MOVABLE = "the list of those that can move is what asking each would give: made, changed, removed, gone back to"
+
 PLANTS = [
+    ("a body that comes loose is not among those that can move", "world.blood", "    if kind != .Fixed { put_in_order(mut w.movable, b) }", "    if false { put_in_order(mut w.movable, b) }",
+     MOVABLE, "assert w.movable == [b, c]"),
+    ("a body that is gone stays among those that can move", "world.blood", "    w.bodies.retain { other => other != b }\n    w.movable.retain { other => other != b }\n", "    w.bodies.retain { other => other != b }\n",
+     MOVABLE, "assert w.movable == [a, c]"),
+    ("a state brings back all bodies as ones that can move", "world.blood", "            if kind != .Static { w.movable.push(body_of(id)) }", "            w.movable.push(body_of(id))",
+     MOVABLE, "assert w.movable == [a, b]"),
+    ("the last of a body's numbers is not looked at", "state.blood", "for i in 0..13u64 {", "for i in 0..12u64 {",
+     "a float that is not a number is found by the name of its field", "first_nan(one) == Option.Some(i)"),
     ("one who is slow looks no farther for a step than they go in a tick", "mover.blood", "if up is .None && wish < STEP_REACH &&", "if false && up is .None && wish < STEP_REACH &&",
      FLIGHTS, "up: held up at"),
     ("the step behind one who goes down lifts them back onto it", "mover.blood", " && held.x * along.x + held.z * along.z > 0.0 {", " {",
@@ -67,7 +77,7 @@ PLANTS = [
      "xxh64(table.view_of()[at..end], before)", "xxh64(table.view_of()[at..end], 0 * before)",
      OTHERS, "assert bad_load(mut e, saved.view_of()) == Option.Some(BadState.OtherShapes)"),
     ("a world that is told of another's shapes does not take them", "state.blood",
-     "    w.known.clear()\n    know_table(mut w)\n", "    know_table(mut w)\n",
+     "    w.known.clear()\n    w.numbers.clear()\n    know_table(mut w)\n", "    w.numbers.clear()\n    know_table(mut w)\n",
      OTHERS, "assert bad_load(mut e, saved.view_of()) is .None"),
     ("what the table got after a state stays in it when the world goes back", "state.blood",
      "        w.geometry = move then\n        w.known.truncate(shapes.count.to_u64())\n", "",
@@ -261,8 +271,8 @@ PLANTS = [
      "if sensors { SENSOR_BIT } else", "if sensors { 0 } else",
      "a mover's capsule is found in a sensor, and a mover walks through one", "assert first > 1.09"),
     ("a NaN in a body is not seen", "state.blood",
-     "if core.maths.is_nan(v[i]) { return .Some(names[i].clone()) }", "if false { return .Some(names[i].clone()) }",
-     "a float that is not a number is found by the name of its field", 'assert first_nan([1.0, nan, nan], ["a", "b", "c"]) == Option.Some("b")'),
+     "if core.maths.is_nan(v[i]) { return .Some(i) }", "if false { return .Some(i) }",
+     "a float that is not a number is found by the name of its field", "first_nan(one) == Option.Some(i)"),
     ("a hull made of points is not told to the state", "world.blood",
      "else { fail .Invalid }\n    w.unlisted = true\n    shape_of(try { w.inner.create_hull(", "else { fail .Invalid }\n    shape_of(try { w.inner.create_hull(",
      HULL_STATE, "assert bad_load(mut b, saved.view_of()) is .None"),

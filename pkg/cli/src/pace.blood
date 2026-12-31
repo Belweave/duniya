@@ -1,0 +1,70 @@
+/// The renderer's pace, measured off screen on a short piece of the game's own tape.
+namespace duniya
+
+pub type PaceFrames = u64 where self >= 30 && self <= 3000
+pub type PaceTicks = u64 where self >= 1 && self <= 150
+
+/// Draw the last ticks again, off screen, as fast as they go. First load a game and step it at least 60 ticks.
+@derive(cmd.Command)
+@cmd.Command(area: .Judge,
+    when: "you want to know how fast this machine can draw the game or what a slow picture costs",
+    when_not: "you want to keep the pictures or know what each pass costs: use `film --costs`",
+    next: "play film",
+    example: "pace --frames 1000 --ticks 60",
+    errors: "no_world: load a game first; no_light: only a game with its own light can be timed; no_such_tick: step the game at least as many ticks first; no_chip: no off-screen renderer; look_failed: the renderer could not draw the game; changed_place: choose fewer ticks within one place")
+pub struct Pace {
+    /// How many pictures to draw after warming up, repeating the same stretch as necessary.
+    frames: PaceFrames = 1000,
+    /// How many ticks of the session to go over. Use one place throughout.
+    ticks: PaceTicks = 60,
+}
+
+/// Times in milliseconds. A clock that is unavailable has zero samples and -1 for its times.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Spread { pub samples: u64, pub median_ms: f32, pub p99_ms: f32, pub worst_ms: f32 }
+
+pub fn spread(move ms: Vec<f32>) -> duniya.Spread {
+    let n = ms.len()
+    if n == 0 { return duniya.Spread { samples: 0, median_ms: -1.0, p99_ms: -1.0, worst_ms: -1.0 } }
+    ms.sort_by { a, b => a.cmp(b) }
+    duniya.Spread { samples: n, median_ms: (ms[(n - 1) / 2] + ms[n / 2]) * 0.5, p99_ms: ms[(99 * n - 1) / 100], worst_ms: ms[n - 1] }
+}
+
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Paced {
+    pub chip: str, pub width: u32, pub height: u32,
+    pub from_tick: u64, pub to_tick: u64,
+    /// Draws per second including the wait for the last submission.
+    pub pictures_per_second: f32,
+    /// Between submissions, including waits for a free slot.
+    pub frame: duniya.Spread,
+    /// Where the longest interval went, before and after the renderer could take another picture.
+    pub slowest: duniya.Slowest,
+    /// Laying out the screen, encoding and submitting a prepared frame, after the slot is free.
+    pub processor: duniya.Spread,
+    /// Separate run on the chip's clock, one picture at a time.
+    pub graphics: duniya.Spread,
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn pace(a: Pace) -> cmd.Did<duniya.Paced> needs { daemon.Worlds, daemon.Eyes } fails { cmd.Refusal } {
+    let reel = daemon.Worlds.reel(a.ticks, "", daemon.Eyes.on_chip(), true)?
+    if !reel.turns.is_empty() { fail cannot("changed_place", "these ticks go through a change of place", "step again or ask for fewer ticks") }
+    let samples: u64 = a.frames; reel.samples = samples
+    let shot = daemon.Eyes.shoot(reel)?
+    let slowest = duniya.slowest(shot.frame_ms, shot.cpu_ms)
+    cmd.Done.new(cmd.Unchecked.of("off screen with prepared frames, without simulation, display or input latency"))
+        .answer(duniya.Paced { chip: shot.chip.clone(), width: reel.size.width, height: reel.size.height, from_tick: reel.from_tick, to_tick: reel.to_tick,
+            pictures_per_second: shot.per_second, slowest, frame: spread(move shot.frame_ms), processor: spread(move shot.cpu_ms), graphics: spread(move shot.chip_ms) })
+}
+
+/// Split the longest interval at the instant the next slot was free. Picture numbers begin at one.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct Slowest { pub picture: u64, pub before_slot_ms: f32, pub processor_ms: f32 }
+
+pub fn slowest(frame: [f32], cpu: [f32]) -> duniya.Slowest {
+    if frame.len == 0 || frame.len != cpu.len { return duniya.Slowest { picture: 0, before_slot_ms: -1.0, processor_ms: -1.0 } }
+    let k: u64 = 0
+    for i in 1..frame.len { if frame[i] > frame[k] { k = i } }
+    duniya.Slowest { picture: k + 1, before_slot_ms: frame[k] - cpu[k], processor_ms: cpu[k] }
+}

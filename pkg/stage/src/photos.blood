@@ -1,0 +1,122 @@
+/// Pictures that the game keeps (`kit.Say.keeps_picture`): when the window's picture is one, what is made of its dots, and the thread that writes it.
+namespace stage
+
+/// What was seen and is not a file yet, and what is to be said of those that are.
+pub struct Exposed { pub photo: kit.Photo, pub size: gfx.Size, pub rgba: Vec<u8> }
+pub struct Darkroom { priv waits: Vec<Exposed> = [], priv said: Vec<str> = [], priv over: bool = false }
+pub fn darkroom() -> std.sync.Mutex<Darkroom> { std.sync.Mutex.new(Darkroom {}) }
+
+/// In the window's loop: the picture that was asked for, while the window has it.
+pub struct Shutter { priv open: Option<kit.Photo> = .None }
+pub fn Shutter.new(mut r: Run) -> Shutter { r.shutter = true; Shutter {} }
+/// First of all in a turn: what the window had is taken out of its frame. What there is to say of pictures since, a line each.
+pub fn Shutter.takes(mut s: Shutter, mut frame: host.Frame, room: std.sync.Mutex<Darkroom>) -> Vec<str> {
+    if std.mem.take(mut s.open) is .Some(photo) {
+        match std.mem.take(mut frame.seen) {
+            .Some(x) => { let host.Seen { size, rgba } = move x; room.with { mut k => k.waits.push(Exposed { photo: photo.clone(), size, rgba: rgba.clone() }) } },
+            .None => { room.with { mut k => k.said.push("the picture `${photo.file}` is not kept: the window took none just then") } },
+        }
+    }
+    room.with { mut k => std.mem.take(mut k.said) }
+}
+/// How the frame that was made now goes to the window: read back, if the game keeps it.
+pub fn Shutter.shows(mut s: Shutter, mut r: Run, move f: gfx.Frame) -> host.NextFrame {
+    match std.mem.take(mut r.photo) { .Some(p) => { s.open = .Some(p); host.NextFrame.ShowAndKeep(move f) }, .None => host.NextFrame.Show(move f) }
+}
+
+/// For a thread beside the window: writes what comes, until the room is shut and empty. `folder`: where to; empty where nothing can be kept.
+pub fn develops(room: std.sync.Mutex<Darkroom>, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    // The folders of this play, as the game calls them and as they are.
+    let mine: Vec<(str, str)> = []
+    while true {
+        let (one, over): (Option<Exposed>, bool) = room.with { mut k => (if k.waits.is_empty() { .None } else { try k.waits.remove(0) }, k.over) }
+        let .Some(asked) = move one else { if over { return }; std.sys.Clock.sleep(std.time.nanos(15_000_000)); continue }
+        let x = asked
+        if !folder.is_empty() { x.photo.file = in_my_folder(folder, x.photo.file, mut mine) }
+        let why = if folder.is_empty() { "there is no folder for it" } else { kept_as(folder, x) }
+        let line = if why.is_empty() { "picture `${std.path.join(folder, x.photo.file)}.png`" } else { "the picture `${x.photo.file}` is not kept: $why" }
+        room.with { mut k => k.said.push(line.clone()) }
+    }
+}
+/// No more come: the thread ends when it has written what is there. And what it had to say last.
+pub fn shuts(room: std.sync.Mutex<Darkroom>) { room.with { mut k => k.over = true } }
+pub fn last_words(move room: std.sync.Mutex<Darkroom>) -> Vec<str> { std.sync.Mutex.into_inner(move room).said.clone() }
+
+fn in_my_folder(folder: str, file: str, mut mine: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let parts = file.split("/")
+    if parts.len() < 2 { return file.clone() }
+    for (asked, there) in mine { if asked == parts[0] { return "$there/${parts[1]}" } }
+    let (name, n) = (parts[0].clone(), 1u32)
+    while n < 1000 && (std.sys.Fs.exists(std.path.join(folder, name)) ?? false) { n += 1; name = "${parts[0]} $n" }
+    mine.push((parts[0].clone(), name.clone()))
+    "$name/${parts[1]}"
+}
+fn kept_as(folder: str, x: Exposed) -> str needs { std.sys.Fs } {
+    let at = "${std.path.join(folder, x.photo.file)}.png"
+    let (dots, size) = developed(x.photo, x.rgba.view_of(), x.size)
+    let file = gfx.png(dots.view_of(), size)
+    let up = std.path.parent(at) ?? folder
+    let done = try {
+        std.sys.Fs.make_dir_all(up)?
+        std.sys.Fs.write("$at.part", file)?
+        std.sys.Fs.rename("$at.part", at)?
+    }
+    if done is .Err(e) { "$at could not be written: ${e.kind}" } else { "" }
+}
+
+/// The picture as it lies on the table: cut to its shape, out of focus and lighter or darker as it is said, and the paper round it. Four bytes a dot, from the top.
+pub fn developed(p: kit.Photo, rgba: [u8], size: gfx.Size) -> (Vec<u8>, gfx.Size) requires rgba.len() == size.dots() * 4 {
+    let (wide, high) = (size.width.to_u64(), size.height.to_u64())
+    let (w, h) = (wide, high)
+    if p.across > 0.0 && w > 0 && h > 0 {
+        w = std.num.max((h.to_f32() * p.across + 0.5).to_u64(), 1)
+        if w > wide { w = wide; h = std.num.max((w.to_f32() / p.across + 0.5).to_u64(), 1) }
+    }
+    let (left, top) = ((wide - w) / 2, (high - h) / 2)
+    // Light adds up as light and not as a screen's numbers: every value is squared before it is mixed.
+    let all: Vec<u32> = Vec.with_capacity(w * h * 3)
+    for y in 0..h { for x in 0..w { let i = ((top + y) * wide + left + x) * 4; for c in 0..3u64 { let v = rgba[i + c].to_u32(); all.push(v * v) } } }
+    // A disc is nearly what two boxes make, one after the other, along and across.
+    let reach = (p.soft * h.to_f32() * 0.25 + 0.5).to_u64()
+    if reach > 0 { for _ in 0..2u32 { all = smeared(all.view_of(), w, h, reach, 3, 3 * w); all = smeared(all.view_of(), h, w, reach, 3 * w, 3) } }
+    let gain = std.f32.exp(p.stops * 0.6931472)
+    let table: Vec<u8> = []
+    // By the root of what is there: 0 to 255 again. What grows brighter than paper comes near it and no further.
+    for i in 0u32..256 {
+        let y = std.f32.exp(2.2 * std.f32.ln(std.f32.max(i.to_f32() / 255.0, 0.00001))) * gain
+        if gain > 1.0 && y > 0.7 { y = 0.7 + 0.3 * (1.0 - std.f32.exp((0.7 - y) / 0.3)) }
+        table.push(if p.stops == 0.0 { i.to_u8() } else { (std.f32.clamp(std.f32.exp(std.f32.ln(std.f32.max(y, 0.0000001)) / 2.2), 0.0, 1.0) * 255.0 + 0.5).to_u8() })
+    }
+    let e = (p.edge * h.to_f32() + 0.5).to_u64()
+    let paper = [of_255(p.paper.r), of_255(p.paper.g), of_255(p.paper.b), 255u8]
+    let out: Vec<u8> = Vec.with_capacity((w + 2 * e) * (h + 2 * e) * 4)
+    for y in 0..h + 2 * e {
+        let on_it = y >= e && y < h + e
+        for x in 0..w + 2 * e {
+            if on_it && x >= e && x < w + e {
+                let i = ((y - e) * w + x - e) * 3
+                // What was smeared has no grain left, and even light would lie in steps: half a step of noise hides them, the same in every picture.
+                let grain = if reach > 0 { ((x * 7 + y * 13 + (x * y) % 11) % 16).to_f32() / 16.0 } else { 0.5 }
+                for c in 0..3u64 { out.push(table[std.num.min((std.f32.sqrt(all[i + c].to_f32()) + grain).to_u64(), 255)]) }
+                out.push(255)
+            } else { for c in paper { out.push(c) } }
+        }
+    }
+    (move out, gfx.Size { width: (w + 2 * e).to_u32(), height: (h + 2 * e).to_u32() })
+}
+fn of_255(x: f32) -> u8 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+/// `many` lines of `long` dots, each the mean of those `reach` before and behind it; at the ends of those that are there. A dot is `step` after the last, a line `line`.
+fn smeared(from: [u32], long: u64, many: u64, reach: u64, step: u64, line: u64) -> Vec<u32> {
+    let out: Vec<u32> = from.to_vec()
+    for k in 0..many { for c in 0..3u64 {
+        let first = k * line + c
+        let (sum, count) = (0u64, 0u64)
+        for i in 0..std.num.min(reach, long) { sum += from[first + i * step].to_u64(); count += 1 }
+        for i in 0..long {
+            if i + reach < long { sum += from[first + (i + reach) * step].to_u64(); count += 1 }
+            if i > reach { sum -= from[first + (i - reach - 1) * step].to_u64(); count -= 1 }
+            out[first + i * step] = ((sum + count / 2) / count).to_u32()
+        }
+    } }
+    out
+}

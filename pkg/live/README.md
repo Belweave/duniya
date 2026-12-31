@@ -87,7 +87,7 @@ reload.close()
 | `Sources.named(message)` | a message about the copy with the copy's paths turned back into the real folders | `src/game/game.blood:90` becomes `<game>/game.blood:90` |
 | `live.assemble(s)` | copies the non-test sources into the image's package and writes its manifest; answers how many files changed | `live.assemble(s)?` |
 | `live.manifest(toolchain)` | the manifest of the image's package: no dependency, `caps: []` | |
-| `live.Build` | a build on its way: `Build.start(s, k, now)`, `.done()`, `.end(now) -> Built`, `.wait(clock) -> Built`, `.stop()` | `blood build game.door --dev --emit dylib -o gen-k.dylib`, no `--state-type` |
+| `live.Build` | a build on its way: `Build.start(s, k, now)`, `.done()`, `.end(now) -> Built`, `.wait(clock) -> Built`, `.stop()` | `blood build game.door --release --emit dylib -o gen-k.dylib`; `--dev --opt 2` for a swap, no `--state-type` |
 | `live.Built` | `ok`, `image`, `message` (the compiler's words), `ns` | a failed build: `ok == false`, the old image runs on |
 | `live.Job` | a second process that is never waited for: `Job.start(argv, cwd, log)`, `.done()`, `.end() -> Ended`, `.stop()` | its output goes to the file `log` |
 | `live.Ended`, `live.SIGNALLED` | exit code and words; `SIGNALLED + n` for signal `n`; 101 is a Blood trap | |

@@ -156,6 +156,29 @@ test "speech ducks music, solo and mute silence the rest" {
     assert m.meter(MASTER).rms_db < -60.0
     assert !m.duck(SPEECH, .Some(Duck { by: MUSIC })) && !m.send(MASTER, MUSIC, 1.0) && m.send(EFFECTS, AMBIENCE, 0.5)
 }
+test "a bus goes down under two others by the most that one of them asks, comes back as the one that pushed it says, and comes up when it is let go of" {
+    let m = Mixer.new()
+    let s = m.add(hum(300.0, 0.2, 4.0))
+    assert m.duck(MUSIC, .Some(Duck { by: SPEECH, amount_db: 12.0, attack: 0.02, release: 0.05 })) && m.duck_too(MUSIC, Duck { by: EFFECTS, amount_db: 5.0, attack: 0.02, release: 1.0 })
+    assert !m.duck_too(MUSIC, Duck { by: MUSIC }) && !m.duck_too(SPEECH, Duck { by: MUSIC })
+    let _ = m.play(s, Play { bus: MUSIC, looped: true })
+    let talk = m.play(s, Play { bus: SPEECH, looped: true })
+    let blow = m.play(s, Play { bus: EFFECTS, looped: true })
+    let _ = m.record("both", 0.5)
+    if (m.meter(MUSIC).ducked_db - 12.0).abs() > 0.2 { std.test.fail_msg("under both it is ${m.meter(MUSIC).ducked_db} dB down") }
+    m.stop(talk, 0.0)
+    let _ = m.record("one", 1.0)
+    if (m.meter(MUSIC).ducked_db - 5.0).abs() > 0.2 { std.test.fail_msg("under one of both it is ${m.meter(MUSIC).ducked_db} dB down") }
+    m.stop(blow, 0.0)
+    let _ = m.record("none", 1.0)
+    // The level of a bus falls for a tenth of a second or two before it counts as silent: a second behind that the slow one is a third of the way from the top.
+    if m.meter(MUSIC).ducked_db < 1.0 || m.meter(MUSIC).ducked_db > 3.5 { std.test.fail_msg("it comes back by the slow one's second, and is ${m.meter(MUSIC).ducked_db} dB down") }
+    let _ = m.play(s, Play { bus: SPEECH, looped: true })
+    let _ = m.record("again", 0.5)
+    let _ = m.duck(MUSIC, .None)
+    let _ = m.record("let go", 1.0)
+    if m.meter(MUSIC).ducked_db > 0.05 { std.test.fail_msg("let go of, it is still ${m.meter(MUSIC).ducked_db} dB down") }
+}
 test "walking into a hall brings its reverb" {
     let m = Mixer.new()
     m.zones = [ReverbZone { pos: Vec3.new(100.0, 0.0, 0.0), half: Vec3.new(20.0, 10.0, 20.0), fade: 5.0, room: Room { size: Vec3.new(40.0, 20.0, 40.0), floor: .Stone, soft: 0.0 } }]
@@ -230,4 +253,70 @@ test "three mixers that each leave the others' buses out add up to the one that 
     let none = unducked()
     for b in [EFFECTS, SPEECH, AMBIENCE] { none.leave_out(b) }
     for x in rung(mut none) { assert x == 0.0 }
+}
+
+test "the low part of a sound is told by its name: a drum has one and a whistle has none, and asking changes no sample" {
+    let (a, b) = (Mixer.new(), Mixer.new())
+    b.tells_low()
+    let (drum, pipe) = (Clip.mono("drum", [std.f32.sin(i.to_f32() * 60.0 * 6.2831855 / SR) * 0.5 for i in 0..48000u64]), Clip.mono("pipe", [std.f32.sin(i.to_f32() * 1200.0 * 6.2831855 / SR) * 0.5 for i in 0..48000u64]))
+    let (d, p) = (a.add(drum.clone()), a.add(pipe.clone()))
+    let (d2, p2) = (b.add(drum.clone()), b.add(pipe.clone()))
+    let _ = a.play(d, Play {}); let _ = a.play(p, Play {})
+    let _ = b.play(d2, Play {}); let _ = b.play(p2, Play {})
+    let (x, y): (Vec<f32>, Vec<f32>) = (Vec.filled(1600, 0.0f32), Vec.filled(1600, 0.0f32))
+    for _ in 0..12 { a.render(mut x); b.render(mut y); assert x == y }
+    assert b.low("drum") > 0.12 && b.low("pipe") < 0.005 && b.low("nothing") == 0.0 && b.low("*") >= b.low("drum") && a.low("drum") == 0.0
+}
+
+test "a pitched loop reaches its rate and gain within a tick, even while silent" {
+    let m = Mixer.new()
+    let s = m.add(rich(100.0, 0.25, 0.05))
+    let a = m.play(s, Play { looped: true })
+    let b = m.play(s, Play { looped: true, gain: 0.0 })
+    let block: [f32; 256] = [0.0; 256]
+    m.render(mut block)
+    for rate in [1.75f32, 0.625, 1.0] {
+        let old = m.slots[a.slot.to_u64()].pitch
+        m.set_pitch(a, rate)
+        m.set_pitch(b, rate)
+        m.set_gain(a, rate * 0.5, 0.016)
+        for i in 1..7u64 {
+            m.render(mut block)
+            let heard = m.slots[a.slot.to_u64()]
+            assert (heard.pitch - (old + (rate - old) * i.to_f32() / 6.0)).abs() < 0.00001
+            assert heard.pos == m.slots[b.slot.to_u64()].pos
+        }
+        assert (m.slots[a.slot.to_u64()].gain - rate * 0.5).abs() < 0.00001
+    }
+}
+
+/// How loud a stretch is.
+fn weight_of(l: Vec<f32>, from: u64, to: u64) -> f32 { let s: f32 = 0.0; for i in from..to { s += l[i] * l[i] }; (s / (to - from).to_f32()).sqrt() }
+test "a dial turns up and down whoever says it, those that play already too, and nobody else; nothing clicks, and one that nobody touched changes no sample" {
+    let (m, same) = (Mixer.new(), Mixer.new())
+    m.set_dial(1, 1.0)
+    let (a, b) = (m.add(hum(400.0, 0.2, 4.0)), same.add(hum(400.0, 0.2, 4.0)))
+    let _ = m.play(a, Play { bus: MUSIC, dial: 1 })
+    let _ = same.play(b, Play { bus: MUSIC })
+    let (x, y) = (m.record("x", 0.5), same.record("y", 0.5))
+    assert x.l == y.l && x.r == y.r
+    let before = weight_of(x.l, 12000, 24000)
+    // Another's dial is not its own.
+    m.set_dial(2, 0.0)
+    m.set_dial(0, 0.0)
+    assert (weight_of(m.record("x", 0.5).l, 12000, 24000) / before - 1.0).abs() < 0.01
+    m.set_dial(1, 0.25)
+    let down = m.record("x", 0.5)
+    assert (weight_of(down.l, 12000, 24000) / before - 0.25).abs() < 0.01
+    // No step in the wave larger than the tone has by itself, by much.
+    let (most, own): (f32, f32) = (0.0, 0.0)
+    for i in 1..down.l.len() { most = std.f32.max(most, (down.l[i] - down.l[i - 1]).abs()) }
+    for i in 1..x.l.len() { own = std.f32.max(own, (x.l[i] - x.l[i - 1]).abs()) }
+    assert most < own * 1.1
+    m.set_dial(1, 0.0)
+    let _ = m.record("x", 0.2)
+    assert weight_of(m.record("x", 0.2).l, 0, 9000) == 0.0
+    // It went on in silence, and comes back.
+    m.set_dial(1, std.f32.NAN)
+    assert (weight_of(m.record("x", 0.5).l, 12000, 24000) / before - 1.0).abs() < 0.01
 }

@@ -1,0 +1,309 @@
+namespace sound
+
+fn made_of(move layers: Vec<Layer>) -> Made { Made { name: "try", layers } }
+fn sung(move layers: Vec<Layer>, p: Play, seconds: f32) -> Clip {
+    let m = Mixer.new()
+    let s = m.add_made(made_of(move layers))
+    let _ = m.play(s, p)
+    m.record("made", seconds)
+}
+/// How loud one frequency is in the middle of a clip, in decibels under a full sine.
+fn tone_db(c: Clip, hz: f32) -> f32 {
+    let (a, b, n) = (0.0f64, 0.0f64, 24000u64)
+    let from = (c.l.len() - n) / 2
+    for i in 0..n {
+        let w = 0.5 - 0.5 * (TAU * i.to_f32() / n.to_f32()).cos()
+        let p = TAU * ((hz.to_f64() * i.to_f64() / 48000.0) % 1.0).to_f32()
+        a += (c.l[from + i] * w * p.cos()).to_f64()
+        b += (c.l[from + i] * w * p.sin()).to_f64()
+    }
+    to_db((std.f64.sqrt(a * a + b * b) * 4.0 / n.to_f64()).to_f32())
+}
+
+test "each wave turns as often as it is told and has the overtones of its shape" {
+    let drawn: Vec<f32> = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]
+    for (wave, second, third) in [(Wave.Sine, -90.0f32, -90.0f32), (Wave.Triangle, -60.0, -21.0), (Wave.Saw, -8.0, -11.5), (Wave.Square, -50.0, -11.5), (Wave.Pulse { width: 0.25 }, -5.0, -11.5), (Wave.Drawn, -50.0, -12.0)] {
+        let c = sung([Layer { wave, hz: 441.0, loud: 0.5, drawn: drawn.clone() }], Play {}, 1.0)
+        let base = tone_db(c, 441.0)
+        assert base > -12.0 && base < 0.0
+        let (two, three) = (tone_db(c, 882.0) - base, tone_db(c, 1323.0) - base)
+        if (two - second).abs() > 3.0 && !(second < -40.0 && two < second + 5.0) { std.test.fail_msg("$wave: the second is $two dB, not $second") }
+        if (three - third).abs() > 3.0 && !(third < -40.0 && three < third + 5.0) { std.test.fail_msg("$wave: the third is $three dB, not $third") }
+        // A saw has an edge in every turn, and that is what a click is.
+        c.fade(0.01, 0.01)
+        if wave is .Sine || wave is .Triangle { assert analyse(c).clicks.len() == 0 }
+    }
+}
+test "a high saw comes back as nothing else, and what is too high to be heard is not made" {
+    let c = sung([Layer { wave: .Saw, hz: 3130.0, loud: 0.5 }], Play {}, 1.0)
+    // Its eighth is at 25,040 Hz and would come back at 22,960; the twelfth at 10,440.
+    let worst = std.f32.max(tone_db(c, 10440.0), tone_db(c, 7310.0)) - tone_db(c, 3130.0)
+    if worst > -45.0 { std.test.fail_msg("$worst dB") }
+    assert analyse(sung([Layer { wave: .Square, hz: 440.0 }], Play { pitch: 16.0, knobs: [1.0; 8] }, 0.5)).peak_db > -30.0
+    assert analyse(sung([Layer { wave: .Square, hz: 4400.0 }], Play { pitch: 8.0 }, 0.5)).peak_db < -100.0
+}
+/// The highest of 200 samples from a moment on.
+fn at(c: Clip, t: f32) -> f32 { let top: f32 = 0.0; let from = (t * SR).to_u64() + LOOKAHEAD; for i in from..from + 200 { top = std.f32.max(top, c.l[i].abs()) }; top }
+test "a layer rises, holds, falls and goes in the times it is told" {
+    let m = Mixer.new()
+    let s = m.add_made(made_of([Layer { hz: 500.0, loud: 0.5, after: 0.1, attack: 0.05, hold: 0.1, decay: 0.5, sustain: 0.25, release: 0.2 }]))
+    let v = m.play(s, Play {})
+    let c = m.record("e", 1.0)
+    assert at(c, 0.05) == 0.0
+    assert (at(c, 0.123) - 0.25).abs() < 0.03 && (at(c, 0.2) - 0.5).abs() < 0.01
+    assert at(c, 0.3) < 0.46 && (at(c, 0.9) - 0.125).abs() < 0.01
+    m.let_go(v, 0.0)
+    let d = m.record("goes", 0.4)
+    assert at(d, 0.1) < 0.01 && at(d, 0.1) > 0.001 && at(d, 0.35) == 0.0
+    assert !m.playing(v) && !m.rigs[0].used
+}
+test "a sound that dies is over by itself, and a thousand of them leave nothing behind" {
+    let m = Mixer.new()
+    let s = m.add_made(made_of([Layer { hz: 900.0, loud: 0.2, decay: 0.03, sustain: 0.0 }]))
+    let out: Vec<f32> = Vec.filled(1600, 0.0f32)
+    for _ in 0..1000u64 { let v = m.play(s, Play {}); assert v.gen > 0; m.render(mut out) }
+    for _ in 0..10u64 { m.render(mut out) }
+    assert m.counts().0 == 0 && m.refused == 0
+    for r in m.rigs { assert !r.used }
+    // More at once than there is room for: refused and counted, and none of those that sound is hurt.
+    for i in 0..RIGS + 5 { let v = m.play(s, Play {}); assert (v.gen > 0) == (i < RIGS) }
+    assert m.refused == 5
+}
+test "one layer bends another, beats another, and is itself not heard" {
+    let bent = sung([Layer { hz: 1000.0, loud: 0.5, bent_by: 1, bend: 1.0 }, Layer { hz: 150.0, mute: true }], Play {}, 1.0)
+    // Bessel's numbers for 1.0: the middle 0.765, the first beside it 0.440.
+    let (mid, side) = (tone_db(bent, 1000.0), tone_db(bent, 1150.0))
+    assert (side - mid + 4.8).abs() < 0.5 && tone_db(bent, 150.0) < -80.0
+    let beaten = sung([Layer { hz: 1000.0, loud: 0.5, times: 1 }, Layer { hz: 150.0, mute: true }], Play {}, 1.0)
+    assert tone_db(beaten, 1000.0) < -80.0 && (tone_db(beaten, 1150.0) + 12.0).abs() < 0.5
+}
+test "a knob is turned without a step, and gets there within a tick" {
+    let m = Mixer.new()
+    let s = m.add_made(made_of([Layer { wave: .Saw, hz: 1.0, hz_by: 0, loud: 0.4, loud_by: 1, pass: .Low, cut: 1200.0, cut_by: 2 }]))
+    let v = m.play(s, Play { knobs: [60.0, 0.2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0] })
+    let all: Vec<f32> = []
+    let out: Vec<f32> = Vec.filled(1600, 0.0f32)
+    for i in 0..120u64 {
+        let x = (i % 30).to_f32() / 30.0
+        m.turn(v, 0, 60.0 + 200.0 * x)
+        m.turn(v, 1, 0.2 + 0.8 * x)
+        m.turn(v, 2, 0.5 + 4.0 * x)
+        m.render(mut out)
+        for y in out { all.push(y) }
+    }
+    let c = Clip.from_interleaved("knobs", all)
+    c.fade(0.01, 0.01)
+    let q = analyse(c)
+    if q.clicks.len() > 0 { std.test.fail_msg("clicks at ${q.clicks}") }
+    m.turn(v, 0, 440.0)
+    m.render(mut out)
+    m.render(mut out)
+    assert m.rigs[0].knobs[0] == 440.0
+}
+test "a voice has a filter of its own that opens, shuts and goes without a click" {
+    let m = Mixer.new()
+    let s = m.add(rich(200.0, 0.3, 1.0))
+    let v = m.play(s, Play { looped: true, filter: Filter { pass: .Low, hz: 500.0 } })
+    let shut = m.record("shut", 1.0)
+    m.set_filter(v, Filter { pass: .Low, hz: 8000.0 })
+    let all = m.record("open", 0.3)
+    m.set_filter(v, Filter {})
+    let open = m.record("gone", 1.0)
+    m.set_filter(v, Filter { pass: .High, hz: 1500.0 })
+    let high = m.record("high", 1.0)
+    assert tone_db(shut, 200.0) - tone_db(shut, 2400.0) > tone_db(open, 200.0) - tone_db(open, 2400.0) + 20.0
+    assert tone_db(high, 200.0) < tone_db(open, 200.0) - 25.0 && (tone_db(high, 2800.0) - tone_db(open, 2800.0)).abs() < 1.0
+    for c in [shut, all, open, high] { let d = c.clone(); d.fade(0.01, 0.01); let q = analyse(d); if q.clicks.len() > 0 { std.test.fail_msg("${c.name} clicks at ${q.clicks}") } }
+}
+test "a voice nobody speaks of any more falls silent, waits, and is back when somebody does" {
+    let m = Mixer.new()
+    let s = m.add_made(made_of([Layer { hz: 90.0, loud: 0.5 }]))
+    let (v, free) = (m.play(s, Play {}), m.play(s, Play { pan: 1.0, gain: 0.1 }))
+    let out: Vec<f32> = Vec.filled(1600, 0.0f32)
+    for _ in 0..30u64 { m.lease(v, 0.25); m.render(mut out) }
+    assert m.level(v) > 0.1
+    let late = m.record("late", 1.0)
+    assert m.level(v) < 0.0001 && m.level(free) > 0.02 && m.playing(v)
+    assert late.l[4000].abs() + late.l[4100].abs() + late.l[4200].abs() > 0.01
+    late.fade(0.01, 0.01)
+    assert analyse(late).clicks.len() == 0
+    m.lease(v, 0.25)
+    let _ = m.record("back", 0.1)
+    assert m.level(v) > 0.1
+}
+fn mixes(with: bool) -> Vec<f32> {
+    let m = busy_mixer()
+    if with {
+        let bad: Vec<f32> = Vec.filled(4800, 0.1f32)
+        bad[900] = std.f32.NAN
+        let s = m.add(Clip.mono("bad", move bad))
+        let v = m.play(s, Play { place: .Some(Place { pos: Vec3.new(1.0, 0.0, 0.0), near: 0.001, far: 0.002 }), gain: 0.0 })
+        let w = m.play(s, Play { at: 200000, pitch: 1.0 })
+        m.set_gain(v, 0.0, 0.0)
+        assert m.valid(w)
+    }
+    let out: Vec<f32> = Vec.filled(20000, 0.0f32)
+    m.render(mut out)
+    if with { let s2 = m.sounds.len() - 1; let v = m.play(Sound { id: s2.to_u32() }, Play {}); let rest: Vec<f32> = Vec.filled(20000, 0.0f32); m.render(mut rest); assert !m.playing(v) && m.bad == 1; for x in rest { assert x.is_finite() } }
+    out
+}
+test "a number that is none ends the voice it is in, and the rest is as if it had never been" {
+    let (a, b) = (mixes(false), mixes(true))
+    for i in 0..a.len() { assert a[i] == b[i] }
+}
+test "layers that cannot be made are refused in words" {
+    let cases: Vec<(Vec<Layer>, str)> = [
+        ([], "0 layers"), ([Layer { hz: std.f32.NAN }], "is none"), ([Layer { loud: -1.0 }], "below 0"), ([Layer { bent_by: 0 }], "further down"), ([Layer {}, Layer { times: 0 }], "further down"),
+        ([Layer { mute: true }], "mute"), ([Layer { hz_by: 8 }], "knob"), ([Layer { wave: .Drawn }], "drawn by 0"), ([Layer { wave: .Pulse { width: 1.0 } }], "wide"),
+    ]
+    for (layers, says) in cases {
+        let p = made_of(layers.clone())
+        let .Some(why) = p.fault() else { std.test.fail_msg("nothing is said of $says"); continue }
+        assert why.contains(says)
+        let m = Mixer.new()
+        assert m.add_made(move p).id == 0
+    }
+}
+fn every_kind() -> Mixer {
+    let m = Mixer.new()
+    let waves: [Wave; 8] = [.Sine, .Triangle, .Saw, .Square, .Pulse { width: 0.2 }, .White, .Pink, .Drawn]
+    for i in 0..8u64 {
+        let pass: Pass = [Pass.All, Pass.Low, Pass.High, Pass.Band][i % 4]
+        let s = m.add_made(made_of([Layer { wave: waves[i], hz: 110.0 * (i + 1).to_f32(), loud: 0.2, drawn: [0.0, 1.0, -0.5, -1.0], bent_by: 1, bend: 0.7, sways: 5.0, sways_cents: 40.0, slides: 1.5, slides_in: 0.6, pass, cut: 900.0, loud_by: 0 },
+            Layer { hz: 77.0, mute: true, decay: 0.8, sustain: 0.3, times: 2 }, Layer { wave: .Pink, mute: true }]))
+        let _ = m.play(s, Play { looped: true, place: .Some(Place { pos: Vec3.new(i.to_f32() - 4.0, 0.0, -2.0) }), filter: Filter { pass: .Low, hz: 5000.0 } })
+    }
+    m
+}
+test "made sounds have the same bits on every kind of machine, however the time is cut" {
+    let (a, b) = (every_kind(), every_kind())
+    let x: Vec<f32> = Vec.filled(96000, 0.0f32)
+    a.render(mut x)
+    let y: Vec<f32> = Vec.filled(96000, 0.0f32)
+    let i: u64 = 0
+    while i < 96000 { let n = std.num.min(738u64, 96000 - i); b.render(mut y[i..i + n]); i += n }
+    let h: u64 = 14695981039346656037
+    for k in 0..x.len() { assert x[k] == y[k]; h = bits_hash(h, x[k]) }
+    assert h == 7006731616222471803
+}
+fn frugal_made(mut m: Mixer, mut out: [f32], s: Sound, v: Voice, n: u64) -> Voice {
+    m.turn(v, 0, 0.5 + (n % 9).to_f32() * 0.1)
+    m.set_filter(v, Filter { pass: .Low, hz: 400.0 + 10.0 * (n % 50).to_f32() })
+    let w = if n % 7 == 0 { m.play(s, Play {}) } else { v }
+    if n % 11 == 0 { m.let_go(w, 0.0) }
+    m.render(mut out)
+    w
+}
+@budget(max_heap_allocs: 0) fn frugal_made_run(mut m: Mixer, mut out: [f32], s: Sound) { let v = Voice {}; for n in 0..200u64 { v = frugal_made(mut m, mut out, s, v, n) } }
+test "a block with made sounds asks for no memory" {
+    let m = every_kind()
+    let out: Vec<f32> = Vec.filled(256, 0.0f32)
+    frugal_made_run(mut m, mut out, Sound { id: 1 })
+}
+
+test "a recording goes round between two moments with no seam, and on to its end when it is let go" {
+    let m = Mixer.new()
+    // A tone that is no whole number of turns between the two, after half a second of another; and a third at the end.
+    let v: Vec<f32> = [0.4 * turned_sin(i.to_f32() / 48000.0 * (if i < 24000 { 200.0 } else if i < 72000 { 333.3 } else { 700.0 })) for i in 0..96000u64]
+    let s = m.add(Clip.mono("three", move v))
+    let w = m.play(s, Play { round: .Some((0.62, 1.31)) })
+    let c = m.record("round", 4.0)
+    assert m.playing(w) && tone_db(c, 333.3) > -10.0 && tone_db(c, 700.0) < -60.0
+    let one = Clip.mono("part", c.l[60000..180000].to_vec())
+    one.fade(0.01, 0.01)
+    let q = analyse(one)
+    if q.clicks.len() > 0 { std.test.fail_msg("a seam is heard at ${q.clicks}") }
+    m.set_round(w, .None)
+    let d = m.record("on", 2.0)
+    let last: f32 = 0.0
+    for i in 20000..60000u64 { last = std.f32.max(last, d.l[i].abs()) }
+    assert !m.playing(w) && last > 0.2
+}
+test "a voice that slips is late by just so many samples, and slowly" {
+    let (a, b) = (Mixer.new(), Mixer.new())
+    let clip = Clip.mono("noise", [turned_sin(i.to_f32() * 0.01) * 0.3 for i in 0..200000u64])
+    let (s, t) = (a.add(clip.clone()), b.add(clip.clone()))
+    let (_, w) = (a.play(s, Play {}), b.play(t, Play {}))
+    b.slips(w, 25.0)
+    let (x, y) = (a.record("x", 2.0), b.record("y", 2.0))
+    // 25 samples at a thousandth take 25,000 samples: half a second.
+    for i in 50000..60000u64 { assert (x.l[i] - y.l[i + 25]).abs() < 0.0005 }
+    assert (x.l[13000] - y.l[13013]).abs() < 0.01
+}
+test "samples that are handed over are heard a tick later as they are, and go down softly where none come" {
+    let m = Mixer.new()
+    let s = m.add_flow("own")
+    let wave: Vec<f32> = [0.3 * turned_sin((i % 240).to_f32() / 240.0) + 0.2 * turned_sin((i % 24007).to_f32() * 7.0 / 24007.0) for i in 0..80000u64]
+    let v = Voice {}
+    let all: Vec<f32> = []
+    let out: Vec<f32> = Vec.filled(1600, 0.0f32)
+    for i in 0..60u64 {
+        assert m.hand_over(s, wave[i * 800..i * 800 + 800]) == 0
+        if i == 0 { v = m.play(s, Play {}) }
+        m.render(mut out)
+        for k in 0..800u64 { all.push(out[k * 2]) }
+    }
+    // The first block comes up from nothing; from then on it is what was handed over.
+    let late: Option<u64> = .None
+    for d in 0..2000u64 { if (all[20000] - wave[20000 - d]).abs() < 1.0e-6 && (all[20033] - wave[20033 - d]).abs() < 1.0e-6 && (all[20077] - wave[20077 - d]).abs() < 1.0e-6 { late = .Some(d); break } }
+    let .Some(by) = late else { std.test.fail_msg("it is not the same wave"); return }
+    assert by <= 800 + LOOKAHEAD
+    for i in 5000..48000u64 { assert (all[i] - wave[i - by]).abs() < 1.0e-6 }
+    // Nothing comes for a while, and then it does again.
+    for i in 60..90u64 {
+        if i >= 80 { let _ = m.hand_over(s, wave[i * 800..i * 800 + 800]) }
+        m.render(mut out)
+        for k in 0..800u64 { all.push(out[k * 2]) }
+    }
+    let c = Clip.mono("gap", move all)
+    c.fade(0.01, 0.01)
+    assert analyse(c).clicks.len() == 0 && c.l[62000] == 0.0 && c.l[70000].abs() + c.l[70050].abs() + c.l[70100].abs() > 0.1 && m.playing(v)
+    assert m.hand_over(s, [std.f32.NAN, 1.0, std.f32.INFINITY]) == 2
+}
+test "one that began before is where it would be by now, to the bit, once its first block has come up" {
+    let long = Clip.mono("long", [0.3 * turned_sin((i % 24007).to_f32() * 211.0 / 24007.0) + 0.1 * turned_sin((i % 4001).to_f32() * 3.0 / 4001.0) for i in 0..96000u64])
+    for kind in 0..3u64 {
+        // The first hears it from its beginning, at a sample that is no block's; the second comes 3,001 samples later, in the middle of a block.
+        let first = Mixer.new()
+        let a = if kind == 0 { first.add(long.clone()) } else { first.add_made(made_of(tone_of(kind))) }
+        let _ = first.play(a, Play { since: .Some(1234), pitch: 1.25 })
+        let x: Vec<f32> = Vec.filled(20000, 0.0f32)
+        first.render(mut x)
+        let second = Mixer.new()
+        second.sets_out(4235)
+        assert second.given() == 4235
+        let b = if kind == 0 { second.add(long.clone()) } else { second.add_made(made_of(tone_of(kind))) }
+        let _ = second.play(b, Play { since: .Some(1234), pitch: 1.25 })
+        let y: Vec<f32> = Vec.filled(20000 - 4235 * 2, 0.0f32)
+        second.render(mut y)
+        for i in 800..y.len() { if y[i] != x[4235 * 2 + i] { std.test.fail_msg("kind $kind: sample ${i / 2} is ${y[i]} and was ${x[4235 * 2 + i]}"); break } }
+        assert x[12000].abs() + x[12100].abs() > 0.01
+    }
+}
+fn tone_of(kind: u64) -> Vec<Layer> {
+    if kind == 1 { [Layer { wave: .Saw, hz: 110.0, loud: 0.3, pass: .Low, cut: 900.0, q: 2.0, sways: 5.0, sways_cents: 20.0 }, Layer { wave: .Pink, loud: 0.1 }] } else { [Layer { wave: .Sine, hz: 440.0, loud: 0.4, decay: 1.0, sustain: 0.0, bent_by: 1, bend: 2.0 }, Layer { wave: .Sine, hz: 616.0, decay: 0.4, sustain: 0.0, mute: true }] }
+}
+test "one that was over long ago does not begin, and one that goes round does so" {
+    let m = Mixer.new()
+    m.sets_out(480_000)
+    let c = m.add(Clip.mono("short", Vec.filled(4800, 0.2f32)))
+    assert !m.playing(m.play(c, Play { since: .Some(400_000) })) && m.playing(m.play(c, Play { since: .Some(476_000) }))
+    assert m.playing(m.play(c, Play { since: .Some(-100_000), round: .Some((0.01, 0.09)) })) && m.playing(m.play(c, Play { since: .Some(1), looped: true }))
+    let s = m.add_made(made_of([Layer { hz: 300.0, decay: 0.2, sustain: 0.0 }]))
+    assert !m.playing(m.play(s, Play { since: .Some(300_000) })) && m.playing(m.play(s, Play { since: .Some(490_000) }))
+}
+test "a voice tells how loud it is at the ears, how high, and whether it gave way" {
+    let m = Mixer.new()
+    m.measures()
+    m.max_voices = 2
+    let low = m.add_made(made_of([Layer { hz: 100.0, hz_by: 0, loud: 0.5 }]))
+    let high = m.add_made(made_of([Layer { hz: 6000.0, loud: 0.5 }]))
+    let (a, b) = (m.play(low, Play { knobs: [1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0] }), m.play(high, Play { pitch: 1.1 }))
+    let c = m.play(low, Play { gain: 0.01, priority: 0.0 })
+    let out: Vec<f32> = Vec.filled(9600, 0.0f32)
+    m.render(mut out)
+    let (.Some(x), .Some(y), .Some(z)) = (m.tells(a), m.tells(b), m.tells(c)) else { std.test.fail_msg("one tells nothing"); return }
+    assert (x.hz - 150.0).abs() < 0.5 && x.power > 0.1 && x.bands[1] > 0.95 * x.power && !x.left_out
+    assert (y.hz - 6600.0).abs() < 1.0 && y.power > 0.1 && y.bands[20] > 0.95 * y.power && (y.pitch - 1.1).abs() < 0.001
+    assert z.left_out && z.power < 0.001
+}

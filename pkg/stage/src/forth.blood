@@ -9,9 +9,19 @@ pub fn forth_by(s: play.Session, mut w: sim.World) -> Vec<kit.Shown> needs { api
     std.hot.try_box_into_inner<Vec<kit.Shown>>(raw) ?? []
 }
 
+/// The numbers that the game gives its shaders after the last tick (`kit.shader_numbers`).
+fn numbers_by(s: play.Session, mut w: sim.World) -> Vec<[f32; 4]> needs { api.Ask } {
+    let raw = s.ask(mut w, kit.ASKS_NUMBERS, 0) ?? api.NONE
+    if raw == api.NONE { return [] }
+    std.hot.try_box_into_inner<Vec<[f32; 4]>>(raw) ?? []
+}
+
 /// Which one it is: its form, by its place among `Room.form_names`, and the number that the game gave it.
 @derive(Copy, Eq, Show) struct Key { form: u32, id: u64 }
 const NONE_BEFORE: u32 = 0xFFFF_FFFF
+/// Which clip of its file one plays, and at which tick of it, from 0 to `long`; `NONE_BEFORE` for what its form's line says.
+/// And the clip it comes out of, at which tick of that, and how much of the way over it is.
+@derive(Copy) struct Plays { clip: u32 = NONE_BEFORE, at: f32 = 0.0, long: f32 = 0.0, out: u32 = NONE_BEFORE, out_at: f32 = 0.0, out_long: f32 = 0.0, come: f32 = 1.0 }
 
 /// All that is shown: as the tick before left it and as the last did.
 pub struct Forth {
@@ -21,9 +31,13 @@ pub struct Forth {
     priv keys: Vec<Key> = []
     /// Of each of `now` its place in `before`, or `NONE_BEFORE`: it is then where it is, with nothing before it.
     priv was: Vec<u32> = []
+    priv arcs: Arcs = Arcs {}
+    priv prior: std.Map<u64, phys.Vec3> = std.Map<u64, phys.Vec3>.new()
     /// The tick in which each was last somewhere at once.
     priv leapt: Vec<u64> = []
     priv leapt_before: Vec<u64> = []
+    priv plays: Vec<Plays> = []
+    priv plays_before: Vec<Plays> = []
     /// The tick that `now` is of. Only the list of the tick right before it is what a thing comes from.
     priv tick: Option<u64> = .None
     /// Another number for each list that was taken up.
@@ -65,15 +79,27 @@ pub fn Run.takes_shown(mut r: Run, move said: Vec<kit.Shown>, tick: u64) {
     if said.is_empty() && r.forth.now.is_empty() && r.forth.before.is_empty() { r.forth.wrong.clear(); r.forth.tick = .Some(tick); return }
     let f = std.mem.replace(mut r.forth, Forth {})
     if f.tick != .Some(tick) {
+        f.prior.clear()
+        if tick > 0 && f.tick == .Some(tick - 1) {
+            for i in 0..f.was.len() {
+                if f.was[i] == NONE_BEFORE { continue }
+                let p = p3(f.before[f.was[i].to_u64()].at)
+                if p != p3(f.now[i].at) { f.prior.insert(i, p) }
+            }
+        }
         std.mem.swap(mut f.before, mut f.now)
         std.mem.swap(mut f.keys_before, mut f.keys)
         std.mem.swap(mut f.leapt_before, mut f.leapt)
-        if tick == 0 || f.tick != .Some(tick - 1) { f.before.clear(); f.keys_before.clear(); f.leapt_before.clear() }
+        std.mem.swap(mut f.plays_before, mut f.plays)
+        if tick == 0 || f.tick != .Some(tick - 1) { f.before.clear(); f.keys_before.clear(); f.leapt_before.clear(); f.plays_before.clear() }
     }
     f.tick = .Some(tick)
+    f.arcs.bends.clear()
     f.leapt.clear()
     f.now.clear()
     f.keys.clear()
+    f.plays.clear()
+    let named: Vec<(u64, str, u32, f32)> = []
     f.wrong.clear()
     f.stamp += 1
     let names: view Vec<str> = r.room.form_names
@@ -84,6 +110,17 @@ pub fn Run.takes_shown(mut r: Run, move said: Vec<kit.Shown>, tick: u64) {
             .Some("the game shows `${s.form}`, and the level has no form of that name. ${if names.is_empty() { "It has none: `forms: [..]` in the level says what can be shown" } else { "It has: ${std.text.join(names, ", ")}" }}")
         } else if s.fault() is .Some(y) { .Some(y) } else { r.room.parts_unknown(last, s) }
         if why is .Some(y) { if f.wrong.len() < 4 && !f.wrong.contains(y) { f.wrong.push(y.clone()) }; if last >= names.len() || s.fault() is .Some(_) { continue } }
+        // Few clips are played by many: each name is looked for once.
+        let plays = Plays {}
+        if !s.clip.is_empty() {
+            let (clip, long) = r.clip_named(last, s.clip, mut named, mut f.wrong)
+            plays = Plays { clip, long, at: if long > 0.0 { (std.f32.rem_euclid(s.moment * 60.0, long)).round() } else { 0.0 } }
+            if s.come < 1.0 && !s.from_clip.is_empty() {
+                let (from, far) = r.clip_named(last, s.from_clip, mut named, mut f.wrong)
+                if from != NONE_BEFORE { plays.out = from; plays.out_long = far; plays.out_at = if far > 0.0 { std.f32.rem_euclid(s.from_moment * 60.0, far) } else { 0.0 }; plays.come = s.come }
+            }
+        }
+        f.plays.push(plays)
         f.keys.push(Key { form: last.to_u32(), id: s.id })
         f.now.push(move s)
     }
@@ -94,8 +131,51 @@ pub fn Run.takes_shown(mut r: Run, move said: Vec<kit.Shown>, tick: u64) {
         let from = f.was[i]
         f.leapt.push(if from == NONE_BEFORE || f.now[i].jumps { tick } else if from.to_u64() < f.leapt_before.len() { f.leapt_before[from.to_u64()] } else { 0 })
         if f.now[i].jumps { f.was[i] = NONE_BEFORE }
+        if f.was[i] != NONE_BEFORE && f.prior.lookup(from.to_u64()) is .Some(old) { f.arcs.learn(i, old, p3(f.before[from.to_u64()].at), p3(f.now[i].at)) }
     }
     r.forth = move f
+}
+/// The same, looked for once in a tick: few clips are played by many.
+fn Run.clip_named(r: Run, form: u64, name: str, mut named: Vec<(u64, str, u32, f32)>, mut wrong: Vec<str>) -> (u32, f32) {
+    for n in named { if n.0 == form && n.1 == name { return (n.2, n.3) } }
+    match r.room.clip_in(form, name) {
+        .Ok((clip, long)) => { named.push((form, name.clone(), clip, long)); (clip, long) }
+        .Err(NoPlace { why: y }) => { named.push((form, name.clone(), NONE_BEFORE, 0.0)); if wrong.len() < 4 { wrong.push(y.clone()) }; (NONE_BEFORE, 0.0) }
+    }
+}
+/// What it comes out of, `t` of the way from the tick before to the last: none when it is all the way over.
+fn Run.shown_out_of(r: Run, i: u64, t: f32) -> Option<(u32, f32, f32)> {
+    let b = r.forth.plays[i]
+    if b.out == NONE_BEFORE || b.clip == NONE_BEFORE { return .None }
+    if r.forth.was[i] == NONE_BEFORE || t >= 1.0 { return .Some((b.out, b.out_at, b.come)) }
+    let a = r.forth.plays_before[r.forth.was[i].to_u64()]
+    // A tick ago it was all of the other clip, or on the way already.
+    let (at, come) = if a.out == b.out { (a.out_at, a.come) } else if a.clip == b.out { (a.at, 0.0f32) } else { (b.out_at, b.come) }
+    let by = b.out_at - at
+    if b.out_long > 0.0 { by -= b.out_long * (by / b.out_long).round() }
+    let now = if by.abs() > 15.0 { b.out_at } else if b.out_long > 0.0 { std.f32.rem_euclid(b.out_at + by * (t - 1.0), b.out_long) } else { b.out_at }
+    .Some((b.out, now, come + (b.come - come) * t))
+}
+/// Which clip of a form's file has a name, and how many ticks long it is.
+fn Room.clip_in(r: Room, form: u64, name: str) -> Result<(u32, f32), NoPlace> {
+    let has: Vec<str> = []
+    for i in 0..r.molded.len() { if r.molded[i].name == r.form_names[form] && r.shelf.files[r.shelf.molds[i].file].look.motion is .Some(m) {
+        let all = m.clips()
+        if m.clip(name) is .Some(c) { return .Ok((c, all[c.to_u64()].1 * 60.0)) }
+        for (n, _) in all { has.push(n.clone()) }
+    } }
+    .Err(NoPlace { why: "the game has the form `${r.form_names[form]}` play `$name`, and ${if has.is_empty() { "it is no model with clips: `kit.model(\"props/fan.glb\", ..)`, a file with some" } else { "it has: ${std.text.join(has, ", ")}" }}" })
+}
+/// Which clip one plays `t` of the way from the tick before to the last, and at which tick of it. Around its end and its beginning it goes on the short way; further than a quarter of a second
+/// is no way at all, but another moment.
+fn Run.shown_moment(r: Run, i: u64, t: f32) -> (Option<u32>, f32) {
+    let b = r.forth.plays[i]
+    if b.clip == NONE_BEFORE { return (.None, r.room.world.clock().to_f32() - 1.0 + t) }
+    if r.forth.was[i] == NONE_BEFORE || t >= 1.0 { return (.Some(b.clip), b.at) }
+    let a = r.forth.plays_before[r.forth.was[i].to_u64()]
+    let by = b.at - a.at
+    if b.long > 0.0 { by -= b.long * (by / b.long).round() }
+    (.Some(b.clip), if a.clip != b.clip || by.abs() > 15.0 { b.at } else if b.long > 0.0 { std.f32.rem_euclid(b.at + by * (t - 1.0), b.long) } else { b.at })
 }
 /// Nothing of it was anywhere before the last tick.
 fn Forth.comes_from_nowhere(mut f: Forth) { for i in 0..f.was.len() { f.was[i] = NONE_BEFORE; f.leapt[i] = f.tick ?? 0 } }
@@ -110,7 +190,7 @@ fn Room.parts_unknown(r: Room, form: u64, s: kit.Shown) -> Option<str> {
     .None
 }
 /// All that a game asks for and cannot have, in words: of its parts, of what it shows, of its pictures, and of the lamps, effects and sounds that it speaks of.
-pub fn Run.wrongs(r: Run) -> Vec<str> { let out = r.parts.wrong.clone(); for w in r.forth.wrong { out.push(w.clone()) }; for w in r.say.wrong { out.push(w.clone()) }; if !r.panes_wrong.is_empty() { out.push(r.panes_wrong.clone()) }; out }
+pub fn Run.wrongs(r: Run) -> Vec<str> { let out = r.parts.wrong.clone(); for w in r.forth.wrong { out.push(w.clone()) }; if !r.throngs_wrong.is_empty() { out.push(r.throngs_wrong.clone()) }; for w in r.voiced.wrong { out.push(w.clone()) }; for w in r.in_air.wrong { out.push(w.clone()) }; for w in r.say.wrong { out.push(w.clone()) }; if !r.panes_wrong.is_empty() { out.push(r.panes_wrong.clone()) }; for w in r.no_such_volume() { out.push(w.clone()) }; out }
 /// What one is called where things have names: `shown/bullet-12`.
 pub fn Run.shown_name(r: Run, i: u64) -> str { "shown/${r.forth.now[i].form}-${r.forth.now[i].id}" }
 
@@ -123,7 +203,21 @@ pub fn Run.shown_place(r: Run, i: u64, t: f32) -> gfx.Place {
     if t >= 1.0 || from == NONE_BEFORE { return gfx.Place { position: k3(b.at), rotation: gq(b.turn), scale: k3(b.size) } }
     let a: view kit.Shown = r.forth.before[from.to_u64()]
     let turn = if a.turn.x == b.turn.x && a.turn.y == b.turn.y && a.turn.z == b.turn.z && a.turn.w == b.turn.w { gq(b.turn) } else { props.Shift { turn: gq(a.turn) }.towards(props.Shift { turn: gq(b.turn) }, t).turn }
-    gfx.Place { position: mixed3(a.at, b.at, t), rotation: turn, scale: mixed3(a.size, b.size, t) }
+    gfx.Place { position: g3(r.forth.arcs.at(i, p3(a.at), p3(b.at), t)), rotation: turn, scale: mixed3(a.size, b.size, t) }
+}
+
+/// What the shown things keep the light from around off, as they are now: turned with them about the upright.
+fn Run.shades_in(r: Run, mut f: gfx.Frame, t: f32) {
+    for i in 0..r.forth.now.len() {
+        let .Some(u) = r.forth.now[i].under else { continue }
+        if f.shut.len() >= gfx.SHUTS.to_u64() { return }
+        let at = r.shown_place(i, t)
+        let (mid, half, ahead) = (u.low.add(u.high).scale(0.5), u.high.sub(u.low).scale(0.5), at.rotation.turn(gfx.v3(0.0, 0.0, 1.0)))
+        f.shut.push(gfx.Shut {
+            centre: at.position.add(at.rotation.turn(gfx.v3(mid.x * at.scale.x, mid.y * at.scale.y, mid.z * at.scale.z))), half: gfx.v3(half.x * at.scale.x, half.y * at.scale.y, half.z * at.scale.z)
+            turn: std.f32.atan2(ahead.x, ahead.z), open: 1.0 - u.keeps, edge: u.edge, under: true
+        })
+    }
 }
 
 // ---- the forms on a stage -------------------------------------------------------------------
@@ -134,7 +228,9 @@ struct Cast { bits: Vec<Bit> = [], molds: Vec<u64> = [] }
 /// What was in the picture before: which ones, and where each piece of each was.
 struct Pictured { keys: Vec<Key> = [], from: Vec<u32> = [], places: Vec<gfx.Place> = []
     /// Of each piece its number among what stands, and for how many pictures it has rested.
-    stands: Vec<u32> = [], rested: Vec<u8> = [], stamp: u64 = 0, tick: u64 = 0 }
+    stands: Vec<u32> = [], rested: Vec<u8> = [], stamp: u64 = 0, tick: u64 = 0
+    /// How the figures among them stood, each way once, and which of these ways each piece hung on.
+    ways: Vec<Vec<[f32; 12]>> = [], hung: Vec<u32> = [], first: u32 = 0 }
 
 /// Dresses the forms of a room, each as a piece of the level is. Those of files come with the shelf (`casts_from`).
 fn Stage.dress_forms(mut s: Stage, r: Room, mut made: Made) {
@@ -146,7 +242,7 @@ fn Stage.dress_forms(mut s: Stage, r: Room, mut made: Made) {
         let m = s.materials[material.to_u64()]
         // It has a material of its own, for one shown thing may glow less than the next.
         if m.clear == 0.0 && std.f32.max(m.glow.r, std.f32.max(m.glow.g, m.glow.b)) > 0.0 { m.dims = true; material = s.material(m) }
-        for k in 0..r.form_names.len() { if r.form_names[k] == p.name { s.casts[k].bits.push(Bit { solid, material, at: k3(p.at), turn: gq(kit.turn_of(p.turn)), casts: m.clear == 0.0, coarse: p.coarse }) } }
+        for k in 0..r.form_names.len() { if r.form_names[k] == p.name { s.casts[k].bits.push(Bit { solid, material, at: k3(p.at), turn: gq(kit.turn_of(p.turn)), casts: m.clear == 0.0 && p.casts, coarse: p.coarse }) } }
     }
     for i in 0..r.molded.len() { for k in 0..r.form_names.len() { if r.form_names[k] == r.molded[i].name { s.casts[k].molds.push(i) } } }
 }
@@ -161,15 +257,17 @@ fn size_along(size: gfx.V3, turn: gfx.Quat) -> gfx.V3 {
 }
 
 /// Every shown thing as it is drawn. `cut`: the picture has nothing before it.
-fn Stage.show_forth(mut s: Stage, mut out: Vec<gfx.Thing>, r: Run, eye: gfx.V3, t: f32, cut: bool) {
+fn Stage.show_forth(mut s: Stage, mut out: Vec<gfx.Thing>, mut poses: Vec<gfx.Pose>, r: Run, eye: gfx.V3, t: f32, cut: bool) {
     let f: view Forth = r.forth
     let last = std.mem.replace(mut s.pictured, Pictured {})
     if f.now.is_empty() { for h in last.stands { if h != MOVES { s.standing.take(h) } }; return }
     let same = last.stamp == f.stamp
     let link: Vec<u32> = []
     if !cut && !same { matched(last.keys, f.keys, mut link) { _i => () } }
-    let now = Pictured { stamp: f.stamp, tick: r.room.world.tick, keys: f.keys.clone(), from: Vec.with_capacity(f.now.len()), places: Vec.with_capacity(last.places.len()) }
+    let now = Pictured { stamp: f.stamp, tick: r.room.world.tick, keys: f.keys.clone(), first: poses.len().to_u32(), from: Vec.with_capacity(f.now.len()), places: Vec.with_capacity(last.places.len()) }
     let places: Vec<gfx.Place> = []
+    // Which pose of the frame is whose: those of one file at one moment of one clip who stood alike before.
+    let alike = std.Map<(u64, u32, u32), u32>.new()
     for i in 0..f.now.len() {
         let one: view kit.Shown = f.now[i]
         let at = r.shown_place(i, t)
@@ -192,11 +290,31 @@ fn Stage.show_forth(mut s: Stage, mut out: Vec<gfx.Thing>, r: Run, eye: gfx.V3, 
             s.show_piece(mut out, mut last, mut now, if from != NONE_BEFORE && k < last.places.len() { .Some(k) } else { .None }, gfx.Thing { solid: gfx.SolidId { index: b.solid }, material: b.material, now: place, before: place, coarse: b.coarse, casts: b.casts, tint: c_of(tint), lit })
         }
         for m in c.molds {
-            let shifts = r.shown_parts(i, m, t)
+            let shifts = [x.from_world(r.room.shelf.mold_foot(m, at)) for x in r.shown_parts(i, m, t)]
             r.room.shelf.mold_places(m, s.molded[m], at, shifts, mut places)
+            let pose: u32 = 0
+            if r.room.shelf.files[r.room.shelf.molds[m].file].look.motion is .Some(_) {
+                let ((clip, moment), k) = (r.shown_moment(i, t), from.to_u64() + now.places.len() - begin)
+                let out_of = r.shown_out_of(i, t)
+                // Those who stand alike are reckoned once; one with parts moved, or on the way between two clips, for itself.
+                let alone = !shifts.is_empty() || out_of is .Some(_)
+                let stood = if from != NONE_BEFORE && k < last.hung.len() { last.hung[k] } else { NONE_BEFORE }
+                let key = (m << 32 | (clip ?? NONE_BEFORE).to_u64(), moment.to_bits(), stood)
+                let have: Option<u32> = if !alone { try alike.get(key) } else { .None }
+                pose = have ?? 0
+                if pose == 0 && r.room.shelf.mold_stands(m, clip, moment, out_of, shifts) is .Some(p) {
+                    if stood != NONE_BEFORE { p.before = last.ways[stood.to_u64()].clone() }
+                    now.ways.push(p.bones.clone())
+                    poses.push(move p)
+                    pose = poses.len().to_u32()
+                    if !alone { alike.insert(key, pose) }
+                }
+            }
+            let bunch = if pose == 0 && m < s.bunch_of_mold.len() { s.bunch_of_mold[m] } else { 0 }
+            if bunch > 0 { s.bunched.push(gfx.Bunched { bunch: gfx.BunchId { index: bunch - 1 }, first: out.len().to_u32() }) }
             for j in 0..places.len() {
                 let (p, k) = (s.molded[m][j], from.to_u64() + now.places.len() - begin)
-                s.show_piece(mut out, mut last, mut now, if from != NONE_BEFORE && k < last.places.len() { .Some(k) } else { .None }, gfx.Thing { solid: p.solid, material: p.material, now: places[j], before: places[j], coarse: r.room.molded[m].coarse, casts: s.materials[p.material.to_u64()].clear == 0.0, tint: c_of(tint), lit })
+                s.show_piece(mut out, mut last, mut now, if from != NONE_BEFORE && k < last.places.len() { .Some(k) } else { .None }, gfx.Thing { solid: p.solid, material: p.material, now: places[j], before: places[j], coarse: r.room.molded[m].coarse, pose, casts: s.materials[p.material.to_u64()].clear == 0.0, tint: c_of(tint), lit }, bunch == 0)
             }
         }
     }
@@ -204,12 +322,13 @@ fn Stage.show_forth(mut s: Stage, mut out: Vec<gfx.Thing>, r: Run, eye: gfx.V3, 
     s.pictured = move now
 }
 /// A piece of a shown thing: `was` is its place in the picture before. One that has rested stands; a new one is told anew first, for most that come go on at once.
-fn Stage.show_piece(mut s: Stage, mut out: Vec<gfx.Thing>, mut last: Pictured, mut now: Pictured, was: Option<u64>, t: gfx.Thing) {
+fn Stage.show_piece(mut s: Stage, mut out: Vec<gfx.Thing>, mut last: Pictured, mut now: Pictured, was: Option<u64>, t: gfx.Thing, may_rest: bool = true) {
     // Behind the numbers that `show` gives.
-    let thing = gfx.Thing { before: match was { .Some(k) => last.places[k], .None => t.now }, number: 1 << 24 | now.places.len().to_u32(), ..t }
-    let rested: u8 = match was { .Some(k) if thing.before == t.now => std.num.min(last.rested[k] + 1, RESTS_AFTER), _ => 0 }
+    let thing = gfx.Thing { before: match was { .Some(k) => last.places[k], .None => t.now }, number: 1 << 24 | now.places.len().to_u32(), sways: s.sways_at(t.material), ..t }
+    // One that hangs on joints is told anew in each picture.
+    let rested: u8 = match was { .Some(k) if thing.before == t.now && t.pose == 0 => std.num.min(last.rested[k] + 1, RESTS_AFTER), _ => 0 }
     let stands: u32 = match was { .Some(k) => std.mem.replace(mut last.stands[k], MOVES), .None => MOVES }
-    if rested >= RESTS_AFTER && thing.solid.index.to_u64() < s.solids.len() {
+    if may_rest && rested >= RESTS_AFTER && thing.solid.index.to_u64() < s.solids.len() {
         if stands == MOVES { stands = s.standing.put(thing) } else { s.standing.set(stands, thing) }
     } else {
         if stands != MOVES { s.standing.take(stands); stands = MOVES }
@@ -217,6 +336,7 @@ fn Stage.show_piece(mut s: Stage, mut out: Vec<gfx.Thing>, mut last: Pictured, m
     }
     now.places.push(t.now)
     now.rested.push(rested)
+    now.hung.push(if t.pose > 0 { t.pose - 1 - now.first } else { NONE_BEFORE })
     now.stands.push(stands)
 }
 /// How the parts of a shown model are moved at a moment, in the order of the file's tree; empty when none is.
@@ -307,5 +427,5 @@ fn Room.lay_of(r: Room, l: kit.Level) -> play.Lay {
         }
         models.push(move nodes)
     }
-    play.Lay { pieces: [p.body for p in r.props], models: move models, player: match r.players() { .Some(i) => .Some(i.to_u32()), .None => .None } }
+    play.Lay { pieces: [p.body for p in r.props], models: move models, fields: r.fields.clone(), player: match r.players() { .Some(i) => .Some(i.to_u32()), .None => .None } }
 }

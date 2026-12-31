@@ -19,11 +19,21 @@ ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 
 T_BIT = "what stands is the picture to the bit that it was when every frame told it anew: at rest, when it begins to move, changes colour, goes and comes to rest elsewhere"
 T_SIDES = "a ball is told to be outside a view, inside or neither as its own points are"
+B_SAME = "a machine of many parts is the same picture to the bit in one call as in one for each: lamps with maps, fog, glass, holes, a surface of the game's own, parts that move, hide and are coarser far off"
+B_LAND = "a land of tiles is the same picture to the bit in a few calls as in one for each tile, with nobody naming it, and a tile that stands twice against what was said is there twice"
+B_MIRROR = "a machine drawn together is the same under a far light and in a flat mirror"
+B_FORMS = "every vertex stage of a mesh has its second form for a bunch, which leaves out where nobody sits, also in the wind and painted"
 C_BYTES = "a mesh gets the same coarser ones to the bit on every machine"
 C_BITS = "coarser meshes made a little at a time are those that are made at once, whatever the piece"
-C_CLOSED = "what is small already gets none, nor what bones bend, and a round thing keeps no hole where its last row meets its first"
+C_CLOSED = "what is small already gets none, what hangs on joints keeps them, and a round thing keeps no hole where its last row meets its first"
 C_HONEST = "a coarser mesh is no further off than it says, and an open border stays where it is"
 C_WHICH = "which one is drawn goes by how far off it would be in the picture, by what shines, and by what the thing allows; a map goes by its own dots"
+C_CASTS = "the shadow of who hangs on joints is as fine as one sees it: whole near by, coarser far off, and finer again when one comes up to somebody who stands still"
+H_ROOM = "a frame of more joints than there was room for gets it, in one view and in two, and is the picture of one that had it"
+C_KNEE = "what hangs on joints is no further off than its coarser mesh says when it is bent, too: a knee keeps its corners"
+H_DYES = "two who wear the same in other colours share one mesh, and each is in their own"
+H_SAME = "figures that share a mesh and hang on their joints are the picture, the shadow and the motion of figures that are each bent alone"
+H_VIEWS = "somebody who hangs on joints is in every view as in a picture of that view alone, with the far light's shadow of it"
 T_VIEWS = "what stands is told once for all views, each sees it to the bit as if it were told anew, a screen among it is drawn, and one that a view must not have is not in that one"
 C_VIEWS = "each view has its own meshes by its own dots: a small one coarser than a large one, and one that is near finer than one that is far"
 C_WALK = "on a walk past a crowd nobody sees that far ones are coarser: no picture is another, also not where one mesh gives way to the next"
@@ -68,6 +78,9 @@ V_TIME = "the time of a frame of several views begins with that frame"
 V_READ = "a view's own pictures are read by its key, each as large as that view"
 V_ROUND = "a lamp to all sides has its shadows in two views at once, and its maps are drawn once for both"
 V_LESS = "a view that asks for less has less, and what another asks for is there for it"
+V_TURNS = "of what stands in the world only so many are drawn in one frame, in turn: one that rests keeps its picture, a cut and one that comes into sight wait for nobody"
+V_LITTLE = "a view may be coarser than the frame, and leave out what is small in it: for that view alone"
+V_SHUT = "a sky lights what is dull by all of it, is mirrored by what is smooth, is seen behind, turns, dims, and is shut out by a box"
 V_ONE = "one view of the whole picture is the picture of a frame that names none, to the byte"
 F_CUT = "a cut forgets the frame before: nothing has moved, and the camera has not either"
 F_MEMORY = "packing a frame asks for no memory once the lists have grown"
@@ -113,6 +126,10 @@ F_LEANS = "rain leans towards a camera that runs, and falls straight for one tha
 F_SCALE = "moving and still, an upscale over time is nearer to a picture of four times the dots than a plain filter is"
 F_GONE = "our own upscale keeps nothing of what is gone, and nothing from before a cut"
 F_SHOWN_AT = "for a window as many dots are reckoned as there is time for, in the window's shape, and it is never enlarged more than MetalFX can"
+Y_PARTS = "a mesh of the yard is empty until its last part is laid, is then what it was filled with, and can be filled again"
+Y_FENCE = "what is no mesh of the yard, lies beyond its fence or is longer than it says is refused"
+D_FULL = "the full picture in a little one's stead is the full picture to the bit, of either size, laid in parts; and from where its dots are smaller than the picture's the little one looks the same"
+Y_CUT = "the two parts of a mesh are cut where its points end, wherever the bytes are cut"
 F_FOLLOWS = "the pictures follow the window's size, and a window with no dots is shown nothing"
 F_WINDOW = "a window is given, byte for byte, the picture that is drawn off screen, at each size it takes, and nothing of the size before"
 F_ROUND = "what shines has a glare round it that is less further off and alike on every side, and what a picture can show has none"
@@ -173,9 +190,48 @@ R_HAZE = "haze about a lamp to all sides is dark behind what stands in its light
 R_AMONG = "of lamps to all sides that one stands among, those ahead have the maps, and of those with none the largest are named first"
 
 PLANTS = [
+    ('xray: under a sky that lives there is no light of it', 'xray_draw.blood',
+        'if live { kit.look_live ?? kit.look } else { kit.look }',
+        'kit.look', "test", "xray: under a sky that lives clay and light alone have that sky's light, as the picture has it", 'under a sky of'),
+    ('xray: birds are seen through walls', 'xray_motes.blood',
+        '"fs_edged", laid, before,',
+        '"fs_edged", laid, nobody_nearer(),', "test", 'xray: a bird and a flake are in the edges and in the count of layers where they are seen, and hidden behind what stands before them', 'behind the box'),
+    ('xray: a thing has the state of the one before it', 'xray.blood',
+        'if all[m].to <= number { low = m + 1 }',
+        'if all[m].to < number { low = m + 1 }', "test", 'xray: a thing has the colour of what is said of its number, drawn or as a ghost, and what nobody speaks of is grey', 'state_in'),
+    ('xray: the second eye decides what is drawn', 'frame_pack.blood',
+        '    k.pack_seen(f, spans, lens)\n    k.pack_lamps(',
+        '    k.pack_seen(f, spans, match f.second_eye() { .Some(e) => e.camera.lens(k.shape ?? k.sizes.inner), .None => lens })\n    k.pack_lamps(', "test", 'xray: with a second eye the lists are those of the first to the last number, whatever the second looks at', 'one.runs == two.runs'),
+    ("xray: a frame that asks for none keeps the last one's", 'xray_draw.blood',
+        '        s.let_xray_go(mut t)\n        g.sheets = .Some(move t)\n        return',
+        '        g.sheets = .Some(move t)\n        return', "test", 'xray: a frame with an xray before it, or with one that only counts, is to the bit what it was', '== was'),
+    ('xray: a corner does not know which of the three it is', 'xray_shaders.blood',
+        '    let k = corner % 3u;',
+        '    let k = corner % 2u;', "test", 'xray: the edges of the wire lie on the edges of the triangles, and between them the picture is what it was', 'wire'),
+    ('xray: everything is told to be the finest', 'xray.blood',
+        'let (root, made) = (l.root(run.solid), coarser_by(k.spans, run.solid))',
+        'let (root, made) = (l.root(run.solid), 0u32)', "test", "xray: counts are those of the frame's own lists, and by fineness they add up to all", 'kinds >= 3'),
+    ('xray: what is drawn has a ghost as well', 'xray.blood',
+        'if !is_seen[slot.to_u64()] && far <= 0.0',
+        'if far <= 0.0', "test", 'xray: with a second eye the lists are those of the first to the last number, whatever the second looks at', 'told.counts.copies + ghosts == 400'),
+    ('xray: a screen in the world shows how it is made', 'views.blood',
+        'else if v.to is .None { of.xray } else { .None }',
+        'else { of.xray }', "test", 'xray: several views, one of them on a screen in the world: each on the picture has its own, and the screen shows what it always does', '== was'),
+    ('xray: the sky is there below the horizon too', 'xray_draw.blood',
+        'if y.looks_on { pass',
+        'if false { pass', "test", 'xray: where the first eye has nothing drawn the second one sees no sky below the horizon, and above it sees it as ever', 'down[0] < 60'),
+    ("bunch: every part is drawn by the corners of its finest mesh", "bunch.blood", "    while at != its && spans[at.to_u64()].coarser > 0 {", "    while false && at != its && spans[at.to_u64()].coarser > 0 {", "test", B_SAME, "when the parts are drawn together"),
+    ("bunch: a coarser part has the points of another", "bunch.blood", "x.seat.to_u64() + 1) * 4, spans[x.solid.to_u64()].first_point)", "x.seat.to_u64() + 1) * 4, spans[s.sits[t.from].solid.to_u64()].first_point)", "test", B_SAME, "when the parts are drawn together"),
+    ("bunch: it is drawn after all meshes and not where its first would be", "bunch.blood", "s.tables.push(Table { key: first.list * many + least", "s.tables.push(Table { key: first.list * many + many - 1", "test", B_SAME, "when the parts are drawn together"),
+    ("bunch: a part that the game's own surface draws has no pipeline", "bunch.blood", "    own\n}\n\n/// One part that a view sees", "    own & 0\n}\n\n/// One part that a view sees", "test", B_SAME, "when the parts are drawn together"),
+    ("bunch: a tile that stands twice is there once", "bunch.blood", "s.sits[i].which = a.which + 1; twice = true", "twice = true", "test", B_LAND, "when the parts are drawn together"),
+    ("bunch: a surface that only tiles have has no pipeline for them", "bunch.blood", "if !f.tiled.is_empty() { for m in f.tiled {", "if false { for m in f.tiled {", "test", B_LAND, "when the parts are drawn together"),
+    ("bunch: every tile sits in the first seat", "seen.blood", "which: STANDS_ALONE, seat: own.1", "which: STANDS_ALONE, seat: 0", "test", B_LAND, "when the parts are drawn together"),
+    ("bunch: nothing of one is drawn into a mirror", "planar.blood", ".Some(draws.reflect), draws.together)", ".Some(draws.reflect), .None)", "test", B_MIRROR, "when the parts are drawn together"),
+    ("bunch: where nobody sits is drawn all the same", "bunch.blood", "if (lists[slot] == 0xffffffffu) { NOBODY }", "if (false) { NOBODY }", "test", B_FORMS, "0xffffffffu"),
     ("a drum's lower end is seen from inside", "mesh.blood", "else { [a, a + 1, first + across] }", "else { [a, first + across, a + 1] }", "test", WINDING, "assert turn.dot(na.add(nb).add(nc)) > 0.0"),
     ("words: they are drawn before the picture and not after it", "frames_bgpu.blood",
-     "    show.draw(0..3)\n    t.works.brush.draw(mut show, to.words, words)\n", "    t.works.brush.draw(mut show, to.words, words)\n    if plain is .Some(q) { show.set_pipeline(q) }\n    show.set_bind_group(0, t.works.globals_group)\n    show.set_bind_group(1, from)\n    show.draw(0..3)\n",
+     "    show.draw(0..3)\n    if t.xray_lay() is .Some(l) { l.draw(mut show, t.works.globals_group, to.window) }\n    t.works.brush.draw(mut show, to.words, words)\n", "    t.works.brush.draw(mut show, to.words, words)\n    if plain is .Some(q) { show.set_pipeline(q) }\n    show.set_bind_group(0, t.works.globals_group)\n    show.set_bind_group(1, from)\n    show.draw(0..3)\n    if t.xray_lay() is .Some(l) { l.draw(mut show, t.works.globals_group, to.window) }\n",
      "test", W_FRAME, "the furthest byte is"),
     ("words: a second chip is sent only the letters that are new to the canvas", "words.blood",
      "if w.has_letters { c.atlas.changed() } else { Option.Some((0u32, text.ATLAS)) }", "c.atlas.changed()",
@@ -309,11 +365,26 @@ PLANTS = [
     ("views: what several views left is taken for this frame's own past", "views.blood",
      "    g.pack.number = 0\n    g.pack.star = [NO_BOX; 3]\n}", "}",
      "test", V_ONE, "== first"),
+    ("views: whoever waited longest waits on", "views.blood",
+     "if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }\n            let had", "a.1.cmp(b.1) }\n            let had",
+     "test", V_TURNS, "and is then"),
+    ("views: one that comes into sight has to wait", "views.blood",
+     "if b.drawn > 0 && b.seen == g.frames &&", "if b.drawn > 0 &&",
+     "test", V_TURNS, ""),
+    ("views: a view is as fine as the frame", "views.blood",
+     "    f.coarse = of.coarse * v.coarse\n", "",
+     "test", V_LITTLE, "things and triangles"),
+    ("views: what stands is drawn however small it is", "seen.blood",
+     "                if few && 2.0 * b.r", "                if false && 2.0 * b.r",
+     "test", V_LITTLE, "standing true"),
+    ("sky: under a thing that goes about it is as light as beside it", "sky.blood",
+     "return let_in(p, 1.0); }", "return 1.0; }",
+     "test", V_SHUT, "lets a quarter in"),
     ("views: a view looks where the first one does", "views.blood",
      "    f.camera = v.camera\n    f.camera_before", "    f.camera_before",
      "test", V_CAMERA, ""),
     ("views: the pass that a frame of one named view begins with is not marked", "views.blood",
-     "if opens is .None { SHARED | BEGINS } else { SHARED }", "SHARED",
+     "t.marked = mine | SHARED;", "t.marked = SHARED;",
      "test", V_TIME, "milliseconds"),
     ("views: the lamps are there only if the frame's own view has them", "views.blood",
      "g.pack.for_others = [g.pack.for_others[0] || !((x.lit ?? f.lit) is .Nothing), g.pack.for_others[1] || x.parts.shadows]", "g.pack.for_others = [false; 2]",
@@ -361,7 +432,7 @@ PLANTS = [
      "    from_below: vec4<f32>,\n    sky: vec4<f32>,\n", "    sky: vec4<f32>,\n    from_below: vec4<f32>,\n",
      "test", F_LAYOUT, '"from_below"'),
     ("frame: a thing's motion leaves out that it moved", "frame_shaders.blood",
-     "placed(it.before, vec4<f32>(old.place_u.xyz, 1.0))", "placed(it.now, vec4<f32>(old.place_u.xyz, 1.0))",
+     "placed(it.before, vec4<f32>(old, 1.0))", "placed(it.now, vec4<f32>(old, 1.0))",
      "test", F_MOTION, "and should have"),
     ("frame: the sky has no motion when the camera turns", "frame_shaders.blood",
      "    out.motion = motion_of((g.view_proj_still * vec4<f32>(way, 0.0)).xyw,", "    out.motion = 0.0 * motion_of((g.view_proj_still * vec4<f32>(way, 0.0)).xyw,",
@@ -466,8 +537,8 @@ PLANTS = [
      '    if anew {\n        let empty = e.begin_render_pass(label: "forget"', '    if false {\n        let empty = e.begin_render_pass(label: "forget"',
      "test", F_GONE, "== once"),
     ("frame: a cut goes on counting frames, and the jitter with them", "frame_pack.blood",
-     "    if f.cut { k.number = 0 }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    (lens, if k.number == 0 { lens } else { f.camera_before.lens(shape) }, k.number == 0)\n",
-     "    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    let cut = f.cut || k.number == 0\n    (lens, if cut { lens } else { f.camera_before.lens(shape) }, cut)\n",
+     "    if f.cut { k.number = 0 }\n    k.passed = core.sixtieths(f.seconds - k.seconds_before)\n    let grains = k.grains + k.passed + f.uncounted.to_f32()\n    k.grains = if k.number == 0 { 0.0 } else if grains >= 65536.0 { grains - 65536.0 } else { grains }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    (lens, if k.number == 0 { lens } else { f.camera_before.lens(shape) }, k.number == 0)\n",
+     "    k.passed = core.sixtieths(f.seconds - k.seconds_before)\n    let grains = k.grains + k.passed + f.uncounted.to_f32()\n    k.grains = if k.number == 0 { 0.0 } else if grains >= 65536.0 { grains - 65536.0 } else { grains }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    let cut = f.cut || k.number == 0\n    (lens, if cut { lens } else { f.camera_before.lens(shape) }, cut)\n",
      "test", F_AGAIN, "are not what they were"),
     # What frame.sh itself checks. "frame.sh" runs it for its pictures; "frame.sh times" for its times too, and needs a quiet machine.
     ("frame: the proof's picture is black", "proof_place.blood",
@@ -477,8 +548,8 @@ PLANTS = [
      "shadow: .Wanted(1), in_fog: 1.4, contact", "shadow: .Never, in_fog: 1.4, contact",
      "frame.sh", "full", "too little is in it"),
     ("frame: a cut goes on counting frames, as the proof draws it", "frame_pack.blood",
-     "    if f.cut { k.number = 0 }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    (lens, if k.number == 0 { lens } else { f.camera_before.lens(shape) }, k.number == 0)\n",
-     "    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    let cut = f.cut || k.number == 0\n    (lens, if cut { lens } else { f.camera_before.lens(shape) }, cut)\n",
+     "    if f.cut { k.number = 0 }\n    k.passed = core.sixtieths(f.seconds - k.seconds_before)\n    let grains = k.grains + k.passed + f.uncounted.to_f32()\n    k.grains = if k.number == 0 { 0.0 } else if grains >= 65536.0 { grains - 65536.0 } else { grains }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    (lens, if k.number == 0 { lens } else { f.camera_before.lens(shape) }, k.number == 0)\n",
+     "    k.passed = core.sixtieths(f.seconds - k.seconds_before)\n    let grains = k.grains + k.passed + f.uncounted.to_f32()\n    k.grains = if k.number == 0 { 0.0 } else if grains >= 65536.0 { grains - 65536.0 } else { grains }\n    if f.uncounted > 0 && k.number > 0 { k.number = k.number.wrapping_add(f.uncounted) }\n    let shape = k.shape ?? k.sizes.inner\n    let lens = f.camera.lens(shape)\n    let cut = f.cut || k.number == 0\n    (lens, if cut { lens } else { f.camera_before.lens(shape) }, cut)\n",
      "frame.sh", "again", "a second time differs by"),
     ("frame: no lamp looks at its shadow map", "frame_shaders.blood",
      "if (l.shape.y > 0.0 && on(PART_SHADOWS)) {", "if (l.shape.y > 1000.0 && on(PART_SHADOWS)) {",
@@ -560,8 +631,15 @@ PLANTS = [
     ("frame: every dot of a window is reckoned, however many there are", "frame.blood",
      "1.0 / ENLARGED_AT_MOST, 1.0)", "1.0, 1.0)",
      "test", F_SHOWN_AT, "width: 1306"),
+    ("loose: a mesh counts as there before its last part is laid", "loose.blood", "let there = f.from.to_u64() + f.bytes.len() == f.whole()", "let there = true", "test", Y_PARTS, "corners == 0"),
+    ("loose: what lies beyond the yard is taken", "loose.blood", "f.point.to_u64() + f.points.to_u64() > room.points.to_u64() ||", "false ||", "test", Y_FENCE, ""),
+    ("drifting: rows that were cut in two are laid twice", "drifting.blood", "let first = if from > begins {", "let first = if false {", "test", "however the bytes of a picture are cut, each row of each copy is laid once, whole and in its place", ""),
+    ("drifting: any place may be filled", "drifting.blood", "    if !((i >= small.index && i < small.index + n) || (i >= large.index && i < large.index + m)) {", "    if false {", "test", "what hangs in no place, is no whole row, or stands in without being there is refused", ""),
+    ("drifting: the little one is worn though the full one is there", "drifting.blood", "if k < f.instead.len() && f.instead[k] is .Some(x) { return x.index + 1 }", "", "test", D_FULL, ""),
+    ("drifting: a little one ends at its edge", "brought.blood", "let b = (a + vec2<i32>(1)) & vec2<i32>(wide - 1);", "let b = a;", "test", D_FULL, "from afar"),
+    ("loose: corners begin where the bytes begin", "loose.blood", "(std.num.max(from, points) - points, cut - from, to - from)", "(0, cut - from, to - from)", "test", Y_CUT, ""),
     ("frame: a window with no dots is shown a frame", "frames.blood",
-     "    if size.dots() == 0 { k.brings(f.brought)?; return false }\n", "",
+     "    if size.dots() == 0 { k.fills(f.fills)?; k.hangs(f.hangs)?; k.brings(f.brought)?; return false }\n", "",
      "test", F_FOLLOWS, "has no dots"),
     ("frame: the glare is made of all light and not of what shines", "finish.blood",
      "c * (x4 / (1.0 + x4))", "c * (x4 / (0.000001 + x4))",
@@ -585,7 +663,7 @@ PLANTS = [
      "let q = uv - vec2<f32>(0.5);", "let q = uv;",
      "test", F_GRADE, "by hand"),
     ("frame: the grain is the same in every frame", "finish.blood",
-     "vec3<u32>(vec2<u32>(px), g.counts.z)", "vec3<u32>(vec2<u32>(px), 7u)",
+     "vec3<u32>(vec2<u32>(px), u32(g.star_more.z + 0.002))", "vec3<u32>(vec2<u32>(px), 7u)",
      "test", F_GRAIN, "off the next frame"),
     ("frame: the glare's passes run with no glare asked for", "finish.blood",
      "f.parts.bloom && f.bloom.strength > 0.0", "f.parts.bloom || f.bloom.strength > 0.0",
@@ -690,6 +768,9 @@ PLANTS = [
     ("look: a surface with no picture of its glow glows as the first picture", "own_shaders.blood",
      "s.shine, m.own_glow.w > 1.5)", "s.shine, m.own_glow.w > 0.5)",
      "test", L_GLOWS, "with a picture: false"),
+    ("look: a window asks for the picture's last look and not for its own", "own_shaders.blood",
+     "if if n.window { x.last_window[c] is .Some(_) || w.window_format is .None } else { x.last[c] is .Some(_) } { continue }", "if x.last[c] is .Some(_) { continue }",
+     "test", "nothing is compiled again while the same is shown: every kind of shader of a game's own, every curve and light, in a window, for a film and as a picture", "three frames more, and"),
     ("look: a fault is said with the line of the whole text", "own_shaders.blood",
      '"line ${line - first}"', '"line $line"',
      "test", L_OWN, "does not say `line 3`"),
@@ -703,7 +784,7 @@ PLANTS = [
      "-> bool { f.domed() ||", "-> bool { true || f.domed() ||",
      "test", L_PLAIN, "!f.is_wide()"),
     ("look: the plain form asks for the sky", "frame_shaders.blood",
-     "if (!WIDE || !on(PART_SKY)) { return even; }", "if (!on(PART_SKY)) { return even; }",
+     "if (WIDE && !on(PART_SKY)) { return even * under_open(p); }", "if (!on(PART_SKY)) { return even * under_open(p); }",
      "test", L_PLAIN, "in the plain form too"),
     ("look: a far light's box follows the camera by less than a dot", "star.blood",
      "std.f32.floor(c.dot(side) / dot) * dot", "c.dot(side)",
@@ -803,8 +884,38 @@ PLANTS = [
     ("quality: a mirror takes all its looks", "mirror.blood",
      "select(MIRROR_LOOKS, MIRROR_LOOKS / 2u, on(PART_FEWER_RAYS))", "MIRROR_LOOKS",
      "test", F_FEWER, "the mirror: 0 dots changed"),
+    ("cards: a band of a card is worked out and never the next", "cards.blood",
+     "{ g.cards.next[i] + many.to_u32() }", "{ g.cards.next[i] }",
+     "test", "a card is worked out once, or a band of it in each picture and all of it after a cut", "the number of the cards goes"),
+    ("turning: it is spread twice as far as it turns", "turning.blood",
+     "f32(looks) - 0.5) * arc)", "f32(looks) - 0.5) * 2.0 * arc)",
+     "test", "a spoke that turns is spread along its arc and no further, its rim stays where it is, and what stands behind it stays as it was", "where it does not come"),
+    ("turning: a part of a model turns about the model's middle", "turning.blood",
+     "let inside = span.centre.length() <= 1.1 * span.radius", "let inside = span.centre.length() <= 100.0 * span.radius",
+     "test", "a wheel that is a part of a car turns about its own hub and not about the car's middle, also while the car goes, and a blade about its root", "beside its hub"),
+    ("turning: whatever is near its middle is taken for a part of it", "turning.blood",
+     "return dot(off, off) < 1.0 + 0.01 * dot(long, long);", "return true;",
+     "test", "a spoke that turns is spread along its arc and no further, its rim stays where it is, and what stands behind it stays as it was", "the ball that stands behind"),
+    ("glass: what it mirrors comes back as dull light", "frame_shaders.blood",
+     "(l.thrown * (1.0 - m.wet.z) + l.mirrored", "(l.thrown * (1.0 - through) + l.mirrored",
+     "test", "clear glass has no dull light of its own, also for one who looks along it, and half clear glass has half of it", "seen along its face"),
+    ("skins: half a clear skin shines as a whole one", "frame_shaders.blood",
+     "+ sheen * over_now.x;", "+ sheen;",
+     "test", "a clear skin gives what is dull a sheen of its own under a lamp, of the lamp's colour, and the colour under it stays", "half a skin adds"),
+    ("skins: the skin mirrors what is shut out", "frame_shaders.blood",
+     "(open_now * (1.0 - over_now.z) * f)", "(open_now * f)",
+     "test", "what is shut out from a surface is not mirrored in it, nor in the skin over it, and a lamp still is", "metal in even light is"),
+    ("soft noise: from one cell to the next it jumps", "own_shaders.blood",
+     "(i + f * f * (3.0 - 2.0 * f) + 0.5) / 64.0", "(i + f * f * (3.0 - 2.0 * f) * 0.5 + 0.5) / 64.0",
+     "test", "the soft noise of a surface is one that runs on without a step, over the rims of its cells and where its box begins again, and is not flat", "a hundredth of a cell on from"),
+    ("paint: when the list of things grows, what paints goes on looking at the old one", "goods.blood",
+     "let t = x; s.regroup(mut t, g.stock()?); g.sheets = .Some(move t)", "g.sheets = .Some(move x)",
+     "test", "what paints knows whose a dot is, in the thing's own metres, also when the list of things has grown since", ""),
+    ("wind: what sways stands still", "wind.blood",
+     "let push = k * h * much", "let push = 0.0 * k * h * much",
+     "test", "wind moves the top of what sways and not its foot, and nothing that does not", "the wind moves"),
     ("quality: the cost of the fog is taken with the fog on", "quality.blood",
-     "5 => out.parts.fog = false,", "5 => {}",
+     "5 => p.fog = false,", "5 => {}",
      "test", F_COSTED, "fog costs what another part does"),
     ("quality: a layer that times nothing tells costs", "quality.blood",
      "if ms < 0.0 { fail", "if ms < -99.0 { fail",
@@ -864,7 +975,7 @@ PLANTS = [
      "s.coarser.push(Coarser { solid: s.from_soup(l.soup), errors: [l.errors[0], l.errors[1], l.errors[2]],", "s.coarser.push(Coarser { solid: s.from_soup(l.soup), errors: [0.0, 0.0, 0.0],",
      "test", C_HONEST, "c.errors[0]"),
     ("coarser: a thing that must never be coarser is", "seen.blood",
-     "span.coarser > 0 && t.coarse > 0.0 && r > 0.0 { t.coarse * span.radius / r }", "span.coarser > 0 && r > 0.0 { std.f32.max(t.coarse, 1.0) * span.radius / r }",
+     "span.coarser > 0 && t.coarse > 0.0 && r > 0.0 { t.coarse * own / r }", "span.coarser > 0 && r > 0.0 { std.f32.max(t.coarse, 1.0) * own / r }",
      "test", C_WHICH, "with none"),
     ("coarser: polished metal is as coarse as plaster", "coarser.blood",
      "l.errors[kind.to_u64()]", "l.errors[0]",
@@ -879,7 +990,7 @@ PLANTS = [
      "l.shape * 2.0) }) > may { return fine }", "l.shape * 2.0) }) > may * 12.0 { return fine }",
      "test", C_WALK, "of 100,000 dots"),
     ("stand: what stands and is hidden from a view is in it", "seen.blood",
-     "if to == LEFT_OUT || r.hidden_in & asked.bit != 0 { continue }", "if to == LEFT_OUT { continue }",
+     "if to == LEFT_OUT || r.hidden_in & asked.bit != 0 || (asked.casting && r.casts == 0) { continue }", "if to == LEFT_OUT || (asked.casting && r.casts == 0) { continue }",
      "test", T_VIEWS, "are others when it stands"),
     ("stand: a view beside the first has what moves in the place of what stands", "frame_pack.blood",
      "    k.first_mover = of.first_mover\n", "",
@@ -890,6 +1001,30 @@ PLANTS = [
     ("coarser: every view goes by the dots of the whole picture", "views.blood",
      "output: out, fog: [cells_of", "output: Size { height: all.output.height, ..out }, fog: [cells_of",
      "test", C_VIEWS, "triangles: "),
+    ("hung: a thing on joints has no way behind it", "hung.blood",
+     "first.push((now, before, dyes))", "first.push((now, now, dyes))",
+     "test", H_SAME, "motion"),
+    ("hung: a shadow map does not see that somebody stands otherwise", "seen.blood",
+     "let x = k.stamps[t.pose.to_u64() - 1]", "let x = 7u64",
+     "test", H_SAME, "light"),
+    ("hung: a view beside the first knows no pose", "frame_pack.blood",
+     "    std.mem.swap(mut k.sorting, mut of.sorting)\n    std.mem.swap(mut k.stamps, mut of.stamps)\n    k.spans.clear()", "    std.mem.swap(mut k.sorting, mut of.sorting)\n    k.stamps = Vec.filled(of.stamps.len(), 7u64)\n    k.spans.clear()",
+     "test", H_VIEWS, "from those of one"),
+    ("coarser: who is far off throws the shadow of the finest mesh", "seen.blood",
+     "std.f32.max(may, t.cast * MAP_PARTS)", "may",
+     "test", C_CASTS, "cast[1] < cast[0]"),
+    ("coarser: a map stays coarse when one comes up to somebody", "seen.blood",
+     "shows = mixed(shows, m.cast.to_bits() >> 22); ", "",
+     "test", C_CASTS, "cast[1] < cast[0]"),
+    ("hung: more joints than there was room for are written past the end", "goods.blood",
+     "while sizes.bones.to_u64() < many { sizes.bones *= 2 }", "",
+     "test", H_ROOM, ""),
+    ("coarser: a knee loses its corners", "fewer.blood",
+     "const LEVER: f32 = 0.08", "const LEVER: f32 = 0.00001",
+     "test", C_KNEE, "is off by"),
+    ("hung: everybody has the colours of the first", "hung.blood",
+     "now, before, dyes]", "now, before, first[0].2]",
+     "test", H_DYES, "in the colour of"),
     ("coarser: a frame that wants none still has them", "seen.blood",
      "if f.coarse > 0.0 { dots / f.coarse } else { 0.0 }", "dots / std.f32.max(f.coarse, 1.0)",
      "test", C_WALK, "triangles[3] == triangles[0]"),
@@ -897,7 +1032,7 @@ PLANTS = [
 
 # The tests that draw on the chip: of the small path, of the deferred one, of the window, of the shade, of the glare and grade, of the mirror, of the pools, of quality, of the words, of figures, of brought surfaces, five of a film, fifteen of the looks (sky, sun, lens, streaks, mirrors, skin, shaders), three of things that a game shows, sixteen of several views, ten of what a frame needs, four more of lamps to all sides, and two of dots that follow the time. One door leads all of them to it
 # (`Door.open`). With no adapter every one of them must fail; none may be skipped.
-ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 5 + 15 + 3 + 10 + 2 + 16 + 4 + 3 + 1 + 2
+ON_CHIP = 11 + 19 + 1 + 6 + 7 + 3 + 6 + 2 + 5 + 5 + 4 + 5 + 15 + 3 + 10 + 2 + 16 + 4 + 3 + 1 + 2 + 2 + 1
 
 
 def run(args):

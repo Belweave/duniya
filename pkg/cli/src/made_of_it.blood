@@ -22,12 +22,18 @@ pub struct Film {
     ticks: Stretch = 180,
     /// Of a picture that is made of several (`kit.panes`) this one alone, by its name.
     pane: Option<str> = .None,
+    /// Every tick is a picture, sixty a second, as large as the window: for what lies in the single dots, strokes and grass and what shimmers. At most 150 ticks at once.
+    whole: bool = false,
+    /// Say too what each part of these pictures costs: the time without it taken from the time with it, by turns, about half a minute. On a machine with nothing else to do.
+    costs: bool = false,
+    /// How the pictures are made, laid over each of them, written as for a look. What a frame costs is then said with that in it.
+    xray: Option<daemon.XrayText> = .None,
 }
 
 /// The film.
 @derive(std.Json, std.JsonSchema, Eq)
 pub struct Filmed {
-    /// The whole path of the film, thirty pictures a second, 960 by 600, or as wide and high as the one pane is.
+    /// The whole path of the film, thirty pictures a second, 960 by 600 (`whole`: sixty, as large as the window), or as wide and high as the one pane is.
     pub path: str,
     /// Twelve of its pictures on one sheet, in order from the upper left. Over MCP it is sent with the answer.
     pub sheet: str,
@@ -40,11 +46,23 @@ pub struct Filmed {
     /// for one in a hundred. A frame at 60 a second has 13.5. -1 when this chip keeps no time.
     pub frame_ms: f32,
     pub frame_ms_worst: f32,
+    /// How much of `frame_ms` the chip only waited for the processor, in the middle: a film is timed picture by picture, and one that is played has next to none of it. A busy machine makes it long. -1 when it is not known: with several views in a picture.
+    pub waits_ms: f32,
     /// The same in words, and what to do when it is too much.
     pub cost: str,
+    /// With `costs`: how many dots were reckoned, how many triangles were drawn for the eye and for shadows; what each pass took by its own marks, which run over each other; and by how much the whole is quicker without each part.
+    pub dots: u64,
+    pub triangles: u64,
+    pub cast_triangles: u64,
+    pub passes: Vec<PartMs>,
+    pub parts: Vec<PartMs>,
     /// Whose light all of its pictures have, also those of ticks from before a swap, and whether the game's sources have been changed since.
     pub light: Option<daemon.DrawnWith>,
 }
+
+/// Milliseconds of the chip, by a name.
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct PartMs { pub part: str, pub ms: f32 }
 
 /// The chip's time for one frame at sixty a second, less what a window's own drawing and the system take (chapter 13).
 pub const FRAME_MS: f32 = 13.5
@@ -65,11 +83,16 @@ pub fn cost_of(move took: Vec<f32>) -> (f32, f32, str) {
 pub fn film(a: Film) -> cmd.Did<duniya.Filmed> needs { duniya.Shop, daemon.Worlds, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
     let n: u64 = a.ticks
     if !a.file.ends_with(".mp4") { fail cannot("file_failed", "a film is an .mp4, and `${a.file}` is none", "`film out/film.mp4`") }
-    let reel = daemon.Worlds.reel(n, a.pane ?? "", daemon.Eyes.on_chip())?
+    if a.whole && n > 150 { fail cannot("too_long", "$n ticks of whole pictures do not fit in memory", "`film --whole --ticks 150`, more than once") }
+    let reel = daemon.Worlds.reel(n, a.pane ?? "", daemon.Eyes.on_chip(), a.whole)?
+    let filmed = reel
+    if a.xray is .Some(x) { for f in mut filmed.frames { f.xray = .Some(x.of) } }
+    let reel = filmed
+    reel.costs = a.costs
     let shot = daemon.Eyes.shoot(reel)?
     let folder = ".duniya/film"
     daemon.Files.clear(folder)?
-    let size = gfx.Size { width: reel.size.width / 2, height: reel.size.height / 2 }
+    let size = reel.shown()
     let last = ""
     for i in 0..shot.pictures.len() {
         let number = "0000$i"
@@ -80,18 +103,27 @@ pub fn film(a: Film) -> cmd.Did<duniya.Filmed> needs { duniya.Shop, daemon.World
     // Room is made for the file by writing nothing into it, and that it lies in the project is held there.
     let path = daemon.Files.write(a.file, [], false)?
     let from = "${last[0..last.len() - 9]}%05d.png"
-    let (code, said) = Shop.runs(["ffmpeg", "-loglevel", "error", "-y", "-framerate", "30", "-i", from.clone(), "-frames:v", "${shot.pictures.len()}", "-an", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path.clone()], "")?
+    let (code, said) = Shop.runs(["ffmpeg", "-loglevel", "error", "-y", "-framerate", if a.whole { "60" } else { "30" }, "-i", from.clone(), "-frames:v", "${shot.pictures.len()}", "-an", "-c:v", "libx264", "-crf", if a.whole { "14" } else { "18" }, "-pix_fmt", "yuv420p", "-movflags", "+faststart", path.clone()], "")?
     if code != 0 { fail cannot("no_program", "ffmpeg ended with $code: ${live.one_line(said)}. The pictures are at $from", "make the film from them by hand") }
     // Hundreds of pictures of a megabyte each, and all of them are in the film now.
     daemon.Files.clear(folder)?
     let n = shot.pictures.len()
+    let (passes, parts, seen, cast): (Vec<PartMs>, Vec<PartMs>, u64, u64) = ([], [], 0, 0)
+    if shot.taken is .Some(t) {
+        for p in 0..gfx.PASSES.len() { if t.passes[p] >= 0.0 { passes.push(PartMs { part: gfx.PASSES[p].clone(), ms: t.passes[p] }) } }
+        seen = t.packs.triangles
+        cast = t.packs.cast_triangles
+    }
+    for c in shot.costs { parts.push(PartMs { part: c.part.clone(), ms: c.ms }) }
+    let dots = shot.dots
+    let waits_ms = cost_of(shot.waits_ms.clone()).0
     let (frame_ms, frame_ms_worst, cost) = cost_of(move shot.chip_ms)
     cmd.Done.new(cmd.Unchecked.of("nobody has watched it, and it has no sound: listen says what these ticks sound like"))
         .with_proof("picture", sheet, sheet_hash)
-        .answer(duniya.Filmed { path, sheet, from_tick: reel.from_tick, to_tick: reel.to_tick, pictures: n, frame_ms, frame_ms_worst, cost, light: reel.light.clone() })
+        .answer(duniya.Filmed { path, sheet, from_tick: reel.from_tick, to_tick: reel.to_tick, pictures: n, frame_ms, frame_ms_worst, waits_ms, cost, light: reel.light.clone(), dots, triangles: seen, cast_triangles: cast, passes: move passes, parts: move parts })
 }
 
-/// Say what the last ticks of a game's own place sound like, with no loudspeaker: loudness, clicks, silences, every sound that began, and a picture of it.
+/// Say what the last ticks of a game's own place sound like, with no loudspeaker: loudness, clicks, silences, what each voice did and what drowned it, and a picture of it.
 @derive(cmd.Command)
 @cmd.Command(area: .Look,
     when: "you gave something a sound, or want to know what a player hears; nobody at the machine hears it",
@@ -103,6 +135,8 @@ pub struct Listen {
     /// How many of the last ticks.
     @cmd.Command(unit: "ticks, 60 to a second")
     ticks: Stretch = 240,
+    /// Also a file of each group of the game's mix (`kit.mix`) alone, and one of all that is in none.
+    groups: bool = false,
 }
 
 /// What was heard.
@@ -113,15 +147,23 @@ pub struct Heard {
     pub to_tick: u64,
     /// The sound as a WAV file.
     pub wav: str,
-    /// Its wave, and below it which pitches when. Over MCP it is sent with the answer.
+    /// Its wave and below it a lane for each voice of the game's: brighter is louder, the line is how high it is, and the beats stand across all of them if the game says its time. For a game
+    /// that says no voices, which pitches when. Over MCP it is sent with the answer.
     pub picture: str,
     /// How loud the whole is, and its loudest 400 ms, by ITU-R BS.1770, in LUFS. A game at night is about -40 to -25 as a whole.
     pub lufs: f32,
     pub loudest_lufs: f32,
     /// The highest peak, in decibels under full scale. Over -1 it may crackle.
     pub true_peak_db: f32,
-    /// What is wrong with it, in words: clicks, clipped tops, a sound that began and could not be heard. Empty is a pass.
+    /// What is wrong with it, in words: clicks, clipped tops, a sound that began and could not be heard, one that was drowned, came late or had no room. Empty is a pass.
     pub findings: Vec<str>,
+    /// Each voice, the loudest first: when it was there, how loud where it was loudest, how high as it began and as it ended, how near, and what drowned it. 24 at most; `all` is a file with every one, and in numbers.
+    pub voices: Vec<str>,
+    /// Each group of the game's mix: how loud as a whole and at its loudest, and how far it was pushed down.
+    pub groups: Vec<str>,
+    pub all: str,
+    /// With `--groups`: the file of each, with the group's name at its end.
+    pub alone: Vec<str>,
     /// Every sound that began, as `tick N at S s: NAME, L dB at the ears`: 24 at most.
     pub sounds: Vec<str>,
     /// How many more there were.
@@ -130,22 +172,45 @@ pub struct Heard {
 
 priv fn tenth(x: f32) -> str { let n = (x.abs() * 10.0 + 0.5).to_u64(); "${if x < 0.0 && n > 0 { "-" } else { "" }}${n / 10}.${n % 10}" }
 
+/// A number with as many places as it needs: 12 turns a second are not 12.04.
+priv fn high_text(x: f32) -> str { if x >= 100.0 { "${x.round().to_i64()}" } else if x >= 10.0 { tenth(x) } else { let n = (x * 100.0 + 0.5).to_u64(); "${n / 100}.${n / 10 % 10}${n % 10}" } }
+priv fn voice_line(v: stage.HeardVoice) -> str {
+    let out = "${v.what}${if v.id.is_empty() { "" } else { " ${v.id}" }}${if v.group.is_empty() { "" } else { " (${v.group})" }}, ${tenth(v.from)} to ${tenth(v.to)} s: ${tenth(v.level_db)} dB"
+    let (a, b, least, most) = (v.pitch[0], v.pitch[1], v.pitch[2], v.pitch[3])
+    let unit = if v.in_hz() { "Hz" } else { "times as high" }
+    // A recording as it was made says nothing by being so.
+    if v.in_hz() || (least - 1.0).abs() > 0.005 || (most - 1.0).abs() > 0.005 {
+        out.push(if most - least < 0.005 * most { ", ${high_text(a)} $unit" } else { ", ${high_text(a)} to ${high_text(b)} $unit${if least < std.f32.min(a, b) * 0.99 || most > std.f32.max(a, b) * 1.01 { ", from ${high_text(least)} to ${high_text(most)} on the way" } else { "" }}" })
+    }
+    if !v.metres.is_empty() { out.push(", ${if v.metres[1] - v.metres[0] < 0.1 { "${tenth(v.metres[0])} m away" } else { "${tenth(v.metres[0])} to ${tenth(v.metres[1])} m away" }}") }
+    if v.drowned > 0.02 { out.push(", drowned for ${(v.drowned * 100.0).round().to_i64()} % by ${v.drowned_by}") }
+    if v.gave_way > 0 { out.push(", without room for ${v.gave_way} ticks") }
+    if v.off_beat is .Some(x) { if x.abs() > 1.0 { out.push(", ${tenth(x.abs())} ms ${if x < 0.0 { "before" } else { "after" }} a quarter of a beat") } }
+    out
+}
+
 @derive(cmd.Run, cmd.List)
 pub fn listen(a: Listen) -> cmd.Did<duniya.Heard> needs { daemon.Worlds, daemon.Files } fails { cmd.Refusal } {
     let n: u64 = a.ticks
-    let got = daemon.Worlds.hear(n)?
+    let got = daemon.Worlds.hear(n, a.groups)?
     let stem = "${daemon.LOOKS_FOLDER}/listen-t${got.to_tick}"
     let wav = daemon.Files.write("$stem.wav", got.wav, false)?
     let picture = daemon.Files.write("$stem.png", got.picture, false)?
     let sounds: Vec<str> = []
     for s in got.heard.sounds { if sounds.len() < 24 { sounds.push("tick ${s.tick} at ${tenth(s.seconds)} s: ${s.what}, ${tenth(s.level_db)} dB at the ears") } }
+    let all = daemon.Files.write("$stem.json", std.bytes.of_str(std.json.encode(got.heard)), false)?
+    let alone: Vec<str> = []
+    for i in 0..got.alone.len() { alone.push(daemon.Files.write("$stem-${i + 1}-${duniya.slug_of(got.alone[i].0)}.wav", got.alone[i].1, false)?) }
+    let voices: Vec<str> = []
+    for v in got.heard.voices { if voices.len() < 24 { voices.push(voice_line(v)) } }
+    let groups = ["${g.name}: ${tenth(g.level_db)} dB, ${tenth(g.loudest_db)} at the loudest${if g.ducked_db > 0.1 { ", pushed down by as much as ${tenth(g.ducked_db)}" } else { "" }}; it leads for ${(g.leads * 100.0).round().to_i64()} % of its time, ${(g.leads_small * 100.0).round().to_i64()} % on a small loudspeaker" for g in got.heard.groups]
     cmd.Done.new(cmd.Unchecked.of("nobody has listened: faults that can be counted were looked for, and whether it sounds right is not known")
             .and("a lamp that hums and a loop of the game's own go on from the start, and are not in the list of what began"))
         .with_proof("picture", picture, daemon.file_hash(got.picture.view_of()))
         .with_proof("sound", wav, daemon.file_hash(got.wav.view_of()))
         .answer(duniya.Heard {
             from_tick: got.from_tick, to_tick: got.to_tick, wav, picture, lufs: got.heard.lufs, loudest_lufs: got.heard.loudest_lufs, true_peak_db: got.heard.true_peak_db
-            findings: got.heard.findings.clone(), left_out: got.heard.sounds.len() - sounds.len(), sounds
+            findings: got.heard.findings.clone(), voices, groups, all, alone, left_out: got.heard.sounds.len() - sounds.len(), sounds
         })
 }
 
@@ -158,12 +223,25 @@ pub fn listen(a: Listen) -> cmd.Did<duniya.Heard> needs { daemon.Worlds, daemon.
     example: "app",
     errors: "no_game: the project has no app.json or no game; no_mac: an app is made on macOS only; not_shipped: the app could not be made, and the refusal says what was said; not_alone: the app was made and did not hold when it was tried; no_engine: this process reaches nothing outside its project, or a part of the engine is missing; no_program: python3 or another program is not there; outside_project: a file is not inside the project; file_failed: a file could not be read or written")
 pub struct App {
+    /// Measure launch through the first submitted picture and input tick, without opening a window.
+    start: bool = false,
     /// Also play this tape of the project in the app, and hold it to the hash that was saved with it: tape-save writes one.
     tape: Option<str> = .None,
 }
 
 @derive(std.Json, std.JsonSchema, Eq)
+pub struct LaunchPart {
+    pub part: str,
+    pub us: u64,
+    pub total_us: u64,
+}
+
+@derive(std.Json, std.JsonSchema, Eq)
 pub struct AppMade {
+    /// First run after signing. Times from starting the process in microseconds. Pipeline work, sounds and mapping overlap other steps.
+    pub initial: Vec<LaunchPart>,
+    /// The same on the second launch.
+    pub start: Vec<LaunchPart>,
     /// The whole path of the app. A double click plays it.
     pub app: str,
     /// Its size in bytes.
@@ -176,8 +254,50 @@ pub struct AppMade {
     pub held: str,
 }
 
+fn launch_parts(said: str, before: u64) -> Vec<LaunchPart> {
+    let parts: Vec<LaunchPart> = []
+    let (offset, pipeline) = (0u64, 0u64)
+    for line in said.lines() {
+        if line.starts_with("main_ns=") {
+            let main = std.num.parse_u64(line.replace("main_ns=", "")) ?? 0
+            if main < before { return [] }
+            offset = (main - before) / 1000
+            parts.push(LaunchPart { part: "before_main", us: offset, total_us: offset })
+        }
+        if line.starts_with("start part=") {
+            let words = [w.clone() for w in line.split(" ")]
+            if words.len() != 4 { return [] }
+            let us = std.num.parse_u64(words[2].replace("us=", "")) ?? return []
+            let total = std.num.parse_u64(words[3].replace("total_us=", "")) ?? return []
+            parts.push(LaunchPart { part: words[1].replace("part=", ""), us, total_us: total + offset })
+        }
+        if line.starts_with("pipeline.") {
+            let words = [w.clone() for w in line.split(" ")]
+            if words.len() < 3 { return [] }
+            let at = std.num.parse_u64(words[1]) ?? return []
+            if words[0] == "pipeline.begin" { pipeline = at }
+            else if at >= pipeline && pipeline >= before {
+                parts.push(LaunchPart { part: line.replace("pipeline.end $at ", "pipeline "), us: (at - pipeline) / 1000, total_us: (at - before) / 1000 })
+            }
+        }
+    }
+    parts
+}
+
+fn launch_once(alone: Vec<str>) -> Vec<LaunchPart> needs { duniya.Shop, std.sys.Clock } fails { cmd.Refusal } {
+    let probe = alone.clone()
+    probe.push("start")
+    let before = std.sys.Clock.now()
+    let (code, report) = Shop.runs(probe, "/")?
+    let parts = launch_parts(report, before)
+    if code != 0 || parts.is_empty() || !report.contains("tick=1 ") || !report.contains(" check=ok") {
+        fail cannot("not_alone", "the launch did not reach a checked picture and input tick: ${live.one_line(report)}", "try the executable with start and inspect its last step")
+    }
+    parts
+}
+
 @derive(cmd.Run, cmd.List)
-pub fn make_app(a: App) -> cmd.Did<duniya.AppMade> needs { duniya.Shop, daemon.Files } fails { cmd.Refusal } {
+pub fn make_app(a: App) -> cmd.Did<duniya.AppMade> needs { duniya.Shop, daemon.Files, std.sys.Clock } fails { cmd.Refusal } {
     if !(std.os.target() is std.os.Os.MacOs) { fail cannot("no_mac", "an .app is made on macOS only, and this is another system", "run it on a Mac with Apple silicon; load, step, look and tapes work here") }
     let (root, engine) = (Shop.project()?, Shop.engine()?)
     let (manifest, there) = Shop.at(std.path.join(root, "app.json"))?
@@ -198,6 +318,8 @@ pub fn make_app(a: App) -> cmd.Did<duniya.AppMade> needs { duniya.Shop, daemon.F
     let home = std.path.join(root, ".duniya/app-home")
     let alone: Vec<str> = ["/usr/bin/env", "-i", "HOME=$home", "PATH=/usr/bin:/bin", program]
     let _ = Shop.runs(["mkdir", "-p", home.clone()], "")?
+    let initial = if a.start { launch_once(alone)? } else { [] }
+    let start = if a.start { launch_once(alone)? } else { [] }
     let first = alone.clone()
     first.push("first")
     let (drew, what) = Shop.runs(first, "/")?
@@ -218,7 +340,7 @@ pub fn make_app(a: App) -> cmd.Did<duniya.AppMade> needs { duniya.Shop, daemon.F
             .and("it is sealed for this Mac and not signed for others: a copy that comes to another Mac by the web is refused there until its owner allows it (pkg/ship/README.md)"))
         .with_change("app/bytes", 0, bytes)
         .with_proof("picture-app", full, daemon.file_hash(picture.bytes.view_of()))
-        .answer(duniya.AppMade { app, bytes, picture: full, tape, held })
+        .answer(duniya.AppMade { app, bytes, picture: full, tape, held, initial, start })
 }
 
 /// Make the project's game into a folder that any web server can show: the same game in a browser, with nothing to install.
@@ -254,7 +376,7 @@ pub struct PageMade {
     pub held: str,
 }
 
-const BROWSERS: str = "tried by the engine's makers: a Chromium of version 159 on a Mac. By their own makers' word also Chrome and Edge from 137, Safari from 27, Firefox from 153, on a computer; and Chrome on an Android phone, which was only made up here. Another one is told in a sentence what it lacks"
+const BROWSERS: str = "tried by the engine's makers: Chromium 159 on a Mac and 151 and 159 on Linux. By their own makers' word also Chrome and Edge from 137, Safari from 27, Firefox from 153, on a computer; and Chrome on an Android phone, which was only made up here. Another one is told in a sentence what it lacks"
 const PAGE_PORT: u32 = 8460
 
 @derive(cmd.Run, cmd.List)
@@ -272,9 +394,12 @@ pub fn make_page(a: WebPage) -> cmd.Did<duniya.PageMade> needs { duniya.Shop, da
         }
         if line.starts_with("  held: ") { held = line.trim().clone() }
     }
-    if code != 0 || page.is_empty() { fail cannot("not_shipped", "the page was not made: ${live.one_line(said)}", "mend what it names, then `page` again") }
+    if code != 0 || page.is_empty() {
+        let repair = if page_linker(engine).is_empty() { LINKER_REPAIR } else { "mend what it names, then `page` again" }
+        fail cannot("not_shipped", "the page was not made: ${live.one_line(said)}", repair)
+    }
     let (tried, picture) = ("", "")
-    let left = cmd.Unchecked.of("nobody has listened to it, on a phone nobody has touched it, and it keeps nothing: a visit begins anew")
+    let left = cmd.Unchecked.of("nobody has listened to it, on a phone nobody has touched it, and no saved settings were checked")
     if !a.untried {
         let to = daemon.Files.write("${daemon.LOOKS_FOLDER}/page-first.png", [], false)?
         let (ended, told) = Shop.runs(["python3", std.path.join(engine, "pkg/page/tools/trying.py"), page.clone(), "--picture", to.clone()], root)?

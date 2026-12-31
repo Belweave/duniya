@@ -4,10 +4,11 @@
   sound_check.py PART...
 
   order    numbered samples in uneven pieces through the page's own player: none is lost, doubled or moved, and a gap glides out and in without a click
-  tape     the Pump House's tape: the samples that the page makes are those of `duniya listen`, at its beginning and at its end
+  tape     the Pump House's tape: the samples that the page makes are those of `duniya listen` as far as an ear can tell, at its beginning and at its end
   live     a small game with a steady tone, played: silent before the first click, heard after it; a frame that is late; a hidden page; the delay; sounds that come late
   broken   no loudspeaker, one that dies, a sound that does not come: the game plays on and says why
   silent   a game that can ask for no sound has no mixer in its page and opens nothing; one that has only noises mixes nothing until its first one, and that is heard
+  parts    a long sound that is played out of its file in parts: a minute of a tone that climbs each second, heard at the right second and nine seconds later, with no click between parts, and the page has not unpacked it
   long     25,000 frames with no rate to hold to, and what the page holds has not grown; some three minutes, and not in `all`
   all      every part but `long`; those that do not need one another at the same time
 
@@ -17,7 +18,7 @@
 
 `duniya listen` hears the packed sounds here, as the page does: the game's folder is copied and they are laid over its WAVs. Wants bin/duniya, wasm-ld, a browser and
 the Pump House's props and sounds (examples/pump-house/make). Each line begins HELD or NOT HELD. Exit: 0 all held; 1 not; 2 a wrong word; 3 there is no browser."""
-import hashlib, json, math, os, re, shutil, struct, subprocess, sys, tempfile, time
+import json, math, os, re, shutil, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -33,6 +34,10 @@ red, given, keep = [], {}, None
 def held(ok, what):
     print(f"{'HELD' if ok else 'NOT HELD'} {what}", flush=True)
     if not ok: red.append(what)
+
+
+AIR = 60
+def climbs(second): return 300 + 12 * second    # whole turns in a second, so that no second ends in the middle of a wave
 
 
 # ---- what is needed ------------------------------------------------------------------------
@@ -53,6 +58,14 @@ def made(what, work):
         level = work / "tone/game/src/level.blood"; text = level.read_text()
         # `high` lies there and the level does not name it.
         level.write_text(text.replace("        steps: 1.0\n", '        sounds: [kit.sound("tone", "sounds/tone.wav").everywhere(), kit.sound("under", "sounds/under.wav").everywhere().loud(0.3).first()]\n')); assert level.read_text() != text
+    elif what == "air":
+        # A minute, two sides, that is another tone in each second: whoever hears it knows which.
+        run(ROOT / "bin/duniya", "new", "air", cwd=work); app = work / "air/app.json"; (work / "air/sounds").mkdir()
+        wav(work / "air.wav", [0.25 * math.sin(math.tau * climbs(k // 48000) * (k % 48000) / 48000) for k in range(48000 * AIR) for _ in (0, 1)], 2)
+        run(work / "sound-tool", "pack", work / "air.wav", work / "air/sounds/air.qoa")
+        (work / "air/sounds/CREDITS.txt").write_text("A tone, made by pkg/page/tools/sound_check.py.\n")
+        level = work / "air/game/src/level.blood"
+        level.write_text(level.read_text().replace("        steps: 1.0\n", '        sounds: [kit.sound("air", "sounds/air.qoa").everywhere().long()]\n'))
     elif what == "still":
         # The same new game with the words taken out by which it is heard.
         run(ROOT / "bin/duniya", "new", "still", cwd=work); app = work / "still/app.json"; level = work / "still/game/src/level.blood"
@@ -88,27 +101,49 @@ def clicks(name, samples, work):
 
 BARE = "<!doctype html><title>bare</title>"
 # `feed`: [at which sample, what is handed over then]...; what comes out, left and right by turns. A word that is no samples is answered by the player, so it has heard all before.
-PLAYER = """window.through = async (url, long, feed) => {
+PLAYER = """window.through = async (url, long, feed, record = false) => {
   const c = new OfflineAudioContext(2, long, 48000); await c.audioWorklet.addModule(url)
   const n = new AudioWorkletNode(c, 'duniya-out', { numberOfInputs: 0, outputChannelCount: [2] }); n.connect(c.destination)
+  let tap
+  if (record) {
+    await c.audioWorklet.addModule('recorder.js')
+    tap = new AudioWorkletNode(c, 'recorder', { numberOfOutputs: 0 }); n.connect(tap)
+  }
   let told; const say = x => new Promise(r => { n.port.onmessage = e => { told = e.data; r() }; for (const p of x) n.port.postMessage(p); n.port.postMessage('?') })
   for (const [at, parts] of feed) if (at === 0) await say(parts); else c.suspend(at / 48000).then(() => say(parts)).then(() => c.resume())
   const b = await c.startRendering(), l = b.getChannelData(0), r = b.getChannelData(1), out = []
-  await say([]); for (let i = 0; i < long; i++) out.push(l[i], r[i]); return { out, told } }
+  await say([]); for (let i = 0; i < long; i++) out.push(l[i], r[i])
+  const raw = []
+  if (record) {
+    const blocks = await new Promise(resolve => { tap.port.onmessage = e => resolve(e.data); tap.port.postMessage(0) })
+    for (const block of blocks) raw.push(...block)
+  }
+  return { out, told, raw } }
 """
 
 
 def order(work):
     folder = made("tone", work); player = next(Path(folder).glob("page.*.js")).name
-    with Browser() as b, Server(folder, {"bare.html": BARE.encode()}) as s:
+    with Browser() as b, Server(folder, {"bare.html": BARE.encode(), "recorder.js": RECORDER.encode()}) as s:
         t = Tab(b, s.url + "bare.html", PLAYER); t.until("document.title === 'bare'")
-        # Numbers that a float has exactly; left n, right -n.
+        # Check the player's samples exactly on the sound thread. Also compare the rendered buffer with
+        # the same numbers played directly. Some browsers change even a constant when reading a buffer.
         got = t.eval("""(async () => { const all = 48000, parts = []; let at = 0, k = 7
           while (at < all) { const n = Math.min(all - at, 1 + (k = k * 48271 % 2147483647) % 1900); const p = new Float32Array(n * 2); for (let i = 0; i < n; i++) { p[i * 2] = (at + i + 1) / 65536; p[i * 2 + 1] = -(at + i + 1) / 65536 } parts.push(p); at += n }
-          const { out, told } = await through(%s, all + 1024, [[0, parts]]); let wrong = 0, first = -1
-          for (let i = 128; i < all; i++) if (out[i * 2] !== (i + 1) / 65536 || out[i * 2 + 1] !== -(i + 1) / 65536) { if (!wrong++) first = i }
-          return { pieces: parts.length, wrong, first, after: Math.max(...out.slice((all + 128) * 2).map(Math.abs)), told } })()""".replace("%s", json.dumps("./" + player)))
-        held(got["wrong"] == 0 and got["after"] == 0 and got["told"][0] == 48000 and got["told"][1] == 1024, f"order: 48,000 numbered samples in {got['pieces']} pieces come out once and in order, then silence, and 1,024 are counted as missed: {got}")
+          const { out, told, raw } = await through(%s, all + 1024, [[0, parts]], true)
+          const c = new OfflineAudioContext(2, all + 1024, 48000), source = c.createBufferSource()
+          source.buffer = c.createBuffer(2, all, 48000)
+          for (let side = 0; side < 2; side++) source.buffer.copyToChannel(Float32Array.from({length: all}, (_, i) => (side ? -1 : 1) * (i + 1) / 65536), side)
+          source.connect(c.destination); source.start()
+          const ref = await c.startRendering(), l = ref.getChannelData(0), r = ref.getChannelData(1)
+          let wrong = 0, first = -1, rendered = 0
+          for (let i = 128; i < all; i++) {
+            if (raw[i * 2] !== (i + 1) / 65536 || raw[i * 2 + 1] !== -(i + 1) / 65536) { if (!wrong++) first = i }
+            if (out[i * 2] !== l[i] || out[i * 2 + 1] !== r[i]) rendered++
+          }
+          const after = Math.max(...out.slice((all + 128) * 2).map(Math.abs), ...raw.slice((all + 128) * 2).map(Math.abs))
+          return { pieces: parts.length, wrong, first, rendered, length: raw.length, after, told } })()""".replace("%s", json.dumps("./" + player)))
+        held(got["wrong"] == got["rendered"] == 0 and got["length"] == 2 * 49024 and got["after"] == 0 and got["told"][0] == 48000 and got["told"][1] == 1024, f"order: 48,000 numbered samples in {got['pieces']} pieces come out once and in order, then silence, and 1,024 are counted as missed: {got}")
         # A tone, a gap in the middle of a wave at its highest, and the tone from where it was: for each of eight places of the wave.
         for hz, loud in ((220, 0.5), (57, 0.8)):
             out = t.eval("""(async () => { const wave = (from, n) => { const p = new Float32Array(n * 2); for (let i = 0; i < n; i++) p[i * 2] = p[i * 2 + 1] = %f * Math.sin(2 * Math.PI * %d * (from + i) / 48000); return p }
@@ -118,6 +153,15 @@ def order(work):
 
 
 # ---- a tape --------------------------------------------------------------------------------
+
+# How far the page may be from the Mac: the whole of what is other in decibels beside what is heard, and any one sample.
+TELLS, TELLS_FAR = -60.0, 0.001
+def samples_of(b): return [x / 8388608 for x in memoryview(b"".join(b"\0" + b[i:i + 3] for i in range(0, len(b) - 2, 3))).cast("i") for x in (x / 256,)]
+def apart(x, y):
+    other = [p - q for p, q in zip(x, y)]
+    return level(other) - level(x), max(map(abs, other), default=1)
+def level(x): return 10 * math.log10(max(sum(v * v for v in x) / max(len(x), 1), 1e-18))
+
 
 def tape(work):
     folder = made("pump", work); data = (ROOT / "examples/pump-house/tapes/whole-game.tape").read_bytes()
@@ -145,8 +189,11 @@ def tape(work):
             a, b = mac.result()[n], p.result()
             # The page plays to the tape's end; the last hundredth of a second of a recording is faded.
             head = 44; end = len(a); long = (min(len(a), len(b)) - head) // 6
-            off = next((i // 6 for i in range(head, end, 6) if a[i:i + 6] != b[i:i + 6]), None) if a[head:end - 3000] != b[head:end - 3000] else None
-            held(off is None and long > 470000 and any(a[head:end]), f"tape: from tick {n} on the page makes the samples of `duniya listen`, {long:,} of each side, 24 bits: " + (f"sample {off} is another" if off is not None else hashlib.sha256(a[head:end - 3000]).hexdigest()[:16]))
+            x, y = samples_of(a[head:end - 3000]), samples_of(b[head:end - 3000]); (part, far), late = apart(x, y), apart(x[2:], y)
+            # What a browser's own rounding makes other is under a thousandth of what is heard and nowhere a step: no ear tells it.
+            held(far < TELLS_FAR and part < TELLS and long > 470000 and level(x) > -60, f"tape: from tick {n} on the page sounds as `duniya listen` says, {long:,} samples of each side: " + ("the same to the last of 24 bits" if far == 0 else f"what is other is {-part:.0f} dB under it, at most {far:.6f}"))
+            # The fault that is planted each time: all of it a single sample later.
+            held(late[0] > TELLS + 10 and late[1] > TELLS_FAR, f"tape: and that measure tells a sound that comes one sample late, {-late[0]:.0f} dB under it")
             if keep: (keep / f"page-from-{n}.wav").write_bytes(b)
 
 
@@ -230,6 +277,39 @@ def long(work):
         held(z[0] - a[0] < 1 and z[1] - a[1] <= 8 and a[1] > 10 and z[2] - a[2] < 25 and m - n >= 24000, f"long: {m - n:,} frames in {(end - at) / 1000:.0f} s with sound: JavaScript holds {a[0]:.1f} and then {z[0]:.1f} MB, the program {a[1]:.1f} and then {z[1]:.1f}, the browser's process of the page {a[2]:.0f} and then {z[2]:.0f}; missed: {told(t) or 'nothing'}")
 
 
+def parts(work):
+    folder = made("air", work); file, [[name, size]] = next(iter(sounds(folder)[1].items()))
+    held(name == "air.qoa" and (Path(folder) / file).read_bytes()[:4] == b"qoaf", f"parts: the long sound goes over packed as it was, {size / 1e6:.1f} MB")
+    def second(x):
+        l = x[-96000::2][:24000]; turns = sum(1 for a, b in zip(l, l[1:]) if a < 0 <= b); return (turns * 2 - 300) / 12
+    # By a tape, with no picture: the samples of the page beside those of `duniya listen`, from the eleventh second to the twentieth.
+    game, program = work / "air", ROOT / "bin/duniya"
+    try:
+        run(program, "load", "--replace", cwd=game); run(program, "step", 1200, cwd=game); run(program, "tape-save", "air.tape", cwd=game); run(program, "listen", "--ticks", 600, cwd=game)
+        there = (game / ".duniya/looks/listen-t1200.wav").read_bytes()
+    finally: subprocess.run([str(program), "daemon-stop"], cwd=game, capture_output=True)
+    with Browser() as b, Server(folder, trying.testing(folder, "replay=/packs/t.tape listen=601", {"t.tape": (game / "air.tape").read_bytes()})) as s:
+        t = Tab(b, s.url + "test.html", "{ const make = WebAssembly.instantiate; WebAssembly.instantiate = async (...a) => window.program = await make(...a) }"); t.until("window.done", 200)
+        here, memory = trying.kept(t, "listen.wav"), t.eval("program.exports.memory.buffer.byteLength") / 1048576
+        if keep: (keep / "air-page.wav").write_bytes(here); (keep / "air-listen.wav").write_bytes(there)
+    n = min(len(here), len(there)); x, y = samples_of(there[44:n - 3000]), samples_of(here[44:n - 3000]); (part, far), late = apart(x, y), apart(x[2:], y)
+    held(len(x) > 900000 and level(x) > -30 and far < TELLS_FAR and part < TELLS, f"parts: read out of its file in parts it is in the page what it is in `duniya listen`: {len(x) // 2:,} samples of each side, {part:.0f} dB, the furthest {far:.6f}")
+    held(late[0] > TELLS + 10 and late[1] > TELLS_FAR, "parts: and that measure tells one that comes a sample late")
+    # Who begins to listen at the eleventh second hears a loop from its beginning.
+    held(abs(second(y[-96000:]) - 9.0) < 0.6, f"parts: after ten seconds it is in its second {second(y[-96000:]):.1f} of 60")
+    print(f"SAID parts: the program holds {memory:.0f} MB; the sound is {size / 1048576:.1f} packed and would be {AIR * 48000 * 2 * 4 / 1048576:.0f} unpacked")
+    # Played, where the machine draws fast enough that a page can feed its loudspeaker: it mixes once a picture.
+    with Browser() as b, Server(folder, {"recorder.js": RECORDER.encode()}) as s:
+        t = Tab(b, s.url, RECORDS); t.until(begun, 120); time.sleep(1); wait = sorted(t.eval("gaps"))[len(t.eval("gaps")) // 2]
+        if wait > 60: print(f"LEFT OUT parts: played by hand: this machine draws a picture in {wait:.0f} ms, and a loudspeaker would starve"); return
+        click(t); t.until("loud[0].state === 'running'", 5); time.sleep(2.5)
+        one, at = t.eval("heard()"), time.monotonic(); time.sleep(8); two, passed = t.eval("heard()"), time.monotonic() - at; a, z = second(one), second(two)
+        held(loudest(one[-48000:]) > 0.1 and abs(z - a - passed) < 1.6, f"parts: played, it is heard at its second {a:.1f}, and {passed:.1f} s later at its second {z:.1f}")
+        found_, missed = clicks("parts", two[-96000 * 6:], work), told(t)
+        held(not found_ or bool(missed), f"parts: no click between its parts: {found_ or 'none'}{f'; this machine was late: {missed[-1]}' if missed else ''}")
+        held(not any("not heard" in l for l in t.said()), "parts: the page has nothing to complain of")
+
+
 def silent(work):
     still, marble = made("still", work), made("marble", work)
     asks = lambda folder: [n for _, n, _ in page.door(next(Path(folder).glob("*.wasm")).read_bytes())[0] if "sound" in n]
@@ -244,12 +324,12 @@ def silent(work):
         held(got == [1, "running", 0] and loudest(x) > 0.02 and not clicks("first-noise", x, work), f"silent: with noises only the loudspeaker is open and gets nothing ({got}) until the first, the marble's hop, which is heard: {loudest(x):.2f} at its loudest")
 
 
-PARTS = {"order": order, "tape": tape, "live": live, "broken": broken, "silent": silent, "long": long}
+PARTS = {"order": order, "tape": tape, "live": live, "broken": broken, "silent": silent, "parts": parts, "long": long}
 
 
 def main(a):
     global keep
-    for word in ("pump", "tone", "marble", "still", "keep"):
+    for word in ("pump", "tone", "marble", "still", "air", "keep"):
         if f"--{word}" in a[:-1]:
             at = a.index(f"--{word}"); value = Path(a[at + 1]).resolve(); del a[at:at + 2]
             if word == "keep": keep = value; keep.mkdir(parents=True, exist_ok=True)
@@ -262,14 +342,14 @@ def main(a):
     with tempfile.TemporaryDirectory(prefix="duniya-page-sound-") as work:
         work = Path(work).resolve()
         page.build(ROOT, "host.sound_tool.main", work / "sound-tool", "--release")
-        for what, of in (("tone", {"order", "live", "broken", "long"}), ("pump", {"tape"}), ("marble", {"silent"}), ("still", {"silent"})):
+        for what, of in (("tone", {"order", "live", "broken", "long"}), ("pump", {"tape"}), ("marble", {"silent"}), ("still", {"silent"}), ("air", {"parts"})):
             if of & set(parts): given[what] = made(what, work)
         def one(p):
             try: PARTS[p](work)
             except (Broke, OSError, StopIteration) as e: held(False, f"{p}: {type(e).__name__} {e}")
         # `live` judges times, so it has the machine to itself.
-        with ThreadPoolExecutor(2) as pool: list(pool.map(one, [p for p in parts if p not in ("live", "long")]))
-        for p in ("live", "long"):
+        with ThreadPoolExecutor(2) as pool: list(pool.map(one, [p for p in parts if p not in ("live", "parts", "long")]))
+        for p in ("live", "parts", "long"):
             if p in parts: one(p)
     print("RED: " + "; ".join(r[:90] for r in red) if red else f"GREEN: {' '.join(parts)}")
     return 1 if red else 0

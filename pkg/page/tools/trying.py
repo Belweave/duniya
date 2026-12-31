@@ -17,10 +17,29 @@ import page
 from browser import Broke, Browser, Server, Tab, found
 
 PLAY = re.compile(r"^play\(\{ Host, \.\.\.(\{.*\}) \}\)$", re.M)
+# A frame with two views and the sea can take seconds on SwiftShader. A stalled page still has a deadline.
+FIRST_FRAMES = 600 if sys.platform == "linux" else 60
 # Before anything of the page's own: when each frame was given to it, and how long its own work took.
 WATCH = """window.gaps = []; window.busy = []; (() => { const next = requestAnimationFrame.bind(window); let since = 0
 window.requestAnimationFrame = f => { const now = performance.now(); if (since) busy.push(now - since); return next(t => { const now = performance.now(); if (since) gaps.push(now - since); else window.began = now; since = now; f(t) }) } })()
 """
+
+
+def play_for(t, seconds):
+    """The game takes at most a tenth of a second from each frame, even on a slow software adapter."""
+    if sys.platform == "linux":
+        start = t.eval("gaps.length")
+        t.until(f"gaps.slice({start}).reduce((s, ms) => s + Math.min(ms, 100), 0) >= {seconds * 1000}", 900)
+    else: time.sleep(seconds)
+
+
+def press(t, key, after=0.2):
+    """A slow software frame can outlast a whole press. Let the game see each change before the next one."""
+    for down, pause in ((True, 0.12), (False, after)):
+        t.key(key, down)
+        if not pause: continue
+        if sys.platform == "linux": t.until(f"window.done || gaps.length >= {t.eval('gaps.length') + 2}")
+        else: time.sleep(pause)
 
 
 def testing(folder, words, files=None):
@@ -54,22 +73,24 @@ def main(a):
     if len(a) != 1 or not (Path(a[0]) / "index.html").is_file(): print(__doc__); return 2
     if not found(): print("NOT TRIED: there is no browser here that can be used with no window"); return 3
     try:
-        with Browser(["--force-device-scale-factor=1.5"]) as b, Server(a[0], testing(a[0], "replay=/packs/t.tape first" if tape else "first", extra) if picture else None, under="demos/this-one/") as s:
+        scale = ["--force-device-scale-factor=1.5"] if sys.platform == "darwin" else []
+        with Browser(scale) as b, Server(a[0], testing(a[0], "replay=/packs/t.tape first" if tape else "first", extra) if picture else None, under="demos/this-one/") as s:
             t = Tab(b, s.url, WATCH)
-            t.until("window.gaps?.length > 20 && document.querySelector('#says')?.hidden || document.querySelector('#says')?.classList.contains('stays')", 60)
+            t.until("window.gaps?.length > 20 && document.querySelector('#says')?.hidden || document.querySelector('#says')?.classList.contains('stays')", FIRST_FRAMES)
             says = t.eval("document.querySelector('#says').hidden ? '' : document.querySelector('#says').textContent")
             if says: print(f"IT DOES NOT PLAY: {says}"); return 1
             print(f"tried {b.call('Browser.getVersion')['product']} first_picture_ms={t.eval('Math.round(began)')} at={'/' + s.url.split('/', 3)[3]}"); t.close()
             if picture:
-                t = Tab(b, s.url + "test.html"); t.until("window.done", 600 if tape else 120)
+                # Even without a tape, the first picture settles the light over 28 full-size frames on the software adapter.
+                t = Tab(b, s.url + "test.html"); t.until("window.done", 600 if tape or sys.platform == "linux" else 120)
                 png = kept(t, "first.png")
                 if t.eval("done.code") != 0 or not png: print(f"IT DREW NOTHING: {t.eval('done.why')}"); return 1
                 picture.parent.mkdir(parents=True, exist_ok=True); picture.write_bytes(png); print(f"picture {picture}")
                 for line in t.said():
                     if "same_as_saved" in line: print(line)
         for rate, flags in (("at the browser's rate", []), ("with no rate", ["--disable-gpu-vsync", "--disable-frame-rate-limit"])) if times else ():
-            with Browser(["--force-device-scale-factor=1.5", *flags]) as b, Server(a[0], under="demos/this-one/") as s:
-                t = Tab(b, s.url, WATCH); t.until("window.gaps?.length > 60", 60)
+            with Browser([*scale, *flags]) as b, Server(a[0], under="demos/this-one/") as s:
+                t = Tab(b, s.url, WATCH); t.until("window.gaps?.length > 60", FIRST_FRAMES)
                 t.eval("gaps.length = busy.length = 0"); time.sleep(8); gaps, busy = sorted(t.eval("gaps")), sorted(t.eval("busy"))
                 part = lambda all, k: all[int((len(all) - 1) * k)]
                 size = t.eval("(c => c.width + 'x' + c.height)(document.querySelector('canvas'))")

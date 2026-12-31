@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Plays two whole games from their first tick to behind their last, by the inputs somebody once gave, and holds what happens against what happened then.
+"""Plays whole games, those of examples/ and of starters/ that have a tape, from their first tick to behind their last, by the inputs somebody once gave, and holds what happens against what happened then.
 
-  tools/games.py [NAME...]                  marble and pump-house, or the ones named. Ends `GREEN: ` or, a line for every game that broke, `RED: `.
+  tools/games.py [NAME...]                  all of them, or the ones named. Ends `GREEN: ` or, a line for every game that broke, `RED: `.
   tools/games.py --record NAME --why TEXT   writes down what the game comes to now, with the reason, and saves its tape on the game as it is now.
 
-The inputs are examples/NAME/tapes/whole-game.tape. They are played on the game and the engine as they are now (`tape-run --anew`), not on the image the
+The inputs are NAME/tapes/whole-game.tape. They are played on the game and the engine as they are now (`tape-run --anew`), not on the image the
 tape was recorded with: so a change of a colour, a lamp or a sound leaves every hash as it was, and a change of what happens is found at the tick it
-begins. The hashes are examples/NAME/tapes/whole-game.hashes, one file for every kind of machine.
+begins. The hashes are NAME/tapes/whole-game.hashes, one file for every kind of machine.
 
 A changed hash is a question and not a chore: something of the game or the engine changed what happens to a player. If that was meant, --record keeps the
 reason beside the new hashes. It refuses when the game no longer comes to its end: then the inputs do not play this game any more, and somebody has to
@@ -20,7 +20,10 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = pathlib.Path(os.environ.get("DUNIYA_GAMES_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 ROWS = 380      # as many ticks as are held; one receipt has room for 400
 # How a game says that it is over: a field of its own state, and when that holds.
-OVER = {"marble": ("home", lambda v: (v or 0) > 0), "pump-house": ("done", lambda v: v is True)}
+OVER = {"marble": ("home", lambda v: (v or 0) > 0), "pump-house": ("done", lambda v: v is True), "ways": ("home", lambda v: (v or 0) > 0),
+        "hop": ("over", lambda v: v == "Won"), "cards": ("phase", lambda v: v == "Over")}
+# A game lies in examples/NAME or, one to begin a game of one's own from, in starters/NAME.
+def home(name): return next((ROOT / place / name for place in ("examples", "starters") if (ROOT / place / name).is_dir()), ROOT / "examples" / name)
 
 
 class Broke(Exception):
@@ -44,7 +47,7 @@ def ticks_of(where):
 def play(name, room, every=0):
     """The game's folder in `room`, played to the end: the rows, the tick of the end, whether the game is over, and every how many ticks a row is."""
     where = room / name
-    shutil.copytree(ROOT / "examples" / name, where, ignore=shutil.ignore_patterns(".duniya", ".blood", "out"))
+    shutil.copytree(home(name), where, ignore=shutil.ignore_patterns(".duniya", ".blood", "out"))
     for make in ("props.py", "sounds.py"):        # models and sounds are not in Git: they are made
         if (where / "make" / make).exists():
             subprocess.run([sys.executable, "-B", str(where / "make" / make)], cwd=where, check=True, capture_output=True)
@@ -58,7 +61,7 @@ def play(name, room, every=0):
 
 
 def written(name):
-    file = ROOT / "examples" / name / "tapes" / "whole-game.hashes"
+    file = home(name) / "tapes" / "whole-game.hashes"
     if not file.exists(): raise Broke(f"nothing is written down for it: tools/games.py --record {name} --why \"...\"")
     lines = file.read_text().splitlines()
     every = next(int(l.split()[2]) for l in lines if l.startswith("# every "))
@@ -87,9 +90,9 @@ def judge(name, room):
 
 def record(name, why, room):
     got = play(name, room)
-    if not got["over"]: raise Broke(f"not recorded: the inputs no longer bring the game to its end. Play it again: examples/{name}/make/prove.*")
+    if not got["over"]: raise Broke(f"not recorded: the inputs no longer bring the game to its end. Play it again: {home(name).relative_to(ROOT)}/make/")
     ask(got["where"], "tape-save", "tapes/whole-game.tape")
-    tapes = ROOT / "examples" / name / "tapes"
+    tapes = home(name) / "tapes"
     shutil.copyfile(got["where"] / "tapes" / "whole-game.tape", tapes / "whole-game.tape")
     (tapes / "whole-game.hashes").write_text(
         "# What the whole game comes to when whole-game.tape is played on it, the same on every machine. Written by tools/games.py --record.\n"

@@ -1,0 +1,102 @@
+namespace figure.program
+
+const USAGE: str = """
+usage: figure make PEOPLE.json CLAYS MOTIONS OUT NAME.. [--only=,-mid,-far,-dot]
+         NAME.glb with its coarser forms into OUT, for each person named. PEOPLE.json: `people`, a figure.Person each, and `moves`, which stretch of which .bvh in MOTIONS is which move.
+         CLAYS holds NAME-body.glb: standing, arms half down, palms to the thighs, fingers clear of one another. `turn` in the JSON turns its front to +z.
+       figure face CLAY.glb HIGH OUT.png [TURN]
+         the head from the front and from the left, a line for each centimetre and a bright one for each fifth: where eyes, brows, mouth and the jaw's hinge are is read off it
+       figure mouths FOLDER OUT.blood
+         how far a mouth is open in every sixtieth of a second of every .wav in the folder, as a table `MOUTHS` of the game
+"""
+
+/// Which stretch of a file is a move: from and to in seconds (0: its end), and how it is taken.
+@derive(std.Json) struct Taking { name: str, file: str, from: f32 = 0.0, to: f32 = 0.0, how: str = "once" }
+@derive(std.Json) struct Troupe { turn: f32 = -90.0, moves: Vec<Taking>, people: Vec<figure.Person> }
+
+fn read_clay(path: str, turn: f32, high: f32) -> figure.Clay needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let b = glb.read(bytes, glb.Limits { max_bytes: 6442450944 }) catch { e => fail Stop { why: "$path: ${e.what}" } }
+    figure.clay(b.model, turn, high)
+}
+fn make(list: str, clays: str, motions: str, out: str, names: Vec<str>, only: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let t = try { std.json.decode<Troupe>(std.sys.Fs.read_text(list)?)? } catch { std.json.Bad { .. } => fail Stop { why: "$list is not what is wanted: ${USAGE}" }, std.Malformed { .. } => fail Stop { why: "$list is no text" }, std.sys.IoError { path, .. } => fail Stop { why: "cannot read $path" } }
+    let began = std.sys.Clock.now()
+    for name in names {
+        let who: Option<u64> = .None
+        for i in 0..t.people.len() { if t.people[i].name == name { who = .Some(i) } }
+        let .Some(w) = who else { fail Stop { why: "nobody in $list is called $name" } }
+        // Only what this one does is read.
+        let moves: Vec<figure.Move> = []
+        for d in t.people[w].does {
+            let n = if d.takes.is_empty() { if d.chest { "stands" } else { d.name.clone() } } else { d.takes.clone() }
+            if moves.any({ m => m.name == n }) { continue }
+            for k in t.moves { if k.name == n {
+                let data = std.sys.Fs.read("$motions/${k.file}.bvh")?
+                let b = anim.Bvh.parse(data) catch { e => fail Stop { why: "${k.file}.bvh: ${e.why}" } }
+                moves.push(figure.taken(n, b, k.from, k.to, if k.how == "walk" { .Walk } else if k.how == "round" { .Round } else { .Once }, 15.0) catch { e => fail Stop { why: e.what } })
+            } }
+        }
+        let things: Vec<(str, figure.Clay)> = []
+        for x in t.people[w].worn { things.push((x.clay.clone(), read_clay("$clays/${x.clay}.glb", t.turn, 0.0)?)) }
+        let clay = read_clay("$clays/$name-body.glb", t.turn, t.people[w].high)?
+        say("$name: ${clay.skin.triangles()} triangles of clay, ${moves.len()} moves, ${(std.sys.Clock.now() - began) / 1000000} ms")
+        let sits = figure.sitter(t.people[w].clone(), move clay) catch { e => fail Stop { why: "$name: ${e.what}" } }
+        say("   joints: hands ${sits.found.hands[0].size} and ${sits.found.hands[1].size}, ${(std.sys.Clock.now() - began) / 1000000} ms")
+        let skin = sits.thin(sits.calm, figure.FINES[0].for_skin(t.people[w].compact))
+        for level in figure.FINES {
+            let f = level.for_skin(t.people[w].compact)
+            if !f.tail.is_empty() { skin = sits.thin(skin, f) }
+            if !only.is_empty() && !only.contains(f.tail) { continue }
+            let m = sits.made(skin, f, moves, things) catch { e => fail Stop { why: "$name: ${e.what}" } }
+            let many = 0u64
+            for g in m.model.meshes { many += g.idx.len() / 3 }
+            let told = m.told.clone()
+            let written = glb.write(move m.model, move m.pictures, glb.Told { maker: "Duniya figure", tight: true }, 1 << 32) catch { e => fail Stop { why: "$name${f.tail}: ${e.what}" } }
+            let size = written.bytes.len() / 1024
+            std.sys.Fs.write("$out/$name${f.tail}.glb", written.bytes)?
+            say("   $name${f.tail}.glb: $many triangles ($told), $size KB, ${(std.sys.Clock.now() - began) / 1000000} ms")
+        }
+    }
+}
+
+struct Stop { why: str }
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn mouths(folder: str, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.ends_with(".wav")]
+    names.sort()
+    let lines: Vec<str> = []
+    for n in names {
+        let c = sound.wav_decode(n, std.sys.Fs.read("$folder/$n")?)
+        match c { .Ok(x) => lines.push("    (\"${n[0..n.len() - 4]}\", \"${figure.mouths_text(figure.mouths(x.l, x.rate, figure.Voiced {}))}\")"), .Err(why) => fail Stop { why: "$n: $why" } }
+    }
+    std.sys.write_text(out, "/// HOW FAR A MOUTH IS OPEN while a line is spoken, by the name of its file: a sign for each sixtieth of a second, `0` shut, digits, `A` to `Z`, `a` to `z`. MADE by `figure mouths $folder $out`, of the recordings: do not change it by hand.\nnamespace game\n\nconst MOUTHS: Vec<(str, str)> = [\n${std.text.join(lines, "\n")}\n]\n")?
+    say("${lines.len()} voices in $out")
+}
+
+fn number(s: str) -> f32 { let v: Option<f64> = try std.num.parse_f64(s); if v is .Some(x) { x.to_f32() } else { 0.0 } }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let a = std.os.args()
+    let why = try {
+        if a.len() == 3 && a[0] == "mouths" { mouths(a[1], a[2])?; return 0 }
+        if a.len() >= 6 && a[0] == "make" {
+            let (names, only): (Vec<str>, Vec<str>) = ([], [])
+            for i in 5..a.len() { if a[i].starts_with("--only=") { only = a[i].replace("--only=", "").split(",") } else { names.push(a[i].clone()) } }
+            make(a[1], a[2], a[3], a[4], names, only)?
+            return 0
+        }
+        if a.len() >= 4 && a[0] == "face" {
+            let turn = if a.len() > 4 { number(a[4]) } else { -90.0 }
+            let c = read_clay(a[1], turn, number(a[2]))?
+            let (p, words) = c.portrait(number(a[2]))
+            let png = image.png_encode(image.Image { w: p.w, h: p.h, pixels: p.rgba.clone() }) catch { _ => fail Stop { why: "the picture cannot be packed" } }
+            std.sys.Fs.write(a[3], png)?
+            say(words)
+            return 0
+        }
+        fail Stop { why: USAGE }
+    } catch { Stop { why } => why, std.sys.IoError { path, .. } => "cannot read or write $path" }
+    say(why)
+    2
+}

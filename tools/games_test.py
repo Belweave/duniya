@@ -25,6 +25,10 @@ CASES = [
      ["marble"], False, ["RED: marble: it is the same up to tick ", "NO LONGER COMES TO ITS END"], []),
     ("a rule of the Pump House: the torch must rest on a lamp for longer", "examples/pump-house/game/src/game.blood", "const HOLD: f32 = 1.5", "const HOLD: f32 = 1.8",
      ["pump-house"], False, ["RED: pump-house: it is the same up to tick ", "NO LONGER COMES TO ITS END"], []),
+    ("a round of cards that requires more points", "starters/cards/game/src/rules.blood", "const GOAL: u32 = 7", "const GOAL: u32 = 15",
+     ["cards"], False, ["RED: cards: it is the same up to tick ", "NO LONGER COMES TO ITS END"], []),
+    ("a starter's rule: the second jump of hop is a hand lower", "starters/hop/game/src/jump.blood", "const SECOND: f32 = 6.8", "const SECOND: f32 = 6.2",
+     ["hop"], False, ["RED: hop: it is the same up to tick "], []),
     ("one written hash is another", "examples/marble/tapes/whole-game.hashes", "4012 a", "4012 b", ["marble"], False, ["RED: marble: it is the same up to tick 4004, and at tick 4012"], []),
     ("a game that no longer ends is not written down", "examples/marble/game/src/game.blood", "g.has[0] && g.has[1] && g.has[2] }", "g.has[0] && g.has[1] && g.has[2] && g.on == 9 }",
      ["--record", "marble", *WHY], False, ["RED: marble: not recorded"], []),
@@ -40,7 +44,8 @@ def run(case):
         engine = file.startswith("pkg/")
         leave = shutil.ignore_patterns(".git", ".duniya", ".blood", "bin", "out")
         if engine: shutil.copytree(ROOT, room / "w", ignore=leave)
-        else: shutil.copytree(ROOT / "examples", room / "w" / "examples", ignore=leave)
+        else:
+            for place in ("examples", "starters"): shutil.copytree(ROOT / place, room / "w" / place, ignore=leave)
         at = room / "w" / file
         text = at.read_text()
         if text.count(was) != 1: return False, f"{file} does not hold what is to be changed, once"

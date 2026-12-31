@@ -25,6 +25,9 @@ pub struct Focus {
 pub struct Shutter {
     pub camera: f32 = 0.0
     pub things: f32 = 0.0
+    /// For what turns by itself, along the arc of its turning (turning.blood): wheels, fans, propellers. It costs only where something does turn, and can stand alone: with the other two at 0 nothing else is
+    /// drawn out. One picture's time, 1/60, joins each picture to the next.
+    pub turns: f32 = 0.0
     /// The longest a streak is ever drawn, from its middle to its end, as a part of the picture's height; at most `WIDEST_BLUR` holds.
     pub most: f32 = 0.03
 }
@@ -39,17 +42,19 @@ const FOCUS_LOOKS: u32 = 30
 const STREAK_LOOKS: u32 = 10
 
 pub fn Frame.is_soft(f: Frame) -> bool { f.parts.focus && f.focus.open > 0.0 && f.focus.at > 0.0 }
-pub fn Frame.is_streaked(f: Frame) -> bool { f.parts.streaks && (f.shutter.camera > 0.0 || f.shutter.things > 0.0) }
+pub fn Frame.is_streaked(f: Frame) -> bool { f.parts.streaks && (f.shutter.camera > 0.0 || f.shutter.things > 0.0 || f.shutter.turns > 0.0) }
+/// Whether anything is drawn out along a line: then the tiles are wanted that say where.
+fn Shutter.has_lines(s: Shutter) -> bool { s.camera > 0.0 || s.things > 0.0 }
 
 /// The lens as the shaders have it: where it is set; how wide a point far off is drawn, as a part of the picture's height; what is sharp all
 /// the same; the widest. Then how much of the way between two pictures the shutter sees of the camera's movement and of the things'; the
-/// longest; nothing. `step` is the time between them, 0 if it says nothing.
+/// longest; the same for what turns. `step` is the time between them, 0 if it says nothing.
 fn Frame.optics(f: Frame, lens: Lens, inner: Size, step: f32) -> [f32; 8] {
     let widest = (LENS_TILE - 2).to_f32() / inner.height.to_f32()
     let (o, s) = (f.focus, f.shutter)
     let far = if f.is_soft() { o.open * lens.scale_y / (4.0 * std.f32.max(o.at, 0.05)) } else { 0.0 }
     let each = if step > 0.0 && f.is_streaked() { 1.0 / step } else { 0.0 }
-    [o.at, far, std.f32.max(o.sharp, 0.0), std.f32.clamp(o.most, 0.0, widest), s.camera * each, s.things * each, std.f32.clamp(s.most, 0.0, widest), 0.0]
+    [o.at, far, std.f32.max(o.sharp, 0.0), std.f32.clamp(o.most, 0.0, widest), s.camera * each, s.things * each, std.f32.clamp(s.most, 0.0, widest), s.turns * each]
 }
 
 const OPTICS_WGSL: str = "
@@ -213,7 +218,10 @@ fn fs_join(in: Passed) -> @location(0) vec4<f32> {
 // dot goes over it as far as it moves itself, and what lies behind shows where this dot has moved on (McGuire and others, 2012).
 @fragment
 fn fs_streak(in: Passed) -> @location(0) vec4<f32> {
+    let round = turned_here(in);
+    if (round.a > 0.0) { return round; }
     let mine = textureSampleLevel(seen, smooth_sampler, in.uv, 0.0).rgb;
+    if (g.shutter.x + g.shutter.y <= 0.0) { return vec4<f32>(mine, 1.0); }
     let turn = grain(in.clip.xy);
     // Read a little to the side, other for each dot: else the tiles' edges show.
     let size = vec2<f32>(textureDimensions(tiles));
@@ -249,7 +257,7 @@ fn fs_streak(in: Passed) -> @location(0) vec4<f32> {
 
 /// The pipelines: what both parts of the lens need, and each part's own once it is asked for.
 @derive(Copy)
-struct OpticsWorks { layout: bgpu.BindGroupLayout, passes: bgpu.PipelineLayout, module: bgpu.ShaderModule, tiles: bgpu.RenderPipeline, near_tiles: bgpu.RenderPipeline, soft: Option<SoftWorks> = .None, streak: Option<bgpu.RenderPipeline> = .None }
+struct OpticsWorks { turners: bgpu.Buffer, layout: bgpu.BindGroupLayout, passes: bgpu.PipelineLayout, module: bgpu.ShaderModule, tiles: bgpu.RenderPipeline, near_tiles: bgpu.RenderPipeline, soft: Option<SoftWorks> = .None, streak: Option<bgpu.RenderPipeline> = .None }
 @derive(Copy) struct SoftWorks { halve: bgpu.RenderPipeline, soft: bgpu.RenderPipeline, join: bgpu.RenderPipeline }
 
 fn OpticsWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, mut faults: Vec<str>) -> OpticsWorks needs { bgpu.Gpu, std.Log } {
@@ -257,10 +265,12 @@ fn OpticsWorks.new(d: bgpu.Device, globals: bgpu.BindGroupLayout, mut faults: Ve
     let layout = d.create_bind_group_layout(label: "optics", entries: [
         .{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }, .{ binding: 2, visibility: fragment, ty: depths() },
         .{ binding: 3, visibility: fragment, ty: flat() }, .{ binding: 4, visibility: fragment, ty: flat() }, .{ binding: 5, visibility: fragment, ty: flat() },
+        .{ binding: 6, visibility: fragment, ty: buffer_of(.Uniform) },
     ])
-    let module = module_of(d, "optics", [GLOBALS_WGSL, "const LENS_TILE: i32 = $LENS_TILE;\nconst FOCUS_LOOKS: u32 = ${FOCUS_LOOKS}u;\nconst STREAK_LOOKS: u32 = ${STREAK_LOOKS}u;\n", OPTICS_WGSL], mut faults)
+    let module = module_of(d, "optics", [GLOBALS_WGSL, "const LENS_TILE: i32 = $LENS_TILE;\nconst FOCUS_LOOKS: u32 = ${FOCUS_LOOKS}u;\nconst STREAK_LOOKS: u32 = ${STREAK_LOOKS}u;\nconst TURNING: u32 = ${TURNING}u;\nconst TURNING_LOOKS: u32 = ${TURNING_LOOKS}u;\n", OPTICS_WGSL, TURNING_WGSL], mut faults)
     let passes = d.create_pipeline_layout(bind_group_layouts: [.Some(globals), .Some(layout)])
-    OpticsWorks { layout, passes, module, tiles: optics_of(d, passes, module, "tiles", "fs_tiles"), near_tiles: optics_of(d, passes, module, "tiles, near", "fs_near_tiles") }
+    let turners = d.create_buffer(label: "what turns", size: TURNING_BYTES, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    OpticsWorks { turners, layout, passes, module, tiles: optics_of(d, passes, module, "tiles", "fs_tiles"), near_tiles: optics_of(d, passes, module, "tiles, near", "fs_near_tiles") }
 }
 fn optics_of(d: bgpu.Device, passes: bgpu.PipelineLayout, m: bgpu.ShaderModule, label: str, entry: str) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
     d.create_render_pipeline(label: label.clone(), layout: .Some(passes), vertex: .{ module: m, entry_point: "vs_optics" }, fragment: .Some(.{ module: m, entry_point: entry.clone(), targets: [.Some(.{ format: LIGHT })] }))
@@ -296,6 +306,7 @@ fn OpticsSheets.new(d: bgpu.Device, w: Works, k: OpticsWorks, t: Sheets, mut mad
         groups.push(d.create_bind_group(label: "optics", layout: k.layout, entries: [
             .{ binding: 0, resource: .TextureView(seen) }, .{ binding: 1, resource: .Sampler(w.smooth) }, .{ binding: 2, resource: .TextureView(t.view_of(.Depth, 0, b)) },
             .{ binding: 3, resource: .TextureView(t.view_of(.Motion, 0, b)) }, .{ binding: 4, resource: .TextureView(tiles) }, .{ binding: 5, resource: .TextureView(soft) },
+            .{ binding: 6, resource: .Buffer(.{ buffer: k.turners }) },
         ]))
     }
     let show = [shown_of(d, w, false, views[4], t.view_of(.Glare, 0, b)), shown_of(d, w, false, views[5], t.view_of(.Glare, 0, b))]
@@ -335,19 +346,28 @@ fn Sheets.lens_pass(t: Sheets, mut e: bgpu.CommandEncoder, pipeline: bgpu.Render
 }
 
 /// Records the passes a frame asks for. What comes of it: where the glare and the last pass look, or nothing if there was none.
-fn Studio.record_optics(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, by: Kits, f: Frame, turn: u64) -> Option<(bgpu.BindGroup, bgpu.BindGroup)> needs { bgpu.Gpu, std.Log } {
+fn Studio.record_optics(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, by: Kits, f: Frame, spans: [SolidSpan], turn: u64) -> Option<(bgpu.BindGroup, bgpu.BindGroup)> needs { bgpu.Gpu, std.Log } {
     let .Some(o) = t.optics else { return .None }
     let .Some(w) = by.optics else { return .None }
     let (soft, streaked) = (f.is_soft(), f.is_streaked())
+    if streaked {
+        let turners = f.turners(spans)
+        // Nothing turns, and nothing else is asked for: the picture is as it was.
+        if turners.is_empty() && !f.shutter.has_lines() { streaked = false }
+        if f.shutter.turns > 0.0 && streaked { s.put(w.turners, turners_packed(turners)) }
+    }
     if !soft && !streaked { return .None }
-    t.lens_pass(mut e, w.tiles, o.tiles_from, o.tiles, true, false)
-    t.lens_pass(mut e, w.near_tiles, o.near_from, o.near_tiles, false, false)
+    let tiled = soft || f.shutter.has_lines()
+    if tiled {
+        t.lens_pass(mut e, w.tiles, o.tiles_from, o.tiles, true, false)
+        t.lens_pass(mut e, w.near_tiles, o.near_from, o.near_tiles, false, false)
+    }
     if soft && w.soft is .Some(w) {
         t.lens_pass(mut e, w.halve, o.halve_from[turn], o.half, false, false)
         t.lens_pass(mut e, w.soft, o.soft_from, o.soft, false, false)
         t.lens_pass(mut e, w.join, o.join_from[turn], o.joined, false, !streaked)
     }
-    if streaked && w.streak is .Some(streaks) { t.lens_pass(mut e, streaks, if soft { o.streak_joined } else { o.streak_from[turn] }, o.streaked, false, true) }
+    if streaked && w.streak is .Some(streaks) { t.lens_pass(mut e, streaks, if soft { o.streak_joined } else { o.streak_from[turn] }, o.streaked, !tiled, true) }
     let at: u64 = if streaked { 1 } else { 0 }
     .Some((o.show[at], o.glare[at]))
 }

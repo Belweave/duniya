@@ -8,7 +8,7 @@ it there. It joins [`glb`](../glb/README.md), which reads the file, with [`gfx`]
 **In a game of your own** (`duniya new`) this is one line of its level: `kit.model("props/barrel.glb", kit.at(2.0, 0.0, 1.0)).loose(25.0)`. `duniya guide models` has the words and
 [what comes well out of a model maker](../cli/src/models.blood). The rest here is for whoever builds a room by code.
 
-1. **Look at the file.** `pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png`, and open the picture. It is what a level will show. The words beside it say how large the
+1. **Look at the file.** `pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png` (or `FILE.fbx`), and open the picture. It is what a level will show. The words beside it say how large the
    thing is, what is wrong with it, what is not shown, and what it would be to bump into and weigh.
 2. **Stand before it.** `pkg/walk/tools/walk.sh --with FILE.glb` opens a window: the model is in the light, and you can push it. With no window:
    `walk.sh --with FILE.glb --script pkg/walk/tapes/look/walk.pad --shots 60`, and look at `pkg/walk/out/script-60.png`.
@@ -26,9 +26,12 @@ provide { props.Files.Folder("assets") } {
    `crate.glb at=2,0.8,1 turned=0.5 loose density=90`.
 4. **Draw it.** `shelf.stock(mut store)` puts every file's meshes, pictures and materials behind your own, once, and gives the pieces of each file; `shelf.room(sizes)` makes room for them on the
    chip. Each frame, a `gfx.Thing` for each piece of each of `shelf.things`, at its body's place. [`pkg/walk/src/with.blood`](../walk/src/with.blood) does all of it in twenty lines.
-5. **Let it move**, if the file has clips: `clip: "walk"` in its line, by a clip's name or a part of it, and each frame `shelf.bends(pieces, tick)` in `Frame.bends`. `shelf.play(i, "wave", tick)` goes over to another
+5. **Let it move**, if the file has clips: `clip: "walk"` in its line, by a clip's name or a part of it, and each frame `shelf.stands(i, tick)` in `Frame.poses`, which its things name. `shelf.play(i, "wave", tick)` goes over to another
    clip in twelve ticks. To see one with no window: `look-at.sh FILE.glb --picture OUT.png --clip walk`.
 6. **Name the level by its models.** Where you hash the level for its tapes, take `shelf.mark(hash)`.
+
+**An `.fbx`** goes the same way once [`bring.Fbx`](../bring/README.md) lies over the folder: `provide { props.Files.Folder("assets"), bring.Fbx } { .. }`. `duniya`, `walk` and `look-at` have it. A finished game
+has not, and needs none: what packs it puts the GLB there under the same name.
 
 What goes wrong is a `props.Refused`: `file`, `code`, `what`, `next`. Print `text()`; `next` says what to do. Nothing in a file can make it trap.
 
@@ -69,6 +72,9 @@ One solid a material, whatever the tree of nodes was (but for parts that move), 
 
 **Not shown, and said** (`Look.said`): varnish, sheen, a picture of shade in corners, a second set of coordinates beside the first, morphs.
 
+**Pictures that do not fit**: when a level's pictures are more than `Budget.pictures`, and only then, a small copy (256 dots or fewer in its file) of a larger picture that is there wears that one: forms for afar mostly have
+one, and it would take as much room as any. The file says so among its `changed`. A level that fits keeps every picture to the bit. `duniya thing-weigh` counts a level's pictures and says which could go.
+
 **Pictures** come in any size. One no larger than 512 dots is kept at 512 x 512, a larger one at 1024 x 1024 (`Budget.dots`): a smaller one is stretched, a larger one is averaged down, one that is
 not square is stretched one way, which changes its sharpness and nothing else. Their smaller copies are made from light and not from bytes; a leaf far off keeps as much of itself as near;
 bumps too small to be seen make the surface rougher instead of glittering.
@@ -91,8 +97,8 @@ The passes lie over one another in time, so a pass by itself says little. An M3 
 
 ## A figure
 
-A file with a clip is a figure. Every mesh of it goes by bones: one with a skin by its joints, one without by its node, so a door in a tree of nodes moves too. The chip bends the points ([`gfx`](../gfx/README.md#skin)), and
-light, shade and shadow follow.
+A file with a clip is a figure. Every mesh of it goes by bones: one with a skin by its joints, one without by its node, so a door in a tree of nodes moves too. They hang on those joints ([`gfx`](../gfx/README.md#skin)), so any number of
+them share one mesh, and light, shade and shadow follow.
 
 **How it stands follows from the clip, the tick it began at, and the tick it is**: `Motion.pose(playing, now, mut pose)`. Nothing is kept from frame to frame, so a replay shows the same. It is only drawn: no tick reads
 it, and no hash of the world knows of it. A clip goes round. Between keys a turn goes at an even pace. `Playing.into` blends one clip into the next.
@@ -143,12 +149,12 @@ A small part inside a larger one's box, as a hoop on a barrel, is joined to it. 
 |---|---|
 | `Shelf`, `Budget`, `Put`, `Standing`, `Kept` | The level's models; what they may take; how one stands; one that stands; a file |
 | `Shelf.put`; or `.take(file, bytes)` and `.stand(world, file, how)`, which read nothing; `.line(i)`, `.mark(hash)`, `.stock(store)`, `.room(sizes)`, `.images()`, `.picture_bytes()` | above |
-| `Shelf.cast(file, how)`, `.mold_places(..)`, `.mold_bends(..)` | A model that is shown anywhere, any number of times, and stands nowhere: no body, no thing on the shelf |
+| `Shelf.cast(file, how)`, `.mold_places(..)`, `.mold_stands(..)` | A model that is shown anywhere, any number of times, and stands nowhere: no body, no thing on the shelf |
 | `Kept.notes()` | A file's faults, what the reader left behind, what is not shown |
 | `Files` | The service that reads: `.Folder(root)`, `.Held(files)`; `stamp` is another number when a file was written again. A tick has none, so no tick can read a file |
 | `line_of(text)` | A line of a level |
 | `Look`, `Dots`, `Wears`, `Piece`, `Store`, `put_on_chip` | A model for the frame, with no level |
-| `Motion`, `Playing`, `Pose`, `Shelf.play`, `Shelf.bends` | A figure's bones and clips; what it plays; how it stands |
+| `Motion`, `Playing`, `Pose`, `Shelf.play`, `Shelf.stands` | A figure's bones and clips; what it plays; how it stands |
 | `Bulk`, `Form`, `Shape` | A model for the world |
 | `props.made` | TEST CONTENT: GLB files made in code |
 

@@ -14,6 +14,10 @@ A game of your own needs none of this by hand: `duniya page` in its folder makes
 engine's (`pkg/stage/app/page`). `tools/trying.py` is the trying: a real browser with no window, a server that has the folder under a path of its own,
 `--tape` to hold it to a hash, `--times` for its frames.
 
+On Linux the merge gate links Hop with the installed `wasm-ld` (`tools/check.sh --only page`).
+Without that linker it says why the check did not run. The full gate instead builds the games of
+`places.py`, `tape.py` and `settings.py` and plays them in headless Chromium where installed.
+
 ## What is Blood and what is not
 
 The window, the loop, input, the simulation and both renderers are the ones a Mac runs. A game asks `host` for a window and never learns
@@ -109,11 +113,11 @@ picture was asked for, before that and now, in ms (Apple M4, Chrome 159 with no 
 | Marble | 556, now 548 | 532, now 460 |
 | The Pump House | 1020, now 924 | 869, now 755 |
 
-**Memory.** In seven minutes of walking round, 25,000 frames, what the page and the chip's process hold did not grow. The program's went from 57 to 72 MB: that is no
-page's doing but the game's, which keeps about 450 bytes for each tick, more than its tape and its hashes are, and natively it does the same. So an hour would
-take some 100 MB. Who holds them has not been looked for.
+**Memory.** In seven minutes of walking round, 25,000 frames, what the page and the chip's process hold did not grow. The program's
+went from 57 to 72 MB: that was what was kept for every tick. A finished game keeps none of it ([D-194](../../docs/decisions.md)): a new game's program has 14.8 MB after ten minutes and the same after an hour, both by a script of as
+many lines (`python3 -B pkg/kit/tools/tape.py --only --page --hour`). With all of it kept it had 27 and 73.
 
-`--lto full` is needed: with the thin one Blood 0.0.25 does not link the room (`duniya_image` is taken for data in one part and for a function in another).
+We build with `--lto full`. In Blood 0.0.26 even full LTO can leave the game's door in a different object from its caller. `ship.half` calls the door directly for its version before passing its address on. See [how to choose a linker](../../docs/how/page-for-friends.md).
 
 ## The rules
 
@@ -134,7 +138,11 @@ take some 100 MB. Who holds them has not been looked for.
 ## How it is
 
 **Time.** The browser asks for a frame when its display wants one, and `walk.Hand` makes the ticks that are due, sixty a second, as in a window. A tab
-that is hidden is asked for none; when it is back, a long stop is not caught up with.
+that is hidden is asked for none; when it is back, a long stop is not caught up with. As it goes out of sight, is closed or goes to another address, the picture that is waited for comes at once, a
+single time: the program runs within the browser's own call, a game that asks `kit.leaves()` is told, and what the player set is written.
+
+**What it keeps.** What a player set (`kit.settings`) is one text in the browser's `localStorage`, by the game's identifier, for other games may be at the same address. A browser that keeps nothing
+throws, and the page plays on and says so on the console. The hand menu keeps its own preferences separately.
 
 **Input.** Keys are told apart by where they are on the board, so one pressed as `a` and let go as `A` does not stick. What is down goes up when the
 page loses the focus, is hidden, or Command is let go, for no browser on a Mac says that a key went up that was held with it. A click takes the
@@ -150,7 +158,7 @@ texture is taken: `Studio.wait_for_room`.
 **Who cannot play is told why** in one sentence, before anything large is fetched: no https, no WebGPU, no JSPI, no chip. So is one whose file
 did not come or came in part, and one whose chip is taken away in the middle.
 
-**Nothing is kept.** A visitor's session ends with the page.
+**Nothing is kept.** A visitor's session ends with the page. A game that keeps its last minutes (`kit.tape`) hands them out as a download when it says so, and beside the words when it stops by a fault.
 
 ## Fingers
 

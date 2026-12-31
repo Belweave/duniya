@@ -1,0 +1,80 @@
+/// Tests of what a game's surface function can ask besides its dot (own_field.blood), on a real chip: a field says the same as `core.Field.at`, the frame's numbers arrive, a mesh's points stand where
+/// `moved_of` puts them and are told to have come from where they were; and a shader that asks for none of it has the text it had.
+namespace gfx
+
+fn a_field() -> core.Field {
+    let f = core.Field { x: -12.0, z: -9.0, cell: 1.5, nx: 17, nz: 13, v: [] }
+    for j in 0u32..13 { for i in 0u32..17 { for v in [core.maths.sin(i.to_f32() * 0.7) * 0.4 + j.to_f32() * 0.05, i.to_f32() * 0.1, 0.0, j.to_f32() * 0.1] { f.v.push(v) } } }
+    f
+}
+const NOWHERE_ON_IT: Spot = Spot { x: 0.0, y: 0.0, depth: 0.0 }
+/// Metres ahead of the camera at a dot.
+fn ahead_in(depth: [u8], size: Size, x: u32, y: u32, near: f32) -> f32 { near / std.f32.from_bits(std.bytes.load_u32_le(depth, (y.to_u64() * size.width.to_u64() + x.to_u64()) * 4)) }
+
+test "a mesh's points stand where the game's function puts them, by a field and by the frame's numbers, and its field is the one the world is told" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true, reads: true }) } {
+        let b = Bench.new()?
+        let field = a_field()
+        // Another before it, so that the second is found behind it.
+        Frames.fields([core.Field { x: 0.0, z: 0.0, cell: 1.0, nx: 2, nz: 2, v: Vec.filled(16, 5.0f32) }, a_field()])?
+        let said = Frames.shaders([surface_shader("fn moved_of(at: Stands) -> vec3<f32> { return at.world + vec3<f32>(0.0, field_at(1u, at.world.xz).v.x + own_number(3u).y, 0.0); }\nfn surface_of(at: Place, was: Made) -> Made { return was; }")])
+        if !said.is_empty() { std.test.fail_msg(said[0]) }
+        let f = one_light(b, sizes, 4.0, 0.0)
+        let camera = Camera { eye: v3(0.0, 12.0, 0.01), target: v3(0.0, 0.0, 0.0), up: v3(0.0, 0.0, -1.0), near: 0.1, far: 60.0 }
+        f.camera = camera
+        f.camera_before = camera
+        f.things = [Thing.still(b.ground, 0, Place { position: v3(0.0, 0.0, 0.0) })]
+        f.materials = [Material { base: rgb(0.5, 0.5, 0.5), shader: .Some(ShaderId { index: 0 }) }]
+        f.numbers = [[0.0f32; 4], [0.0; 4], [0.0; 4], [9.0, 0.75, 9.0, 9.0]]
+        let _ = Frames.draw(f)?
+        let depth = Frames.read(.Depth)?
+        // Its points lie two metres apart: at those places the height is the field's own.
+        for (x, z) in [(0.0f32, 0.0f32), (2.0, 2.0), (-2.0, 2.0), (4.0, -2.0), (-4.0, 0.0)] {
+            let want = field.at(x, z).v[0] + 0.75
+            let spot = camera.project(sizes.inner, v3(x, want, z)) ?? NOWHERE_ON_IT
+            let got = 12.0 - ahead_in(depth, sizes.inner, spot.x.to_u32(), spot.y.to_u32(), 0.1)
+            if std.f32.abs(got - want) > 0.04 { std.test.fail_msg("at $x,$z the ground stands at $got, and the field says $want") }
+        }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "a mesh that is moved by the seconds is told to have come from where it was, and nothing after a cut" {
+    provide { std.Unsafe } { for sizes in [small(), other()] { provide { FramesBelow, Frames.Bgpu(sizes, How { plain: true, reads: true }) } {
+        let b = Bench.new()?
+        Frames.fields([])?
+        let said = Frames.shaders([surface_shader("fn moved_of(at: Stands) -> vec3<f32> { return at.world + vec3<f32>(at.seconds, 0.0, 0.0); }\nfn surface_of(at: Place, was: Made) -> Made { return was; }")])
+        if !said.is_empty() { std.test.fail_msg(said[0]) }
+        let f = one_light(b, sizes, 4.0, 0.0)
+        f.things = [Thing.still(b.box, 0, Place { position: v3(0.0, 0.0, -1.0), scale: v3(9.0, 9.0, 1.0) })]
+        f.materials = [Material { base: rgb(0.5, 0.5, 0.5), shader: .Some(ShaderId { index: 0 }) }]
+        f.shutter = Shutter { things: 0.01 }
+        let middle = ((sizes.inner.height / 2 * sizes.inner.width + sizes.inner.width / 2) * 4).to_u64()
+        f.seconds = 1.0
+        let _ = Frames.draw(f)?
+        let first = half(Frames.read(.Motion)?, middle)
+        f.cut = false
+        f.seconds = 1.1
+        let _ = Frames.draw(f)?
+        let then = half(Frames.read(.Motion)?, middle)
+        let a = f.camera.project(sizes.inner, v3(0.0, 0.0, 0.0)) ?? NOWHERE_ON_IT
+        let c = f.camera.project(sizes.inner, v3(-0.1, 0.0, 0.0)) ?? NOWHERE_ON_IT
+        let want = (c.x - a.x) / sizes.inner.width.to_f32()
+        if std.f32.abs(first) > 0.0001 || std.f32.abs(then - want) > std.f32.abs(want) * 0.05 { std.test.fail_msg("after a cut it moved $first, and then $then where it went $want of the picture") }
+    } catch { GpuError { why } => std.test.fail_msg(why) } } }
+}
+
+test "a surface function that asks for none of it stands on the texts it always had" {
+    let plain = "fn surface_of(at: Place, was: Made) -> Made { return was; }"
+    let texts = before_own(SURFACE_BEFORE, plain)
+    assert texts.len() == SURFACE_BEFORE.len
+    for i in 0..texts.len() { assert texts[i] == SURFACE_BEFORE[i] }
+    // And one that moves its points really has another vertex stage: these are replaced by their words.
+    let moved = before_own(SURFACE_BEFORE, "fn moved_of(at: Stands) -> vec3<f32> { return at.world; }")
+    let all = std.text.join(moved, "")
+    assert all.contains("out.clip = g.view_proj * vec4<f32>(own_world, 1.0);")
+    assert all.contains("out.now = (g.view_proj_still * vec4<f32>(own_world, 1.0)).xyw;")
+    assert all.contains("own_stands(own_was, p, own_time.y)")
+    // The same where the wind blows and where a frame is painted.
+    let blown = std.text.join(before_own([blown_of(whose_of(t)) for t in SURFACE_BEFORE], "fn moved_of("), "")
+    assert blown.contains("let own_was = (blown(it, foot_of(it.before),") && blown.contains("own_stands(own_was, p, own_time.y)") && blown.contains("vec4<f32>(own_world, 1.0);")
+}

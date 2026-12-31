@@ -1,0 +1,321 @@
+/// A model as the bytes of a GLB: the other way of `read`. What it writes, `read` gives back as it was, bit for bit, but for a glow
+/// brighter than 1, which is written as a colour and a strength, the last bit of a weight or a turn, and a picture that was packed with loss. Of nodes the parents come first and the rest in the order of the tree.
+namespace glb
+
+/// A picture as it lies in the file: its name, `image/png`, `image/jpeg` or `image/webp`, and its bytes, already packed.
+pub struct Packed { pub name: str, pub kind: str, pub bytes: Vec<u8> }
+
+/// What the file says about itself, beside the model.
+pub struct Told {
+    /// Who made it.
+    pub maker: str = "Duniya"
+    /// What was turned into something else on the way, and what was left behind: `read` gives both back.
+    pub said: Vec<str> = []
+    pub left: Vec<Warning> = []
+    pub more: u64 = 0
+    /// Parts that are meant to touch, by their nodes' names: `Brought.joins`, and `survey` holds them to it.
+    pub joins: Vec<(str, str)> = []
+    /// Colours at points as numbers of two bytes: half the room, and 65,536 steps.
+    pub tight: bool = false
+}
+pub struct Written { pub bytes: Vec<u8>, pub charged: u64 }
+
+/// Every picture of the model packed as a PNG, for `write`.
+pub fn Model.packed(m: Model) -> Vec<Packed> fails { Refusal } {
+    let out: Vec<Packed> = []
+    for p in m.pictures {
+        let i = image.Image { w: p.w, h: p.h, pixels: p.rgba.clone() }
+        let bytes = try { image.png_encode(i)? } catch { _ => fail no("bad_value", "", "the picture \"${p.name}\" of ${p.w} x ${p.h} dots cannot be packed", "give it four bytes a dot, by rows from the top") }
+        out.push(Packed { name: p.name.clone(), kind: "image/png", bytes: move bytes })
+    }
+    out
+}
+
+/// The model as a GLB. `pics` stand for `m.pictures`, one for each, in their order. No more than `most` bytes are asked for. The same model gives the same bytes on every machine.
+pub fn write(move m: Model, move pics: Vec<Packed>, told: Told, most: u64) -> Written fails { Refusal } {
+    if m.problem() is .Some(why) { fail no("bad_value", "", why, "mend the model before it is written") }
+    let u = glb.out.Writer { m: move m, pics: move pics, left: most, tight: told.tight }
+    let bytes = u.written(told)?
+    Written { bytes: move bytes, charged: most - u.left }
+}
+/// The writer: JSON on one side, one row of bytes on the other.
+namespace glb.out
+
+priv fn no(code: str, at: str, what: str, next: str) -> glb.Refusal { glb.Refusal { code: code.clone(), at: at.clone(), what: what.clone(), next: next.clone() } }
+struct Writer { m: glb.Model, pics: Vec<glb.Packed>, left: u64, tight: bool }
+fn Writer.charge(mut u: Writer, bytes: u64) fails { glb.Refusal } {
+    if bytes > u.left { fail no("too_large", "", "this needs $bytes bytes more, and ${u.left} are left of what a read may take", "make the model smaller, or raise Limits.max_bytes if you trust the file") }
+    u.left -= bytes
+}
+
+/// A GLB on its way: the numbers in one row, and the JSON that says what each stretch of them is.
+struct Sheet { bin: std.bytes.Bytes = std.bytes.Bytes.new(), views: Vec<str> = [], accessors: Vec<str> = [] }
+priv const FLOATS: u32 = 5126
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+priv fn list(all: Vec<str>) -> str { "[${std.text.join(all, ",")}]" }
+/// Numbers of the JSON. Every one was held to be finite before.
+priv fn numbers(v: [f32]) -> str { list([number(x) for x in v]) }
+priv fn number(x: f32) -> str { if x == x.round() && x.abs() < 1.0e9 { "${x.to_i64()}" } else { "$x" } }
+priv fn vec3(v: glb.Vec3) -> str { numbers([v.x, v.y, v.z]) }
+
+/// Says that the bytes from `from` on are one stretch, and gives its number.
+fn Sheet.view(mut w: Sheet, from: u64) -> u64 {
+    w.views.push("{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${w.bin.len() - from}}")
+    while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
+    w.views.len() - 1
+}
+fn Sheet.accessor(mut w: Sheet, view: u64, kind: u32, n: u64, sort: str, more: str) -> u64 {
+    w.accessors.push("{\"bufferView\":$view,\"componentType\":$kind,\"count\":$n,\"type\":\"$sort\"$more}")
+    w.accessors.len() - 1
+}
+priv fn sort_of(width: u64) -> str { match width { 1 => "SCALAR", 2 => "VEC2", 3 => "VEC3", 4 => "VEC4", _ => "MAT4" } }
+fn Writer.floats(mut u: Writer, mut w: Sheet, v: [f32], width: u64, more: str) -> u64 fails { glb.Refusal } {
+    u.charge(v.len() * 8)?
+    let from = w.bin.len()
+    for f in v { w.bin.push_u32_le(f.to_bits()) }
+    let at = w.view(from)
+    w.accessor(at, FLOATS, v.len() / width, sort_of(width), more)
+}
+fn Writer.wholes(mut u: Writer, mut w: Sheet, v: [u32], width: u64, most: u64) -> u64 fails { glb.Refusal } {
+    u.charge(v.len() * 8)?
+    let (from, small) = (w.bin.len(), most <= 65535)
+    for x in v { if small { w.bin.push_u16_le(x.to_u16()) } else { w.bin.push_u32_le(x) } }
+    let at = w.view(from)
+    w.accessor(at, if small { 5123 } else { 5125 }, v.len() / width, sort_of(width), "")
+}
+/// Numbers from 0 to 1, four a point, each in two bytes.
+fn Writer.shares(mut u: Writer, mut w: Sheet, v: [f32]) -> u64 fails { glb.Refusal } {
+    u.charge(v.len() * 8)?
+    let from = w.bin.len()
+    for f in v { w.bin.push_u16_le((std.f32.clamp(f, 0.0, 1.0) * 65535.0 + 0.5).to_u32().to_u16()) }
+    let at = w.view(from)
+    w.accessor(at, 5123, v.len() / 4, "VEC4", ",\"normalized\":true")
+}
+/// The lowest and the highest of each of three numbers, as every list of points must say them.
+priv fn bounds(v: [f32]) -> str {
+    let (lo, hi) = ([std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY], [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY])
+    for i in 0..v.len() {
+        lo[i % 3] = std.f32.min(lo[i % 3], v[i])
+        hi[i % 3] = std.f32.max(hi[i % 3], v[i])
+    }
+    ",\"min\":${numbers(lo)},\"max\":${numbers(hi)}"
+}
+/// Offsets of a morph. Most shapes of a face move a few of its points, so the others are not written.
+fn Writer.offsets(mut u: Writer, mut w: Sheet, v: [f32], point: bool) -> u64 fails { glb.Refusal } {
+    let n = v.len() / 3
+    let moved: Vec<u32> = [i.to_u32() for i in 0..n if v[i * 3] != 0.0 || v[i * 3 + 1] != 0.0 || v[i * 3 + 2] != 0.0]
+    let more = if point { bounds(v) } else { "" }
+    if moved.len() * 4 > n * 3 { return u.floats(mut w, v, 3, more)? }
+    let head = "\"componentType\":$FLOATS,\"count\":$n,\"type\":\"VEC3\"$more"
+    if moved.len() == 0 { w.accessors.push("{$head}"); return w.accessors.len() - 1 }
+    u.charge(moved.len() * 32)?
+    let from = w.bin.len()
+    for i in moved { w.bin.push_u32_le(i) }
+    let which = w.view(from)
+    let start = w.bin.len()
+    for i in moved { for c in 0..3u64 { w.bin.push_u32_le(v[i.to_u64() * 3 + c].to_bits()) } }
+    let what = w.view(start)
+    w.accessors.push("{$head,\"sparse\":{\"count\":${moved.len()},\"indices\":{\"bufferView\":$which,\"componentType\":5125},\"values\":{\"bufferView\":$what}}}")
+    w.accessors.len() - 1
+}
+
+/// The whole model as a GLB.
+fn Writer.written(mut u: Writer, told: glb.Told) -> Vec<u8> fails { glb.Refusal } {
+    let w = Sheet {}
+    let parts: Vec<str> = []
+    // Meshes: those of one node that lie side by side are parts of one, and nodes that show the same ones share it.
+    let shown: Map<u32, u64> = Map.new()
+    let meshes: Vec<str> = []
+    // In the order of the model's own list, whichever node comes first.
+    let rows: Vec<(u32, u32)> = [(n.first, n.shows) for n in u.m.nodes if n.shows > 0]
+    rows.sort_by { (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) }
+    for (first, n) in rows {
+        if shown.lookup(first) is .Some(_) { continue }
+        shown.insert(first, meshes.len())
+        meshes.push(u.mesh_json(mut w, first.to_u64(), n.to_u64())?)
+    }
+    // A model with no nodes shows all it has.
+    if u.m.nodes.is_empty() && u.m.meshes.len() > 0 { meshes.push(u.mesh_json(mut w, 0, u.m.meshes.len())?); u.m.nodes.push(glb.Node { place: glb.Transform.IDENTITY, first: 0, shows: 1 }); shown.insert(0, 0) }
+    let below: Vec<Vec<str>> = [[] for _n in u.m.nodes]
+    let top: Vec<str> = []
+    for i in 0..u.m.nodes.len() { let up = u.m.nodes[i].parent; if up < 0 { top.push("$i") } else { below[up.to_u64()].push("$i") } }
+    let nodes: Vec<str> = []
+    for i in 0..u.m.nodes.len() {
+        let n = u.m.nodes[i]
+        let j = "{\"name\":${quoted(n.name)}"
+        if n.by_matrix { let p = n.place; j.push(",\"matrix\":${numbers([p.x.x, p.x.y, p.x.z, 0.0, p.y.x, p.y.y, p.y.z, 0.0, p.z.x, p.z.y, p.z.z, 0.0, p.at.x, p.at.y, p.at.z, 1.0])}") }
+        if n.weights.len() > 0 { j.push(",\"weights\":${numbers(n.weights)}") }
+        if n.translation != glb.Vec3.ZERO { j.push(",\"translation\":${vec3(n.translation)}") }
+        if n.rotation != glb.Quat.IDENTITY { j.push(",\"rotation\":${numbers([n.rotation.x, n.rotation.y, n.rotation.z, n.rotation.w])}") }
+        if n.scale != glb.Vec3.ONE { j.push(",\"scale\":${vec3(n.scale)}") }
+        if below[i].len() > 0 { j.push(",\"children\":${list(below[i])}") }
+        if n.shows > 0 { j.push(",\"mesh\":${shown.lookup(n.first) ?? 0}"); if n.skin >= 0 { j.push(",\"skin\":${n.skin}") } }
+        j.push("}")
+        nodes.push(j)
+    }
+    let skins: Vec<str> = []
+    for i in 0..u.m.skeletons.len() {
+        let flat: Vec<f32> = []
+        for q in u.m.skeletons[i].inverse_bind { for f in q.m { flat.push(f) } }
+        let a = u.floats(mut w, flat, 16, "")?
+        skins.push("{${if u.m.skeletons[i].name.is_empty() { "" } else { "\"name\":${quoted(u.m.skeletons[i].name)}," }}\"joints\":${list(["$x" for x in u.m.skeletons[i].joints])},\"inverseBindMatrices\":$a}")
+    }
+    let clips: Vec<str> = []
+    for i in 0..u.m.clips.len() { clips.push(u.clip_json(mut w, i)?) }
+    let (images, textures, samplers, surfaces) = u.surfaces(mut w)?
+
+    let joins = if told.joins.is_empty() { "" } else { ",\"joins\":${list(["[${quoted(x.0)},${quoted(x.1)}]" for x in told.joins])}" }
+    parts.push("\"asset\":{\"version\":\"2.0\",\"generator\":${quoted(told.maker)},\"extras\":{\"duniya\":{\"said\":${list([quoted(x) for x in told.said])},\"left\":${list(["[${quoted(x.at)},${quoted(x.what)}]" for x in told.left])},\"more\":${told.more}$joins}}}")
+    let used: Vec<str> = []
+    for name in glb.READ { if name.starts_with("KHR_materials_") && surfaces.any({ x => x.contains("\"$name\"") }) { used.push("\"$name\"") } }
+    if textures.any({ x => x.contains("EXT_texture_webp") }) { used.push("\"EXT_texture_webp\"") }
+    if used.len() > 0 { parts.push("\"extensionsUsed\":${list(used)}") }
+    if used.contains("\"EXT_texture_webp\"") { parts.push("\"extensionsRequired\":[\"EXT_texture_webp\"]") }
+    parts.push("\"scene\":0,\"scenes\":[{${if u.m.name.is_empty() { "" } else { "\"name\":${quoted(u.m.name)}," }}\"nodes\":${list(top)}}]")
+    for (name, all) in [("nodes", nodes), ("meshes", meshes), ("skins", skins), ("animations", clips), ("materials", surfaces), ("textures", textures), ("samplers", samplers), ("images", images), ("accessors", w.accessors.clone()), ("bufferViews", w.views.clone())] { if all.len() > 0 { parts.push("\"$name\":${list(all)}") } }
+    if w.bin.len() > 0 { parts.push("\"buffers\":[{\"byteLength\":${w.bin.len()}}]") }
+    let json = std.bytes.Bytes.new()
+    json.push_str("{${std.text.join(parts, ",")}}")
+    while json.len() % 4 != 0 { json.push_byte(' ') }
+    let size = 12 + 8 + json.len() + (if w.bin.len() > 0 { 8 + w.bin.len() } else { 0 })
+    if size > 0xFFFFFFF0 { fail no("too_large", "", "it would be a GLB of $size bytes, and one has at most 4294967280", "make the model smaller") }
+    u.charge(size)?
+    let out = std.bytes.Bytes.new()
+    for x in [0x46546C67u32, 2, size.to_u32(), json.len().to_u32(), 0x4E4F534A] { out.push_u32_le(x) }
+    out.push_bytes(json.view_of())
+    if w.bin.len() > 0 {
+        out.push_u32_le(w.bin.len().to_u32())
+        out.push_u32_le(0x004E4942)
+        out.push_bytes(w.bin.view_of())
+    }
+    out.into_vec()
+}
+
+fn Writer.mesh_json(mut u: Writer, mut w: Sheet, first: u64, n: u64) -> str fails { glb.Refusal } {
+    let prims: Vec<str> = []
+    // Taken out of the model while it is written, for `u` counts the memory.
+    let mine: Vec<glb.Mesh> = []
+    for i in first..first + n { mine.push(std.mem.replace(mut u.m.meshes[i], glb.Mesh {})) }
+    for g in mine {
+        let a = "\"POSITION\":${u.floats(mut w, g.pos, 3, bounds(g.pos))?}"
+        // A mesh that is flat had none, and gets the same ones again.
+        if !g.flat { a.push(",\"NORMAL\":${u.floats(mut w, g.nrm, 3, "")?}") }
+        if g.tan.len() > 0 { a.push(",\"TANGENT\":${u.floats(mut w, g.tan, 4, "")?}") }
+        if g.uv.len() > 0 { a.push(",\"TEXCOORD_0\":${u.floats(mut w, g.uv, 2, "")?}") }
+        if g.uv2.len() > 0 { a.push(",\"TEXCOORD_1\":${u.floats(mut w, g.uv2, 2, "")?}") }
+        if g.color.len() > 0 { a.push(",\"COLOR_0\":${if u.tight { u.shares(mut w, g.color)? } else { u.floats(mut w, g.color, 4, "")? }}") }
+        if g.joints.len() > 0 { a.push(",\"JOINTS_0\":${u.wholes(mut w, g.joints, 4, u.m.nodes.len())?},\"WEIGHTS_0\":${u.floats(mut w, g.weights, 4, "")?}") }
+        let j = "{\"attributes\":{$a},\"indices\":${u.wholes(mut w, g.idx, 1, g.vertex_count())?}"
+        if g.material.to_u64() < u.m.materials.len() { j.push(",\"material\":${g.material}") }
+        if g.morphs.len() > 0 {
+            let to: Vec<str> = []
+            for h in g.morphs {
+                let t = "{\"POSITION\":${u.offsets(mut w, h.pos, true)?}"
+                if h.nrm.len() > 0 { t.push(",\"NORMAL\":${u.offsets(mut w, h.nrm, false)?}") }
+                t.push("}")
+                to.push(t)
+            }
+            j.push(",\"targets\":${list(to)}")
+        }
+        j.push("}")
+        prims.push(j)
+    }
+    let out = "{\"name\":${quoted(mine[0].name)},\"primitives\":${list(prims)}"
+    if mine[0].morphs.len() > 0 { out.push(",\"weights\":${numbers([h.weight for h in mine[0].morphs])},\"extras\":{\"targetNames\":${list([quoted(h.name) for h in mine[0].morphs])}}") }
+    out.push("}")
+    for i in 0..n { u.m.meshes[first + i].material = mine[i].material }
+    out
+}
+
+fn Writer.clip_json(mut u: Writer, mut w: Sheet, i: u64) -> str fails { glb.Refusal } {
+    let c = std.mem.replace(mut u.m.clips[i], glb.Clip {})
+    let (samplers, channels): (Vec<str>, Vec<str>) = ([], [])
+    // Most tracks of a take have their keys at the same moments: those are written once.
+    let known: Vec<(u64, u64)> = []
+    for t in c.tracks {
+        let when = u.moments_of(mut w, mut known, c, t.times)?
+        let v = u.floats(mut w, t.values, if t.path is .Rotation { 4 } else { 3 }, "")?
+        channels.push("{\"sampler\":${samplers.len()},\"target\":{\"node\":${t.node},\"path\":\"${match t.path { .Translation => "translation", .Rotation => "rotation", .Scale => "scale" }}\"}}")
+        samplers.push("{\"input\":$when,\"output\":$v${if t.step { ",\"interpolation\":\"STEP\"" } else { "" }}}")
+    }
+    for t in c.morphs {
+        let when = u.moments_of(mut w, mut known, c, t.times)?
+        let v = u.floats(mut w, t.values, 1, "")?
+        channels.push("{\"sampler\":${samplers.len()},\"target\":{\"node\":${t.node},\"path\":\"weights\"}}")
+        samplers.push("{\"input\":$when,\"output\":$v${if t.step { ",\"interpolation\":\"STEP\"" } else { "" }}}")
+    }
+    "{\"name\":${quoted(c.name)},\"samplers\":${list(samplers)},\"channels\":${list(channels)}}"
+}
+/// The accessor of these moments; `known` has the sum of each row that was written, with its number.
+fn Writer.moments_of(mut u: Writer, mut w: Sheet, mut known: Vec<(u64, u64)>, c: glb.Clip, times: [f32]) -> u64 fails { glb.Refusal } {
+    let h: u64 = times.len()
+    for t in times { h = mixed(h, t.to_bits().to_u64()) }
+    for k in known { if k.0 == h { return k.1 } }
+    let a = u.floats(mut w, times, 1, ",\"min\":[${number(times[0])}],\"max\":[${number(times[times.len() - 1])}]")?
+    if known.len() < 64 { known.push((h, a)) }
+    a
+}
+@overflow(wrap) priv fn mixed(h: u64, x: u64) -> u64 { let y = (h ^ x) * 0xFF51AFD7ED558CCD; y ^ (y >> 32) }
+
+/// Images, textures, samplers and materials.
+fn Writer.surfaces(mut u: Writer, mut w: Sheet) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) fails { glb.Refusal } {
+    let (images, textures, samplers, out): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    let webp: Vec<bool> = [p.kind == "image/webp" for p in u.pics]
+    for p in std.mem.take(mut u.pics) {
+        u.charge(p.bytes.len() * 2)?
+        let from = w.bin.len()
+        w.bin.push_bytes(p.bytes)
+        images.push("{\"name\":${quoted(p.name)},\"mimeType\":\"${p.kind}\",\"bufferView\":${w.view(from)}}")
+    }
+    let known: Map<str, u64> = Map.new()
+    for i in 0..u.m.materials.len() {
+        let k = u.m.materials[i]
+        // Each picture of the surface as a `{"index":n}`, or nothing.
+        let slot: Vec<str> = []
+        for s in [k.albedo_map, k.rough_metal_map, k.normal_map, k.occlusion_map, k.emissive_map, k.clearcoat_map, k.clearcoat_rough_map, k.clearcoat_normal_map] {
+            if s.picture < 0 { slot.push(""); continue }
+            let how = "{\"wrapS\":${wrap(s.wrap_u)},\"wrapT\":${wrap(s.wrap_v)},\"magFilter\":${if s.nearest { 9728u32 } else { 9729 }},\"minFilter\":9987}"
+            let q = known.lookup(how) ?? samplers.len()
+            if q == samplers.len() { samplers.push(how.clone()); known.insert(how, q) }
+            let t = if webp[s.picture.to_u64()] { "{\"sampler\":$q,\"extensions\":{\"EXT_texture_webp\":{\"source\":${s.picture}}}}" } else { "{\"sampler\":$q,\"source\":${s.picture}}" }
+            let at = known.lookup(t) ?? textures.len()
+            if at == textures.len() { textures.push(t.clone()); known.insert(t, at) }
+            slot.push("\"index\":$at${if s.second { ",\"texCoord\":1" } else { "" }}")
+        }
+        let j = "{\"name\":${quoted(if i < u.m.material_names.len() { u.m.material_names[i].clone() } else { "" })},\"pbrMetallicRoughness\":{\"baseColorFactor\":${numbers([k.albedo.x, k.albedo.y, k.albedo.z, k.opacity])},\"metallicFactor\":${number(k.metal)},\"roughnessFactor\":${number(k.rough)}"
+        if !slot[0].is_empty() { j.push(",\"baseColorTexture\":{${slot[0]}}") }
+        if !slot[1].is_empty() { j.push(",\"metallicRoughnessTexture\":{${slot[1]}}") }
+        j.push("}")
+        if !slot[2].is_empty() { j.push(",\"normalTexture\":{${slot[2]}${if k.normal_scale == 1.0 { "" } else { ",\"scale\":${number(k.normal_scale)}" }}}") }
+        if !slot[3].is_empty() { j.push(",\"occlusionTexture\":{${slot[3]}${if k.occlusion == 1.0 { "" } else { ",\"strength\":${number(k.occlusion)}" }}}") }
+        if !slot[4].is_empty() { j.push(",\"emissiveTexture\":{${slot[4]}}") }
+        let more: Vec<str> = []
+        let glow = std.f32.max(k.emissive.x, std.f32.max(k.emissive.y, k.emissive.z))
+        if glow > 0.0 {
+            j.push(",\"emissiveFactor\":${vec3(if glow > 1.0 { k.emissive.scale(1.0 / glow) } else { k.emissive })}")
+            if glow > 1.0 { more.push("\"KHR_materials_emissive_strength\":{\"emissiveStrength\":${number(glow)}}") }
+        }
+        if k.clearcoat > 0.0 {
+            let c = "\"KHR_materials_clearcoat\":{\"clearcoatFactor\":${number(k.clearcoat)},\"clearcoatRoughnessFactor\":${number(k.clearcoat_rough)}"
+            if !slot[5].is_empty() { c.push(",\"clearcoatTexture\":{${slot[5]}}") }
+            if !slot[6].is_empty() { c.push(",\"clearcoatRoughnessTexture\":{${slot[6]}}") }
+            if !slot[7].is_empty() { c.push(",\"clearcoatNormalTexture\":{${slot[7]}${if k.clearcoat_normal_scale == 1.0 { "" } else { ",\"scale\":${number(k.clearcoat_normal_scale)}" }}}") }
+            c.push("}")
+            more.push(c)
+        }
+        if k.transmission > 0.0 { more.push("\"KHR_materials_transmission\":{\"transmissionFactor\":${number(k.transmission)}}") }
+        if k.translucency > 0.0 { more.push("\"KHR_materials_diffuse_transmission\":{\"diffuseTransmissionFactor\":${number(k.translucency)}}") }
+        if k.ior != 1.5 { more.push("\"KHR_materials_ior\":{\"ior\":${number(k.ior)}}") }
+        if k.sheen != glb.Vec3.ZERO { more.push("\"KHR_materials_sheen\":{\"sheenColorFactor\":${vec3(k.sheen)},\"sheenRoughnessFactor\":${number(k.sheen_rough)}}") }
+        if k.unlit { more.push("\"KHR_materials_unlit\":{}") }
+        if more.len() > 0 { j.push(",\"extensions\":{${std.text.join(more, ",")}}") }
+        if k.alpha is .Mask && k.cutoff != 0.5 { j.push(",\"alphaCutoff\":${number(k.cutoff)}") }
+        if !(k.alpha is .Opaque) { j.push(",\"alphaMode\":\"${if k.alpha is .Mask { "MASK" } else { "BLEND" }}\"") }
+        if k.double_sided { j.push(",\"doubleSided\":true") }
+        j.push("}")
+        out.push(j)
+    }
+    (images, textures, samplers, out)
+}
+priv fn wrap(w: glb.Wrap) -> u32 { match w { .Repeat => 10497, .Mirror => 33648, .Clamp => 33071 } }

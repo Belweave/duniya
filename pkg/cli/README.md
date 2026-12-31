@@ -32,8 +32,8 @@ and put on every command's help, page and schema. The command line's own table o
 generated from that struct's fields, plus `--json`, which only the command line has.
 
 A command whose name has two parts may be typed as two words: `tape save FILE` is
-`tape-save FILE`, `session new a` is `session-new a`. Only when the first word is no command
-and the two together are one. `run FILE` runs a file of command lines; a saved tape is
+`tape-save FILE`, `session new a` is `session-new a`. The two words win when together they name a command
+unless the first is a process mode like `daemon`. `run FILE` runs a file of command lines; a saved tape is
 replayed with `tape-run`.
 
 **Help.** `duniya`, `duniya --help`, `duniya -h` and `duniya help` print one short page.
@@ -72,12 +72,13 @@ only package that provides the host, and besides tests `main` is the only place 
 
 | command | what it is | answered |
 |---|---|---|
-| `guide [TOPIC]` | how to work here; every page is made from the commands' definitions | here |
+| `guide [TOPIC or WORDS]` | how to work here; every page is made from the commands' definitions. With words that are no topic: the page of [`docs/how`](../../docs/how/README.md), or the part of a reference, that answers them (`src/how.blood`): `duniya guide a door that needs a key` | here |
 | `describe [COMMAND] [--usage] [--full] [--errors]` | one command's page, its short help, its definition as data, or every code | here |
 | `status` | what runs for this project and why; starts nothing | by the daemon if one runs, else here |
 | `session-new NAME`, `session-list`, `session-drop NAME` | the named sessions; a name that does not fit its grammar is refused with `bad_text` | by the daemon (`session-list` starts none) |
 | `load`, `list`, `show`, `game-state`, `move`, `push`, `step`, `rewind`, `look`, `swap`, `tape-save`, `tape-run`, `probe`, `measure` | a session's world; each is described in `pkg/daemon/README.md` | by the daemon (`list` and `show` start one too: a session kept by an earlier daemon wakes on first use) |
-| `new FOLDER [--git]` | a folder with a small game of one's own, from [`pkg/kit/starter`](../kit/README.md); it writes over nothing | here |
+| `doctor` | Check the pinned compiler, clang and starter files. Report the optional WebAssembly linker for pages. | here |
+| `new FOLDER [--bare] [--like NAME] [--git]`, `new --list` | a folder with a small game of one's own: the yard of [`pkg/kit/starter`](../kit/README.md), or one of [`starters/`](../../starters/README.md); it writes over nothing | here |
 | `play [--quiet] [--unseen FILE]` | that game in a window, a process of its own that takes edits; or the same loop with no window and no sound | here |
 | `film [FILE] [--ticks N]`, `listen [--ticks N]` | the last ticks of a game's own place once more, as an .mp4 and as what they sound like | by the daemon |
 | `app [--tape FILE]` | the game as an `.app` ([`pkg/ship`](../ship/README.md)), tried in an empty home | here |
@@ -197,6 +198,7 @@ each fault and its rule.
 | `said-over-mcp` | a text of a definition, a page or a menu that a client sending JSON would still read in the command line's form |
 | `lines-between-backticks` | a source line whose text spells a flag outside backticks, which no front could then say another way |
 | `tools-made-in-one-place` | `mcp.Tool`, `mcp.Schema`, `mcp.Catalog.new` or `mcpd.Shown {` anywhere but `pkg/mcp/src/server.blood` |
+| `how-pages` | a page of `docs/how`, `docs/from` or `docs/choose.md` that is longer than 59 lines, has a command's name, or is not the first that one of its own `Asked as:` words brings |
 | `guide-made-in-one-place` | `duniya.Line {` or `duniya.Page {` anywhere but `pkg/cli/src/book.blood` |
 
 How it knows a surface was generated: each front hands over what it really shows, as data.

@@ -1,0 +1,323 @@
+/// Sounds that are made while they sound: layers of waves and noise, each with its own rise and fall, its own filter, and one bending or beating another. What a
+/// bell or a motor is made of is not here: it is whoever's writes the layers. Nothing here asks for memory in a block, and no curve is asked of the system: the same
+/// layers are the same samples on every kind of machine.
+namespace sound
+
+/// What a layer repeats, or that it is noise. `Drawn` is one turn by numbers (`Layer.drawn`), a line from each to the next.
+@derive(Copy, Eq, Show) pub enum Wave { Sine, Triangle, Saw, Square, Pulse { width: f32 }, White, Pink, Drawn }
+@derive(Copy, Eq, Show) pub enum Pass { All, Low, High, Band }
+
+/// No layer, and no knob.
+pub const NONE: u32 = 0xFFFF_FFFF
+/// The most layers of one sound, and the most knobs.
+pub const LAYERS: u64 = 16
+pub const KNOBS: u64 = 8
+
+/// One layer. Every `*_by` is the place of a knob that multiplies the number beside it.
+pub struct Layer {
+    pub wave: Wave = Wave.Sine
+    /// Turns a second, at a rate of 1.
+    pub hz: f32 = 440.0
+    pub hz_by: u32 = NONE
+    pub loud: f32 = 1.0
+    pub loud_by: u32 = NONE
+    /// Seconds: silent, rising, full, falling to `sustain`, and falling to nothing once it is let go. A fall is told by when it is 60 dB down.
+    pub after: f32 = 0.0
+    pub attack: f32 = 0.004
+    pub hold: f32 = 0.0
+    pub decay: f32 = 0.0
+    /// 0 to 1. At 0 the layer is over once it has fallen.
+    pub sustain: f32 = 1.0
+    pub release: f32 = 0.05
+    /// So many times as high after `slides_in` seconds, on the way there by equal steps for the ear.
+    pub slides: f32 = 1.0
+    pub slides_in: f32 = 0.1
+    /// Up and down in pitch, so many times a second and so many cents each way.
+    pub sways: f32 = 0.0
+    pub sways_cents: f32 = 0.0
+    /// A layer further down the list that bends this one's wave, by so many radians when it is at 1; and one that this one is multiplied by.
+    pub bent_by: u32 = NONE
+    pub bend: f32 = 0.0
+    pub bend_by: u32 = NONE
+    pub times: u32 = NONE
+    /// Heard only in what it bends or beats.
+    pub mute: bool = false
+    pub pass: Pass = Pass.All
+    pub cut: f32 = 1000.0
+    pub cut_by: u32 = NONE
+    pub q: f32 = 0.707
+    pub drawn: Vec<f32> = []
+}
+
+/// A sound that is made: its layers.
+pub struct Made { pub name: str = "made", pub layers: Vec<Layer> = [] }
+
+/// Why it cannot be made, in words.
+pub fn Made.fault(p: Made) -> Option<str> {
+    if p.layers.is_empty() || p.layers.len() > LAYERS { return .Some("it has ${p.layers.len()} layers: 1 to $LAYERS") }
+    let heard = false
+    for i in 0..p.layers.len() {
+        let l: view Layer = p.layers[i]
+        let who = "layer ${i + 1}"
+        for x in [l.hz, l.loud, l.after, l.attack, l.hold, l.decay, l.sustain, l.release, l.slides, l.slides_in, l.sways, l.sways_cents, l.bend, l.cut, l.q] { if !x.is_finite() { return .Some("$who has a number that is none") } }
+        for x in [l.hz, l.loud, l.after, l.attack, l.hold, l.decay, l.sustain, l.release, l.slides_in, l.sways, l.cut] { if x < 0.0 { return .Some("$who has a number below 0") } }
+        if l.loud > 8.0 || l.sustain > 1.0 || !(l.slides > 0.0) || !(l.q > 0.0) { return .Some("$who: loud is 0 to 8, sustain 0 to 1, and what it slides by and its q are over 0") }
+        for k in [l.hz_by, l.loud_by, l.bend_by, l.cut_by] { if k != NONE && k.to_u64() >= KNOBS { return .Some("$who hangs on knob ${k + 1}, and there are $KNOBS") } }
+        for k in [l.bent_by, l.times] { if k != NONE && (k.to_u64() <= i || k.to_u64() >= p.layers.len()) { return .Some("$who is bent or beaten by layer ${k + 1}: that must be one further down the list") } }
+        if l.wave is .Pulse { width } && !(width > 0.0 && width < 1.0) { return .Some("$who is a pulse $width wide: over 0 and under 1") }
+        if l.wave is .Drawn {
+            if l.drawn.len() < 2 || l.drawn.len() > 2048 { return .Some("$who is drawn by ${l.drawn.len()} numbers: 2 to 2048") }
+            for x in l.drawn { if !(x >= -1.0 && x <= 1.0) { return .Some("$who is drawn with a number that is not -1 to 1") } }
+        }
+        if !l.mute { heard = true }
+    }
+    if !heard { return .Some("every layer is mute: nothing of it would be heard") }
+    .None
+}
+/// How long the longest of what is heard goes on once it is let go.
+fn Made.tail(p: Made) -> f32 { let t: f32 = 0.0; for l in p.layers { if !l.mute { t = std.f32.max(t, l.release) } }; t }
+fn Made.loudness(p: Made) -> f32 { let t: f32 = 0.0; for l in p.layers { if !l.mute { t += l.loud * 0.4 } }; std.f32.clamp(t, 0.01, 1.0) }
+
+@derive(Copy, Eq) enum Part { Waits, Rises, Holds, Falls, Goes, Over }
+/// One layer as it runs.
+@derive(Copy) struct Running {
+    part: Part = Part.Waits
+    e: f32 = 0.0
+    /// Samples that are left of waiting or holding, and how old the layer is.
+    left: u32 = 0
+    age: u32 = 0
+    phase: f32 = 0.0
+    sway: f32 = 0.0
+    step: f32 = 0.0
+    amp: f32 = 0.0
+    bend: f32 = 0.0
+    g: f32 = 0.0
+    fresh: bool = true
+    rng: Rng = Rng { s: 1 }
+    pink: Pink = Pink {}
+    s1: f32 = 0.0
+    s2: f32 = 0.0
+}
+/// The running layers of one voice.
+@derive(Copy) struct Rig { used: bool = false, run: [Running; 16] = [Running {}; 16], knobs: [f32; 8] = [1.0; 8], to: [f32; 8] = [1.0; 8], by: [f32; 8] = [0.0; 8] }
+
+fn samples(seconds: f32) -> u32 { (seconds.clamp(0.0, 600.0) * SR).to_u32() }
+fn Rig.begin(mut r: Rig, p: Made, seed: u32, knobs: [f32; 8]) {
+    r = Rig { used: true, knobs, to: knobs }
+    for i in 0..p.layers.len() { r.run[i] = Running { left: samples(p.layers[i].after), rng: Rng.new(seed ^ (i.to_u32() + 1) << 24) } }
+}
+fn Rig.let_go(mut r: Rig, p: Made) { for i in 0..p.layers.len() { if !(r.run[i].part is .Over) { r.run[i].part = if r.run[i].part is .Waits { Part.Over } else { Part.Goes } } } }
+fn Rig.over(r: Rig, p: Made) -> bool { for i in 0..p.layers.len() { if !p.layers[i].mute && !(r.run[i].part is .Over) { return false } }; true }
+/// Knobs reach what they are told within a tick, along a line.
+fn Rig.turn(mut r: Rig, k: u64, to: f32) { if k < KNOBS && to.is_finite() { r.to[k] = to; r.by[k] = (to - r.knobs[k]) / CONTROL_BLOCKS.to_f32() } }
+fn Rig.knobs_go(mut r: Rig) {
+    for k in 0..KNOBS {
+        if r.by[k] == 0.0 { continue }
+        let left = r.to[k] - r.knobs[k]
+        if left.abs() <= r.by[k].abs() * 1.001 { r.knobs[k] = r.to[k]; r.by[k] = 0.0 } else { r.knobs[k] += r.by[k] }
+    }
+}
+@inline fn knob(k: [f32; 8], at: u32) -> f32 { if at == NONE { 1.0 } else { k[at.to_u64()] } }
+
+/// The rise and fall over a block: `env[i]` for each sample. Each stretch is a loop of its own.
+@overflow(wrap) fn Running.rises(mut s: Running, l: Layer, mut env: [f32]) {
+    let n = env.len()
+    let i: u64 = 0
+    while i < n {
+        match s.part {
+            .Waits => {
+                let k = std.num.min(s.left.to_u64(), n - i)
+                for j in i..i + k { env[j] = 0.0 }
+                i += k
+                s.left -= k.to_u32()
+                if s.left == 0 { s.part = .Rises; s.e = 0.0 }
+            },
+            .Rises => {
+                let by = 1.0 / std.f32.max(l.attack * SR, 1.0)
+                while i < n && s.e < 1.0 { s.e += by; if s.e > 1.0 { s.e = 1.0 }; env[i] = s.e; i += 1 }
+                if s.e >= 1.0 { s.part = .Holds; s.left = samples(l.hold) }
+            },
+            .Holds => {
+                // One that has no fall stays where it is until it is let go.
+                let k = if l.decay == 0.0 && l.sustain >= 1.0 { n - i } else { std.num.min(s.left.to_u64(), n - i) }
+                for j in i..i + k { env[j] = 1.0 }
+                i += k
+                if !(l.decay == 0.0 && l.sustain >= 1.0) { s.left -= k.to_u32(); if s.left == 0 { s.part = .Falls } }
+            },
+            .Falls => {
+                let by = decay60(std.f32.max(l.decay, 0.003))
+                let e = s.e
+                for j in i..n { e = l.sustain + (e - l.sustain) * by; env[j] = e }
+                i = n
+                s.e = e
+                if l.sustain == 0.0 && e < 0.0001 { s.part = .Goes }
+            },
+            .Goes => {
+                let by = decay60(std.f32.max(l.release, 0.003))
+                let e = s.e
+                for j in i..n { e *= by; env[j] = e }
+                i = n
+                s.e = e
+                if e < 0.0001 { s.part = .Over }
+            },
+            .Over => { for j in i..n { env[j] = 0.0 }; i = n },
+        }
+    }
+}
+
+/// A sine of `p` turns to a millionth. Only sums and products, so it is the same everywhere.
+@inline fn turned_sin(p: f32) -> f32 {
+    let x = p - (p + 0.5).floor()
+    // Folded into the quarter about nought, where the series is short.
+    let y = if x > 0.25 { 0.5 - x } else if x < -0.25 { -0.5 - x } else { x }
+    let z = y * y
+    y * (6.2831853 + z * (-41.341702 + z * (81.605249 + z * (-76.705859 + z * 42.058693 - z * z * 15.09))))
+}
+/// What takes the edge off a jump (Välimäki and Huovilainen 2007).
+@inline fn eased(p: f32, d: f32) -> f32 {
+    if p < d { let t = p / d; t + t - t * t - 1.0 } else if p > 1.0 - d { let t = (p - 1.0) / d; t * t + t + t + 1.0 } else { 0.0 }
+}
+@inline fn part_of_turn(p: f32) -> f32 { p - p.floor() }
+
+/// How fast it turns now, in turns a sample.
+fn Running.pace(s: Running, l: Layer, hz: f32, age: f32) -> f32 {
+    let f = hz
+    if l.slides != 1.0 { f *= std.f32.exp2(std.f32.log2(l.slides) * std.f32.min(age / std.f32.max(l.slides_in * SR, 1.0), 1.0)) }
+    if l.sways > 0.0 && l.sways_cents != 0.0 { f *= std.f32.exp2(l.sways_cents / 1200.0 * turned_sin(s.sway)) }
+    std.f32.clamp(f / SR, 0.0, 0.5)
+}
+
+/// Makes the next `n` samples of layer `i` in its row of `rows`. Rows further down are made already.
+@overflow(wrap) fn Rig.layer(mut r: Rig, p: Made, i: u64, rate: f32, from: u64, mut rows: [f32]) {
+    let l: view Layer = p.layers[i]
+    let s = r.run[i]
+    let n = BLOCK - from
+    let env: [f32; 128] = [0.0; 128]
+    s.rises(l, mut env[from..BLOCK])
+    let hz = l.hz * knob(r.knobs, l.hz_by) * rate
+    s.age += n.to_u32()
+    s.sway = part_of_turn(s.sway + l.sways * n.to_f32() / SR)
+    let step1 = s.pace(l, hz, s.age.to_f32())
+    let amp1 = l.loud * knob(r.knobs, l.loud_by)
+    // Nothing is made that is too high to be heard: it would come back as something else.
+    let noise = l.wave is .White || l.wave is .Pink
+    if !noise { amp1 *= std.f32.clamp((0.46 - step1) * 25.0, 0.0, 1.0) }
+    let bend1 = l.bend * knob(r.knobs, l.bend_by) * 0.15915494
+    if s.fresh { s.step = s.pace(l, hz, 0.0); s.amp = amp1; s.bend = bend1 }
+    let part = 1.0 / n.to_f32()
+    let (d, dd) = (s.step, (step1 - s.step) * part)
+    let x: [f32; 128] = [0.0; 128]
+    let ph = s.phase
+    // Where in its turn each sample is, bent or not.
+    let at: [f32; 128] = [0.0; 128]
+    if !noise {
+        for k in from..BLOCK { d += dd; at[k] = ph; ph += d; if ph >= 1.0 { ph -= 1.0 } }
+        if l.bent_by != NONE && (s.bend != 0.0 || bend1 != 0.0) {
+            let by = rows[l.bent_by.to_u64() * BLOCK..(l.bent_by.to_u64() + 1) * BLOCK]
+            let (b, db) = (s.bend, (bend1 - s.bend) * part)
+            for k in from..BLOCK { b += db; at[k] = part_of_turn(at[k] + by[k] * b) }
+        }
+    }
+    let w = std.f32.max(step1, 0.00001)
+    match l.wave {
+        .Sine => for k in from..BLOCK { x[k] = turned_sin(at[k]) },
+        .Triangle => for k in from..BLOCK { let q = part_of_turn(at[k] + 0.25); x[k] = if q < 0.5 { 4.0 * q - 1.0 } else { 3.0 - 4.0 * q } },
+        .Saw => for k in from..BLOCK { let q = part_of_turn(at[k] + 0.5); x[k] = 2.0 * q - 1.0 - eased(q, w) },
+        .Square => for k in from..BLOCK { x[k] = square(at[k], 0.5, w) },
+        // One that is up for less than half of its turn is as much further up: its middle is nothing, and no loudspeaker is held pushed out.
+        .Pulse { width } => { let mean = 2.0 * width - 1.0; for k in from..BLOCK { x[k] = square(at[k], width, w) - mean } },
+        .White => for k in from..BLOCK { x[k] = s.rng.both() },
+        .Pink => for k in from..BLOCK { x[k] = s.pink.run(s.rng.both()) },
+        .Drawn => {
+            let m = l.drawn.len()
+            for k in from..BLOCK { let q = at[k] * m.to_f32(); let a = std.num.min(q.to_u64(), m - 1); let v = l.drawn[a]; x[k] = v + (l.drawn[(a + 1) % m] - v) * (q - a.to_f32()) }
+        },
+    }
+    if !(l.pass is .All) {
+        let g1 = std.f32.tan(3.1415927 * std.f32.clamp(l.cut * knob(r.knobs, l.cut_by) * rate, 5.0, 20000.0) / SR)
+        if s.fresh { s.g = g1 }
+        swept_through(l.pass, s.g, g1, 1.0 / l.q, mut s.s1, mut s.s2, mut x[from..BLOCK])
+        s.g = g1
+    }
+    let (a, da) = (s.amp, (amp1 - s.amp) * part)
+    for k in from..BLOCK { a += da; x[k] = x[k] * a * env[k] }
+    if l.times != NONE {
+        let by = rows[l.times.to_u64() * BLOCK..(l.times.to_u64() + 1) * BLOCK]
+        for k in from..BLOCK { x[k] *= by[k] }
+    }
+    copy(mut rows[i * BLOCK..i * BLOCK + BLOCK], x)
+    s.phase = ph
+    s.step = step1
+    s.amp = amp1
+    s.bend = bend1
+    s.fresh = false
+    r.run[i] = s
+}
+@inline fn square(p: f32, width: f32, w: f32) -> f32 { let q = part_of_turn(p + 1.0 - width); (if p < width { 1.0 } else { -1.0 }) + eased(p, w) - eased(q, w) }
+/// A state-variable filter whose pitch glides from `g0` to `g1` over the samples (Zavalishin): safe at any speed. What takes a division is worked out at every
+/// 32nd sample and is a line between.
+@overflow(wrap) fn swept_through(pass: Pass, g0: f32, g1: f32, k: f32, mut s1: f32, mut s2: f32, mut x: [f32]) {
+    let n = x.len()
+    let dg = (g1 - g0) / n.to_f32()
+    let (g, a1, i) = (g0, 1.0 / (1.0 + g0 * (g0 + k)), 0u64)
+    // What is heard is a sum of the three: the sound itself, the band, the low.
+    let (of_x, of_band, of_low): (f32, f32, f32) = match pass { .Low => (0.0, 0.0, 1.0), .Band => (0.0, k, 0.0), .High => (1.0, 0.0 - k, -1.0), .All => (1.0, 0.0, 0.0) }
+    let (p, q) = (s1, s2)
+    while i < n {
+        let end = std.num.min(i + 32, n)
+        let at = g0 + dg * end.to_f32()
+        let da = (1.0 / (1.0 + at * (at + k)) - a1) / (end - i).to_f32()
+        for j in i..end {
+            g += dg
+            a1 += da
+            let v = x[j]
+            let v1 = a1 * (p + g * (v - q))
+            let v2 = q + g * v1
+            p = 2.0 * v1 - p + TINY
+            q = 2.0 * v2 - q
+            x[j] = v * of_x + v1 * of_band + v2 * of_low
+        }
+        i = end
+    }
+    s1 = p
+    s2 = q
+}
+
+/// Fills `x[from..]` with the next of a made sound; what is before stays. False once it is over.
+fn Rig.run_block(mut r: Rig, p: Made, rate: f32, from: u64, mut rows: [f32], mut x: [f32]) -> bool {
+    r.knobs_go()
+    for k in 0..BLOCK { x[k] = 0.0 }
+    for j in 0..p.layers.len() {
+        let i = p.layers.len() - 1 - j
+        r.layer(p, i, rate, from, mut rows)
+        if !p.layers[i].mute { let row = rows[i * BLOCK..i * BLOCK + BLOCK]; for k in from..BLOCK { x[k] += row[k] } }
+    }
+    !r.over(p)
+}
+/// The same for one that nobody hears: only its time passes.
+fn Rig.skip_block(mut r: Rig, p: Made, rate: f32, from: u64) -> bool {
+    r.knobs_go()
+    let env: [f32; 128] = [0.0; 128]
+    for i in 0..p.layers.len() {
+        let l: view Layer = p.layers[i]
+        let s = r.run[i]
+        s.rises(l, mut env[from..BLOCK])
+        s.age += (BLOCK - from).to_u32()
+        s.sway = part_of_turn(s.sway + l.sways * (BLOCK - from).to_f32() / SR)
+        s.step = s.pace(l, l.hz * knob(r.knobs, l.hz_by) * rate, s.age.to_f32())
+        s.phase = part_of_turn(s.phase + s.step * (BLOCK - from).to_f32())
+        r.run[i] = s
+    }
+    !r.over(p)
+}
+/// Turns a second of the loudest layer that is heard and has a tone.
+fn Rig.sings(r: Rig, p: Made) -> f32 {
+    let (loud, hz) = (0.0f32, 0.0f32)
+    for i in 0..p.layers.len() {
+        let l: view Layer = p.layers[i]
+        if l.mute || l.wave is .White || l.wave is .Pink { continue }
+        let a = r.run[i].amp * r.run[i].e
+        if a > loud { loud = a; hz = r.run[i].step * SR }
+    }
+    hz
+}

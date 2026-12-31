@@ -99,3 +99,27 @@ Then `load --replace`, `step`, and `take` again: the cameras are where the cut h
 - **The world goes in sixtieths of a second.** At 60 and 30 pictures a second a cut falls on one. At 24 it can fall between two, and the camera is then up to 8 thousandths of a second off. The answer says where.
 - A shot that goes with somebody (`.trails`, `.follows`) is made as they go. Cut into its middle, it begins anew there, and it has no pictures after its cut.
 - A shot with a mark after its end lands sooner for it. `.lasts(5.0)` makes the move for five seconds, however much of it is seen; `cut-back` writes that where it is needed.
+
+## 5. How it is made: a film from behind the scenes
+
+`./duniya look --xray clay` lays a view of how the picture is made over it, and `--xray fineness+wire` two; `film` and `take` have the same. The names: `wire` `clay` `flat` `normals` `rough` `depth` `lights` `shadow` `occlusion` `reflections` `fog` `effects`
+`before-paint` `motion` `fineness` `crowd` `heat` `memory`. In a shot they come one after another, in seconds of the shot: `.peels(1.0, 1.2, .Wire, .Right)` has a line go to the right that leaves edges behind it, `.peels(4.0, 1.2, .Finished, .Grows)` brings the picture
+back in a circle, `.edges(2.0, 0.5, 0.4)` lays the edges over whatever there is, `.beside(6.0, 1.0, [.Clay, .Normals])` puts several side by side and `.together(9.0, 1.0)` ends that.
+
+**A second eye.** `.watches(kit.Watch { ghost: 0.4, pyramid: 60.0 })` makes the shot's camera one who looks on: only what the PLAYER's camera has drawn is there, as fine as it has it, and the rest is a thin ghost. So one sees the world come and go as they turn.
+With `rides: true` every place of the shot is counted from the player's camera, and `inset: 0.3` stands what that camera sees small in the upper right corner. `kit.own_eye("name")` is a shot through that camera itself. For one picture: `./duniya look --second --view from:0,60,-80:at:0,0,0`.
+
+**Over ticks that are over.** Cameras need not be in the game. A file with a `kit.Scene` in it, shots alone, films what this session has played, from a tick on, and changes nothing: `./duniya take --scene cameras.json --from 600 --counts`. Such a file is
+
+```json
+{"name": "from-above", "acts": [
+  {"when": 0.0, "does": {"Films": {"over": 0.0, "from": 0.0, "shot": {"name": "above", "by": "Nobody", "cues": [
+    {"Stands": {"when": 0.0, "eye": {"x": 0.0, "y": 14.0, "z": -12.0}}}, {"Looks": {"when": 0.0, "at": {"x": 0.0, "y": 0.0, "z": 2.0}}}],
+    "made": {"all": [{"To": {"when": 1.0, "over": 1.0, "made": "Fineness", "by": "Right"}}], "watch": {"ghost": 0.4, "pyramid": 12.0}}}}}},
+  {"when": 4.0, "does": {"Gives": {"over": 0.0}}}]}
+```
+
+A number that goes with a word stands under "0": `"by": {"Slants": {"0": 35.0}}`. `--counts` writes `counts.json` beside the take: for each picture the triangles, draws and copies, by fineness, what was left out, the milliseconds of each pass, and what it was that was drawn by the names of your level, most triangles first: to be drawn over the film, or to find what is dear.
+
+**A place that is streamed** (`kit.Streams`): in the view `memory` each thing has the colour of its page, green there, orange wanted, yellow on its way, red going, dark where only the coarsest is; `pages: true` in the `watch` puts a box round what moves. A picture by itself has all
+of its pages at once; with `--disk 8` a take has them as somebody who plays has, from a disk that brings eight megabytes a second.

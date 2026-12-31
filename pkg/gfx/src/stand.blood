@@ -9,22 +9,30 @@ namespace gfx
 pub const STAND_TOGETHER: u64 = 64
 
 /// Things that stand together: at most `STAND_TOGETHER`, those of one mesh behind each other. `before` and `now` of each are the same place.
-pub struct Stand { pub id: u64, pub things: Vec<Thing> }
+/// `passes`: it will not be there for long, so the chip gives its room away soon after nobody names it.
+pub struct Stand { pub id: u64, pub things: Vec<Thing>, pub passes: bool = false }
 /// `Stand.id` is made here and nowhere else.
-pub fn Stand.of(move things: Vec<Thing>) -> Stand {
+pub fn Stand.of(move things: Vec<Thing>) -> Stand { Stand { id: stand_id(things), things: move things } }
+fn stand_id(things: Vec<Thing>) -> u64 {
     let h: u64 = 1469598103934665603
     for t in things {
         h = shape_of(t.now, t.solid.index, h)
         h = mixed(mixed(mixed(mixed(h, t.material), if t.casts { 1 } else { 0 }), t.number), t.hidden_in)
         for x in [t.tint.r, t.tint.g, t.tint.b, t.lit, t.coarse] { h = mixed(h, x.to_bits()) }
+        if t.root is .Some(p) { for x in [p.x, p.y, p.z] { h = mixed(h, x.to_bits()) } }
+        // A thing that is seen from everywhere has the number it had before there was this.
+        if t.far > 0.0 || t.near > 0.0 { h = mixed(mixed(h, t.far.to_bits()), t.near.to_bits()) }
+        if t.sways > 0.0 { h = mixed(h, t.sways.to_bits()) }
+        for x in t.then { if x is .Some(m) { h = mixed(mixed(mixed(h, m.solid.index), m.far.to_bits()), if m.casts { 1 } else { 0 }) } }
     }
-    Stand { id: if h == 0 { 1 } else { h }, things: move things }
+    if h == 0 { 1 } else { h }
 }
 
 /// What a frame says of what stands: the groups, every material that is in them, and how many things that is.
 pub struct Stood { pub ids: Vec<u64> = [], pub materials: Vec<u32> = [], pub many: u64 = 0 }
 
-struct Lot { id: u64 = 0, things: Vec<Thing> = [], whose: Vec<u32> = [], changed: bool = false }
+/// `own`: it is of things that came together and go together (`put_together`): nobody else joins it.
+struct Lot { id: u64 = 0, things: Vec<Thing> = [], whose: Vec<u32> = [], changed: bool = false, own: bool = false }
 /// Where one is: in which lot, or still to be put in one.
 @derive(Copy) struct Seat { lot: u32 = NOT_THERE, at: u32 = 0 }
 const NOT_THERE: u32 = 0xFFFF_FFFF
@@ -35,6 +43,8 @@ pub struct Standing {
     priv lots: Vec<Lot> = []
     priv spots: Vec<Seat> = []
     priv free: Vec<u32> = []
+    /// Lots that had things of their own and have none now.
+    priv spare: Vec<u32> = []
     priv come: Vec<(u32, Thing)> = []
     /// How many things have each material.
     priv worn: Vec<u32> = []
@@ -98,6 +108,40 @@ pub fn Standing.take(mut s: Standing, id: u32) {
     s.lots[k].changed = true
     for i in x.at.to_u64()..s.lots[k].whose.len() { s.spots[s.lots[k].whose[i].to_u64()].at = i.to_u32() }
 }
+/// WHAT COMES TOGETHER AND GOES TOGETHER, as the plants of a field that is streamed: in groups of its own, so that nothing else is told anew when it comes or goes. Answers with what `take_together` wants. None of
+/// it can be changed or taken by itself.
+pub fn Standing.put_together(mut s: Standing, move things: Vec<Thing>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if things.is_empty() { return out }
+    let all = things
+    // Those of one mesh behind each other, and else in the order they came in.
+    all.sort_by { a, b => if a.solid.index != b.solid.index { a.solid.index.cmp(b.solid.index) } else { a.material.cmp(b.material) } }
+    let from: u64 = 0
+    while from < all.len() {
+        let to = std.num.min(from + STAND_TOGETHER, all.len())
+        let lot = Lot { changed: true, own: true }
+        for i in from..to { let t = all[i]; lot.things.push(Thing { before: t.now, ..t }); s.wears(t.material, true) }
+        let at = if try { s.spare.pop()? } is .Ok(x) { x } else { s.lots.push(Lot {}); (s.lots.len() - 1).to_u32() }
+        s.lots[at.to_u64()] = move lot
+        out.push(at)
+        from = to
+    }
+    s.same = false
+    out
+}
+pub fn Standing.take_together(mut s: Standing, lots: Vec<u32>) {
+    for at in lots {
+        let k = at.to_u64()
+        if k >= s.lots.len() || !s.lots[k].own { continue }
+        let had = std.mem.take(mut s.lots[k].things)
+        for t in had { s.wears(t.material, false) }
+        s.lots[k] = Lot {}
+        // It is nobody's until it is given out again: `own` keeps others from it.
+        s.lots[k].own = true
+        s.spare.push(at)
+        s.same = false
+    }
+}
 pub fn Standing.clear(mut s: Standing) { s = Standing {} }
 
 /// Fewer of a mesh than this lie among others by where they are; more have groups of their own.
@@ -111,14 +155,16 @@ fn woven(x: u32, y: u32, z: u32) -> u32 {
 }
 
 /// Puts those that came into groups: a few into what has room, many by where they stand.
-fn Standing.settle(mut s: Standing) {
+/// Call after laying out resident scenery to keep its spatial sort independent of the first frame.
+/// Unlike prime, this leaves the groups due for delivery with that frame.
+pub fn Standing.settle(mut s: Standing) {
     if s.come.is_empty() { return }
     let come = std.mem.take(mut s.come)
     if come.len() < 24 {
         for (id, t) in come {
             let to: Option<u64> = .None
             // The last ones are those that were begun for this.
-            for i in 0..std.num.min(s.lots.len(), 8) { let k = s.lots.len() - 1 - i; if to is .None && s.lots[k].things.len() < STAND_TOGETHER { to = .Some(k) } }
+            for i in 0..std.num.min(s.lots.len(), 8) { let k = s.lots.len() - 1 - i; if to is .None && !s.lots[k].own && s.lots[k].things.len() < STAND_TOGETHER { to = .Some(k) } }
             let k = to ?? s.lots.len()
             if k == s.lots.len() { s.lots.push(Lot {}) }
             s.joins(k, id, t)
@@ -147,7 +193,7 @@ fn Standing.settle(mut s: Standing) {
     for (key, i) in keys {
         let own = key >> 32
         // A mesh with many copies begins a group; what is few goes on in the last one.
-        if own != own_before || s.lots[s.lots.len() - 1].things.len() >= STAND_TOGETHER { s.lots.push(Lot {}) }
+        if own != own_before || s.lots[s.lots.len() - 1].own || s.lots[s.lots.len() - 1].things.len() >= STAND_TOGETHER { s.lots.push(Lot {}) }
         own_before = own
         let (id, t) = come[i.to_u64()]
         let k = s.lots.len() - 1
@@ -164,6 +210,18 @@ fn Standing.joins(mut s: Standing, lot: u64, id: u32, t: Thing) {
     for i in at..s.lots[lot].whose.len() { s.spots[s.lots[lot].whose[i].to_u64()] = Seat { lot: lot.to_u32(), at: i.to_u32() } }
 }
 
+/// Name the resident groups in place before loading a scene. The caller must upload
+/// `sent()` before drawing. Later changes still travel with their first frame.
+pub fn Standing.prime(mut s: Standing) {
+    if s.same { return }
+    s.settle()
+    for l in mut s.lots {
+        if !l.changed { continue }
+        l.id = if l.things.is_empty() { 0 } else { stand_id(l.things) }
+        l.changed = false
+    }
+}
+
 /// Says in a frame what stands, and brings along what no frame of this keeper had yet.
 pub fn Standing.into(mut s: Standing, mut f: Frame) {
     if !s.same {
@@ -173,6 +231,7 @@ pub fn Standing.into(mut s: Standing, mut f: Frame) {
             l.changed = false
             if l.things.is_empty() { l.id = 0; continue }
             let new = Stand.of(l.things.clone())
+            new.passes = l.own
             l.id = new.id
             f.brought.push(move new)
         }
@@ -187,19 +246,42 @@ pub fn Standing.into(mut s: Standing, mut f: Frame) {
 pub fn Standing.all(s: Standing) -> Vec<Stand> {
     let all = s.clone()
     all.settle()
-    [Stand.of(l.things.clone()) for l in all.lots if !l.things.is_empty()]
+    [Stand { passes: l.own, ..Stand.of(l.things.clone()) } for l in all.lots if !l.things.is_empty()]
 }
 /// Everything that stands, in no order that means anything.
+/// Those of what stands that are of one of these materials, by its number, and how many those are: a number that is another when one came or went.
+pub fn Standing.wearing(s: Standing, these: [bool]) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    for (_, t) in s.come { if t.material.to_u64() < these.len && these[t.material.to_u64()] { out.push(t) } }
+    for l in s.lots { for t in l.things { if t.material.to_u64() < these.len && these[t.material.to_u64()] { out.push(t) } } }
+    out
+}
+pub fn Standing.how_many_wear(s: Standing, these: [bool]) -> u64 { let n: u64 = 0; for i in 0..std.num.min(these.len, s.worn.len()) { if these[i] { n += s.worn[i].to_u64() } }; n }
 pub fn Standing.things(s: Standing) -> Vec<Thing> { let out: Vec<Thing> = [t for (_, t) in s.come]; for l in s.lots { for t in l.things { out.push(t) } }; out }
 
 // ---- as the renderer has it --------------------------------------------------------------------------
 
-/// Things of one mesh and one material that lie behind each other in a group.
-/// Things of a group behind each other that are of one mesh and one material. `least` and `most`: how many times as large as the mesh the smallest and the largest of them is.
-@derive(Copy) struct Stretch { solid: u32, material: u32, from: u32, count: u32, coarse: f32 = 1.0, hidden_in: u32 = 0, least: f32 = 0.0, most: f32 = 0.0 }
-/// A group on the chip: its place there is its place in the list, times `STAND_TOGETHER`. A ball that holds all of it, and one for each thing.
-struct Group { id: u64 = 0, centre: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }, radius: f32 = 0.0, stretches: Vec<Stretch> = [], balls: Vec<Ball> = [], casts: u64 = 0, materials: u32 = 0, used: u64 = 0 }
+/// Things of a group behind each other that are of one mesh and one material. `least` and `most`: how many times as large as the mesh the smallest and the largest of them is. `casts`: which of the group throw their shadow by this mesh.
+/// Where a thing has further meshes (`Thing.then`) a stretch of the same places stands here for each of them.
+@derive(Copy) struct Stretch { solid: u32, material: u32, from: u32, count: u32, coarse: f32 = 1.0, hidden_in: u32 = 0, least: f32 = 0.0, most: f32 = 0.0, near: f32 = 0.0, far: f32 = 0.0, ragged: f32 = 0.0, casts: u64 = 0 }
+/// A group on the chip: its place there is its place in the list, times `STAND_TOGETHER`. A ball that holds all of it, and one for each thing; and each thing's `stray`.
+struct Group { id: u64 = 0, centre: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }, radius: f32 = 0.0, stretches: Vec<Stretch> = [], balls: Vec<Ball> = [], strays: Vec<f32> = [], roots: Vec<V3> = [], casts: u64 = 0, materials: u32 = 0, used: u64 = 0, passes: bool = false }
 @derive(Copy) struct Ball { at: V3, r: f32 }
+
+/// One more thing of a group: it goes on a stretch of its kind that ends just before it, or begins one.
+fn Group.stretched(mut g: Group, s: Stretch, casts: bool, wide: f32) {
+    let bit = if casts { 1u64 << s.from } else { 0 }
+    g.casts |= bit
+    // Those of the thing before are the last ones, at most one for each of its meshes.
+    let n = g.stretches.len()
+    for k in n - std.num.min(n, 4)..n {
+        let l = g.stretches[k]
+        if l.from + l.count != s.from || l.solid != s.solid || l.material != s.material || l.coarse != s.coarse || l.hidden_in != s.hidden_in || l.near != s.near || l.far != s.far || l.ragged != s.ragged { continue }
+        g.stretches[k] = Stretch { count: l.count + 1, least: std.f32.min(l.least, wide), most: std.f32.max(l.most, wide), casts: l.casts | bit, ..l }
+        return
+    }
+    g.stretches.push(Stretch { least: wide, most: wide, casts: bit, ..s })
+}
 
 /// All groups that are on the chip, and the bytes of those that are to go there with this frame.
 struct KeptStands {
@@ -217,36 +299,59 @@ struct KeptStands {
 }
 /// So many frames a group is kept that none of them named, when its room is wanted.
 const STANDS_FOR: u64 = 4096
+/// And so many when the chip has far more of them than are seen: where something that stands is another in every picture, as marks on a road, each picture brings groups that no later one names,
+/// and 4096 pictures of them are more than a chip has room for (a race stopped after fifty seconds of it, 29 December 2026).
+const STANDS_IN_A_CROWD: u64 = 240
+/// More than this, and than four times what was seen last, is a crowd.
+const CROWD: u64 = 512
+/// Whose room the next group gets: the one that nobody named for longest, if that is long enough.
+fn KeptStands.room(k: KeptStands) -> Option<u32> {
+    // During the initial upload even the oldest possible group is too young to reuse.
+    if k.clock <= STANDS_IN_A_CROWD { return .None }
+    let least = if k.groups.len() > std.num.max(CROWD, k.here.len() * 4) { STANDS_IN_A_CROWD } else { STANDS_FOR }
+    let (to, oldest): (Option<u32>, u64) = (.None, k.clock)
+    for i in 0..k.groups.len() { if k.groups[i].used + (if k.groups[i].passes { STANDS_IN_A_CROWD } else { least }) < k.clock && k.groups[i].used < oldest { oldest = k.groups[i].used; to = .Some(i.to_u32()) } }
+    to
+}
 
 fn KeptStands.forget(mut k: KeptStands) { k = KeptStands {} }
 /// Takes up groups that are not there yet. `spans` says how large each mesh is.
 fn KeptStands.takes(mut k: KeptStands, brought: Vec<Stand>, spans: [SolidSpan]) fails { GpuError } {
     for b in brought {
-        if k.of.contains(b.id) { continue }
+        // One that is there from long ago is wanted again from now on: the next that comes must not take its room.
+        if k.of.get_cloned(b.id) is .Some(at) { k.groups[at.to_u64()].used = k.clock; continue }
         if b.things.is_empty() || b.things.len() > STAND_TOGETHER { fail GpuError { why: "a group of ${b.things.len()} things that stand: 1 to $STAND_TOGETHER" } }
-        let g = Group { id: b.id, used: k.clock }
+        let g = Group { id: b.id, used: k.clock, passes: b.passes }
         for i in 0..b.things.len() {
             let t = b.things[i]
             if t.solid.index.to_u64() >= spans.len() { fail GpuError { why: "a thing that stands names mesh ${t.solid.index} and there are ${spans.len()}" } }
+            if t.pose > 0 { fail GpuError { why: "a thing that hangs on a pose is among what stands: poses are a frame's own" } }
             if spans[t.solid.index.to_u64()].from > 0 { fail GpuError { why: "a figure's own mesh, ${t.solid.index}, is among what stands: it is bent anew in each frame" } }
             let (at, r) = ball_of(t.now, spans[t.solid.index.to_u64()])
+            // Every mesh of it lies in its ball.
+            for x in t.then { if x is .Some(m) {
+                if m.solid.index.to_u64() >= spans.len() || spans[m.solid.index.to_u64()].from > 0 { fail GpuError { why: "a thing that stands goes on as mesh ${m.solid.index}: there are ${spans.len()}, and a figure's own is none for it" } }
+                let (its, wide) = ball_of(t.now, spans[m.solid.index.to_u64()])
+                r = std.f32.max(r, its.sub(at).length() + wide)
+            } }
             g.balls.push(Ball { at, r })
-            if t.casts { g.casts |= 1u64 << i.to_u32() }
+            g.strays.push(stray(t.root ?? t.now.position))
+            g.roots.push(t.root ?? at)
             g.materials = std.num.max(g.materials, t.material + 1)
-            let (n, wide) = (g.stretches.len(), r / spans[t.solid.index.to_u64()].radius)
-            if n > 0 && g.stretches[n - 1].solid == t.solid.index && g.stretches[n - 1].material == t.material && g.stretches[n - 1].coarse == t.coarse && g.stretches[n - 1].hidden_in == t.hidden_in {
-                g.stretches[n - 1].count += 1
-                g.stretches[n - 1].least = std.f32.min(g.stretches[n - 1].least, wide)
-                g.stretches[n - 1].most = std.f32.max(g.stretches[n - 1].most, wide)
-            } else { g.stretches.push(Stretch { solid: t.solid.index, material: t.material, from: i.to_u32(), count: 1, coarse: t.coarse, hidden_in: t.hidden_in, least: wide, most: wide }) }
+            g.stretched(Stretch { solid: t.solid.index, material: t.material, from: i.to_u32(), count: 1, coarse: t.coarse, hidden_in: t.hidden_in, near: t.near, far: t.far, ragged: t.ragged }, t.casts, r / spans[t.solid.index.to_u64()].radius)
+            let from = t.far
+            for x in t.then { if x is .Some(m) {
+                if from <= 0.0 || (m.far > 0.0 && m.far <= from) { fail GpuError { why: "a thing that stands is seen without end, or to $from metres, and goes on as mesh ${m.solid.index} up to ${m.far}: each must end before the next one does" } }
+                g.stretched(Stretch { solid: m.solid.index, material: t.material, from: i.to_u32(), count: 1, coarse: t.coarse, hidden_in: t.hidden_in, near: from, far: m.far, ragged: t.ragged }, m.casts, r / spans[m.solid.index.to_u64()].radius)
+                from = m.far
+            } }
         }
         let (low, high) = (g.balls[0].at, g.balls[0].at)
         for x in g.balls { low = v3(std.f32.min(low.x, x.at.x), std.f32.min(low.y, x.at.y), std.f32.min(low.z, x.at.z)); high = v3(std.f32.max(high.x, x.at.x), std.f32.max(high.y, x.at.y), std.f32.max(high.z, x.at.z)) }
         g.centre = low.add(high).scale(0.5)
         for x in g.balls { g.radius = std.f32.max(g.radius, x.at.sub(g.centre).length() + x.r) }
-        let to: Option<u32> = .None
-        for i in 0..k.groups.len() { if k.groups[i].used + STANDS_FOR < k.clock { to = .Some(i.to_u32()); break } }
-        let at = to ?? k.groups.len().to_u32()
+        for i in 0..b.things.len() { if b.things[i].root is .Some(p) { g.radius = std.f32.max(g.radius, p.sub(g.centre).length()) } }
+        let at = k.room() ?? k.groups.len().to_u32()
         if at.to_u64() == k.groups.len() { k.groups.push(Group {}) } else { let _ = k.of.remove(k.groups[at.to_u64()].id) }
         k.of.insert(b.id, at)
         k.groups[at.to_u64()] = move g
@@ -279,5 +384,11 @@ fn put_thing(mut out: Vec<u8>, t: Thing, cut: bool, number: u32, old: u32) {
     put_place(mut out, if cut { t.now } else { t.before })
     let c = t.now.scale
     put3(mut out, v3(1.0 / std.f32.max(c.x * c.x, 0.000001), 1.0 / std.f32.max(c.y * c.y, 0.000001), 1.0 / std.f32.max(c.z * c.z, 0.000001)), 1.0 - std.f32.clamp(t.lit, 0.0, 1.0))
-    for x in [t.material, number, old, tint_word(t.tint)] { out.push_u32_le(x) }
+    for x in [t.material | sway_byte(t.sways), number, old, tint_word(t.tint)] { out.push_u32_le(x) }
+}
+
+/// Groups named by a previous frame or by `prime`, for a chip that has none of them. Leave new and changed groups to the next frame. Settling a copy before
+/// that frame adds its things can put the same scenery into two different sets of groups, both of which would take room on the chip.
+pub fn Standing.sent(s: Standing) -> Vec<Stand> {
+    [Stand { id: l.id, things: l.things.clone(), passes: l.own } for l in s.lots if !l.changed && l.id != 0]
 }

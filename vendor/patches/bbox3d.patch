@@ -1,0 +1,190 @@
+bbox3d 0.2.3, one thing of ours.
+
+`World.save_state` writes every hull, mesh and height field of the world out as bytes each time, only to find its number in the table. With a ground of
+320,000 triangles that was 9.7 ms for a state of 11 kB (x86-64 Linux, 30 December 2026, `sim.costs.main`), and 0.004 ms with this. `save_state_by` is
+`save_state` with the numbers kept from one time to the next: the same bytes and the same table. A thing is known again by a stamp that a world's list of
+hulls or meshes gives once and never twice, so another mesh at the same place is not taken for it. `save_state` itself is what it was.
+Held by `pkg/phys/src/shapes_tests.blood` ("a state written by the numbers that are remembered .."); planted fault, seen to fail: `number_at` without
+its two comparisons. Not told to bbox3d yet.
+
+It goes when a release of bbox3d has it: take that release and delete this file.
+tools/vendor.sh lays it on.
+
+diff --git a/pkg/bbox3d/core/shared_table.blood b/pkg/bbox3d/core/shared_table.blood
+index e80a5f9..a177cf4 100644
+--- a/pkg/bbox3d/core/shared_table.blood
++++ b/pkg/bbox3d/core/shared_table.blood
+@@ -16,9 +16,12 @@ pub struct SharedTable<T> {
+     priv ids: IdPool
+     /// From the hash of an item to where it is.
+     priv by_hash: Map<u64, i32>
++    /// Which item of all that this table ever had is at each place: counted from 1, never given twice. 0 at a place that is free.
++    priv stamps: Vec<u64>
++    priv stamped: u64
+ }
+ 
+-pub fn SharedTable.new<T>() -> SharedTable<T> { SharedTable { items: [], uses: [], ids: IdPool.new(), by_hash: Map.new() } }
++pub fn SharedTable.new<T>() -> SharedTable<T> { SharedTable { items: [], uses: [], ids: IdPool.new(), by_hash: Map.new(), stamps: [], stamped: 0 } }
+ 
+ /// Where an item like this one is, or `NONE`.
+ priv fn find_alike<T: Shareable>(table: SharedTable<T>, item: T) -> i32 {
+@@ -41,10 +44,13 @@ pub fn SharedTable.add<T: Shareable + std.Clone>(mut table: SharedTable<T>, item
+     if id == count_of(table.items) {
+         table.items.push(item.clone())
+         table.uses.push(1)
++        table.stamps.push(0)
+     } else {
+         table.items[id.to_u64()] = item.clone()
+         table.uses[id.to_u64()] = 1
+     }
++    table.stamped += 1
++    table.stamps[id.to_u64()] = table.stamped
+     if !table.by_hash.contains(item.content_hash()) { let _ = table.by_hash.insert(item.content_hash(), id) }
+     id
+ }
+@@ -68,6 +74,7 @@ pub fn SharedTable.remove<T: Shareable>(mut table: SharedTable<T>, id: i32) {
+         }
+     }
+     table.items[at] = T.nothing()
++    table.stamps[at] = 0
+     table.ids.release(id)
+ }
+ 
+diff --git a/pkg/bbox3d/recording/geometry_table.blood b/pkg/bbox3d/recording/geometry_table.blood
+index 3ba445a..22de270 100644
+--- a/pkg/bbox3d/recording/geometry_table.blood
++++ b/pkg/bbox3d/recording/geometry_table.blood
+@@ -202,12 +202,44 @@ priv fn read_table(mut r: ByteReader) -> GeometryTable fails { RecordingError }
+ @inline
+ priv fn bytes_hash(kind: u8, bytes: [u8]) -> u64 { if kind == COMPOUND_BYTES { rapidhash(bytes) } else { std.bytes.load_u64_le(bytes, 8) } }
+ 
+-/// Which number everything that shapes are made of in a world has, for as long as one image is written.
+-priv struct SolidMap { hulls: Vec<i32>, meshes: Vec<i32>, fields: Vec<i32>, compounds: Vec<i32> }
++/// Which number in a table each thing has that the shapes of a world are made of, so that it is written out and looked for once and not for every image.
++/// It is of one world and one table: whoever loads a state into the world or puts another table in the table's place begins a new one.
++pub struct SolidNumbers { priv hulls: Vec<Numbered>, priv meshes: Vec<Numbered>, priv fields: Vec<Numbered>, priv compounds: Vec<Numbered> }
+ 
+-priv fn new_solid_map(s: Solids) -> SolidMap {
+-    SolidMap {
+-        hulls: Vec.filled(s.hulls.items.len(), NONE), meshes: Vec.filled(s.meshes.items.len(), NONE), fields: Vec.filled(s.fields.items.len(), NONE),
+-        compounds: Vec.filled(s.compounds.items.len(), NONE),
+-    }
++/// The item that was at a place, by its stamp, and its number. A place that got another item since has another stamp.
++@derive(Copy)
++priv struct Numbered { stamp: u64 = 0, number: u32 = 0 }
++
++pub fn SolidNumbers.new() -> SolidNumbers { SolidNumbers { hulls: [], meshes: [], fields: [], compounds: [] } }
++
++/// Forgets all numbers.
++pub fn SolidNumbers.clear(mut n: SolidNumbers) { n.hulls.clear(); n.meshes.clear(); n.fields.clear(); n.compounds.clear() }
++
++/// The number of the item at place `k`, if it is known. The table must have a thing of the kind and the hash there: a number of another table is not taken.
++priv fn number_at(known: Vec<Numbered>, k: u64, stamp: u64, t: GeometryTable, kind: u8, hash: u64) -> Option<u32> {
++    if k >= known.len() || known[k].stamp != stamp { return .None }
++    let i = known[k].number.to_u64()
++    if i >= t.entries.len() || t.entries[i].kind != kind { return .None }
++    // A compound's bytes have no hash in them, and to reckon it is what this saves.
++    if kind != COMPOUND_BYTES && bytes_hash(kind, t.entries[i].bytes.view_of()) != hash { return .None }
++    .Some(known[k].number)
++}
++
++priv fn know_number(mut known: Vec<Numbered>, k: u64, stamp: u64, number: u32) -> u32 {
++    while known.len() <= k { known.push(Numbered {}) }
++    known[k] = Numbered { stamp: stamp, number: number }
++    number
++}
++
++priv fn number_of_hull_at(mut n: SolidNumbers, mut t: GeometryTable, s: SharedTable<Hull>, k: u64) -> u32 {
++    number_at(n.hulls, k, s.stamps[k], t, HULL_BYTES, s.items[k].hash) ?? { know_number(mut n.hulls, k, s.stamps[k], intern_hull(mut t, s.items[k])) }
++}
++priv fn number_of_mesh_at(mut n: SolidNumbers, mut t: GeometryTable, s: SharedTable<Mesh>, k: u64) -> u32 {
++    number_at(n.meshes, k, s.stamps[k], t, MESH_BYTES, s.items[k].hash) ?? { know_number(mut n.meshes, k, s.stamps[k], intern_mesh(mut t, s.items[k])) }
++}
++priv fn number_of_field_at(mut n: SolidNumbers, mut t: GeometryTable, s: SharedTable<HeightField>, k: u64) -> u32 {
++    number_at(n.fields, k, s.stamps[k], t, HEIGHT_BYTES, s.items[k].hash) ?? { know_number(mut n.fields, k, s.stamps[k], intern_field(mut t, s.items[k])) }
++}
++priv fn number_of_compound_at(mut n: SolidNumbers, mut t: GeometryTable, s: SharedTable<Compound>, k: u64) -> u32 {
++    number_at(n.compounds, k, s.stamps[k], t, COMPOUND_BYTES, 0) ?? { know_number(mut n.compounds, k, s.stamps[k], intern_compound(mut t, s.items[k])) }
+ }
+diff --git a/pkg/bbox3d/recording/image_write.blood b/pkg/bbox3d/recording/image_write.blood
+index eac3cfa..3adeecb 100644
+--- a/pkg/bbox3d/recording/image_write.blood
++++ b/pkg/bbox3d/recording/image_write.blood
+@@ -16,6 +16,12 @@ priv const EXTRA_MAGIC: u32 = 0x33584242
+ /// Appends a world. Its hulls and meshes go to `shapes`, and the image has only their numbers. With `own` it also has what Box3D leaves out: the data of
+ /// the user, what ended since the last step, which the next one has yet to tell, and the counters that a step does not always begin again.
+ priv fn write_image(w: World, mut shapes: GeometryTable, mut out: std.bytes.Bytes, own: bool) {
++    let numbers = SolidNumbers.new()
++    write_image_by(w, mut shapes, mut numbers, mut out, own)
++}
++
++/// The same by the numbers that an image before it left.
++priv fn write_image_by(w: World, mut shapes: GeometryTable, mut numbers: SolidNumbers, mut out: std.bytes.Bytes, own: bool) {
+     for n in [IMAGE_MAGIC, IMAGE_VERSION, IMAGE_LAYOUT, 0] { out.push_u32_le(n) }
+     write_settings(w, mut out)
+     write_ids(w.body_ids, mut out)
+@@ -27,7 +33,7 @@ priv fn write_image(w: World, mut shapes: GeometryTable, mut out: std.bytes.Byte
+     let names = NameList.new()
+     write_sets(w, mut out)
+     write_bodies(w, mut out, mut names, own)
+-    write_shapes(w, mut shapes, mut out, mut names, own)
++    write_shapes(w, mut shapes, mut numbers, mut out, mut names, own)
+     out.push_u32_le(w.fat_aabbs.len().to_u32())
+     for box in w.fat_aabbs {
+         let at = make_place(mut out, 24)
+@@ -157,8 +163,7 @@ priv fn write_bodies(w: World, mut out: std.bytes.Bytes, mut names: NameList, ow
+     }
+ }
+ 
+-priv fn write_shapes(w: World, mut shapes: GeometryTable, mut out: std.bytes.Bytes, mut names: NameList, own: bool) {
+-    let known = new_solid_map(w.solids)
++priv fn write_shapes(w: World, mut shapes: GeometryTable, mut numbers: SolidNumbers, mut out: std.bytes.Bytes, mut names: NameList, own: bool) {
+     out.push_u32_le(w.shapes.len().to_u32())
+     for i in 0..w.shapes.len() {
+         let s = if w.shapes[i].id == NONE { Shape { generation: w.shapes[i].generation } } else { w.shapes[i] }
+@@ -189,25 +194,17 @@ priv fn write_shapes(w: World, mut shapes: GeometryTable, mut out: std.bytes.Byt
+                 push_f32(mut out, capsule.radius)
+             }
+             .Hull { hull } => {
+-                let k = hull.to_u64()
+-                if known.hulls[k] == NONE { known.hulls[k] = intern_hull(mut shapes, w.solids.hulls.items[k]).to_i32() }
+-                push_i32(mut out, known.hulls[k])
++                out.push_u32_le(number_of_hull_at(mut numbers, mut shapes, w.solids.hulls, hull.to_u64()))
+             }
+             .Mesh { mesh, scale } => {
+-                let k = mesh.to_u64()
+-                if known.meshes[k] == NONE { known.meshes[k] = intern_mesh(mut shapes, w.solids.meshes.items[k]).to_i32() }
+-                push_i32(mut out, known.meshes[k])
++                out.push_u32_le(number_of_mesh_at(mut numbers, mut shapes, w.solids.meshes, mesh.to_u64()))
+                 push_vec3(mut out, scale)
+             }
+             .HeightField { field } => {
+-                let k = field.to_u64()
+-                if known.fields[k] == NONE { known.fields[k] = intern_field(mut shapes, w.solids.fields.items[k]).to_i32() }
+-                push_i32(mut out, known.fields[k])
++                out.push_u32_le(number_of_field_at(mut numbers, mut shapes, w.solids.fields, field.to_u64()))
+             }
+             .Compound { compound } => {
+-                let k = compound.to_u64()
+-                if known.compounds[k] == NONE { known.compounds[k] = intern_compound(mut shapes, w.solids.compounds.items[k]).to_i32() }
+-                push_i32(mut out, known.compounds[k])
++                out.push_u32_le(number_of_compound_at(mut numbers, mut shapes, w.solids.compounds, compound.to_u64()))
+             }
+         }
+     }
+diff --git a/pkg/bbox3d/recording/snapshot.blood b/pkg/bbox3d/recording/snapshot.blood
+index 8ab06b2..f3c35db 100644
+--- a/pkg/bbox3d/recording/snapshot.blood
++++ b/pkg/bbox3d/recording/snapshot.blood
+@@ -9,6 +9,11 @@ namespace bbox3d
+ /// It has all that a step keeps, the names, the data of the user, what ended since the last step, and the counters. It has not the events of the last step.
+ pub fn World.save_state(w: World, mut shapes: GeometryTable, mut out: std.bytes.Bytes) { write_image(w, mut shapes, mut out, true) }
+ 
++/// `save_state` for a world that is saved again and again: the same bytes, and the same table. A hull, a mesh, a height field and a compound are written out and
++/// looked for the first time only; after it `numbers` says which each is. Keep one of these beside the table, and `clear` it whenever the world loads a state or
++/// the table is another one.
++pub fn World.save_state_by(w: World, mut shapes: GeometryTable, mut numbers: SolidNumbers, mut out: std.bytes.Bytes) { write_image_by(w, mut shapes, mut numbers, mut out, true) }
++
+ /// Makes the world the one that `save_state` wrote, whatever is in it now. The ids are those of then. It keeps its own number, `WorldDef.world`, its own user data,
+ /// and its capacity hints. Its recording, if there is one, ends. Nonfinite simulation values give `.Broken`.
+ /// If loading fails, the world is unchanged.

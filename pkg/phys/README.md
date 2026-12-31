@@ -151,11 +151,14 @@ w.load_state(saved.view_of())?          // the world that was saved, to the byte
 | `World.list_shapes()` | gives new shapes their numbers now. `step` and `remove_body` do it; call it at the end of a tick that may have made shapes after its step | |
 | `World.save_whole(mut out)` | the state and what the shapes are made of: for another process or another day | |
 | `World.from_whole(data)` | the world `save_whole` wrote | `BadState` |
-| `World.find_nan()` | the first float that is not a number among every body's position, rotation and velocities: `Option<NanAt>` with `body`, `index`, `field` such as `linear_velocity.y` | `Refusal` |
+| `World.find_nan()` | the first float that is not a number among the positions, rotations and velocities of the bodies that can move: `Option<NanAt>` with `body`, `index`, `field` such as `linear_velocity.y` | `Refusal` |
 
 **Bytes that were changed are refused by the hash in the header**, before bbox3d reads one. bbox3d checks the shape of what it
 reads and not its numbers: a snapshot with a hundred bytes overwritten by `FF` was taken, looked sound through every call,
 and a step later a body's angular velocity was not a number. Between ticks a `save_state` asks for memory about 30 times.
+
+**What a shape is made of is written out once**, when it is new, and not for every state: `World` keeps the number of each hull and mesh (`vendor/patches/bbox3d.patch`), so a ground of
+320,000 triangles costs a state 4 µs and not 9.7 ms. A fixed body still costs one its 690 bytes and about 0.15 µs each time (x86-64 Linux, `sim.costs.main`).
 
 **A state is refused by a world whose shapes are made of other things.** bbox3d's snapshot names a
 hull or a mesh by its number in a table and does not hold it. The header says what the table was,
@@ -229,7 +232,7 @@ tape's to say, and it is no guarantee. It costs every body awake: a mean of 51 a
   holds it, and it is inside the moving one.
 - A body only partly over a box of water floats as if all of it were in.
 - A mesh is one-sided, and two meshes do not touch.
-- `find_nan` reads thirteen floats a body. Contact points, impulses, joints and sleep timers are not read: no call of bbox3d gives them.
+- `find_nan` reads thirteen floats of a body that is not fixed, and nothing of a fixed one: no step writes to it. Contact points, impulses, joints and sleep timers are not read: no call of bbox3d gives them.
 
 ## `phys.testworld`
 

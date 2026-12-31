@@ -1,0 +1,174 @@
+/// Gamepads of Linux, through the kernel's own files (`/dev/input/event*`): what is held is asked of the kernel at every look, and what is felt goes back as a force-feedback effect of a fifth of a second, told anew ten times a
+/// second and whenever it changed. So a program that hangs or dies leaves no pad shaking.
+///
+/// What it cannot do: the kernel knows a heavy and a light motor and no sides, no triggers that push back and no lamp; the touchpad and the sensors of a pad are files of their own and are not read.
+/// A user has to be allowed to write to the files (most desktops allow whoever sits there); where they may only read, the pad plays and does not shake.
+namespace host
+
+pub extern service LinuxPadFiles {
+    @target(os: "linux") fn open_file(@ptr name: [u8], flags: i32) -> i32 = "open"
+    @target(os: "linux") fn close_file(fd: i32) -> i32 = "close"
+    @target(os: "linux") fn asks(fd: i32, what: u64, @ptr mut words: [u32]) -> i32 = "ioctl"
+    @target(os: "linux") fn write_file(fd: i32, @ptr what: [u32], bytes: u64) -> i64 = "write"
+}
+
+const READS: i32 = 0x800
+const WRITES_TOO: i32 = 0x802
+// The kernel's numbers for what is asked: who it is, what keys it has and which are down, which axes, what it can shake; and an effect that is handed over.
+const ASKS_WHO: u64 = 0x80084502
+const ASKS_KEYS: u64 = 0x80604521
+const ASKS_DOWN: u64 = 0x80604518
+const ASKS_AXES: u64 = 0x80084523
+const ASKS_FORCES: u64 = 0x80104535
+const ASKS_AXIS: u64 = 0x80184540
+const TAKES_FORCE: u64 = 0x40304580
+/// The kernel's key of each of `PAD_BUTTONS`, by where it lies.
+const LINUX_KEYS: [u32; 15] = [0x130, 0x131, 0x134, 0x133, 0x136, 0x137, 0x13d, 0x13e, 0x220, 0x221, 0x222, 0x223, 0x13b, 0x13a, 0]
+/// How many files are looked through, and after how many looks again for new ones: two seconds.
+const FILES: u32 = 64
+const LOOKS_AGAIN: u32 = 120
+
+/// One pad that is open.
+struct LinuxPad {
+    fd: i32
+    file: u32
+    id: u64
+    kind: u64
+    make: PadMake
+    writes: bool
+    /// Which of its axes there are, by the kernel's numbers.
+    axes: u32
+    crosses: bool
+    effect: i32 = -1
+    sent: felt.Motors = felt.Motors {}
+    /// Looks since it was told last.
+    ago: u32 = 1000
+    swell: felt.Swell = felt.Swell {}
+    state: PadState = PadState {}
+}
+pub struct LinuxPads { priv all: Vec<LinuxPad> = [], priv next: u64 = 1, priv looks: u32 = 0, priv last: u64 = 0, priv open_ones: u32 = 0 }
+
+fn opened(n: u32, flags: i32) -> i32 needs { LinuxPadFiles } {
+    if std.os.target() is std.os.Os.Linux {
+        // As C wants it, with a nought at its end.
+        let name = std.bytes.of_str("/dev/input/event$n")
+        name.push(0)
+        return LinuxPadFiles.open_file(name.view_of(), flags)
+    }
+    -1
+}
+fn asked_of(fd: i32, what: u64, mut words: [u32]) -> bool needs { LinuxPadFiles } {
+    if std.os.target() is std.os.Os.Linux { return LinuxPadFiles.asks(fd, what, mut words) >= 0 }
+    false
+}
+fn shut(fd: i32) needs { LinuxPadFiles } { if std.os.target() is std.os.Os.Linux { let _ = LinuxPadFiles.close_file(fd) } }
+fn bit_in(words: [u32], n: u32) -> bool { words[(n / 32).to_u64()] >> (n % 32) & 1 == 1 }
+
+/// An axis from -1 to 1 by its own ends; one with no ends is at rest.
+fn even(now: i32, least: i32, most: i32) -> f32 { if most <= least { 0.0 } else { between((now.to_f32() - least.to_f32()) / (most.to_f32() - least.to_f32()) * 2.0 - 1.0, -1.0, 1.0) } }
+
+/// Looks for pads that were plugged in, now and then.
+fn LinuxPads.looks(mut l: LinuxPads) needs { LinuxPadFiles } {
+    if l.looks > 0 { l.looks -= 1; return }
+    l.looks = LOOKS_AGAIN
+    l.open_ones = 0
+    for n in 0..FILES {
+        let known = false
+        for p in l.all { if p.file == n { known = true } }
+        if known { l.open_ones += 1; continue }
+        let writes = true
+        let fd = opened(n, WRITES_TOO)
+        if fd < 0 { writes = false; fd = opened(n, READS) }
+        if fd < 0 { continue }
+        l.open_ones += 1
+        let (keys, axes, who, forces): ([u32; 24], [u32; 2], [u32; 2], [u32; 4]) = ([0; 24], [0; 2], [0; 2], [0; 4])
+        // A pad has the lower of the four buttons and a stick. Everything else is somebody else's: a keyboard, a mouse, the touchpad of this very pad.
+        let is_pad = asked_of(fd, ASKS_KEYS, mut keys) && bit_in(keys, 0x130) && asked_of(fd, ASKS_AXES, mut axes) && axes[0] & 3 == 3
+        if !is_pad { shut(fd); continue }
+        let _ = asked_of(fd, ASKS_WHO, mut who)
+        if !asked_of(fd, ASKS_FORCES, mut forces) || !bit_in(forces, 0x50) { writes = false }
+        let vendor = who[0] >> 16
+        l.all.push(LinuxPad { fd, file: n, id: l.next, kind: who[0].to_u64() << 32 | (who[1] & 0xFFFF).to_u64(), make: match vendor { 0x054c => .Shapes, 0x045e => .Letters, 0x057e => .Crossed, _ => .Unknown }, writes, axes: axes[0], crosses: bit_in(keys, 0x220) })
+        l.next += 1
+    }
+}
+/// What a pad does now, or none if it is gone.
+fn LinuxPad.now(p: LinuxPad) -> Option<PadState> needs { LinuxPadFiles } {
+    let down: [u32; 24] = [0; 24]
+    if !asked_of(p.fd, ASKS_DOWN, mut down) { return .None }
+    let s = PadState { there: true, make: p.make }
+    let along = [0.0f32; 18]
+    for n in 0u32..18 {
+        if p.axes >> n & 1 == 0 { continue }
+        let a: [u32; 6] = [0; 6]
+        if asked_of(p.fd, ASKS_AXIS + n.to_u64(), mut a) { along[n.to_u64()] = even(a[0].cast_signed(), a[1].cast_signed(), a[2].cast_signed()) }
+    }
+    s.left = Stick { x: along[0], y: 0.0 - along[1] }
+    s.right = Stick { x: along[3], y: 0.0 - along[4] }
+    if p.axes >> 2 & 1 == 1 { s.left_trigger = (along[2] + 1.0) * 0.5 } else if bit_in(down, 0x138) { s.left_trigger = 1.0 }
+    if p.axes >> 5 & 1 == 1 { s.right_trigger = (along[5] + 1.0) * 0.5 } else if bit_in(down, 0x139) { s.right_trigger = 1.0 }
+    for i in 0..LINUX_KEYS.len {
+        let key = LINUX_KEYS[i]
+        // The kernel's file for Microsoft's pads calls X what lies at the left, and Y what lies above: by its numbers that is the other way round.
+        if p.make is .Letters { if key == 0x133 { key = 0x134 } else if key == 0x134 { key = 0x133 } }
+        if key != 0 && bit_in(down, key) { s.buttons = s.buttons | 1u16 << i.to_u16() }
+    }
+    if !p.crosses {
+        if along[16] < -0.5 { s.buttons = s.buttons | PadButton.Left.bit() } else if along[16] > 0.5 { s.buttons = s.buttons | PadButton.Right.bit() }
+        if along[17] < -0.5 { s.buttons = s.buttons | PadButton.Up.bit() } else if along[17] > 0.5 { s.buttons = s.buttons | PadButton.Down.bit() }
+    }
+    .Some(s)
+}
+
+/// Every pad as it is at this look.
+fn LinuxPads.read(mut l: LinuxPads) needs { LinuxPadFiles } {
+    l.looks()
+    let gone: Vec<u64> = []
+    for p in mut l.all {
+        match p.now() {
+            .Some(s) => {
+                let moved = s.buttons != p.state.buttons || (s.left.x - p.state.left.x).abs() > 0.1 || (s.left.y - p.state.left.y).abs() > 0.1 || (s.right.x - p.state.right.x).abs() > 0.1 || (s.right.y - p.state.right.y).abs() > 0.1 || (s.left_trigger - p.state.left_trigger).abs() > 0.1 || (s.right_trigger - p.state.right_trigger).abs() > 0.1
+                if moved { l.last = p.id }
+                p.state = s
+            },
+            .None => { shut(p.fd); gone.push(p.id) },
+        }
+    }
+    if !gone.is_empty() { l.all.retain { p => !gone.contains(p.id) } }
+}
+/// The one that was used last, or the first; 0 for none.
+fn LinuxPads.current(l: LinuxPads) -> u64 { for p in l.all { if p.id == l.last { return p.id } }; if l.all.is_empty() { 0 } else { l.all[0].id } }
+
+/// How a pad shakes from now on: the two motors, for `ms` thousandths of a second at most.
+fn LinuxPad.shakes(mut p: LinuxPad, m: felt.Motors, ms: u32) -> bool needs { LinuxPadFiles } {
+    if !p.writes { return false }
+    let (heavy, light) = ((felt.between(m.heavy, 0.0, 1.0) * 65535.0).to_u32(), (felt.between(m.light, 0.0, 1.0) * 65535.0).to_u32())
+    // An effect as the kernel has it: what kind and its number, then how long, then the two strengths.
+    let e: [u32; 12] = [0; 12]
+    e[0] = 0x50 | (p.effect.cast_unsigned() & 0xFFFF) << 16
+    e[2] = std.num.min(ms, 32767) << 16
+    e[4] = heavy | light << 16
+    if !asked_of(p.fd, TAKES_FORCE, mut e) { p.writes = false; return false }
+    p.effect = (e[0] >> 16).to_i32()
+    let play: [u32; 6] = [0, 0, 0, 0, 0x15 | (p.effect.cast_unsigned() & 0xFFFF) << 16, 1]
+    if std.os.target() is std.os.Os.Linux { return LinuxPadFiles.write_file(p.fd, play, 24) == 24 }
+    false
+}
+
+/// The pictures' feelings, as motors. Whoever is not spoken to is still.
+fn LinuxPads.feels(mut l: LinuxPads, said: Vec<Feels>) needs { LinuxPadFiles } {
+    let first = l.current()
+    for p in mut l.all {
+        let (out, seconds): (felt.Out, f32) = (felt.Out {}, 0.0166667)
+        for x in said { let of = match x.to { .Pad => first, .PadOne(id) => id, .Glass => 0 }; if of == p.id { out = x.out.clone(); seconds = x.seconds } }
+        let light: f32 = if out.stand_in { std.f32.max(out.push_left.stand_in(p.state.left_trigger), out.push_right.stand_in(p.state.right_trigger)) } else { 0.0 }
+        let m = p.swell.motors(out, seconds)
+        m.light = std.f32.max(m.light, light)
+        p.ago = std.num.min(p.ago + 1, 1000)
+        let still = m == felt.Motors {}
+        if still && p.sent == (felt.Motors {}) { continue }
+        let other = (m.heavy - p.sent.heavy).abs() > 0.02 || (m.light - p.sent.light).abs() > 0.02
+        if still || other || p.ago >= 6 { let _ = p.shakes(m, if still { 1 } else { 200 }); p.sent = m; p.ago = 0 }
+    }
+}
+fn LinuxPads.shuts(mut l: LinuxPads) needs { LinuxPadFiles } { for p in mut l.all { if p.sent != (felt.Motors {}) { let _ = p.shakes(felt.Motors {}, 1) }; shut(p.fd) }; l.all.clear(); l.looks = 0 }

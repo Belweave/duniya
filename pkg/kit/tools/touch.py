@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Three games whose touch has nothing in common, played by made-up fingers: a kart by two thumbs or by tilting the phone, tiles that go with the finger that took them, a fishing line for one finger alone.
-And a new game, given two thumbs as its own TOUCH.md says.
+A level that is more felt than seen, played with a made-up pad and read by `duniya feel`. And a new game, given two thumbs as its own TOUCH.md says, and what its own HAND.md has for the hand.
 `touch/` beside this holds the games, and in each `hands.pad` what the fingers do. All of it goes through the window's own loop with no window, and each is held by its tape.
 
-  touch.py [--only kart|tiles|reel|author] [--keep DIR] [--page]
+  touch.py [--only kart|tiles|reel|cellar|author|hand] [--keep DIR] [--page]
     --keep DIR   the pictures and the tapes go there (else to a scratch folder that is removed when all held)
     --page       instead, the kart and the tiles in a browser with no window that takes itself for a phone: real touches through the browser, how long one takes to the picture beside a mouse, and the tape that
                  the page kept is played here
@@ -29,11 +29,11 @@ class Stopped(Exception): pass
 
 
 class Game:
-    def __init__(self, name, base, kept):
+    def __init__(self, name, base, kept, folder="touch"):
         self.name, self.at, self.kept, self.env = name, base / name, kept, dict(os.environ, DUNIYA_QUIET_S="120")
         r = subprocess.run([PROGRAM, "new", name, "--json"], cwd=base, env=self.env, capture_output=True, text=True)
         hold(f"new `{name}`", r.returncode == 0, r.stdout + r.stderr)
-        here = ROOT / "pkg/kit/tools/touch" / name
+        here = ROOT / "pkg/kit/tools" / folder / name
         if not here.is_dir(): return
         for f in (here / "game/src").glob("*.blood"): shutil.copy2(f, self.at / "game/src" / f.name)
         shutil.copy2(here / "hands.pad", self.at / "hands.pad")
@@ -69,7 +69,7 @@ class Game:
 
     def played(self):
         """Through the window's loop by the hands of its file, and again from the tape."""
-        self.do("play", "--unseen", "hands.pad")
+        if not self.do("play", "--unseen", "hands.pad"): raise Stopped("it was not played")
         tape = self.at / ".duniya/play/session.tape"; s = self.tape(".duniya/play/session.tape", "again")
         hold(f"the tape comes to the hash it was saved with, {s.get('ticks')} ticks and {tape.stat().st_size} bytes of it", s.get("same_as_saved") is True, s)
         shutil.copy2(tape, self.kept / f"{self.name}.tape"); return s
@@ -160,6 +160,58 @@ def reel(g):
     g.do("load", "--replace"); g.step(5, size=UPRIGHT); g.step(12, "--touch", "0.5,0.8>0.5,0.3", size=UPRIGHT); q = g.step(60, size=UPRIGHT); hold("thrown by a command", q["out"] > 3, q)
     g.look("upright", "--screen", UPRIGHT)
     q = g.step(260, size=UPRIGHT); q = g.step(6, "--tap", "water", size=UPRIGHT) if q["under"] else q; q = g.step(3, size=UPRIGHT); hold("a tap while it is under water is a fish", q["fish"] == 1, q)
+
+
+def felt(g, n, session="main"):
+    """What the last ticks were in the hand: the receipt, and for each name (from, to, mean, peak) in seconds."""
+    q = g.do("feel", "--ticks", n, "--session", session); names = {}
+    for x in q.get("names", []): name, rest = x.rsplit(": ", 1); names[name] = tuple(float(v) for v in re.findall(r"\d+\.\d+", rest))
+    if q.get("picture"): shutil.copy2(q["picture"], g.kept / f"{g.name}-feel-{n}.png")
+    return q, names, json.loads(Path(q["all"]).read_text())["ticks"] if q.get("all") else []
+
+def cellar(g):
+    s = g.played(); n = s.get("ticks") - 4; q, names, ticks = felt(g, n, "again"); end = g.state("again")
+    hold(f"each stretch is felt where it is, and what goes on is quiet: {', '.join(names)}", {"planks", "steps on ice", "heart", "lift", "rails", "trembles", "the fish pulls"} <= set(names) and q["findings"] == [], q)
+    order = [names[k][0] for k in ("planks", "steps on ice", "lift", "trembles", "the fish pulls")]; hold("in the order of the way", order == sorted(order), names)
+    part = lambda name: [t for t in ticks if names[name][0] * 60 <= t["tick"] - ticks[0]["tick"] < names[name][1] * 60]
+    k = sum(t["knocks"] for t in part("planks")); hold(f"a plank is a knock: {k} of 28 in 8 metres", 26 <= k <= 31, k)
+    ice = [t for t in part("steps on ice") if t["knocks"] and abs(t["left"] - t["right"]) > 0.05]; sides = [t["left"] > t["right"] for t in ice]
+    hold("on the ice left and right go by turns", len(ice) >= 5 and any(sides) and not all(sides), sides)
+    heart = part("heart"); beats = [t["tick"] for t in heart if t["left"] > 0.1 and t["knocks"]]; hold("the heart is hardest where the thing is, and dull", max(t["left"] for t in heart) > 0.45, names["heart"])
+    shot = max(ticks, key=lambda t: t["left"]); hold("the arrow is the hardest and the finest of all, once", end["shot"] == 1 and shot["left"] > 0.8 and shot["left_fine"] > 0.8 and q["left"]["over_a_fifth"] < 0.12, (shot, end["shot"]))
+    pull = part("the fish pulls"); hold("the fish pulls to one side and then to the other", any(t["left"] > 3 * t["right"] + 0.1 for t in pull) and any(t["right"] > 3 * t["left"] + 0.1 for t in pull))
+    hold("the trigger is a bow, and then a weight", any(t["trigger_right"] == 0.9 for t in ticks) and {t["trigger_left"] for t in ticks} == {0} and any(0.4 < t["trigger_right"] < 0.8 for t in pull))
+    hold("nobody at that seat, and it says so", "NO SUCH SEAT" in json.dumps(g.do("feel", "--ticks", 60, "--seat", 5, "--session", "again").get("findings")))
+    g.do("feel", "--ticks", 30000, "--session", "again", refused=["ticks were asked for"])
+    # With nothing said for hands the same way comes to the same places: nothing of it is in the world.
+    was = {k: end[k] for k in ("was", "gone", "lift", "shot")}
+    g.edit("game.blood", "fn after(mut _g: State) needs { api.World } {}", "fn after(mut g: State) needs { api.World } { g.say.felt_hums.clear(); g.say.felt_rows.clear(); g.say.felt_pushes.clear() }")
+    g.do("load", "--replace"); g.do("session-new", "dumb"); g.do("tape-run", ".duniya/play/session.tape", "--session", "dumb", "--anew"); now = g.state("dumb")
+    q, names, _ = felt(g, n, "dumb"); hold("a game that says nothing is felt as nothing, and its player stands where they stood", names == {} and q["left"]["peak"] == 0 and {k: now[k] for k in was} == was, (names, {k: now[k] for k in was}, was))
+
+
+def hand(g):
+    """The five games of HAND.md, each put into a new game by itself as the page says, and felt; and the menu's entry."""
+    # The words of a menu are drawn where the lit picture is: here slowly, where there is no Metal.
+    g.env["DUNIYA_SLOW_LIGHT"] = "1"
+    # A software renderer can finish the first lit picture after the usual 30 s.
+    if sys.platform != "darwin": g.env.setdefault("DUNIYA_WAIT_S", "300")
+    page = (g.at / "HAND.md").read_text(); code = dict(re.findall(r"^```blood ([\w-]+)\n(.*?)^```", page, re.M | re.S)); fresh = (g.at / "game/src/game.blood").read_text()
+    five = {"bow": ("row", ["--hold", "use"], {"trembles", "a row"}), "heart": ("round", ["--walk", "forward"], {"heart"}), "ice": ("ice", ["--walk", "forward"], {"steps on ice", "a row"}), "line": ("line", ["--hold", "softly"], {"reel", "a row", "the fish pulls"}), "lift": ("lift", [], {"lift", "rails", "a row"})}
+    if not hold("HAND.md has its five games and the entry", set(code) == set(five) | {f"{k}-state" for k in five if k != "heart"} | {"entry"}, sorted(code)): return
+    for name, (_, words, wants) in five.items():
+        (g.at / "game/src/game.blood").write_text(fresh)
+        if f"{name}-state" in code: g.edit("game.blood", "    say: kit.Say = kit.Say {},\n", "    say: kit.Say = kit.Say {},\n" + code[f"{name}-state"])
+        g.edit("game.blood", "    g.say.begin()\n", "    g.say.begin()\n" + code[name]); g.do("load", "--replace")
+        g.do("step", 5)
+        if name == "lift": g.do("step", 2, "--press", "use")
+        g.do("step", 60 if name == "bow" else 400, *words)
+        if name == "bow": g.do("step", 40)
+        q, names, _ = felt(g, 100 if name == "bow" else 400); hold(f"{name}: {', '.join(f'{k} {v[3]}' for k, v in names.items())}", wants <= set(names) and q["findings"] == [], q)
+    (g.at / "game/src/game.blood").write_text(fresh)
+    g.edit("words.blood", '("Leave", .Leaves)]\n', '("Leave", .Leaves)]\n' + code["entry"]); g.do("load", "--replace"); g.step(5)
+    q = g.do("look", "--menu", 3); words = (q.get("lit") or {}).get("words", []); hold("the menu says how strongly it shakes", "Shaking: 100" in words, words)
+    for line in re.search(r"^```sh\n(.*?)^```", page, re.M | re.S).group(1).splitlines(): g.do(*shlex.split(line, comments=True)[1:])
 
 
 def author(g):
@@ -331,7 +383,7 @@ def main(a):
     base = Path(tempfile.mkdtemp(prefix="duniya-touch-", dir=os.environ.get("XDG_CACHE_HOME") or None)).resolve()
     kept = Path(a[a.index("--keep") + 1]).resolve() if "--keep" in a else base / "kept"
     kept.mkdir(parents=True, exist_ok=True)
-    for name, plays in (("kart", lambda g: kart_refusals(kart(g))), ("tiles", tiles), ("reel", reel), ("author", author)):
+    for name, plays in (("kart", lambda g: kart_refusals(kart(g))), ("tiles", tiles), ("reel", reel), ("cellar", cellar), ("author", author), ("hand", hand)):
         if "--only" in a and a[a.index("--only") + 1] != name: continue
         print(name, flush=True); g = Game(name, base, kept)
         try:
@@ -342,7 +394,7 @@ def main(a):
         finally: g.ends()
     if red: print(f"kept: {base}\nRED: {len(red)} did not hold: {red[0]}"); return 1
     shutil.rmtree(base)
-    print(f"GREEN: a kart by two thumbs, tiles by as many fingers as there are, a line by one, each by its tape{f'; kept in {kept}' if '--keep' in a else ''}"); return 0
+    print(f"GREEN: a kart by two thumbs, tiles by as many fingers as there are, a line by one, a cellar by a pad and in the hand, each by its tape{f'; kept in {kept}' if '--keep' in a else ''}"); return 0
 
 
 if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

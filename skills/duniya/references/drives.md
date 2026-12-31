@@ -15,6 +15,9 @@ kit.small_steps(k.body, 8) { mut r =>
 
 `./duniya words Rolling` (`Wheel`, `Motor`, `Fin`, `Sea`, `Line`, `Joined` ..) says every part and its numbers. The recipes below go one after another into one new game, and each is tried as it stands here.
 
+For a gradual gear change set `opens: 0.03, shuts: 0.08` on a `kit.Motor` with `changes: 0.18`. To hold a gear when the player taps the gas, add `forgets: 3.0`. All three times are in seconds.
+With any of them on, `kit.Motored` keeps the old gear (`from`), clutch position (`shut`) and remembered pedal (`foot`) through a rewind. Leave all three at zero for the original tape format.
+
 ## A field, a road and nothing on it yet
 
 A game of its own: nobody is in the level (`who: .Nobody`), the eye is behind whatever is driven, and there are four actions with names of their own.
@@ -392,3 +395,43 @@ What is laid along a line is cut across once: `kit.lip(part, off, up)` is a corn
 
 Nobody gets on by cutting a corner: `Along` goes from place to place, and who leaves the
 line is `lost` until they come back or begin again.
+
+## A stand that waves
+
+Figures that only have to be seen: a file with a clip is a form, and each that is shown plays the clip at a moment of its own. Here ninety-six people sit up beside the road and a wave goes along them.
+
+`level.blood`, into `forms`:
+
+```blood
+    out.push(kit.model("props/fan.glb", kit.at(0.0, 0.0, 0.0)).named("fan"))
+```
+
+`stand.blood`, a new file:
+
+```blood
+namespace game
+
+/// Eight metres beside the road, four rows, each a step higher and further back. They look at the road, which is towards -x from them.
+fn stand(mut all: Vec<kit.Shown>) needs { api.World } {
+    let time = api.World.tick().to_f32() / 60.0
+    for i in 0u32..96 {
+        let (seat, row) = ((i % 24).to_f32(), (i / 24).to_f32())
+        let shirt = [kit.rgb(0.9, 0.2, 0.15), kit.rgb(0.15, 0.4, 0.9), kit.rgb(0.95, 0.8, 0.2), kit.rgb(0.95, 0.95, 0.9)][(i * 7 % 4).to_u64()]
+        all.push(kit.shown("fan", i.to_u64(), kit.at(8.0 + 0.9 * row, 0.4 * row, 20.0 + 0.7 * seat)).turned(kit.at(0.0, 270.0, 0.0)).plays("wave", time + 0.1 * seat).tinted(shirt))
+    }
+}
+```
+
+`game.blood`, into `shown`:
+
+```blood
+    stand(mut all)
+```
+
+```sh
+./duniya step 40
+./duniya look --view from:-3.0,2.6,24.0:at:9.0,1.2,28.0
+```
+
+The seconds are the game's: let them stand and everybody holds still, give all the same and they wave as one. They are taken to a sixtieth, and those who stand alike are reckoned once, so thousands take the processor no
+more reckoning than the clip is long. `.moves(kit.model_part("fan", "head").turned(..))` turns a bone of one of them, if the form names it in `.parts([..])`.

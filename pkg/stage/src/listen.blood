@@ -18,6 +18,10 @@ pub struct Ear {
     ticks: u64
     /// Which ticks were heard, by their place in the samples: those of a skipped scene are not among them.
     at: Vec<u64> = []
+    /// Every voice by itself (`traced.blood`), and by how many decibels the limiter held the whole back after each tick.
+    traced: Traced = Traced {}
+    held_back: Vec<f32> = []
+    begun: bool = false
     /// Of each of these, whether a lamp that hums is in clear sight of the ears and near enough to be heard: then there is no silence.
     lamp: Vec<bool> = []
 }
@@ -25,29 +29,58 @@ pub fn Ear.new(room: Room, from: u64, ticks: u64) -> Ear {
     let m = sound.Mixer.new()
     let heard = Heard.new(mut m, room)
     heard.keeps = true
+    heard.sounding.clock.exact = true
+    m.measures()
     Ear { heard: move heard, mixer: move m, part: Vec.filled(TICK_SAMPLES * 2, 0.0f32), from, ticks }
 }
-/// After each tick that is shown. The rooms ring from the first tick on, also when only a later part is kept.
-pub fn Ear.tick(mut e: Ear, r: Run, seen: camera.Seen) {
+/// Ears that hear one group of the game's mix and nothing else, not even what it leaves in the room; for `""` all that is in no group. Nothing pushes it down.
+pub fn Ear.of_group(room: Room, from: u64, ticks: u64, name: str) -> Ear {
+    let e = Ear.new(room, from, ticks)
+    e.heard.sounding.only = .Some(name.clone())
+    if !name.is_empty() { for bus in [sound.AMBIENCE, sound.MUSIC, sound.EFFECTS, sound.SPEECH] { e.mixer.leave_out(bus) } }
+    e
+}
+/// After each tick that is shown. The rooms ring from the first tick on, also when only a later part is kept. A long sound is silent here: its file is brought by `tick_filed`.
+pub fn Ear.tick(mut e: Ear, r: Run, seen: camera.Seen) { e.goes(r, seen); e.mixes(r) }
+/// The same for a run whose files are there: the parts of long sounds are read before the tick is mixed, for here a file is never late.
+pub fn Ear.tick_filed(mut e: Ear, r: Run, seen: camera.Seen) needs { std.sys.Fs } {
+    e.goes(r, seen)
+    while e.mixer.wants() is .Some(w) { let file = e.mixer.file_of(w); let _ = e.mixer.brings(w, part_of(file, w)) }
+    e.mixes(r)
+}
+fn Ear.goes(mut e: Ear, r: Run, seen: camera.Seen) {
+    if !e.begun {
+        // Sample 0 is the game's beginning whichever tick one begins to listen at: what begins at a moment has the same samples then.
+        e.begun = true
+        e.mixer.sets_out(r.room.world.tick * TICK_SAMPLES)
+        e.heard.own.from = e.mixer.now
+    }
     e.heard.look(mut e.mixer, r, Looked { seen, t: 1.0 }, false, sim.DT)
     e.heard.tick(mut e.mixer, r)
     // Nobody waits here: what another place asks for is there with its first tick.
     while e.heard.makes(mut e.mixer, r.room) {}
+}
+fn Ear.mixes(mut e: Ear, r: Run) {
     e.mixer.render(mut e.part)
     let tick = r.room.world.tick
     if tick < e.from || tick >= e.from + e.ticks { return }
+    e.traced.tick(mut e.mixer, e.heard, r, e.at.len())
+    e.held_back.push(e.mixer.held_back())
     e.at.push(tick)
     e.lamp.push(lamp_near(r, e.mixer.listener.pos))
     for x in e.part { e.samples.push(x) }
 }
 
+/// Tells the run how strong the low parts are that its hums follow.
+pub fn Ear.gives_lows(mut e: Ear, mut r: Run) { follow_lows(mut e.mixer, mut r) }
 /// The same for a run that is played over again, or played to some tick, to be heard from there: `duniya listen` and a page's own check are both this. Everybody is in
 /// the step they were in, for nobody was told to stand still; only the camera begins there, as it has nothing behind it that both would know. Such a run is the whole one from
 /// that tick on in what begins, when, where and of what kind; how loud each step is and which of its kind are thrown anew, and nothing rings yet of what was before.
-pub fn Ear.follows(mut e: Ear, mut r: Run, look: camera.Look) {
+pub fn Ear.follows(mut e: Ear, mut r: Run, look: camera.Look) -> camera.Seen needs { std.sys.Fs } {
     if e.at.is_empty() { r.cam = camera.Follow {}; r.handing = camera.Handing {} }
     let seen = r.look(look, 1.0, sim.DT)
-    e.tick(r, seen)
+    e.tick_filed(r, seen)
+    seen
 }
 
 /// How near a lamp in clear sight is heard for certain, in metres.
@@ -79,6 +112,9 @@ fn lamp_near(r: Run, ears: sound.Vec3) -> bool {
     /// What the judge found, in words. Empty is a pass.
     pub findings: Vec<str>
     pub sounds: Vec<HeardSound>
+    /// Each voice by itself, the loudest first (`traced.blood`), and each group of the game's.
+    pub voices: Vec<HeardVoice>
+    pub groups: Vec<HeardGroup>
 }
 /// The envelope of every command (chapter 11, section 5).
 @derive(std.Json) pub struct ListenReceipt {
@@ -121,6 +157,7 @@ fn Ear.expects(e: Ear) -> bool {
 /// What the judge says of what was heard.
 pub fn Ear.judged(e: Ear, c: sound.Clip) -> Listened {
     let q = sound.analyse(c)
+    q.clicks = e.traced.clicks(q.clicks)
     let findings: Vec<str> = []
     for line in q.problems().lines() { if !line.is_empty() && (e.expects() || !line.starts_with("SILENT")) { findings.push(line.clone()) } }
     let silences: Vec<f32> = []
@@ -130,6 +167,8 @@ pub fn Ear.judged(e: Ear, c: sound.Clip) -> Listened {
         for i in (s.0 * 60.0).to_u64()..std.num.min((s.1 * 60.0).to_u64() + 1, e.lamp.len()) { if e.lamp[i] { hums = true } }
         if hums { findings.push("SILENCE: under -60 dB from ${s.0} to ${s.1} s, with a lamp that hums in clear sight") }
     }
+    let voices = e.traced.told(e.heard, e.at, mut findings)
+    e.faults(mut findings)
     let sounds: Vec<HeardSound> = []
     for b in e.heard.began {
         for i in 0..e.at.len() {
@@ -140,7 +179,7 @@ pub fn Ear.judged(e: Ear, c: sound.Clip) -> Listened {
             sounds.push(HeardSound { tick: b.tick, seconds, what: e.heard.word(b.what), at: [b.at.x, b.at.y, b.at.z], level_db: level })
         }
     }
-    Listened { seconds: c.seconds(), lufs: q.lufs, loudest_lufs: q.loudest, true_peak_db: q.true_peak_db, clicks: q.clicks.clone(), clipped: q.clipped.clone(), silences, findings, sounds }
+    Listened { seconds: c.seconds(), lufs: q.lufs, loudest_lufs: q.loudest, true_peak_db: q.true_peak_db, clicks: q.clicks.clone(), clipped: q.clipped.clone(), silences, findings, sounds, voices, groups: e.traced.groups_told(e.at.len()) }
 }
 
 fn whole_tenths(x: f32) -> str {

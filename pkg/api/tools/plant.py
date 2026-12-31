@@ -29,7 +29,13 @@ STOPS = "a system that may stop the tick answers its code; a host reads go, a ga
 CARRIED = "a changed state type does not fit the box, reads the old state from text, and mends the new column"
 
 # (what the fault is, file, text to find, text to put, "test" or "check", what must catch it)
+SETS = "settings: what a text says is taken by the fields' names, what it does not say stays, and what is wrong in it costs nothing else"
+SETS_NONE = "settings: what is no text of settings changes nothing, however it is broken, and one that is far too long is not looked at"
+
 PLANTS = [
+    ("one setting that is wrong costs all the others", "settings.blood", "is .None { all[i] = was; left += 1 }", "is .None { return .None }", "test", SETS),
+    ("nobody is told that a setting was not taken", "settings.blood", "{ all[i] = was; left += 1 }", "{ all[i] = was }", "test", SETS),
+    ("settings that are far too long are read", "settings.blood", "    if text.len() > SETTINGS_MOST { return .None }\n", "", "test", SETS_NONE),
     ("a game that says nothing of a second call has its first one's systems there too", "half.blood",
      "    fn after(g: Self) -> Vec<str> { [] }", "    fn after(g: Self) -> Vec<str> { Half.systems<Self>(g) }",
      "test", "a host runs a game through the door without naming its type"),
@@ -201,7 +207,7 @@ def main():
             else:
                 code, out = run(["test", "pkg/api"])
                 lines = out.splitlines()
-                failed = [l.split(" (depth")[0].replace("api_tests.", "") for l, n in zip(lines, lines[1:]) if n.lstrip().startswith("fail ")]
+                failed = [l.split(" (depth")[0].replace("api_tests.", "").removeprefix("api.") for l, n in zip(lines, lines[1:]) if n.lstrip().startswith("fail ")]
                 refused = re.search(r"refused=[1-9]", out) is not None
                 caught = catcher in failed and not refused
                 others = "" if not caught else f"  (also failed: {len(failed) - 1})"

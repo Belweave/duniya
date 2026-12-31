@@ -18,7 +18,7 @@ MIT, copyright José García (see `LICENSE` beside this file). Four things diffe
    `src/menu_tests.blood`. The menu itself is not here: `src/app_menu.blood`.
 
 4. `lib.blood`, `appkit.blood`, `web.blood`: an event more, `Typed`, for what a key wrote, and `Window.last_was`, how long ago an event was (from AppKit's own time of the
-   event). The page tells both by its numbers 7 and the fourth of each event. The other systems say neither.
+   event for keys, mouse buttons, motion and scrolling). The page tells both by its numbers 7 and the fourth of each event. The other systems say neither.
 
 Nothing else was changed. `package.blood` is not copied (its `ffi`
 symbols are in `pkg/host/package.blood`), nor is `web.js`: on a page `pkg/page/web/page.js` answers in its

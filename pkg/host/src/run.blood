@@ -1,6 +1,6 @@
 /// The frame loop: take the window's events, ask the caller for a scene, show it, and stop when asked to.
-/// It reads no clock. Frames are paced by the display: `gfx.show` waits for the next refresh. `Loop` is the loop's
-/// own state with no window in it, so the tests drive it with events they make up and a `Gpu` that has no chip.
+/// Frames are paced by the display, for `gfx.show` waits for the next refresh, unless the caller asks for another pace (`Frame.rate`): then `Pacer` says when a turn begins. `Loop` is the loop's
+/// own state with no window and no clock in it, so the tests drive it with events they make up and a `Gpu` that has no chip.
 namespace host
 
 /// What the caller says each frame.
@@ -9,6 +9,8 @@ pub enum Next {
     Show(gfx.Scene),
     /// Show this, and keep what the window was given: it is in the next frame's `seen`. Slower than `Show`.
     ShowAndKeep(gfx.Scene),
+    /// Show nothing this time and go on: the one before stays.
+    Nothing,
     /// Stop: the loop ends and nothing more is shown.
     Quit,
 }
@@ -19,6 +21,8 @@ pub enum NextFrame {
     Show(gfx.Frame),
     /// Show this, and keep what the window was given: it is in the next frame's `seen`. Slower than `Show`.
     ShowAndKeep(gfx.Frame),
+    /// Show nothing this time and go on: the one before stays. It is the answer to `put_away`, for a phone lets nobody draw then.
+    Nothing,
     /// Stop: the loop ends and nothing more is shown.
     Quit,
 }
@@ -65,18 +69,28 @@ pub struct Frame {
     pub mm: f32 = 0.0
     /// How the device is held and turned, once the caller wants it and the player allows it.
     pub motion: Motion = Motion {}
+    /// The player puts the program away just now: the phone goes back to its other apps, the page is hidden or closed. True in one frame; nobody knows whether another one comes. A window that is closed
+    /// is told by the end of the loop.
+    pub put_away: bool = false
     /// For the caller to set: it wants to know that. It stays as it was set; a player who has to be asked is asked when it is first set.
     pub wants_motion: bool = false
+    /// For the caller to set, if it wants to know that of a pad: how many seconds the picture before was. The loop reads no clock.
+    pub passed: f32 = 0.0166667
     /// What it is played with is a finger, before anything was touched: a phone, a tablet. The glass of a laptop is not that; there the first touch says so.
     pub by_fingers: bool = false
     /// For the caller to set: shakes the device itself once, where it can. 0 seconds is one tap.
     pub knock: Option<Rumble> = .None
     /// For the caller to set: whether the pointer is to be held from the next frame on. It stays as it was set.
     pub hold_pointer: bool = false
+    /// For the caller to set: how many pictures a second it wants, and that nothing in them moves now (a menu that stands still), so that fewer do. Both stay as they were set. See `Pacer`.
+    pub rate: core.Rate = .Display
+    pub calm: bool = false
     /// For the caller to set: shakes the pad once.
     pub rumble: Option<Rumble> = .None
     /// The same for one of `pads`, by its number.
     pub rumbles: Vec<(u64, Rumble)> = []
+    /// For the caller to set in every picture: what each hand feels until the next one. What is not said again stops.
+    pub felt: Vec<Feels> = []
     /// What the window was given the frame before, if that frame said `.ShowAndKeep` and the window took it.
     pub seen: Option<Seen>
 }
@@ -107,6 +121,7 @@ pub struct Ran {
     /// Input events seen: keys, buttons, pointer and scrolling.
     pub events: u64
     pub stopped: Stopped
+    pub delay: Delay = Delay {}
 }
 
 /// The loop's state.
@@ -117,6 +132,9 @@ pub struct Loop {
     pub frames: u64
     pub skipped: u64
     priv quit_pressed: bool
+    /// The window did not take the last picture.
+    priv missed: bool = false
+    priv delay: Delay = Delay {}
 }
 
 pub fn Loop.new(size: gfx.Size, quit_key: Option<Key>) -> Loop {
@@ -133,7 +151,7 @@ pub fn Loop.take(mut l: Loop, e: Event) {
 /// Takes the pad as it is at the beginning of a frame.
 pub fn Loop.take_pad(mut l: Loop, pad: PadState) {
     l.frame.pad_change = pad_change(l.frame.pad, pad)
-    l.frame.pad = pad
+    l.frame.pad = pad.after(l.frame.pad)
 }
 
 /// Whether the person has ended it: by closing the window or quitting the program, which comes first, or with the quit key.
@@ -143,15 +161,20 @@ pub fn Loop.stopped(l: Loop) -> Option<Stopped> {
     .None
 }
 
+/// Whether anything of the window can be seen: it has dots, and it took the last picture. (A window behind others takes none.)
+fn Loop.is_seen(l: Loop) -> bool { l.frame.size.dots() != 0 && !l.missed }
+
 /// One turn, after this frame's events were taken: asks the caller for a scene and shows it. `.Some` when the loop
 /// is over. A window with no dots (put away) is shown nothing, and the frame counts as skipped.
 pub fn Loop.turn(mut l: Loop, each: (mut Frame) -> Next from { each }) -> Option<Stopped> needs { gfx.Gpu } fails { gfx.GpuError } {
     if l.stopped() is .Some(why) { return .Some(why) }
     let next = each(mut l.frame)
     let size = l.asked()
+    gfx.Gpu.rate(l.frame.rate)
     match next {
         .Quit => return .Some(.Asked),
         .Show(scene) => l.count(size.dots() != 0 && gfx.show(scene, size)? is .Presented),
+        .Nothing => l.count(false),
         .ShowAndKeep(scene) => l.keep(size, if size.dots() != 0 { gfx.show_and_read(scene, size)? } else { .None }),
     }
     .None
@@ -162,9 +185,11 @@ pub fn Loop.turn_frames(mut l: Loop, each: (mut Frame) -> NextFrame from { each 
     if l.stopped() is .Some(why) { return .Some(why) }
     let next = each(mut l.frame)
     let size = l.asked()
+    gfx.Frames.rate(l.frame.rate)
     match next {
         .Quit => return .Some(.Asked),
         .Show(f) => l.count(gfx.Frames.present(f, size)? is .Presented),
+        .Nothing => l.count(false),
         .ShowAndKeep(f) => l.keep(size, gfx.Frames.present_and_read(f, size)?),
     }
     .None
@@ -174,27 +199,28 @@ pub fn Loop.turn_frames(mut l: Loop, each: (mut Frame) -> NextFrame from { each 
 fn Loop.asked(mut l: Loop) -> gfx.Size {
     l.frame.number += 1
     l.frame.seen = .None
+    l.frame.put_away = false
     l.frame.size
 }
-fn Loop.count(mut l: Loop, shown: bool) { if shown { l.frames += 1 } else { l.skipped += 1 } }
+fn Loop.count(mut l: Loop, shown: bool) { l.missed = !shown; if shown { l.frames += 1 } else { l.skipped += 1 } }
 fn Loop.keep(mut l: Loop, size: gfx.Size, move given: Option<Vec<u8>>) {
     l.frame.seen = match given { .Some(rgba) => .Some(Seen { size, rgba: move rgba }), .None => .None }
     l.count(l.frame.seen is .Some(_))
 }
 
 pub fn Loop.ran(l: Loop, stopped: Stopped) -> Ran {
-    Ran { frames: l.frames, skipped: l.skipped, size: l.frame.size, events: l.frame.input.events, stopped }
+    Ran { frames: l.frames, skipped: l.skipped, size: l.frame.size, events: l.frame.input.events, stopped, delay: l.delay }
 }
 
 /// Shows what `each` gives, frame after frame, until the window is closed, `quit_key` goes down, or `each` says
 /// `.Quit`. The `Gpu` in reach must be one that presents to this window: `gfx.Gpu.Bgpu(window.target())`.
 ///
-/// It is paced by the display and by nothing else: one frame a refresh while the window is seen. While the window is
-/// put away it has nothing to wait on and turns without rest; see README.md.
-pub fn run(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> Next from { each }) -> Ran needs { gfx.Gpu, System } fails { gfx.GpuError } {
+/// It is paced by the display, one frame a refresh while the window is seen, or as `Frame.rate` says; see README.md.
+pub fn run(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> Next from { each }) -> Ran needs { gfx.Gpu, System, std.sys.Clock } fails { gfx.GpuError } {
     let l = Loop.new(window.size(), quit_key)
-    let hands = Hands { pads: Gamepads.open(), pointer: Pointer.open() }
+    let hands = Hands { pads: Gamepads.open(), pointer: Pointer.open(), watch: window.watch }
     while true {
+        l.rests(mut window, mut hands)
         l.hear(mut window, mut hands)
         // The pointer is let go whichever way the loop ends.
         let over = l.turn(each) catch { e => {
@@ -205,7 +231,10 @@ pub fn run(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> Next 
             hands.let_go(window)
             return l.ran(why)
         }
+        if l.delay.since is .Some(_) { l.submitted(std.sys.Clock.now()) }
         hands.shake(mut l)
+        hands.on_phone = window.phone.is_there()
+        hands.feels(mut l, !hands.pointer.is_front(window.view_of()))
         if std.mem.take(mut l.frame.knock) is .Some(r) { window.knock(r) }
     }
     l.ran(.Asked)
@@ -214,10 +243,11 @@ pub fn run(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> Next 
 /// `run` for the deferred path. The `Frames` in reach must be one that presents to this window:
 /// `gfx.Frames.Bgpu(sizes, gfx.How { to: window.target() })`. If a frame cannot be drawn it fails and says why; the window is
 /// still open then, and the caller can go on in it with `run` and the small path, once the `Frames` layer is left.
-pub fn run_frames(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> NextFrame from { each }) -> Ran needs { gfx.Frames, System } fails { gfx.GpuError } {
+pub fn run_frames(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -> NextFrame from { each }) -> Ran needs { gfx.Frames, System, std.sys.Clock } fails { gfx.GpuError } {
     let l = Loop.new(window.size(), quit_key)
-    let hands = Hands { pads: Gamepads.open(), pointer: Pointer.open() }
+    let hands = Hands { pads: Gamepads.open(), pointer: Pointer.open(), watch: window.watch }
     while true {
+        l.rests(mut window, mut hands)
         l.hear(mut window, mut hands)
         let over = l.turn_frames(each) catch { e => {
             hands.let_go(window)
@@ -227,32 +257,82 @@ pub fn run_frames(mut window: Window, quit_key: Option<Key>, each: (mut Frame) -
             hands.let_go(window)
             return l.ran(why)
         }
+        if l.delay.since is .Some(_) { l.submitted(std.sys.Clock.now()) }
+        if l.frames == 1 && !l.missed && window.inner is .Some(inner) { inner.uncover() }
         hands.shake(mut l)
+        hands.feels(mut l, !hands.pointer.is_front(window.view_of()))
         if std.mem.take(mut l.frame.knock) is .Some(r) { window.knock(r) }
     }
     l.ran(.Asked)
 }
 
 /// What is read once a frame beside the window's events.
-struct Hands { pads: Gamepads, pointer: Pointer }
+struct Hands { pacer: Pacer = Pacer {}, pads: Gamepads, pointer: Pointer, feeling: Feeling = Feeling {}, on_phone: bool = false, watch: Watch = Watch {} }
 
+/// Waits until the next turn is to begin, before the hands are read. A page's frames and a phone's come when their display asks, and nobody waits for them here.
+fn Loop.rests(l: Loop, mut window: Window, mut h: Hands) needs { System, std.sys.Clock } {
+    if std.os.target() is .Wasm { return }
+    if window.phone.is_there() { window.phone.beats(l.frame.rate, l.frame.calm); return }
+    let front = l.frame.rate is .Display || h.pointer.is_front(window.view_of())
+    let w = h.pacer.waits(l.frame.rate, l.frame.calm, Shows { seen: l.is_seen(), front }, std.sys.Clock.now())
+    if w > 0 { std.sys.Clock.sleep(std.time.nanos(w)) }
+}
 /// Takes all that happened since the frame before.
-fn Loop.hear(mut l: Loop, mut window: Window, mut h: Hands) needs { System } {
+fn Loop.hear(mut l: Loop, mut window: Window, mut h: Hands) needs { System, std.sys.Clock } {
     while window.next() is .Some(e) {
         let ago = window.last_was()
-        if ago > 0.0 { l.frame.input.take(.Ago(ago)) }
+        if ago > 0.0 {
+            l.delay.event(e, ago, std.sys.Clock.now())
+            l.frame.input.take(.Ago(ago))
+        }
         l.take(e)
     }
     l.take_pad(h.pads.read())
+    let were = l.frame.pads.clone()
     h.pads.all(mut l.frame.pads)
+    for p in mut l.frame.pads { for w in were { if w.id == p.id { p.state = p.state.after(w.state) } } }
     let (x, y) = h.pointer.look(window.view_of(), l.frame.hold_pointer)
     l.frame.turned = Stick { x, y }
     l.frame.pointer_held = h.pointer.is_held()
     l.frame.waits = h.pointer.is_waiting()
+    l.frame.put_away = h.pointer.is_put_away()
     window.feels(mut l.frame)
+    // A device that is held says so itself; at a desk the pad is what is held.
+    if !window.phone.is_there() && !(std.os.target() is .Wasm) { l.frame.motion = h.pads.motion(l.frame.wants_motion, l.frame.passed) }
 }
-fn Hands.let_go(mut h: Hands, window: Window) needs { System } { let _ = h.pointer.look(window.view_of(), false) }
+fn Hands.let_go(mut h: Hands, window: Window) needs { System } { h.feels_no_more(); let _ = h.pointer.look(window.view_of(), false) }
 fn Hands.shake(mut h: Hands, mut l: Loop) needs { System } { if std.mem.take(mut l.frame.rumble) is .Some(r) { let _ = h.pads.shake(r) }
     for (id, r) in l.frame.rumbles { let _ = h.pads.shake_one(id, r) }
     l.frame.rumbles.clear()
+}
+
+/// From the oldest timestamped input in each batch to the return from presentation.
+/// A skipped picture leaves the batch open. The device and display are outside these times.
+@derive(Copy, Eq, Show)
+pub struct Delay {
+    pub samples: u64 = 0
+    pub total_ns: u64 = 0
+    pub worst_ns: u64 = 0
+    priv since: Option<u64> = .None
+}
+fn Delay.event(mut d: Delay, e: Event, ago: f32, now: u64) {
+    if !(ago > 0.0 && ago < 1.0) || !(e is .Key { .. } | .Button { .. } | .PointerMoved { .. } | .Scrolled(_)) { return }
+    let at = now - std.num.min(now, (ago.to_f64() * 1.0e9).to_u64())
+    d.since = .Some(std.num.min(at, d.since ?? at))
+}
+fn Delay.presented(mut d: Delay, now: u64) {
+    let .Some(at) = std.mem.take(mut d.since) else { return }
+    if now < at { return }
+    let ns = now - at
+    d.samples += 1
+    d.total_ns += ns
+    d.worst_ns = std.num.max(ns, d.worst_ns)
+}
+pub fn Delay.words(d: Delay) -> str {
+    if d.samples == 0 { return "input to present: no timestamped key or pointer events" }
+    "input to present: pictures=${d.samples} mean_ms=${d.total_ns.to_f64() / d.samples.to_f64() / 1.0e6} worst_ms=${d.worst_ns.to_f64() / 1.0e6} (oldest key or pointer event to next submission, excludes pad and screen)"
+}
+
+fn Loop.submitted(mut l: Loop, now: u64) {
+    if !l.missed { l.delay.presented(now) }
 }

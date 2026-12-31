@@ -12,6 +12,8 @@ ENV = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 K, S, C, D, P = "pkg/kit/src/", "pkg/stage/src/", "pkg/cli/src/", "pkg/daemon/src/", "pkg/play/src/"
 NONE = "a level that nobody could stand in is refused, and the words name the piece"
 WORLD = "a level becomes a world: the same twice, each piece where it was said, and a start inside a wall is refused"
+STREAMED_SAME = "the same tick gives the same frame, whatever was looked at before"
+STREAMED_WHOLE = "with all of it in memory a picture after a cut is whole at once, and every frame brings what it names"
 FRAME = "the deferred frame takes a place whole: every form, every pattern, rain, and a lamp the game turned down"
 LINE = "a line stands for its seconds and a prompt for its tick, and a lamp is dimmed by its name"
 FEET = "the figure that is made walks and runs: a step for each foot in turn, soles on the ground, and nothing slides far"
@@ -76,7 +78,7 @@ NOTHING = "an answer that came to nothing is no refusal, and says so in its firs
 TEXT = "what somebody remembers goes over as text to another state, and a game with nobody has no text of them"
 KNEE = "no knee comes through a coat, a jacket or a skirt: at no phase of a walk or a run, on no stairs, in no crouch"
 CUT = "on one who stands a coat hangs as it was cut, with no shelf at the hips, and at a run it is behind them"
-OWN = "each is drawn in their own clothes: nobody shares a skin, every skin is bent once, and the chip takes it"
+OWN = "each is drawn in their own clothes, all that one wears hangs on their own joints, and the chip takes it"
 DRESSED = "a level that says nothing of its player has them in what is worn at night, and one that says something in that"
 SEWN = "whatever one can wear is sewn in its colour, faces outwards, goes with bones that are there, and is not too dear"
 TICK = "the same tick hangs the same, whoever looked before, and what is worn is not known to the world or to the figure"
@@ -109,7 +111,16 @@ TAPPED = "a short touch in one place is a tap, a long one rests once, and neithe
 FLICKED = "a finger that is lifted while it goes is a flick with a way and a speed, and one that stopped first is none"
 PAIRED = "two fingers turn, pull and move what is between them, the same whatever the shape of the glass"
 
+RADIO_FAR = "a station fades with distance, behind a hill, and one across the sea is there at night alone"
+RADIO_PAST = "a dial that is turned past a station goes through hiss, a whistle that falls, the station, and hiss again"
+RADIO_TWO = "two that lie beside one another are heard together, and the stronger is over the weaker"
 PLANTS = [
+    ("radio: a hill keeps nothing back", K + "radio.blood", "(1.0 + std.f32.max(hill, 0.0) / 60.0)", "(1.0 + 0.0 * hill)", "pkg/kit", RADIO_FAR),
+    ("radio: what comes from the sky at night is there by day", K + "radio.blood", "s.night * std.f32.clamp(dark, 0.0, 1.0)", "s.night * 1.0", "pkg/kit", RADIO_FAR),
+    ("radio: the howl beside a station goes up as one comes", K + "radio.blood", "whistle: off * 1000.0", "whistle: 9000.0 - off * 1000.0", "pkg/kit", RADIO_PAST),
+    ("radio: the hiss stays where a station is", K + "radio.blood", "out.hiss = b.empty * std.f32.sqrt(b.hiss * b.hiss / all)", "out.hiss = b.empty", "pkg/kit", RADIO_PAST),
+    ("radio: a strong one does not push a weak one under", K + "radio.blood", "loud: std.f32.sqrt(part) * part.max(0.0001).sqrt().sqrt()", "loud: std.f32.min(a * 3.0, 1.0)", "pkg/kit", RADIO_TWO),
+    ("kept: the last no minutes are asked for and taken", K + "tape.blood", "m >= TAPE_LEAST && m <= TAPE_MOST", "m <= TAPE_MOST", "pkg/kit", "what a game keeps of its play is one number and back"),
     ("fingers: a call that comes is a tap", K + "touch.blood", "if x.ended && !x.lost && x.ticks.to_f32()", "if x.ended && x.ticks.to_f32()", "pkg/kit", TAPPED),
     ("fingers: one that stood still first is flicked", K + "touch.blood", "    x.was_right = V3 { x: x.right, y: x.was_right.x, z: x.was_right.y }\n", "    x.was_right = V3 { x: std.f32.max(x.right, x.was_right.x), y: x.was_right.x, z: x.was_right.y }\n", "pkg/kit", FLICKED),
     ("fingers: two are measured by shares of the picture", K + "touch.blood", "let (dx, dy) = ((b.x - a.x) * f.wide, (b.y - a.y) * f.high)", "let (dx, dy) = ((b.x - a.x) * f.high, (b.y - a.y) * f.high)", "pkg/kit", PAIRED),
@@ -140,7 +151,7 @@ PLANTS = [
     ("a pit is no trap", R, "        if leaves[g] || told[g]", "        if true || told[g]", "pkg/stage", SEARCH),
     ("the body does not turn with the look", K + "walk.blood", "faces: .Some(h.yaw), quick: 2.5 * p.turn", "faces: .None, quick: 2.5 * p.turn", "pkg/stage", PLANTED),
     ("the head goes with the legs", S + "moving.blood", "asked.upper.twist = 0.0 - l.off", "asked.upper.twist = 0.0 * l.off", "pkg/stage", LEGS),
-    ("layered noise has a seam", K + "noise.blood", "        much = much * 0.5\n        wide = wide * 2.0\n        cells = cells * 2\n    }\n    if all > 0.0 { sum / all } else { 0.5 }\n}\n/// The same with sharp crests", "        much = much * 0.5\n        wide = wide * 2.0\n        cells = cells * 3\n    }\n    if all > 0.0 { sum / all } else { 0.5 }\n}\n/// The same with sharp crests", "pkg/kit", NOISE),
+    ("layered noise has a seam", "pkg/core/src/noise.blood", "        much = much * 0.5\n        wide = wide * 2.0\n        cells = cells * 2\n    }\n    if all > 0.0 { sum / all } else { 0.5 }\n}\n/// The same with sharp crests", "        much = much * 0.5\n        wide = wide * 2.0\n        cells = cells * 3\n    }\n    if all > 0.0 { sum / all } else { 0.5 }\n}\n/// The same with sharp crests", "pkg/kit", NOISE),
     ("kit's fire is not scenery's", K + "effects.blood", "velocity: at(0.0, w * 1.3, 0.0)", "velocity: at(0.0, w * 1.2, 0.0)", "pkg/stage", SAME_AS),
     ("a paint leans the other way", S + "covers.blood", "(dots[y * n + (x + n - 1) % n].high - dots[y * n + (x + 1) % n].high)", "(dots[y * n + (x + 1) % n].high - dots[y * n + (x + n - 1) % n].high)", "pkg/stage", PAINTED),
     ("a picture from a file stands on its head", S + "covers.blood", "(h.to_u64() - 1 - i / w.to_u64()) * w.to_u64()", "(i / w.to_u64()) * w.to_u64()", "pkg/stage", UPRIGHT),
@@ -168,12 +179,12 @@ PLANTS = [
     ("the hips push a coat out into a shelf", S + "hangs.blood", "const THIGH_THICK: (f32, f32) = (0.080, 0.080)", "const THIGH_THICK: (f32, f32) = (0.115, 0.080)", "pkg/stage", CUT),
     ("a coat runs ahead of who wears it", S + "hangs.blood", "std.f32.clamp(0.0 - (going.x * s + going.z * c), -4.5, 4.5)", "std.f32.clamp(going.x * s + going.z * c, -4.5, 4.5)", "pkg/stage", CUT),
     ("everybody is dressed as the player", S + "clad.blood", "s.sew_one(cut, p, from)", "s.sew_one(cut, me, from)", "pkg/stage", OWN),
-    ("two people share one skin", S + "clad.blood", "(s.solids.len() + s.bent.len()).to_u32()", "(s.solids.len() + s.bent.len() % 6).to_u32()", "pkg/stage", OWN),
+    ("everybody hangs on the player's joints", S + "clad.blood", "one = poses.len().to_u32()", "one = 1", "pkg/stage", OWN),
     ("a level that says nothing has its player bare", S + "place.blood", "    r.player = .Some(l.player.clone())\n", "    r.player = .Some(kit.you())\n", "pkg/stage", DRESSED),
     ("the default is forgotten", K + "level.blood", "player: Person = NIGHT", "player: Person = you()", "pkg/kit", "a level that says nothing of its player has them in a raincoat"),
     ("a hat is said and not sewn", S + "garments.blood", "        .Hat => {\n            let crown", "        .Hat => if false {\n            let crown", "pkg/stage", SEWN),
     ("a sheet is sewn inside out", S + "garments.blood", "let y = std.f32.lerp(hem, top, v); on_coat(u * core.maths.TAU, y, more(u * core.maths.TAU, y))", "let y = std.f32.lerp(hem, top, v); on_coat(0.0 - u * core.maths.TAU, y, more(u * core.maths.TAU, y))", "pkg/stage", SEWN),
-    ("how a coat hangs depends on how often one looked", S + "clad.blood", "stance.bend(c, clad[i].knit, going, seconds)", "stance.bend(c, clad[i].knit, going, seconds + s.was.len().to_f32() * 0.0 + if again { 0.4 } else { 0.0 })", "pkg/stage", TICK),
+    ("how a coat hangs depends on how often one looked", S + "clad.blood", "stance.bend(c, clad[i].knit, going, seconds,", "stance.bend(c, clad[i].knit, going, seconds + s.was.len().to_f32() * 0.0 + if again { 0.4 } else { 0.0 },", "pkg/stage", TICK),
     ("the first coat that was said is worn, and not the last", K + "people.blood", "for w in p.wears { if is(w.what) { out = .Some(w) } }", "for w in p.wears { if is(w.what) && out is .None { out = .Some(w) } }", "pkg/kit", LAST),
     ("a model from outside the game's folder is taken", K + "model.blood", 'if part.is_empty() || part.starts_with(".") { return false }', "", "pkg/kit", A_MODEL),
     ("a word for models does nothing on a box, and nobody says so", K + "model.blood", "if m.file.is_empty() {", "if false {", "pkg/kit", A_MODEL),
@@ -199,10 +210,13 @@ PLANTS = [
     ("what moves is a roof", S + "roofs.blood", "if !(p.kind is .Still || p.kind is .Air) { return .None }", "", "pkg/stage", ROOFS),
     ("the smallest roofs stay and not the largest", S + "roofs.blood", "if found[i].1 < found[least].1 { least = i }", "if found[i].1 > found[least].1 && found[i].1 < 1.0e29 { least = i }", "pkg/stage", MOST),
     ("a roof lies flat however it leans", S + "roofs.blood", "let q = kit.turn_of(p.turn)", "let q = kit.turn_of(kit.at(0.0, p.turn.y, 0.0))", "pkg/stage", LIES),
-    ("a mark is drawn", S + "place.blood", "seen: !(p.kind is .Mark)", "seen: true", "pkg/stage", WORLD),
+    ("a mark is drawn", S + "place.blood", "seen: !(p.kind is .Mark || p.shape is .Filed { .. })", "seen: true", "pkg/stage", WORLD),
     ("a crate has the weight of its size and not the one it was given", S + "place.blood", "{ kg / volume } else { 1000.0 }", "{ 1000.0 + 0.0 * kg / volume } else { 1000.0 }", "pkg/stage", WORLD),
     ("a lamp that the game turns down burns on", S + "lit.blood", "        lamps[i].colour = lamps[i].colour.scale(k)\n", "", "pkg/stage", FRAME),
-    ("a second place is put behind the first on the chip", "pkg/gfx/src/frames.blood", "            k.spans.clear(); k.images = Images {}; k.pack.forget()\n            if", "            if", "pkg/stage", FRAME),
+    ("a look at a streamed place hangs on the look before it", S + "streams.blood", "            it.keeper.forgets()\n            s.withers(mut it)\n            it.here.clear()\n            let quiet", "            let quiet", "pkg/stage", STREAMED_SAME),
+    ("a picture after a cut does not wait for all it wants", S + "streams.blood", "if quiet > 2 { break }", "if quiet > 2 || true { break }", "pkg/stage", STREAMED_WHOLE),
+    ("a mirror's eye is not asked what it wants", S + "lit.blood", "    if s.streams is .Some(_) { s.streams_for(r.room, mut f) }\n", "    if s.streams is .Some(_) && false { s.streams_for(r.room, mut f) }\n", "pkg/stage", STREAMED_WHOLE),
+    ("a second place is put behind the first on the chip", "pkg/gfx/src/frames.blood", "            k.spans.clear(); k.yard = .None; k.places = .None; k.images = Images {}; k.pack.forget()\n            if", "            if", "pkg/stage", FRAME),
     ("the picture is taken from where the player was", S + "run.blood", "    let _ = try sim.phase_snapshot(mut r.room.world)\n", "", "pkg/stage", THERE),
     ("a foot that is down goes along with the body", S + "gait.blood", "    let z = long * (0.5 - k)\n", "    let z = long * 0.4 * (0.5 - k)\n", "pkg/stage", FEET),
     ("somebody walks through a shut gate", P + "minds.blood", "f.doors.set(l.door, !l.shuts(", "f.doors.set(l.door, true || !l.shuts(", "pkg/stage", WAY),
@@ -237,7 +251,7 @@ PLANTS = [
     ("the first picture is the player's", K + "scene.blood", "fov_y: wide * TO_RADIANS }, 0.0)\n            p.control.eyes.now = 1.0\n", "fov_y: wide * TO_RADIANS }, 0.0)\n", "pkg/stage", FILM),
     ("the first picture is the player's, though a shot begins there", K + "scene.blood", "shot.stands_first(), 0.0)\n            p.control.eyes.now = 1.0\n", "shot.stands_first(), 0.0)\n", "pkg/stage", INSIDE),
     ("a lamp stays when who carries it goes", S + "moved.blood", "        if l.moves is .Carried { by } { who = r.carrier(by, t) }\n", "", "pkg/stage", LAMP),
-    ("a sound that is not there is left out in silence", S + "own.blood", "catch { _ => fail NoPlace { why: \"the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder\" } }", "catch { _ => continue }", "pkg/stage", FILE),
+    ("a sound that is not there is left out in silence", S + "own.blood", "std.sys.Fs.read(at)? } catch { _ => fail NoPlace { why: \"the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder\" } }", "std.sys.Fs.read(at)? } catch { _ => continue }", "pkg/stage", FILE),
     ("the game cannot turn a loop down", S + "own.blood", "to = std.f32.clamp(l.to, 0.0, 8.0)", "to = 1.0 + 0.0 * l.to", "pkg/stage", LOOP),
     ("a word that was never said is in the text of the state", K + "say.blood", "    @std.Json(omit_empty) letters: Option<bool>", "    letters: Option<bool>", "pkg/kit", ASKS),
     ("cloth can be made to lie there and be pushed", K + "shapes.blood", ".Cloth { .. } => if !(p.kind is .Air) {", ".Cloth { .. } => if false {", "pkg/kit", SHAPES),

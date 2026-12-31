@@ -25,6 +25,21 @@ function demos(mark: string, dev: boolean) {
   }))
 }
 
+/// Dhak is a program of its own, in a repository of its own: `dhak live out/tools/dhak.html` makes its page. A release without it is refused.
+/// Its script policy names its own two scripts by their hash. A site can give the sound's thread a file, so it gets one.
+function dhak(dev: boolean) {
+  const from = join(here, "../out/tools/dhak.html"), to = join(out, "tools/dhak")
+  if (!existsSync(from)) { if (dev) return; throw new Error("Dhak's page is not made: in its folder, bin/dhak live PATH_TO_DUNIYA/out/tools/dhak.html") }
+  const page = readFileSync(from, "utf8"), scripts = [...page.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]!)
+  if (scripts.length !== 2 || page.split("<!-- site -->").length !== 2) throw new Error("Dhak's page is not the one this build knows")
+  const seals = scripts.map(s => `'sha256-${new Bun.CryptoHasher("sha256").update(s).digest("base64")}'`).join(" ")
+  const head = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' ${seals}; style-src 'unsafe-inline'; img-src 'self'; font-src data:; base-uri 'none'; form-action 'none'">\n` + readFileSync(join(here, "tools/dhak-head.html"), "utf8").trim()
+  mkdirSync(to, { recursive: true })
+  writeFileSync(join(to, "index.html"), page.replace("<!-- site -->", () => head))
+  writeFileSync(join(to, "motor.js"), scripts[0]!)
+  cpSync(join(here, "tools/dhak.png"), join(to, "card.png"))
+}
+
 export async function build(dev = false) {
   mkdirSync(out, { recursive: true })
   const js = await Bun.build({
@@ -50,6 +65,7 @@ export async function build(dev = false) {
     if (existsSync(from)) cpSync(from, join(out, f), { recursive: true })
   }
   demos(mark, dev)
+  dhak(dev)
   // The one installer, served beside the page that names it.
   cpSync(join(here, "../tools/install/install.sh"), join(out, "install.sh"))
 }

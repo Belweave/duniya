@@ -1,0 +1,265 @@
+/// ONE CELL WHILE THE EYE TURNS ROUND: `stream.tool turn FILE.pages WAY.txt METRES OUT [chip=MB]`. The eye stands at one place of a way and turns once about, a degree in each sixtieth of a second, with too little room
+/// for all that lies round it, so what is behind it goes and comes back. Of one cell every state is drawn in two eyes, that one's and a second that looks on from behind and above, beside what it weighs and what it cost.
+///
+/// TWO PASSES. The first reads the file as a game's thread does (`Carrier.File`, one errand after another) and hands the bytes to the chip, and times each: a page is there in the picture in which its read, as long as it
+/// truly took, is over. The second goes over the same steps with the first one's times and draws them: drawing takes long where the processor is the chip, and would else count as the disk's time. Empty the machine's
+/// own memory of files before (`echo 3 > /proc/sys/vm/drop_caches`), or the disk is not asked at all: `reads` in the answer says how fast it was.
+namespace stream.tool
+
+const STANDS_FOR: u64 = 240
+const HOLDS_FOR: u64 = 90
+const TURNS_FOR: u64 = 360
+const PIC: gfx.Size = gfx.Size { width: 640, height: 400 }
+
+/// What was measured of one page's coming. `at`: the step of the ask, and of its being here.
+@derive(Copy) struct Errand { page: u32, asked: u64, here: u64, read_ns: u64, unpack_ns: u64, packed: u32, bytes: u32 }
+@derive(Copy) struct Upload { page: u32, step: u64, bytes: u64, ns: u64 }
+struct Turn { how: Vec<Vec<u8>> = [], held: Vec<u64> = [], errands: Vec<Errand> = [], uploads: Vec<Upload> = [], floor_ns: u64 = 0, floor_packed: u64 = 0 }
+
+fn number_of(s: stream.State) -> u8 { match s { .Away => 0, .Asked => 1, .Here => 2, .There => 3, .Leaves | .Goes => 4 } }
+const STATES: [str; 5] = ["away: only a coarser form is there", "asked for", "here, being laid", "there", "goes"]
+fn state_colour(n: u8) -> gfx.XrayState { match n { 1 => .Wanted, 2 => .Coming, 3 => .There, 4 => .Going, _ => .Away } }
+
+fn pose(at: stream.Spot, on: stream.Spot, step: u64) -> stream.Eye {
+    let turned = if step < STANDS_FOR { 0.0f32 } else { std.f32.min((step - STANDS_FOR).to_f32(), TURNS_FOR.to_f32()) } * 0.017453292 * 360.0 / TURNS_FOR.to_f32()
+    let (s, c) = (std.f32.sin(turned), std.f32.cos(turned))
+    stream.eye(at, stream.spot(on.x * c + on.z * s, -0.04, on.z * c - on.x * s), 58.0, 1.6, 1200.0)
+}
+
+/// Goes through all steps. With `was` empty it reads and measures; else it takes the times from there, and `sees` is asked after each step whether to draw.
+fn goes_round(b: stream.Book, chip: u64, at: stream.Spot, on: stream.Spot, was: Option<Turn>, sees: (u64, stream.Keeper, u32) -> str) -> Turn needs { stream.Carrier, gfx.Frames, std.sys.Clock } fails { gfx.GpuError, stream.NotCarried } {
+    let k = b.keeper(stream.Room { chip, a_step: 60_000 })
+    for it in mut k.items { if b.kinds[it.kind.to_u64()].starts_with("sown/") { it.far = 0.0001 } }
+    let (points, corners) = ((chip / 32).to_u32(), (chip / 4).to_u32())
+    if !k.lies_in(points, corners) { fail gfx.GpuError { why: "the floor does not fit into so little room" } }
+    let balls: Vec<(gfx.V3, f32)> = Vec.filled(b.pages.len(), (gfx.v3(0.0, 0.0, 0.0), 1.0f32))
+    for it in b.items { for l in 0..it.count { let p = b.fines[(it.first + l).to_u64()].page; if p != stream.NOTHING { balls[p.to_u64()] = (gfx.v3(it.middle.x, it.middle.y, it.middle.z), it.round) } } }
+    gfx.Frames.clear()
+    let yard = gfx.Frames.add_yard(gfx.Yard { balls, points, corners })?
+    let out = Turn {}
+    // The floor, in one errand.
+    let t = std.sys.Clock.now()
+    let floors = b.fetched([i for i in 0..b.floors])
+    out.floor_ns = std.sys.Clock.now() - t
+    for c in floors { if !c.why.is_empty() { fail stream.NotCarried { why: c.why.clone() } }; out.floor_packed += b.pages[c.page.to_u64()].packed.to_u64(); if k.loads[c.page.to_u64()].bytes > 0 { gfx.Frames.fill([filling(yard.first.index, k, c.page, c.bytes.view_of(), 0, c.bytes.len().to_u32())])? } }
+    k.has_floor()
+    let (here, coming, busy): (std.Map<u32, Vec<u8>>, Vec<(u64, u32)>, u64) = (std.Map<u32, Vec<u8>>.new(), [], 0)
+    for step in 0..STANDS_FOR + TURNS_FOR + HOLDS_FOR {
+        let now = step * 16_666_667
+        let left: Vec<(u64, u32)> = []
+        for (when, page) in coming { if when <= step { k.came(page) } else { left.push((when, page)) } }
+        coming = move left
+        let says = k.step(stream.anywhere(pose(at, on, step), stream.spot(0.0, 0.0, 0.0)))
+        for page in says.asks {
+            let p = b.pages[page.to_u64()]
+            let t0 = std.sys.Clock.now()
+            let packed = stream.Carrier.reads(b.head + p.at, p.packed.to_u64())?
+            let t1 = std.sys.Clock.now()
+            let c = b.unpacks(page, packed.view_of())
+            let t2 = std.sys.Clock.now()
+            if !c.why.is_empty() { fail stream.NotCarried { why: c.why.clone() } }
+            here.insert(page, c.bytes.clone())
+            busy = std.num.max(busy, now) + (t2 - t0)
+            let when = match was { .Some(w) => arrived(w, page, step), .None => std.num.max(busy / 16_666_667 + 1, step + 1) }
+            out.errands.push(Errand { page, asked: step, here: when, read_ns: t1 - t0, unpack_ns: t2 - t1, packed: p.packed, bytes: p.bytes() })
+            coming.push((when, page))
+        }
+        for l in says.lays {
+            if here.get_view(l.page) is .Some(x) {
+                let f = filling(yard.first.index, k, l.page, x.view_of(), l.from, l.to)
+                let t = std.sys.Clock.now()
+                gfx.Frames.fill([f])?
+                out.uploads.push(Upload { page: l.page, step, bytes: (l.to - l.from).to_u64(), ns: std.sys.Clock.now() - t })
+            }
+            if l.to == k.loads[l.page.to_u64()].bytes { let _ = here.remove(l.page) }
+        }
+        // Of each cell the state of its finest page.
+        out.how.push([number_of(k.states[b.fines[(it.first + it.count - 1).to_u64()].page.to_u64()]) for it in k.items])
+        out.held.push(k.receipt.held)
+        if was is .Some(_) { let why = sees(step, k, yard.first.index); if !why.is_empty() { fail gfx.GpuError { why } } }
+    }
+    out
+}
+fn arrived(w: Turn, page: u32, step: u64) -> u64 { for e in w.errands { if e.page == page && e.asked == step { return e.here } }; step + 1 }
+fn filling(first: u32, k: stream.Keeper, page: u32, bytes: [u8], from: u32, to: u32) -> gfx.Fill { let (l, at) = (k.loads[page.to_u64()], k.places[page.to_u64()]); gfx.Fill { mesh: gfx.SolidId { index: first + page }, point: at.0, points: l.rows, corner: at.1, corners: l.rows2, from, bytes: bytes[from.to_u64()..to.to_u64()].to_vec() } }
+
+/// The cell whose finest page goes through every state while the eye turns, and of those that are in the picture where it begins and ends the one that is seen largest.
+fn chosen(b: stream.Book, t: Turn, e: stream.Eye) -> Option<u64> {
+    let (best, most): (Option<u64>, f32) = (.None, 0.0)
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.count < 2 || !(b.kinds[it.kind.to_u64()] == "ground" || b.kinds[it.kind.to_u64()] == "rock") { continue }
+        // There at first, then going, away, asked for, here, and there again.
+        let (want, n) = ([3u8, 4, 0, 1, 2, 3], 0u64)
+        for s in STANDS_FOR - 1..t.how.len() { if n < 6 && t.how[s][i] == want[n] { n += 1 } }
+        let d = it.middle.sub(e.at)
+        if n < 6 || d.dot(e.ahead) < d.long() * 0.9 || d.long() < it.round || d.long() > 500.0 { continue }
+        let large = it.round / d.long()
+        if large > most { most = large; best = .Some(i) }
+    }
+    best
+}
+
+const GROUND_LOOK: str = """
+fn surface_of(at: Place, was: Made) -> Made {
+    var o = was;
+    let green = mix(vec3<f32>(0.10, 0.16, 0.045), vec3<f32>(0.46, 0.33, 0.12), at.paint.g);
+    var c = mix(mix(green, vec3<f32>(0.40, 0.33, 0.28), max(at.paint.r, at.own.x)), vec3<f32>(0.62, 0.50, 0.34), at.paint.b);
+    o.base = c;
+    return o;
+}
+"""
+fn picture_of(b: stream.Book, k: stream.Keeper, first: u32, e: stream.Eye, second: bool, which: u64, box: (gfx.V3, gfx.V3), state: u8, at: stream.Spot, on: stream.Spot) -> gfx.Frame {
+    let camera = gfx.Camera { eye: v_of(e.at), target: v_of(e.at.add(e.ahead)), fov_y: 58.0 * 0.017453292, near: 0.2, far: 20000.0 }
+    let plain = gfx.ShaderId { index: 0 }
+    let c = state_colour(state).colour()
+    let f = gfx.Frame {
+        camera, camera_before: camera, things: [], lamps: [], ambient: gfx.Ambient { from_above: gfx.rgb(0.42, 0.50, 0.66), from_below: gfx.rgb(0.22, 0.18, 0.15) }, sky: gfx.rgb(0.70, 0.62, 0.58)
+        materials: [gfx.Material { base: gfx.rgb(0.5, 0.5, 0.5), rough: 0.95, shader: .Some(plain) }, gfx.Material { base: gfx.rgb(0.5, 0.5, 0.5), rough: 0.95, shader: .Some(plain), own: [1.0, 0.0, 0.0, 0.0] }, gfx.Material { base: gfx.rgb(0.02, 0.11, 0.17), rough: 0.6 }, gfx.Material { base: gfx.rgb(0.23, 0.20, 0.25), rough: 0.9 }, gfx.Material { base: gfx.rgb(0.42, 0.36, 0.32), rough: 0.9 }
+            gfx.Material { base: gfx.rgb(c.r * 0.55, c.g * 0.55, c.b * 0.55), rough: 1.0 }]
+        star: .Some(gfx.Star { towards: gfx.v3(-0.60, 0.34, 0.62), colour: gfx.rgb(3.0, 2.2, 1.45), shadows: false }), cut: true
+        parts: gfx.Parts { shadows: false, fog: false, reflections: false, contact: false, occlusion: false, bloom: false, focus: false, streaks: false }
+    }
+    f.enlarge = .Plain
+    f.coarse = 0.0
+    for i in 0..k.items.len() {
+        let it = k.items[i]
+        let kind = b.kinds[it.kind.to_u64()].clone()
+        if kind.starts_with("sown/") { continue }
+        let page = b.fines[(it.first + k.drawn[i].at).to_u64()].page
+        if page == stream.NOTHING { continue }
+        let m: u32 = if i == which { 5 } else if kind == "ground" { 0 } else if kind == "rock" { 1 } else if kind == "sea" { 2 } else if kind == "road" { 3 } else { 4 }
+        f.things.push(gfx.Thing { number: i.to_u32() + 1, casts: false, ..gfx.Thing.still(gfx.SolidId { index: first + page }, m, gfx.Place { position: gfx.v3(0.0, 0.0, 0.0) }) })
+    }
+    f.cells.push(gfx.XrayBox { centre: box.0.add(box.1).scale(0.5), half: box.1.sub(box.0).scale(0.5).add(gfx.v3(0.6, 0.6, 0.6)), state: state_colour(state) })
+    let x = gfx.Xray.of([gfx.XrayLayer { view: .Wire, within: [0.0, 0.0, 0.002, 0.002], much: 0.01 }])
+    if second {
+        let back = on.by(-1.0)
+        let eye = gfx.v3(at.x + back.x * 330.0, at.y + 270.0, at.z + back.z * 330.0)
+        let c2 = gfx.Camera { eye, target: gfx.v3(at.x + on.x * 60.0, at.y, at.z + on.z * 60.0), fov_y: 0.9, near: 0.5, far: 20000.0 }
+        x = gfx.Xray { eye: .Some(gfx.XrayEye { camera: c2, camera_before: c2, left: .Ghost, ghost: 0.45, pyramid: 160.0 }) }
+    }
+    f.xray = .Some(x)
+    f
+}
+fn v_of(s: stream.Spot) -> gfx.V3 { gfx.v3(s.x, s.y, s.z) }
+fn told(n: u64) -> str { let (a, b) = (n / 1_000_000, n / 10_000 % 100); "$a.${if b < 10 { "0" } else { "" }}$b" }
+/// Of a time in nanoseconds, in the unit that fits.
+fn lasts(n: u64) -> str { if n < 1_000_000 { "${n / 1000} us" } else { "${told(n)} ms" } }
+
+/// The strip below both pictures: which state the cell is in over the whole turn, what is held, and what that cell cost.
+fn strip(mut c: text.Canvas, b: stream.Book, t: Turn, which: u64, step: u64, chip: u64, disk: str) {
+    let (w, lines) = (1280.0f32, text.Style { size: 17.0, colour: text.rgb(0xD8D4CA) })
+    let dim = text.Style { size: 14.0, colour: text.rgb(0x8E8C86) }
+    let it = b.items[which]
+    let page = b.fines[(it.first + it.count - 1).to_u64()].page
+    let p = b.pages[page.to_u64()]
+    let from = STANDS_FOR - 30
+    let now = t.how[step][which]
+    let col = state_colour(now).colour()
+    let _ = c.words("One cell of ${b.kinds[it.kind.to_u64()]}, ${(it.round * 1.414).round()} m wide, while the eye turns once about. Now: ${STATES[now.to_u64()]}.", text.rect(16.0, 12.0, 0.0, 24.0), text.Style { size: 20.0, colour: text.Colour { r: std.f32.min(col.r + 0.25, 1.0), g: std.f32.min(col.g + 0.25, 1.0), b: std.f32.min(col.b + 0.25, 1.0) } })
+    let _ = c.words("its finest page", text.rect(16.0, 50.0, 0.0, 20.0), dim)
+    for s in from..t.how.len() {
+        let q = state_colour(t.how[s][which]).colour()
+        let x = 150.0 + (s - from).to_f32() / (t.how.len() - from).to_f32() * 1100.0
+        c.plate(text.rect(x, 48.0, 1100.0 / (t.how.len() - from).to_f32() + 0.6, 22.0), text.Colour { r: q.r, g: q.g, b: q.b }, 0.0)
+        let held = t.held[s].to_f32() / chip.to_f32() * 60.0
+        c.plate(text.rect(x, 148.0 - held, 1100.0 / (t.how.len() - from).to_f32() + 0.6, held), text.rgb(0x4A5A78), 0.0)
+        let laid: u64 = 0
+        for u in t.uploads { if u.step == s { laid += u.bytes } }
+        let h = laid.to_f32() / 60000.0 * 24.0
+        if h > 0.0 { c.plate(text.rect(x, 184.0 - h, 1100.0 / (t.how.len() - from).to_f32() + 0.6, h), text.rgb(0xFABD4D), 0.0) }
+    }
+    let _ = c.words("held of ${chip / 1_000_000} MB", text.rect(16.0, 112.0, 0.0, 20.0), dim)
+    let _ = c.words("laid, of 60 kB", text.rect(16.0, 166.0, 0.0, 20.0), dim)
+    let x = 150.0 + (std.num.max(step, from) - from).to_f32() / (t.how.len() - from).to_f32() * 1100.0
+    c.plate(text.rect(x - 1.0, 42.0, 2.5, 146.0), text.rgb(0xFFFFFF), 0.0)
+    // What it cost, the last time it came up to now, and what it cost altogether.
+    let (e, laid, ns, parts, comes): (Option<Errand>, u64, u64, u32, u32) = (.None, 0, 0, 0, 0)
+    for q in t.errands { if q.page == page && q.asked <= step && q.asked > STANDS_FOR { e = .Some(q); laid = 0; ns = 0; parts = 0; comes += 1 } }
+    if e is .Some(q) { for u in t.uploads { if u.page == page && u.step >= q.asked && u.step <= step { laid += u.bytes; ns += u.ns; parts += 1 } } }
+    let line = match e {
+        .Some(q) => "asked for in picture ${q.asked - STANDS_FOR} of the turn; read ${q.packed} bytes from the file in ${lasts(q.read_ns)}, unpacked to ${q.bytes} in ${lasts(q.unpack_ns)}; ${if laid > 0 { "handed to the chip: $laid bytes in $parts pictures, ${ns / 1000} us of the processor" } else { "nothing on the chip yet" }}"
+        .None => if now == 3 { "its finest page is ${p.packed} bytes in the file and ${p.bytes()} on the chip, and has been there since before the turn" } else { "its finest page, ${p.bytes()} bytes on the chip, makes room for what the eye sees now" }
+    }
+    let _ = c.words(line, text.rect(16.0, 196.0, w - 30.0, 46.0), lines)
+    let _ = c.words("$disk. Left: the eye that turns. Right: a second eye that looks on; what the first does not draw is a thin ghost. The box is the cell's own, in the colour of its state.", text.rect(16.0, 242.0, w - 30.0, 38.0), text.Style { size: 13.0, ..dim })
+}
+
+/// The picture of one step: both eyes, and below them what it cost.
+fn drawn_twice(b: stream.Book, t: Turn, k: stream.Keeper, first: u32, step: u64, which: u64, box: (gfx.V3, gfx.V3), at: stream.Spot, ahead: stream.Spot, chip: u64, disk: str, mut canvas: text.Canvas, to: str) needs { gfx.Frames, std.sys.Fs } fails { gfx.GpuError } {
+    let whole = text.Picture.of(1280, 680, text.rgb(0x12151A))
+    for second in [false, true] {
+        let _ = gfx.Frames.draw(picture_of(b, k, first, pose(at, ahead, step), second, which, box, t.how[step][which], at, ahead))?
+        let dots = gfx.Frames.read(.Shown)?
+        for y in 0..400u64 { for x in 0..640u64 { let (i, o) = ((y * 640 + x) * 4, (y * 1280 + x + if second { 640 } else { 0 }) * 3); for c in 0..3u64 { whole.rgb[o + c] = dots[i + c] } } }
+    }
+    canvas.begin(1280, 280)
+    strip(mut canvas, b, t, which, step, chip, disk)
+    let below = text.Picture.of(1280, 280, text.rgb(0x12151A))
+    below.draw(canvas)
+    for i in 0..below.rgb.len() { whole.rgb[1280 * 400 * 3 + i] = below.rgb[i] }
+    try { std.sys.Fs.write(to, gfx.png(whole.rgba(), gfx.Size { width: 1280, height: 680 }))? } catch { std.sys.IoError { path, kind } => fail gfx.GpuError { why: "$path: $kind" } }
+}
+
+/// The room for it on the chip: the mesh of every page, and what the budget holds.
+fn turn_sizes(a: Vec<str>) -> gfx.Sizes needs { std.sys.Fs } fails { stream.Damaged, stream.NotCarried, std.Malformed } {
+    let chip = ride_of(a, 5)?.room.chip
+    let pages = provide { stream.Carrier.File(a[1].clone()) } { stream.book()?.pages.len() }
+    gfx.Sizes { inner: PIC, output: PIC, solids: pages.to_u32() + 16, points: (chip / 32).to_u32() + 1000, corners: (chip / 4).to_u32() + 3000, materials: 16, shadows: 1, shadow_dots: 64, lamps: 4 }
+}
+fn turn(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gfx.Frames } fails { std.sys.IoError, stream.Damaged, stream.NotCarried, std.Malformed, gfx.GpuError } {
+    let (w, metres, out, r) = (way_of(std.sys.Fs.read_text(a[2])?)?, std.num.parse_f64(a[3])?.to_f32(), a[4].clone(), ride_of(a, 5)?)
+    std.sys.Fs.make_dir_all(out)?
+    let (p, on) = w.at(metres)
+    let at = p.add(stream.spot(0.0, 2.2, 0.0))
+    let flat = stream.spot(on.x, 0.0, on.z)
+    let ahead = flat.by(1.0 / flat.long())
+    provide { stream.Carrier.File(a[1].clone()) } {
+        let b = stream.book()?
+        let chip = r.room.chip
+        {
+            let t = goes_round(b, chip, at, ahead, .None) { _s, _k, _f => "" }?
+            let (read, packed, unpack) = (0u64, 0u64, 0u64)
+            for e in t.errands { read += e.read_ns; packed += e.packed.to_u64(); unpack += e.unpack_ns }
+            let (up, bytes, worst) = (0u64, 0u64, 0u64)
+            for u in t.uploads { up += u.ns; bytes += u.bytes; worst = std.num.max(worst, u.ns) }
+            let disk = "Read from the file: ${t.errands.len()} pages, ${told(packed)} MB, ${told(packed * 1000 / std.num.max(read / 1_000_000, 1))} MB a second; chip: ${gfx.Frames.chip()}"
+            std.sys.Stdio.eprintln("$disk; unpacking ${told(unpack)} ms; handing $bytes bytes to the chip in ${t.uploads.len()} parts took ${told(up)} ms of the processor, ${worst / 1000} us at the worst; the floor, ${t.floor_packed} bytes packed, ${told(t.floor_ns)} ms")
+            let .Some(which) = chosen(b, t, pose(at, ahead, 0)) else { std.sys.Stdio.eprintln("no cell went through every state: give it less room (chip=)"); return 1 }
+            let it = b.items[which]
+            let fine = b.fines[(it.first + it.count - 1).to_u64()].page
+            // Its box, of its own points.
+            let raw = b.page(fine)?
+            let (low, high) = (gfx.v3(1.0e9, 1.0e9, 1.0e9), gfx.v3(-1.0e9, -1.0e9, -1.0e9))
+            for i in 0..b.pages[fine.to_u64()].rows.to_u64() { let q = corner(raw.view_of(), i * 32); low = gfx.v3(std.f32.min(low.x, q.x), std.f32.min(low.y, q.y), std.f32.min(low.z, q.z)); high = gfx.v3(std.f32.max(high.x, q.x), std.f32.max(high.y, q.y), std.f32.max(high.z, q.z)) }
+            let said = std.bytes.Bytes.new()
+            said.push_str("$disk\ncell $which (${b.kinds[it.kind.to_u64()]}) at ${it.middle.x}, ${it.middle.y}, ${it.middle.z}, page $fine\n")
+            let changes: Vec<u64> = []
+            for s in STANDS_FOR - 1..t.how.len() { if s > 0 && t.how[s][which] != t.how[s - 1][which] { changes.push(s); said.push_str("step $s (${(s.to_i64() - STANDS_FOR.to_i64())} degrees): ${STATES[t.how[s - 1][which].to_u64()]} -> ${STATES[t.how[s][which].to_u64()]}\n") } }
+            for e in t.errands { if e.page == fine { said.push_str("asked in step ${e.asked}, here in step ${e.here}: read ${e.packed} bytes in ${e.read_ns} ns, unpacked to ${e.bytes} in ${e.unpack_ns} ns\n") } }
+            for u in t.uploads { if u.page == fine { said.push_str("laid in step ${u.step}: ${u.bytes} bytes in ${u.ns} ns\n") } }
+            std.sys.Fs.write("$out/turn.txt", said.view_of().to_vec())?
+            std.sys.Stdio.eprintln(said.to_str() ?? "")
+            // Every fourth step; and each one near a change, held longer.
+            let _ = gfx.Frames.shaders([gfx.Shader { name: "ground", kind: .Surface, code: GROUND_LOOK }])
+            let (canvas, list) = (text.Canvas.new(), std.bytes.Bytes.new())
+            let pictures: u64 = 0
+            let again = goes_round(b, chip, at, ahead, .Some(t.clone())) { step, k, first =>
+                let near = false
+                for c in changes { if step + 1 >= c && step <= c + 1 { near = true } }
+                if step + 20 < STANDS_FOR || (step % 4 != 0 && !near) { return "" }
+                let name = "turn-${10000 + pictures}.png"
+                match try drawn_twice(b, t, k, first, step, which, (low, high), at, ahead, chip, disk, mut canvas, "$out/$name") { .Err(e) => { return e.why }, .Ok(_) => {} }
+                list.push_str("file '$name'\nduration ${if near { "0.5" } else { "0.07" }}\n")
+                pictures += 1
+                ""
+            }?
+            std.sys.Fs.write("$out/list.txt", std.bytes.Bytes.into_vec(move list))?
+            // The second pass went through the same states, or its pictures would be of another turn.
+            if again.how != t.how { std.sys.Stdio.eprintln("THE TWO PASSES DIFFER"); return 1 }
+            std.sys.Stdio.eprintln("$pictures pictures in $out: ffmpeg -f concat -i $out/list.txt turn.mp4")
+        }
+    }
+    0
+}

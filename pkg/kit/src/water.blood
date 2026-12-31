@@ -1,0 +1,307 @@
+/// OPEN WATER: a sea with a swell that comes in, bends round a headland, steepens, breaks and runs up a beach; a pond with a breath of wind on it; a river that is flat. It is data and ONE RULE: how high the
+/// water stands at a place and a moment, how it leans, how it goes. The world asks it here, so that a boat, a swimmer, a wheel and a gull stand truly on it; the picture asks the same rule on the chip, in the
+/// text that `WATER.code()` writes from the same data (`water_at`). Between them there is one definition of each number and a test that lays them side by side.
+///
+///     const BAY: kit.Water = kit.Water { field: 0, swell: .{ high: 0.4, every: 7.0, way: 65.0 }, waves: [kit.WindWave { high: 0.08, long: 13.0, way: 120.0 }] }
+///     shaders: [kit.surface_shader("sea", "${BAY.code()}$SEA")]                       // SEA is the game's own look: its `surface_of` asks `water_at(at.world.xz, at.seconds, dot)`
+///     kit.shader_numbers<State>(mut t) { g => [BAY.numbers(g.now, 0.0, 0.0)] }         // in door.blood: how much of it there is just now
+///     let w = BAY.at(p, kit.water_seconds(), g.now)                                   // in the game: w.high, w.slope_x, w.goes, w.deep, w.breaks
+///     let pose = BAY.bears(p, 30.0, 6.0, 2.0, seconds, g.now)                         // how something six metres long and two wide lies on it
+///
+/// THE SHORE comes from a field (`Level.fields`), which a tool bakes from the ground (`land.water_field`): how deep it is, how far the shore, how many seconds a front of the swell is on its way to here, and how
+/// open it lies to it. From the third the waves bend, close up and turn to the beach by themselves, for they are where the front is. With `field: NO_FIELD` it is `deep` everywhere, without a shore.
+///
+/// WHAT CHANGES (`WaterNow`: the swell, the wind) changes how high each train is and never how fast it goes, so nothing jumps. Each goes a whole number of times in ten minutes, for that is when the
+/// seconds of a picture begin anew. A game that has no such water has none of this: `Level.pools` is the flat, standing water that floats loose things by itself.
+namespace kit
+
+pub const NO_FIELD: u32 = 99
+/// The seconds after which a picture's clock begins anew.
+pub const WATER_ROUND: f32 = 600.0
+
+/// The long waves that come from far off. `high`: from the middle to the crest, where it is deep and open; `every`: seconds from one to the next; `way`: where they go out there, in degrees, 0 along +z, 90 along +x.
+@derive(Copy, Eq, Show) pub struct Swell {
+    high: f32 = 0.0
+    every: f32 = 8.0
+    way: f32 = 0.0
+    /// How uneven they are, 0 to 1: some waves in a row are high and some low, and so many are in a set.
+    sets: f32 = 0.5
+    set_of: f32 = 7.0
+    /// How long a crest is before it is lower, in metres.
+    crest: f32 = 160.0
+    /// A wave breaks when it stands so high over the water's depth, and how far it climbs up the land, as times its height.
+    breaks: f32 = 0.42
+    climbs: f32 = 1.3
+}
+/// One train of the wind's own waves. `from` and `full`: at which wind it begins and at which it is as high as it says; a train with `from` below 0 is there in a calm.
+@derive(Copy, Eq, Show) pub struct WindWave { high: f32, long: f32, way: f32, from: f32 = -0.5, full: f32 = 1.0, begins: f32 = 0.0 }
+
+/// Two moments, in seconds before this one.
+@derive(Copy, Eq, Show) pub struct Fell { lately: f32 = 0.7, before: f32 = 1.6 }
+
+@derive(Eq, Show) pub struct Water {
+    /// How high it stands when it is still.
+    level: f32 = 0.0
+    field: u32 = NO_FIELD
+    deep: f32 = 40.0
+    swell: Swell = Swell {}
+    waves: Vec<WindWave> = []
+    /// How far the wind's crests are bent out of straight lines, in metres, and how much sharper their tops are than their hollows, 0 to 0.5.
+    bend: f32 = 4.0
+    sharp: f32 = 0.25
+    /// How much of the wind's waves there is where nothing comes in from outside: the wind makes its own in a harbour too.
+    reaches: f32 = 0.35
+    /// How many seconds ago a crest may have fallen over and its foam still lies there: at these two moments the shader is told of the crowding too (`fallen`), for next to nothing.
+    fell: Fell = Fell {}
+    /// Which of the game's numbers (`kit.shader_numbers`) says how it is now: that row, and no other, is this water's.
+    row: u32 = 0
+}
+/// How it is just now: how much of the swell, and how much wind. 1 and 1 is what the data says.
+@derive(Copy, Eq, Show, std.Json) pub struct WaterNow { swell: f32 = 1.0, wind: f32 = 1.0 }
+
+/// The water at a place and a moment.
+@derive(Copy, Eq, Show, std.Json) pub struct OnWater {
+    /// Where its face is, and how much it rises a metre further along x and along z.
+    high: f32 = 0.0, slope_x: f32 = 0.0, slope_z: f32 = 0.0,
+    /// How its face goes, in m/s: to and fro with the waves, and up and down.
+    goes: V3 = V3 {},
+    /// Metres of still water over the ground (below 0 on land), and to the shore (below 0 inland).
+    deep: f32 = 0.0, shore: f32 = 0.0,
+    /// How open it lies to the swell, 0 to 1.
+    open: f32 = 1.0,
+    /// How much of the swell breaks here, 0 to 1; how much of a turn it is since its crest went by, 0 to 1; and how high that crest is over the middle.
+    breaks: f32 = 0.0, since: f32 = 0.0, crest: f32 = 0.0,
+    /// How crowded the wind's crests are: over about 0.3 their tops fall over and turn white.
+    crowd: f32 = 0.0,
+}
+
+fn whole_times(seconds: f32) -> f32 { std.f32.max((WATER_ROUND / std.f32.max(seconds, 0.05)).round(), 1.0) }
+fn WindWave.times(w: WindWave) -> f32 { whole_times(w.long / root(FALLS * w.long / TURN)) }
+/// How far it comes on in so many seconds, in degrees.
+fn WindWave.comes_on(w: WindWave, seconds: f32) -> f32 { 360.0 * part_of_turn(w.times() * seconds / WATER_ROUND) }
+fn part_of_turn(x: f32) -> f32 { x - x.floor() }
+fn hermite(a: f32, b: f32, x: f32) -> f32 { let t = within((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+/// The lesser of two, without a corner where they meet.
+fn soft_least(a: f32, b: f32) -> f32 { let (x, y) = (a * a, b * b); a * b / root(root(x * x + y * y) + 0.00000001) }
+
+/// The seconds that a picture of this tick has: `Water.at` asked with these is what one sees. It begins anew every ten minutes, and no wave jumps when it does.
+pub fn water_seconds() -> f32 needs { api.World } { (api.World.tick() % 36000).to_f32() / 60.0 }
+
+/// The rule. `f` is what the field says there.
+pub fn Water.by(w: Water, f: api.FieldAt, p: V3, seconds: f32, now: WaterNow) -> OnWater {
+    let has = w.field != NO_FIELD && f.known
+    let (deep, shore, open): (f32, f32, f32) = if has { (f.a, f.b, within(f.d, 0.0, 1.0)) } else { (w.deep, 1000.0, 1.0) }
+    let out = OnWater { high: w.level, deep, shore, open }
+    let s = w.swell
+    if s.high > 0.0 {
+        let times = whole_times(s.every)
+        let (sx, sz) = (sine(s.way), cosine(s.way))
+        // Without a field the front goes straight on, as fast as deep water lets it.
+        let quick = FALLS * s.every / TURN
+        let (late, lx, lz): (f32, f32, f32) = if has { (f.c, f.cx, f.cz) } else { ((p.x * sx + p.z * sz) / quick, sx / quick, sz / quick) }
+        let u = seconds - late
+        let turns = times * u / WATER_ROUND
+        let a = part_of_turn(turns)
+        // Sets, and crests that are not endless: both are slow turns that go with the front.
+        let set = part_of_turn((times / s.set_of).round() * u / WATER_ROUND)
+        let along = part_of_turn((p.x * sz - p.z * sx) / s.crest + (times * 0.31).round() * u / WATER_ROUND)
+        let (set_sn, set_cs) = core.maths.sin_cos(set * TURN)
+        let (along_sn, along_cs) = core.maths.sin_cos(along * TURN)
+        let (in_set, in_crest) = (1.0 - s.sets * (0.5 - 0.5 * set_cs), 0.78 + 0.22 * along_sn)
+        let much = in_set * in_crest
+        let full = s.high * now.swell * open * much
+        let long = quick * s.every
+        let shoal = std.f32.min(root(root(long * 0.25 / std.f32.max(deep, 0.25))), 1.5)
+        let stands = full * std.f32.max(shoal, 1.0)
+        let room = std.f32.max(deep + s.climbs * full, 0.0) * s.breaks
+        let high = if room <= 0.0 { 0.0 } else { soft_least(stands, room) }
+        let over = if room <= 0.0 { 1.0 } else { hermite(0.75, 1.2, stands / room) }
+        // The nearer it is to breaking, the sharper its top; and then it leans forward.
+        let q = within(0.9 * high / std.f32.max(deep + full, 0.3), 0.0, 0.85)
+        let lean = 1.35 * over
+        let (sn, cs) = core.maths.sin_cos(a * TURN)
+        let (s2, c2) = core.maths.sin_cos(2.0 * a * TURN + lean)
+        let shape = cs + 0.5 * q * c2
+        let grows = 0.0 - sn - q * s2
+        let turn_by = TURN * times / WATER_ROUND
+        out.high += high * shape
+        out.slope_x -= high * grows * turn_by * lx
+        out.slope_z -= high * grows * turn_by * lz
+        let steep = root(lx * lx + lz * lz)
+        // Where it is shallow the whole water goes with the wave, and never faster than the wave itself.
+        let hold = std.f32.max(1.0, 1.0 / std.f32.max(turn_by * steep * std.f32.max(deep, 0.2), 0.05))
+        let on = within(high * shape * turn_by * hold, -1.0 / std.f32.max(steep, 0.02), 1.0 / std.f32.max(steep, 0.02))
+        out.goes = at(on * lx / std.f32.max(steep, 0.0001), high * grows * turn_by, on * lz / std.f32.max(steep, 0.0001))
+        // How the wave itself grows from place to place and from moment to moment, by its set, its crest and the depth: that leans and lifts its face too. (The picture's own lean leaves this out: one sees none of it.)
+        if room > 0.0 {
+            let whole = s.high * now.swell * open * TURN / WATER_ROUND
+            let by_u = whole * ((times / s.set_of).round() * -0.5 * s.sets * set_sn * in_crest + (times * 0.31).round() * 0.22 * along_cs * in_set)
+            let by_side = s.high * now.swell * open * in_set * 0.22 * along_cs * TURN / s.crest
+            let up = std.f32.max(shoal, 1.0)
+            let four = stands * stands * stands * stands + room * room * room * room
+            let five = std.f32.max(four * root(root(four)), 0.00000001)
+            let (of_stands, of_room) = (room * room * room * room * room / five, stands * stands * stands * stands * stands / five)
+            let of_full = of_stands * up + of_room * s.breaks * s.climbs
+            let of_deep = of_room * s.breaks - if shoal > 1.0 && shoal < 1.5 { of_stands * stands * 0.25 / std.f32.max(deep, 0.25) } else { 0.0 }
+            out.slope_x += shape * (of_full * (by_side * sz - by_u * lx) + if has { of_deep * f.ax } else { 0.0 })
+            out.slope_z += shape * (of_full * (0.0 - by_side * sx - by_u * lz) + if has { of_deep * f.az } else { 0.0 })
+            out.goes.y += shape * of_full * by_u
+        }
+        out.breaks = over * hermite(0.02, 0.12, high)
+        out.since = a
+        out.crest = high * (1.0 + 0.5 * q)
+    }
+    if !w.waves.is_empty() {
+        let (bend_sn, bend_cs) = core.maths.sin_cos(part_of_turn(p.z / 97.0 + p.x / 211.0) * TURN)
+        let (turn_sn, turn_cs) = core.maths.sin_cos(part_of_turn(p.x / 83.0 - p.z / 173.0) * TURN)
+        let (bx, bz) = (w.bend * bend_sn, w.bend * turn_sn)
+        let (bx_x, bx_z, bz_x, bz_z) = (w.bend * bend_cs * TURN / 211.0, w.bend * bend_cs * TURN / 97.0, w.bend * turn_cs * TURN / 83.0, 0.0 - w.bend * turn_cs * TURN / 173.0)
+        // Gusts: broad places where there is more of it, which go with the wind.
+        let gust = 0.72 + 0.28 * core.maths.sin(part_of_turn(p.x / 187.0 + p.z / 263.0 - 9.0 * seconds / WATER_ROUND) * TURN) * core.maths.sin(part_of_turn(p.z / 141.0 - p.x / 331.0 + 7.0 * seconds / WATER_ROUND) * TURN)
+        let lie = w.reaches + (1.0 - w.reaches) * open
+        for x in w.waves {
+            let gain = within((now.wind - x.from) / (x.full - x.from), 0.0, 1.5)
+            if gain <= 0.0 { continue }
+            let high = x.high * gain * gust * lie * within(deep / (0.25 * x.long), 0.0, 1.0)
+            let (sx, sz) = (sine(x.way), cosine(x.way))
+            let a = part_of_turn(((p.x + bx) * sx + (p.z + bz) * sz) / x.long - x.times() * seconds / WATER_ROUND + x.begins)
+            let (sn, cs) = core.maths.sin_cos(a * TURN)
+            let (s2, c2) = core.maths.sin_cos(2.0 * a * TURN)
+            let k = TURN / x.long
+            let grows = 0.0 - sn - 2.0 * w.sharp * s2
+            let turn_by = TURN * x.times() / WATER_ROUND
+            out.high += high * (cs + w.sharp * c2)
+            out.slope_x += high * grows * k * (sx + bx_x * sx + bz_x * sz)
+            out.slope_z += high * grows * k * (sz + bx_z * sx + bz_z * sz)
+            out.goes = out.goes.add(at(high * cs * turn_by * sx, 0.0 - high * grows * turn_by, high * cs * turn_by * sz))
+            out.crowd += high * k * cs
+        }
+    }
+    out
+}
+/// The water at a place now. Of `p` only x and z are asked.
+pub fn Water.at(w: Water, p: V3, seconds: f32, now: WaterNow) -> OnWater needs { api.World } { w.by(if w.field == NO_FIELD { api.FieldAt {} } else { api.World.field(w.field, p.x, p.z) }, p, seconds, now) }
+/// Only how high it stands: for a hull (`Rig.floats`).
+pub fn Water.height(w: Water, p: V3, seconds: f32, now: WaterNow) -> f32 needs { api.World } { w.at(p, seconds, now).high }
+
+/// Turned to `way`, and then so that its own up is `up`.
+fn leant(way: f32, up: V3) -> api.Q4 {
+    let q = root(up.z * up.z + up.x * up.x + (1.0 + up.y) * (1.0 + up.y))
+    both(turn_of(at(0.0, way, 0.0)), api.Q4 { x: up.z / q, y: 0.0, z: 0.0 - up.x / q, w: (1.0 + up.y) / q })
+}
+/// How something lies on it that is so long and so wide, with its front `way` degrees round: its middle on the mean of the water under it, leaning as that does. A small thing follows every wave and a large one
+/// only those that are longer than it. For what is only shown or goes where it is told; a loose body floats by `Rig.floats`.
+pub fn Water.bears(w: Water, p: V3, way: f32, long: f32, wide: f32, seconds: f32, now: WaterNow) -> Pose needs { api.World } {
+    let (ax, az) = (sine(way), cosine(way))
+    let (h, b) = (long * 0.36, wide * 0.36)
+    let front = w.height(at(p.x + ax * h, 0.0, p.z + az * h), seconds, now)
+    let back = w.height(at(p.x - ax * h, 0.0, p.z - az * h), seconds, now)
+    let left = w.height(at(p.x + az * b, 0.0, p.z - ax * b), seconds, now)
+    let right = w.height(at(p.x - az * b, 0.0, p.z + ax * b), seconds, now)
+    let up = at(0.0 - (front - back) / (2.0 * h) * ax - (left - right) / (2.0 * b) * az, 1.0, 0.0 - (front - back) / (2.0 * h) * az + (left - right) / (2.0 * b) * ax).unit()
+    Pose { at: at(p.x, (front + back + left + right) * 0.25, p.z), turn: leant(way, up) }
+}
+
+// ---- the same rule on the chip
+
+/// A number as WGSL takes it.
+fn wgsl(x: f32) -> str { let t = "$x"; if t.contains(".") || t.contains("e") { t } else { "$t.0" } }
+
+/// WGSL that says of this water what `Water.by` says of it, to put before a surface function of the game's own:
+///
+///     struct OnWater { high: f32, slope: vec2<f32>, goes: vec3<f32>, deep: f32, shore: f32, open: f32, breaks: f32, since: f32, crest: f32, crowd: f32, fallen: vec2<f32>, bed: vec2<f32>, front: vec2<f32>, lost: f32 }
+///     fn water_at(p: vec2<f32>, seconds: f32, dot_: f32) -> OnWater
+///     fn water_crowd(p: vec2<f32>, seconds: f32, o: OnWater) -> f32          // `crowd` alone at another moment, for foam that stays where a crest fell over
+///
+/// `dot_`: how many metres of the water one dot of the picture covers, or how far apart the mesh's points are for a `moved_of`: waves too short to be seen are left out, and `lost` is how much of their slope, squared,
+/// that was: make the face rougher by it. `fallen` is `crowd` at the two moments before this one that `Water.fell` names. 0 leaves out none. `bed` is how the depth grows along x and z, `front` which way the swell goes here, one long.
+pub fn Water.code(w: Water) -> str {
+    let s = w.swell
+    let (times, quick) = (whole_times(s.every), FALLS * s.every / TURN)
+    let (sx, sz) = (sine(s.way), cosine(s.way))
+    let has = w.field != NO_FIELD
+    let turn_by = TURN * times / WATER_ROUND
+    let ground = if has { "    let f = field_at(${w.field}u, p);\n    o.deep = f.v.x; o.shore = f.v.y; o.open = clamp(f.v.w, 0.0, 1.0); o.bed = vec2<f32>(f.dx.x, f.dz.x);\n    let late = f.v.z;\n    let l = vec2<f32>(f.dx.z, f.dz.z);\n" } else { "    o.deep = ${wgsl(w.deep)}; o.shore = 1000.0; o.open = 1.0;\n    let l = vec2<f32>(${wgsl(sx / quick)}, ${wgsl(sz / quick)});\n    let late = dot(p, l);\n" }
+    let swell = if s.high <= 0.0 { "" } else { "
+    let u = seconds - late;
+    let a = fract(${wgsl(times)} * u / ${wgsl(WATER_ROUND)});
+    let set_ = fract(${wgsl((times / s.set_of).round())} * u / ${wgsl(WATER_ROUND)});
+    let along = fract((p.x * ${wgsl(sz)} - p.y * ${wgsl(sx)}) / ${wgsl(s.crest)} + ${wgsl((times * 0.31).round())} * u / ${wgsl(WATER_ROUND)});
+    let much = (1.0 - ${wgsl(s.sets)} * (0.5 - 0.5 * cos(set_ * WATER_TURN))) * (0.78 + 0.22 * sin(along * WATER_TURN));
+    let full = ${wgsl(s.high)} * now.x * o.open * much;
+    let shoal = min(sqrt(sqrt(${wgsl(quick * s.every * 0.25)} / max(o.deep, 0.25))), 1.5);
+    let stands = full * max(shoal, 1.0);
+    let room = max(o.deep + ${wgsl(s.climbs)} * full, 0.0) * ${wgsl(s.breaks)};
+    var high = 0.0;
+    var over = 1.0;
+    if (room > 0.0) { let xx = stands * stands; let yy = room * room; high = stands * room / sqrt(sqrt(xx * xx + yy * yy) + 0.00000001); over = smoothstep(0.75, 1.2, stands / room); }
+    let steep = length(l);
+    // Where its crests are closer than the dots it is not drawn as a wave.
+    let seen = 1.0 - smoothstep(0.12, 0.5, dot_ * steep * ${wgsl(times / WATER_ROUND)});
+    let q = clamp(0.9 * high / max(o.deep + full, 0.3), 0.0, 0.85);
+    let shape = cos(a * WATER_TURN) + 0.5 * q * cos(2.0 * a * WATER_TURN + 1.35 * over);
+    let grows = -sin(a * WATER_TURN) - q * sin(2.0 * a * WATER_TURN + 1.35 * over);
+    let tilt = high * ${wgsl(turn_by)} * steep;
+    o.high += high * shape * seen;
+    o.slope -= l * (high * grows * ${wgsl(turn_by)} * seen);
+    o.lost += tilt * tilt * 0.5 * (1.0 - seen * seen);
+    let hold = max(1.0, 1.0 / max(${wgsl(turn_by)} * steep * max(o.deep, 0.2), 0.05));
+    let cap = 1.0 / max(steep, 0.02);
+    o.front = l / max(steep, 0.0001);
+    let on_ = clamp(high * shape * ${wgsl(turn_by)} * hold, -cap, cap);
+    o.goes = vec3<f32>(on_ * o.front.x, high * grows * ${wgsl(turn_by)}, on_ * o.front.y);
+    o.breaks = over * smoothstep(0.02, 0.12, high);
+    o.since = a;
+    o.crest = high * (1.0 + 0.5 * q);
+" }
+    let waves: str = ""
+    for x in w.waves {
+        let k = TURN / x.long
+        waves = "$waves    water_wave(o, q_, vec4<f32>(${wgsl(sine(x.way))}, ${wgsl(cosine(x.way))}, ${wgsl(x.long)}, ${wgsl(k)}), ${wgsl(x.high)} * clamp((now.y - ${wgsl(x.from)}) / ${wgsl(x.full - x.from)}, 0.0, 1.5) * lie, ${wgsl(x.begins)} - fract(${wgsl(x.times())} * seconds / ${wgsl(WATER_ROUND)}), ${wgsl(TURN * x.times() / WATER_ROUND)}, dot_, vec4<f32>(${wgsl(cosine(x.comes_on(w.fell.lately)))}, ${wgsl(sine(x.comes_on(w.fell.lately)))}, ${wgsl(cosine(x.comes_on(w.fell.before)))}, ${wgsl(sine(x.comes_on(w.fell.before)))}));\n"
+    }
+    let wind = if w.waves.is_empty() { "" } else { "
+    let q_ = p + ${wgsl(w.bend)} * vec2<f32>(sin(fract(p.y / 97.0 + p.x / 211.0) * WATER_TURN), sin(fract(p.x / 83.0 - p.y / 173.0) * WATER_TURN));
+    let gust = 0.72 + 0.28 * sin(fract(p.x / 187.0 + p.y / 263.0 - 9.0 * seconds / ${wgsl(WATER_ROUND)}) * WATER_TURN) * sin(fract(p.y / 141.0 - p.x / 331.0 + 7.0 * seconds / ${wgsl(WATER_ROUND)}) * WATER_TURN);
+    let lie = gust * (${wgsl(w.reaches)} + ${wgsl(1.0 - w.reaches)} * (*o).open);
+$waves" }
+    "const WATER_TURN: f32 = 6.2831855;
+struct OnWater { high: f32, slope: vec2<f32>, goes: vec3<f32>, deep: f32, shore: f32, open: f32, breaks: f32, since: f32, crest: f32, crowd: f32, fallen: vec2<f32>, bed: vec2<f32>, front: vec2<f32>, lost: f32 };
+fn water_wave(o: ptr<function, OnWater>, p: vec2<f32>, w: vec4<f32>, much: f32, begins: f32, turn_by: f32, dot_: f32, ago: vec4<f32>) {
+    let high = much * clamp((*o).deep / (0.25 * w.z), 0.0, 1.0);
+    let seen = 1.0 - smoothstep(w.z * 0.12, w.z * 0.5, dot_);
+    let tilt = high * w.w;
+    (*o).lost += tilt * tilt * 0.5 * (1.0 - seen * seen);
+    if (high <= 0.0 || seen <= 0.0) { return; }
+    let a = fract(dot(p, w.xy) / w.z + begins) * WATER_TURN;
+    // One sine and one cosine for all of it: the overtone and the moments before follow from them.
+    let cs = cos(a);
+    let sn = sin(a);
+    let grows = -sn - ${wgsl(4.0 * w.sharp)} * sn * cs;
+    (*o).high += high * seen * (cs + ${wgsl(w.sharp)} * (2.0 * cs * cs - 1.0));
+    (*o).slope += w.xy * (tilt * grows * seen);
+    (*o).goes += vec3<f32>(high * cs * turn_by * w.x, -high * grows * turn_by, high * cs * turn_by * w.y) * seen;
+    (*o).crowd += tilt * cs * seen;
+    (*o).fallen += tilt * seen * vec2<f32>(cs * ago.x - sn * ago.y, cs * ago.z - sn * ago.w);
+}
+// How crowded the wind's crests were here at another moment (`o` is what `water_at` said of this place): what broke then has left foam now.
+fn water_crowd(p: vec2<f32>, seconds: f32, o: OnWater) -> f32 {
+    var then: OnWater;
+    then.deep = o.deep; then.open = o.open;
+    let now = own_number(${w.row}u);
+    let dot_ = 0.0;
+    water_wind(&then, p, seconds, dot_, now);
+    return then.crowd;
+}
+fn water_wind(o: ptr<function, OnWater>, p: vec2<f32>, seconds: f32, dot_: f32, now: vec4<f32>) {
+$wind}
+fn water_at(p: vec2<f32>, seconds: f32, dot_: f32) -> OnWater {
+    var o: OnWater;
+    o.high = ${wgsl(w.level)};
+    let now = own_number(${w.row}u);
+$ground$swell    water_wind(&o, p, seconds, dot_, now);
+    return o;
+}
+"
+}
+/// The row of the game's numbers that this water reads (`Water.row`): put it at that place. Its third and fourth number are nobody's: the look may have them.
+pub fn Water.numbers(_w: Water, now: WaterNow, third: f32, fourth: f32) -> [f32; 4] { [now.swell, now.wind, third, fourth] }

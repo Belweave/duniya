@@ -1,0 +1,229 @@
+/// Mixes what is said into what a pad does, a tick at a time. The same words in the same ticks give the same feeling, to the last knock.
+namespace felt
+
+/// How it mixes: a game's own numbers.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    /// All together never go over this.
+    pub ceiling: f32 = 1.0
+    /// Knocks that come more slowly than `apart` a second are felt one by one, those that come faster than `together` are a hum, and between the two one becomes the other.
+    pub apart: f32 = 18.0
+    pub together: f32 = 32.0
+    /// How much harder a knock of a grain is than the hum it becomes: a short one is felt less.
+    pub knock: f32 = 1.5
+    /// How much finer a grain gets as it goes faster, 0 to 1: all of it at eight times the pace at which knocks run together.
+    pub finer: f32 = 0.6
+}
+
+priv struct Humming {
+    hum: Hum
+    /// How strong it is now, on its way to what was said last.
+    level: f32
+    /// What it came from: it goes down from here in `fall` seconds.
+    top: f32
+    fine: f32
+    /// How far along the grain is: metres or seconds.
+    at: f64
+    begun: bool
+    said: bool
+}
+
+priv struct Going { row: Row, t: f32, gain: f32, said: bool }
+
+/// The mixer of one pad.
+pub struct Mix {
+    pub rules: Rules = Rules {}
+    priv hums: Vec<Humming> = []
+    priv rows: Vec<Going> = []
+    /// Whether it keeps the names of what was felt in the last tick, for whoever writes it down.
+    pub tells: bool = false
+    priv told: Vec<(str, f32)> = []
+    /// Ticks since it was still: what is unsteady goes by it.
+    priv ticks: u64 = 0
+}
+
+pub fn Mix.new(rules: Rules) -> Mix { Mix { rules } }
+
+/// Nothing goes on and nothing is owed: a pause, a menu, a window that was left.
+pub fn Mix.stops(mut m: Mix) { m.hums.clear(); m.rows.clear(); m.told.clear(); m.ticks = 0 }
+/// Whether a tick in which nothing is said gives nothing.
+pub fn Mix.is_still(m: Mix) -> bool { m.hums.is_empty() && m.rows.is_empty() }
+/// What was felt in the last tick, by name, and how strong each was before they were mixed. A row that has no name is `a row`. Only of one that `tells`.
+pub fn Mix.now(m: Mix) -> Vec<(str, f32)> { m.told.clone() }
+fn Mix.tell(mut m: Mix) {
+    m.told.clear()
+    if !m.tells { return }
+    for h in m.hums { m.told.push((h.hum.name.clone(), h.level)) }
+    for r in m.rows {
+        let most: f32 = 0.0
+        for n in r.row.notes { most = std.f32.max(most, between(n.strength, 0.0, 1.0)) }
+        m.told.push((if r.row.name.is_empty() { "a row" } else { r.row.name.clone() }, most * between(r.row.strength, 0.0, 1.0) * r.gain))
+    }
+}
+
+/// Adds up what each side does. Shakings that know nothing of each other add as their squares do.
+priv struct Sum { left: f32, left_fine: f32, right: f32, right_fine: f32 }
+fn Sum.add(mut s: Sum, strength: f32, fine: f32, side: f32) {
+    let l = strength * (1.0 - between(side, 0.0, 1.0))
+    let r = strength * (1.0 - between(-side, 0.0, 1.0))
+    s.left += l * l
+    s.left_fine += l * l * fine
+    s.right += r * r
+    s.right_fine += r * r * fine
+}
+
+/// As it is, and never over the ceiling. These are strengths and no waves: one that is held at the top does not click, and 1 stays all that the pad can.
+pub fn under(x: f32, ceiling: f32) -> f32 { between(x, 0.0, between(ceiling, 0.0, 1.0)) }
+fn level_of(power: f32, fine: f32, ceiling: f32) -> Level {
+    if power <= 0.0 { return Level {} }
+    Level { strength: under(core.maths.sqrt(power), ceiling), fine: between(fine / power, 0.0, 1.0) }
+}
+
+/// One tick of `dt` seconds.
+pub fn Mix.tick(mut m: Mix, said: Said, dt: f32) -> Out {
+    let out = Out { push_left: said.left.sound(), push_right: said.right.sound(), stand_in: said.stand_in, lamp: said.lamp, player: said.player }
+    if said.hums.is_empty() && said.rows.is_empty() && m.is_still() { m.ticks = 0; m.told.clear(); return out }
+    m.ticks += 1
+    m.hears(said)
+    let sum = Sum { left: 0.0, left_fine: 0.0, right: 0.0, right_fine: 0.0 }
+    let rules = m.rules
+    for h in mut m.hums { h.goes(rules, m.ticks, dt, mut sum, mut out.knocks) }
+    for r in mut m.rows { r.goes(dt, mut sum, mut out.knocks) }
+    m.tell()
+    m.hums.retain { h => h.said || h.level > 0.0 }
+    m.rows.retain { r => if r.row.goes_round() { r.said || r.gain > 0.0 } else { r.t < r.row.ends() } }
+    out.left = level_of(sum.left, sum.left_fine, rules.ceiling)
+    out.right = level_of(sum.right, sum.right_fine, rules.ceiling)
+    // A knock has what the hum under it leaves: together they stay under the ceiling too.
+    for k in mut out.knocks {
+        let l = if k.side > 0.0 { out.left.strength * (1.0 - k.side) } else { out.left.strength }
+        let r = if k.side < 0.0 { out.right.strength * (1.0 + k.side) } else { out.right.strength }
+        let hum = std.f32.max(l, r)
+        let c = between(rules.ceiling, 0.0, 1.0)
+        k.strength = std.f32.min(k.strength, core.maths.sqrt(std.f32.max(c * c - hum * hum, 0.0)))
+    }
+    out.knocks.retain { k => k.strength > 0.004 }
+    out.knocks.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+/// Takes what is said in this tick: who is new, who has other numbers, who is not named any more.
+fn Mix.hears(mut m: Mix, said: Said) {
+    for h in mut m.hums { h.said = false }
+    for r in mut m.rows { r.said = false }
+    for s in said.hums {
+        let known = false
+        for h in mut m.hums { if h.hum.name == s.name { h.hum = s.clone(); h.said = true; known = true; break } }
+        if !known && m.hums.len() < HUMS_MOST { m.hums.push(Humming { hum: s.clone(), level: 0.0, top: 0.0, fine: s.fine, at: 0.0, begun: false, said: true }) }
+    }
+    for s in said.rows {
+        if s.notes.is_empty() { continue }
+        let known = false
+        if s.goes_round() { for r in mut m.rows { if r.row.goes_round() && r.row.name == s.name { r.row = s.clone(); r.said = true; r.gain = 1.0; known = true; break } } }
+        if !known && m.rows.len() < ROWS_MOST { m.rows.push(Going { row: s.clone(), t: 0.0, gain: 1.0, said: true }) }
+    }
+}
+
+/// Whoever goes so many metres (or seconds) in one tick was put elsewhere: nothing lay between.
+const LEAPS: f64 = 8.0
+
+/// How far the grain has come in this tick, from where to where, and how far its knocks lie apart. None for one that is smooth.
+fn Humming.stretch(mut h: Humming, dt: f32) -> Option<(f64, f64, f64)> {
+    let from = h.at
+    let every: f32 = match h.hum.grain {
+        .None => return .None
+        .Along { every, at } => { h.at = at.to_f64(); every }
+        .Moving { every, speed } => { h.at = from + (speed * dt).to_f64(); every }
+        .Each { seconds } => { h.at = from + dt.to_f64(); seconds }
+    }
+    let begun = h.begun
+    h.begun = true
+    if !(every > 0.0005) || h.at != h.at { h.at = from; return .Some((from, from, 1.0)) }
+    // Where one is along the way is known only from the second tick on.
+    if h.hum.grain is .Along { .. } && (!begun || (h.at - from).abs() > LEAPS) { return .Some((h.at, h.at, every.to_f64())) }
+    .Some((from, h.at, every.to_f64()))
+}
+
+/// A number from -1 to 1 that is always the same for the same two.
+fn chance(name: str, k: i64) -> f32 {
+    let h: u64 = 1469598103934665603
+    for i in 0..name.len() { h = mixed(h, name.byte(i).to_u64()) }
+    h = mixed(h, (k + 4611686018427387904).to_u64())
+    h = mixed(h, h >> 29)
+    h = mixed(h, h >> 32)
+    ((h >> 40) % 20001).to_f32() / 10000.0 - 1.0
+}
+@overflow(wrap) fn mixed(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+
+/// One hum for one tick: into the sum, and its knocks into the list.
+fn Humming.goes(mut h: Humming, rules: Rules, tick: u64, dt: f32, mut sum: Sum, mut knocks: Vec<Knock>) {
+    let to = if h.said { between(h.hum.strength, 0.0, 1.0) } else { 0.0 }
+    if to > 0.0 { h.top = std.f32.max(to, h.level) }
+    let step = h.top * dt / std.f32.max(if to > h.level { h.hum.rise } else { h.hum.fall }, dt)
+    // A last step that is as good as there is there: what is said to end ends.
+    h.level = if to > h.level { std.f32.min(h.level + step, to) } else { std.f32.max(h.level - step, to) }
+    if to == 0.0 && h.level < 0.001 { h.level = 0.0 }
+    h.fine += (between(h.hum.fine, 0.0, 1.0) - h.fine) * 0.5
+    let side = between(h.hum.side, -1.0, 1.0)
+    let rough = between(h.hum.disorder, 0.0, 1.0)
+    let .Some((from, at, every)) = h.stretch(dt) else {
+        sum.add(h.level * (1.0 + 0.3 * rough * (chance(h.hum.name, tick.to_i64()) - 1.0)), h.fine, side)
+        return
+    }
+    let many = ((at - from).abs() / every).to_f32()
+    let rate = many / dt
+    let share = between((rate - rules.apart) / std.f32.max(rules.together - rules.apart, 0.001), 0.0, 1.0)
+    share = share * share * (3.0 - 2.0 * share)
+    if share > 0.0 {
+        let quick = between(std.f32.log2(std.f32.max(rate / std.f32.max(rules.together, 1.0), 1.0)) / 3.0, 0.0, 1.0)
+        let fine = h.fine + (1.0 - h.fine) * between(rules.finer, 0.0, 1.0) * quick
+        sum.add(h.level * share * (1.0 + 0.3 * rough * (chance(h.hum.name, tick.to_i64()) - 1.0)), fine, side)
+    }
+    if share >= 1.0 || h.level <= 0.0 { return }
+    // Each knock has its own place, off the even one by no more than half the spacing: so they stay in their order.
+    let (low, high) = if from < at { (from, at) } else { (at, from) }
+    if low == high { return }
+    let first = (low / every).floor().to_i64() - 1
+    let last = (high / every).floor().to_i64() + 1
+    for k in first..last + 1 {
+        let place = (k.to_f64() + 0.49 * rough.to_f64() * chance(h.hum.name, k).to_f64()) * every
+        // Half open, and open at the other end when one goes back: a knock on the edge of a tick is felt once.
+        if place < low || place >= high || knocks.len() >= KNOCKS_MOST { continue }
+        let when = ((place - from) / (at - from)).to_f32() * dt
+        let hard = 1.0 + 0.4 * rough * chance(h.hum.name, k + 7919)
+        knocks.push(Knock { at: between(when, 0.0, dt), strength: between(h.level * rules.knock * hard * (1.0 - share), 0.0, 1.0), fine: h.fine, side })
+    }
+}
+
+/// When the last of its notes is over.
+pub fn Row.ends(r: Row) -> f32 { let end: f32 = 0.0; for n in r.notes { end = std.f32.max(end, n.at + std.f32.max(n.seconds, 0.0)) }; end + 0.0001 }
+
+fn Going.goes(mut g: Going, dt: f32, mut sum: Sum, mut knocks: Vec<Knock>) {
+    let round = g.row.goes_round()
+    let every = std.f32.max(g.row.every, 0.05)
+    let (from, to) = (g.t, g.t + dt)
+    // One that is said no more is gone in a twelfth of a second.
+    if round && !g.said { g.gain = std.f32.max(g.gain - dt * 12.0, 0.0) }
+    let k = between(g.row.strength, 0.0, 1.0) * g.gain
+    for i in 0..std.num.min(g.row.notes.len(), NOTES_MOST) {
+        let n = g.row.notes[i]
+        let side = between(n.side + g.row.side, -1.0, 1.0)
+        let strength = between(n.strength, 0.0, 1.0) * k
+        // One that goes round may have its next turn begin in this tick.
+        for turn in 0..if round { 2u64 } else { 1u64 } {
+            let at = n.at + turn.to_f32() * every
+            if n.seconds <= 0.0 {
+                if at >= from && at < to && knocks.len() < KNOCKS_MOST { knocks.push(Knock { at: at - from, strength, fine: between(n.fine, 0.0, 1.0), side }) }
+                continue
+            }
+            if at >= to || at + n.seconds <= from { continue }
+            // It comes and goes within its own length, so that nothing clicks.
+            let now = between((from + to) * 0.5, at, at + n.seconds) - at
+            let soft = std.f32.max(std.f32.min(0.02, n.seconds / 3.0), dt)
+            let edge = between(std.f32.min(now + dt * 0.5, n.seconds - now + dt * 0.5) / soft, 0.0, 1.0)
+            sum.add(strength * edge, between(n.fine, 0.0, 1.0), side)
+        }
+    }
+    g.t = to
+    if round { while g.t >= every { g.t -= every } }
+}

@@ -1,0 +1,260 @@
+namespace fbx
+
+/// Writes the nodes of an FBX one after another, as text or as bytes: `open` a node, give its values, `inside` for nodes in it, `close`.
+pub struct Pen {
+    text: bool
+    version: u64
+    b: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The open nodes: where each starts, how many values it has, where they start, and whether nodes stand in it.
+    stack: Vec<(u64, u64, u64, bool)> = []
+    /// Deflate arrays, as most programs do.
+    pub pack: bool = true
+}
+/// `version` is 6100 to 7700; from 7500 on the bytes have wide headers.
+pub fn Pen.new(version: u32, text: bool) -> Pen {
+    let p = Pen { text, version: version.to_u64() }
+    if text { p.b.push_str("; FBX ${version / 1000}.${version / 100 % 10}.0 project file\n") } else {
+        p.b.push_str("Kaydara FBX Binary  ")
+        for k in [0u8, 0x1A, 0] { p.b.push_byte(k) }
+        p.b.push_u32_le(version)
+    }
+    p
+}
+fn Pen.wide(p: Pen) -> bool { p.version >= 7500 }
+pub fn Pen.open(mut p: Pen, name: str) {
+    p.inside()
+    let at = p.b.len()
+    if p.text {
+        for _i in p.stack { p.b.push_byte('\t') }
+        p.b.push_str("$name: ")
+    } else {
+        for _i in 0..if p.wide() { 24u32 } else { 12 } { p.b.push_byte(0) }
+        p.b.push_byte(name.len().to_u8())
+        p.b.push_str(name)
+    }
+    p.stack.push((at, 0, p.b.len(), false))
+}
+/// Says that nodes will follow inside the open one.
+pub fn Pen.inside(mut p: Pen) {
+    if p.stack.len() == 0 { return }
+    let i = p.stack.len() - 1
+    if p.stack[i].3 { return }
+    p.stack[i].3 = true
+    if p.text { p.b.push_str(" {\n") } else { p.seal(i) }
+}
+/// Writes the number of values and their size into the head of a node.
+fn Pen.seal(mut p: Pen, i: u64) {
+    let (at, n, from) = (p.stack[i].0, p.stack[i].1, p.stack[i].2)
+    let size = p.b.len() - from
+    if p.wide() {
+        p.b.put_u64_le(at + 8, n)
+        p.b.put_u64_le(at + 16, size)
+    } else {
+        p.b.put_u32_le(at + 4, n.to_u32())
+        p.b.put_u32_le(at + 8, size.to_u32())
+    }
+}
+pub fn Pen.close(mut p: Pen) {
+    let i = p.stack.len() - 1
+    let (at, _, _, inside) = p.stack[i]
+    if p.text {
+        if inside {
+            for _i in 0..i { p.b.push_byte('\t') }
+            p.b.push_str("}")
+        }
+        p.b.push_str("\n")
+    } else {
+        if inside { for _i in 0..if p.wide() { 25u32 } else { 13 } { p.b.push_byte(0) } } else { p.seal(i) }
+        let end = p.b.len()
+        if p.wide() { p.b.put_u64_le(at, end) } else { p.b.put_u32_le(at, end.to_u32()) }
+    }
+    p.stack.truncate(i)
+}
+fn Pen.next(mut p: Pen) {
+    let i = p.stack.len() - 1
+    if p.text && p.stack[i].1 > 0 { p.b.push_str(", ") }
+    p.stack[i].1 += 1
+}
+pub fn Pen.int(mut p: Pen, v: i32) {
+    p.next()
+    if p.text { p.b.push_i64(v.to_i64()) } else {
+        p.b.push_byte('I')
+        p.b.push_u32_le(v.to_u32())
+    }
+}
+pub fn Pen.long(mut p: Pen, v: i64) {
+    p.next()
+    if p.text { p.b.push_i64(v) } else {
+        p.b.push_byte('L')
+        p.b.push_u64_le(v.to_u64())
+    }
+}
+pub fn Pen.num(mut p: Pen, v: f64) {
+    p.next()
+    if p.text { p.b.push_str("$v") } else {
+        p.b.push_byte('D')
+        p.b.push_u64_le(v.to_bits())
+    }
+}
+pub fn Pen.word(mut p: Pen, w: str) {
+    p.next()
+    if p.text { p.b.push_str("\"${w.replace("\"", "&quot;")}\"") } else {
+        p.b.push_byte('S')
+        p.b.push_u32_le(w.len().to_u32())
+        p.b.push_str(w)
+    }
+}
+/// A letter that stands bare in a text file, such as the T of `Shading: T`.
+pub fn Pen.letter(mut p: Pen, c: u8) {
+    p.next()
+    if !p.text { p.b.push_byte('C') }
+    p.b.push_byte(c)
+}
+/// The name of an object with its class, each kind of file in its own way.
+pub fn Pen.called(mut p: Pen, class: str, name: str) { if p.text { p.word("$class::$name") } else { p.word("$name\0\u{1}$class") } }
+/// Bytes as they are: a picture inside the file.
+pub fn Pen.raw(mut p: Pen, v: [u8]) {
+    p.next()
+    if p.text {
+        let coded: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(v.len(), .Standard), 0u8)
+        let _ = std.enc.base64_encode_into(v, .Standard, mut coded)
+        p.b.push_byte('"')
+        p.b.push_bytes(coded)
+        p.b.push_byte('"')
+    } else {
+        p.b.push_byte('R')
+        p.b.push_u32_le(v.len().to_u32())
+        p.b.push_bytes(v)
+    }
+}
+fn Pen.list(mut p: Pen, kind: u8, n: u64, raw: [u8]) {
+    p.next()
+    p.b.push_byte(kind)
+    p.b.push_u32_le(n.to_u32())
+    p.b.push_u32_le(if p.pack { 1 } else { 0 })
+    let small = if p.pack { std.compress.deflate.deflate_zlib(raw) } else { [] }
+    let what: [u8] = if p.pack { small } else { raw }
+    p.b.push_u32_le(what.len().to_u32())
+    p.b.push_bytes(what)
+}
+/// Files before version 7 have no arrays: their numbers stand in a row.
+fn Pen.star(mut p: Pen, n: u64) -> bool {
+    if p.version < 7000 { return false }
+    p.next()
+    p.b.push_str("*$n {\n\t\ta: ")
+    true
+}
+pub fn Pen.nums(mut p: Pen, v: [f64]) {
+    if p.text {
+        let star = p.star(v.len())
+        for i in 0..v.len() { p.b.push_str(if i == 0 { "${v[i]}" } else { ",${v[i]}" }) }
+        if star { p.b.push_str("\n\t}") }
+        return
+    }
+    if p.version < 7000 {
+        for x in v { p.num(x) }
+        return
+    }
+    let raw = std.bytes.Bytes.with_capacity(v.len() * 8)
+    for x in v { raw.push_u64_le(x.to_bits()) }
+    p.list('d', v.len(), raw)
+}
+pub fn Pen.floats(mut p: Pen, v: [f32]) {
+    if p.text || p.version < 7000 {
+        let list: Vec<f64> = [x.to_f64() for x in v]
+        p.nums(list)
+        return
+    }
+    let raw = std.bytes.Bytes.with_capacity(v.len() * 4)
+    for x in v { raw.push_u32_le(x.to_bits()) }
+    p.list('f', v.len(), raw)
+}
+pub fn Pen.ints(mut p: Pen, v: [i32]) {
+    if p.text {
+        let star = p.star(v.len())
+        for i in 0..v.len() { p.b.push_str(if i == 0 { "${v[i]}" } else { ",${v[i]}" }) }
+        if star { p.b.push_str("\n\t}") }
+        return
+    }
+    if p.version < 7000 {
+        for x in v { p.int(x) }
+        return
+    }
+    let raw = std.bytes.Bytes.with_capacity(v.len() * 4)
+    for x in v { raw.push_u32_le(x.to_u32()) }
+    p.list('i', v.len(), raw)
+}
+pub fn Pen.longs(mut p: Pen, v: [i64]) {
+    if p.text {
+        let star = p.star(v.len())
+        for i in 0..v.len() { p.b.push_str(if i == 0 { "${v[i]}" } else { ",${v[i]}" }) }
+        if star { p.b.push_str("\n\t}") }
+        return
+    }
+    let raw = std.bytes.Bytes.with_capacity(v.len() * 8)
+    for x in v { raw.push_u64_le(x.to_u64()) }
+    p.list('l', v.len(), raw)
+}
+/// A node with one value.
+pub fn Pen.says(mut p: Pen, name: str, w: str) {
+    p.open(name)
+    p.word(w)
+    p.close()
+}
+pub fn Pen.counts(mut p: Pen, name: str, v: i32) {
+    p.open(name)
+    p.int(v)
+    p.close()
+}
+/// The head of a property, up to its values: `P: "Lcl Scaling", "Lcl Scaling", "", "A"`.
+fn Pen.prop(mut p: Pen, name: str, kind: str, flags: str) {
+    p.open(if p.version < 7000 { "Property" } else { "P" })
+    p.word(name)
+    p.word(kind)
+    if p.version >= 7000 { p.word("") }
+    p.word(flags)
+}
+pub fn Pen.prop_nums(mut p: Pen, name: str, kind: str, v: [f64]) {
+    p.prop(name, kind, "A")
+    for x in v { p.num(x) }
+    p.close()
+}
+pub fn Pen.prop_int(mut p: Pen, name: str, v: i32) {
+    p.prop(name, "int", "")
+    p.int(v)
+    p.close()
+}
+pub fn Pen.prop_long(mut p: Pen, name: str, v: i64) {
+    p.prop(name, "KTime", "")
+    p.long(v)
+    p.close()
+}
+pub fn Pen.prop_word(mut p: Pen, name: str, w: str) {
+    p.prop(name, "KString", "")
+    p.word(w)
+    p.close()
+}
+pub fn Pen.props(mut p: Pen) { p.open(if p.version < 7000 { "Properties60" } else { "Properties70" }) }
+/// `child` belongs to `parent`, or drives its property `prop`.
+pub fn Pen.link(mut p: Pen, child: i64, parent: i64, prop: str) {
+    p.open("C")
+    p.word(if prop.is_empty() { "OO" } else { "OP" })
+    p.long(child)
+    p.long(parent)
+    if !prop.is_empty() { p.word(prop) }
+    p.close()
+}
+/// The finished file.
+pub fn Pen.done(mut p: Pen) -> Vec<u8> {
+    if !p.text {
+        // The list of nodes ends with an empty one; the rest is what the format has at its end.
+        for _i in 0..if p.wide() { 25u32 } else { 13 } { p.b.push_byte(0) }
+        for k in [0xFAu8, 0xBC, 0xAB, 0x09, 0xD0, 0xC8, 0xD4, 0x66, 0xB1, 0x76, 0xFB, 0x83, 0x1C, 0xF7, 0x26, 0x7E] { p.b.push_byte(k) }
+        p.b.push_u32_le(0)
+        while p.b.len() % 16 != 0 { p.b.push_byte(0) }
+        p.b.push_u32_le(p.version.to_u32())
+        for _i in 0..120u32 { p.b.push_byte(0) }
+        for k in [0xF8u8, 0x5A, 0x8C, 0x6A, 0xDE, 0xF5, 0xD9, 0x7E, 0xEC, 0xE9, 0x0C, 0xE3, 0x75, 0x8F, 0x29, 0x0B] { p.b.push_byte(k) }
+    }
+    std.mem.take(mut p.b).into_vec()
+}

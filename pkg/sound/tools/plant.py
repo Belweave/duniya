@@ -20,6 +20,7 @@ CLICKS = "moving, stopping, stealing and changing pitch make no clicks"
 GIVE_WAY = "the quietest voices give way and loops come back"
 TIES = "tied voices leave room for a higher priority voice"
 DUCKS = "speech ducks music, solo and mute silence the rest"
+TWICE = "a bus goes down under two others by the most that one of them asks, comes back as the one that pushed it says, and comes up when it is let go of"
 HALL = "walking into a hall brings its reverb"
 ZEROS = "where nothing plays, and long after the last sound, every sample is exactly 0"
 PITCH = "a room rings at its own pitch from its first moment, at the start and on the way from one to the next"
@@ -47,7 +48,24 @@ BUDGET = "heap_budget_exceeded"
 QOA = "qoa keeps a sound close at a fifth of the size, and one hash on every kind of machine"
 LOOPED = "a loop keeps its ends, and what is silent stays zeros"
 SHORT = "a packed sound that is cut short anywhere is refused in words, and none asks for more memory than its bytes can fill"
+DIAL = "a dial turns up and down whoever says it, those that play already too, and nobody else; nothing clicks, and one that nobody touched changes no sample"
+
+LONG_WHOLE = "a long sound comes out as the same file held whole"
+LONG_GAP = "a part that does not come is a silence without a click; a broadcast is then where it would be, a record where it stopped"
+LONG_QUIET = "who is not heard wants nothing, and all that is read has one store"
+LONG_BAD = "a damaged part is a silence that is counted, and what is no long sound is refused in words"
+LONG_FRUGAL = "bringing a part and mixing it ask for no memory"
+LONG_MANY = "twenty that are heard at once do not read one another's parts away: each part is brought once"
 PLANTS = [
+    ("a long sound: a part is looked for one sample too far on", "long.blood", "let there = unwound(m.kept, c, frames, s.looped, s.round, false, base - 1,", "let there = unwound(m.kept, c, frames, s.looped, s.round, false, base,", LONG_WHOLE, "the two differ by"),
+    ("a long sound: its last sample rings on", "long.blood", "{ (frames.to_i64() - base) << 32 }", "{ (frames.to_i64() + 9 - base) << 32 }", LONG_WHOLE, "the two differ by"),
+    ("a long sound: where the next part is not there it is cut off", "long.blood", "if after { 1.0f32 } else { 0.0 }", "if after { 1.0f32 } else { 1.0 }", LONG_GAP, "steepest"),
+    ("a long sound: a record goes on while nothing of it is there", "long.blood", "        if !s.timed { return true }\n", "", LONG_GAP, "as_whole > 0.1"),
+    ("a long sound: one that nobody hears is read all the same", "long.blood", "(s.gain > 0.0 || s.gain_to > 0.0) && (s.chosen", "(true || s.gain_to > 0.0) && (s.chosen", LONG_QUIET, "fed(mut m, b) == 0"),
+    ("a long sound: a damaged part is played as it came", "long.blood", "    if !good {\n", "    if false {\n", LONG_BAD, ""),
+    ("a long sound: all that come share as much room as eight want", "long.blood", "if !spare && m.kept.len() < KEEPS_MOST {", "if !spare && m.kept.len() < KEEPS {", LONG_MANY, ""),
+    ("a dial clicks when it is turned", "mix.blood", "let gain0 = s.gain * s.live * s.leased * dial.was", "let gain0 = s.gain * s.live * s.leased * dial.now", DIAL, ""),
+    ("a dial turns the bus with it", "mix.blood", "    let dial = m.dials[s.dial]\n", "    let dial = m.dials[m.dials.len() - 1]\n", DIAL, ""),
     ("of several who listen the first is asked for every sound", "mixer.blood", "if d < near { near = d; out = l }", "if d < near { near = d }", NEAREST, "sound.hum_for at"),
     ("the mix goes on with the first alone", "mix.blood", "if m.slots[i].placed && !m.others.is_empty() {", "if m.slots[i].placed && m.others.len() > 90 {", NEAREST, "hum_for(2) == near"),
     ("a packed sound is guessed a hair otherwise", "qoa.blood", "let d = residual >> 4", "let d = residual >> 5", QOA, "hashes"),
@@ -62,7 +80,7 @@ PLANTS = [
      "    if g0 != 1.0 || d != 0.0 { fade(g0, d, mut l, mut r) }\n", "    if i == 0 { m.guard.run(mut l, mut r) }\n    if g0 != 1.0 || d != 0.0 { fade(g0, d, mut l, mut r) }\n    if i == 0 {\n        m.nodes[0].l = move l\n        m.nodes[0].r = move r\n        return\n    }\n", FADER, "q.peak_db"),
     ("the limiter's short way lets a sample over", "fx.blood", "    over >> 31 == 0 && other == 0", "    other == 0", SHORT_WAY, "l == p && r == q"),
     ("a voice that starts in the middle of its sound is not faded in", "mixer.blood",
-     "    if p.from > 0.0 && p.fade_in <= 0.0 { s.gain = 0.0 }\n", "", ALONE, "begin.0 == 0"),
+     "    if (p.from > 0.0 || gone > 0) && p.fade_in <= 0.0 { s.gain = 0.0 }\n", "", ALONE, "begin.0 == 0"),
     ("a voice that is stopped is cut", "mixer.blood", "    m.slots[i].ending = true\n", "    m.slots[i].on = false\n", ALONE, "stop.0 == 0"),
     ("a voice's gain jumps at the edge of a block", "mix.blood",
      "let (e0, e1) = (if s.fresh { s.now } else { s.was }, s.now)", "let (e0, e1) = (s.now, s.now)", ALONE, "jump.0 == 0"),
@@ -72,8 +90,11 @@ PLANTS = [
     ("a voice that gives way does not come back", "mix.blood",
      "s.live = if s.chosen { std.f32.min(s.live + 0.5, 1.0) }", "s.live = if s.chosen && s.live > 0.0 { std.f32.min(s.live + 0.5, 1.0) }", GIVE_WAY, "m.playing(far)"),
     ("priority does not count", "mix.blood", "to_db(level) + s.priority * 0.6", "to_db(level) + s.priority * 0.0", GIVE_WAY, "m.slots[loud.slot.to_u64()].live == 1.0"),
-    ("voices that are equal are all let in", "mix.blood", "m.slots[i].score == bar && ties > 0\n        if m.slots[i].chosen { ties -= 1 }\n", "m.slots[i].score == bar\n", TIES, "m.slots[second.slot.to_u64()].live == 0.0"),
-    ("speech does not duck music", "mix.blood", "let goal = if on { d.amount_db } else { 0.0 }", "let goal = if on { 0.0 } else { 0.0 }", DUCKS, "drop > 7.0"),
+    ("voices that are equal are all let in", "mix.blood", "m.slots[i].score == bar && ties > 0\n        if m.slots[i].chosen { ties -= 1 }", "m.slots[i].score == bar\n        if m.slots[i].chosen { ties -= 0 }", TIES, "m.slots[second.slot.to_u64()].live == 0.0"),
+    ("speech does not duck music", "mix.blood", "{ goal = d.amount_db; most = k }", "{ goal = 0.0; most = k }", DUCKS, "drop > 7.0"),
+    ("two that push push it twice as far", "mix.blood", "if on && d.amount_db > goal { goal = d.amount_db;", "if on { goal += d.amount_db;", TWICE, "both"),
+    ("the first says how fast it comes back, whoever pushed", "mix.blood", "std.num.min(m.nodes[i].pusher, ", "std.num.min(1, ", TWICE, "under one of both"),
+    ("one that is let go of while it is down stays down", "mix.blood", "    } else if hold > 0.0 {", "    } else if hold > 1000.0 {", TWICE, "let go"),
     ("a bus may be ducked by one that it ducks", "mixer.blood", "        if next == n { return false }\n", "        if next == n { return true }\n", DUCKS, "!m.duck(SPEECH"),
     ("rooms are chosen once and never again", "mix.blood", "    if m.room_age % 8 == 0 { m.choose_rooms(m.now == 0) }\n", "", HALL, "tail[1] > tail[0] * 8.0"),
     ("a room that rests never wakes", "mix.blood", "let out = m.nodes[i].idle > 64", "let out = m.nodes[i].stale || m.nodes[i].idle > 64", RESTS, "!m.nodes[ROOM_A].stale"),

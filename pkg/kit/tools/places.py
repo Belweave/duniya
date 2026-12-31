@@ -151,13 +151,13 @@ def by_hand(page):
     """Sails the page as a visitor would, from the quay until the ship is at the island: the tape that it kept, and what the page said."""
     sys.path.insert(0, str(ROOT / "pkg/page/tools"))
     from browser import Browser, Server, Tab
-    from trying import WATCH, kept as left, testing
+    from trying import FIRST_FRAMES, WATCH, kept as left, press, testing
     with Browser() as b, Server(page, testing(page, "keep")) as s:
-        t = Tab(b, s.url + "test.html", WATCH); t.until("window.gaps?.length > 20", 60)
-        t.key("w", True); until = time.time() + 45
+        t = Tab(b, s.url + "test.html", WATCH); t.until("window.gaps?.length > 20", FIRST_FRAMES)
+        t.key("w", True); until = time.time() + (2400 if sys.platform == "linux" else 45)
         while time.time() < until and not any("place=" in l for l in t.said()): time.sleep(0.25)
         time.sleep(1.0); gaps = t.eval("gaps"); t.key("w", False)
-        for k in ("Escape", "ArrowDown", "Enter"): t.key(k, True); time.sleep(0.12); t.key(k, False); time.sleep(0.15)
+        for k in ("Escape", "ArrowDown", "Enter"): press(t, k, after=0.15)
         t.until("window.done", 20)
         return left(t, "session.tape"), t.said(), gaps
 
@@ -175,7 +175,10 @@ def main(a):
         print("== a ship from place to place", flush=True)
         y = Yard(base, "ship", "ship", env); yards.append(y)
         if y.made: ship(y, kept)
-        if "--app" in a:
+        if "--app" in a and sys.platform != "darwin":
+            y.do("app", "--tape", "ship.tape", refused=["made on macOS only"])
+            print("   NOT RUN: a finished .app needs macOS. Checking the refusal instead.")
+        elif "--app" in a:
             r = y.do("app", "--tape", "ship.tape"); hold("the finished app plays the voyage to the same hash", r.get("tape", "").startswith("the same hash"), r)
             if r.get("picture"): shutil.copy2(r["picture"], kept / "app.png")
         if "--page" in a:

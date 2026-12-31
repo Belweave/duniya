@@ -70,7 +70,7 @@ pub fn World.list_shapes(mut w: World) {
 
 /// Appends bbox3d's snapshot. That puts every shape's stuff into the table.
 priv fn write_image(mut w: World, mut out: std.bytes.Bytes) {
-    w.inner.save_state(mut w.geometry, mut out)
+    w.inner.save_state_by(mut w.geometry, mut w.numbers, mut out)
     know_table(mut w)
     for i in 0..w.boxes.len() { w.boxes[i].listed = true }
     w.unlisted = false
@@ -128,6 +128,7 @@ pub fn World.save_shapes(mut w: World, mut out: std.bytes.Bytes) {
 pub fn World.load_shapes(mut w: World, data: [u8]) fails { BadState } {
     w.geometry = try { bbox3d.GeometryTable.from_bytes(data)? } catch { e => fail bad(e) }
     w.known.clear()
+    w.numbers.clear()
     know_table(mut w)
     w.boxes.clear()
     w.unlisted = true
@@ -172,6 +173,8 @@ pub fn World.load_state(mut w: World, data: [u8]) fails { BadState } {
     if std.hash.xxh64(data[STATE_HEADER..], 0) != std.bytes.load_u64_le(data, 16) { fail .Broken }
     let shapes = Shapes { count: std.bytes.load_u32_le(data, 24), hash: std.bytes.load_u64_le(data, 28) }
     if !w.has_shapes(shapes) { fail .OtherShapes }
+    // The world gets its things anew, and maybe another table.
+    w.numbers.clear()
     if shapes.count.to_u64() == w.known.len() {
         try { w.inner.load_state(mut w.geometry, data[STATE_HEADER..])? } catch { e => fail bad(e) }
     } else {
@@ -232,8 +235,14 @@ pub struct NanAt {
     pub field: str
 }
 
-priv fn first_nan(v: [f32], names: [str]) -> Option<str> {
-    for i in 0..v.len { if core.maths.is_nan(v[i]) { return .Some(names[i].clone()) } }
+priv const NUMBERS: [str; 13] = [
+    "position.x", "position.y", "position.z", "rotation.x", "rotation.y", "rotation.z", "rotation.w",
+    "linear_velocity.x", "linear_velocity.y", "linear_velocity.z", "angular_velocity.x", "angular_velocity.y", "angular_velocity.z",
+]
+
+/// Which of a body's numbers, in the order of `NUMBERS`, is the first that is none.
+priv fn first_nan(v: [f32; 13]) -> Option<u64> {
+    for i in 0..13u64 { if core.maths.is_nan(v[i]) { return .Some(i) } }
     .None
 }
 
@@ -243,17 +252,18 @@ priv fn first_nan(v: [f32], names: [str]) -> Option<str> {
 /// its own calls. What its snapshot also holds and this does not read: contact points and their
 /// impulses, joint impulses and axes, the boxes of the broad phase, sleep timers. bbox3d refuses a
 /// number that is not finite at every call that takes one, so a NaN can only be made by its solver.
+///
+/// A fixed body is not looked at: no step writes to one, and every call that moves one refuses such a number.
+/// So a world pays some comparisons for each body that can move, and no memory.
 pub fn World.find_nan(w: World) -> Option<NanAt> fails { Refusal } {
-    for i in 0..w.bodies.len() {
-        let b = w.bodies[i]
-        let p = w.position(b)?
-        if first_nan([p.x, p.y, p.z], ["position.x", "position.y", "position.z"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
-        let q = w.rotation(b)?
-        if first_nan([q.x, q.y, q.z, q.w], ["rotation.x", "rotation.y", "rotation.z", "rotation.w"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
-        let v = w.linear_velocity(b)?
-        if first_nan([v.x, v.y, v.z], ["linear_velocity.x", "linear_velocity.y", "linear_velocity.z"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
-        let a = w.angular_velocity(b)?
-        if first_nan([a.x, a.y, a.z], ["angular_velocity.x", "angular_velocity.y", "angular_velocity.z"]) is .Some(field) { return .Some(NanAt { body: b, index: i, field: field }) }
+    for b in w.movable {
+        let id = body_id(w, b)?
+        let (at, v, a) = try { (w.inner.body_transform(id)?, w.inner.body_linear_velocity(id)?, w.inner.body_angular_velocity(id)?) } catch { e => fail refused(e) }
+        if first_nan([at.p.x, at.p.y, at.p.z, at.q.v.x, at.q.v.y, at.q.v.z, at.q.s, v.x, v.y, v.z, a.x, a.y, a.z]) is .Some(i) {
+            let index: u64 = 0
+            while w.bodies[index] != b { index += 1 }
+            return .Some(NanAt { body: b, index: index, field: NUMBERS[i].clone() })
+        }
     }
     .None
 }

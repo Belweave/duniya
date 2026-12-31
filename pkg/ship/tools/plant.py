@@ -18,6 +18,7 @@ T_HALF = "the linked half is taken by the checks a hot image goes through, runs,
 T_PLACE = "packs are in the bundle and saves under the player's Library, and nowhere else"
 T_WHOLE = "a file of the player's is written whole, a pack that is missing is a failure by its name"
 T_LOG = "a log is the room, if it is known, the image, then each tick with its hashes"
+T_SAID = "what a program says stays small: its first lines and its last, whole, and how many are left out between them"
 T_ASKED = "a double click asks nothing, and a word that is not known is refused"
 SOURCES = [
     ("the linked half has no id", HALF, '"${b.half}${live.image_suffix()}"', '""', T_HALF),
@@ -26,7 +27,9 @@ SOURCES = [
     ("a program that is in no bundle looks for its packs all the same", PLACE, '?? fail NotShipped { why: "$program is not in an .app" }', "?? 0", T_PLACE),
     ("a file is left under its half-written name", PLACE, '        std.sys.Fs.rename("$at.part", at)?\n', "", T_WHOLE),
     ("a missing pack is an empty one", PLACE, 'fail NotShipped { why: "$at could not be read: $kind" }', "{ let _ = kind; [] }", T_WHOLE),
-    ("a log's ticks begin at 0", SESSION, "b.push_u64(i + 1)", "b.push_u64(i)", T_LOG),
+    ("a log's ticks begin at 0", SESSION, "b.push_u64(after + i + 1)", "b.push_u64(after + i)", T_LOG),
+    ("what a program says is kept to the last line, however long it runs", SESSION, "while j.last_long > SAID_KEPT &&", "while false &&", T_SAID),
+    ("nobody learns that lines were left out", SESSION, 'if j.left_out > 0 {', 'if false {', T_SAID),
     ("an unknown word is let pass", SESSION, "            _ => fail NotUnderstood { word: word.clone() },\n        }\n", "            _ => {},\n        }\n", T_ASKED),
 ]
 

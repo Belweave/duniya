@@ -6,7 +6,7 @@ const KEYS = ['Escape', 'Enter', ' ', 'Tab', 'Backspace', 'ArrowLeft', 'ArrowRig
 /** What the keys that edit write: `host.TYPED_KEYS`. */
 const EDITS = { Backspace: 8, Tab: 9, Enter: 13, Delete: 0x110000, ArrowLeft: 0x110001, ArrowRight: 0x110002, ArrowUp: 0x110003, ArrowDown: 0x110004, Home: 0x110005, End: 0x110006 }
 /** Where a pad of the browser's `standard` mapping has the buttons of `PadButton`, in that order. */
-const PAD = [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 9, 8]
+const PAD = [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 9, 8, 17]
 
 /** How the browser makes a pipeline without anybody waiting for it, by the numbers of `MAKE` in bgpu.js. */
 const MADE_BESIDE = { 7: 'createRenderPipelineAsync', 8: 'createComputePipelineAsync' }
@@ -55,7 +55,7 @@ async function fetched(names, sizes, say, { loaded = () => {}, module, came = ()
 }
 
 /** The one canvas, and what happens on it, kept until the program asks. Numbers and order are those of `bgpu_window/web.blood`. */
-function canvasOf(host, parent, begins, waits) {
+function canvasOf(host, parent, begins, waits, leaves) {
   let canvas, events = [], down = new Map(), wants = false, went = [0, 0], size
   const stop = new AbortController()
   const on = (to, name, f) => to.addEventListener(name, f, { signal: stop.signal, passive: false })
@@ -138,7 +138,7 @@ function canvasOf(host, parent, begins, waits) {
       if (wants !== !!want) { wants = !!want; if (!wants && locked()) document.exitPointerLock() }
       new Float64Array(host.program.memory.buffer, to >>> 0, 2).set(went)
       went = [0, 0]
-      return (locked() ? 1 : 0) | (waits() ? 2 : 0)
+      return (locked() ? 1 : 0) | (waits() ? 2 : 0) | (leaves() ? 4 : 0)
     },
     duniya_host_finger: to => {
       const f = fingers.shift()
@@ -303,7 +303,7 @@ function soundOf(host) {
         // It stood still for longer than a moment: a call came, or the system took it. What plays then begins from where the game is.
         if (heard && t - ran > 500) { heard = false; node.port.postMessage('afresh') }
         const [played, missed, frame, goes] = told, since = goes && node ? Math.max(0, Math.round(context.currentTime * context.sampleRate) - frame) : 0
-        new Float64Array(host.program.memory.buffer, to >>> 0, 5).set([t, heard ? 1 : 0, given - Math.min(given, played + since), played, missed])
+        new Float64Array(host.program.memory.buffer, to >>> 0, 6).set([t, heard ? 1 : 0, given - Math.min(given, played + since), played, missed, context?.outputLatency || context?.baseLatency || 0])
       },
       duniya_host_sound_push: (at, n) => { if (!node) return; const part = new Float32Array(host.program.memory.buffer, at >>> 0, n >>> 0).slice(); given += n / 2; node.port.postMessage(part, [part.buffer]) },
       duniya_host_sound_why: (at, n) => { const words = new TextEncoder().encode(why).subarray(0, n >>> 0); host.bytes(at, n).set(words); return words.length },
@@ -330,15 +330,37 @@ async function comeLater(later, sizes, take) {
 }
 
 const padNow = () => navigator.getGamepads?.().filter(p => p?.connected && p.mapping === 'standard').sort((a, b) => b.timestamp - a.timestamp)[0]
+// Whose signs are on it: 1 letters with A below, 2 a cross and a circle, 3 letters with B below.
+const make = p => /054c|dualsense|dualshock|playstation|sony/i.test(p.id) ? 2 : /057e|nintendo|switch|joy-con/i.test(p.id) ? 3 : /045e|xbox|xinput/i.test(p.id) ? 1 : 0
+const finger = p => { const at = p.touches?.[0]?.position; return at ? [1, at[0], -at[1]] : [0, 0, 0] }
 const numbers = p => [p.axes[0], -p.axes[1], p.axes[2], -p.axes[3], p.buttons[6]?.value ?? 0, p.buttons[7]?.value ?? 0, PAD.reduce((all, from, i) => all | (p.buttons[from]?.pressed ? 1 << i : 0), 0)]
+// How each pad feels, for as long as it is said anew: the browser is asked again when it changed, or ten times a second, for a fifth of a second each. A page that hangs falls silent by itself.
+const felt = new Map()
+const feels = (place, heavy, light, left, right) => {
+  const pad = place < 0 ? padNow() : navigator.getGamepads?.()[place], by = pad?.vibrationActuator
+  if (!by?.playEffect || !document.hasFocus()) return
+  const was = felt.get(pad.index), t = performance.now(), now = [heavy, light, left, right], still = !now.some(x => x > 0)
+  if (still) { if (was) { felt.delete(pad.index); (by.reset?.() ?? by.playEffect('dual-rumble', { duration: 0, strongMagnitude: 0, weakMagnitude: 0 })).catch(() => {}) } return }
+  if (was && t - was.t < 100 && (t - was.t < 30 || !now.some((x, i) => Math.abs(x - was.now[i]) > 0.02))) return
+  felt.set(pad.index, { t, now })
+  const triggers = (left > 0 || right > 0) && by.effects?.includes('trigger-rumble')
+  by.playEffect(triggers ? 'trigger-rumble' : 'dual-rumble', { duration: 200, strongMagnitude: heavy, weakMagnitude: light, ...(triggers && { leftTrigger: left, rightTrigger: right }) }).catch(() => {})
+}
+/** How strongly the player wants a pad to shake, the one thing that a page keeps for the next visit: a number that they chose themselves, in this browser and for this game. A browser that keeps nothing begins at 100. */
+const hand = {
+  key: () => `duniya hand ${location.pathname}`,
+  keep: line => { try { localStorage.setItem(hand.key(), line.trim()) } catch {} },
+  words: () => { try { const n = /^feels (\d{1,3})$/.exec(localStorage.getItem(hand.key()) ?? '')?.[1]; return n && +n <= 100 ? ` feels=${+n}` : '' } catch { return '' } },
+}
 const pads = (host, begins) => ({
+  duniya_host_feels: feels,
   duniya_host_pad_at: (place, to) => {
     const p = document.hasFocus() && navigator.getGamepads?.()[place]
     if (!p?.connected || p.mapping !== 'standard') return 0
     const all = numbers(p)
     if (all[6]) begins()
-    const make = [...p.id].reduce((all, c) => Math.imul(all, 31) + c.codePointAt(0) >>> 0, 7)
-    new Float64Array(host.program.memory.buffer, to >>> 0, 8).set([...all, make])
+    const kind = [...p.id].reduce((all, c) => Math.imul(all, 31) + c.codePointAt(0) >>> 0, 7)
+    new Float64Array(host.program.memory.buffer, to >>> 0, 12).set([...all, kind, ...finger(p), make(p)])
     return 1
   },
   duniya_host_pad: to => {
@@ -346,7 +368,7 @@ const pads = (host, begins) => ({
     if (!p) return 0
     const all = numbers(p)
     if (all[6]) begins()
-    new Float64Array(host.program.memory.buffer, to >>> 0, 7).set(all)
+    new Float64Array(host.program.memory.buffer, to >>> 0, 12).set([...all, 0, ...finger(p), make(p)])
     return 1
   },
   duniya_host_shake: (strongMagnitude, weakMagnitude, seconds, place) => {
@@ -366,9 +388,14 @@ export async function play({ Host, module, packs, later = {}, sizes, words = '',
   // click, key or button on, `over`. `--loaded` goes from 0 to 1 meanwhile.
   const now = what => { parent.dataset.now = what }, begins = () => { if (parent.dataset.now === 'ready') now('playing') }, waits = () => ['loading', 'ready'].includes(parent.dataset.now)
   const say = (text, stays = false) => { if (line.textContent === text) return; line.textContent = text; line.hidden = !text; line.classList.toggle('stays', stays) }
-  const done = { code: null, said: [], kept: new Map(), wrong: 0, why: '' }
+  const done = { code: null, said: [], kept: new Map(), given: new Map(), wrong: 0, why: '' }
   let sound
-  const over = why => { sound?.rest(); done.why ||= why; now('over'); say(done.why, true) }
+  // A file for whoever plays, which only they can send on: nothing of it leaves the page by itself.
+  const linked = (name, bytes) => Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([bytes])), download: name, textContent: 'Save what happened' })
+  const over = why => {
+    sound?.rest(); done.why ||= why; now('over'); say(done.why, true)
+    if (!line.querySelector('a')) for (const [name, { bytes, now }] of done.given) if (!now) line.append(' ', linked(name, bytes), ' It has everything you pressed and typed in the last minutes, names and messages too.')
+  }
   try {
     const lacks = await missing()
     if (lacks) throw new Missing(lacks)
@@ -377,11 +404,18 @@ export async function play({ Host, module, packs, later = {}, sizes, words = '',
     const host = new Host(), given = []
     const give = (name, bytes) => { given.push([new TextEncoder().encode(name), bytes]) }
     for (const [from, name] of Object.entries(packs)) if (typeof name === 'string') give(name, files.get(from)); else partsOf(name, give)(files.get(from), sizes[from])
-    given.push([new TextEncoder().encode('words'), new TextEncoder().encode(words)])
+    given.push([new TextEncoder().encode('words'), new TextEncoder().encode(words + hand.words())])
     // bgpu.js wraps what waits; the device is wanted bare, to be wrapped with a watch on it.
     const device = host.imports(f => f).bgpu_web_device, theirs = host.imports()
     const making = new Set()
     let lost, rest = '', frame = 0, shown = false
+    // A hidden tab gets no more frames. Wake the game now if it is waiting, or when the chip lets it ask for a frame.
+    let next, away = false, leaving = false
+    const leaves = () => { const was = leaving; leaving = false; return was }
+    const hides = () => { if (away) return; away = leaving = true; next?.() }
+    document.addEventListener('visibilitychange', () => { if (document.hidden) hides(); else away = false })
+    window.addEventListener('pagehide', hides)
+    window.addEventListener('pageshow', () => { if (!document.hidden) away = false })
     const first = () => {
       shown = true; say(''); now('ready')
       comeLater(later, sizes, give)
@@ -393,7 +427,7 @@ export async function play({ Host, module, packs, later = {}, sizes, words = '',
       device.lost.then(({ reason, message }) => { if (reason !== 'destroyed') { lost = true; over(`The graphics chip was taken away from this page${message ? ` (${message})` : ''}. Load the page again.`) } })
     }
     const env = {
-      ...theirs, ...canvasOf(host, parent, begins, waits), ...pads(host, begins), ...sound.calls,
+      ...theirs, ...canvasOf(host, parent, begins, waits, leaves), ...pads(host, begins), ...sound.calls,
       // bgpu.js keeps an error of the chip to itself and does not hear that the chip is gone.
       bgpu_web_device: new WebAssembly.Suspending(async (...a) => { const id = await device(...a); if (id) watched(host.things[id]); return id }),
       // A frame that was shown is never let go of by bgpu 0.1.3: the next one's coming lets go of it, or the page grows with every picture.
@@ -413,7 +447,11 @@ export async function play({ Host, module, packs, later = {}, sizes, words = '',
       },
       bgpu_web_record: new WebAssembly.Suspending((...a) => (making.size ? Promise.all(making).then(() => theirs.bgpu_web_record(...a)) : theirs.bgpu_web_record(...a))),
       bgpu_web_drop: id => { if (id === frame) frame = 0; theirs.bgpu_web_drop(id) },
-      bgpu_web_next_frame: new WebAssembly.Suspending(() => new Promise(r => requestAnimationFrame(() => { if (lost) return; if (!shown) first(); r() }))),
+      bgpu_web_next_frame: new WebAssembly.Suspending(() => new Promise(r => {
+        if (leaving && !lost) { r(); return }
+        next = () => { if (!lost) r() }
+        requestAnimationFrame(() => { if (lost) return; if (!shown) first(); r() })
+      })),
       duniya_page_now: () => performance.now(),
       duniya_page_say: (at, n, bad) => {
         const lines = (rest + host.text(at, n)).split('\n')
@@ -426,7 +464,23 @@ export async function play({ Host, module, packs, later = {}, sizes, words = '',
       duniya_page_name: (i, at, n) => { host.bytes(at, n).set(given[i][0]) },
       duniya_page_file_len: i => given[i][1].length,
       duniya_page_file: (i, at, n) => { host.bytes(at, n).set(given[i][1]); given[i][1] = null },
-      duniya_page_keep: (name, n, at, m) => { done.kept.set(host.text(name, n), host.bytes(at, m).slice()) },
+      duniya_page_give: (name, n, at, m, now) => {
+        const called = host.text(name, n), bytes = host.bytes(at, m).slice()
+        done.given.set(called, { bytes, now: !!now })
+        if (now) { const a = linked(called, bytes); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000) }
+      },
+      duniya_page_keep: (name, n, at, m) => { const called = host.text(name, n), bytes = host.bytes(at, m).slice(); done.kept.set(called, bytes); if (called === 'hand.txt') hand.keep(new TextDecoder().decode(bytes)) },
+      // What a player set for themselves, in this browser's own drawer for this address. A browser that is told to keep nothing throws instead.
+      duniya_page_stored: (name, n, to, most) => {
+        try {
+          const text = localStorage.getItem(host.text(name, n))
+          if (text === null) return -1
+          const bytes = new TextEncoder().encode(text)
+          if (bytes.length <= most) host.bytes(to, bytes.length).set(bytes)
+          return bytes.length
+        } catch { return -2 }
+      },
+      duniya_page_store: (name, n, at, m) => { try { localStorage.setItem(host.text(name, n), host.text(at, m)); return 1 } catch { return 0 } },
     }
     const instance = await WebAssembly.instantiate(files.compiled, { env })
     files.clear(); files.compiled = null

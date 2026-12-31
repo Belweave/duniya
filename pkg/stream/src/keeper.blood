@@ -1,0 +1,531 @@
+/// THE KEEPER: which pages are wanted, on the way, there, going. It works beside the frame, once a picture (`Keeper.step`), and is told what came (`Keeper.came`). It draws nothing and fetches nothing: it says
+/// what to fetch, how many bytes to lay on the chip in this picture, and whose room is free again.
+///
+/// WORTH decides everything: how many dots the picture is off by without a page, times how likely that place is seen in the next seconds, over the page's bytes. The highest comes first; what is worth least
+/// goes when room is wanted. Where one may be soon is a list of guesses (`Guess`), which a game that knows its way makes better (`along`).
+///
+/// THE WORLD DOES NOT KNOW. Nothing here is asked by a tick, and no hash has any of it.
+namespace stream
+
+@derive(Copy, Eq, Show) pub struct Spot { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+pub fn spot(x: f32, y: f32, z: f32) -> Spot { Spot { x, y, z } }
+pub fn Spot.sub(a: Spot, b: Spot) -> Spot { Spot { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Spot.add(a: Spot, b: Spot) -> Spot { Spot { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Spot.by(a: Spot, k: f32) -> Spot { Spot { x: a.x * k, y: a.y * k, z: a.z * k } }
+pub fn Spot.dot(a: Spot, b: Spot) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Spot.long(a: Spot) -> f32 { a.dot(a).sqrt() }
+
+/// No page: nothing is drawn at this fineness.
+pub const NOTHING: u32 = 0xFFFF_FFFF
+
+/// Something that can be seen in several finenesses: a cell of ground, a mesh, a picture, the plants of a field. Its finenesses are `count` from `first` on in `Keeper.fines`, the coarsest first: that one is its FLOOR.
+@derive(Copy) pub struct Item { pub middle: Spot, pub round: f32, pub first: u32, pub count: u32, pub kind: u32 = 0
+    /// Further than this nobody sees it; 0: it is seen from everywhere.
+    pub far: f32 = 0.0
+    /// How many metres its shadow is long at the most, where light comes low (`Keeper.light`): what is not in the picture may throw one into it, and from further away than it is seen itself. 0: it throws none that anybody misses.
+    pub throws: f32 = 0.0 }
+/// One fineness: its page, and by how many metres what one sees is off.
+@derive(Copy) pub struct Fine { pub page: u32, pub off: f32 }
+/// What a page weighs on its way and on the chip.
+/// `rows` and `rows2`: what it takes of the two lists on the chip (points and corners), where the keeper is to say where it lies (`Keeper.lies_in`).
+@derive(Copy) pub struct Load { pub packed: u32, pub bytes: u32, pub rows: u32 = 0, pub rows2: u32 = 0 }
+
+/// An eye: `wide` is half the angle of the round cone that holds its picture (sine and cosine), `dots` how many dots a metre is, one metre away.
+@derive(Copy) pub struct Eye { pub at: Spot, pub ahead: Spot, pub sin: f32, pub cos: f32, pub dots: f32 }
+/// Where an eye may be `after` so many seconds. `sure`: how likely that is. `glance`: how likely it looks elsewhere than ahead by then. `reach`: how many metres beside that place it may be.
+@derive(Copy) pub struct Guess { pub after: f32, pub eye: Eye, pub sure: f32 = 1.0, pub glance: f32 = 0.0, pub reach: f32 = 0.0 }
+
+/// The budget of one machine. All of it is held in every step.
+@derive(Copy, Show) pub struct Room {
+    /// Bytes of pages on the chip, with what is on its way there and what is not gone yet.
+    pub chip: u64 = 64_000_000
+    /// Bytes laid on the chip in one picture.
+    pub a_step: u32 = 400_000
+    /// So many pages are asked for and not here yet, and so many packed bytes: one that is asked for cannot be taken back.
+    pub asked: u32 = 6
+    pub on_way: u32 = 1_500_000
+}
+/// What is good enough: a picture off by `may` dots is as it should be; one off by more than `late` while a better page exists is late. A finer one is given over in `eases` steps.
+@derive(Copy) pub struct Taste { pub may: f32 = 1.0, pub late: f32 = 2.0, pub eases: u32 = 24
+    /// So many dots are felt half as much as they are; and what is a second away is worth so much less than what is now.
+    pub ample: f32 = 40.0, pub sooner: f32 = 4.0
+    /// So many steps something that came stays, unless it is worth nothing; and what wants its room must be worth so much more.
+    pub stays: u32 = 60, pub more: f32 = 1.3 }
+
+@derive(Copy, Eq, Show) pub enum State {
+    Away
+    /// The carrier has it.
+    Asked
+    /// In memory, on its way to the chip.
+    Here
+    /// On the chip.
+    There
+    /// On the chip, and it goes as soon as nobody sees it.
+    Leaves
+    /// Nobody sees it; the chip may still draw the picture before.
+    Goes
+}
+/// How an item is drawn: at the fineness `at` (its number in the item), and for a share of the dots, `of` / `Taste.eases`, still at `was`.
+@derive(Copy, Eq, Show) pub struct Drawn { pub at: u32 = 0, pub was: u32 = 0, pub of: u32 = 0 }
+
+/// A place where the picture was off by more than it should be, while a better page exists: from which step on, how many, by how many dots at the worst.
+@derive(Copy, Show) pub struct Late { pub item: u32, pub from: u64, pub steps: u32, pub dots: f32 }
+
+/// What one step says. `lays`: bytes `from` to `to` of a page go on the chip in this picture. `goes`: its room is free.
+@derive(Copy) pub struct Lay { pub page: u32, pub from: u32, pub to: u32 }
+pub struct Says { pub asks: Vec<u32> = [], pub lays: Vec<Lay> = [], pub goes: Vec<u32> = [] }
+
+/// THE RECEIPT: what is, and what was, since the beginning.
+@derive(Copy, Show) pub struct Receipt {
+    pub steps: u64 = 0
+    /// In which step the floor stood, so that a picture could be shown, and in which the picture was whole for the first time. Late is only what comes after that.
+    pub stood: u64 = 0, pub whole: u64 = 0
+    /// Bytes held now, the most there ever were, and of these the floor's, which never goes.
+    pub held: u64 = 0, pub most: u64 = 0, pub floor: u64 = 0
+    /// Errands on their way: pages that lie behind each other are one.
+    pub asked: u32 = 0
+    /// Bytes that what is in the picture now asks for, each thing as fine as is good enough, with the floor; and the most that ever was: no budget under this can be enough.
+    pub needs: u64 = 0, pub needs_most: u64 = 0
+    /// The most that had to be good enough, in dots: more than `Taste.may` where the room was too small.
+    pub may_most: f32 = 0.0
+    /// How often something had to go though there were bytes enough, for no gap was long enough.
+    pub gaps: u64 = 0
+    /// Pages that did not come, or came damaged.
+    pub failed: u64 = 0
+    pub came: u64 = 0, pub came_bytes: u64 = 0, pub left: u64 = 0
+    /// Of the bytes that came, those of pages that went without ever being drawn.
+    pub vain: u64 = 0
+    /// The most bytes laid on the chip in one step.
+    pub laid_most: u32 = 0
+    /// Steps in which something was late, how many things were, and the worst of it in dots.
+    pub late_steps: u64 = 0, pub lates: u64 = 0, pub worst: f32 = 0.0
+}
+
+/// One of the places in which an item is seen that is seen in many: a picture that a hundred things wear. `much`: how many times larger what it is off by is there.
+@derive(Copy, Eq, Show) pub struct Ball { pub middle: Spot, pub round: f32, pub much: f32 = 1.0 }
+pub struct Keeper {
+    pub items: Vec<Item>, pub fines: Vec<Fine>, pub loads: Vec<Load>
+    /// Of each item the places it is seen in, which may be others in each step; none, and nobody sees it. Empty: each is seen where it lies itself.
+    pub balls: Vec<Vec<Ball>> = []
+    pub room: Room = Room {}, pub taste: Taste = Taste {}
+    /// Of each page: how it is, how many of its bytes are laid or how many steps it still goes, since when it is there, whether it was drawn, and whose it is.
+    pub states: Vec<State> = [], priv part: Vec<u32> = [], priv since: Vec<u64> = [], priv used: Vec<bool> = [], priv owner: Vec<u32> = [], priv level: Vec<u32> = [], priv floors: Vec<bool> = [], priv along: Vec<bool> = []
+    /// Of each item: how it is drawn; dots a metre is now in the picture (0: not in it), and at the nearest that is likely soon; and of the place where it matters most how likely that is, and how many dots a metre is there.
+    pub drawn: Vec<Drawn> = [], pub now: Vec<f32> = [], pub soon: Vec<f32> = [], pub pull: Vec<f32> = [], pub close: Vec<f32> = []
+    priv late_from: Vec<u64> = [], priv late_most: Vec<f32> = []
+    /// WHAT MATTERS NOW, so that a world of a hundred thousand things costs what is near: pages that are on their way, there or going, but for the floor; items that are not good enough as their floor, or soon may
+    /// not be; and all others in turn, an eighth in each step. After a jump of the eye all are looked at.
+    priv alive: Vec<u32> = [], priv mind: Vec<u32> = [], priv awake: Vec<bool> = [], priv all_new: bool = true, priv last: Eye = Eye { at: Spot {}, ahead: Spot {}, sin: 0.0, cos: 1.0, dots: 0.0 }
+    /// The places that were late and are no more.
+    pub lates: Vec<Late> = []
+    pub receipt: Receipt = Receipt {}
+    /// Where on the chip each page lies, in two lists: from the ask on until it is gone. Empty: nobody asked for that.
+    pub places: Vec<(u32, u32)> = [], priv says_where: bool = false, priv list: Plot = Plot {}, priv list2: Plot = Plot {}, priv longest: u32 = 0, priv longest2: u32 = 0
+    /// Something that is wanted now found no room yet.
+    priv unmet: bool = false
+    priv floor_left: u64 = 0
+    /// What is good enough now: `Taste.may`, and more where the room is too small for all that the picture asks for. So a small machine is a little coarser everywhere, and not right in one place and far off in another.
+    pub may: f32 = 1.0
+    /// Which way the light falls that throws shadows, one metre long. Nought: there is none.
+    pub light: Spot = Spot {}
+}
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Nearer than this is this near: a dot is no metre wide.
+const NEAR: f32 = 0.7
+/// Of the room the picture itself may ask for this share; the rest is for what is wanted soon.
+const FULL: f32 = 0.78
+/// So many steps the chip may still draw what was let go.
+const DRAWS_ON: u32 = 3
+/// What is asked for costs as if it were so much larger: small pages are not for nothing.
+const ERRAND: f32 = 12000.0
+/// Of the room this share is kept free, so that what is wanted now need not wait for what goes.
+const SPARE: f32 = 0.08
+/// A page that lies behind one that is asked for comes along when it is worth this much of it.
+const ALONG: f32 = 0.1
+/// What is there only in case is worth this much of what it would be.
+const IDLE: f32 = 0.02
+
+pub fn Keeper.new(move items: Vec<Item>, move fines: Vec<Fine>, move loads: Vec<Load>, room: Room = Room {}, taste: Taste = Taste {}) -> Keeper {
+    let (n, m) = (items.len(), loads.len())
+    let k = Keeper { items, fines, loads, room, taste, may: taste.may, states: Vec.filled(m, State.Away), part: Vec.filled(m, 0u32), since: Vec.filled(m, 0u64), used: Vec.filled(m, false), owner: Vec.filled(m, 0u32), level: Vec.filled(m, 0u32), floors: Vec.filled(m, false), along: Vec.filled(m, false)
+        drawn: Vec.filled(n, Drawn {}), now: Vec.filled(n, 0.0f32), soon: Vec.filled(n, 0.0f32), pull: Vec.filled(n, 0.0f32), close: Vec.filled(n, 0.0f32), awake: Vec.filled(n, true), late_from: Vec.filled(n, NEVER), late_most: Vec.filled(n, 0.0f32) }
+    for i in 0..n { for j in 0..k.items[i].count {
+        let p = k.fines[(k.items[i].first + j).to_u64()].page
+        if p == NOTHING { continue }
+        k.owner[p.to_u64()] = i.to_u32()
+        k.level[p.to_u64()] = j
+        if j == 0 { k.floors[p.to_u64()] = true; k.floor_left += 1; k.receipt.floor += k.loads[p.to_u64()].bytes.to_u64() }
+    } }
+    move k
+}
+/// Whether the floor is there, all of it: from then on there is no hole, whatever comes or does not come.
+pub fn Keeper.stands(k: Keeper) -> bool { k.floor_left == 0 }
+
+/// From now on the keeper also says where each page lies, in two lists of so many rows. The floor must fit: false if it does not. A page that finds no place, though there are bytes enough, waits until others went.
+pub fn Keeper.lies_in(mut k: Keeper, rows: u32, rows2: u32) -> bool {
+    k.says_where = true
+    k.list = Plot.new(rows)
+    k.list2 = Plot.new(rows2)
+    k.places = Vec.filled(k.loads.len(), (0u32, 0u32))
+    for l in k.loads { k.longest = std.num.max(k.longest, l.rows); k.longest2 = std.num.max(k.longest2, l.rows2) }
+    for p in 0..k.loads.len() { if k.floors[p] && !k.finds_place(p) { return false } }
+    true
+}
+fn Keeper.finds_place(mut k: Keeper, page: u64) -> bool {
+    let l = k.loads[page]
+    if !k.says_where { return true }
+    let .Some(a) = k.list.takes(l.rows, l.rows > k.longest / 4) else { return false }
+    let .Some(b) = k.list2.takes(l.rows2, l.rows2 > k.longest2 / 4) else { k.list.gives(a, l.rows); return false }
+    k.places[page] = (a, b)
+    true
+}
+fn Keeper.leaves_place(mut k: Keeper, page: u64) { if k.says_where { let (l, at) = (k.loads[page], k.places[page]); k.list.gives(at.0, l.rows); k.list2.gives(at.1, l.rows2); k.places[page] = (0, 0) } }
+/// The floor is on the chip already: somebody laid all of it before the first picture.
+pub fn Keeper.has_floor(mut k: Keeper) {
+    for p in 0..k.loads.len() { if k.floors[p] && k.states[p] is .Away {
+        k.states[p] = .There
+        k.receipt.held += k.loads[p].bytes.to_u64()
+        k.floor_left -= 1
+    } }
+    k.receipt.most = std.num.max(k.receipt.most, k.receipt.held)
+    k.receipt.stood = std.num.max(k.receipt.steps, 1)
+}
+/// It could not be brought: it is away again, and is not asked for for some seconds.
+pub fn Keeper.failed(mut k: Keeper, page: u32) {
+    let p = page.to_u64()
+    if !(k.states[p] is .Asked) { return }
+    k.leaves_place(p)
+    k.states[p] = .Away
+    if k.along[p] { k.along[p] = false } else { k.receipt.asked -= 1 }
+    k.receipt.held -= k.loads[p].bytes.to_u64()
+    k.receipt.failed += 1
+    k.since[p] = k.receipt.steps + FAILED_FOR
+}
+const FAILED_FOR: u64 = 300
+/// The carrier brought this page, and it is unpacked in memory.
+pub fn Keeper.came(mut k: Keeper, page: u32) {
+    let p = page.to_u64()
+    if !(k.states[p] is .Asked) { return }
+    k.states[p] = .Here
+    k.part[p] = 0
+    if k.along[p] { k.along[p] = false } else { k.receipt.asked -= 1 }
+    k.receipt.came += 1
+    k.receipt.came_bytes += k.loads[p].bytes.to_u64()
+}
+
+fn Keeper.fine(k: Keeper, item: u64, level: u32) -> Fine { k.fines[(k.items[item].first + level).to_u64()] }
+/// Whether this fineness can be drawn.
+fn Keeper.has(k: Keeper, item: u64, level: u32) -> bool { let f = k.fine(item, level); f.page == NOTHING || k.states[f.page.to_u64()] is .There }
+
+/// How much `dots` that something is off by are felt: a hundred are not ten times as bad as ten, or what may be near soon would always go before what is wrong now.
+fn felt(dots: f32, ample: f32) -> f32 { dots * ample / (dots + ample) }
+const TURNS: u64 = 8
+/// An eye that is so many metres from where it was has jumped.
+const JUMP: f32 = 6.0
+/// How many dots a metre is on each item, now and soon.
+fn Keeper.weighs(mut k: Keeper, guesses: [Guess]) {
+    let lit = k.light.dot(k.light) > 0.0
+    if guesses.len > 0 { let e = guesses[0].eye; if e.at.sub(k.last.at).long() > JUMP || e.ahead.dot(k.last.ahead) < 0.8 { k.all_new = true }; k.last = e }
+    k.mind.clear()
+    let turn = k.receipt.steps % TURNS
+    for i in 0..k.items.len() {
+        if !k.awake[i] && !k.all_new && i % TURNS != turn { continue }
+        k.mind.push(i.to_u32())
+        let it = k.items[i]
+        let (now, soon, pull, at, most) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let floor = k.fines[it.first.to_u64()].off
+        for n in 0..if k.balls.is_empty() { 1u64 } else { k.balls[i].len() } { let b = if k.balls.is_empty() { Ball { middle: it.middle, round: it.round } } else { k.balls[i][n] }
+        for g in guesses {
+            // The thing itself; and where its shadow may fall, which is felt half as much.
+            for fall in 0..if it.throws > 0.0 && lit { 4u32 } else { 1 } {
+                let q = b.middle.add(k.light.by(it.throws * fall.to_f32() / 3.0)).sub(g.eye.at)
+                let far2 = q.dot(q)
+                let far = far2.sqrt()
+                let away = std.f32.max(far - b.round - g.reach, NEAR)
+                if fall == 0 && it.far > 0.0 && away > it.far { continue }
+                let dots = g.eye.dots / away * b.much * if fall == 0 { 1.0 } else { 0.5 }
+                let along = q.dot(g.eye.ahead)
+                let beside = std.f32.max(far2 - along * along, 0.0).sqrt()
+                // How far its middle lies outside of the cone.
+                let out = beside * g.eye.cos - along * g.eye.sin - b.round - g.reach
+                let likely = g.sure
+                if out > 0.0 { likely = g.glance * (1.0 - 0.6 * std.f32.min(out / std.f32.max(far, 1.0), 1.0)) } else if g.after <= 0.0 { now = std.f32.max(now, dots) }
+                if likely <= 0.0 { continue }
+                soon = std.f32.max(soon, dots)
+                let weight = likely / (1.0 + k.taste.sooner * g.after)
+                let w = weight * felt(floor * dots, k.taste.ample)
+                if w > most { most = w; pull = weight; at = dots }
+            }
+        } }
+        k.now[i] = now
+        k.soon[i] = soon
+        k.pull[i] = pull
+        k.close[i] = at
+        k.awake[i] = floor * soon > k.taste.may * 0.4 || k.drawn[i].at > 0 || k.drawn[i].of > 0 || k.late_from[i] != NEVER
+    }
+    k.all_new = false
+}
+
+/// Which fineness is drawn: the coarsest that is good enough and there, or the best there is. A coarser one only when it is clearly good enough, so that nothing goes to and fro.
+fn Keeper.draws(mut k: Keeper) {
+    let step = k.receipt.steps
+    let (any_late, wanting, needs) = (false, false, k.receipt.floor)
+    for one in k.mind.clone() {
+        let i = one.to_u64()
+        let (it, d, dots) = (k.items[i], k.drawn[i], if k.now[i] > 0.0 { k.now[i] } else { k.soon[i] })
+        let to: u32 = 0
+        let l: u32 = 0
+        while l < it.count {
+            if k.has(i, l) {
+                to = l
+                if k.fine(i, l).off * dots <= k.may * if l < d.at { 0.7 } else { 1.0 } { break }
+            }
+            l += 1
+        }
+        if k.now[i] > 0.0 {
+            let l: u32 = 0
+            while l + 1 < it.count && k.fine(i, l).off * dots > k.may { l += 1 }
+            let p = k.fine(i, l).page
+            if l > 0 && p != NOTHING { needs += k.loads[p.to_u64()].bytes.to_u64() }
+        }
+        // One that is given over goes on to its end first.
+        if d.of > 0 { d.of -= 1; if k.now[i] <= 0.0 { d.of = 0 } } else if to != d.at { d = Drawn { at: to, was: d.at, of: if k.now[i] > 0.0 { k.taste.eases } else { 0 } } }
+        k.drawn[i] = d
+        let f = k.fine(i, d.at)
+        if f.page != NOTHING { k.used[f.page.to_u64()] = true }
+        // Late: seen, off by too much, and better pages exist.
+        let is = if d.of > 0 { std.f32.max(f.off, k.fine(i, d.was).off * d.of.to_f32() / k.taste.eases.to_f32()) } else { f.off } * k.now[i]
+        if is > k.taste.late && k.fine(i, it.count - 1).off < f.off { wanting = true }
+        if is > k.taste.late && k.fine(i, it.count - 1).off < f.off && k.judged() {
+            if k.late_from[i] == NEVER { k.late_from[i] = step; k.late_most[i] = 0.0; k.receipt.lates += 1 }
+            k.late_most[i] = std.f32.max(k.late_most[i], is)
+            k.receipt.worst = std.f32.max(k.receipt.worst, is)
+            any_late = true
+        } else if k.late_from[i] != NEVER {
+            k.lates.push(Late { item: i.to_u32(), from: k.late_from[i], steps: (step - k.late_from[i]).to_u32(), dots: k.late_most[i] })
+            k.late_from[i] = NEVER
+        }
+    }
+    k.receipt.needs = needs
+    // Slowly up when the picture asks for more than there is room for beside what is sent for early, and more slowly down again.
+    let (room, asks) = (k.room.chip.to_f32(), needs.to_f32())
+    if asks > room * FULL { k.may = std.f32.min(k.may * 1.02, k.taste.may * 16.0) } else if asks < room * (FULL - 0.08) { k.may = std.f32.max(k.may * 0.996, k.taste.may) }
+    k.receipt.may_most = std.f32.max(k.receipt.may_most, k.may)
+    k.receipt.needs_most = std.num.max(k.receipt.needs_most, needs)
+    if any_late { k.receipt.late_steps += 1 }
+    // Whole for the first time: everything in the picture is as good as it should be.
+    if k.receipt.whole == 0 && k.stands() && !wanting { k.receipt.whole = step }
+}
+/// From when on late is late: from the first whole picture on, for until then a place is loading, and how long that took is told by itself (`Receipt.whole`). At the latest `GRACE` steps after the floor stood, or
+/// a disk that never gets there would never be late.
+fn Keeper.judged(k: Keeper) -> bool { k.receipt.whole > 0 || (k.receipt.stood > 0 && k.receipt.steps > k.receipt.stood + GRACE) }
+const GRACE: u64 = 600
+/// Whether this page is in the picture now, whole or for a share of its dots.
+fn Keeper.is_drawn(k: Keeper, page: u64) -> bool { let (d, l) = (k.drawn[k.owner[page].to_u64()], k.level[page]); d.at == l || (d.of > 0 && d.was == l) }
+
+/// Whether this page is in the picture now and would be missed there: it does not go, whatever wants its room. Where all that is seen is too much for the room, `may` grows until less of it is missed.
+fn Keeper.is_missed(k: Keeper, page: u64) -> bool {
+    let (i, l) = (k.owner[page].to_u64(), k.level[page])
+    if k.now[i] <= 0.0 || !k.is_drawn(page) { return false }
+    let below = k.fine(i, 0)
+    for j in 1..l { if k.has(i, j) { below = k.fine(i, j) } }
+    below.off * k.now[i] > k.may
+}
+/// What the picture would lose without a page that is there, a byte.
+fn Keeper.keeps(k: Keeper, page: u64) -> f32 {
+    let (i, l) = (k.owner[page].to_u64(), k.level[page])
+    let below = k.fine(i, 0)
+    for j in 1..l { if k.has(i, j) { below = k.fine(i, j) } }
+    // A finer one is there, or a coarser one is good enough: only in case.
+    let idle = below.off * k.soon[i] <= k.may
+    for j in l + 1..k.items[i].count { if k.has(i, j) { idle = true } }
+    let loses = k.pull[i] * std.f32.max(felt(below.off * k.close[i], k.taste.ample) - felt(k.fine(i, l).off * k.close[i], k.taste.ample), 0.0) / (k.loads[page].bytes.to_f32() + ERRAND)
+    if idle { loses * IDLE } else { loses }
+}
+
+/// One picture. `guesses`: where the eyes are (`after` 0) and may be.
+pub fn Keeper.step(mut k: Keeper, guesses: [Guess]) -> Says {
+    let says = Says {}
+    k.receipt.steps += 1
+    let step = k.receipt.steps
+    k.weighs(guesses)
+    k.draws()
+    // What nobody sees any more goes, and what went is gone.
+    let still: Vec<u32> = Vec.with_capacity(k.alive.len() + 16)
+    for one in std.mem.take(mut k.alive) {
+        let p = one.to_u64()
+        if k.states[p] is .Away || (k.floors[p] && k.states[p] is .There) { continue }
+        still.push(one)
+        if k.states[p] is .Goes {
+            if k.part[p] > 0 { k.part[p] -= 1; continue }
+            k.states[p] = .Away
+            k.leaves_place(p)
+            k.receipt.held -= k.loads[p].bytes.to_u64()
+            k.receipt.left += 1
+            if !k.used[p] { k.receipt.vain += k.loads[p].bytes.to_u64() }
+            says.goes.push(p.to_u32())
+        } else if k.states[p] is .Leaves && !k.is_drawn(p) { k.states[p] = .Goes; k.part[p] = DRAWS_ON }
+    }
+    k.alive = move still
+    k.lays(mut says, step)
+    k.wants(mut says, step)
+    move says
+}
+
+/// So many bytes on the chip in this picture, what is worth most first.
+fn Keeper.lays(mut k: Keeper, mut says: Says, step: u64) {
+    let left = k.room.a_step
+    while left > 0 {
+        let (best, most) = (NEVER, -1.0f32)
+        for one in k.alive { let p = one.to_u64(); if k.states[p] is .Here {
+            // One that was begun is ended.
+            let w = if k.part[p] > 0 { 1.0e30 } else if k.floors[p] { 1.0e20 } else { k.pull[k.owner[p].to_u64()] }
+            if w > most { most = w; best = p }
+        } }
+        if best == NEVER { break }
+        let (from, whole) = (k.part[best], k.loads[best].bytes)
+        let to = from + std.num.min(left, whole - from)
+        left -= to - from
+        k.part[best] = to
+        says.lays.push(Lay { page: best.to_u32(), from, to })
+        if to == whole { k.states[best] = .There; k.since[best] = step; k.used[best] = false; if k.floors[best] { k.floor_left -= 1; if k.floor_left == 0 { k.receipt.stood = step } } }
+    }
+    k.receipt.laid_most = std.num.max(k.receipt.laid_most, k.room.a_step - left)
+}
+
+fn Keeper.asks(mut k: Keeper, mut says: Says, page: u64, mut on_way: u64) {
+    k.states[page] = .Asked
+    k.alive.push(page.to_u32())
+    k.receipt.asked += 1
+    k.receipt.held += k.loads[page].bytes.to_u64()
+    k.receipt.most = std.num.max(k.receipt.most, k.receipt.held)
+    on_way += k.loads[page].packed.to_u64()
+    says.asks.push(page.to_u32())
+}
+fn Keeper.wants(mut k: Keeper, mut says: Says, step: u64) {
+    let on_way: u64 = 0
+    for one in k.alive { let p = one.to_u64(); if k.states[p] is .Asked { on_way += k.loads[p].packed.to_u64() } }
+    // THE FLOOR FIRST, in the order it lies in, and nothing beside it.
+    if k.floor_left > 0 {
+        for p in 0..k.loads.len() {
+            if k.receipt.asked >= k.room.asked * 4 || on_way >= k.room.on_way.to_u64() { return }
+            if k.floors[p] && k.states[p] is .Away { k.asks(mut says, p, mut on_way) }
+        }
+        return
+    }
+    let all: Vec<(f32, u32)> = []
+    let short_of = k.may > k.taste.may || k.receipt.held.to_f32() > k.room.chip.to_f32() * (1.0 - SPARE)
+    let wanted: Vec<f32> = Vec.filled(k.loads.len(), 0.0f32)
+    for one in k.mind {
+        let i = one.to_u64()
+        if k.pull[i] <= 0.0 { continue }
+        let it = k.items[i]
+        // The best that is there or will be.
+        let best: u32 = 0
+        for l in 1..it.count { let f = k.fine(i, l); if f.page != NOTHING && k.states[f.page.to_u64()] is .Asked | .Here | .There | .Leaves { best = l } }
+        let had = k.fine(i, best).off
+        if had * k.soon[i] <= k.may {
+            // DOWN A STEP: where room is short and a much smaller page would be good enough too, that one is fetched, and then the large one can go without a fall to the floor.
+            if short_of && best > 1 {
+                let t: u32 = 1
+                while t < best && k.fine(i, t).off * k.soon[i] > k.may { t += 1 }
+                let f = k.fine(i, t)
+                if t < best && k.states[f.page.to_u64()] is .Away && k.states[k.fine(i, best).page.to_u64()] is .There && k.loads[f.page.to_u64()].bytes * 2 < k.loads[k.fine(i, best).page.to_u64()].bytes {
+                    all.push((k.pull[i] * std.f32.max(felt(k.fine(i, 0).off * k.close[i], k.taste.ample) - felt(f.off * k.close[i], k.taste.ample), 0.0) / (k.loads[f.page.to_u64()].bytes.to_f32() + ERRAND), f.page))
+                }
+            }
+            continue
+        }
+        let (most, which) = (0.0f32, NOTHING)
+        for l in best + 1..it.count {
+            let f = k.fine(i, l)
+            if !(k.states[f.page.to_u64()] is .Away) { continue }
+            let w = k.pull[i] * std.f32.max(felt(had * k.close[i], k.taste.ample) - felt(std.f32.max(f.off * k.close[i], k.may * 0.5), k.taste.ample), 0.0) / (k.loads[f.page.to_u64()].bytes.to_f32() + ERRAND)
+            if w > most { most = w; which = f.page }
+        }
+        if which != NOTHING { all.push((most, which)) }
+        // What was to leave and is the best of a thing that is wanted stays.
+        let p = k.fine(i, best).page
+        if p != NOTHING && k.states[p.to_u64()] is .Leaves && k.keeps(p.to_u64()) > most { k.states[p.to_u64()] = .There }
+    }
+    for (w, page) in all { wanted[page.to_u64()] = w }
+    all.sort_unstable_by { a, b => if a.0 != b.0 { if a.0 > b.0 { std.Ordering.Less } else { std.Ordering.Greater } } else { a.1.cmp(b.1) } }
+    k.unmet = false
+    // What is there and could go, the least worth first; and what goes already.
+    let going: u64 = 0
+    let may_go: Vec<(f32, u32)> = []
+    for one in k.alive {
+        let p = one.to_u64()
+        if k.states[p] is .Leaves | .Goes { going += k.loads[p].bytes.to_u64() }
+        if k.states[p] is .There && !k.floors[p] && !k.is_missed(p) { let w = k.keeps(p); if !(w > 0.0 && k.since[p] + k.taste.stays.to_u64() > step) { may_go.push((w, p.to_u32())) } }
+    }
+    may_go.sort_unstable_by { a, b => if a.0 != b.0 { if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater } } else { a.1.cmp(b.1) } }
+    let free = k.room.chip - std.num.min(k.room.chip, k.receipt.held)
+    let next: u64 = 0
+    // One after another, the most worth first. One that has no room yet has it made, by what is clearly less worth, and nobody behind it takes that room.
+    let waits = false
+    for (w, page) in all {
+        if k.receipt.asked >= k.room.asked || on_way >= k.room.on_way.to_u64() { break }
+        let bytes = k.loads[page.to_u64()].bytes.to_u64()
+        if !(k.states[page.to_u64()] is .Away) { continue }
+        if k.since[page.to_u64()] > step { continue }
+        if !waits && bytes <= free && k.finds_place(page.to_u64()) {
+            free -= bytes
+            k.asks(mut says, page.to_u64(), mut on_way)
+            // What lies right behind it and is wanted too comes along: a search saved is worth more than the order.
+            let q = page.to_u64() + 1
+            while q < wanted.len() && wanted[q] > w * ALONG && k.states[q] is .Away && k.since[q] <= step && k.loads[q].bytes.to_u64() <= free && on_way < k.room.on_way.to_u64() && k.finds_place(q) { free -= k.loads[q].bytes.to_u64(); k.asks(mut says, q, mut on_way); k.receipt.asked -= 1; k.along[q] = true; q += 1 }
+            continue
+        }
+        waits = true
+        if k.now[k.owner[page.to_u64()].to_u64()] > 0.0 { k.unmet = true }
+        // Bytes enough, and no gap that is long enough: something goes all the same, one thing after another until there is one.
+        if bytes <= free {
+            while going < bytes && next < may_go.len() && may_go[next].0 * k.taste.more < w { going += k.loads[may_go[next].1.to_u64()].bytes.to_u64(); k.states[may_go[next].1.to_u64()] = .Leaves; k.receipt.gaps += 1; next += 1 }
+            break
+        }
+        while free + going < bytes && next < may_go.len() && may_go[next].0 * k.taste.more < w { going += k.loads[may_go[next].1.to_u64()].bytes.to_u64(); k.states[may_go[next].1.to_u64()] = .Leaves; next += 1 }
+        if free + going < bytes { break }
+        let from_free = std.num.min(free, bytes)
+        free -= from_free
+        going -= bytes - from_free
+    }
+    // A little is kept free, so that what is wanted next need not wait for what goes: of what is there only in case.
+    let spare = (k.room.chip.to_f32() * SPARE).to_u64()
+    let bar = if all.is_empty() { 0.0f32 } else { all[0].0 * IDLE * 2.0 }
+    // And a gap as long as the longest page, in both lists.
+    let tight = k.says_where && going == 0 && (k.list.left().1 < k.longest || k.list2.left().1 < k.longest2)
+    if tight && next < may_go.len() && may_go[next].0 <= bar { going += k.loads[may_go[next].1.to_u64()].bytes.to_u64(); k.states[may_go[next].1.to_u64()] = .Leaves; next += 1 }
+    while free + going < spare && next < may_go.len() && may_go[next].0 <= bar { going += k.loads[may_go[next].1.to_u64()].bytes.to_u64(); k.states[may_go[next].1.to_u64()] = .Leaves; next += 1 }
+}
+/// Whether this item is late now; and all places that were late, those that still are among them.
+pub fn Keeper.is_late(k: Keeper, item: u64) -> bool { k.late_from[item] != NEVER }
+pub fn Keeper.ends_lates(k: Keeper) -> Vec<Late> {
+    let out = k.lates.clone()
+    for i in 0..k.items.len() { if k.late_from[i] != NEVER { out.push(Late { item: i.to_u32(), from: k.late_from[i], steps: (k.receipt.steps - k.late_from[i]).to_u32(), dots: k.late_most[i] }) } }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    out
+}
+/// Whether nothing is on its way, neither here nor away, nothing is given over, and nobody waits for room: what is there is what will be there, as long as nobody moves.
+pub fn Keeper.rests(k: Keeper) -> bool {
+    if k.unmet { return false }
+    for d in k.drawn { if d.of > 0 { return false } }
+    for s in k.states { if !(s is .Away | .There) { return false } }
+    true
+}
+/// As it was when only the floor was there: for a chip that lost all else, and for a picture that is to be the same whatever was looked at before.
+pub fn Keeper.forgets(mut k: Keeper) {
+    for p in 0..k.states.len() { if !k.floors[p] && !(k.states[p] is .Away) {
+        k.leaves_place(p)
+        k.receipt.held -= k.loads[p].bytes.to_u64()
+        k.states[p] = .Away
+        k.along[p] = false
+        k.since[p] = 0
+        k.part[p] = 0
+    } }
+    k.receipt.asked = 0
+    k.may = k.taste.may
+    k.all_new = true
+    k.alive.clear()
+    for d in mut k.drawn { d = Drawn {} }
+}

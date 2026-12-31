@@ -9,19 +9,26 @@ namespace stage_page
         let began = std.sys.Clock.now()
         let words = try { page.unpack("/packs")?; std.sys.Fs.read_text("/packs/words")? } catch { _ => { std.sys.Stdio.eprintln("STOPPED the files could not be unpacked"); return 2 } }
         let all = [w.clone() for w in words.split(" ") if !w.is_empty()]
-        // A visitor's session is kept nowhere, so it is not written either.
+        // A page has no folder of its player's: what a visitor's play keeps is in memory, until the game hands it out. `keep` has all of it, for whoever proves the page.
         let (keeps, listens): (bool, Option<u64>) = (all.contains("keep"), .None)
+        let feels: Option<str> = .None
+        for w in all { if w.starts_with("feels=") { feels = .Some("feels ${w[6..w.len()]}") } }
         for w in all { if w.starts_with("listen=") { listens = try std.num.parse_u64(w[7..w.len()]) } }
-        let a = try { ship.asked([w.clone() for w in all if w != "keep" && !w.starts_with("listen=")])? } catch { ship.NotUnderstood { word } => { std.sys.Stdio.eprintln("STOPPED '$word' is not understood"); return 2 } }
+        let a = try { ship.asked([w.clone() for w in all if w != "keep" && !w.starts_with("listen=") && !w.starts_with("feels=")])? } catch { ship.NotUnderstood { word } => { std.sys.Stdio.eprintln("STOPPED '$word' is not understood"); return 2 } }
         let j = ship.Journal.new(ship.Place { packs: "/packs", saves: if keeps || !a.plays() { "/kept" } else { "" } })
         j.say("${built.APP.name} ${built.APP.version} half=${built.APP.half}")
         let begun = try { provide { props.Files.Folder("/packs") } { stage_app.begin(j)? } } catch { stage_app.Stop { why } => return stage_app.stopped(mut j, why).to_u32() }
         let stage.Begun { run, session: s, said, start } = move begun
         let (r, level) = (run, said.level.name.clone())
+        stage_app.keeps_what(mut r, a, said, keeps)
+        said.is_built()
+        let (kept, none) = if (a.plays() || a.played) && s.has_settings() { page.stored(settings_name(), api.SETTINGS_MOST) } else { ("", "") }
+        if !none.is_empty() { j.say("NOTE what is set is not kept: $none") }
+        let set = stage_app.Set.begin(a, mut j, mut r, s, kept)
         j.say("ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
 
         if !a.plays() {
-            let done = if stage_page.heard.CAN_BE && listens is .Some(from) { try stage_app.listened(a, from, mut j, mut r, s, start) } else { try stage_app.unseen(a, mut j, mut r, s, level, start) }
+            let done = if stage_page.heard.CAN_BE && listens is .Some(from) { try stage_app.listened(a, from, mut j, mut r, s, start) } else { try stage_app.unseen(a, mut j, mut set, mut r, s, level, start) }
             if done is .Err(e) { s.close(); return stage_app.stopped(mut j, e.why).to_u32() }
             // A visitor's first picture: nobody has clicked yet.
             r.waits = a.replay.is_empty()
@@ -33,19 +40,20 @@ namespace stage_page
 
         let window = try { host.Window.open(title: built.APP.name, width: stage_app.WINDOW.width, height: stage_app.WINDOW.height, takes_focus: true)? } catch { host.Error { why } => return stage_app.stopped(mut j, why).to_u32() }
         let h = stage.Hand.new()
+        if feels is .Some(line) { h.feels_again(line) }
         h.look = camera.Look { yaw: r.room.faces() }
         let mixer = std.sync.Mutex.new(sound.Mixer.new())
         // Nothing is made or mixed until its game asks for a sound, and one that cannot ask has none of this in its page.
-        let aloud = if stage_page.heard.CAN_BE { stage.Aloud.if_asked(mixer, r.room) } else { stage.Aloud {} }
+        let aloud = if stage_page.heard.CAN_BE { stage.Aloud.if_asked(mixer, r.room) } else { stage.Aloud.silent() }
         let ran = provide { host.OnPage, host.PageSound.Browser, host.Speakers.Page } {
-            let ran = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage_app.sizes(), gfx.How { to: window.target() }) } { in_canvas(mut j, mut window, mut h, mut aloud, mixer, mut r, s, began)? } }
+            let ran = try { provide { gfx.FramesBelow, gfx.Frames.Bgpu(stage_app.sizes(), gfx.How { to: window.target() }) } { in_canvas(mut j, mut window, mut set, mut h, mut aloud, mixer, mut r, s, level, start, began)? } }
             if stage_page.heard.CAN_BE { aloud.ends(mixer); if aloud.on { let _ = host.feed(mixer) } }
             ran
         }
         window.close()
         let _ = std.sync.Mutex.into_inner(move mixer)
+        stage_app.ends(mut j, mut r, s, level, start)
         s.close()
-        if keeps { let _ = stage_app.kept(mut j, level, start, r) }
         page.hand_over("/kept")
         match ran {
             .Ok(n) => {
@@ -67,25 +75,50 @@ fn Sounding.goes(mut x: Sounding, mut j: ship.Journal, mut aloud: stage.Aloud, m
     let why = x.coming.goes(mut aloud, mixer, r)
     if !why.is_empty() { j.say("NOTE a sound is not heard: ${live.one_line(why)}") }
     aloud.makes(mixer, r.room)
+    stage.brings_parts(mixer, stage.PARTS_A_PICTURE)
     let _ = host.feed(mixer)
     let (now, silent) = (host.Speakers.state(), host.Speakers.silent() ?? "")
     if now.missed != x.missed { x.missed = now.missed; j.say("sound missed=${now.missed} ahead=${now.ahead}") }
     if silent != x.silent { if !silent.is_empty() { j.say("NOTE the game is silent: ${live.one_line(silent)}") }; x.silent = silent }
 }
 
+/// What the game hands out goes to whoever plays: there is no folder.
+fn hands_out(mut j: ship.Journal, h: stage.Hand, mut r: stage.Run, s: play.Session, level: str, start: u64) needs { page.Browser, api.Ask, std.sys.Fs, std.sys.Stdio } {
+    let Option.Some(out) = stage_app.report(mut r, h, s, level, start) else { return }
+    match out {
+        .Ok(bytes) => { page.give(stage_app.REPORT, bytes, h.broke.is_empty()); j.say("${stage_app.REPORT} ticks=${r.tape.len() - r.tape.first()} to=${r.tape.len()} bytes=${bytes.len()} given") },
+        .Err(why) => j.say(why),
+    }
+}
+
+/// What a visitor set for themselves lies in their browser, by the name of this game: other games may be at the same address.
+fn settings_name() -> str { "${built.APP.identifier}/${stage.SETTINGS_FILE}" }
+fn sets(mut set: stage_app.Set, mut j: ship.Journal, mut r: stage.Run, s: play.Session, now: bool, passed: f32 = 0.0) needs { page.Browser, api.Ask, std.sys.Fs, std.sys.Stdio } {
+    set.goes(mut j, mut r, s, now, passed) { text => page.store(settings_name(), text) }
+}
+
 /// `stage_app.in_window`, which keeps no session, and which also ends when the browser says that a part of the frame was refused: a chip's error
 /// does not reach Blood there, and the picture would only stay black.
-fn in_canvas(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: stage.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, host.Speakers, page.Browser, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
-    let goods = stage.Goods.new(mut r)
-    goods.lit.put()?
+fn in_canvas(mut j: ship.Journal, mut window: host.Window, mut set: stage_app.Set, mut h: stage.Hand, mut aloud: stage.Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: stage.Run, s: play.Session, level: str, start: u64, began: u64) -> host.Ran needs { gfx.Frames, host.System, host.Speakers, page.Browser, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let goods = stage.Goods.shown(mut r)?
     j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
     let (words, sounding) = (stage.Speech.new(), Sounding.new())
     let ran = host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
         if page.chip_errors() > 0 { return host.NextFrame.Quit }
+        if h.tells_rate(gfx.Frames.shown_by(), frame.number) is .Some(line) { j.say(line) }
+        // Within the browser's own call: what is set is in its drawer before the tab is gone.
+        if frame.put_away {
+            stage_app.puts_away(mut j, mut h, mut r, s, frame.by_fingers)
+            sets(mut set, mut j, mut r, s, true)
+            return host.NextFrame.Nothing
+        }
         match stage_app.turn(mut j, mut h, mut aloud, mixer, mut r, s, mut frame, began) {
             .Some(l) => {
                 // Before anything that waits for the chip.
-                if stage_page.heard.CAN_BE { sounding.goes(mut j, mut aloud, mixer, r) }
+                if stage_page.heard.CAN_BE { sounding.goes(mut j, mut aloud, mixer, r); aloud.tells_late(mixer, mut h, r) }
+                if h.feels_is_new() { page.keep(stage.FEELS_FILE, std.bytes.of_str(h.feels_kept())) }
+                hands_out(mut j, h, mut r, s, level, start)
+                sets(mut set, mut j, mut r, s, false, frame.passed)
                 let why = stage_app.changed(mut j, mut goods, mut r)
                 if why.is_empty() { why = words.over_lit(mut r, s, l, mut h, frame.size) }
                 if !why.is_empty() { j.say("STOPPED $why"); return host.NextFrame.Quit }
@@ -94,6 +127,9 @@ fn in_canvas(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mu
             .None => host.NextFrame.Quit,
         }
     })?
+    stage_app.puts_away(mut j, mut h, mut r, s)
+    sets(mut set, mut j, mut r, s, true)
+    hands_out(mut j, h, mut r, s, level, start)
     stage.dots_told { said => j.say(said) }
     ran
 }

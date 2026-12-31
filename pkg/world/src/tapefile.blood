@@ -9,7 +9,7 @@
 /// ran from which tick (a world with a game half), and the hash the world had when the tape
 /// was saved, so that a replay can say by itself whether it came to the same world.
 ///
-/// Layout, little-endian. Version 2 is written; version 1 is still read.
+/// Layout, little-endian. Version 2 is written, or 3 when the tape forgot its beginning; version 1 is still read.
 ///
 ///     0   "DUNLTAP2"              the last byte is the version
 ///     8   u8 length of the level's name, 1 to 32
@@ -23,12 +23,18 @@
 ///           16 bytes: its id, as small hex digits
 ///     ..  the tape, as `sim.Tape.encode` writes it
 ///
+/// Version 3 ("DUNLTAP3") is of a game that keeps the last minutes only. Between the images and the tape stand
+///           u64 the tick after which the tape begins; its own ticks are counted from there
+///           u64 how many bytes the whole is
+/// and behind the tape the whole: both halves of the world as they were after that tick (`play.Session.whole`).
+///
 /// Version 1 ("DUNLTAP1") has the level's name, the hash of tick 0 and the tape: a world
 /// with no game half, saved with no hash.
 namespace world
 
 priv const FILE_MAGIC: [u8; 8] = b"DUNLTAP2"
 priv const VERSION_ONE: u8 = 49
+priv const VERSION_THREE: u8 = 51
 
 /// The most images one tape names.
 pub const IMAGES_MOST: u64 = 4096
@@ -59,6 +65,8 @@ pub struct TapeFile {
     /// Which image ran from which tick, in the order of the ticks. Empty: no game half.
     pub images: Vec<ImageAt>
     pub tape: sim.Tape
+    /// The world after the ticks that the tape forgot (`tape.first()`). Empty: it has all of them.
+    pub whole: Vec<u8>
 }
 
 /// Whether `id` is written as an image's id is: 16 of 0-9 and a-f.
@@ -104,6 +112,8 @@ pub enum BadTapeFile {
     BadLevelName,
     /// The list of images is not one: an id that is no id, ticks out of order or past the end.
     BadImages,
+    /// It says that it begins later, and has not what the world was then.
+    BadWhole,
     /// The saved hash is said to be of a tick past the tape's end.
     BadSaved,
     /// The tape inside is not one. `why` is `sim`'s own reason.
@@ -118,6 +128,7 @@ pub fn BadTapeFile.words(b: BadTapeFile) -> str {
         .OtherVersion => "it is a tape file of another version",
         .BadLevelName => "the level's name in it is not written as a level's name is",
         .BadImages => "the list of the game's images in it is not one",
+        .BadWhole => "it begins later than its level does, and what the world was then is not in it",
         .BadSaved => "it says it was saved at a tick past its own end",
         .BadTape { why } => "the tape inside it is not one: $why",
     }
@@ -137,8 +148,13 @@ pub fn good_level(name: str) -> bool {
 
 /// Appends the file. `level` must be written as a level's name is, and the images must be
 /// able to stand in the tape.
-pub fn TapeFile.encode(level: str, start: u64, saved: Option<Saved>, images: [ImageAt], tape: sim.Tape, mut out: std.bytes.Bytes) requires good_level(level) && good_images(images, tape.len()) {
-    out.push_bytes(FILE_MAGIC)
+pub fn TapeFile.encode(level: str, start: u64, saved: Option<Saved>, images: [ImageAt], tape: sim.Tape, mut out: std.bytes.Bytes) requires good_level(level) && good_images(images, tape.len()) && tape.first() == 0 {
+    TapeFile.encode_from([], level, start, saved, images, tape, mut out)
+}
+/// The same of a tape that forgot its beginning: `whole` is what the world was after the ticks it has no more.
+pub fn TapeFile.encode_from(whole: [u8], level: str, start: u64, saved: Option<Saved>, images: [ImageAt], tape: sim.Tape, mut out: std.bytes.Bytes) requires good_level(level) && good_images(images, tape.len()) && (tape.first() == 0) == (whole.len == 0) {
+    out.push_bytes(FILE_MAGIC[..7])
+    out.push_byte(if whole.len > 0 { VERSION_THREE } else { FILE_MAGIC[7] })
     out.push_byte(level.len().to_u8())
     for i in 0..level.len() { out.push_byte(level.byte(i)) }
     out.push_u64_le(start)
@@ -155,7 +171,9 @@ pub fn TapeFile.encode(level: str, start: u64, saved: Option<Saved>, images: [Im
         out.push_u64_le(images[i].from_tick)
         for k in 0..16u64 { out.push_byte(images[i].id.byte(k)) }
     }
+    if whole.len > 0 { out.push_u64_le(tape.first()); out.push_u64_le(whole.len) }
     tape.encode(mut out)
+    out.push_bytes(whole)
 }
 
 /// The file that `encode` wrote, or a file of version 1. Anything else is refused.
@@ -172,6 +190,9 @@ pub struct ReadingFile {
     priv saved: Option<Saved>
     priv images: Vec<ImageAt>
     priv tape: sim.Reading
+    priv first: u64
+    priv whole: std.bytes.Bytes
+    priv whole_left: u64
 }
 
 /// So much of a file must be in its first piece, or all of it: the head with the most images, and the tape's own.
@@ -181,8 +202,8 @@ pub const FIRST_PIECE: u64 = 131072
 pub fn ReadingFile.begin(data: [u8], length: u64) -> (ReadingFile, u64) fails { BadTapeFile } requires data.len <= length && (data.len == length || data.len >= FIRST_PIECE) {
     if data.len < 9 { fail .TooShort }
     for i in 0..7u64 { if data[i] != FILE_MAGIC[i] { fail .NotATapeFile } }
-    let old = data[7] == VERSION_ONE
-    if !old && data[7] != FILE_MAGIC[7] { fail .OtherVersion }
+    let (old, cut) = (data[7] == VERSION_ONE, data[7] == VERSION_THREE)
+    if !old && !cut && data[7] != FILE_MAGIC[7] { fail .OtherVersion }
     let named = data[8].to_u64()
     if named == 0 || named > 32 { fail .BadLevelName }
     if data.len < 9 + named + 8 { fail .TooShort }
@@ -215,23 +236,39 @@ pub fn ReadingFile.begin(data: [u8], length: u64) -> (ReadingFile, u64) fails { 
             at += 24
         }
     }
-    let (tape, used) = try { sim.Reading.begin(data[at..data.len], length - at)? } catch { why => fail BadTapeFile.BadTape { why: why } }
-    (ReadingFile { level: level, start: start, saved: saved, images: images, tape: move tape }, at + used)
+    let (first, whole): (u64, u64) = (0, 0)
+    if cut {
+        if data.len < at + 16 { fail .TooShort }
+        first = std.bytes.load_u64_le(data, at)
+        whole = std.bytes.load_u64_le(data, at + 8)
+        at += 16
+        if first == 0 || whole == 0 || whole > length - at { fail .BadWhole }
+    }
+    let taped = length - at - whole
+    let (tape, used) = try { sim.Reading.begin(data[at..at + std.num.min(data.len - at, taped)], taped)? } catch { why => fail BadTapeFile.BadTape { why: why } }
+    (ReadingFile { level: level, start: start, saved: saved, images: images, tape: move tape, first: first, whole: std.bytes.Bytes.new(), whole_left: whole }, at + used)
 }
 
 /// Reads what the piece holds of the ticks and answers how many bytes that was; 0 of a piece that is not the last asks for a longer one.
 pub fn ReadingFile.take(mut r: ReadingFile, data: [u8]) -> u64 fails { BadTapeFile } requires data.len <= r.left() {
-    try { r.tape.take(data)? } catch { why => fail BadTapeFile.BadTape { why: why } }
+    let taped = std.num.min(data.len, r.tape.left())
+    let took: u64 = if taped == 0 { 0 } else { try { r.tape.take(data[0..taped])? } catch { why => fail BadTapeFile.BadTape { why: why } } }
+    if r.tape.left() > 0 { return took }
+    // What stands behind the tape is as it is.
+    r.whole.push_bytes(data[took..data.len])
+    r.whole_left -= data.len - took
+    data.len
 }
 
 /// How many bytes of the file are not taken yet.
-pub fn ReadingFile.left(r: ReadingFile) -> u64 { r.tape.left() }
+pub fn ReadingFile.left(r: ReadingFile) -> u64 { r.tape.left() + r.whole_left }
 
 pub fn ReadingFile.end(move r: ReadingFile) -> TapeFile fails { BadTapeFile } {
-    let ReadingFile { level, start, saved, images, tape: reading } = move r
+    let ReadingFile { level, start, saved, images, tape: reading, first, whole, .. } = move r
     let tape = try { sim.Reading.end(move reading)? } catch { why => fail BadTapeFile.BadTape { why: why } }
+    if first > 0 { tape.begins_at(first) }
     // Held once, here, with the tape's length known: every id, the order of the ticks, the end.
     if !good_images(images.view_of(), tape.len()) { fail .BadImages }
     if saved is .Some(s) { if s.tick > tape.len() { fail .BadSaved } }
-    TapeFile { level: level, start: start, saved: saved, images: images, tape: move tape }
+    TapeFile { level: level, start: start, saved: saved, images: images, tape: move tape, whole: whole.into_vec() }
 }

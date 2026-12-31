@@ -194,11 +194,149 @@ test "bones too few, too many, for a stiff mesh or for none are refused, and so 
         assert why_not(f).contains("no figure's")
         f.bends = [bent_by(own, home(), home()), bent_by(own, home(), home())]
         assert why_not(f).contains("bent twice")
-        f.bends = [Bend { solid: own, bones: [rows(home()) for _ in 0..9], centre: v3(0.0, 0.0, 0.0), radius: 1.0 }]
-        assert why_not(f).contains("over the budget of 8")
         f.bends = [bent_by(own, home(), home())]
         assert why_not(f) == ""
         f.bends.clear()
         assert why_not(f) == ""
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+/// Three figures of one mesh, each leaning otherwise, for some frames: bent for each alone, or hung on their poses with the mesh shared.
+fn three_lean(hung: bool, n: u32) -> Vec<Vec<u8>> needs { Frames } fails { GpuError } {
+    let b = Bench.new()?
+    let mesh = Frames.add_solid(jointed())?
+    let own: Vec<SolidId> = []
+    if !hung { for _ in 0..3u32 { own.push(Frames.add_bent(mesh)?) } }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..n {
+        let f = standing_there(b, mesh, home(), home())
+        f.things.truncate(1)
+        f.cut = i == 0
+        for k in 0u64..3 {
+            // The second stands still, the others lean further.
+            let (now, was) = (leaning_by(if k == 1 { 0.3 } else { i.to_f32() * 0.1 * (k + 1).to_f32() }), leaning_by(if k == 1 || i == 0 { 0.3 } else { (i - 1).to_f32() * 0.1 * (k + 1).to_f32() }))
+            let at = Place { position: v3(k.to_f32() * 1.6 - 1.6, 0.0, 0.0 - k.to_f32()), rotation: Quat.about(v3(0.0, 1.0, 0.0), k.to_f32()) }
+            if hung {
+                f.poses.push(Pose { bones: [rows(home()), rows(now)], before: if k == 1 { [] } else { [rows(home()), rows(was)] }, centre: v3(0.0, 0.5, 0.0), radius: 3.0 })
+                f.things.push(Thing { pose: k.to_u32() + 1, ..Thing.still(mesh, 1, at) })
+            } else {
+                f.bends.push(bent_by(own[k], home(), now))
+                f.things.push(Thing.still(own[k], 1, at))
+            }
+        }
+        let _ = Frames.draw(f)?
+        for x in [Which.Light, Which.Motion] { out.push(Frames.read(x)?) }
+    }
+    out
+}
+
+test "figures that share a mesh and hang on their joints are the picture, the shadow and the motion of figures that are each bent alone" {
+    provide { std.Unsafe } { try {
+        let both: Vec<Vec<Vec<u8>>> = []
+        for hung in [false, true] { provide { FramesBelow, Frames.Bgpu(Sizes { bones: 40, ..skinned_sizes() }, How { plain: true, reads: true }) } { both.push(three_lean(hung, 4)?) } }
+        for i in 0..both[0].len() {
+            let n = halves_apart(both[0][i], both[1][i], if i % 2 == 0 { 0.02 } else { 0.0002 })
+            if n > 20 { std.test.fail_msg("frame ${i / 2}: $n numbers of its ${if i % 2 == 0 { "light" } else { "motion" }} are others") }
+        }
+        // On an M4 not one is another, and 1,241 change from the second frame to the fourth.
+        assert halves_apart(both[1][2], both[1][6], 0.02) > 800
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+fn upright() -> Pose { Pose { bones: [rows(home()), rows(home())], centre: v3(0.0, 0.5, 0.0), radius: 3.0 } }
+
+test "a pose with too few bones, one that is not there, a mesh with no bones, and a thing that hangs and is told to stand are refused" {
+    provide { Frames.TestBox(skinned_sizes()) } { try {
+        let b = Bench.new()?
+        let mesh = Frames.add_solid(jointed())?
+        for (of, bones, says) in [(mesh, 1u64, "has 1 bones and mesh"), (b.ball, 2, "has none to share")] {
+            let f = standing_there(b, of, home(), home())
+            f.things[1].pose = 1
+            f.poses = [Pose { bones: Vec.filled(bones, rows(home())), centre: v3(0.0, 0.5, 0.0), radius: 3.0 }]
+            let said = why_not(f)
+            if !said.contains(says) { std.test.fail_msg("$said, and not `$says`") }
+        }
+        let f = standing_there(b, mesh, home(), home())
+        f.things[1].pose = 2
+        f.poses = [upright()]
+        assert why_not(f).contains("hangs on pose 2 and there are 1")
+        f.poses.push(upright())
+        assert why_not(f).is_empty()
+        f.brought = [Stand.of([f.things[1]])]
+        assert why_not(f).contains("hangs on a pose is among what stands")
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "two who wear the same in other colours share one mesh, and each is in their own" {
+    provide { std.Unsafe } { try { provide { FramesBelow, Frames.Bgpu(skinned_sizes(), How { own: true }) } {
+        let b = Bench.new()?
+        let coat = jointed()
+        // The lower half is of the first part and the upper of the second, half as light.
+        for p in coat.points { coat.parts.push(if p.y < 0.0 { 1 } else { 2 }); coat.colours.push(if p.y < 0.0 { rgb(1.0, 1.0, 1.0) } else { rgb(0.5, 0.5, 0.5) }) }
+        let mesh = Frames.add_solid(coat)?
+        let f = bare(b)
+        f.cut = true
+        f.lit = .Nothing; f.enlarge = .Plain; f.curve = .Straight
+        f.materials[1] = Material { base: rgb(1.0, 1.0, 1.0), rough: 1.0 }
+        f.camera = Camera { eye: v3(0.0, 0.0, 6.0), target: v3(0.0, 0.0, 0.0), near: 0.1, far: 60.0 }
+        f.camera_before = f.camera
+        f.things.clear()
+        for (x, one, two) in [(-1.5f32, rgb(1.0, 0.0, 0.0), rgb(0.0, 1.0, 0.0)), (1.5, rgb(0.0, 0.0, 1.0), rgb(1.0, 1.0, 0.0))] {
+            f.poses.push(Pose { bones: [rows(home()), rows(home())], centre: v3(0.0, 0.0, 0.0), radius: 3.0, dyes: [one, two] })
+            f.things.push(Thing { pose: f.poses.len().to_u32(), ..Thing.still(mesh, 1, Place { position: v3(x, 0.0, 0.0) }) })
+        }
+        let drew = Frames.draw(f)?
+        assert drew.packs.seen == 2
+        let (all, w) = (Frames.read(.Shown)?, small().output)
+        let lens = f.camera.lens(w)
+        for (x, y, r, g, u) in [(-1.5f32, -0.5f32, true, false, false), (-1.5, 0.5, false, true, false), (1.5, -0.5, false, false, true), (1.5, 0.5, true, true, false)] {
+            let (px, py) = (((x / (6.0 - 0.3) * lens.scale_x + 1.0) * 0.5 * w.width.to_f32()).to_u64(), ((1.0 - y / (6.0 - 0.3) * lens.scale_y) * 0.5 * w.height.to_f32()).to_u64())
+            let i = (py * w.width.to_u64() + px) * 4
+            let is = [all[i] > 100, all[i + 1] > 100, all[i + 2] > 100]
+            if is != [r, g, u] { std.test.fail_msg("at $x, $y stands ${all[i]} ${all[i + 1]} ${all[i + 2]}, and not somebody in the colour of theirs") }
+            // Half as light is 188 of 255.
+            if y > 0.0 { let most = std.num.max(all[i], all[i + 1]); assert most > 175 && most < 200 }
+        }
+        f.poses[1].dyes = [rgb(1.0, 1.0, 1.0)]
+        assert why_not(f).contains("has 1 dyes and mesh ${mesh.index} has 2 parts")
+    } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a frame of more joints than there was room for gets it, in one view and in two, and is the picture of one that had it" {
+    provide { std.Unsafe } { try {
+        let seen: Vec<Vec<u8>> = []
+        for room in [2u32, 4000] { provide { FramesBelow, Frames.Bgpu(Sizes { bones: room, ..skinned_sizes() }, How { own: true }) } {
+            let b = Bench.new()?
+            let mesh = Frames.add_solid(jointed())?
+            let f = standing_there(b, mesh, home(), home())
+            f.cut = true
+            // A view that is made anew begins its looks within a dot anew: without them each picture is of its frame alone.
+            f.enlarge = .Plain
+            f.things.truncate(1)
+            for (many, views) in [(1u64, 0u64), (40, 0), (90, 2), (300, 2), (300, 0)] {
+                while f.poses.len() < many {
+                    let k = f.poses.len()
+                    f.poses.push(Pose { bones: [rows(home()), rows(leaning_by(k.to_f32() * 0.02))], centre: v3(0.0, 0.5, 0.0), radius: 3.0 })
+                    f.things.push(Thing { pose: k.to_u32() + 1, ..Thing.still(mesh, 1, Place { position: v3((k % 20).to_f32() * 0.3 - 3.0, (k / 20).to_f32() * 0.2 - 1.0, 0.0 - (k % 7).to_f32()), scale: v3(0.3, 0.3, 0.3) }) })
+                }
+                f.views.clear()
+                for i in 0..views { f.views.push(View { key: i + 1, camera: f.camera, camera_before: f.camera, at: [i.to_f32() * 0.5, 0.0, 0.5, 1.0], parts: f.parts, bloom: f.bloom, grade: f.grade }) }
+                let _ = Frames.draw(f)?
+                seen.push(Frames.read(.Shown)?)
+            }
+        } }
+        for i in 0u64..5 {
+            let n = bytes_apart(seen[i], seen[i + 5])
+            if n == 0 { continue }
+            let w = small().output.width.to_u64()
+            let shown: Vec<str> = []
+            for j in 0..seen[i].len() {
+                if seen[i][j] == seen[i + 5][j] { continue }
+                shown.push("(${j / 4 % w},${j / 4 / w})[${j % 4}] ${seen[i][j]} vs ${seen[i + 5][j]}")
+                if shown.len() == 12 { break }
+            }
+            std.test.fail_msg("frame $i has $n bytes that are others where the room had to grow: ${std.text.join(shown, ", ")}")
+        }
+        assert seen[0] != seen[1] && seen[1] != seen[4]
     } catch { GpuError { why } => std.test.fail_msg(why) } }
 }

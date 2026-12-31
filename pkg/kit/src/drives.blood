@@ -170,6 +170,9 @@ pub fn road_of(l: Level, piece: u64) -> Road { let p: view Piece = l.pieces[piec
     /// How far up it goes before it hits its stop, and down before it hangs.
     up: f32 = 0.09
     down: f32 = 0.11
+    /// The most that spring, damper, stop and bar together put on it, in times what rests on it: while it gives way, and while it comes back. What comes back with less throws nothing up.
+    most: f32 = 6.0
+    throws: f32 = 6.0
     /// How hard it is to turn, in kg m², with what is fast to it.
     heavy: f32 = 1.0
     tread: Tread = Tread {}
@@ -199,19 +202,39 @@ pub fn wheels_at_rest(many: u64) -> Vec<Rolling> { [Rolling {} for _ in 0..many]
 /// What is under a wheel in this tick.
 @derive(Copy) pub struct Under { stands: bool = false, at: V3 = V3 {}, normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }, road: Road = Road {}, body: u64 = 0, piece: Option<u64> = .None }
 
+/// What a wheel can stand on: ground no steeper than so many degrees, by the WORLD's up, whichever way the body lies; and no piece of the level that is marked here, by its place in the level: rocks, trunks, walls. 90: the
+/// world is not asked.
+@derive(Eq, Show) pub struct Firm { steepest: f32 = 90.0, never: Vec<bool> = [] }
 /// What is under a wheel of a body now. It is felt for with a ball as large as the wheel, so a kerb is rolled over and is no step. The road is the piece's (`road_of`); say another
 /// after it, by the piece's name or whatever the game goes by: `if .. { u.road = kit.GRASS }`.
-pub fn under(l: Level, r: Rig, w: Wheel, body: u64) -> Under needs { api.World } {
-    let up = r.up()
+pub fn under(l: Level, r: Rig, w: Wheel, body: u64) -> Under needs { api.World } { under_on(l, r, w, body, Firm {}) }
+/// The same, for a body that may tip and is not to climb: what is no ground is passed over, and what lies below it still counts.
+pub fn under_on(l: Level, r: Rig, w: Wheel, body: u64, f: view Firm) -> Under needs { api.World } {
+    let (up, least) = (r.up(), if f.steepest >= 90.0 { -2.0 } else { cosine(f.steepest) })
     let (from, far) = (r.place(w.at).add(up.scale(w.up)), w.up + w.down)
     let who = api.Asking { but: body }
     let h = api.World.ball(from.raw(), w.radius, up.scale(0.0 - far).raw(), who)
     // Beside a wall the ball begins in it, and something steep is no ground: then only what is right below counts.
-    let steep = !h.known || h.part <= 0.0 || from_raw(h.normal).dot(up) < 0.5
-    if h.known && steep { h = api.World.ray(from.raw(), up.scale(0.0 - far - w.radius).raw(), who) }
-    if !h.known || from_raw(h.normal).dot(up) < 0.3 { return Under {} }
+    if !h.known || h.part <= 0.0 || !bears_it(h, up, 0.5, least, f) {
+        if !h.known { return Under {} }
+        let (left, at_) = (far + w.radius, from)
+        for _ in 0u32..4 {
+            h = api.World.ray(at_.raw(), up.scale(0.0 - left).raw(), who)
+            if !h.known || bears_it(h, up, 0.3, least, f) { break }
+            let gone = left * h.part + 0.02
+            h.known = false
+            if gone >= left || f.steepest >= 90.0 && f.never.is_empty() { break }
+            left -= gone
+            at_ = at_.sub(up.scale(gone))
+        }
+    }
+    if !h.known { return Under {} }
     let piece: Option<u64> = if h.piece.to_u64() < l.pieces.len() { .Some(h.piece.to_u64()) } else { .None }
     Under { stands: true, at: from_raw(h.point), normal: from_raw(h.normal), road: if piece is .Some(i) { road_of(l, i) } else { Road {} }, body: h.body, piece }
+}
+fn bears_it(h: api.Hit, up: V3, own: f32, least: f32, f: view Firm) -> bool {
+    let n = from_raw(h.normal)
+    n.dot(up) >= own && n.y >= least && !(h.piece.to_u64() < f.never.len() && f.never[h.piece.to_u64()])
 }
 /// The same on an endless plain at such a height: to try numbers with no level.
 pub fn plain(r: Rig, w: Wheel, height: f32, road: Road) -> Under {
@@ -251,7 +274,7 @@ pub fn Rolling.bears(mut w: Rolling, d: Wheel, r: Rig, u: Under, more: f32) {
     // Its stop is hard rubber: it takes a blow and gives little of it back, or a kerb would throw it. And the spring comes back slower than it gives way.
     let stop = std.f32.max(w.lift - d.up, 0.0) * spring * if sinks > 0.0 { 6.0 } else { 1.5 }
     let damper = 2.0 * d.damps * d.carries * swing * if sinks > 0.0 { 0.8 } else { 1.2 }
-    w.load = within(d.carries * FALLS + spring * w.lift + stop + damper * sinks + more, 0.0, d.carries * FALLS * 6.0)
+    w.load = within(d.carries * FALLS + spring * w.lift + stop + damper * sinks + more, 0.0, d.carries * FALLS * if sinks > 0.0 { d.most } else { d.throws })
 }
 /// How it holds, ahead and aside: the tread is bent by how the wheel goes over the ground, and straightens as it rolls. At rest it is a spring, so what is parked stays.
 pub fn Rolling.holds_on(mut w: Rolling, d: Wheel, mut r: Rig, u: Under, steer: f32) {
@@ -355,12 +378,23 @@ pub fn Steering.turned(s: Steering, now: f32, hand: f32, r: Rig, base: f32, trea
     /// Seconds a change takes. And whether it changes by itself.
     changes: f32 = 0.25
     by_itself: bool = true
+    /// THE CLUTCH, seconds of a change: how long it takes to open, in the old gear, and to shut, in the new one; the gear goes in when the shutting begins. With 0 and 0 it is open for the whole change and shut at a blow.
+    opens: f32 = 0.0
+    shuts: f32 = 0.0
+    /// WHEN IT CHANGES BY ITSELF, as shares of `most`: the turns at which it goes up with the foot hardly down, and how much later with all of it; and the turns that the lower gear must not reach for it to go down, the same way.
+    /// A lazy motor that pulls from below goes up early; `down` stays well below `up`, or it hunts.
+    up: f32 = 0.52
+    up_later: f32 = 0.44
+    down: f32 = 0.40
+    down_later: f32 = 0.44
+    /// Seconds until a foot that was all the way down is forgotten: so long a lifted foot keeps the gear, and gas that comes and goes does not send it up and down. It goes down by the foot as it is now. 0: it forgets at once.
+    forgets: f32 = 0.0
     /// How hard it is to turn, in kg m²; and how it slows when nobody presses, in newton metres at its most.
     heavy: f32 = 0.15
     drags: f32 = 40.0
 }
 /// A motor as it is now: a part of the state.
-@derive(Copy, Eq, Show, std.Json) pub struct Motored {
+@derive(Copy, Eq, Show) pub struct Motored {
     /// Turns a minute, for its sound.
     turns: f32 = 0.0
     /// 1 and up; -1 goes back, 0 is none.
@@ -368,10 +402,40 @@ pub fn Steering.turned(s: Steering, now: f32, hand: f32, r: Rig, base: f32, trea
     /// What comes through its clutch, in newton metres.
     gives: f32 = 0.0
     changing: f32 = 0.0
+    /// The gear it was in before the last change, and how far the clutch is shut, 0 to 1.
+    from: i32 = 1
+    shut: f32 = 1.0
     keeps: f32 = 0.0
     waits: f32 = 0.0
     full: bool = false
+    /// The foot on the gas as it remembers it (`Motor.forgets`).
+    foot: f32 = 0.0
+    /// Set by the motor when it uses a timed clutch or a remembered pedal.
+    shifting: bool = false
 }
+// Tape keys in their original order, including the three optional ones where a timed change used to write them.
+@derive(std.Json) struct MotorText {
+    turns: f32 = 0.0, gear: i32 = 1, gives: f32 = 0.0, changing: f32 = 0.0
+    @std.Json(omit_empty) from: Option<i32> = .None
+    @std.Json(omit_empty) shut: Option<f32> = .None
+    keeps: f32 = 0.0, waits: f32 = 0.0, full: bool = false
+    @std.Json(omit_empty) foot: Option<f32> = .None
+}
+fn motor_from(t: MotorText) -> Motored {
+    Motored { turns: t.turns, gear: t.gear, gives: t.gives, changing: t.changing, keeps: t.keeps, waits: t.waits, full: t.full,
+        from: t.from ?? 1, shut: t.shut ?? 1.0, foot: t.foot ?? 0.0, shifting: t.from is .Some(_) || t.shut is .Some(_) || t.foot is .Some(_) }
+}
+impl std.Json for Motored {
+    fn to_json(s: Motored, mut out: [u8], mut at: u64) {
+        let t = MotorText { turns: s.turns, gear: s.gear, gives: s.gives, changing: s.changing, keeps: s.keeps, waits: s.waits, full: s.full }
+        if s.shifting || s.from != 1 || s.shut != 1.0 || s.foot != 0.0 { t.from = .Some(s.from); t.shut = .Some(s.shut); t.foot = .Some(s.foot) }
+        std.Json.to_json(t, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Motored fails { std.json.Bad } { motor_from(std.Json.from_json<MotorText>(bytes, mut at)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Motored fails { std.json.Bad } { motor_from(std.Json.from_json_at<MotorText>(bytes, mut at, depth)?) }
+    fn absent() -> Motored fails { std.json.Bad } { motor_from(std.Json.absent<MotorText>()?) }
+}
+fn Motor.remembers(m: Motor) -> bool { m.opens > 0.0 || m.shuts > 0.0 || m.forgets > 0.0 }
 const A_MINUTE: f32 = 0.10471976
 
 pub fn Motor.pulls_at(m: Motor, turns: f32) -> f32 {
@@ -383,12 +447,18 @@ pub fn Motor.pulls_at(m: Motor, turns: f32) -> f32 {
 }
 /// Turns of the motor for one of the wheels, below 0 for the gear that goes back.
 pub fn Motor.gear(m: Motor, gear: i32) -> f32 { if gear == 0 || m.gears.is_empty() { 0.0 } else if gear < 0 { 0.0 - m.back } else { m.gears[std.num.min((gear - 1).to_u64(), m.gears.len() - 1)] } }
-pub fn Motored.change(mut s: Motored, m: Motor, gear: i32) { if gear != s.gear { s.gear = gear; s.changing = m.changes; s.keeps = m.changes + 0.35 } }
+pub fn Motored.change(mut s: Motored, m: Motor, gear: i32) {
+    if gear == s.gear { return }
+    if m.remembers() { s.shifting = true; s.from = s.gear }
+    s.gear = gear; s.changing = m.changes; s.keeps = m.changes + 0.35
+}
 
 /// The two pedals of a tick, 0 to 1, as the motor and the brakes have them after it: gears are changed, and at a stand the brake becomes going back. `pace` is how fast it goes, `radius` that of a driven wheel.
 pub fn Motored.pedals(mut s: Motored, m: Motor, pace: f32, gas: f32, brake: f32, radius: f32) -> (f32, f32) {
     let dt: f32 = 0.016666668
     s.changing = std.f32.max(s.changing - dt, 0.0)
+    let foot = if m.forgets > 0.0 { std.f32.max(gas, s.foot - dt / m.forgets) } else { gas }
+    if m.remembers() { s.shifting = true; s.foot = foot }
     if !m.by_itself { return (gas, brake) }
     let goes_back = s.gear >= 0 && m.back > 0.0 && brake > 0.1 && gas < 0.1 && pace < 0.6
     let goes_ahead = s.gear < 0 && gas > 0.1 && pace > -0.8
@@ -400,20 +470,23 @@ pub fn Motored.pedals(mut s: Motored, m: Motor, pace: f32, gas: f32, brake: f32,
     if s.keeps <= 0.0 && s.changing <= 0.0 {
         let shaft = std.f32.max(pace, 0.0) / radius / A_MINUTE
         let top = m.gears.len().to_i32()
-        if s.gear < top && shaft * m.gear(s.gear) > m.most * (0.52 + 0.44 * gas) { s.change(m, s.gear + 1) }
-        else if s.gear > 1 && shaft * m.gear(s.gear - 1) < m.most * (0.40 + 0.44 * gas) { s.change(m, s.gear - 1) }
+        if s.gear < top && shaft * m.gear(s.gear) > m.most * (m.up + m.up_later * foot) { s.change(m, s.gear + 1) }
+        else if s.gear > 1 && shaft * m.gear(s.gear - 1) < m.most * (m.down + m.down_later * gas) { s.change(m, s.gear - 1) }
     }
     (gas, brake)
 }
 /// THE MOTOR IN A SMALL STEP: it turns those of the wheels that have a share of it. `shares`: one for each wheel, 1 in all; `gas`: 0 to 1; `clutch`: 1 is trodden down.
 pub fn Motored.drives(mut s: Motored, m: Motor, gas: f32, clutch: f32, mut wheels: Vec<Rolling>, what: Vec<Wheel>, shares: Vec<f32>, dt: f32) {
     if s.turns > m.most { s.full = true } else if s.turns < m.most * 0.985 { s.full = false }
-    let press = if s.full || s.changing > 0.0 { 0.0 } else { within(gas, 0.0, 1.0) }
+    let press = if s.full || s.changing > 0.0 && s.changing >= m.shuts { 0.0 } else { within(gas, 0.0, 1.0) }
     let own = m.pulls_at(s.turns) * press - (1.0 - press) * m.drags * (0.25 + 0.75 * s.turns / m.most)
     let idle = if s.turns < m.idles { (m.idles - s.turns) * A_MINUTE * m.heavy * 25.0 + m.drags * 0.4 } else { 0.0 }
     let turns = s.turns * A_MINUTE + (own + idle) * dt / m.heavy
     s.gives = 0.0
-    let ratio = if s.changing > 0.0 { 0.0 } else { m.gear(s.gear) }
+    // In a change: the old gear until the clutch is open, none, and the new one as it shuts.
+    let gone = m.changes - s.changing
+    let (ratio, shut): (f32, f32) = if s.changing <= 0.0 { (m.gear(s.gear), 1.0f32) } else if gone < m.opens && s.from != 0 { (m.gear(s.from), 1.0 - gone / m.opens) } else if s.changing < m.shuts { (m.gear(s.gear), 1.0 - s.changing / m.shuts) } else { (0.0, 0.0f32) }
+    if m.remembers() { s.shifting = true; s.shut = shut }
     let (shaft, ease) = (0.0f32, 0.0f32)
     for i in 0..wheels.len() { shaft += shares[i] * wheels[i].turns; ease += shares[i] * shares[i] / what[i].heavy }
     if ratio == 0.0 {
@@ -423,7 +496,7 @@ pub fn Motored.drives(mut s: Motored, m: Motor, gas: f32, clutch: f32, mut wheel
         let most: f32 = 0.0
         for p in m.pulls { most = std.f32.max(most, p.1) }
         let bite = within((s.turns - m.idles * 1.04) / std.f32.max(m.bites - m.idles, 1.0), 0.0, 1.0)
-        let cap = most * 1.7 * bite * (1.0 - clutch) * dt
+        let cap = most * 1.7 * std.f32.max(bite, if shut < 1.0 { 0.35 } else { 0.0 }) * shut * (1.0 - clutch) * dt
         let j = within((turns - shaft * ratio) / (1.0 / m.heavy + ratio * ratio * ease), 0.0 - cap, cap)
         turns -= j / m.heavy
         for i in 0..wheels.len() { wheels[i].turns += j * ratio * shares[i] / what[i].heavy }

@@ -1,0 +1,143 @@
+namespace dhak
+
+fn example() -> EngineSpec {
+    EngineSpec {
+        name: "test single", litres: 0.35, redline: 4800.0, idle: 600.0,
+        cyl: [CylSpec { headerLen: 0.5 }],
+        exhaust: [PipeSpec { len: 0.6, dia: 0.04, lossHz: 8000.0, gain: 0.95 }]
+    }
+}
+
+test "specification round trip retains defaults, arrays and enums" {
+    let s = example()
+    s.kind = .TwoStroke
+    s.blown = .Turbo
+    let text = std.json.encode(s)
+    let got = readSpec(text) ?? EngineSpec {}
+    assert got.problem() is .None
+    assert std.json.encode(got) == text
+}
+
+test "refuse impossible rod geometry, pipe dimensions and disconnected manifolds" {
+    let s = example()
+    assert s.problem() is .None
+    s.rodRatio = 0.5
+    assert s.problem() is .Some(_)
+    s.rodRatio = 1.7
+    s.exhaust[0].dia = 0.0
+    assert s.problem() is .Some(_)
+    s.exhaust[0].dia = 0.04
+    s.cyl[0].header = 1
+    assert s.problem() is .Some(_)
+    s.cyl[0].header = 0
+    s.cyl.push(CylSpec { fireDeg: 360.0, bank: 1, header: 0, headerLen: 0.5 })
+    assert s.problem() is .Some(_)
+}
+
+test "fractional delays interpolate through the ring boundary and start empty" {
+    let d = Delay {}
+    d.init(4.0)
+    assert d.read(1.25) == 0.0
+    for i in 0..17 { d.write(i.to_f64()) }
+    assert d.read(1.5) == 15.5
+}
+
+test "a seed and controls repeat across different callback sizes" {
+    let s = example()
+    let a = engine(s, false, 17)
+    let b = engine(s, false, 17)
+    let c = engine(s, false, 18)
+    let x = Studio {}
+    let y = Studio {}
+    let z = Studio {}
+    x.prepare()
+    y.prepare()
+    z.prepare()
+    a.warmStart()
+    b.warmStart()
+    c.warmStart()
+    a.hold(3200.0, 0.6, false, true, 0.0)
+    b.hold(3200.0, 0.6, false, true, 0.0)
+    c.hold(3200.0, 0.6, false, true, 0.0)
+    let whole: Vec<f32> = Vec.filled(4096, 0.0f32)
+    let half: Vec<f32> = Vec.filled(2048, 0.0f32)
+    let other: Vec<f32> = Vec.filled(4096, 0.0f32)
+    x.render(mut a, mut whole, 2048, 1.0, 1.0)
+    z.render(mut c, mut other, 2048, 1.0, 1.0)
+    let changed = false
+    for j in 0..2 {
+        y.render(mut b, mut half, 1024, 1.0, 1.0)
+        for k in 0..2048 {
+            let i = j * 2048 + k
+            assert whole[i] == half[k]
+            if whole[i] != other[i] { changed = true }
+        }
+    }
+    assert changed
+}
+
+@budget(max_heap_allocs: 0)
+fn deliver(mut x: Studio, mut e: Engine, mut samples: Vec<f32>) {
+    e.hold(2800.0, 0.74, false, true, 1.0 / 60.0)
+    x.render(mut e, mut samples, 800, 1.0, 1.0)
+}
+
+test "the audio callback takes no heap memory" {
+    let s = example()
+    let e = engine(s, false, 9)
+    e.warmStart()
+    let x = Studio {}
+    x.prepare()
+    let samples: Vec<f32> = Vec.filled(1600, 0.0f32)
+    deliver(mut x, mut e, mut samples)
+    assert (e.rpm() - 2800.0).abs() < 1.0
+}
+
+@budget(max_heap_allocs: 0)
+fn soundTick(mut voice: Motor, distance: f64, mut block: Vec<Parts>) -> Events {
+    voice.render(Controls { rpm: 600.0, gas: 0.6, load: 0.8, gear: 2, speed: 18.0, distance }, mut block[..])
+}
+
+test "a four stroke single at 600 rpm keeps five beats per second across distance" {
+    let s = example()
+    let voice = motor(s, 7)
+    let block: Vec<Parts> = Vec.filled(800, Parts {})
+    for metres in [0.0f64, 25.0, 100.0, 0.0] {
+        let beats = 0u64
+        let peak = 0.0f32
+        for i in 0..75 {
+            let events = soundTick(mut voice, metres, mut block)
+            if i >= 15 { beats += events.count }
+            for part in block {
+                assert std.f32.is_finite(part.mono())
+                peak = std.num.max(peak, part.mono().abs())
+            }
+        }
+        assert peak > 0.001
+        assert beats == 5
+    }
+}
+
+test "each pressure outlet rejects a constant offset before any microphone moves" {
+    let s = example()
+    let voice = motor(s, 13)
+    let chunk = Vec.filled(800, Parts {})
+    let sum = [0.0f64; 6]
+    let peak = [0.0f32; 6]
+    for i in 0..72 {
+        let _ = soundTick(mut voice, 0.0, mut chunk)
+        if i < 12 { continue }
+        for p in chunk {
+            let feeds = [p.left, p.right, p.intake, p.block, p.gearbox, p.turbo]
+            for j in 0..6 {
+                sum[j] += feeds[j].to_f64()
+                peak[j] = std.num.max(peak[j], feeds[j].abs())
+            }
+        }
+    }
+    for j in 0..6 {
+        let offset = (sum[j] / 48000.0).abs()
+        if offset > 0.002 + 0.01 * peak[j].to_f64() { std.test.fail_msg("outlet $j mean $offset, peak ${peak[j]}") }
+    }
+    assert peak[0] > 0.01 && peak[2] > 0.001 && peak[3] > 0.001
+}

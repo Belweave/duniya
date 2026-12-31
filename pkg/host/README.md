@@ -57,8 +57,10 @@ provide { std.Unsafe } { provide { host.System } {
 | `Stopped` | `.Closed`, `.QuitKey`, `.Asked`; `word()` gives `closed`, `quit-key`, `asked`. | `ran.stopped.word()` |
 | `Loop` | The loop's own state with no window in it: `Loop.new(size, quit_key)`, `take(event)`, `stopped()`, `turn(each)`, `ran(why)`. Tests drive it with made-up events and `gfx.Gpu.TestBox`. | `l.take(.CloseAsked)` |
 
-**Pacing.** The loop reads no clock. `gfx.show` waits for the display's next refresh, so there is one frame a
-refresh while the window is seen. The 60 Hz tick is not this package's: `each` decides how many ticks a frame takes.
+**Pacing** (`src/pacer.blood`). `each` says in `frame.rate` how many pictures a second it wants (`core.Rate`), in any frame anew. `.Display`, which is there with nothing said: `gfx` waits for the display's next refresh, so there is one frame a
+refresh. `.AtMost(n)`: the loop waits before it reads the hands, never after, so that a picture shows the newest; up to 60 the display is waited for as well. `.Free`: nobody waits. `gfx.Frames.shown_by()` says how the system really
+shows them: on a Mac without display sync, elsewhere `Mailbox` or `Immediate`, and by the display where there is no other way. With `frame.calm` (a menu that stands still) or behind another window a game that is faster than its display makes
+30 a second, and one that nobody can see 15 turns. A page and a phone follow their screen, a phone's up to 120 a second. The 60 Hz tick is not this package's: `each` decides how many ticks a frame takes.
 
 **Quitting, and the menu** (macOS). `Window.open` gives the program a menu under its name: Hide (Command-H), full screen
 (Control-Command-F) and Quit (Command-Q). Quit there, the Dock's Quit and a log-out all end the loop as closing the window does:
@@ -74,6 +76,9 @@ Sound is `Speakers.Page` there, below.
 work. There is one window, as large as the screen; `Window.next` waits for the display once a frame, and for as long as the game is put away. `Frame.edges` says how many dots of each side the phone covers or keeps
 for itself: nothing on a Mac and on a page. The code is `src/phone.blood`; [`pkg/phone`](../phone/README.md) makes the app.
 
+**Put away.** `Frame.put_away` is true in one frame when a phone goes back to its other apps or a page goes out of sight, and nobody knows whether another frame comes. A phone lets nobody draw then:
+answer `.Nothing`, which shows nothing and goes on. A window that is closed ends the loop instead. In a hands file `1 away` does it.
+
 **Fingers** (`src/glass.blood`). `Input.fingers` has each with a number of its own, where it began, where it is in dots, its age, how hard it presses, and whether it was lifted or lost. They come from an iPhone's view, from a page and
 from a hands file. `Frame.mm` is a millimetre in dots where the device says it, `Frame.by_fingers` that there is nothing else to play with, and `Frame.motion` how it is held, turned and pushed, in the axes of the picture, only while `Frame.wants_motion`.
 
@@ -88,20 +93,38 @@ if frame.pad.is_down(.South) { frame.rumble = .Some(host.Rumble { strong: 0.6, s
 
 | Name | What it is | Example |
 |---|---|---|
-| `PadState` | A pad at one look, as plain data: `there`, `left` and `right` (`Stick`, up is positive), `left_trigger`, `right_trigger` (0 to 1), `buttons`. The default is no pad, all at rest: one pulled out leaves nothing held. | `frame.pad.left.y` |
-| `PadButton`, `bit()`, `word()`, `PAD_BUTTONS` | Fourteen buttons by where they lie: `.South .East .West .North .LeftShoulder .RightShoulder .LeftStick .RightStick .Up .Down .Left .Right .Menu .Options`. | `frame.pad.is_down(.South)` |
+| `PadState` | A pad at one look, as plain data: `there`, `left` and `right` (`Stick`, up is positive), `left_trigger`, `right_trigger` (0 to 1), `buttons`, the `finger` on its touchpad and how far it `swept`, whose signs are on it (`make`). The default is no pad, all at rest: one pulled out leaves nothing held. | `frame.pad.left.y` |
+| `PadButton`, `bit()`, `word()`, `PAD_BUTTONS` | Fifteen buttons by where they lie: `.Touch`, the click of a touchpad, and `.South .East .West .North .LeftShoulder .RightShoulder .LeftStick .RightStick .Up .Down .Left .Right .Menu .Options`. | `frame.pad.is_down(.South)` |
 | `Stick.shaped(feel)` | After a round dead zone and a curve. Grows from nothing at the zone's edge, never longer than 1. | above |
 | `Feel` | The caller's numbers: `dead`, `full`, `bend` (0 even, 1 the third power). | `host.Feel { bend: 0.5 }` |
 | `rounded(x)`, `rounded_trigger(x)` | -127 to 127, and 0 to 255. | `host.rounded(1.0) == 127` |
 | `Frame.pad`, `Frame.pad_change` | The pad, and `.Plugged`, `.Unplugged` or `.Same` since the frame before. | `if frame.pad_change is .Unplugged { .. }` |
 | `Frame.rumble` | Set it to shake the pad once: `Rumble { strong, weak, seconds }`. | above |
+| `Frame.felt`, `Feels`, `felt.Out` | Set it in every picture: how each hand feels until the next one, mixed by `felt.Mix`: a hum for each grip, knocks, triggers that push back, the lamp. **What is not said again stops**, and so it does when the window is not the one that is used, when a pad is pulled out and when the loop ends. | `frame.felt.push(host.Feels { to: .Pad, out: mix.tick(said, dt) })` |
+| `Gamepads.feel(mut feeling, said)` | The same without the loop. | `demo --pads 6` |
 | `PadScript` | Stand-in hands from text, for tests and runs with no hardware: pads (`pad2.south` for the second), keys (`key=W`), the pointer (`mouse=0.5,0.25 click`), letters (`type=Mia`), a pad pulled out (`gone`). `parse(text)`, `len()`, `at(look)`, `hold(looks, state)`; `play(look, mut frame)` puts all of a look into a frame. The words are at the top of `script.blood`. | `PadScript.parse("60 left=0,1 south")?.at(3)` |
-| `Gamepads.open()`, `read()`, `shake(r)`, `why()` | The system's pads. `run` does this for you. Off macOS `why()` says "no gamepad here: ..." and `read()` is no pad. | `pads.read()` |
+| `Gamepads.open()`, `read()`, `shake(r)`, `why()` | The system's pads. `run` does this for you. macOS, Linux and a page have them; elsewhere `why()` says "no gamepad here: ..." and `read()` is no pad. | `pads.read()` |
 | `Frame.pads`, `PadOne` | Every pad that is there, each with an `id` of its own while it is plugged in and the `kind` of its make, by which one that comes back is known. | `for p in frame.pads { .. p.state .. }` |
 | `Gamepads.all(mut out)`, `shake_one(id, r)` | The same without the loop, and a rumble for one of them. | `pads.all(mut frame.pads)` |
 | `Loop.take_pad(state)` | What `run` calls once a frame; a test calls it with a script. | `l.take_pad(script.at(n))` |
 
+What each system can do for a hand, and what not:
+
+| | Hums | Knocks | Triggers push back | Lamp, player's lamps | Touchpad, turning |
+|---|---|---|---|---|---|
+| macOS | one for each grip, where the pad has both; dull to sharp | each at its moment | DualSense | where the pad has them | DualSense, DualShock 4 |
+| Linux (`linux_pads.blood`) | a heavy and a light motor; a side only leans to one of them | as a swell of 1/20 s | no | no | no |
+| A page | the same two motors; a motor in each trigger only as a stand-in for a push | the same | no | no | where the browser tells of it |
+
+On macOS a grip waits for its own successful start callback. A knock while waiting is dropped. A stop, reset or failed call retires its players, with a fresh start on later demand. Disconnect drops both grips. The loop keeps going even if the system never answers or raises while making a player.
+
+**A picture that does not come** (a place that loads, a game that hangs): `fork { host.watches(window.watched(), done) }` beside the loop lets a pad on a Mac fall silent after half a second, and the next picture has the hum again. Elsewhere what a pad is told ends by itself after a fifth of a second.
+
+Tried without a hand: the Mac's messages against a made-up Objective-C (`feels_tests.blood`), Linux against a pad made of the kernel's own parts (`blood build host.demo.main -o out/demo; sudo out/demo --made-pad`), which reads what the motors are told. **No real pad has been felt yet.**
+
 `Frame.pad` is the pad that was used last; `Frame.pads` has them all. It is looked at once a frame: a press shorter than a frame is not seen.
+
+**Input to presentation.** After `run` or `run_frames`, `ran.delay.words()` gives the count, mean and worst delay from the oldest dated key or pointer event to the next successful return from presentation. Minimized windows keep the oldest event pending. A missing or capped age gives no sample. This measures queueing and work up to submission. It cannot tell whether the game has acted, what a pad took to report, or when the screen lit up.
 
 **Holding the pointer** (macOS). Set `frame.hold_pointer = true` and from the next frame the pointer is hidden and kept in
 the window, and `frame.turned` is how far the mouse went since the frame before, without end. `frame.pointer_held` says

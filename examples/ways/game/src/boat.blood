@@ -1,0 +1,79 @@
+/// A BOAT ON A RIVER, as a sum of the game's own: no body of the engine's, no wheel, no road. The river is a `kit.Route` and nothing else: how high the water lies, how wide it is and how fast it falls are all that is asked of it.
+/// What makes it a boat: it is pushed against the WATER and not against the ground, so a current carries it; it goes sideways nearly as gladly as ahead, so it turns first and follows after; and it lies on what is under it, and never still.
+namespace game
+
+/// How it is. `way`: degrees, 0 along +z, 90 along +x. `goes`: metres a second over the ground.
+@derive(Copy, std.Json) pub struct Boat { at: kit.V3 = kit.V3 {}, goes: kit.V3 = kit.V3 {}, way: f32 = 0.0, spin: f32 = 0.0, helm: f32 = 0.0, rises: f32 = 0.0, nose: f32 = 0.0, leans: f32 = 0.0, hit: f32 = 0.0 }
+/// What a boat is like. Another one is other numbers: a raft has no push and no keel, a steamer turns once in a while.
+pub struct BoatKind { push: f32, drags: f32, keel: f32, turns: f32, turns_fast: f32, quick: f32, wide: f32 }
+/// 17 m/s through still water; let go it runs on for some fifty metres; the keel stops half of a slide in a third of a second.
+pub const LAUNCH: BoatKind = BoatKind { push: 6.5, drags: 0.019, keel: 2.1, turns: 24.0, turns_fast: 1.35, quick: 4.0, wide: 0.9 }
+
+/// THE WATER at a place: how high, which way and how fast it runs, how many metres it falls for each it goes, and how far beyond the bank the place is (below 0: how much water is left), with the way back.
+pub struct Water { y: f32, runs: kit.V3, falls: f32, over: f32, back: kit.V3, gone: f32 }
+fn water_of(l: view kit.Line, p: kit.V3) -> Water {
+    let i = std.num.min(l.nearest(p), l.places.len() - 2)
+    let (a, way) = (l.places[i], l.way(i))
+    let from = p.sub(a)
+    let (on, left) = (from.x * way.x + from.z * way.z, from.x * way.z - from.z * way.x)
+    // Between two places of it, or before its first and behind its last.
+    let k = if on < 0.0 && i > 0 { i - 1 } else { i }
+    let (b, c) = (l.places[k], l.places[k + 1])
+    let long = kit.at(c.x - b.x, 0.0, c.z - b.z).length()
+    let falls = std.f32.max((b.y - c.y) / long, 0.0)
+    let half = l.half[i]
+    let aside = std.f32.min(left.abs() / half, 1.0)
+    // All the water has to come by: where it is narrow it is quick, and where it falls. In the middle it runs, at the banks it all but stands.
+    let runs = (std.f32.clamp(20.0 / half, 0.8, 4.6) + 11.0 * falls.sqrt()) * (1.0 - 0.75 * aside * aside)
+    Water { y: a.y - falls * on, runs: way.scale(runs), falls, over: left.abs() - half, back: v(way.z, 0.0, 0.0 - way.x).scale(if left > 0.0 { -1.0 } else { 1.0 }), gone: i.to_f32() / (l.places.len() - 1).to_f32() }
+}
+/// Of the river and its arms, the one in which the boat is, or whose bank is nearest.
+pub fn water(r: view kit.Route, p: kit.V3) -> Water {
+    let best = water_of(r.line, p)
+    if best.over > -1.5 { for k in 0..r.byways.len() { let w = water_of(r.byways[k].line, p); if w.over < best.over { best = Water { gone: best.gone, ..w } } } }
+    best
+}
+/// How rough it is, in metres: a ripple in a pool, and waves that stand where it falls.
+fn rough(w: view Water) -> f32 { std.f32.clamp(0.03 + (w.falls - 0.02) * 5.0, 0.03, 0.42) }
+fn swell(w: view Water, p: kit.V3, seconds: f32) -> f32 { rough(w) * 0.5 * (sine(p.x * 62.0 + p.z * 23.0 + seconds * 130.0) + sine(p.z * 71.0 - p.x * 31.0 - seconds * 97.0)) }
+
+/// ONE TICK OF IT. `gas` from -1 to 1, `steer` from -1 to 1 to the right.
+pub fn Boat.next(b: Boat, how: view BoatKind, r: view kit.Route, gas: f32, steer: f32, seconds: f32, dt: f32) -> Boat {
+    let n = b
+    let w = water(r, b.at)
+    let (ahead, left) = (v(sine(b.way), 0.0, cosine(b.way)), v(cosine(b.way), 0.0, 0.0 - sine(b.way)))
+    // Through the water, not over the ground.
+    let through = b.goes.sub(w.runs)
+    let (u, s) = (through.dot(ahead), through.dot(left))
+    let push = how.push * if gas < 0.0 { gas * 0.5 } else { gas }
+    let (du, ds) = (push - u * u.abs() * how.drags - u * 0.06, 0.0 - s * how.keel)
+    n.goes = b.goes.add(ahead.scale(du * dt)).add(left.scale(ds * dt))
+    n.helm = b.helm + std.f32.clamp(0.0 - steer - b.helm, -5.0 * dt, 5.0 * dt)
+    // A rudder needs water that goes by, or the screw's.
+    let bite = std.f32.clamp(u.abs() * 0.25 + gas.abs() * 0.6, 0.0, 1.0) * if u < -0.5 { -1.0 } else { 1.0 }
+    n.spin = b.spin + (n.helm * bite * (how.turns + how.turns_fast * u.abs()) - b.spin) * std.f32.min(how.quick * dt, 1.0)
+    n.way = b.way + n.spin * dt
+    n.at = b.at.add(v(n.goes.x * dt, 0.0, n.goes.z * dt))
+    // THE BANK: put back into the water, and what went into it is gone.
+    let there = water(r, n.at)
+    n.hit = std.f32.max(b.hit - dt * 2.0, 0.0)
+    let deep = there.over + how.wide
+    if deep > 0.0 {
+        n.at = n.at.add(there.back.scale(deep))
+        let into = 0.0 - n.goes.dot(there.back)
+        if into > 0.0 { n.goes = n.goes.add(there.back.scale(into * 1.25)).scale(1.0 - std.f32.min(into * 0.02, 0.3)); if into > 2.0 { n.hit = std.f32.min(into / 10.0, 1.0) } }
+        // Its nose is turned along the bank, so nobody hangs on it.
+        n.spin += there.back.dot(left) * 60.0 * dt * std.f32.min(u.abs(), 6.0)
+    }
+    // UP AND DOWN: the water lifts it like a spring; over a crest it is lighter than the water falls away, and comes down on it.
+    let face = there.y + swell(there, n.at, seconds)
+    let was = w.y + swell(w, b.at, seconds - dt)
+    n.rises = b.rises + std.f32.max((face - b.at.y) * 70.0 - (b.rises - (face - was) / dt) * 11.0, -9.8) * dt
+    n.at.y = std.f32.max(b.at.y + n.rises * dt, face - 0.35)
+    // Its nose looks the way the water lies under it, and up when it pushes hard.
+    let ahead_by = n.at.add(ahead.scale(2.0)); let there_ = water(r, ahead_by)
+    let slope = (there_.y + swell(there_, ahead_by, seconds) - face) / 2.0
+    n.nose = b.nose + (slope * 50.0 + push * 0.5 * (1.0 - std.f32.clamp(u / 17.0, 0.0, 1.0)) + u * 0.12 - b.nose) * std.f32.min(7.0 * dt, 1.0)
+    n.leans = b.leans + (n.spin * std.f32.clamp(u / 17.0, 0.0, 1.2) * 0.26 + rough(there) * 16.0 * sine(seconds * 151.0 + n.at.x * 40.0) - b.leans) * std.f32.min(6.0 * dt, 1.0)
+    n
+}

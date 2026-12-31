@@ -4,7 +4,7 @@
 namespace gfx
 
 /// The timed parts of a frame, in the order they run.
-pub const PASSES: [str; 16] = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map", "occlusion", "bloom", "skin", "lens", "mirrors", "star maps"]
+pub const PASSES: [str; 18] = ["clusters", "shadow maps", "gbuffer", "fog fill", "fog sum", "reflections", "lighting", "transparents", "upscale", "tone map", "occlusion", "bloom", "skin", "lens", "mirrors", "star maps", "paint", "live sky"]
 
 /// What was done for one frame.
 @derive(Copy, Eq, Show)
@@ -22,6 +22,8 @@ pub struct Drew {
     pub pipelines: u32 = 0
     /// Views that were drawn, those on screens in the world too, each as often as it is seen in others. 0 for a frame that names none.
     pub views: u32 = 0
+    /// What it drew by its own lists, for a frame that asks (`Xray.counts`).
+    pub counts: Option<Counts> = .None
 }
 
 /// Milliseconds by the chip's own clock, if the layer was made with `timed`. This package reads no other clock. -1 is a part that did not run.
@@ -29,9 +31,12 @@ pub struct Drew {
 pub struct Times {
     /// By `PASSES`. On a chip that lays passes over each other in time (Metal does) these overlap: what a pass costs is
     /// known only from the whole with it and without it.
-    pub passes: [f32; 16] = [-1.0; 16]
+    pub passes: [f32; 18] = [-1.0; 18]
     /// The chip from the first pass's beginning to the last one's end.
     pub chip: f32 = -1.0
+    /// How much of `chip` no pass ran. A frame that is timed is waited for at the upscale, so a processor that is busy with something else makes this long; one that is played in a window is not waited
+    /// for there, and has next to none of it. What the chip worked is `chip` less this. -1 where it is not known: in a picture of several views only one has marks for each pass.
+    pub waits: f32 = 0.0
 }
 
 /// A picture that can be read back. For looking and for tests: the frame waits for it.
@@ -65,11 +70,25 @@ pub service Frames {
     /// `ShaderId` is a place in this list. Answers what is wrong with any, with its line; what names one of those is drawn as if it did not.
     /// Hands over groups of things that stand (stand.blood), after the meshes they are of: all of a place's at once, so that its first frame has none to bring. A frame that brings its own does the same.
     fn bring(stands: Vec<Stand>) fails { GpuError };
+    /// The grids of numbers that those shaders may ask (own_field.blood), in the place of those that were there: with the place, before its first frame. A place that has none, and whose shaders ask for no
+    /// numbers of the frame's either, need not call it.
+    fn fields(all: Vec<core.Field>) fails { GpuError };
     fn shaders(all: Vec<Shader>) -> Vec<str>;
+    /// Has these meshes, which are on the chip already, drawn in one call wherever a frame says that things of theirs belong together (`Frame.bunches`, bunch.blood). `all`: the meshes in the order in which
+    /// they were put there, with their coarser ones. `alone`: each of them stands in one place only, as a tile of a land does; then no frame says anything of it.
+    fn add_bunch(of: Vec<SolidId>, all: Vec<Solid>, alone: bool) -> BunchId fails { GpuError };
     /// A figure's own copy of a mesh with bones, which `Frame.bends` bends. Each figure that stands otherwise than another wants one.
     fn add_bent(of: SolidId) -> SolidId fails { GpuError };
     /// Forgets every mesh and picture that was put there: the next has the first number again. For a layer that outlives one place.
     fn clear();
+    /// Keeps a yard behind all meshes that are there, for those that come and go (loose.blood). One, after all others: `clear` and `make_room` forget it too.
+    fn add_yard(y: Yard) -> YardAt fails { GpuError };
+    /// Keeps so many places for pictures of the small and of the large size behind all that are there, for those that come and go (drifting.blood), and gives the first of each. `Sizes` has room for them. Forgotten as a yard is.
+    fn add_places(small: u32, large: u32) -> (ImageId, ImageId) fails { GpuError };
+    /// Lays pictures there before any frame does.
+    fn hang(all: Vec<Hang>) fails { GpuError };
+    /// Lays meshes there before any frame does, as `bring` hands over what stands.
+    fn fill(all: Vec<Fill>) fails { GpuError };
     /// The same, and makes room for more when there is too little: as many meshes, pictures, bones, things and materials as `room` says; its other
     /// sizes are not looked at. No pipeline is made by it.
     fn make_room(room: Sizes) fails { GpuError };
@@ -82,9 +101,18 @@ pub service Frames {
     fn ready(like: Vec<Frame>) fails { GpuError };
     /// What the last frame moved between the chip and memory, pass by pass, and what its pictures hold: counted, not measured. Beside it, what the chip itself says it has.
     fn weighed() -> Weighed;
+    /// How much was compiled since the layer was made. Once a place is ready and each of its looks was seen, no frame adds to it: one that does takes the processor's time and never gives the memory back.
+    fn compiled() -> Compiled;
     fn draw(f: Frame) -> Drew fails { GpuError };
+    /// Off screen, with two frames in flight. Before each queue, wait for a free slot. After the last, wait for both.
+    fn make_way(all: bool) fails { GpuError };
+    fn queue(f: Frame) fails { GpuError };
+    /// How many pictures a second are wanted from now on. Here it is only whether a window's pictures wait for the display: at most so many is kept to by whoever turns the loop. `shown_by`: what the
+    /// system gave, in words.
+    fn rate(r: core.Rate);
+    fn shown_by() -> str;
     /// Draws a frame to the window the layer was given (`How.to`), of `size` dots, and shows it at the display's next
-    /// refresh. When `size` is not the frame before's, the pictures are made anew at `Sizes.shown_at` and the frame is a cut.
+    /// refresh, or at once (`rate`). When `size` is not the frame before's, the pictures are made anew at `Sizes.shown_at` and the frame is a cut.
     fn present(f: Frame, size: Size) -> Shown fails { GpuError };
     /// The picture is of `size` dots from now on, with no window that says so: as many are reckoned as `reckoned` allows, and the rest is the upscale's. The next frame is a cut.
     fn sized(size: Size, reckoned: u64) fails { GpuError };
@@ -102,11 +130,17 @@ pub service Frames {
     fn enlarged_by() -> str;
     /// What the last frame took.
     fn times() -> Times;
+    /// What the last frame drew, counted from its own lists, if it asked for that (`Xray.counts`): also of a film's.
+    fn counted() -> Option<Counts>;
+    /// The same by mesh, in no order that means anything.
+    fn counted_by() -> Vec<MeshCount>;
     /// One of the last frame's pictures, by rows from the top.
     fn read(which: Which) -> Vec<u8> fails { GpuError };
     /// The same of one of its views (`View.key`), before it was laid on the whole: all but `Shown`, which only the whole has. None when that one was not drawn.
     fn read_of(view: u64, which: Which) -> Option<OfView> fails { GpuError };
 }
+/// Texts of shaders that were read, and pipelines that were made of them.
+@derive(Copy, Eq, Show) pub struct Compiled { pub texts: u32 = 0, pub pipelines: u32 = 0 }
 /// A picture of one view: how many dots are reckoned for that one.
 pub struct OfView { pub size: Size, pub bytes: Vec<u8> }
 
@@ -117,8 +151,9 @@ fn span_of(s: Solid, spans: [SolidSpan], coarser: [SolidSpan], sizes: Sizes) -> 
     if spans.len() >= sizes.solids.to_u64() { fail GpuError { why: "there is room for ${sizes.solids} meshes and all of it is taken" } }
     if points + more_points > sizes.points.to_u64() { fail GpuError { why: "${points + more_points} points is over the budget of ${sizes.points}" } }
     if corners + more_corners > sizes.corners.to_u64() { fail GpuError { why: "${corners + more_corners} corners is over the budget of ${sizes.corners}" } }
-    let (skins, bones) = (skins_taken(spans), s.bones_named())
-    if skins + s.joints.len() > sizes.skinned.to_u64() { fail GpuError { why: "${skins + s.joints.len()} points with bones is over the budget of ${sizes.skinned}" } }
+    let (skins, bones) = (std.num.max(skins_taken(spans), skins_taken(coarser)), s.bones_named())
+    let hung = if s.joints.is_empty() { 0u64 } else { more_points }
+    if skins + hung > sizes.skinned.to_u64() { fail GpuError { why: "${skins + hung} points with bones is over the budget of ${sizes.skinned}" } }
     let (lo, hi) = (s.points[0], s.points[0])
     for p in s.points {
         lo = v3(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y), std.f32.min(lo.z, p.z))
@@ -127,7 +162,7 @@ fn span_of(s: Solid, spans: [SolidSpan], coarser: [SolidSpan], sizes: Sizes) -> 
     let centre = lo.add(hi).scale(0.5)
     let radius: f32 = 0.0
     for p in s.points { radius = std.f32.max(radius, p.sub(centre).length()) }
-    SolidSpan { first_corner: corners.to_u32(), corners: s.corners.len().to_u32(), first_point: points.to_u32(), points: s.points.len().to_u32(), centre, radius, skin: if s.joints.is_empty() { 0 } else { skins.to_u32() + 1 }, bones: bones }
+    SolidSpan { first_corner: corners.to_u32(), corners: s.corners.len().to_u32(), first_point: points.to_u32(), points: s.points.len().to_u32(), centre, radius, skin: if s.joints.is_empty() { 0 } else { skins.to_u32() + 1 }, bones: bones, dyes: s.most_part() }
 }
 
 /// A direction folded onto a square, in two numbers of sixteen bits. The shader's `unfold` is the way back.
@@ -153,7 +188,7 @@ fn Solid.point_bytes(s: Solid) -> Vec<u8> {
         // With no tangent given, any way along the surface.
         let t = if !s.tangents.is_empty() { s.tangents[i] } else if std.f32.abs(n.y) < 0.9 { v3(0.0, 1.0, 0.0).cross(n) } else { n.cross(v3(0.0, 0.0, 1.0)) }
         put3(mut out, s.points[i], uv[0])
-        for w in [folded(n), folded(t), uv[1].to_bits(), painted(if s.colours.is_empty() { .None } else { .Some(s.colours[i]) }, !s.mirrored.is_empty() && s.mirrored[i])] { out.push_u32_le(w) }
+        for w in [folded(n), folded(t), uv[1].to_bits(), painted(if s.colours.is_empty() { .None } else { .Some(s.colours[i]) }, !s.mirrored.is_empty() && s.mirrored[i]) | (if s.parts.is_empty() { 0 } else { (s.parts[i] & 127).to_u32() << 25 })] { out.push_u32_le(w) }
     }
     out
 }
@@ -183,12 +218,22 @@ pub layer Frames.TestBox(room: Sizes): Frames {
     fn add_sky(d: Dome) -> SkyId fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, SkyId>(kept, { (mut k: Boxed) -> SkyId =>
             k.pack.next_sky(d)?
-            k.pack.skies.push(d.round())
+            k.pack.skies.push(d.lights ?? d.round())
             SkyId { index: (k.pack.skies.len() - 1).to_u32() }
         })
     }
     fn bring(stands: Vec<Stand>) fails { GpuError } { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.brings(stands)? }) }
+    fn fields(all: Vec<core.Field>) fails { GpuError } { if all.len() > FIELDS { fail GpuError { why: "${all.len()} fields and there is room for $FIELDS" } } }
     fn shaders(all: Vec<Shader>) -> Vec<str> { std.sync.Shared.with_mutex<Boxed, Vec<str>>(kept, { (mut k: Boxed) -> Vec<str> => k.pack.shaders = [s.kind is .Surface for s in all]; [] }) }
+    fn add_bunch(of: Vec<SolidId>, all: Vec<Solid>, alone: bool) -> BunchId fails { GpuError } {
+        std.sync.Shared.with_mutex<Boxed, BunchId>(kept, { (mut k: Boxed) -> BunchId =>
+            if bunch_fault(of, all) is .Some(why) { fail GpuError { why } }
+            let (b, _) = bunch_of(of, all, corners_in(k.pack.bunches))
+            k.pack.bunches.push(move b)
+            if alone { k.pack.seat_alone(of) }
+            BunchId { index: (k.pack.bunches.len() - 1).to_u32() }
+        })
+    }
     fn add_bent(of: SolidId) -> SolidId fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, SolidId>(kept, { (mut k: Boxed) -> SolidId =>
             let span = bent_span(of, k.spans, k.pack.coarser, k.pack.sizes)?
@@ -196,12 +241,22 @@ pub layer Frames.TestBox(room: Sizes): Frames {
             SolidId { index: (k.spans.len() - 1).to_u32() }
         })
     }
-    fn clear() { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.spans.clear(); k.images = Images {}; k.pack.forget() }) }
+    fn fill(all: Vec<Fill>) fails { GpuError } { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.fills(all)? }) }
+    fn hang(all: Vec<Hang>) fails { GpuError } { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.hangs(all)? }) }
+    fn add_places(small: u32, large: u32) -> (ImageId, ImageId) fails { GpuError } { std.sync.Shared.with_mutex<Boxed, (ImageId, ImageId)>(kept, { (mut k: Boxed) -> (ImageId, ImageId) => let at = k.images.places(small, large, k.pack.sizes)?; k.places = .Some((at.0, small, at.1, large)); at }) }
+    fn add_yard(y: Yard) -> YardAt fails { GpuError } {
+        std.sync.Shared.with_mutex<Boxed, YardAt>(kept, { (mut k: Boxed) -> YardAt =>
+            let at = yard_spans(mut k.spans, k.pack.coarser, y, k.pack.sizes)?
+            k.yard = .Some((at, (k.spans.len() - 1).to_u32()))
+            at
+        })
+    }
+    fn clear() { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.spans.clear(); k.yard = .None; k.places = .None; k.images = Images {}; k.pack.forget() }) }
     fn make_room(more: Sizes) fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () =>
             let to = k.pack.sizes.stocked(more)
             if to.fault() is .Some(why) { fail GpuError { why } }
-            k.spans.clear(); k.images = Images {}; k.pack.forget()
+            k.spans.clear(); k.yard = .None; k.places = .None; k.images = Images {}; k.pack.forget()
             if !k.pack.sizes.has_room(more) { k.pack.sizes = to; k.pack.number = 0 }
         })
     }
@@ -211,16 +266,26 @@ pub layer Frames.TestBox(room: Sizes): Frames {
         let size = Size { width: words.w.to_u32(), height: words.h.to_u32() }
         std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.words = Written { items: n, size } })
     }
+    fn make_way(_all: bool) fails { GpuError } {}
+    fn queue(f: Frame) fails { GpuError } {
+        std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () =>
+            let size = k.pack.sizes.output
+            let _ = k.show(f, size)?
+        })
+    }
     fn draw(f: Frame) -> Drew fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, Drew>(kept, { (mut k: Boxed) -> Drew =>
             let words = k.words.spend(k.pack.sizes.output)?
             k.reckons(f.reckon.most)
+            k.fills(f.fills)?; k.hangs(f.hangs)?
             k.brings(f.brought)?
             k.pack.pack(f, k.spans, k.images, [0.0, 0.0])?
             let sent = std.mem.replace(mut k.sent, 0) + k.pack.things.len()
             Drew { packs: k.pack.packs, sent, words: words.items.to_u32() }
         })
     }
+    fn rate(_r: core.Rate) {}
+    fn shown_by() -> str { "a test box shows nothing" }
     fn present(f: Frame, size: Size) -> Shown fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, Shown>(kept, { (mut k: Boxed) -> Shown => if k.show(f, size)? { Shown.Presented } else { Shown.Skipped } })
     }
@@ -240,6 +305,8 @@ pub layer Frames.TestBox(room: Sizes): Frames {
     fn film(first: Frame, then: Frame, settle: u32, _uncounted: u32, _of: FilmLight) fails { GpuError } {
         std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () =>
             let _ = k.words.spend(k.pack.sizes.output)?
+            k.fills(first.fills)?; k.hangs(first.hangs)?
+            k.fills(then.fills)?; k.hangs(then.hangs)?
             k.brings(first.brought)?
             k.brings(then.brought)?
             for i in 0..settle { k.pack.pack(if i == 0 { first } else { then }, k.spans, k.images, [0.0, 0.0])? }
@@ -254,11 +321,14 @@ pub layer Frames.TestBox(room: Sizes): Frames {
         })
     }
     fn ready(like: Vec<Frame>) fails { GpuError } { for f in like { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => k.pack.refuse(f, k.spans, k.images)? }) } }
+    fn compiled() -> Compiled { Compiled {} }
     fn weighed() -> Weighed { std.sync.Shared.with_mutex<Boxed, Weighed>(kept, { (mut k: Boxed) -> Weighed => k.pack.needs.weighed(k.pack.sizes, k.pack.cells, 0, k.pack.behinds.len().to_u32()) }) }
     fn took(ms: f32) { std.sync.Shared.with_mutex<Boxed, ()>(kept, { (mut k: Boxed) -> () => let _ = k.steady.took(ms) }) }
     fn steady() -> Steady { std.sync.Shared.with_mutex<Boxed, Steady>(kept, { (mut k: Boxed) -> Steady => k.steady }) }
     fn enlarged_by() -> str { "plain: a test box draws nothing" }
     fn times() -> Times { Times {} }
+    fn counted() -> Option<Counts> { std.sync.Shared.with_mutex<Boxed, Option<Counts>>(kept, { (mut k: Boxed) -> Option<Counts> => match k.pack.told { .Some(t) => .Some(t.counts), .None => .None } }) }
+    fn counted_by() -> Vec<MeshCount> { std.sync.Shared.with_mutex<Boxed, Vec<MeshCount>>(kept, { (mut k: Boxed) -> Vec<MeshCount> => match k.pack.told { .Some(t) => t.by.clone(), .None => [] } }) }
     fn read_of(_view: u64, _which: Which) -> Option<OfView> fails { GpuError } { .None }
     fn read(which: Which) -> Vec<u8> fails { GpuError } {
         let room = std.sync.Shared.with_mutex<Boxed, Sizes>(kept, { (mut k: Boxed) -> Sizes => k.pack.sizes })
@@ -273,7 +343,7 @@ fn FramePack.next_sky(k: FramePack, d: Dome) fails { GpuError } {
     if k.skies.len() >= k.sizes.skies.to_u64() { fail GpuError { why: "there is room for ${k.sizes.skies} skies and all of it is taken" } }
 }
 
-struct Boxed { pack: FramePack, spans: Vec<SolidSpan> = [], images: Images = Images {}, words: Written = Written {}, films: u64 = 0, sent: u64 = 0, asked: u64 = 0, steady: Steady = Steady {} }
+struct Boxed { pack: FramePack, spans: Vec<SolidSpan> = [], yard: Option<(YardAt, u32)> = .None, places: Option<(ImageId, u32, ImageId, u32)> = .None, images: Images = Images {}, words: Written = Written {}, films: u64 = 0, sent: u64 = 0, asked: u64 = 0, steady: Steady = Steady {} }
 fn Boxed.shared(sizes: Sizes) -> std.sync.Shared<std.sync.Mutex<Boxed>> { std.sync.Shared.new_mutex<Boxed>(Boxed { pack: FramePack { sizes }, asked: sizes.reckoned }) }
 /// Takes up what stands, as the real one does; there is no chip to send it to.
 fn Boxed.brings(mut k: Boxed, stands: Vec<Stand>) fails { GpuError } {
@@ -285,7 +355,7 @@ fn Boxed.brings(mut k: Boxed, stands: Vec<Stand>) fails { GpuError } {
 fn Boxed.reckons(mut k: Boxed, dots: u64) { let most = if dots == 0 { k.asked } else { dots }; if most != k.pack.sizes.reckoned { k.pack.sizes = Sizes { reckoned: most, ..k.pack.sizes }.shown_at(k.pack.sizes.output) } }
 /// What `present` does but for the drawing: the sizes follow the window, and the frame is packed.
 fn Boxed.show(mut k: Boxed, f: Frame, size: Size) -> bool fails { GpuError } {
-    if size.dots() == 0 { k.brings(f.brought)?; return false }
+    if size.dots() == 0 { k.fills(f.fills)?; k.hangs(f.hangs)?; k.brings(f.brought)?; return false }
     if k.pack.sizes.output != size {
         let to = k.pack.sizes.shown_at(size)
         if to.fault() is .Some(why) { fail GpuError { why } }
@@ -295,6 +365,7 @@ fn Boxed.show(mut k: Boxed, f: Frame, size: Size) -> bool fails { GpuError } {
     if f.reckon.follows() { k.steady.asked(f.reckon) }
     k.reckons(if f.reckon.follows() { k.steady.dots() } else { f.reckon.most })
     let _ = k.words.spend(size)?
+    k.fills(f.fills)?; k.hangs(f.hangs)?
     k.brings(f.brought)?
     k.pack.pack(f, k.spans, k.images, [0.0, 0.0])?
     true

@@ -46,7 +46,7 @@ A finger on the icon says none, and the game is played. They come in the environ
 ## The rules an app is held to
 
 `files`: what Info.plist lists and nothing else. `paths`: it names no place of the Mac it was made on. `making`: no compiler, daemon or MCP server, by the words of `pkg/ship`. `credits`: as there.
-`libraries`: linked to `libSystem` alone; the frameworks are opened while it runs. `program`: arm64, and for the kind of machine that Info.plist says.
+`libraries`: linked to `libSystem` and, where something catches what Objective-C throws, to `libobjc`, and to nothing else; the frameworks are opened while it runs. `program`: arm64, and for the kind of machine that Info.plist says.
 
 **How the phone is held.** iOS ends an app that reads it without a sentence for the player in Info.plist. `"motion": "The phone is the wheel."` in the `app.json` is that sentence. `phone.py` says so when a game calls `wants_tilt`
 and gives none; the host then reads nothing, and the game is told `Refused`.
@@ -65,7 +65,8 @@ Apple M4, macOS 27.2, Xcode 27.3 beta, the iOS 27.3 simulator as an iPhone 15 Pr
 ## Not here
 
 - **A phone.** `device.py` was tried up to the moment when it wants one: signing, putting it there, fetching and the times have not run.
+- On 30 December 2026 on an Apple M3 all hashes held and the window played its 900 pictures, but one picture that has to be the Mac's dot by dot was not: Marble's tick 600, 2 of 3,013,524 dots, one step of 255. The Mac drew it seven times the same. Why is not known; the check is as strict as before and is red for it there.
 - Sound and a knock in the hand are not heard or felt by anybody; tilt is read and the simulator has none to give; a pad is read by the same code as on a Mac, untried. An icon, being kept when the phone ends a game that was put away.
-- Keeping a session: an app that is put away and then ended by the phone loses what was played.
+- Keeping where one was: an app that is put away and then ended by the phone begins anew, with what the player set (`kit.settings`). It keeps nothing of how it was played unless its game says so (`kit.tape`).
 - iOS before 18. An icon and what a shop asks for.
 - A program of a game's own (an `app.json` with a `package.blood` beside it): only the engine's is made for a phone.

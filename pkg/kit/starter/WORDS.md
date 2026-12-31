@@ -40,7 +40,7 @@ arrow), `thread` draws a line from it to its thing, `off_player: .Some(20.0)` ke
 ## When the game is stopped
 
 Escape, or the pad's Menu, stops the game: no tick runs, and the tape does not know of it. Then `f.paused` is `.Some(at)`, and what you hand over is the menu: its `marks`, and in `menu` one `kit.Entry` for each thing one can
-choose: `.GoesOn`, `.Leaves`, or `.Presses("torch")`, which is an action of the game's pressed in the next tick, so that starting again or a torch is a choice as well. `at` is the one that is chosen now.
+choose from `.GoesOn`, `.Leaves`, `.Rate` (the picture rate, with left and right to change it), or `.Presses("torch")`, which is an action of the game's pressed in the next tick, so that starting again or a torch is a choice as well. `at` is the one that is chosen now.
 With an empty `menu` Escape stops and goes on.
 
 ## Before the first click

@@ -12,6 +12,8 @@ sys.dont_write_bytecode = True  # leave no __pycache__ in the tree
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phys", "tools"))
 import planting
 
+FLIGHT_WHY = "a slow picture is told with where and when it was and with the reason that is known, and one of which nothing is known says so"
+FLIGHT_LONG = "a play of hours has as few lines as one of minutes, all of its pictures are in them, and they have room in what is kept of a run"
 WAYS = "a way that kit counts from +z is one that BloodGrip counts from -z, and the horizon leans to the same side"
 WHOLE = "a scene of shots begins from what the player sees, cuts where it says, and gives back with no cut; skipped it is the same world"
 PLACES = "each shot is where its marks are when the scene has it, its lens with it, and the one who walks behind stays behind"
@@ -56,6 +58,13 @@ MENU = "a game's menu: to go on makes no mark, a choice of the game's is a butto
 RESTS = "what rests is among what stands from the first picture on, leaves in the picture in which it moves, and is back when it has rested for a while"
 THOUSANDS = "a level of three thousand pieces costs a picture no more looks than one of seven, and a jump of the ticks is seen by all of it"
 COARSE = "what is round has coarser meshes for where it is small, and a game says of each thing how coarse, or never"
+DRESSED = "each is drawn in their own clothes, all that one wears hangs on their own joints, and the chip takes it"
+STAND = "each of a stand plays its own clip at its own moment, those that stand alike are reckoned once, and nobody has points of their own"
+WRAPS = "over its end a clip goes on at its beginning, a moment far off is a cut, and a clip that a file has not is said with those it has"
+STRIDES = "a stride is as long as the legs are, and the foot that carries stays where it is and on the ground"
+TALL_AS = "who is built otherwise is as tall as is said from sole to crown, wears the same meshes, and one of whom nothing is said has the very bones there were"
+NO_KNEE = "no knee comes through a coat, a jacket or a skirt: at no phase of a walk or a run, on no stairs, in no crouch"
+CROWN = "hair is closed over the crown: no sheet of it ends in a ring that one looks through"
 SEATS_LOOK = "each has the camera of its seat, turned by the hands of that seat, and one with an eye of its own is where it is told"
 SLIDES = "a part slides between two ticks with its camera, a new one is simply there, and one that is gone takes nothing with it"
 TOLD = "a frame is told each with its part and what it goes without, knows it again in the next picture, and has none without a list"
@@ -117,13 +126,74 @@ MADE_UP = "fingers with no glass: one goes on from where a step left it, one tha
 ROOM = "a look says what is too small, what runs into another and what lies under the notch, and not what is meant"
 SPREAD = "with several fingers in an area it is held while any is there, each presses it again, and the first of them says how far"
 
+KEPT_SAME = "remembers: the world is the same whatever is kept of it, and with nothing kept nothing grows"
+KEPT_FILE = "remembers: what is kept becomes a file that is played to the same world, from its beginning or from where it begins"
+KEPT_NAN = "remembers: a number that is none stops the run in the same words with nothing kept, and what is kept of it ends with that tick and says no hash"
+KEPT_WHO = "remembers: a finished game keeps what it asked for and while it is made all is kept, unless it wants none; and that it hands out is known until somebody did"
+V_MOMENT = "a voice begins at the sample of its moment, each time, and once however long it is said"
+V_MIDDLE = "entered in the middle the same is heard, sample for sample, when the game says when each voice began"
+V_GOES = "what is said glides and what is said no more goes, with no click; a voice said for one tick alone plays to its end"
+V_HOLDS = "with no tick for a quarter of a second a voice goes down, one that holds goes on, and both are there again"
+V_WORDS = "what cannot sound is said in words and the rest sounds"
+V_CLOCK = "at a loudspeaker whose clock is another than the game's a long recording stays with the beat and does not click"
+V_GROUPS = "groups go down under one another, take a filter, and the whole has its loudness; ears that hear one group hear nothing of the others"
+V_TOLD = "each voice is told: how high it went, what drowned it, whether it gave way, how far from the beat it came, and when it was said too late"
+V_QUIET = "a voice is as loud as its group lets it be: one that is turned down with its group is told as quiet, and drowned"
+V_LEADS = "a group is told for how much of its time it leads, and how much on a small loudspeaker: what is low covers less there"
+V_EDGES = "the edges of a square are its sound and no clicks; a step beside it is one"
+V_KEEPS = "nothing that is kept grows with the time: a new voice in each tick and a new group in each second"
+V_ROOM = "in the open nothing rings; a room of the mix's own does, and goes again"
+V_EARS = "a voice is heard by the ears that the game says, and higher as they come nearer"
+V_LATE = "the hand tells how late the sound is: what waits, what the device says, and the clock's own room; it is told when it changed, not when it trembles"
+SET_FIRST = "settings: what was kept is in the first picture and comes with the first tick, once, so that the tape makes the same world with no file beside it"
+SET_RESTS = "settings: one that a player changes is written once it has rested, nothing is written for one that is as it was, and what comes to no rest is written all the same"
+SET_WRONG = "settings: a disk that takes nothing is said once and tried again, a file that is none is said, and so is one of its fields"
+BACK = "leaves: put away in a hand, a game stands in its menu when it is back, however soon that is; one with no menu, or at a desk, goes on, and each was told"
+PUT_AWAY = "leaves: whoever puts the game away gives it one tick that says so, the hands go on as they were, and the tape has it"
+VOICES_DOWN = "a player who turns a group of sounds down turns its voices down too, and no others; one who turns a group of the mix so is told where that is done"
+VOLUMES = "a player turns down the music alone, all the rest alone, and everything; a group that no sound is among is said"
+
 PLANTS = [
+    ("set: the defaults displace a file before the first tick", "settings.blood", "    if r.room.world.tick == 0 { return \"\" }\n", "", "settings: before the first tick the default never overwrites what was brought", "wrote.is_empty()"),
+    ("set: the write follows picture count", "settings.blood", "    k.elapsed += passed", "    k.elapsed += sim.DT", "settings: two half-second checks at any picture rate", "wrote[0]"),
+    ("leaves: another tick for a game that never asked", "hand.blood", " || !s.asks_away()", "", "leaves: a game that never asked has no extra tick", "tape.len() == 3"),
+    ("set: the state keeps what only the first picture was to have", "settings.blood", "    if (try s.live.restore(was)) is .Err(api.Refused { why }) {", "    if false && (try s.live.restore(was)) is .Err(api.Refused { why }) {", SET_FIRST, "== fresh"),
+    ("set: the tape has nothing of it", "settings.blood", "        r.edits.append_move(play.brings_settings(text))\n", "", SET_FIRST, "g.mine =="),
+    ("set: the first picture is that of somebody new", "settings.blood", "        r.asks_what_is_seen(s)\n", "", SET_FIRST, "say.loudness"),
+    ("set: a slider is written at every look", "settings.blood", "{ !rests && k.waits < AT_THE_LATEST }", "{ false }", SET_RESTS, ""),
+    ("set: what comes to no rest is never written", "settings.blood", "{ !rests && k.waits < AT_THE_LATEST }", "{ !rests }", SET_RESTS, "for 700 ticks"),
+    ("set: whoever leaves loses what they set just now", "settings.blood", "    if !now && (if k.told", "    if (if k.told", SET_RESTS, "last.len() == 1"),
+    ("set: defaults are written down for who set nothing", "settings.blood", "    k.kept = s.settings(mut r.room.world) ?? \"\"\n    if text.is_empty()", "    if text.is_empty()", SET_RESTS, ""),
+    ("set: an older game writes over the file of a newer one by itself", "settings.blood", "        k.kept = s.settings(mut r.room.world) ?? \"\"\n        r.asks", "        k.kept = text.clone()\n        r.asks", SET_WRONG, "q.lives"),
+    ("set: a full disk is said twice a second", "settings.blood", "    if k.told { return \"\" }\n", "", SET_WRONG, "said =="),
+    ("set: what could not be written is given up", "settings.blood", "(if k.told { k.waits % AT_THE_LATEST != 0 }", "(if k.told { true }", SET_WRONG, "wrote.len() == 1"),
+    ("set: that a field was not taken is not said", "settings.blood", "NOTE $n of the settings", "NOTE some of the settings", SET_WRONG, ""),
+    ("leaves: whoever leaves is not told on the tape", "settings.blood", "    r.edits.push(sim.Edit.PutsAway)\n", "", PUT_AWAY, "away == 1"),
+    ("leaves: back in a hand it goes on in the middle of it", "hand.blood", "    h.comes_back = by_fingers\n", "", BACK, "it stands false"),
+    ("leaves: at a desk it stands too", "hand.blood", "    h.comes_back = by_fingers\n", "    h.comes_back = true\n", BACK, "it stands true"),
+    ("leaves: a menu that is not there is opened", "hand.blood", "!own && !h.pause.on && !r.screen.menu.is_empty()", "!own && !h.pause.on", BACK, "it stands true"),
+    ("volume: a group is as loud as it was made", "own.blood", "        m.set_dial(i.to_u32(), to)\n", "        if i == 0 { m.set_dial(0, to) }\n", VOLUMES, "at a quarter"),
+    ("volume: all the rest goes with a group", "own.blood", "(if i == 0 { v.of.is_empty() } else", "(if i == 0 { true } else", VOLUMES, "at a quarter"),
+    ("volume: everything is not turned down", "heard.blood", "h.sounding.whole * h.loudness", "h.sounding.whole", VOLUMES, "all of it at half"),
+    ("volume: a voice that the game says is as loud as it was made", "sounding.blood", "let dial = h.dial(mut m, line.of)", "let dial = 0u32", VOICES_DOWN, "at a quarter"),
+    ("volume: a group that is mistyped is told nobody", "own.blood", "        if there { continue }\n", "        if true { continue }\n", VOLUMES, "wrongs"),
     ("what stirred in a tick is not said", "run.blood", "        r.stirred.push(i.to_u32())\n", "", THOUSANDS, "is told at"),
     ("a picture after three ticks looks only at what stirred in the last", "lit.blood", "if new != 1 || cut {", "if new > 9 || cut {", THOUSANDS, "is told at"),
     ("every piece is looked at for every picture", "lit.blood", "if lamp is .Some(_) || !s.rests(i) { s.props.push(one) }", "s.props.push(one)", RESTS, "props"),
     ("what moves stays among what stands", "lit.blood", "if s.rested[i] < RESTS_AFTER { s.rested[i] += 1 } } else { s.rested[i] = 0 }", "if s.rested[i] < RESTS_AFTER { s.rested[i] += 1 } }", RESTS, "among what stands"),
     ("a level asks for no room for its coarser meshes", "lit.blood", "for x in mut s.solids { x.coarsen() }", "", COARSE, ""),
     ("what a game says of a piece's coarseness is not heard", "lit.blood", "{ p.coarse } else { 1.0 })\n        if lamp", "{ 1.0 } else { 1.0 })\n        if lamp", COARSE, "all[5].coarse == 0.0"),
+    ("clad: two dressed alike are in the colours of the first", "clad.blood", "dyes: move dyes })", "dyes: s.clad[i].dyes.clone() })", DRESSED, "in the colour of the coat"),
+    ("clad: who wears something else wears the same meshes", "clad.blood", 'said = "$said ${w.what} ${w.stuff()}"', 'said = "$said."', DRESSED, "clad_tests.blood"),
+    ("clad: what is said of how coarse somebody may be is not heard", "clad.blood", "coarse: clad[i].coarse,", "coarse: 1.0,", DRESSED, "x.coarse =="),
+    ("clad: nobody shares a mesh", "clad.blood", "if s.clad[i].key == key {", "if false {", DRESSED, "clad_tests.blood"),
+    ("forth: all who are shown of one form play in step", "forth.blood", "(.Some(b.clip), if a.clip", "(.Some(0), if a.clip", STAND, "g.poses"),
+    ("forth: who stands alike is reckoned each for themselves", "forth.blood", "if !alone { alike.insert(key, pose) }", "", STAND, "on =="),
+    ("forth: over its end a clip runs back", "forth.blood", "if b.long > 0.0 { by -= b.long * (by / b.long).round() }", "", WRAPS, "shown_moment"),
+    ("clad: a shirt lies as close on the hips as on the chest", "garments.blood", "let free = if k.over { 0.0 } else { 0.026", "let free = if k.over { 0.0 } else { 0.0", NO_KNEE, "a leg stands"),
+    ("clad: hair is open over the crown", "limbs.blood", "let k = scenery.ease(0.62, 0.74, v)", "let k = 0.0f32", CROWN, "wide"),
+    ("build: a stride is as long whoever goes", "build.blood", "if m.legs == 1.0 { a } else { a.sized(1.0 / m.legs) }", "a", STRIDES, ""),
+    ("build: the trunk is as long whatever the legs are", "build.blood", "let back = (t * CROWN - legs * LEGS - head * HEAD) / (CROWN - LEGS - HEAD)", "let back = t", TALL_AS, "is to be"),
     ("fingers: the area beneath has the finger", "touches.blood", "let i = all.len() - 1 - k; if", "let i = k; if", TOP, ""),
     ("fingers: a long touch is a tap", "touches.blood", "<= l.tap_within && k.far", "<= 100.0 * l.tap_within && k.far", TOP, ""),
     ("fingers: a key that is crossed between two pictures is silent", "touches.blood", "const AREA_STEP: f32 = 2.0", "const AREA_STEP: f32 = 2000.0", KEYS_OF, ""),
@@ -139,7 +209,7 @@ PLANTS = [
     ("panes: all are behind the first walker", "panes.blood", "        it.whose = whose\n", "        it.whose = .Some(0)\n", SEATS_LOOK, "the second is seen from"),
     ("panes: a part leaps from tick to tick", "panes.blood", "{ r.panes_before[k] } else { p }", "{ p } else { p }", SLIDES, "r.split[0].at =="),
     ("panes: another shot is glided to", "panes.blood", "b.shot == e.shot && r.hurried == 0 { b }", "r.hurried == 0 { b }", SLIDES, "60.0"),
-    ("panes: a camera's past is that of its place in the list", "panes.blood", "{ if k == key { was = .Some(c) } }", "{ if was is .None { was = .Some(c) } }", TOLD, "camera_before"),
+    ("panes: a camera's past is that of its place in the list", "panes.blood", "{ if k == key { was = .Some(c); strides = w } }", "{ if was is .None { was = .Some(c); strides = w } }", TOLD, "camera_before"),
     ("panes: what a pane goes without is drawn", "panes.blood", "    v.parts = parts_without(all, lacks, flat)\n", "    v.parts = parts_without(all, [], flat)\n", TOLD, "!q.fog"),
     ("panes: a screen keeps its last picture", "panes.blood", "fn Stage.dark_screens(mut s: Stage, mut f: gfx.Frame) {\n", "fn Stage.dark_screens(mut s: Stage, mut f: gfx.Frame) {\n    if true { s.eyes.clear(); return }\n", SCREENS, "brightest_of(dark"),
     ("panes: a mirror is not turned about", "panes.blood", "if x.mirrors { .Turned } else { .Seen }", "if false { .Turned } else { .Seen }", SCREENS, "is .Turned"),
@@ -229,9 +299,9 @@ PLANTS = [
     ("a lantern asks for no more maps than a cone", "../../kit/src/lanterns.blood", "if p.round_shadow { n += 6 }", "if p.round_shadow { n += 1 }", L_MAPS, "two lanterns have"),
     ("how fine a light's maps are is not heard", "lit.blood", "shadow_dots: s.map_dots, large_dots", "large_dots", L_MAPS, "said.shadow_dots == 512"),
     ("a lamp with no map is told by its number", "bears.blood", "let i = id.to_u64() - 1", "let i = id.to_u64() + 1000", L_NAMES, "what is said is"),
-    ("another store of maps waits for the next beginning", "lit.blood", "    if anew || had != (s.maps, s.map_dots) { s.put()? }\n", "    if anew { s.put()? }\n", L_STORE, "are asked for"),
-    ("the meshes of a form that is new after a swap stay off the chip", "lit.blood", "    if anew || had != (s.maps, s.map_dots) { s.put()? }\n", "    if had != (s.maps, s.map_dots) { s.put()? }\n", FORMS_CAST, ""),
-    ("what a game shows throws no shadow", "forth.blood", "casts: m.clear == 0.0, coarse: p.coarse }) }", "casts: false, coarse: p.coarse }) }", FORMS_CAST, "it moved a hand's breadth"),
+    ("another store of maps waits for the next beginning", "lit.blood", "    if anew || had != (s.maps, s.map_dots, s.clouds) { s.put()? }\n", "    if anew { s.put()? }\n", L_STORE, "are asked for"),
+    ("the meshes of a form that is new after a swap stay off the chip", "lit.blood", "    if anew || had != (s.maps, s.map_dots, s.clouds) { s.put()? }\n", "    if had != (s.maps, s.map_dots, s.clouds) { s.put()? }\n", FORMS_CAST, ""),
+    ("what a game shows throws no shadow", "forth.blood", "casts: m.clear == 0.0 && p.casts, coarse: p.coarse }) }", "casts: false, coarse: p.coarse }) }", FORMS_CAST, "it moved a hand's breadth"),
     ("the parts of a model slide in after a rewind", "steps.blood", "    r.parts.before = r.parts.now.clone()\n", "", FROM_NOWHERE, "on their way from another time"),
     ("what a game shows slides in from the tick before, though that was in another time", "steps.blood", "    r.forth.comes_from_nowhere()\n", "", FROM_NOWHERE, "on their way from another time"),
     ("a lamp comes on or goes out after a rewind", "steps.blood", "    r.dims_before = r.dims.clone()\n", "", FROM_NOWHERE, "on their way from another time"),
@@ -267,7 +337,7 @@ PLANTS = [
     ("another deal at any time is swallowed", "../../kit/src/again.blood", "if !api.World.anew(what, number) {", "if false && !api.World.anew(what, number) {", NO_POINT_SAID, "5: "),
     ("a point that is not there is an action to the one who reads", "eyes.blood", "    if as_ >= api.NO_SUCH_POINT && as_ <= api.ONLY_AS_IT_BEGINS { return no_point_why(name, as_) }\n", "", NO_POINT_SAID, "1: "),
     ("where nobody plays the first of the people is counted as if one did", "../../kit/src/places.blood", "{ i.to_u32() + l.first() }", "{ i.to_u32() + 1 }", "nobody plays anybody, and somebody of the level goes where the game sends them", ""),
-    ("a place is come to and the chip has the one before", "goods.blood", "    g.lit.put()?\n", "", MADE_BESIDE, ""),
+    ("a place is come to and the chip has the one before", "goods.blood", "    let there = std.sys.Clock.now()\n    g.lit.put()?\n", "    let there = std.sys.Clock.now()\n", MADE_BESIDE, ""),
     ("what the game let go of is kept by the window", "goods.blood", "        g.lets_go(r)\n", "", MADE_BESIDE, ""),
     ("what was made in the old light is taken for the new", "goods.blood", "{ g.kept.clear(); g.making.clear() }", "{}", MADE_BESIDE, ""),
     ("a picture is held for as bright as the one before it", "goods.blood", "means_of(g.making[k].painted, had_painted)", "means_of(g.making[k].painted, 0)", MADE_BESIDE, ""),
@@ -291,6 +361,73 @@ PLANTS = [
     ("fingers: a game is told its own clock for the tape's", "../../play/src/places.blood", "now: s.world[0].tick }", "now: s.world[0].clock() }", NO_OLD_FINGER, "after the point"),
     ("fingers: one that a point remembers was lifted and tapped", "../../kit/src/touch.blood", "f.all[i].lost = gap || !p.there", "f.all[i].lost = !p.there", NO_OLD_FINGER, "after the point"),
     ("chip: in a place that is come to only what moves is looked at", "lit.blood", "    if new != 1 || cut {\n", "    if false {\n", RESTS_THERE, ""),
+    ("kept: a finished game keeps all of it when it says nothing", "remembers.blood", ".WhileMade => if finished { .Nothing } else { .Tape }", ".WhileMade => .Tape", KEPT_WHO, ""),
+    ("kept: with nothing kept the tape grows all the same", "remembers.blood", "        .Nothing => r.tape.forgets(end),\n", "        .Nothing => {},\n", KEPT_SAME, ""),
+    ("kept: of the last minutes there is less than was asked for", "remembers.blood", "r.wholes[i].tick + n <= end", "r.wholes[i].tick + n / 2 <= end", KEPT_SAME, "of the last 300 ticks"),
+    ("kept: a file has the newest world and not the one it begins with", "remembers.blood", "r.wholes[0].bytes.clone() }", "r.wholes[r.wholes.len() - 1].bytes.clone() }", KEPT_FILE, ""),
+    ("kept: with nothing kept nobody finds a number that is none", "remembers.blood", "        .Tape | .Nothing => r.room.world.is_finite(mut r.snap)?\n", "        .Tape | .Nothing => {},\n", KEPT_NAN, "it went on"),
+    ("kept: that the game hands its tape out is lost when it says something else", "run.blood", "if r.say.hands_tape == .Some(true) { r.hands_out = true }", "r.hands_out = r.say.hands_tape == .Some(true)", KEPT_WHO, ""),
+    # What the game says is heard (D-193).
+    ("voices: one begins with its tick and not at its moment", "sounding.blood", ".Some((s.clock.zero + t * 48000.0).round().to_i64())", ".Some((s.clock.zero + (t * 60.0).round() * 800.0).round().to_i64())", V_MOMENT, "is not at"),
+    ("voices: one that is said again begins again", "sounding.blood", "if s.going[j].id == x.id && s.going[j].sound == of { at = j; break }", "if s.going[j].id == x.id && s.going[j].sound == of && s.list % 4 != 0 { at = j; break }", V_MOMENT, ""),
+    ("voices: sample 0 is where one begins to listen", "listen.blood", "e.mixer.sets_out(r.room.world.tick * TICK_SAMPLES)", "e.mixer.sets_out(0)", V_MIDDLE, "from tick"),
+    ("voices: one that began before is begun anew in the middle", "sounding.blood", "else { .None }, since, from: x.from", "else { .None }, since: if since is .Some(t) { .Some(std.num.max(t, m.now.to_i64())) } else { .None }, from: x.from", V_MIDDLE, "from tick"),
+    ("voices: one that is said no more sounds on", "sounding.blood", "            if !g.once || g.lasts { g.goes(mut m) }\n", "", V_GOES, "the tone is still there"),
+    ("voices: one that is over is stopped though it was said once", "sounding.blood", "            if !g.once || g.lasts { g.goes(mut m) }\n", "            m.stop(g.voice, TAIL)\n", V_GOES, "loud_of(x, 90 * 800"),
+    ("voices: one nobody speaks of sticks at full loudness", "sounding.blood", "const LEASE: f32 = 0.25", "const LEASE: f32 = 25.0", V_HOLDS, "after a second with no tick"),
+    ("voices: one that holds goes down with the others", "sounding.blood", "if !x.once && !x.holds { m.lease(voice, LEASE) }", "if !x.once { m.lease(voice, LEASE) }", V_HOLDS, "after a second with no tick"),
+    ("voices: what cannot sound is left out without a word", "voiced.blood", "if why is .Some(y) { v.wrongly(y); continue }", "if why is .Some(_) { continue }", V_WORDS, ""),
+    ("voices: a voice with a number that is none goes on to the mixer", "voiced.blood", "} else if x.fault() is .Some(y) { .Some(y) } else { .None }", "} else { .None }", V_WORDS, ""),
+    ("voices: the game's time is not followed at a loudspeaker", "sounding.blood", "    c.zero += if c.seen < 60", "    if c.seen < 60 { return }\n    c.zero += 0.0 * if c.seen < 60", V_CLOCK, "the clock is at"),
+    ("voices: a recording does not follow its moment", "sounding.blood", "m.slips(v, by.to_f32()); ", "", V_CLOCK, "behind its moment"),
+    ("voices: a group does not go down under another", "sounding.blood", "amount_db: u.decibels", "amount_db: 0.0 * u.decibels", V_GROUPS, "g[0].ducked_db > 19.0"),
+    ("voices: only the first that a group goes down under is asked", "sounding.blood", "for u in g.under { let _ = m.duck_too(", "for u in g.under[0..std.num.min(g.under.len(), 1)] { let _ = m.duck_too(", V_GROUPS, "ducked_db"),
+    ("voices: a group's filter is forgotten", "sounding.blood", "m.enable_fx(bus, 0, !(g.pass is .All))", "m.enable_fx(bus, 0, false)", V_GROUPS, "dull[0].loudest_db"),
+    ("voices: how loud the whole is comes to nothing", "sounding.blood", "    s.whole = x.gain\n", "", V_GROUPS, "a tenth of it is"),
+    ("voices: ears for one group hear the others", "sounding.blood", "if s.only is .Some(o) { o != name } else { false }", "if s.only is .Some(o) { o != name && false } else { false }", V_GROUPS, "loud_of(t.e.samples, 0, 58 * 800) == 0.0"),
+    ("voices: nothing is ever drowned", "traced.blood", "const HIDES: f32 = 31.6", "const HIDES: f32 = 3160000.0", V_TOLD, "under[0].drowned > 0.9"),
+    ("voices: what is alone in its part of the scale is drowned too", "traced.blood", "others[b - 1] * 0.1)", "others[b - 1] * 1.0)", V_TOLD, "over[0].drowned < 0.1"),
+    ("voices: nobody says that one was said too late", "traced.blood", "    for (tick, of, id, by) in h.sounding.late {", "    for (tick, of, id, by) in h.sounding.late { if tick > 0 { continue };", V_TOLD, "LATE"),
+    ("voices: one that gave way is not named", "traced.blood", "if x.rows[k].left { gave += 1; continue }", "if x.rows[k].left { continue }", V_TOLD, ""),
+    ("voices: the lightest does not give way first", "sounding.blood", "50.0 + (weight - 1.0) * 200.0", "50.0 - (weight - 1.0) * 200.0", V_TOLD, ""),
+    ("voices: how far from the beat is told in quarters", "traced.blood", "(b * 4.0).round() / 4.0) * 60.0", "(b * 4.0).round() / 4.0) * 240.0", V_TOLD, "off_beat"),
+    ("voices: a group that is turned down is told as loud", "traced.blood", "let k = mix.gain * x.gain *", "let k = mix.gain *", V_QUIET, " and "),
+    ("voices: a group that is only there is said to lead", "traced.blood", "if mine >= 2.0 * others { over += 1 }", "if mine > 0.0 { over += 1 }", V_LEADS, "for half of the time it leads"),
+    ("voices: what lies elsewhere on the scale covers a group all the same", "traced.blood", "if own[i][b] >= 0.1 * top {", "if true {", V_LEADS, "leads for"),
+    ("voices: a small loudspeaker has all the lows", "traced.blood", "1.0 / (1.0 + k * k * k * k)", "1.0 / (1.0 + 0.0 * k)", V_LEADS, "on a small loudspeaker for"),
+    ("voices: the edges of a square are clicks", "traced.blood", "if x.edged && n + 1 >= x.from", "if x.edged && false && n + 1 >= x.from", V_EDGES, ""),
+    ("voices: a sound with edges somewhere excuses every click", "traced.blood", "{ own = true } } } }\n        if !own", "{ own = true } } } }\n        for x in t.all { if x.edged { own = true } }\n        if !own", V_EDGES, ".clicks.len() > 0"),
+    ("voices: those that were are kept", "sounding.blood", "            let _ = s.going.pop() catch { _ => g }\n", "            k += 1\n", V_KEEPS, ""),
+    ("voices: a bus for every name there ever was", "sounding.blood", "if at >= kit.GROUPS {", "if at >= kit.GROUPS + 1000 {", V_KEEPS, ""),
+    ("voices: the open rings", "place.blood", "wet: if l.open >= 1.0 { 0.0 } else { 0.6 }", "wet: 0.6", V_ROOM, "in the open"),
+    ("voices: a room of the mix's stays when it is no longer said", "sounding.blood", "    } else if s.held {", "    } else if s.held && false {", V_ROOM, "in the open again"),
+    ("voices: the game's ears are not asked", "heard.blood", "    for e in r.voiced.mix.ears {", "    for e in r.voiced.mix.ears {\n        if e.at.x < 1.0e9 { break }", V_EARS, "> 0.05"),
+    ("voices: ears that move hear no other height", "heard.blood", "vel: sound.Vec3.new(e.speed.x, e.speed.y, e.speed.z)", "vel: sound.Vec3.new(0.0, 0.0, 0.0)", V_EARS, "at the ears it turns"),
+    ("voices: what the device says of its delay is not reckoned in", "hand.blood", "/ 48000.0 + later.to_f64()", "/ 48000.0 + 0.0 * later.to_f64()", V_LATE, "tenths of a millisecond"),
+    ("voices: the hand is told of every tremble", "hand.blood", ".abs() > 30.0 { h.late_told", ".abs() > 0.5 { h.late_told", V_LATE, "times"),
+    ("flight: the second of two stretches is lost when two become one", "flight.blood", "            a.whole.joins(b.whole)\n", "", FLIGHT_LONG, "pictures are in the stretches"),
+    ("flight: the first slow pictures are told and not the slowest", "flight.blood", "if whole > f.slow[least].whole {", "if whole > f.slow[least].whole && false {", FLIGHT_LONG, "whole=109.0"),
+    ("flight: what the chip says late is given to no picture", "flight.blood", "if f.pictures - x.number <= CHIP_LATE {", "if f.pictures == x.number {", FLIGHT_WHY, "chip=30.0"),
+    ("drifting: how large a picture's dots are on a thing is not asked", "drifting.blood", "much: metres * large / std.f32.max(d.often[t.material.to_u64()], 0.001) })", "much: 0.001 })", "what stands close wears its full pictures, what is behind one or far off its little ones, and turning round changes them over", ""),
+    ("drifting: what is there does not stand in for the little one", "drifting.blood", "if d.keeper.drawn[i].at == 0 { .None } else {", "if true { .None } else {", "what stands close wears its full pictures, what is behind one or far off its little ones, and turning round changes them over", ""),
+    ("drifting: what did not come is not said", "drifting.blood", "if !d.wrong.contains(c.why) {", "if false {", "with a thread beside, the little ones are there from the first picture on, no picture is laid more of than was said, and what does not come is told and never missed", ""),
+    ("drifting: pictures that stay keep their old numbers", "drifting.blood", "turned.lookup(p.index) ?? p }", "p }", "a picture that the file does not know is on the chip whole, and every other keeps its own", ""),
 ]
 
+# What a hand feels, from the game's words to the pads (palms.blood).
+PLANTS += [
+    ("felt: a pause goes on humming", "hand.blood", "if h.pause.on || made is .None { h.palms.stops(); h.shown_feeling(mut frame) }", "if made is .None { h.palms.stops(); h.shown_feeling(mut frame) }", "a hum is given to the pad in the picture in which it is said, and stops in the picture in which the game stands", "f.felt.is_empty()"),
+    ("felt: a player's none is a little", "hand.blood", "        out.scaled(h.wanted(r.say))\n", "        out.scaled(std.f32.max(h.wanted(r.say), 0.1))\n", "how strongly the player wants it scales everything, at none nothing goes to the pad, and the world is the same", "strong"),
+    ("felt: a long row is forgotten when nothing more is said", "palms.blood", "    for m in p.seats { if !m.is_still() { goes_on = true } }\n", "", "a row goes on to its end though the game says nothing more, and only then nobody listens", "came at the ticks"),
+    ("felt: the hand does not wait for the sound", "palms.blood", "p.waits.push((p.made + ticks_later(p.late), outs))", "p.waits.push((p.made, outs))", "the hand waits for the sound of its tick, a trigger does not, and nothing is lost or twice when the sound is later or sooner", "knocks at"),
+    ("felt: every seat has the first one's", "palms.blood", "for h in s.felt_hums { if h.seat == seat {", "for h in s.felt_hums { if h.seat == 0 {", "each seat has its own", "p.now[2]"),
+]
+
+# What a finished game lets go of once it is on the chip (goods.blood).
+LEAN = "a finished game with one place holds nothing of what it put on the chip, and each picture is what it was"
+PLANTS += [
+    ("goods: a finished game keeps the pictures that the chip has", "goods.blood", "    for x in mut s.images { x.rgba = [] }\n", "", LEAN, "what is left"),
+    ("goods: it forgets how many meshes there are", "goods.blood", "    for x in mut s.solids { x = gfx.Solid { points: [], normals: [], corners: [] } }\n", "    s.solids = []\n", "what a finished game shows and lets rest lies with what stands, though its meshes were let go", "go to the chip with all kept"),
+    ("goods: one with several places lets go of them too", "goods.blood", "    if r.away.is_empty() {\n        g.lit.is_put()\n", "    if true {\n        g.lit.is_put()\n", "one with several places keeps all of it, for it comes back", "goods_tests.blood"),
+]
 planting.main("pkg/stage", "pkg/stage/src/", PLANTS)

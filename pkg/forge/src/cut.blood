@@ -1,0 +1,396 @@
+/// One body cut out of another, two made into one skin, or only what both have. Only triangles that meet the other body are cut, each along the line where they meet and no further; every other is kept or left away
+/// whole. It is reckoned in doubles, and every place that is found is looked up among those that are there, so both bodies end at the very same points. Both have to be closed, look out, and not run through themselves.
+namespace forge
+
+@derive(Copy) priv struct D { x: f64, y: f64, z: f64 }
+priv fn d_of(v: glb.Vec3) -> D { D { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+priv fn D.single(a: D) -> glb.Vec3 { glb.Vec3.new(a.x.to_f32(), a.y.to_f32(), a.z.to_f32()) }
+priv fn D.add(a: D, b: D) -> D { D { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+priv fn D.sub(a: D, b: D) -> D { D { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn D.scale(a: D, k: f64) -> D { D { x: a.x * k, y: a.y * k, z: a.z * k } }
+priv fn D.dot(a: D, b: D) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn D.cross(a: D, b: D) -> D { D { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+priv fn D.length(a: D) -> f64 { a.dot(a).sqrt() }
+priv fn D.unit(a: D) -> D { let l = a.length(); if l > 0.0 { a.scale(1.0 / l) } else { a } }
+priv fn D.same(a: D, b: D) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+priv fn D.before(a: D, b: D) -> bool { if a.x != b.x { a.x < b.x } else if a.y != b.y { a.y < b.y } else { a.z < b.z } }
+
+/// All places there are. One that is nearer than a hair to another IS that other.
+priv struct Places { at: Vec<D> = [], cells: Map<(i64, i64, i64), Vec<u32>> = Map.new(), eps: f64 }
+priv fn Places.cell(s: Places, p: D) -> (i64, i64, i64) { let w = s.eps * 4.0; ((p.x / w).floor().to_i64(), (p.y / w).floor().to_i64(), (p.z / w).floor().to_i64()) }
+priv fn Places.put(mut s: Places, p: D) -> D {
+    let (lo, hi) = (s.cell(p.sub(D { x: s.eps, y: s.eps, z: s.eps })), s.cell(p.add(D { x: s.eps, y: s.eps, z: s.eps })))
+    let (best, near): (Option<D>, f64) = (.None, s.eps)
+    for x in lo.0..=hi.0 { for y in lo.1..=hi.1 { for z in lo.2..=hi.2 { if s.cells.get_view((x, y, z)) is .Some(l) { for i in l { let d = s.at[i.to_u64()].sub(p).length(); if d <= near { near = d; best = .Some(s.at[i.to_u64()]) } } } } } }
+    if best is .Some(q) { return q }
+    let k = s.cell(p)
+    let had = s.cells.lookup(k) ?? []
+    had.push(s.at.len().to_u32())
+    s.cells.insert(k, had)
+    s.at.push(p)
+    p
+}
+
+/// A corner with all it knows. What a cut makes new lies between two that were there.
+@derive(Copy) priv struct Corner { p: D, u: f32, v: f32, way: glb.Vec3, paint: [f32; 4] }
+/// A flat piece of a triangle, no corner of it hollow.
+priv struct Flat { c: Vec<Corner> }
+/// A triangle, the way it looks and how far that plane is from the origin.
+@derive(Copy) priv struct Tri { c: [Corner; 3], n: D, w: f64 }
+
+/// The corner at a place in a triangle: what its three corners know, by how near they are.
+priv fn Tri.at(t: Tri, p: D) -> Corner {
+    let (a, b, c) = (t.c[0], t.c[1], t.c[2])
+    let all = b.p.sub(a.p).cross(c.p.sub(a.p)).dot(t.n)
+    let (kb, kc) = ((p.sub(a.p).cross(c.p.sub(a.p)).dot(t.n) / all).to_f32(), (b.p.sub(a.p).cross(p.sub(a.p)).dot(t.n) / all).to_f32())
+    let ka = 1.0 - kb - kc
+    let paint = { let o = a.paint; for i in 0..4u64 { o[i] = std.f32.clamp(a.paint[i] * ka + b.paint[i] * kb + c.paint[i] * kc, 0.0, 1.0) }; o }
+    Corner { p, u: a.u * ka + b.u * kb + c.u * kc, v: a.v * ka + b.v * kb + c.v * kc, way: a.way.scale(ka).add(b.way.scale(kb)).add(c.way.scale(kc)), paint }
+}
+priv fn Form.tris(f: Form, mut all: Places) -> Vec<Tri> {
+    let out: Vec<Tri> = []
+    for t in 0..f.triangles() {
+        let c = [f.corner(t * 3, mut all), f.corner(t * 3 + 1, mut all), f.corner(t * 3 + 2, mut all)]
+        let n = c[1].p.sub(c[0].p).cross(c[2].p.sub(c[0].p))
+        if !(n.length() > all.eps * all.eps) || c[0].p.same(c[1].p) || c[1].p.same(c[2].p) || c[2].p.same(c[0].p) { continue }
+        let u = n.unit()
+        out.push(Tri { c, n: u, w: u.dot(c[0].p) })
+    }
+    out
+}
+priv fn Form.corner(f: Form, k: u64, mut all: Places) -> Corner {
+    let i = f.idx[k].to_u64()
+    Corner { p: all.put(d_of(f.pos[i])), u: f.uv[i].0, v: f.uv[i].1, way: if i < f.way.len() { f.way[i] } else { glb.Vec3.ZERO }, paint: if i < f.paint.len() { f.paint[i] } else { [1.0, 1.0, 1.0, 1.0] } }
+}
+
+/// How far a place is on this side of each edge of a triangle, the least of the three: not below nought within it.
+priv fn Tri.within(t: Tri, p: D) -> f64 {
+    let least: f64 = 1.0e300
+    for i in 0..3u64 { let (a, b) = (t.c[i].p, t.c[(i + 1) % 3].p); let e = b.sub(a); least = std.f64.min(least, e.cross(p.sub(a)).dot(t.n) / e.length()) }
+    least
+}
+/// On which side one line passes another: 1 or -1, never nought. Asked for the same two edges by whichever triangles have them, and in whichever order, it is the same answer turned round as they are: so an edge that comes
+/// by where two triangles meet goes through exactly one of them, and they agree on which.
+priv fn passes(a: D, b: D, c: D, d: D) -> i32 {
+    let (flip, flop) = (b.before(a), d.before(c))
+    let (p, q) = if flip { (b, a) } else { (a, b) }
+    let (r, s) = if flop { (d, c) } else { (c, d) }
+    // And the same whichever of the two edges is asked about the other.
+    let turn = r.before(p) || (r.same(p) && s.before(q))
+    let (p, q, r, s) = if turn { (r, s, p, q) } else { (p, q, r, s) }
+    let v = q.sub(p).dot(r.sub(p).cross(s.sub(p)))
+    let sign: i32 = if v >= 0.0 { 1 } else { -1 }
+    if flip != flop { 0 - sign } else { sign }
+}
+/// Where the edges of `a` go through `b`.
+priv fn pierce(a: Tri, b: Tri, eps: f64, mut all: Places, mut out: Vec<D>) {
+    let d = [{ let q = b.n.dot(a.c[i].p) - b.w; if q.abs() <= eps { 0.0f64 } else { q } } for i in 0..3u64]
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let p = if d[i] == 0.0 { a.c[i].p } else if d[i] * d[j] < 0.0 {
+            // From the same end for the neighbour that has this edge too.
+            let (p, q, x, y) = if a.c[i].p.before(a.c[j].p) { (a.c[i].p, a.c[j].p, d[i], d[j]) } else { (a.c[j].p, a.c[i].p, d[j], d[i]) }
+            let o = [passes(a.c[i].p, a.c[j].p, b.c[k].p, b.c[(k + 1) % 3].p) for k in 0..3u64]
+            if o[0] != o[1] || o[1] != o[2] { continue }
+            p.add(q.sub(p).scale(x / (x - y)))
+        } else { continue }
+        if d[i] == 0.0 && b.within(p) < 0.0 - eps { continue }
+        let q = all.put(p)
+        if !out.any({ o => o.same(q) }) { out.push(q) }
+    }
+}
+/// What two triangles have in common: a line, or that they lie in one plane.
+priv enum Meets { Nothing, Line { a: D, b: D }, Flat }
+priv fn meets(a: Tri, b: Tri, eps: f64, mut all: Places) -> Meets {
+    let (over, under, flat) = (false, false, 0u64)
+    for c in a.c { let q = b.n.dot(c.p) - b.w; if q > eps { over = true } else if q < 0.0 - eps { under = true } else { flat += 1 } }
+    if flat == 3 { return .Flat }
+    if flat == 0 && over != under { return .Nothing }
+    let p: Vec<D> = []
+    pierce(a, b, eps, mut all, mut p)
+    pierce(b, a, eps, mut all, mut p)
+    if p.len() < 2 { return .Nothing }
+    // The two that lie furthest apart.
+    let (i, j, far) = (0u64, 1u64, -1.0f64)
+    for x in 0..p.len() { for y in 0..x { let d = p[x].sub(p[y]).length(); if d > far { far = d; i = y; j = x } } }
+    .Line { a: p[i], b: p[j] }
+}
+/// Cuts those pieces of a triangle that a line really runs through.
+priv fn cut_along(t: Tri, a: D, b: D, eps: f64, mut all: Places, mut pieces: Vec<Flat>) {
+    let way = b.sub(a)
+    let long = way.length()
+    if long <= eps { return }
+    let along = way.scale(1.0 / long)
+    let m = t.n.cross(along).unit()
+    for k in 0..pieces.len() {
+        let (over, under) = (false, false)
+        let d = [{ let q = m.dot(c.p.sub(a)); if q > eps { over = true; q } else if q < 0.0 - eps { under = true; q } else { 0.0 } } for c in pieces[k].c]
+        if !over || !under { continue }
+        let (x, y): (Vec<Corner>, Vec<Corner>) = ([], [])
+        let (lo, hi) = (1.0e300f64, -1.0e300f64)
+        let n = pieces[k].c.len()
+        for i in 0..n {
+            let j = (i + 1) % n
+            let (p, q) = (pieces[k].c[i], pieces[k].c[j])
+            if d[i] >= 0.0 { x.push(p) }
+            if d[i] <= 0.0 { y.push(p) }
+            if d[i] == 0.0 { let s = along.dot(p.p.sub(a)); lo = std.f64.min(lo, s); hi = std.f64.max(hi, s) }
+            if d[i] * d[j] < 0.0 {
+                let (e, f, g, h) = if p.p.before(q.p) { (p.p, q.p, d[i], d[j]) } else { (q.p, p.p, d[j], d[i]) }
+                let c = t.at(all.put(e.add(f.sub(e).scale(g / (g - h)))))
+                x.push(c)
+                y.push(c)
+                let s = along.dot(c.p.sub(a))
+                lo = std.f64.min(lo, s)
+                hi = std.f64.max(hi, s)
+            }
+        }
+        // The line's own part has to lie in the piece, and not only its way on.
+        if std.f64.min(hi, long) - std.f64.max(lo, 0.0) <= eps { continue }
+        let (x, y) = (without_twins(x), without_twins(y))
+        if x.len() < 3 || y.len() < 3 { continue }
+        pieces[k] = Flat { c: x }
+        pieces.push(Flat { c: y })
+    }
+}
+priv fn without_twins(c: [Corner]) -> Vec<Corner> { let o: Vec<Corner> = []; for i in 0..c.len() { if !c[i].p.same(c[(i + c.len() - 1) % c.len()].p) { o.push(c[i]) } }; o }
+
+/// Where a piece lies: out of the other body, in it, or on its skin, which looks the same way there or against it.
+@derive(Copy, Eq) priv enum Lies { Out, In, With, Against }
+/// The other body, to be asked.
+priv struct Other { tris: Vec<Tri>, tree: glb.Tree }
+priv fn Other.of(move tris: Vec<Tri>) -> Other {
+    let p: Vec<glb.Vec3> = []
+    for t in tris { for c in t.c { p.push(c.p.single()) } }
+    let tree = glb.Tree.of(p, [i.to_u32() for i in 0..p.len()])
+    Other { tris, tree }
+}
+priv fn Other.asks(o: Other, middle: D, n: D, flats: [u32], eps: f64, mut w: glb.Work) -> Lies {
+    for k in flats { let t = o.tris[k.to_u64()]; if (t.n.dot(middle) - t.w).abs() <= eps * 2.0 && t.within(middle) >= 0.0 - eps { return if t.n.dot(n) > 0.0 { .With } else { .Against } } }
+    if o.tree.inside(middle.single(), mut w) { .In } else { .Out }
+}
+/// All pieces of one body, each with where it lies. Those that meet nothing go by their neighbours: one that is asked answers for all it hangs together with.
+priv fn sorted(mine: [Tri], other: Other, eps: f64, mut all: Places) -> Vec<(Flat, Lies)> {
+    let w = glb.Work { left: 4_000_000_000 }
+    let out: Vec<(Flat, Lies)> = []
+    let near: Vec<u32> = []
+    let whole: Vec<bool> = [true for _t in mine]
+    for i in 0..mine.len() {
+        let t = mine[i]
+        let (lo, hi) = (t.c[0].p.single().min(t.c[1].p.single()).min(t.c[2].p.single()), t.c[0].p.single().max(t.c[1].p.single()).max(t.c[2].p.single()))
+        let more = glb.Vec3.splat((eps * 4.0).to_f32() + hi.sub(lo).length() * 0.000001)
+        other.tree.meet(lo.sub(more), hi.add(more), mut near, mut w)
+        near.sort()
+        let (lines, flats): (Vec<(D, D)>, Vec<u32>) = ([], [])
+        for k in near { match meets(t, other.tris[k.to_u64()], eps, mut all) {
+            .Nothing => {},
+            .Line { a, b } => { lines.push((a, b)) },
+            .Flat => { flats.push(k); let q = other.tris[k.to_u64()]; for e in 0..3u64 { lines.push((q.c[e].p, q.c[(e + 1) % 3].p))} },
+        } }
+        if lines.is_empty() { continue }
+        whole[i] = false
+        let pieces: Vec<Flat> = [Flat { c: [t.c[0], t.c[1], t.c[2]] }]
+        for l in lines { cut_along(t, l.0, l.1, eps, mut all, mut pieces) }
+        let lies = [other.asks(middle_of_piece(q), t.n, flats, eps, mut w) for q in pieces]
+        mend_pieces(t, mut pieces, mut lies)
+        for k in 0..pieces.len() { out.push((Flat { c: pieces[k].c.clone() }, lies[k])) }
+    }
+    // The rest hangs together over edges that no cut touches.
+    let edge: Map<((u64, u64, u64), (u64, u64, u64)), u32> = Map.new()
+    for i in 0..mine.len() { if whole[i] { for e in 0..3u64 { edge.insert((bits(mine[i].c[e].p), bits(mine[i].c[(e + 1) % 3].p)), i.to_u32()) } } }
+    let known: Vec<bool> = [false for _t in mine]
+    for i in 0..mine.len() {
+        if !whole[i] || known[i] { continue }
+        let (patch, at_): (Vec<u64>, u64) = ([i], 0)
+        known[i] = true
+        while at_ < patch.len() {
+            for e in 0..3u64 { if edge.lookup((bits(mine[patch[at_]].c[(e + 1) % 3].p), bits(mine[patch[at_]].c[e].p))) is .Some(k) { if !known[k.to_u64()] { known[k.to_u64()] = true; patch.push(k.to_u64()) } } }
+            at_ += 1
+        }
+        // Its largest triangle speaks for it: a place in the middle of that is the furthest from any edge.
+        let (best, most) = (i, -1.0f64)
+        for k in patch { let a = mine[k].c[1].p.sub(mine[k].c[0].p).cross(mine[k].c[2].p.sub(mine[k].c[0].p)).length(); if a > most { most = a; best = k } }
+        let t = mine[best]
+        let lies = other.asks(t.c[0].p.add(t.c[1].p).add(t.c[2].p).scale(1.0 / 3.0), t.n, [], eps, mut w)
+        for k in patch { out.push((Flat { c: [mine[k].c[0], mine[k].c[1], mine[k].c[2]] }, lies)) }
+    }
+    out
+}
+priv fn bits(p: D) -> (u64, u64, u64) { ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()) }
+priv fn middle_of_piece(f: Flat) -> D { let s = D { x: 0.0, y: 0.0, z: 0.0 }; for c in f.c { s = s.add(c.p) }; s.scale(1.0 / f.c.len().to_f64()) }
+/// Pieces of one triangle that lie alike and side by side become one again, where that has no hollow corner: a cut runs through a whole piece, and most of it was not needed.
+priv fn mend_pieces(t: Tri, mut pieces: Vec<Flat>, mut lies: Vec<Lies>) {
+    let again = pieces.len() < 600
+    while again {
+        again = false
+        let i: u64 = 0
+        while i < pieces.len() {
+            let j = i + 1
+            while j < pieces.len() {
+                if lies[i] == lies[j] && one_of(t, pieces[i], pieces[j]) is .Some(f) {
+                    pieces[i] = move f
+                    pieces = [Flat { c: pieces[k].c.clone() } for k in 0..pieces.len() if k != j]
+                    lies = [lies[k] for k in 0..lies.len() if k != j]
+                    again = true
+                } else { j += 1 }
+            }
+            i += 1
+        }
+    }
+}
+priv fn one_of(t: Tri, a: Flat, b: Flat) -> Option<Flat> {
+    let (n, m) = (a.c.len(), b.c.len())
+    for i in 0..n { for j in 0..m {
+        if !a.c[i].p.same(b.c[(j + 1) % m].p) || !a.c[(i + 1) % n].p.same(b.c[j].p) { continue }
+        let out: Vec<Corner> = []
+        for k in 0..n - 1 { out.push(a.c[(i + 1 + k) % n]) }
+        out.push(a.c[i])
+        for k in 0..m - 2 { out.push(b.c[(j + 2 + k) % m]) }
+        // Now without the corner that is there twice, and none may be hollow.
+        let l = without_twins(out)
+        for k in 0..l.len() {
+            let (p, q, r) = (l[k].p, l[(k + 1) % l.len()].p, l[(k + 2) % l.len()].p)
+            let (d, e) = (q.sub(p), r.sub(q))
+            if d.cross(e).dot(t.n) < -1.0e-9 * d.length() * e.length() { return .None }
+        }
+        return .Some(Flat { c: l })
+    } }
+    .None
+}
+
+@derive(Copy, Eq) priv enum Both { One, Less, Common }
+priv fn joined_by(a: Form, b: Form, how: Both) -> Form {
+    let size = std.f32.max(a.size(), b.size()).to_f64()
+    if a.is_empty() || b.is_empty() || size == 0.0 { return if how is .Common { Form { stuff: a.stuff.clone(), sharp: a.sharp } } else if how is .One && a.is_empty() { b.clone() } else { a.clone() } }
+    let eps = size * 0.0000004
+    let all = Places { eps }
+    let (p, q) = (a.tris(mut all), b.tris(mut all))
+    let (first, second) = (Other.of(p.clone()), Other.of(q.clone()))
+    let kept: Vec<(Flat, bool)> = []
+    for f in sorted(p, second, eps, mut all) { let k = match how { .One => f.1 is .Out | .With, .Less => f.1 is .Out | .Against, .Common => f.1 is .In | .With }; if k { kept.push((Flat { c: f.0.c.clone() }, false)) } }
+    for f in sorted(q, first, eps, mut all) { let k = match how { .One => f.1 is .Out, .Less | .Common => f.1 is .In }; if k { kept.push((Flat { c: f.0.c.clone() }, how is .Less)) } }
+    let (painted_, brushed_) = (a.paint.len() > 0 || b.paint.len() > 0, a.way.len() > 0 || b.way.len() > 0)
+    let word = match how { .Less => "without", .One => "fused", .Common => "common" }
+    let wrong = if !a.wrong.is_empty() { a.wrong.clone() } else if !b.wrong.is_empty() { b.wrong.clone() } else if a.gapes() is .Some(p) { "`.$word(..)` wants closed bodies, and the one it stands behind is open at ${told(p)}: give it a thickness first, `.thick(0.002)`" } else if b.gapes() is .Some(p) { "`.$word(..)` wants closed bodies, and the one in its brackets is open at ${told(p)}: close its ends, or give it a thickness" } else { "" }
+    let out = Form { stuff: a.stuff.clone(), sharp: a.sharp, wrong }
+    // Corners of others that lie on an edge are put into it, so that no light comes through.
+    let on = Edges.of(kept, size / 40.0)
+    for k in kept {
+        let c: Vec<Corner> = []
+        let n = k.0.c.len()
+        for i in 0..n { c.push(k.0.c[i]); on.between(k.0.c[i], k.0.c[(i + 1) % n], eps, mut c) }
+        if k.1 { c.reverse() }
+        let start = out.pos.len().to_u32()
+        for q in c { let _ = out.put(q.p.single(), q.u, q.v); if painted_ { out.paint.push(q.paint) }; if brushed_ { out.way.push(q.way.normalize_or_zero()) } }
+        fan(c, start, mut out)
+    }
+    healed(move out).smooth(a.sharp)
+}
+/// A triangle whose three corners lie on one line has no light of its own, and left away it would leave a crack: its middle corner is given to the neighbour over its long side, which becomes two.
+priv fn healed(move f: Form) -> Form {
+    for _round in 0..12u32 {
+        let place = glb.same_places(f.pos, std.f32.max(f.size() * 0.000005, 1.0e-7))
+        let of: Map<u64, u32> = Map.new()
+        for c in 0..f.idx.len() { of.insert(key(place[f.idx[c].to_u64()], place[f.idx[next(c)].to_u64()]), (c / 3).to_u32()) }
+        let (gone, more, touched): (Vec<bool>, Vec<u32>, Vec<bool>) = ([false for _t in 0..f.triangles()], [], [false for _t in 0..f.triangles()])
+        for t in 0..f.triangles() {
+            let v = [f.idx[t * 3], f.idx[t * 3 + 1], f.idx[t * 3 + 2]]
+            let q = [place[v[0].to_u64()], place[v[1].to_u64()], place[v[2].to_u64()]]
+            if touched[t] || q[0] == q[1] || q[1] == q[2] || q[2] == q[0] { continue }
+            let p = [f.pos[q[0].to_u64()], f.pos[q[1].to_u64()], f.pos[q[2].to_u64()]]
+            let long = [p[1].distance(p[0]), p[2].distance(p[1]), p[0].distance(p[2])]
+            let e: u64 = if long[0] >= long[1] && long[0] >= long[2] { 0 } else if long[1] >= long[2] { 1 } else { 2 }
+            if p[1].sub(p[0]).cross(p[2].sub(p[0])).length() > long[e] * long[e] * 0.0000005 { continue }
+            // The long side goes from corner e to the next; the third lies on it.
+            let (a, b, m) = (q[e], q[(e + 1) % 3], v[(e + 2) % 3])
+            let .Some(u0) = of.lookup(key(b, a)) else { continue }
+            let u = u0.to_u64()
+            if u == t || touched[u] { continue }
+            for k in 0..3u64 { if place[f.idx[u * 3 + k].to_u64()] == b && place[f.idx[u * 3 + (k + 1) % 3].to_u64()] == a {
+                let (x, y, z) = (f.idx[u * 3 + k], f.idx[u * 3 + (k + 1) % 3], f.idx[u * 3 + (k + 2) % 3])
+                for i in [x, m, z, m, y, z] { more.push(i) }
+                gone[u] = true
+                gone[t] = true
+                touched[u] = true
+                touched[t] = true
+                break
+            } }
+        }
+        if more.is_empty() { return f }
+        let idx: Vec<u32> = []
+        for t in 0..f.triangles() { if !gone[t] { for k in 0..3u64 { idx.push(f.idx[t * 3 + k]) } } }
+        idx.append_move(move more)
+        f.idx = move idx
+    }
+    f
+}
+/// All corners in cells, to ask which of them lie on an edge.
+priv struct Edges { at: Vec<D> = [], cells: Map<(i64, i64, i64), Vec<u32>> = Map.new(), wide: f64 }
+priv fn Edges.of(all: [(Flat, bool)], wide: f64) -> Edges {
+    let s = Edges { wide }
+    let seen: Set<(u64, u64, u64)> = Set.new()
+    for l in all { for c in l.0.c { if seen.insert(bits(c.p)) { let k = s.cell(c.p); let had = s.cells.lookup(k) ?? []; had.push(s.at.len().to_u32()); s.cells.insert(k, had); s.at.push(c.p) } } }
+    s
+}
+priv fn Edges.cell(s: Edges, p: D) -> (i64, i64, i64) { ((p.x / s.wide).floor().to_i64(), (p.y / s.wide).floor().to_i64(), (p.z / s.wide).floor().to_i64()) }
+priv fn Edges.between(s: Edges, a: Corner, b: Corner, eps: f64, mut out: Vec<Corner>) {
+    let d = b.p.sub(a.p)
+    let long = d.length()
+    let e = D { x: eps, y: eps, z: eps }
+    let (l, h) = (s.cell(D { x: std.f64.min(a.p.x, b.p.x), y: std.f64.min(a.p.y, b.p.y), z: std.f64.min(a.p.z, b.p.z) }.sub(e)), s.cell(D { x: std.f64.max(a.p.x, b.p.x), y: std.f64.max(a.p.y, b.p.y), z: std.f64.max(a.p.z, b.p.z) }.add(e)))
+    let found: Vec<(f64, D)> = []
+    for x in l.0..=h.0 { for y in l.1..=h.1 { for z in l.2..=h.2 { if s.cells.get_view((x, y, z)) is .Some(list) { for i in list {
+        let p = s.at[i.to_u64()]
+        if p.same(a.p) || p.same(b.p) { continue }
+        let t = p.sub(a.p).dot(d) / (long * long)
+        if t > 0.0 && t < 1.0 && p.sub(a.p).sub(d.scale(t)).length() <= eps { found.push((t, p)) }
+    } } } } }
+    found.sort_by { (x: (f64, D), y: (f64, D)) -> Ordering => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } }
+    for q in found {
+        let t = q.0.to_f32()
+        let paint = { let o = a.paint; for i in 0..4u64 { o[i] = a.paint[i] + (b.paint[i] - a.paint[i]) * t }; o }
+        out.push(Corner { p: q.1, u: a.u + (b.u - a.u) * t, v: a.v + (b.v - a.v) * t, way: a.way.lerp(b.way, t), paint })
+    }
+}
+/// A piece without hollow corners as triangles. Corners may lie on one line; an ear is taken off where it is fattest, and never one that leaves only a line.
+priv fn fan(c: [Corner], first: u32, mut f: Form) {
+    let left: Vec<u64> = [i for i in 0..c.len()]
+    let n = { let s = D { x: 0.0, y: 0.0, z: 0.0 }; for i in 1..c.len() - 1 { s = s.add(c[i].p.sub(c[0].p).cross(c[i + 1].p.sub(c[0].p))) }; s.unit() }
+    while left.len() > 3 {
+        let (best, most, m, whole) = (0u64, -1.0f64, left.len(), 0.0f64)
+        for i in 1..m - 1 { whole += c[left[i]].p.sub(c[left[0]].p).cross(c[left[i + 1]].p.sub(c[left[0]].p)).dot(n) }
+        for i in 0..m {
+            let (a, b, d) = (c[left[(i + m - 1) % m]].p, c[left[i]].p, c[left[(i + 1) % m]].p)
+            let area = b.sub(a).cross(d.sub(b)).dot(n)
+            let fat = if whole - area < whole * 0.0001 { -0.5f64 } else { area / std.f64.max(b.sub(a).dot(b.sub(a)) + d.sub(b).dot(d.sub(b)) + a.sub(d).dot(a.sub(d)), 1.0e-300) }
+            if fat > most { most = fat; best = i }
+        }
+        f.tri(first + left[(best + m - 1) % m].to_u32(), first + left[best].to_u32(), first + left[(best + 1) % m].to_u32())
+        left = [left[i] for i in 0..m if i != best]
+    }
+    if left.len() == 3 { f.tri(first + left[0].to_u32(), first + left[1].to_u32(), first + left[2].to_u32()) }
+}
+
+/// This body without what the other fills: a window, a drilled hole, a bite. Both must be closed; one that is open is refused when the model is written. The walls of the hole have the other's picture and colour, and this one's stuff.
+pub fn Form.without(f: Form, tool: Form) -> Form { joined_by(f, tool, .Less) }
+/// Both as ONE skin, with nothing left inside.
+pub fn Form.fused(f: Form, other: Form) -> Form { joined_by(f, other, .One) }
+/// Only what both of them fill.
+pub fn Form.common(f: Form, other: Form) -> Form { joined_by(f, other, .Common) }
+priv fn told(p: glb.Vec3) -> str { "(${(p.x * 1000.0).round() / 1000.0 + 0.0}, ${(p.y * 1000.0).round() / 1000.0 + 0.0}, ${(p.z * 1000.0).round() / 1000.0 + 0.0})" }
+/// Where a body is open, if it is so by more than a crumb.
+priv fn Form.gapes(f: Form) -> Option<glb.Vec3> {
+    let place = glb.same_places(f.pos, std.f32.max(f.size() * 0.000005, 1.0e-7))
+    let have: Map<u64, i32> = Map.new()
+    for c in 0..f.idx.len() {
+        let (a, b) = (place[f.idx[c].to_u64()], place[f.idx[next(c)].to_u64()])
+        have.insert(key(a, b), (have.lookup(key(a, b)) ?? 0) + 1)
+        have.insert(key(b, a), (have.lookup(key(b, a)) ?? 0) - 1)
+    }
+    let (long, at_): (f32, Option<glb.Vec3>) = (0.0, .None)
+    for c in 0..f.idx.len() {
+        let (a, b) = (place[f.idx[c].to_u64()], place[f.idx[next(c)].to_u64()])
+        if a != b && (have.lookup(key(a, b)) ?? 0) > 0 { long += f.pos[a.to_u64()].distance(f.pos[b.to_u64()]); if at_ is .None { at_ = .Some(f.pos[a.to_u64()]) } }
+    }
+    if long > f.size() * 0.05 { at_ } else { .None }
+}

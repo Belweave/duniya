@@ -68,6 +68,8 @@ provide { std.Unsafe } { provide { gfx.Below, gfx.Gpu.Bgpu(gfx.Target.OffScreen)
 } }
 ```
 
+What stands by the thousand and is a simpler mesh further away is one thing, not one for each mesh: `gfx.Thing { solid: near, far: 20.0, then: [.Some(gfx.Step { solid: middle, far: 60.0 }), .Some(gfx.Step { solid: distant, far: 200.0 }), .None], .. }`. It costs one record on the chip, and is always seen as exactly one of them.
+
 | Name | What it is | Example |
 |---|---|---|
 | `Gpu` | The service. Code that draws writes `needs { gfx.Gpu }`. Ops: `chip()`, `draw`, `present`, `present_and_read`. | `gfx.Gpu.chip()` → `Apple M3 (Metal)` |
@@ -293,6 +295,9 @@ blood build yard.main --release -o out/yard && out/yard      # out/yard.png, off
 |---|---|
 | like giants' stones, or like sand | `repeats`. `scenery.flat` and `scenery.standing` have one picture over all of them; a shape of `scenery` that is put down with `put` has one a metre |
 | smeared when it moves | `before` or `camera_before` is not the frame before's |
+| like matt plastic, where it should be lacquer, a glaze or a waxed floor | it has one skin. Leave it `rough` 0.3 to 0.6 and give it `coat: 1.0`: a clear smooth skin with its own sheen, which mirrors the sky more the flatter one looks along it |
+| like grey plastic, where it should be chrome | `rough` is over 0.1, or there is no sky to mirror (`Frame.dome`): in even light a perfect mirror is one even grey |
+| veiled, where there is glass in a case or under a roof | it mirrors open sky, for the frame knows nothing of so small a roof: `shut: 0.9`. Lamps still shine on it |
 | as if things floated | the main lamp has no `contact`, or `hidden_within` is 0 |
 | spotted, or noisy at its first picture | fog, shadows and the upscale gather over frames: draw a second of them first |
 | milky before a sign | see 6 |
@@ -312,7 +317,7 @@ a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
 | `Solid.coarsen()` | Makes coarser meshes of a mesh, before `add_solid`; `coarsen(true)` for one that no picture lies on. Without it a mesh is drawn as it is, however far away. `Solid.takes()` says how many points and corners all of them want in `Sizes`. | `ball.coarsen()` |
 | `Thing.coarse`, `Frame.coarse` | How many dots of the picture a coarser mesh may be off, 1; 0 is never one. The two are multiplied. | `gfx.Thing { coarse: 3.0, ..t }` |
 | `Place` | `position`, `rotation`, `scale`. | `gfx.Place { position: gfx.v3(0.0, 1.0, 0.0), scale: gfx.v3(2.0, 1.0, 1.0) }` |
-| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `glow_picture` (where and in what colour it glows), `wet` 0, `water_size` 1 (0.1 for a model on a table), `porosity` 0.5, `thin` 0 (light on its back comes through: cloth, paper), `clear` 0 (above 0 it is glass), `picture`, `detail`, `bump` 1, `repeats` 1; for what somebody brings `surface`, `cut` 0, `ends` ([below](#brought-surfaces)); and `skin` 0, `inside`, `shader`, `own` ([below](#a-look-of-ones-own)). | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
+| `Material` | `base`, `rough` 0.6, `metal` 0, `glow`, `glow_picture` (where and in what colour it glows), `wet` 0, `water_size` 1 (0.1 for a model on a table), `porosity` 0.5, `thin` 0 (light on its back comes through: cloth, paper), `clear` 0 (above 0 it is glass), `airy` 0 and `fades` 0 (of what is clear and glows: light in the air, seen most in its middle, none at its outline), `picture`, `detail`, `bump` 1, `repeats` 1; for what somebody brings `surface`, `cut` 0, `ends` ([below](#brought-surfaces)); and `skin` 0, `inside`, `shader`, `own` ([below](#a-look-of-ones-own)). | `gfx.Material { base: gfx.rgb(0.9, 1.0, 0.95), rough: 0.05, clear: 0.97 }` |
 | `Lamp` | `id` (the same from frame to frame), `position`, `colour` (at one metre), `radius`, `kind`, `shadow`, `reach`, `in_fog` 1, `fast`, `contact` 0, `source` 0. | above |
 | `LampKind` | `.Round`, or `.Cone { towards, inner, outer }` in radians from its middle. | above |
 | `Shadow` | `.Never`, or `.Wanted(priority)`: a map if one is free, by priority and then by size on the picture. | `shadow: .Wanted(2)` |
@@ -369,6 +374,7 @@ moves draws none of them anew, and writes nothing for them. A place where no lam
 
 | Name | What it is | Example |
 |---|---|---|
+| `Frame.wind`, `.wind_gone`, `.went` | Metres a second that the air goes, for things that `sways`; how many metres it has gone, on which gusts ride (not said: as if it had always blown so); and marks of what went through (`Went`, the youngest first, at most `WENT_MOST`), which parts what sways for a second. | `f.wind = gfx.v3(4.0, 0.0, 0.0)` |
 | `Frame.reckon`, `Reckon` | How many dots: `most` (0: as `Sizes` says), and with `least` and `ms` as many of them as keep a window's frame under so many milliseconds of the chip. It goes down within half a second and up a step at a time after seconds of ease, and not for a while after it had to go down, longer each time. Only `present` does this; `draw`, `film` and what is read back have `most`. | `reckon: gfx.Reckon { most: 1000000, least: 300000, ms: 12.0 }` |
 | `Frames.steady()`, `Frames.took(ms)` | How that went, and `.words()` for a receipt; and a time that is told instead of the chip's own, for a test or a machine whose chip keeps none. | `gfx.Frames.steady().words()` |
 | `Frame.lit`, `LitBy` | What light does to a surface: `.Lamps` (ours), `.Nothing` (each its own colour), `.Own(shader)`: the caller's `light_of` for each lamp that reaches a dot. With no air, glass, particles, glare or lens in it such a frame is one pass over the things, straight to what is shown. | `lit: .Own(gfx.ShaderId { index: 0 })` |
@@ -394,6 +400,22 @@ frame.views = [left, right, map, screen]
 `key` is what it keeps from frame to frame under, `at` its place in shares of the picture, a later one over an earlier one; one of no width is not drawn. `to` puts it on a picture that a material wears (`glow_picture`), drawn only
 when that is seen; `shown` says as what: `.Seen` a screen, `.Light` an opening, `.Turned` a mirror. `deep` is how often it is drawn in itself. `Thing.hidden_in` has a bit for each view that a thing is not seen in (`View.bit`).
 `Frames.read_of(key, which)` reads one back. `Drew.views` says how many were drawn.
+
+### How a picture is made
+
+`Frame.xray` lays views of its own making over the finished picture (`xray.blood`): the edges of every triangle, clay, only light, which mesh each thing is drawn by now, how often a dot is drawn over, eighteen in all.
+Each is a layer with a part of the picture (a line that has crossed it, a circle, a box), so a wipe between two shows one moment. A frame that names none has no pass, no picture and no shader of it, and is the same to the bit.
+
+```blood
+f.xray = .Some(gfx.Xray.of([gfx.XrayLayer { view: .Clay, part: .Line { gone: 0.4, turn: 0.0 }, rim: 2.0 }, gfx.XrayLayer { view: .Wire, much: 0.5 }]))
+```
+
+**A second eye** (`Xray.eye`): the picture is seen from there, while `Frame.camera` still decides what is drawn, by which mesh and with which shadows; what that leaves out is gone, or a thin ghost. Its pyramid, the groups that stand
+and boxes of the caller's own (`Frame.cells`, by their `XrayState`) are drawn in lines. All of it is read from the frame's own lists after they were made. `Xray.counts` has them counted (`Drew.counts`, and by mesh `Frames.counted_by`).
+
+For whoever keeps a world that comes and goes: `Frame.states` says of things, by their numbers, whether they are wanted, on their way, there or going (`XrayRange`), and the view `.Memory` shows each in that colour, ghosts too.
+
+`Rgba16Float` with four looks a dot at the shown size is what forms are drawn on: for films, not for play. Particles and throngs are in `.Wire`, `.Heat` and `.Effects`, each placed by the very stage that draws it.
 
 ### A look of one's own
 
@@ -426,6 +448,25 @@ All of it is off until a frame asks, and a frame that does not is drawn to the d
 | `Image` | `rgba`, `Sizes.image_dots` square, or `Sizes.large_dots` with `large`. `copies`: how its smaller copies are made. A `picture` is sRGB; a `detail` is lean along u, lean along v, roughness, height. | `gfx.Image { rgba: bytes }` |
 | `waves(u, v, across, down, seed)` | Smooth unevenness, 0 to 1, that repeats at the edges: for pictures made by rule. | `gfx.waves(0.3, 0.7, 5, 7, 1)` |
 | `SolidId`, `ImageId` | The handles. They stay good as long as the layer does. | |
+
+### Many moving parts, few calls (`bunch.blood`)
+
+```blood
+let bunch = gfx.Frames.add_bunch(parts, solids, false)?            // the meshes of one machine, which are on the chip already; `solids`: all meshes in the order in which they went there
+f.bunches.push(gfx.Bunched { bunch, first: f.things.len().to_u32() })
+for i in 0..parts.len() { f.things.push(gfx.Thing { now: .., before: .., ..gfx.Thing.still(parts[i], stuff[i], ..) }) }
+```
+
+One mesh is one call, so a machine of 300 parts that each move by themselves was 300 calls in the picture and in every shadow map. As a bunch it is a call for each way its parts are drawn: by the engine's
+surface, by each of the game's own, with holes; and one more for each fineness and each long stretch of parts that nobody sees. A material is a number and costs no call. Each part stays a `Thing`: it is culled,
+hidden, made coarser, casts and says how it moved by itself, and `whose_at` knows it. Glass among the parts is drawn by itself, as all glass is. The picture is the same to the bit. A frame that names no bunch has no
+second form of a shader compiled. At most 1,024 meshes in a bunch, none with bones.
+
+**A land cut into tiles** is as many meshes as it has tiles, and each stands in one place. `add_bunch(tiles, solids, true)`, and `Frame.tiled` says of which materials they are: then what a view sees of it is a few calls,
+and no frame names a tile. The stage does so with every piece of a level that a `.land` file has.
+
+`look frame bunch --still 220 --moving 80` draws such a machine both ways by turns: 1,485 calls and 43, with the same triangles (x86-64 Linux, 30 December 2026). `Packs.calls` and `Packs.cast_calls` say how many
+a frame took. What a chip saves by it was not measured yet: Mesa's software chip says nothing of that. The stage makes a bunch of every model whose line in the level has `.parts(..)`.
 
 ### Brought surfaces
 
@@ -526,7 +567,25 @@ from Bones, an engine in Blood under the MIT licence: [COPIED.md](COPIED.md) say
 
 ### Skin
 
-A mesh whose points go with bones (`Solid.joints`, `Solid.weights`: four a point) is bent on the chip, before everything else, by one compute pass for all figures (`src/skin.blood`).
+How a point finds its place is asked in `placing_now`, `place_now` and `place_before` of `MESH_WGSL`, and what every mesh with points of its own shares is `src/own_points.blood`: two sets of them, written by turns before anything is drawn.
+A new way of placing points is a file of its own that calls `own_span`, `takes_turn` and has its line in `record_own_points`.
+
+**To hang on joints** is the way for whatever has any (`src/hung.blood`): the vertex stage takes each point to where the joints have it, so all share the mesh.
+
+```blood
+let body = gfx.Frames.add_solid(mesh)?          // with joints and weights
+frame.poses.push(gfx.Pose { bones, before, centre, radius, dyes })
+frame.things.push(gfx.Thing { pose: frame.poses.len().to_u32(), ..gfx.Thing.still(body, material, place) })
+```
+
+| Name | What it is |
+|---|---|
+| `Frame.poses`, `Pose` | How somebody stands: of each bone three rows of four, from where the point was modelled to where it is; the same in the frame before, or nothing for one who was not there; a ball that holds it all; and the colours of its parts |
+| `Thing.pose` | Which of them it hangs on, from 1; several things may name one |
+| `Solid.parts`, `Pose.dyes` | Which named part each point is of, and what colour each part has on this one |
+| `Solid.limp` | Its joints from this number on are threads of cloth: a coarser mesh needs fewer corners among them |
+
+**To have points of its own** is the other way, one compute pass before everything else (`src/skin.blood`), and what hanging is held against in a test. Each figure is a copy with two more sets of the points.
 
 ```blood
 let body = gfx.Frames.add_solid(mesh)?          // with joints and weights; drawn by itself it stands as it was modelled
@@ -540,7 +599,7 @@ frame.bends.push(gfx.Bend { solid: one, bones, centre, radius })
 | `Bend` | How a figure stands in this frame: of each bone three rows of four, from where the point was modelled to where it is; and a ball that holds it all, for what is left out of the picture is left out by it |
 | `Frame.bends` | One for each figure that has moved. One that is not in it stands as it stood |
 | `Frames.add_bent(of)` | Two sets of points, written by turns: the last frame's are still there, so the motion of every point is known and nothing smears. After a cut, or a frame in which it was not bent, it has none |
-| `Sizes.skinned`, `bends`, `bones` | Room for points with bones, and for the figures and all their bones in one frame. 0 unless asked for |
+| `Sizes.skinned`, `bends`, `bones` | Room for points with bones, and for the figures and all their bones in one frame. 0 unless asked for; a frame with more bones gets the room |
 
 A shadow map is drawn anew when a figure in its cone stands otherwise. Bones that stretch one way only bend the normals a little wrong. No morphs.
 

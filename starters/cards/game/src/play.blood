@@ -1,0 +1,135 @@
+/// HOW IT GOES: who is to play, what happens to a card that is played, when it is counted. One thing after another, each with its time, so that an eye can follow.
+namespace game
+
+/// Whose a card is, and where: in the pack, in a hand, on the table, in a pile.
+@derive(Copy, Eq, Show, std.Json) pub enum Lies { Pack, Yours, Its, Table, YourPile, ItsPile }
+@derive(Copy, Eq, Show, std.Json) pub enum Phase { Asks, Deals, You, Thinks, Lays, Counts, Over }
+@derive(Copy, Eq, Show, std.Json) pub struct Card { lies: Lies = .Pack, slot: u32 = 0 }
+@derive(Eq, Show, std.Json) pub struct Heard { what: str, high: f32 = 1.0 }
+
+fn pack() -> Vec<Card> { [Card { slot: i.to_u32() } for i in 0..MANY] }
+
+@derive(std.Json)
+pub struct State {
+    say: kit.Say = kit.Say {},
+    phase: Phase = .Asks,
+    /// Ticks in this phase.
+    clock: u32 = 0,
+    temper: u32 = AWAKE,
+    cards: Vec<Card> = pack(),
+    /// The pack from the top, and whose turn it is: 0 you, 1 the owl. Who began this round, and who took last.
+    deck: Vec<u64> = [],
+    turn: u32 = 0, first: u32 = 1, last: u32 = 0,
+    /// The card that is being played, and what it takes.
+    played: Option<u64> = .None,
+    taking: Vec<u64> = [],
+    crossed: Vec<u64> = [],
+    sweeps: Vec<u32> = [0, 0],
+    points: Vec<u32> = [0, 0],
+    lines: Vec<Line> = [],
+    // What the hand is at (feel.blood).
+    pick: u32 = 0,
+    asks: Option<u64> = .None,
+    way: u32 = 0,
+    heard: Vec<Heard> = [],
+}
+/// The cards that lie somewhere, by their slots.
+pub fn State.of(g: State, lies: Lies) -> Vec<u64> {
+    let out: Vec<u64> = [c for c in 0..MANY if g.cards[c].lies == lies]
+    out.sort_by { a, b => g.cards[a].slot.cmp(g.cards[b].slot) }
+    out
+}
+fn State.hears(mut g: State, what: str, high: f32) { g.heard.push(Heard { what: what.clone(), high }) }
+fn State.goes(mut g: State, to: Phase) { g.phase = to; g.clock = 0; g.asks = .None; g.way = 0 }
+fn State.puts(mut g: State, card: u64, lies: Lies, slot: u32) { g.cards[card].lies = lies; g.cards[card].slot = slot }
+fn State.free(g: State) -> u32 { let s = 0u32; let all = [g.cards[c].slot for c in g.of(.Table)]; while all.contains(s) { s += 1 }; s }
+
+fn plays(mut g: State) needs { api.World } {
+    g.say.begin()
+    g.say.frees_pointer()
+    g.heard.clear()
+    g.clock += 1
+    hands(mut g)
+    match g.phase {
+        .Deals => if g.clock > 75 { if g.turn == 0 { g.goes(.You) } else { g.goes(.Thinks) } }
+        .Thinks => its_turn(mut g)
+        .Lays => lays(mut g)
+        .Counts => counts(mut g)
+        _ => {}
+    }
+}
+
+/// A new round: shuffled, four on the table, three each.
+fn begins(mut g: State) needs { api.World } {
+    g.deck = [c for c in 0..MANY]
+    for k in 0..MANY - 1 { let j = api.World.draw() % (MANY - k); let old = g.deck[j]; g.deck[j] = g.deck[MANY - 1 - k]; g.deck[MANY - 1 - k] = old }
+    for i in 0..MANY { g.puts(g.deck[i], .Pack, (MANY - i).to_u32()) }
+    g.crossed = []; g.sweeps = [0, 0]; g.lines = []
+    g.last = 0; g.pick = 0; g.played = .None; g.taking = []; g.first = 1 - g.first
+    g.turn = g.first
+    for i in 0u32..4 { let c = g.deck.remove(0) ?? 0; g.puts(c, .Table, i) }
+    deals(mut g)
+}
+fn deals(mut g: State) {
+    for i in 0u32..3 { for lies in [Lies.Yours, .Its] { let c = g.deck.remove(0) ?? 0; g.puts(c, lies, i) } }
+    g.goes(.Deals)
+}
+
+/// Somebody plays a card. What becomes of it goes on in `lays`.
+fn State.play(mut g: State, card: u64, takes: Vec<u64>) {
+    let slot = if takes.is_empty() { g.free() } else { g.cards[takes[0]].slot }
+    g.puts(card, .Table, slot)
+    g.played = .Some(card)
+    g.taking = takes.clone()
+    g.hears("lay", 1.0)
+    g.goes(.Lays)
+}
+fn lays(mut g: State) needs { api.World } {
+    let .Some(card) = g.played else { return }
+    if g.taking.is_empty() { if g.clock > 26 { next(mut g) }; return }
+    if g.clock == 34 {
+        let pile: Lies = if g.turn == 0 { .YourPile } else { .ItsPile }
+        let got = g.taking.clone()
+        got.push(card)
+        let n = g.of(pile).len().to_u32()
+        for i in 0..got.len() { g.puts(got[i], pile, n + i.to_u32()) }
+        g.last = g.turn
+        let ends = g.deck.is_empty() && g.of(.Yours).is_empty() && g.of(.Its).is_empty()
+        let bare = g.of(.Table).is_empty() && !ends
+        if bare { g.sweeps[g.turn.to_u64()] += 1; g.crossed.push(card); g.hears("sweep", 1.0) } else { g.hears("gather", 1.0) }
+        if got.contains(GOLDEN) { g.hears("golden", 1.0) }
+    }
+    if g.clock > 62 { next(mut g) }
+}
+fn next(mut g: State) needs { api.World } {
+    g.played = .None
+    g.taking = []
+    g.turn = 1 - g.turn
+    if !(g.of(.Yours).is_empty() && g.of(.Its).is_empty()) { if g.turn == 0 { g.goes(.You) } else { g.goes(.Thinks) }; return }
+    if !g.deck.is_empty() { deals(mut g); return }
+    // What still lies there is whose who took last.
+    let pile: Lies = if g.last == 0 { .YourPile } else { .ItsPile }
+    let n = g.of(pile).len().to_u32()
+    let left = g.of(.Table)
+    for i in 0..left.len() { g.puts(left[i], pile, n + i.to_u32()) }
+    g.lines = counted(g.of(.YourPile), g.of(.ItsPile), g.sweeps)
+    g.goes(.Counts)
+}
+/// Line by line, and then the points.
+pub const A_LINE: u32 = 38
+fn counts(mut g: State) needs { api.World } {
+    if g.clock < A_LINE || g.clock % A_LINE != 0 { return }
+    let i = (g.clock / A_LINE - 1).to_u64()
+    if i < g.lines.len() { for w in 0..2u64 { g.points[w] += g.lines[i].points[w] }; g.hears("count", 1.0 + 0.12 * i.to_f32()) }
+    if i == g.lines.len() && std.num.max(g.points[0], g.points[1]) >= GOAL && g.points[0] != g.points[1] { g.hears(if g.points[0] > g.points[1] { "won" } else { "lost" }, 1.0); g.goes(.Over) }
+}
+/// It takes its time, more when there is more to think of, and looks at what it thinks of.
+fn its_turn(mut g: State) needs { api.World } {
+    let (hand, table) = (g.of(.Its), g.of(.Table))
+    let long = 46 + 8 * std.num.min(table.len(), 6).to_u32()
+    if g.clock < long { return }
+    let gone = g.of(.YourPile)
+    for c in g.of(.ItsPile) { gone.push(c) }
+    let m = thinks(g.temper, hand, table, gone, g.of(.Yours).len(), api.World.draw())
+    g.play(m.card, m.takes)
+}

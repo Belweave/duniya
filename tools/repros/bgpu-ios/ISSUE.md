@@ -1,8 +1,10 @@
 # Metal on iOS: the back end is there but ends the program
 
-*Not sent yet.*
+*Sent: https://github.com/Joseluk/bgpu/issues/39*
 
-**bgpu 0.1.4, Blood 0.0.26, iOS 27.3 simulator (arm64), Xcode 27.3 beta. Not run on a phone.**
+**Found with bgpu 0.1.4, Blood 0.0.26, iOS 27.3 simulator (arm64), Xcode 27.3 beta. With the patch below a game draws in the simulator and on an iPhone. The patch applies unchanged to 0.1.5, which was not run on iOS.**
+
+This is a request with a patch: would you take Metal on iOS?
 
 Blood builds `bgpu` for `ios-arm64` and `ios-sim-arm64` (`std.os.target()` is `.MacOs` there), and nearly all of `bgpu-metal` and `bgpu-hal/metal` works as it is. What stands
 in the way, in the order in which it is met:
@@ -18,7 +20,7 @@ in the way, in the order in which it is met:
 6. The simulator says `supportsFamily:` 2 at most and no to `iOS_GPUFamily3_v1`, so the downlevel flags `BASE_VERTEX`, `INDIRECT_EXECUTION` and `COMPARISON_SAMPLERS` are missing and a draw with a base vertex is
    refused. It draws with the Mac's GPU, and draws it right. Comparison samplers work there from the fragment stage; from the vertex stage they always answer 0.
 
-The patch (`vendor/patches/bgpu.patch`, the hunks in `metal/` and `support.blood`) asks with `respondsToSelector:` before each of these, takes `.UiKit`, lets AppKit be missing, and counts a device with `simulator` in its name as one that has 6. About 30 lines; nothing changes on macOS.
+The patch below asks with `respondsToSelector:` before each of these, takes `.UiKit`, lets AppKit be missing, and counts a device with `simulator` in its name as one that has 6. About 30 lines; nothing changes on macOS.
 
 Seen while reading and not patched:
 

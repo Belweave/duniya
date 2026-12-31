@@ -108,6 +108,7 @@ pub service World {
 
     // those who walk by themselves: the words of `pkg/kit` for it are `kit.Folk`
     fn put_walker(walker: u32, feet: V3, facing: f32) -> bool          // elsewhere at once; false if there is no room
+    fn fling(walker: u32, velocity: V3) -> bool  // off its ground and through the air, so fast: a spring, a second jump, a blow
     fn lend(part: u32, page: Page) -> bool       // what the next one who goes remembers of their way, page by page
     fn go(walker: u32, going: Going) -> Gone     // a tick of going somewhere: a wish for `steer`, and Goes, There, NoWay or Waits
     fn page(part: u32) -> Page                   // what it remembers now, to be kept in the state

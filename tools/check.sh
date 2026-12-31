@@ -11,8 +11,8 @@
 #   tools/check.sh --full       now and then, on a machine with nothing else to do: every step, and the times are judged.
 #   tools/check.sh --plants     the gate, then every package's planted faults (pkg/*/tools/plant.py):
 #                               slower; run it when a package's checks change.
-#   tools/check.sh --only NAME  one step by its short name (clock, pages, faults, vendor, check, tests, bits, program,
-#                               lint, one, world, games, driven, picture, stranger, held, films, swap, play, sense, scene, ship, page, heard, phone, plants): for working on that step and for planting a
+#   tools/check.sh --only NAME  one step by its short name (clock, pages, faults, needs, vendor, check, tests, bits, program,
+#                               lint, one, world, games, late, driven, picture, stranger, held, made, films, swap, play, sense, scene, ship, page, heard, phone, plants): for working on that step and for planting a
 #                               fault against it alone. It ends ONLY, never GREEN: it is not the gate.
 cd "$(dirname "$0")/.." || exit 1
 export BLOOD_NO_VERDICT_CACHE=1
@@ -47,6 +47,18 @@ ran=0
 unset DUNIYA_JUDGE_TIMES
 [ "$level" != full ] || export DUNIYA_JUDGE_TIMES=1
 
+# A world larger than its room on the chip (pkg/stream): two kilometres made from a number, driven through at 160 km/h against a disk that takes its time. Nothing may come late, no picture from the eye may have a hole, and
+# the budget is held in every step. Some seconds, once the tool is built. Planted fault: `bytes: 8_000_000.0` of `SLOW` in pkg/stream/src/disk.blood made `200_000.0`: RED, with each late place by name.
+late() {
+    blood build --release stream.tool.main -o bin/streamtool >/dev/null || return 1
+    t=$(mktemp -d) || return 1
+    bin/streamtool world 7 2 "$t/w" && bin/streamtool course "$t/w.pages" "$t/w.way" "$t/out" kmh=160 disk=slow chip=24 eyes=60 nomaps truth >"$t/said" 2>&1
+    code=$?
+    tail -6 "$t/said"
+    rm -rf "$t"
+    return "$code"
+}
+
 # step NAME TITLE COMMAND...
 step() {
     name=$1; shift
@@ -66,7 +78,8 @@ left_out() { [ -n "$only" ] || echo "left out: $1 ($2)"; }
 # `needs` shows every service, but std.perf reads the clock and names none.
 # Planted fault: a line `let t = std.perf.now_ns()` in pkg/core/src/core.blood.
 no_hidden_clock() {
-    if grep -rnF "std.perf" pkg --include='*.blood'; then
+    # How much memory a process has is no time: a test may ask for that.
+    if grep -rnF "std.perf" pkg --include='*.blood' | grep -vF "std.perf.rss_bytes"; then
         echo "std.perf is a clock the checker cannot see"; return 1
     fi
     echo "ok: no hidden clock"
@@ -109,8 +122,8 @@ same_world() {
     git diff --quiet -- pkg/cli/out || { echo "this run's hashes differ from this machine's committed file"; return 1; }
 }
 
-# Two whole games, Marble and the Pump House, by the inputs that once brought them to their ends, on the game and the engine as they are now: every
-# eleventh or twenty-fourth tick's hash and the last, the same on every machine. The picture alone may change and nothing here does. A game that broke is
+# Whole games, by the inputs that once brought them to their ends. The recorded ticks and the last
+# must have the same hashes on every machine. A broken game is
 # named with the tick. A hash that was meant to change is written down with its reason (tools/games.py --record), never by itself.
 # Planted faults: tools/games_test.py: a millimetre in the mover, a rule of each game, a written hash.
 games() { DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B tools/games.py; }
@@ -184,8 +197,8 @@ driven() {
         last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "$script: GREEN"*) ;; *) echo "$out" | grep -E 'MISMATCH|FAIL|not ok' | head -20; return 1 ;; esac
     done
-    # What the game did, told apart from physics; the bodies a game makes; a Blood newer than ours on the machine. Planted faults: pkg/daemon and pkg/play, plant.py.
-    for script in who-moved made newer-blood; do
+    # What the game did, told apart from physics; the bodies a game makes; a Blood newer than ours on the machine; the program built anew while its daemon runs. Planted faults: pkg/daemon and pkg/play, plant.py.
+    for script in who-moved made newer-blood rebuilt; do
         out=$(DUNIYA_BIN="$(pwd)/bin/duniya" "pkg/cli/tools/$script.sh" 2>&1); last=$(echo "$out" | tail -1); echo "$last"
         case "$last" in "GREEN: "*) ;; *) echo "$out" | tail -20; return 1 ;; esac
     done
@@ -212,7 +225,11 @@ picture() {
 # piece of code of the new folder's own page; the starter's world against the hash every machine gives. --full makes the film and the app too.
 # Planted faults: `python3 pkg/kit/tools/plant.py --trial`.
 stranger() {
-    how=--quick; [ "$level" != full ] || how=""
+    how=--quick; finished=""
+    if [ "$level" = full ]; then
+        how=""; finished="--app --page"
+        if [ "$(uname)" = Linux ] && ! page_linker; then finished=--app; fi
+    fi
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" pkg/kit/tools/try.sh $how 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     # What a stranger is shown of dressing a place: each recipe put where its page says, and the corner of a street in 145 lines.
@@ -228,16 +245,32 @@ stranger() {
     # Planted faults: `python3 pkg/stage/tools/plant.py fingers`, and those of host and kit by the same word.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/touch.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
+    # Three games that share no sound and no file of one, heard voice by voice with no loudspeaker: motors by their revolutions, echoes by their walls, notes on their beat; and SOUND.md in a new game (D-193).
+    # Planted faults: `python3 pkg/stage/tools/plant.py voices`, and those of sound and kit.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/heard.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     # What is driven, sailed and flown: each within its band, and the same bits as on the other kind of machine (D-189).
     # Planted fault: `keeps` left out of how a tyre slides (`u.road.lets_go * (1.0 - t.keeps)` in pkg/kit/src/drives.blood): who drives wildly no longer stays on the road.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/drives.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept|RED' | head -20; return 1 ;; esac
+    # Somebody who plays against you (D-198): hundreds of duels without a picture, every rung of the ladder better than the one below, and the page's game by its tape.
+    # Planted faults: `python3 -B pkg/kit/tools/minds.py --plants`.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/minds.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept|RED' | head -20; return 1 ;; esac
     # Faults that builders of real games met, as they met them: what a receipt says is what is there. Planted fault: `speaks_now(mut s)` at the end of `draws_by` taken out.
     out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/faults.py 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept' | head -20; return 1 ;; esac
     # A race once more and a ship from a harbour to an island (D-191): by tape, back and forward over each change, filmed, looked at, and with a new image on the other side.
     # Planted fault: a rehearsal given the shapes of the place where the world is and of no other (`save_shapes` in pkg/sim/src/places.blood): the swap at the island is refused.
-    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/places.py $([ "$level" != full ] || echo --app --page) 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/places.py $finished 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept|RED' | head -20; return 1 ;; esac
+    # What a game keeps of a play (D-194): all while it is made, nothing in a finished one, or its last minutes, which play again to the same hash.
+    # Planted faults: `python3 pkg/stage/tools/plant.py kept:`, and those of sim, world and kit by the same word.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/tape.py $finished 2>&1); last=$(echo "$out" | tail -1); echo "$last"
+    case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept|RED' | head -20; return 1 ;; esac
+    # What a player sets for themselves (D-202): the two games of KEPT.md, in `play`, and with `--full` in the app and on a page.
+    # Planted fault: `if settings is .Some(text)` in `Session.keeps` (pkg/play/src/again.blood) taken out: a play that begins again forgets it.
+    out=$(DUNIYA_BIN="$(pwd)/bin/duniya" python3 -B pkg/kit/tools/settings.py $finished 2>&1); last=$(echo "$out" | tail -1); echo "$last"
     case "$last" in "GREEN: "*) ;; *) echo "$out" | grep -E 'NO: |Error|kept|RED' | head -20; return 1 ;; esac
     # Somebody else in it, who hunts; water, a scene, sounds of its own, lamps that move: the worked yard, and every piece of code of a new folder's MORE.md.
     # Planted fault: the line of pkg/kit/src/people.blood that keeps what a guard remembers (`put_page(`) taken out, in a copy of the engine: RED, six did not hold.
@@ -286,6 +319,19 @@ ship() {
     case "$last" in "GREEN: "*" stands alone") ;; *) echo "$out" | tail -20; return 1 ;; esac
 }
 
+page_linker() { "${BLOOD_WASM_LD:-wasm-ld}" --version 2>/dev/null | grep -qi LLD; }
+
+# A finished game must link even where the Mac comparison cannot run. Before the typed calls,
+# LLD 21 refused Hop with a symbol type mismatch for duniya_image, duniya_host_quit and play_world.
+linux_page() (
+    if ! page_linker; then echo "NOT RUN: no wasm-ld for pages. Install lld or set BLOOD_WASM_LD."; exit 0; fi
+    # The full gate has already made pages in stranger, with a browser where one is installed.
+    if [ "$level" = full ]; then echo "Page checks are part of stranger (places, tape, settings)"; exit 0; fi
+    t=$(mktemp -d) || exit 1
+    trap 'rm -rf "$t"' EXIT
+    TMPDIR="$t" python3 -B pkg/page/tools/page.py starters/hop/app.json --out "$t" && test -s "$t/page/index.html"
+)
+
 # The same game as a page (pkg/page, D-164): made, then played in a real browser with no window, to the development build's hashes, one
 # frame drawn natively, and what made-up hands did. Planted faults: its own `--plants`, and the rules' in pkg/page/tools/plant.py.
 page() {
@@ -332,11 +378,12 @@ faults() { python3 -B tools/stale.py --plants && python3 -B tools/stale.py; }
 step faults  "every planted fault finds its text"       faults
 # A folder of the maintainers' own, not in a published copy, has a check of its own.
 [ ! -d private ] || step private "what stays in private/ stays there" private/tools/check.sh
+step needs   "a finished game needs nothing for making one" python3 -B pkg/ship/tools/ship.py --needs
 step vendor  "the two libraries, with our patches"     tools/vendor.sh
 step check   "types and ownership"                     blood check pkg examples tools/motion
 step tests   "tests, by their counts"                  tests
 if [ "$level" = quick ]; then
-    left_out "bits program lint one world games driven picture stranger held films swap play sense" "--quick"
+    left_out "bits program lint one world games late driven picture stranger held made films swap play sense" "--quick"
     echo "QUICK: $(tools/host.sh), $(blood --version). This is not the gate."
     exit 0
 fi
@@ -355,11 +402,13 @@ else
     left_out one "nothing that makes the commands changed since origin/main"
 fi
 step world   "the same world through the program"      same_world
-step games   "two whole games, from the first tick to the last" games
+step games   "whole games, from the first tick to the last" games
+step late    "a world larger than the chip, and nothing late" late
 step driven  "the program, driven and handled roughly" driven
 step picture "a picture off screen, and the same in the dark" picture
 step stranger "a game of one's own, as a stranger makes it" stranger
 step held    "a camera that somebody holds"         held
+step made    "things made by small programs, the same everywhere" examples/making/tools/try.sh
 step films   "a scene taken, cut and brought back"  films
 step swap    "hot swap, end to end"                    swap
 step play    "the game image on the real world"        play
@@ -369,7 +418,8 @@ else left_out scene "it wants the figure's clips (pkg/walk/tools/clips.sh)"; fi
 if [ "$(uname)" != Darwin ]; then left_out ship "an .app is made on macOS only"
 elif [ "$level" = full ] || [ "$only" = ship ]; then step ship "the game as an app that needs nothing of ours" ship
 else left_out ship "--full: it wants the figure's clips (pkg/walk/tools/clips.sh)"; fi
-if [ "$(uname)" != Darwin ]; then left_out page "it is held against a program that is made on macOS only"
+if [ "$(uname)" = Linux ]; then step page "a finished game links as a web page" linux_page
+elif [ "$(uname)" != Darwin ]; then left_out page "it is held against a program that is made on macOS only"
 elif [ "$level" = full ] || [ "$only" = page ]; then step page "the game in a browser, with no window" page
 else left_out page "--full: it wants the figure's clips and a browser (pkg/walk/tools/page.sh)"; fi
 if [ "$(uname)" != Darwin ]; then left_out heard "nobody has run it on another system"

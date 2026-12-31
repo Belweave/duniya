@@ -1,0 +1,146 @@
+/// What a game says sounds (`kit.sounds`, `kit.mix`, `kit.wave`, `kit.falls`): asked for after each tick and put before the mixer. As with what it shows, no tick reads it, no hash knows of it,
+/// and nothing here grows with the time that is played: it is as long as the game's last list.
+namespace stage
+
+/// What was said after the last tick, of what can sound.
+pub struct Voiced {
+    said: Vec<kit.Voice> = []
+    /// Of each its sound's place in the level.
+    priv of: Vec<u32> = []
+    mix: kit.Mixed = kit.Mixed {}
+    /// The samples that the game's own functions made for this tick, by the place of the sound.
+    waves: Vec<(u64, Vec<f32>)> = []
+    wrong: Vec<str> = []
+}
+
+/// The game's list, its mix and its samples after a tick.
+fn voices_by(s: play.Session, mut w: sim.World, sounds: [kit.Sound]) -> Voiced needs { api.Ask } {
+    let out = Voiced {}
+    let raw = s.ask(mut w, kit.ASKS_SOUNDS, 0) ?? api.NONE
+    if raw != api.NONE { out.said = std.hot.try_box_into_inner<Vec<kit.Voice>>(raw) ?? [] }
+    let mix = s.ask(mut w, kit.ASKS_MIX, 0) ?? api.NONE
+    if mix != api.NONE { out.mix = std.hot.try_box_into_inner<kit.Mixed>(mix) ?? kit.Mixed {} }
+    if out.said.is_empty() { return out }
+    for i in 0..sounds.len {
+        if !sounds[i].flows || !sounds[i].motor.is_empty() { continue }
+        let wanted = false
+        for v in out.said { if v.sound == sounds[i].name { wanted = true; break } }
+        if !wanted { continue }
+        let made = s.ask(mut w, "${kit.ASKS_WAVE}${sounds[i].name}", w.tick * kit.TICK_SAMPLES) ?? api.NONE
+        if made == api.NONE { out.wrong.push("the level has the sound `${sounds[i].name}` as `kit.flow`, and no `kit.wave<State>(mut t, \"${sounds[i].name}\") { .. }` in door.blood makes it"); continue }
+        let samples: Vec<f32> = std.hot.try_box_into_inner<Vec<f32>>(made) ?? []
+        if samples.len() != kit.TICK_SAMPLES { out.wrong.push("`kit.wave` of `${sounds[i].name}` made ${samples.len()} samples, and a tick has ${kit.TICK_SAMPLES}"); continue }
+        out.waves.push((i, move samples))
+    }
+    out
+}
+
+/// Takes it up. What cannot sound is left out, and `wrong` says why; the rest sounds.
+pub fn Run.takes_voices(mut r: Run, move now: Voiced) {
+    let v = now
+    let said = std.mem.take(mut v.said)
+    v.wrong = r.room.unsound(v.mix, std.mem.take(mut v.wrong))
+    if !v.wrong.is_empty() && v.mix.fault() is .Some(_) { v.mix = kit.Mixed {} }
+    r.voiced = move v
+    r.adds_voices(move said)
+}
+fn Room.unsound(_r: Room, mix: kit.Mixed, move had: Vec<str>) -> Vec<str> { let out = had; if mix.fault() is .Some(why) { out.push(why.clone()) }; out }
+
+/// Those of the list that can sound, behind the ones that are there.
+fn Run.adds_voices(mut r: Run, move said: Vec<kit.Voice>) {
+    let (sounds, knobs): (view Vec<kit.Sound>, view Vec<Vec<str>>) = (r.room.sounds, r.room.knobs)
+    let last: u64 = 0
+    let v = std.mem.replace(mut r.voiced, Voiced {})
+    for x in move said {
+        if last >= sounds.len() || sounds[last].name != x.sound { last = sounds.len(); for k in 0..sounds.len() { if sounds[k].name == x.sound { last = k; break } } }
+        let why: Option<str> = if last >= sounds.len() {
+            .Some("the game says a voice of `${x.sound}`, and the level has no sound of that name. ${if sounds.is_empty() { "It has none: `sounds: [..]` in the level says what can sound" } else { "It has: ${std.text.join([s.name.clone() for s in sounds], ", ")}" }}")
+        } else if x.fault() is .Some(y) { .Some(y) } else { .None }
+        if why is .Some(y) { v.wrongly(y); continue }
+        for k in x.knobs { if !knobs[last].contains(k.name) { v.wrongly("the voice `${x.sound}` ${x.id} turns `${k.name}`, and ${if knobs[last].is_empty() { "no layer of that sound hangs on a knob: `.by(\"${k.name}\")`" } else { "its knobs are ${std.text.join(knobs[last], ", ")}" }}") } }
+        if !x.group.is_empty() {
+            let there = false
+            for g in v.mix.groups { if g.name == x.group { there = true } }
+            if !there { v.wrongly("the voice `${x.sound}` ${x.id} is in the group `${x.group}`, and `kit.mix` has none of that name") }
+        }
+        if v.said.len() >= MOST_SAID { v.wrongly("more than $MOST_SAID voices are said at once: the last ones do not sound"); break }
+        v.of.push(last.to_u32())
+        v.said.push(move x)
+    }
+    r.voiced = move v
+}
+/// As many voices as a list can have.
+const MOST_SAID: u64 = 400
+fn Voiced.wrongly(mut v: Voiced, why: str) { if v.wrong.len() < 6 && !v.wrong.contains(why) { v.wrong.push(why.clone()) } }
+
+// ---- feet
+
+/// The feet that came down with the last tick, and whoever landed.
+pub fn Run.fallen(r: Run) -> Vec<kit.Foot> {
+    let out: Vec<kit.Foot> = []
+    let tick = r.room.world.tick
+    if !r.room.walks {
+        // Nobody is the player: everybody is one of the people.
+    } else if r.landed > LANDS {
+        let me = r.room.world.walkers[0].mover
+        let at = r.now.walker.position
+        let sole = phys.Vec3.new(at.x, at.y - me.half_height - me.radius, at.z)
+        out.push(kit.Foot { who: "player", side: 0, n: tick * FEET_A_TICK, at: k3_of(sole), on: ground_said(ground_at(r, sole)), speed: flat_speed(me.vel), fell: r.landed })
+    } else if r.figure is .Some(m) { for side in 0..2u64 {
+        if m.figure.down[side] == 0 || m.legs.up[side] < LIFTED { continue }
+        let (sole, _, _) = m.figure.sole(side)
+        let foot = phys.Vec3.new(sole[0].x, sole[0].y, sole[0].z)
+        out.push(kit.Foot { who: "player", side: side.to_u32(), n: tick * FEET_A_TICK + side, at: k3_of(foot), on: ground_said(ground_at(r, foot)), speed: flat_speed(r.room.world.walkers[0].mover.vel) })
+    } }
+    for i in 0..std.num.min(r.others.len(), r.room.people.len()) { for side in 0..2u64 {
+        let o: view Other = r.others[i]
+        if o.figure.down[side] == 0 || o.legs.up[side] < LIFTED { continue }
+        let (sole, _, _) = o.figure.sole(side)
+        let foot = phys.Vec3.new(sole[0].x, sole[0].y, sole[0].z)
+        out.push(kit.Foot { who: r.room.people[i].name.clone(), side: side.to_u32(), n: tick * FEET_A_TICK + (i + 1) * 2 + side, at: k3_of(foot), on: ground_said(ground_under(r, i + r.room.first(), foot)), speed: flat_speed(r.room.world.walkers[i + r.room.first()].mover.vel) })
+    } }
+    out
+}
+const FEET_A_TICK: u64 = 1024
+/// Who comes down faster than this has landed.
+const LANDS: f32 = 1.5
+fn flat_speed(v: phys.Vec3) -> f32 { core.maths.sqrt(v.x * v.x + v.z * v.z) }
+fn k3_of(p: phys.Vec3) -> kit.V3 { kit.at(p.x, p.y, p.z) }
+fn ground_said(g: Ground) -> kit.Ground { match g { .Stone => .Stone, .Wood => .Wood, .Metal => .Metal, .Water => .Water } }
+
+/// Asks the game what these feet sound like.
+pub fn falls_by(s: play.Session, mut w: sim.World, feet: Vec<kit.Foot>) -> Vec<kit.Voice> needs { api.Ask } {
+    let out: Vec<kit.Voice> = []
+    for f in feet {
+        let told = std.hot.box_new(f.clone())
+        let raw = s.ask(mut w, kit.ASKS_FALLS, told) ?? api.NONE
+        let _ = std.hot.try_box_into_inner<kit.Foot>(told)
+        if raw == api.NONE { return out }
+        for v in std.hot.try_box_into_inner<Vec<kit.Voice>>(raw) ?? [] { out.push(v.clone().once()) }
+    }
+    out
+}
+/// What the last tick's feet sound like joins what sounds.
+pub fn Run.takes_falls(mut r: Run, move said: Vec<kit.Voice>) { if !said.is_empty() { r.adds_voices(move said) } }
+
+// ---- a sound that is made, as the mixer has it
+
+fn passed(p: kit.Pass) -> sound.Pass { match p { .All => .All, .Low => .Low, .High => .High, .Band => .Band } }
+/// The layers of a sound of the level's.
+fn made_of_layers(s: kit.Sound) -> sound.Made {
+    let knobs = kit.knobs_of(s.layers)
+    let out: Vec<sound.Layer> = []
+    for l in s.layers {
+        let drawn: Vec<f32> = if l.form is .Drawn { turn } { turn.clone() } else { [] }
+        let wave: sound.Wave = match l.form { .Sine => .Sine, .Triangle => .Triangle, .Saw => .Saw, .Square => .Square, .Pulse { width } => .Pulse { width }, .White => .White, .Pink => .Pink, .Drawn { .. } => .Drawn }
+        out.push(sound.Layer {
+            wave, hz: l.hz, hz_by: knob_of(knobs, l.hz_by), loud: l.loud, loud_by: knob_of(knobs, l.loud_by), after: l.after, attack: l.rises, hold: l.holds, decay: l.falls_in, sustain: l.falls_to, release: l.goes
+            slides: l.slides, slides_in: l.slides_in, sways: l.sways, sways_cents: l.sways_by, bent_by: l.bent_by ?? sound.NONE, bend: l.bend, bend_by: knob_of(knobs, l.bend_by), times: l.beaten_by ?? sound.NONE, mute: l.muted
+            pass: passed(l.pass), cut: l.cut, cut_by: knob_of(knobs, l.cut_by), q: l.q, drawn: move drawn
+        })
+    }
+    sound.Made { name: s.name.clone(), layers: move out }
+}
+fn knob_of(knobs: Vec<str>, name: str) -> u32 { if !name.is_empty() { for i in 0..knobs.len() { if knobs[i] == name { return i.to_u32() } } }; sound.NONE }
+/// Whether it goes on for as long as somebody says it: a layer that is heard never falls to nothing.
+fn stays_on(s: kit.Sound) -> bool { for l in s.layers { if !l.muted && !(l.falls_in > 0.0 && l.falls_to == 0.0) { return true } }; false }

@@ -21,6 +21,7 @@ CLOSURES = "a game half given as closures is stepped, stopped, snapshotted, refu
 QUICK_BUDGET = "with a game half and with none, our phases ask for no memory in ticks 601 to 900"
 RIDER = "a walker's feet are on the platform that carries it at the end of every tick, it is turned with it, and it jumps off with its speed"
 NUMBERS = "a walker's numbers are its own and are part of the state: with others it walks another way, the hash differs, and going back brings them back"
+FORGETS = "a tape that forgets its beginning has the rest as it was, goes to bytes as one that begins there, and never grows when it forgets as it is written"
 ALLOC = "    let scratch: Vec<u8> = Vec.with_capacity<u8>(16)\n    scratch.push(1)\n"
 
 # (what the fault is, file, text to find, text to put, the test that must catch it, why it fails)
@@ -60,7 +61,18 @@ SHAPES = "what bodies of all places are made of goes with a snapshot to a world 
 ROOM = "places left and points have a room together, and with more than it one stays where one is"
 NUMBERS = "a body made in one place has a number that no body made in another has"
 MOST = "a point too many is refused and so is one too large, the level's beginning is nobody's to take, and what was let go is not kept for ever"
+BROUGHT = "brought: what comes from outside is there whole in the tick it is on the tape for, whatever its length and its bytes, and gone in the next"
+BROUGHT_TWO = "brought: two in one tick are two, one that has no end is none, and the world's hash knows nothing of any"
+BROUGHT_AWAY = "brought: a player who puts the game away is told of in that one tick, on the tape too"
+BROUGHT_BAD = "brought: a piece that says more than it holds, holds what it does not say, or is of nothing is refused in a file"
+
 PLANTS = [
+    ("brought: it is still there in the next tick", "brought.blood", "    w.brought.whole.clear()\n", "", BROUGHT, ""),
+    ("brought: a text of just so many pieces has no end", "brought.blood", "        if long < PIECE_BYTES { break () }", "        if from >= bytes.len { break () }", BROUGHT, ""),
+    ("brought: two run into one another", "brought.blood", "    if w.brought.what != what { w.brought.bytes.clear() }\n", "", BROUGHT_TWO, ""),
+    ("brought: a game is put away for ever", "brought.blood", "    w.brought.away = false\n", "", BROUGHT_AWAY, ""),
+    ("brought: a piece may hold what it does not say", "brought.blood", "    for i in long.to_u64()..PIECE_BYTES {", "    for i in PIECE_BYTES..PIECE_BYTES {", BROUGHT_BAD, ""),
+    ("brought: a piece may be of nothing", "brought.blood", "    if what == 0 || long.to_u64()", "    if long.to_u64()", BROUGHT_BAD, ""),
     # the order of the phases
     ("a phase order swapped: physics before input", "step.blood",
      "    phase_input(mut w, record)?\n    // scripts, ai-decide, motion-select: in the game's half.\n    phase_game_with(mut w) { mut world => game(.Before, mut world) }?\n    phase_physics(mut w)?\n",
@@ -142,14 +154,18 @@ PLANTS = [
      "    if data.len != STANDIN_BYTES { return false }\n", "    if data.len != STANDIN_BYTES { return true }\n",
      BAD, "Option.Some(BadSnapshot.GameRefused)"),
     # rewind
+    ("a block of a snapshot is shared by its place and not by what is in it", "blocks.blood", "b.each[like[i].to_u64()].view_of() == part {", "b.each[like[i].to_u64()].len() == part.len {",
+     "what stands is kept once for all snapshots of a rewind, and each of them is to the byte what it was, also after going back and another way, and when its length changes", "is another"),
+    ("no block of a snapshot is shared", "blocks.blood", "if i < like.len() && b.each", "if false && i < like.len() && b.each",
+     "what stands is kept once for all snapshots of a rewind, and each of them is to the byte what it was, also after going back and another way, and when its length changes", "and six are"),
     ("rewind off by one tick: the replay stops a tick early", "rewind.blood",
      "    while w.tick < tick {\n", "    while w.tick + 1 < tick {\n",
      REWIND, "assert w.tick == t"),
     ("rewind off by one tick: the world that was gone back to is taken for the tick before", "rewind.blood",
-     "        w.restore_with(r.ring[place(r, from)], pack, unpack)?\n", "        w.restore_with(r.ring[place(r, from)], pack, unpack)?\n        w.tick -= 1\n",
+     "        w.restore_with(r.now, pack, unpack)?\n", "        w.restore_with(r.now, pack, unpack)?\n        w.tick -= 1\n",
      REWIND, "assert hash_now(mut w, b.game)? == first[t - 1]"),
     ("going back keeps the snapshots of later ticks", "rewind.blood",
-     "    for s in mut r.ring { if !s.is_empty() && s.tick() > tick { s.clear() } }\n", "",
+     "    for s in mut r.ring { if !s.is_empty() && s.tick() > tick { r.blocks.gives_up(mut s) } }\n", "",
      REWIND, "assert rewind.has(120) && !rewind.has(180)"),
     ("a tick older than the oldest snapshot goes back to whatever is in its place", "rewind.blood",
      "    tick % r.every == 0 && !r.ring[at].is_empty() && r.ring[at].tick() == tick\n", "    tick % r.every == 0 && !r.ring[at].is_empty()\n",
@@ -258,7 +274,7 @@ PLANTS = [
      "    w.clear_events()\n", "",
      "going back forgets what happened, and the ticks run again tell the same", "assert w.events() == 0"),
     ("a game's first call finds what happened in the tick before", "step.blood",
-     "    w.clear_events()\n    w.made.gone.clear()\n", "    w.made.gone.clear()\n",
+     "    w.clear_events()\n    w.forgets_brought()\n", "    w.forgets_brought()\n",
      "a game's first call finds nothing that happened, so that it does the same after going back", "assert before == 0"),
     ("a tick's new shapes get their numbers when somebody saves", "step.blood",
      "    w.physics.list_shapes()\n", "",
@@ -481,6 +497,9 @@ PLANTS = [
     ("one goes between two ticks", "places.blood", "if !w.places.open || w.kept.was", "if w.kept.was", "what cannot be gone to is refused by its name, and nothing between two ticks goes anywhere", ""),
     ("what was asked for between two ticks is done in the next", "step.blood", "    w.asks_nothing()\n", "    w.frame.again = false\n",
      "what is asked for between two ticks is of no tick: nothing comes of it, for no tape would ask for it again", ""),
+    ("kept: a tape forgets its ticks and not what was pressed in them", "tape.blood", "    moved_up(mut t.inputs, inputs)\n", "", FORGETS, ""),
+    ("kept: what was said before a forgotten tick no longer counts", "tape.blood", "t.words[old + 1].from <= tick { old += 1 }", "t.words[old].from < tick { old += 1 }", FORGETS, ""),
+    ("kept: the room of what was forgotten is not used again", "tape.blood", "    t.places.truncate(left)\n    t.starts.truncate(left + 1)\n", "    t.places.truncate(left)\n    t.starts.truncate(left + 1)\n    t.starts.reserve(t.starts.cap() + 1)\n", FORGETS, ""),
 ]
 
 planting.main("pkg/sim", "pkg/sim/src/", PLANTS)

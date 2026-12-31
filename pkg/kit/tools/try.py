@@ -28,6 +28,14 @@ def hold(what, is_so, more=""):
     return is_so
 
 
+def launch_held(parts, limit_ms):
+    times = {p["part"]: p["total_us"] for p in parts}
+    order = [times.get(k, -1) for k in ("before_main", "opening", "submission", "input", "readback")]
+    return hold(f"launch from spawn through the first picture and input tick in {limit_ms} ms",
+                0 <= order[0] < order[1] <= 500000 and order[1] < order[2] <= order[3] <= order[4]
+                and order[3] <= limit_ms * 1000, order)
+
+
 class Game:
     """A new game's folder, driven as its AGENTS.md says: by ./duniya, in it."""
     def __init__(self, at): self.at = at
@@ -126,6 +134,7 @@ def as_its_page_says(g, quick):
     if "app" in said:
         app = Path(said["app"].get("app", "/none"))
         hold("the app is there and draws its first picture", app.is_dir() and Path(said["app"]["picture"]).is_file())
+        launch_held(said["app"].get("start", []), 2000)
     if not quick and MAC:
         made = g.do("page").get("result") or {}
         hold("the page for a browser is there, and a browser played it", (Path(made.get("page", "/none")) / "index.html").is_file() and made.get("tried", "").startswith("Chrome") and Path(made.get("picture", "/none")).is_file(), made)
@@ -164,14 +173,41 @@ def models(g, engine, quick):
     hold("another file under the same name is taken, though no code changed", s.get("how") == "restarted" and s["image"] == s["image_before"] and "barrel" not in str(s["why"]), s)
     hold("and it is another shape", "hull" in g.result("show chest")["model"][0])
     g.do("session-new other"); g.do("tape-run tapes/models.tape --session other", want="other_level")
+    as_fbx(g, here, into_level)
     if quick or not MAC: print(f"   LEFT OUT: the app with models ({'--quick' if quick else 'it wants a Mac'})"); return
     g.do("app", want="not_shipped")
-    (here / "credits.txt").write_text("keeper, chest: made in code by the engine's pkg/props/src/made.blood\n")
+    (here / "credits.txt").write_text("keeper, chest: made in code by the engine's pkg/props/src/made.blood\ncart, arm, ell, squares: made in Baku by the engine's pkg/fbx/tools/recipes/scenes.js\n")
     g.do("step 90 --walk forward"); g.do("tape-save tapes/barrel.tape")
     a = g.result("app --tape tapes/barrel.tape"); app = Path(a.get("app", "/none"))
     hold("the app carries them and plays the tape to its hash", (app / "Contents/Resources/props/keeper.glb").is_file() and a.get("tape", "").startswith("the same hash"), a)
+    cart = app / "Contents/Resources/props/cart.fbx"
+    hold("of an FBX it carries the GLB, and no reader for FBX", cart.is_file() and cart.read_bytes()[:4] == b"glTF" and not any(b"Kaydara" in f.read_bytes() for f in (app / "Contents/MacOS").iterdir()), a)
     w = g.result("page"); index = Path(w.get("page", "/none")) / "index.html"
-    hold("the page carries them too, and a browser played it", index.is_file() and '"props/keeper.glb"' in index.read_text() and w.get("tried", "").startswith("Chrom"), w)
+    hold("the page carries them too, and a browser played it", index.is_file() and '"props/keeper.glb"' in index.read_text() and '"props/cart.fbx"' in index.read_text() and w.get("tried", "").startswith("Chrom"), w)
+
+
+def as_fbx(g, here, into_level):
+    """The same road for an FBX: a car whose wheels have names, an arm with two takes, and a block whose picture is beside it or is not."""
+    of = ROOT / "pkg/fbx/tests"
+    g.edit("level.blood", into_level('''        kit.model("props/cart.fbx", kit.at(-4.8, 0.0, 3.0)).named("cart").parts(["wheel_front_left"])
+        kit.model("props/arm.fbx", kit.at(-5.5, 0.0, -0.6)).named("arm").plays("wave")
+        kit.model("props/ell.fbx", kit.at(-5.5, 0.0, -2.4)).named("ell").loose(9.0)
+'''))
+    for name, file in (("cart", "car"), ("arm", "arm"), ("ell", "ell")): shutil.copy(of / f"{file}.fbx", here / f"{name}.fbx")
+    s = g.result("swap"); hold("three FBX files are taken as any model is", s.get("how") == "restarted", s)
+    said = {n: "\n".join(g.result(f"show {n}").get("model") or []) for n in ("cart", "arm", "ell")}
+    hold("a part has the name it has in the file, and the unit is told", "wheel_front_left" in said["cart"] and "its unit was the centimetre" in said["cart"], said["cart"])
+    hold("the arm plays the take that was named", "it plays wave" in said["arm"], said["arm"])
+    hold("a picture that is not there is named, and by no path", "squares.png" in said["ell"] and "neither in the FBX nor beside it" in said["ell"] and "/" not in said["ell"].split("squares.png")[0].split("\n")[-1], said["ell"])
+    hold("the block is loose with its weight", "loose, 9.0 kg" in said["ell"], said["ell"])
+    g.do("step 60 --to stand"); g.do("tape-save tapes/fbx.tape")
+    shutil.copy(of / "squares.png", here / "squares.png"); s = g.result("swap")
+    hold("its picture came: that is a changed model, though no code and no FBX changed", s.get("how") == "restarted" and s["image"] == s["image_before"], s)
+    hold("and now nothing of it is missing", "squares.png" not in "\n".join(g.result("show ell")["model"]))
+    g.do("session-new painted"); g.do("tape-run tapes/fbx.tape --session painted", want="other_level")
+    whole = (here / "cart.fbx").read_bytes(); (here / "cart.fbx").write_bytes(whole[:3000]); s = g.result("swap")
+    hold("an FBX cut short is refused, with its name and where", s.get("how") == "refused" and "props/cart.fbx" in (s.get("why") or "") and "this FBX was refused (cut_short" in s["why"], s)
+    (here / "cart.fbx").write_bytes(whole); hold("and whole again it is taken", g.result("swap").get("how") in ("kept", "restarted"))
 
 
 def twice(g):

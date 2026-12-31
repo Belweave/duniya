@@ -1,0 +1,723 @@
+/// A sky that lives: the game writes it in WGSL (`ShaderKind.Sky`), and it is reckoned while one plays and not painted beforehand. What is dear in it, clouds that a ray goes through, is built a few
+/// columns a frame into a dome that is seen between two of its states; what is cheap, the clear sky, stars, a moon, a flash inside a cloud, is asked for at every dot and in every frame. From it comes a small
+/// picture of the whole that everything else looks at in the stead of a baked sky: mirrors, the light from around, the air, and how much of the far light clouds let through to each place.
+///
+/// The game's text has three functions:
+///
+///     fn slow_sky(way: vec3<f32>) -> Slow        the clouds that way: their colour, how much of what is behind they let through, how far off they are, how thick, and two numbers of its own
+///     fn sky_of(way: vec3<f32>, slow: Slow) -> vec3<f32>       all that is seen that way
+///     fn shade_of(place: vec3<f32>) -> f32       how much of the far light gets through the clouds to a place on the ground, 0 to 1
+///
+/// and is given `sky_n(i)`, the frame's numbers (`Heaven.own`), `sky_eye()`, `sky_drift()`, `sky_seconds()`, `cloud_noise(p)`, four unevennesses that repeat every metre of `p` (for `slow_sky` and `shade_of`: where every dot asks they are reckoned and dear), `noise3`, `layered3`,
+/// `chance3`, and `SKY_FINE`: true for a dot of the picture, false for the small picture of the whole, where a star would only flicker.
+///
+/// What lies in the open is wet by as much as the frame says (`Heaven.wet`). A frame with no `heaven` has none of this: no picture, no pass, no shader, and the text of every other shader is what it was.
+namespace gfx
+
+/// How many numbers of the game's own a sky has, and in how many fours all of it goes to the chip.
+pub const HEAVEN_NUMBERS: u64 = 64
+const HEAVEN_FOURS: u64 = 32
+/// The small picture of the whole is so many dots wide, and half as high.
+pub const LIVE_DOTS: u32 = 512
+/// The clouds' own noise: so many dots each way.
+const CLOUD_DOTS: u32 = 128
+
+/// What goes along with a thing that moves: rain that falls on it leaves its marks on it and not in the world.
+@derive(Copy, Eq, Show)
+pub struct Rides {
+    pub at: V3
+    pub turn: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    /// Metres each way from `at`, in the thing's own ways, within which it is so.
+    pub half: V3
+    /// A part of it that is under cover, in its own ways too: the middle, and metres each way from there. Nothing in it is wetted. None where that is 0.
+    pub covered: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub covers: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Heaven {
+    /// Which of the place's shaders it is.
+    pub shader: ShaderId
+    pub own: [f32; 64] = [0.0; 64]
+    /// How far the clouds have gone since they began, in metres: a wind that turns turns them, and they do not jump.
+    pub drift: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Metres each way that the clouds' shadows are reckoned for, about the camera; 0 is none.
+    pub shade: f32 = 0.0
+    /// 0 is dry. The first third is single drops that dry stuff drinks, from there on everything is wet. How much water stands in hollows, and how hard it rains into it.
+    pub wet: f32 = 0.0
+    pub pools: f32 = 0.0
+    pub rain: f32 = 0.0
+    pub rides: Option<Rides> = .None
+    /// So many sixtieths of a second until the clouds were built once all round, however many frames that are.
+    pub over: u32 = 40
+}
+
+/// Where the camera was, and how far the clouds had gone, when a set was begun.
+@derive(Copy, Eq, Show)
+struct SetAt { eye: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }, drift: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+/// Which of the three sets of clouds is what. One sees between `older` and `newer` while `next` is built, and by the time that is done all of it is `newer`: so nothing ever changes at once.
+@derive(Copy, Eq, Show)
+struct Turning {
+    there: bool = false
+    eye: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    sets: [SetAt; 3] = [SetAt {}; 3]
+    older: u64 = 0, newer: u64 = 0, next: u64 = 1
+    /// What this frame builds: these columns of `next`, or all of it; and whether it is the first of them. How far it is from the older to the newer.
+    from: u32 = 0, to: u32 = 0
+    begins: bool = false
+    part: f32 = 0.0
+    /// Of the next columns, so many eights are due already and were not built: at a hundred and more frames a second one of eight is not due in every frame.
+    due: f32 = 0.0
+    /// The clouds' noise is not on the chip yet: this frame makes it.
+    bakes: bool = false
+}
+
+/// One frame on, so many sixtieths after the one before. `wide` is the dome's width; after a cut all of it is built at once.
+fn Turning.goes(mut k: Turning, h: Heaven, eye: V3, wide: u32, cut: bool, passed: f32) {
+    let now = SetAt { eye, drift: h.drift }
+    k.eye = eye
+    if cut || !k.there {
+        k = Turning { there: true, eye, sets: [now; 3], older: 0, newer: 0, next: 0, from: 0, to: wide, begins: true, part: 0.0, bakes: !k.there }
+        return
+    }
+    k.bakes = false
+    if k.to >= wide {
+        // What was built is what one sees from now on.
+        if k.next != k.newer || k.older != k.newer { k.older = k.newer; k.newer = k.next }
+        k.next = 3 - k.older - k.newer
+        if k.older == k.newer { k.next = (k.newer + 1) % 3 }
+        k.to = 0
+    }
+    k.begins = k.to == 0
+    if k.begins { k.sets[k.next] = now; k.due = 0.0 }
+    // Whole workgroups, eight columns each: so many in a sixtieth.
+    let each = std.num.max((wide / std.num.max(h.over, 1) + 7) / 8, 1)
+    k.from = k.to
+    k.part = std.f32.clamp((k.from.to_f32() + 8.0 * k.due) / wide.to_f32(), 0.0, 1.0)
+    k.due += each.to_f32() * passed
+    // The first frame of a set builds some of it, whatever is due.
+    let many = std.num.max(std.f32.floor(k.due + 0.001).to_i32(), if k.begins { 1 } else { 0 })
+    k.due -= many.to_f32()
+    k.to = std.num.min(k.from + many.to_u32() * 8, wide)
+}
+
+/// How far a place of set `i` is from where one sees it now: the eye's way less the clouds'.
+fn Turning.off(k: Turning, i: u64, h: Heaven, eye: V3) -> V3 { eye.sub(k.sets[i].eye).sub(h.drift.sub(k.sets[i].drift)) }
+
+/// What the shaders are told of it, `HEAVEN_FOURS` fours: nought where there is none.
+fn put_heaven(mut out: Vec<u8>, f: Frame, k: Turning, live: bool) {
+    let .Some(h) = f.heaven else { for _ in 0..HEAVEN_FOURS * 4 { out.push_u32_le(0) }; return }
+    if !live { for _ in 0..HEAVEN_FOURS * 4 { out.push_u32_le(0) }; return }
+    let eye = k.eye
+    put3(mut out, eye, f.seconds)
+    put3(mut out, h.drift, std.f32.clamp(h.wet, 0.0, 1.0))
+    put3(mut out, k.off(k.older, h, eye), k.older.to_f32())
+    put3(mut out, k.off(k.newer, h, eye), k.newer.to_f32())
+    for x in [k.part, h.shade, std.f32.clamp(h.pools, 0.0, 1.0), std.f32.clamp(h.rain, 0.0, 1.0), eye.x, eye.z, 0.0, 0.0] { put(mut out, x) }
+    let r = h.rides ?? Rides { at: v3(0.0, 0.0, 0.0), half: v3(0.0, 0.0, 0.0) }
+    put3(mut out, r.at, 0.0)
+    for x in [r.turn.x, r.turn.y, r.turn.z, r.turn.w] { put(mut out, x) }
+    for x in h.own { put(mut out, x) }
+    put3(mut out, r.half, 0.0)
+    put3(mut out, r.covered, 0.0)
+    put3(mut out, r.covers, 0.0)
+    for _ in 0..(HEAVEN_FOURS - 27) * 4 { put(mut out, 0.0) }
+}
+
+/// What every text that knows the live sky begins with. The clouds are bound beside everything that lights something (`lit_from`), and the shaders that build the sky name them too.
+const HEAVEN_WGSL: str = "
+@group(0) @binding(13) var slow_dome: texture_2d_array<f32>;
+
+struct Slow { colour: vec3<f32>, through: f32, ahead: f32, thick: f32, more: vec2<f32> };
+
+fn sky_eye() -> vec3<f32> { return g.heaven[0].xyz; }
+fn sky_seconds() -> f32 { return g.heaven[0].w; }
+fn sky_drift() -> vec3<f32> { return g.heaven[1].xyz; }
+fn sky_n(i: u32) -> f32 { return g.heaven[8u + (i >> 2u)][i & 3u]; }
+
+// Rows lie closer the nearer to the horizon, and a little of what is under it is there too.
+fn slow_place(way: vec3<f32>) -> vec2<f32> { return vec2<f32>(0.5 - atan2(way.x, way.z) / 6.2831853, sqrt(clamp((way.y + 0.04) / 1.04, 0.0, 1.0))); }
+fn slow_way(uv: vec2<f32>) -> vec3<f32> {
+    let y = uv.y * uv.y * 1.04 - 0.04;
+    let a = (0.5 - uv.x) * 6.2831853;
+    let r = sqrt(max(1.0 - y * y, 0.0));
+    return vec3<f32>(sin(a) * r, y, cos(a) * r);
+}
+// One set, moved by how far the eye and the clouds have gone since it was begun: what is near moves more.
+fn slow_set(way: vec3<f32>, of_: vec4<f32>) -> array<vec4<f32>, 2> {
+    let i = i32(of_.w) * 2;
+    let far = max(textureSampleLevel(slow_dome, sky_sampler, slow_place(way), i + 1, 0.0).x, 200.0);
+    let uv = slow_place(normalize(way * far + of_.xyz));
+    return array<vec4<f32>, 2>(textureSampleLevel(slow_dome, sky_sampler, uv, i, 0.0), textureSampleLevel(slow_dome, sky_sampler, uv, i + 1, 0.0));
+}
+fn over_slow(way: vec3<f32>) -> Slow {
+    let a = slow_set(way, g.heaven[2]);
+    let b = slow_set(way, g.heaven[3]);
+    let c = mix(a[0], b[0], g.heaven[4].x);
+    let d = mix(a[1], b[1], g.heaven[4].x);
+    return Slow(c.rgb, c.a, d.x, d.y, d.zw);
+}
+
+// Into the ways of what goes along (`Heaven.rides`): a place of the world, and a way.
+fn ride_way(v: vec3<f32>) -> vec3<f32> {
+    let q = vec4<f32>(-g.heaven[7].xyz, g.heaven[7].w);
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+fn ride_place(p: vec3<f32>) -> vec3<f32> { return ride_way(p - g.heaven[6].xyz); }
+
+// DROPS ON A PANE, for whoever paints: what a place of it has. `p` is in metres over the pane, x across and y up; `much` how thick they lie, 0 to 1; `slid` how many metres the runners have gone up it by now, and `up` 1 while they go up,
+// over a screen in the wind, and -1 while they run down, as on standing glass: add the way up, for a pace times the time would make them jump whenever the pace is another; `dry` how many seconds ago it was wiped there. `lean` is how a drop bends the look, -1 to 1 from its middle to its rim, and `there`
+// how much of one is there.
+struct PaneDrop { lean: vec2<f32>, there: f32 };
+fn pane_drop(p: vec2<f32>, much: f32, slid: f32, up: f32, seconds: f32, dry: f32) -> PaneDrop {
+    var out = PaneDrop(vec2<f32>(0.0), 0.0);
+    // Those that hang where they fell: each stays some seconds and another comes elsewhere.
+    for (var k = 0; k < 2; k++) {
+        let wide = select(0.0135, 0.026, k == 1);
+        let q = p / wide + vec2<f32>(f32(k) * 7.3, f32(k) * 3.1);
+        let cell = floor(q);
+        let life = 5.0 + 9.0 * chance3(vec3<f32>(cell, 3.0 + f32(k)));
+        let t = seconds / life + chance3(vec3<f32>(cell, 7.0 + f32(k)));
+        let turn = floor(t);
+        let a = vec3<f32>(chance3(vec3<f32>(cell + turn * 13.0, 11.0)), chance3(vec3<f32>(cell - turn * 7.0, 17.0)), chance3(vec3<f32>(cell + turn * 5.0, 23.0)));
+        let age = fract(t) * life;
+        if (a.z > much * select(0.62, 0.42, k == 1) || age > dry) { continue; }
+        let r = (0.17 + 0.20 * a.x) * smoothstep(0.0, 0.12, age) * (1.0 - smoothstep(0.92, 1.0, fract(t)));
+        let d = fract(q) - vec2<f32>(0.5) - (a.xy - vec2<f32>(0.5)) * 0.42;
+        let far = length(d * vec2<f32>(1.0, 0.88)) / max(r, 0.001);
+        if (far < 1.0) { out = PaneDrop(d / max(r, 0.001), 1.0 - smoothstep(0.86, 1.0, far)); }
+    }
+    // Those that run, each in a lane of its own, and the thin wet way behind them.
+    let lane = floor(p.x / 0.043);
+    let c = chance3(vec3<f32>(lane, 5.0, 31.0));
+    if (c < much * 0.75 && dry > 0.5) {
+        let y = p.y - slid * (0.6 + 0.9 * chance3(vec3<f32>(lane, 9.0, 41.0))) + c * 9.0;
+        let part_ = floor(y / 0.31);
+        let e = chance3(vec3<f32>(lane, part_, 53.0));
+        let x = p.x - (lane + 0.5) * 0.043 - 0.0075 * sin(p.y * 37.0 + c * 40.0) - 0.0035 * sin(p.y * 91.0 + e * 20.0);
+        let at = (y - (part_ + 0.25 + 0.5 * e) * 0.31) * up;
+        let r = 0.0042 + 0.0026 * e;
+        let far = length(vec2<f32>(x, at * select(1.0, 0.7, at < 0.0)));
+        if (far < r) { out = PaneDrop(vec2<f32>(x, at * up) / r, 1.0 - smoothstep(r * 0.86, r, far)); }
+        else if (at < 0.0 && at > -0.15 && abs(x) < r * 0.55 && out.there <= 0.0) { out = PaneDrop(vec2<f32>(x / (r * 0.55), 0.0) * 0.6, (1.0 + at / 0.15) * 0.55 * (1.0 - smoothstep(r * 0.4, r * 0.55, abs(x)))); }
+    }
+    return out;
+}
+// How many seconds ago a blade went over a place: `off` from the middle it turns about, `long_` its reach, from the angle `from_` to `to_` in radians; `strokes` how many sweeps it has made, there and back, and `each` seconds
+// for one. A very long time where it does not reach.
+fn pane_wiped(off: vec2<f32>, long_: f32, from_: f32, to_: f32, strokes: f32, each: f32) -> f32 {
+    let far = length(off);
+    if (far > long_ || far < long_ * 0.12) { return 1000.0; }
+    let k = (atan2(off.y, off.x) - from_) / (to_ - from_);
+    if (k < 0.0 || k > 1.0) { return 1000.0; }
+    let whole = floor(strokes);
+    let now = strokes - whole;
+    // On its way there it was at `k` before; on its way back at one less that.
+    let at = select(1.0 - k, k, i32(whole) % 2 == 0);
+    return select(now + at, now - at, now >= at) * each;
+}
+
+// A BOLT: a line that is broken again and again on its way from a cloud to its foot, with arms that do not come down. `foot` is a place of the world, `high` how many metres it is over that, `wide` in metres; each
+// `seed` is another. How bright it is that way, 0 to about 2, and none of it where something stands nearer than it (`ahead`, metres along `way`; a million for the open sky). It is reckoned as if it stood
+// flat before one: so it is for what is some hundred metres off and more.
+fn bolt_jag(h: f32, seed: f32) -> f32 {
+    return (noise3(vec3<f32>(h * 3.0, seed, 0.5)) - 0.5) * 0.30 + (noise3(vec3<f32>(h * 11.0, seed, 7.5)) - 0.5) * 0.105 + (noise3(vec3<f32>(h * 37.0, seed, 3.5)) - 0.5) * 0.034;
+}
+fn bolt_line(off: f32, wide: f32) -> f32 { return exp(-off * off / (wide * wide)); }
+fn sky_bolt(way: vec3<f32>, foot: vec3<f32>, high: f32, wide: f32, seed: f32, ahead: f32) -> f32 {
+    let to = foot - sky_eye();
+    let far = max(length(to.xz), 1.0);
+    let level = max(length(way.xz), 0.001);
+    if (ahead * level < far * 0.985) { return 0.0; }
+    let to_ = to.xz / far;
+    let onto = dot(way.xz, to_);
+    if (onto <= 0.2 * level) { return 0.0; }
+    // Across and up on the plane that it stands in, as parts of its height. It begins at its foot, and there it stands where it was said.
+    let x = dot(way.xz, vec2<f32>(-to_.y, to_.x)) / onto * far / high;
+    let h = (way.y / onto * far - to.y) / high;
+    if (h > 1.12 || h < 0.0 || abs(x) > 0.7) { return 0.0; }
+    let at_foot = bolt_jag(0.0, seed);
+    // Never thinner than a dot of the picture.
+    let w = max(wide, far * 0.00085) / high;
+    let main_ = abs(x - bolt_jag(h, seed) + at_foot);
+    var c = 1.6 * bolt_line(main_, w * 1.2) + 0.10 * exp(-main_ * 26.0);
+    for (var i = 0; i < 5; i++) {
+        let s = f32(i);
+        let root = 0.26 + 0.15 * s + 0.1 * chance3(vec3<f32>(seed, s, 1.0));
+        let down = root - h;
+        let long_ = 0.14 + 0.22 * chance3(vec3<f32>(seed, s, 2.0));
+        if (down < 0.0 || down > long_) { continue; }
+        let side = select(-1.0, 1.0, chance3(vec3<f32>(seed, s, 3.0)) > 0.5);
+        let d = abs(x + at_foot - bolt_jag(root, seed) - side * down * (0.55 + 0.5 * chance3(vec3<f32>(seed, s, 4.0))) - (bolt_jag(h, seed + 5.0 + s) - bolt_jag(root, seed + 5.0 + s)));
+        c += 0.8 * bolt_line(d, w) * (1.0 - down / long_);
+    }
+    return c * smoothstep(1.10, 0.92, h);
+}
+"
+/// For the shaders that build it, which do not look at a sky: the sampler that `SKY_WGSL` names elsewhere.
+const HEAVEN_ALONE_WGSL: str = "
+@group(0) @binding(10) var sky_sampler: sampler;
+"
+/// The clouds' noise is looked up only where the sky is built. Beside everything that lights something there is no room for it: with it a shader that paints would look at seventeen pictures, and a chip promises
+/// sixteen. There it is reckoned, alike in kind and not dot for dot, and dear.
+const CLOUDS_WGSL: str = "
+@group(0) @binding(14) var cloud_dots: texture_3d<f32>;
+@group(0) @binding(15) var again_sampler: sampler;
+fn cloud_noise(p: vec3<f32>) -> vec4<f32> { return textureSampleLevel(cloud_dots, again_sampler, p, 0.0); }
+"
+const CLOUDS_RECKONED_WGSL: str = "
+fn cloud_noise(p: vec3<f32>) -> vec4<f32> { return vec4<f32>(layered3(p * 8.0), layered3(p * 16.0 + vec3<f32>(5.0)), noise3(p * 32.0), layered3(p * 6.0 + vec3<f32>(9.0))); }
+"
+const FINE_WGSL: str = "const SKY_FINE: bool = true;\n"
+const WHOLE_WGSL: str = "const SKY_FINE: bool = false;\n"
+
+/// Beside the lighting's functions: what these look at when the sky lives. The light from around is the last but one copy of the second layer, its mean the last, and the clouds' shade the first.
+const LIVE_WGSL: str = "
+fn sky_round(way: vec3<f32>) -> vec3<f32> {
+    let uv = vec2<f32>(0.5 - atan2(way.x, way.z) / (2.0 * PI), acos(clamp(way.y, -1.0, 1.0)) / PI);
+    return textureSampleLevel(skies, sky_sampler, uv, 1, 5.0).rgb * g.sky_turn.z;
+}
+fn sky_even() -> vec3<f32> { return textureLoad(skies, vec2<i32>(0), 1, 6).rgb * g.sky_turn.z; }
+fn cloud_shade(p: vec3<f32>) -> f32 {
+    let wide = g.heaven[4].y;
+    if (wide <= 0.0) { return 1.0; }
+    // Down along the light to the height for which it was reckoned.
+    let to = g.star_towards.xyz;
+    let uv = (p.xz - to.xz * (p.y / max(to.y, 0.05)) - g.heaven[5].xy) / wide + vec2<f32>(0.5);
+    return textureSampleLevel(skies, smooth_sampler, clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998)), 1, 0.0).r;
+}
+fn star_shadow(p: vec3<f32>, n: vec3<f32>, loose: f32) -> f32 {
+    let c = cloud_shade(p);
+    if (c < 0.004) { return 0.0; }
+    return c * star_shadow_of_things(p, n, loose);
+}
+"
+/// The sky itself where one looks into it: every dot asks the game.
+const LIVE_SEEN_WGSL: str = "
+fn sky_seen(way: vec3<f32>) -> vec3<f32> { return max(sky_of(way, over_slow(way)), vec3<f32>(0.0)) * g.sky_turn.z; }
+"
+
+/// What rain does to a surface, whatever it is made of. Asked after everything else has said what the surface is.
+const RAINED_WGSL: str = "
+fn rain_chance(p: vec2<f32>) -> vec3<f32> {
+    let q = vec2<u32>(vec2<i32>(p) + vec2<i32>(1 << 20u));
+    var v = vec3<u32>(q.x, q.y, q.x ^ 0x9E3779B9u) * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return vec3<f32>(v & vec3<u32>(0xffffffu)) / 16777216.0;
+}
+fn rain_turned(v: vec3<f32>) -> vec3<f32> {
+    // Into the ways of what goes along: the turn backwards.
+    let q = vec4<f32>(-g.heaven[7].xyz, g.heaven[7].w);
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+// Where a place is for the rain that falls on it: in the world, or on the thing that it goes along with. `w` is 1 there.
+fn rain_place(p: vec3<f32>) -> vec4<f32> {
+    let half = g.heaven[24].xyz;
+    if (half.x <= 0.0) { return vec4<f32>(p, 0.0); }
+    let own = rain_turned(p - g.heaven[6].xyz);
+    let inside = half - abs(own);
+    return select(vec4<f32>(p, 0.0), vec4<f32>(own, 1.0), min(inside.x, min(inside.y, inside.z)) > 0.0);
+}
+// The marks of single drops, some `each` metres apart, of which `much` have fallen; `dot_` is how wide a dot of the picture is there.
+fn rain_marks(p: vec2<f32>, each: f32, much: f32, dot_: f32) -> f32 {
+    let q = p / each;
+    let c = rain_chance(floor(q));
+    let r = 0.16 + 0.26 * c.z;
+    let at = vec2<f32>(0.5) + (c.xy - vec2<f32>(0.5)) * (1.0 - 2.0 * r);
+    let there = step(fract(c.x * 7.31 + c.y * 3.17), much);
+    let mark = (1.0 - smoothstep(r * 0.72, r, length(fract(q) - at))) * there;
+    return mix(mark, much * 0.26, smoothstep(0.2, 0.6, dot_ / each));
+}
+// Rings that open on standing water: how they lean it.
+fn rain_rings(p: vec2<f32>, each: f32, much: f32, seconds: f32) -> vec2<f32> {
+    let q = p / each;
+    let cell = floor(q);
+    let c = rain_chance(cell);
+    let t = seconds * (1.1 + 0.7 * c.x) + c.y * 9.0;
+    let e = rain_chance(cell + vec2<f32>(floor(t) * 17.0, floor(t) * 5.0));
+    let age = fract(t);
+    let d = fract(q) - vec2<f32>(0.3) - e.xy * 0.4;
+    let far = length(d);
+    let ring = far - age * 0.42;
+    let wave = sin(clamp(ring * 46.0, -6.2831853, 6.2831853)) * exp(-ring * ring * 260.0) * (1.0 - age) * step(e.z, much) * (1.0 - smoothstep(0.24, 0.3, far));
+    return d / max(far, 0.001) * wave;
+}
+fn rained(in: Seen, dry: Surface) -> Surface {
+    var s = dry;
+    // Every slope before anything branches.
+    let dot_ = max(length(dpdx(in.world)), length(dpdy(in.world)));
+    let wet = g.heaven[1].w;
+    let m = materials[in.material & 0xffffu];
+    // Below nought: the sea, a room, what is never rained on.
+    if (wet <= 0.0 || m.wet.x < 0.0) { return s; }
+    let shape = normalize(in.normal);
+    let at = rain_place(in.world);
+    if (at.w > 0.5 && g.heaven[26].x > 0.0 && all(abs(at.xyz - g.heaven[25].xyz) < g.heaven[26].xyz)) { return s; }
+    let own = select(shape, rain_turned(shape), at.w > 0.5);
+    // Upon it from above, along it where it is steep.
+    var flat_ = at.xz;
+    if (abs(own.y) < 0.55) { flat_ = vec2<f32>(select(at.x, at.z, abs(own.x) > abs(own.z)), at.y); }
+    let open = smoothstep(-0.35, 0.45, shape.y);
+    let few = clamp(wet * 3.0, 0.0, 1.0);
+    let marks = max(rain_marks(flat_, 0.085, few * few * 0.75, dot_), rain_marks(flat_ + vec2<f32>(3.7, 1.9), 0.047, few * few * 0.6, dot_));
+    let soaked = max(marks, smoothstep(0.22, 0.62, wet)) * open;
+    // What drinks gets dark and richer; what does not only shines.
+    let drinks = clamp(m.wet.y, 0.0, 1.0);
+    let grey = dot(s.base, vec3<f32>(0.3, 0.6, 0.1));
+    // A leaf lets water run off: it gets a little darker and richer, and no mirror.
+    let leaf = clamp(m.repeats.z * 1.6, 0.0, 1.0);
+    s.base = max(mix(vec3<f32>(grey), s.base, 1.0 + 0.25 * soaked * drinks), vec3<f32>(0.0)) * (1.0 - mix(0.58, 0.22, leaf) * drinks * soaked);
+    s.rough = mix(s.rough, mix(clamp(s.rough * 0.42, 0.07, 0.42), max(s.rough * 0.86, 0.55), leaf), soaked);
+    s.normal = normalize(mix(s.normal, shape, 0.45 * soaked));
+    // Water that stands, where the ground is low: broad and small unevenness, and never on what is steep.
+    let pools = g.heaven[4].z;
+    let up = smoothstep(0.955, 0.992, shape.y) * (1.0 - at.w);
+    if (pools > 0.0 && up > 0.0 && drinks > 0.0) {
+        let p = in.world.xz;
+        let broad = textureSampleLevel(water, wrap_sampler, p * 0.052, 0u, 0.0).a * 0.62 + textureSampleLevel(water, wrap_sampler, p * 0.21, 0u, 0.0).a * 0.38;
+        let stands = up * smoothstep(0.0, 0.07, pools * 0.92 - broad);
+        if (stands > 0.0) {
+            var lean = vec2<f32>(0.0);
+            let near_ = 1.0 - smoothstep(0.012, 0.05, dot_);
+            if (g.heaven[4].w > 0.0 && near_ > 0.0) {
+                lean = (rain_rings(p, 0.23, g.heaven[4].w, g.eye.w) + rain_rings(p + vec2<f32>(5.3, 2.1), 0.31, g.heaven[4].w, g.eye.w)) * (0.5 * near_);
+            }
+            s.base *= 1.0 - 0.45 * stands;
+            s.rough = mix(s.rough, 0.045, stands);
+            s.normal = normalize(mix(s.normal, vec3<f32>(lean.x, 1.0, lean.y), stands));
+        }
+    }
+    return s;
+}
+"
+
+/// The text of a part when the sky lives: what it asked of a baked sky it asks of the live one. `live_there` holds that each of these is found, so a change of those texts cannot leave one behind.
+fn as_live(part: str) -> str {
+    if part == SKY_WGSL { return "${SKY_WGSL.replace("fn sky_round(", "fn sky_round_baked(")}$HEAVEN_WGSL" }
+    if part == STAR_WGSL { return "${STAR_WGSL.replace("fn star_shadow(", "fn star_shadow_of_things(")}$LIVE_WGSL" }
+    if part == LIGHT_WGSL { return LIGHT_WGSL.replace("g.sky_round[0].rgb", "sky_even()") }
+    if part == REFLECT_WGSL { return REFLECT_WGSL.replace("g.sky_round[0].rgb", "sky_even()") }
+    if part == LIGHTING_WGSL { return LIGHTING_WGSL.replace("sky_to(normalize((g.inv_view * vec4<f32>(view_at(pos.xy, 1.0), 0.0)).xyz), 0.0)", "sky_seen(normalize((g.inv_view * vec4<f32>(view_at(pos.xy, 1.0), 0.0)).xyz))") }
+    // A drop is at one place in one picture and gone in the next. As faint as it is it would say of itself that the past is as good, and to whoever stands still it stopped raining: so it says that it is new.
+    if part == PARTICLES_WGSL { return PARTICLES_WGSL.replace("    out.loose = vec4<f32>(a, 0.0, 0.0, a);\n", "    let fresh = select(a, clamp(a * 6.0, 0.0, 1.0), in.side.z < 0.5);\n    out.loose = vec4<f32>(fresh, 0.0, 0.0, fresh);\n") }
+    if part == UPSCALE_WGSL { return UPSCALE_WGSL.replace("(1.0 - 0.8 * unsure)", "(1.0 - 0.97 * unsure * unsure)") }
+    if part == GBUFFER_WGSL { return "$RAINED_WGSL${GBUFFER_WGSL.replace("return kept_of(in, surface(in));", "return kept_of(in, rained(in, surface(in)));")}" }
+    if part == CUT_GBUFFER_WGSL { return CUT_GBUFFER_WGSL.replace("var out = kept_of(in, s);", "var out = kept_of(in, rained(in, s));") }
+    if part == OWN_GBUFFER_WGSL { return OWN_GBUFFER_WGSL.replace("let s = own_surface(in);", "let s = rained(in, own_surface(in));") }
+    part.clone()
+}
+/// The parts of a shader in their live form, with the game's own text behind the sky's where every dot asks it.
+fn lived(parts: [str], sky: Option<str>) -> Vec<str> {
+    let .Some(code) = sky else { return parts.to_vec() }
+    // What lights the dots where nothing is, and what paints, ask the game's own text.
+    let (out, asks, noise): (Vec<str>, bool, bool) = ([], false, false)
+    for p in parts { if p == LIGHTING_WGSL || p == PAINT_WGSL { asks = true }; if p == OWN_NOISE_WGSL { noise = true } }
+    for p in parts {
+        out.push(as_live(p))
+        if p == SKY_WGSL && !noise { out.push(OWN_NOISE_WGSL.clone()) }
+        if p == SKY_WGSL && asks { out.push(FINE_WGSL.clone()); out.push(CLOUDS_RECKONED_WGSL.clone()); out.push("$code\n"); out.push(LIVE_SEEN_WGSL.clone()) }
+    }
+    out
+}
+
+/// The clouds' noise, four of them in one: billows with rough edges, small billows, smaller ones, and a soft one that is none. Each repeats at the picture's rim.
+const CLOUD_NOISE_WGSL: str = "
+@group(1) @binding(0) var noise_out: texture_storage_3d<rgba8unorm, write>;
+
+fn cell_chance(c: vec3<i32>, n: i32) -> vec3<f32> {
+    let w = ((c % n) + n) % n;
+    var v = vec3<u32>(w) * 1664525u + 1013904223u + vec3<u32>(u32(n) * 7919u);
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return vec3<f32>(v & vec3<u32>(0xffffffu)) / 16777216.0;
+}
+// 1 in the middle of a ball, 0 between them.
+fn billows(p: vec3<f32>, n: i32) -> f32 {
+    let q = p * f32(n);
+    let i = vec3<i32>(floor(q));
+    let f = fract(q);
+    var least = 1.0;
+    for (var z = -1; z <= 1; z++) { for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+        let o = vec3<i32>(x, y, z);
+        let d = vec3<f32>(o) + cell_chance(i + o, n) - f;
+        least = min(least, dot(d, d));
+    } } }
+    return 1.0 - sqrt(least);
+}
+fn lean_at(c: vec3<i32>, n: i32, f: vec3<f32>) -> f32 { return dot(normalize(cell_chance(c, n) * 2.0 - vec3<f32>(1.0) + vec3<f32>(0.0001)), f); }
+fn soft_noise(p: vec3<f32>, n: i32) -> f32 {
+    let q = p * f32(n);
+    let i = vec3<i32>(floor(q));
+    let f = fract(q);
+    let s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let e = vec2<i32>(0, 1);
+    let v = vec2<f32>(0.0, 1.0);
+    let a = mix(lean_at(i, n, f), lean_at(i + e.yxx, n, f - v.yxx), s.x);
+    let b = mix(lean_at(i + e.xyx, n, f - v.xyx), lean_at(i + e.yyx, n, f - v.yyx), s.x);
+    let c = mix(lean_at(i + e.xxy, n, f - v.xxy), lean_at(i + e.yxy, n, f - v.yxy), s.x);
+    let d = mix(lean_at(i + e.xyy, n, f - v.xyy), lean_at(i + e.yyy, n, f - v.yyy), s.x);
+    return mix(mix(a, b, s.y), mix(c, d, s.y), s.z);
+}
+@compute @workgroup_size(4, 4, 4)
+fn bake(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = (vec3<f32>(id) + vec3<f32>(0.5)) / vec3<f32>(textureDimensions(noise_out));
+    let soft = soft_noise(p, 4) * 0.55 + soft_noise(p, 8) * 0.28 + soft_noise(p, 16) * 0.17;
+    let large = billows(p, 4) * 0.625 + billows(p, 8) * 0.25 + billows(p, 16) * 0.125;
+    let torn = clamp(soft * 0.9 + 0.5, 0.0, 1.0);
+    // The soft one is spread over what the billows leave: heads that hang together.
+    let whole = clamp((torn - (large - 1.0)) / (2.0 - large) * 1.25 - 0.28, 0.0, 1.0);
+    let middle = billows(p, 8) * 0.625 + billows(p, 16) * 0.25 + billows(p, 32) * 0.125;
+    let small = billows(p, 16) * 0.6 + billows(p, 32) * 0.4;
+    textureStore(noise_out, vec3<i32>(id), vec4<f32>(whole, middle, small, torn));
+}
+"
+/// The clouds, some columns of one set.
+const SLOW_BUILD_WGSL: str = "
+@group(1) @binding(0) var slow_out: texture_storage_2d_array<rgba16float, write>;
+@group(1) @binding(1) var<uniform> columns: vec4<u32>;
+
+@compute @workgroup_size(8, 8)
+fn build_slow(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = textureDimensions(slow_out);
+    let at = vec2<u32>(id.x + columns.x, id.y);
+    if (at.x >= dims.x || at.y >= dims.y) { return; }
+    var s = slow_sky(slow_way((vec2<f32>(at) + vec2<f32>(0.5)) / vec2<f32>(dims)));
+    s.colour = select(vec3<f32>(0.0), clamp(s.colour, vec3<f32>(0.0), vec3<f32>(6000.0)), s.colour == s.colour);
+    textureStore(slow_out, vec2<i32>(at), 0, vec4<f32>(s.colour, clamp(s.through, 0.0, 1.0)));
+    textureStore(slow_out, vec2<i32>(at), 1, vec4<f32>(clamp(s.ahead, 0.0, 60000.0), s.thick, s.more));
+}
+"
+/// The small picture of the whole: the sky all round, and beside it how much of the far light gets through to each place.
+const LIVE_BUILD_WGSL: str = "
+@group(1) @binding(0) var live_out: texture_storage_2d_array<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn build_live(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = vec2<f32>(textureDimensions(live_out));
+    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / dims;
+    let a = (0.5 - uv.x) * 2.0 * PI;
+    let way = vec3<f32>(sin(a) * sin(uv.y * PI), cos(uv.y * PI), cos(a) * sin(uv.y * PI));
+    let c = sky_of(way, over_slow(way));
+    textureStore(live_out, vec2<i32>(id.xy), 0, vec4<f32>(select(vec3<f32>(0.0), clamp(c, vec3<f32>(0.0), vec3<f32>(6000.0)), c == c), 1.0));
+    var through = 1.0;
+    if (g.heaven[4].y > 0.0) { through = clamp(shade_of(vec3<f32>(g.heaven[5].x + (uv.x - 0.5) * g.heaven[4].y, 0.0, g.heaven[5].y + (uv.y - 0.5) * g.heaven[4].y)), 0.0, 1.0); }
+    textureStore(live_out, vec2<i32>(id.xy), 1, vec4<f32>(through, 0.0, 0.0, 1.0));
+}
+"
+/// Its softer copies, each from the one before; and in the second layer, from the fourth copy on, what a dull surface has of all of it, and the mean of that.
+const LIVE_SOFT_WGSL: str = "
+@group(1) @binding(0) var soft_out: texture_storage_2d_array<rgba16float, write>;
+@group(1) @binding(1) var larger: texture_2d_array<f32>;
+
+fn live_way(uv: vec2<f32>) -> vec3<f32> {
+    let a = (0.5 - uv.x) * 2.0 * PI;
+    return vec3<f32>(sin(a) * sin(uv.y * PI), cos(uv.y * PI), cos(a) * sin(uv.y * PI));
+}
+fn live_place(way: vec3<f32>) -> vec2<f32> { return vec2<f32>(0.5 - atan2(way.x, way.z) / (2.0 * PI), acos(clamp(way.y, -1.0, 1.0)) / PI); }
+
+@compute @workgroup_size(8, 8)
+fn soften_live(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = textureDimensions(soft_out);
+    if (id.x >= dims.x || id.y >= dims.y) { return; }
+    let n = live_way((vec2<f32>(id.xy) + vec2<f32>(0.5)) / vec2<f32>(dims));
+    let t = normalize(cross(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.9), n));
+    let b = cross(n, t);
+    // One dot of this copy, as an angle.
+    let wide = PI / f32(dims.y);
+    var sum = textureSampleLevel(larger, sky_sampler, live_place(n), 0, 0.0).rgb * 2.0;
+    var all = 2.0;
+    for (var i = 0; i < 12; i++) {
+        let a = f32(i) * 1.0471976 + select(0.0, 0.5235988, i >= 6);
+        let r = wide * select(0.55, 1.05, i >= 6);
+        let k = select(1.0, 0.5, i >= 6);
+        sum += textureSampleLevel(larger, sky_sampler, live_place(normalize(n + (t * cos(a) + b * sin(a)) * tan(min(r, 1.2)))), 0, 0.0).rgb * k;
+        all += k;
+    }
+    textureStore(soft_out, vec2<i32>(id.xy), 0, vec4<f32>(sum / all, 1.0));
+    let whole_ = textureDimensions(larger);
+    if (dims.y == 8u) {
+        var got = vec3<f32>(0.0);
+        var parts = 0.0;
+        for (var y = 0u; y < whole_.y; y++) { for (var x = 0u; x < whole_.x; x++) {
+            let uv = (vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5)) / vec2<f32>(whole_);
+            let k = max(dot(n, live_way(uv)), 0.0) * sin(uv.y * PI);
+            got += textureLoad(larger, vec2<i32>(i32(x), i32(y)), 0, 0).rgb * k;
+            parts += k;
+        } }
+        textureStore(soft_out, vec2<i32>(id.xy), 1, vec4<f32>(got / max(parts, 0.0001), 1.0));
+    }
+    if (dims.y == 4u) {
+        var got = vec3<f32>(0.0);
+        var parts = 0.0;
+        for (var y = 0u; y < whole_.y; y++) { for (var x = 0u; x < whole_.x; x++) {
+            let k = sin((f32(y) + 0.5) / f32(whole_.y) * PI);
+            got += textureLoad(larger, vec2<i32>(i32(x), i32(y)), 1, 0).rgb * k;
+            parts += k;
+        } }
+        textureStore(soft_out, vec2<i32>(id.xy), 1, vec4<f32>(got / parts, 1.0));
+    }
+}
+"
+
+/// The copies of the small picture: the sharp one, and six of growing roughness.
+const LIVE_LEVELS: u32 = 7
+
+/// What builds it, made from the game's text.
+@derive(Copy)
+struct HeavenKit { slow: bgpu.ComputePipeline, live: bgpu.ComputePipeline, soft: bgpu.ComputePipeline, bake: bgpu.ComputePipeline }
+
+/// The layouts of its groups, made with the layer.
+@derive(Copy)
+struct HeavenLayouts { whole: bgpu.BindGroupLayout, noise: bgpu.BindGroupLayout, slow: bgpu.BindGroupLayout, live: bgpu.BindGroupLayout, soft: bgpu.BindGroupLayout }
+fn HeavenLayouts.new(d: bgpu.Device) -> HeavenLayouts needs { bgpu.Gpu, std.Log } {
+    let compute = bgpu_types.ShaderStages.COMPUTE
+    let out: bgpu_types.BindingType = .StorageTexture { access: .WriteOnly, format: LIGHT, view_dimension: .D2Array }
+    HeavenLayouts {
+        whole: d.create_bind_group_layout(label: "live sky", entries: [
+            .{ binding: 0, visibility: compute, ty: buffer_of(.Uniform) }, .{ binding: 10, visibility: compute, ty: .Sampler(.Filtering) }, .{ binding: 13, visibility: compute, ty: layers() },
+            .{ binding: 14, visibility: compute, ty: deep() }, .{ binding: 15, visibility: compute, ty: .Sampler(.Filtering) },
+        ])
+        noise: d.create_bind_group_layout(label: "clouds' noise", entries: [.{ binding: 0, visibility: compute, ty: .StorageTexture { access: .WriteOnly, format: .Rgba8Unorm, view_dimension: .D3 } }])
+        slow: d.create_bind_group_layout(label: "clouds", entries: [.{ binding: 0, visibility: compute, ty: out }, .{ binding: 1, visibility: compute, ty: buffer_of(.Uniform) }])
+        live: d.create_bind_group_layout(label: "small sky", entries: [.{ binding: 0, visibility: compute, ty: out }])
+        soft: d.create_bind_group_layout(label: "softer sky", entries: [.{ binding: 0, visibility: compute, ty: out }, .{ binding: 1, visibility: compute, ty: layers() }])
+    }
+}
+
+/// What it is built on. Where no sky lives these are single dots that nobody asks.
+@derive(Copy)
+struct HeavenGoods {
+    there: bool = false
+    wide: u32 = 0
+    slow: bgpu.Texture, noise: bgpu.Texture
+    slow_view: bgpu.TextureView, noise_view: bgpu.TextureView
+    nothing: bgpu.TextureView
+    /// The numbers of the frame in which the set that is being built was begun, and which columns.
+    frozen: Option<bgpu.Buffer> = .None
+    columns: Option<bgpu.Buffer> = .None
+    whole: Option<bgpu.BindGroup> = .None
+    begun: Option<bgpu.BindGroup> = .None
+    /// For what makes the noise: that is not looked at meanwhile either.
+    bare: Option<bgpu.BindGroup> = .None
+    noise_out: Option<bgpu.BindGroup> = .None
+    slow_out: [Option<bgpu.BindGroup>; 3] = [.None; 3]
+    live_out: Option<bgpu.BindGroup> = .None
+    soft_out: [Option<bgpu.BindGroup>; 6] = [.None; 6]
+    outs: [Option<bgpu.TextureView>; 11] = [.None; 11]
+}
+
+fn HeavenGoods.new(d: bgpu.Device, w: Works, s: Sizes, skies: bgpu.Texture) -> HeavenGoods needs { bgpu.Gpu, std.Log } {
+    let use = bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.STORAGE_BINDING
+    let bind = bgpu_types.TextureUsages.TEXTURE_BINDING
+    let wide = if s.clouds > 0 { s.clouds } else { 4 }
+    let dots = if s.clouds > 0 { CLOUD_DOTS } else { 1 }
+    let slow = d.create_texture(label: "clouds", size: .{ width: wide, height: wide / 4, depth_or_array_layers: if s.clouds > 0 { 6 } else { 1 } }, format: LIGHT, usage: if s.clouds > 0 { use } else { bind })
+    let noise = d.create_texture(label: "clouds' noise", size: .{ width: dots, height: dots, depth_or_array_layers: dots }, dimension: .D3, format: .Rgba8Unorm, usage: if s.clouds > 0 { use } else { bind })
+    let (slow_view, noise_view) = (d.create_view(slow, dimension: .Some(.D2Array)), d.create_view(noise))
+    let nothing = d.create_view(d.create_texture(label: "nothing", size: .{ width: 1, height: 1, depth_or_array_layers: 1 }, format: LIGHT, usage: bind), dimension: .Some(.D2Array))
+    let h = HeavenGoods { slow, noise, slow_view, noise_view, nothing }
+    if s.clouds == 0 { return h }
+    let uniform = bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST
+    let (frozen, columns) = (d.create_buffer(label: "clouds, as they were begun", size: FRAME_GLOBALS_BYTES, usage: uniform), d.create_buffer(label: "clouds, columns", size: 16, usage: uniform))
+    h.there = true
+    h.wide = wide
+    h.frozen = .Some(frozen)
+    h.columns = .Some(columns)
+    let l = w.heaven
+    h.whole = .Some(whole_sky_of(d, w, w.globals, slow_view, noise_view))
+    // What is built on cannot be looked at meanwhile.
+    h.begun = .Some(whole_sky_of(d, w, frozen, nothing, noise_view))
+    h.bare = .Some(whole_sky_of(d, w, frozen, nothing, w.blanks.deep))
+    h.noise_out = .Some(d.create_bind_group(label: "clouds' noise", layout: l.noise, entries: [.{ binding: 0, resource: .TextureView(noise_view) }]))
+    for i in 0..3u32 {
+        let v = d.create_view(slow, dimension: .Some(.D2Array), base_array_layer: i * 2, array_layer_count: .Some(2))
+        h.outs[i.to_u64()] = .Some(v)
+        h.slow_out[i.to_u64()] = .Some(d.create_bind_group(label: "clouds", layout: l.slow, entries: [.{ binding: 0, resource: .TextureView(v) }, .{ binding: 1, resource: columns.as_entire_binding() }]))
+    }
+    let levels = [d.create_view(skies, dimension: .Some(.D2Array), base_mip_level: i, mip_level_count: .Some(1)) for i in 0..LIVE_LEVELS]
+    for i in 0..levels.len() { h.outs[3 + i] = .Some(levels[i]) }
+    h.live_out = .Some(d.create_bind_group(label: "small sky", layout: l.live, entries: [.{ binding: 0, resource: .TextureView(levels[0]) }]))
+    for i in 1..levels.len() { h.soft_out[i - 1] = .Some(d.create_bind_group(label: "softer sky", layout: l.soft, entries: [.{ binding: 0, resource: .TextureView(levels[i]) }, .{ binding: 1, resource: .TextureView(levels[i - 1]) }])) }
+    h
+}
+fn whole_sky_of(d: bgpu.Device, w: Works, globals: bgpu.Buffer, slow: bgpu.TextureView, noise: bgpu.TextureView) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    d.create_bind_group(label: "live sky", layout: w.heaven.whole, entries: [
+        .{ binding: 0, resource: globals.as_entire_binding() }, .{ binding: 10, resource: .Sampler(w.round) }, .{ binding: 13, resource: .TextureView(slow) }, .{ binding: 14, resource: .TextureView(noise) }, .{ binding: 15, resource: .Sampler(w.wrap) },
+    ])
+}
+fn HeavenGoods.drop(h: HeavenGoods, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    for x in [h.whole, h.begun, h.bare, h.noise_out, h.live_out] { if x is .Some(g) { d.drop(bgpu.AnyResource.BindGroup(g)) } }
+    for x in h.slow_out { if x is .Some(g) { d.drop(bgpu.AnyResource.BindGroup(g)) } }
+    for x in h.soft_out { if x is .Some(g) { d.drop(bgpu.AnyResource.BindGroup(g)) } }
+    for x in h.outs { if x is .Some(v) { d.drop(bgpu.AnyResource.TextureView(v)) } }
+    for v in [h.slow_view, h.noise_view, h.nothing] { d.drop(bgpu.AnyResource.TextureView(v)) }
+    for t in [h.slow, h.noise] { d.drop(bgpu.AnyResource.Texture(t)) }
+    for b in [h.frozen, h.columns] { if b is .Some(x) { d.drop(bgpu.AnyResource.Buffer(x)) } }
+}
+
+/// Compiles the game's text as each of the shaders that build the sky has it. What is wrong with it comes with the line of the game's own text.
+fn Studio.heaven_kit(s: Studio, of: Shader) -> Result<HeavenKit, str> needs { bgpu.Gpu, std.Log } {
+    for asked in ["fn slow_sky(", "fn sky_of(", "fn shade_of("] { if !of.code.contains(asked) { return .Err("the shader `${of.name}` has no `$asked..)`") } }
+    let (d, l): (view bgpu.Device, HeavenLayouts) = (s.device, s.works.heaven)
+    let before = [GLOBALS_WGSL, HEAVEN_ALONE_WGSL, OWN_NOISE_WGSL, HEAVEN_WGSL, CLOUDS_WGSL, WHOLE_WGSL]
+    let slow = match module_with(d, of, before, [SLOW_BUILD_WGSL]) { .Ok(m) => m, .Err(why) => return .Err(why.clone()) }
+    let live = match module_with(d, of, before, [LIVE_BUILD_WGSL]) { .Ok(m) => m, .Err(why) => return .Err(why.clone()) }
+    let faults: Vec<str> = []
+    let soft = module_of(d, "softer sky", [GLOBALS_WGSL, HEAVEN_ALONE_WGSL, LIVE_SOFT_WGSL], mut faults)
+    let bake = module_of(d, "clouds' noise", [GLOBALS_WGSL, CLOUD_NOISE_WGSL], mut faults)
+    let k = HeavenKit {
+        slow: compute_of(d, "clouds", [l.whole, l.slow], slow, "build_slow"), live: compute_of(d, "small sky", [l.whole, l.live], live, "build_live")
+        soft: compute_of(d, "softer sky", [l.whole, l.soft], soft, "soften_live"), bake: compute_of(d, "clouds' noise", [l.whole, l.noise], bake, "bake")
+    }
+    if !faults.is_empty() { return .Err(faults[0].clone()) }
+    match try { wrong(d, "making the sky `${of.name}` ready")? } { .Ok(_) => .Ok(k), .Err(e) => .Err(e.why.clone()) }
+}
+
+/// Of a frame's sky: what builds it, if its shader can.
+fn heaven_by(f: Option<Heaven>, own: Vec<OwnShader>) -> Option<HeavenKit> { match f { .Some(h) if h.shader.index.to_u64() < own.len() => own[h.shader.index.to_u64()].heaven, _ => .None } }
+
+/// Before anything looks at the sky: some columns of the clouds, the small picture of the whole, and its copies. Of every frame once, for all of its views. Returns its bit among `PASSES`, if it drew.
+fn Studio.record_heaven(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, own: Vec<OwnShader>) -> u32 needs { bgpu.Gpu, std.Log } {
+    let h = o.heaven
+    if !k.live || !h.there { return 0 }
+    let .Some(by) = heaven_by(k.heaven, own) else { return 0 }
+    let (.Some(whole), .Some(begun), .Some(frozen), .Some(columns)) = (h.whole, h.begun, h.frozen, h.columns) else { return 0 }
+    let c = k.turning
+    if c.begins { s.put(frozen, k.globals) }
+    let which: Vec<u8> = []
+    for x in [c.from, c.to, 0u32, 0] { which.push_u32_le(x) }
+    s.put(columns, which)
+    let pass = e.begin_compute_pass(label: "live sky", timestamp_writes: t.mark(17))
+    if c.bakes && h.noise_out is .Some(to) && h.bare is .Some(bare) {
+        pass.set_pipeline(by.bake)
+        pass.set_bind_group(0, bare)
+        pass.set_bind_group(1, to)
+        pass.dispatch_workgroups(CLOUD_DOTS / 4, CLOUD_DOTS / 4, CLOUD_DOTS / 4)
+    }
+    if c.to > c.from && h.slow_out[c.next] is .Some(to) {
+        pass.set_pipeline(by.slow)
+        pass.set_bind_group(0, begun)
+        pass.set_bind_group(1, to)
+        pass.dispatch_workgroups((c.to - c.from + 7) / 8, (h.wide / 4 + 7) / 8, 1)
+    }
+    if h.live_out is .Some(to) {
+        pass.set_pipeline(by.live)
+        pass.set_bind_group(0, whole)
+        pass.set_bind_group(1, to)
+        pass.dispatch_workgroups(LIVE_DOTS / 8, LIVE_DOTS / 16, 1)
+    }
+    pass.set_pipeline(by.soft)
+    pass.set_bind_group(0, begun)
+    for i in 0..h.soft_out.len {
+        let (wide, high) = (LIVE_DOTS >> (i.to_u32() + 1), LIVE_DOTS / 2 >> (i.to_u32() + 1))
+        if h.soft_out[i] is .Some(to) { pass.set_bind_group(1, to); pass.dispatch_workgroups((wide + 7) / 8, (high + 7) / 8, 1) }
+    }
+    pass.end(mut e)
+    1 << 17
+}

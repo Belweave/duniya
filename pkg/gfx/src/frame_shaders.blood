@@ -33,7 +33,7 @@ fn view_at(px: vec2<f32>, ahead: f32) -> vec3<f32> {
 
 // A number from 0 to 1 that differs between neighbouring dots and from frame to frame, evenly spread over a few of each.
 fn grain(px: vec2<f32>) -> f32 {
-    let p = px + vec2<f32>(5.588238 * f32(g.counts.z % 64u));
+    let p = px + vec2<f32>(5.588238 * f32(u32(g.star_more.z + 0.002) % 64u));
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 "
@@ -89,6 +89,8 @@ const MESH_WGSL: str = "
 @group(1) @binding(0) var<storage, read> points: array<Point>;
 @group(1) @binding(1) var<storage, read> things: array<Thing>;
 @group(1) @binding(2) var<storage, read> lists: array<u32>;
+@group(1) @binding(10) var<storage, read> skins: array<vec4<u32>>;
+@group(1) @binding(11) var<storage, read> bones: array<vec4<f32>>;
 
 fn unfold(w: u32) -> vec3<f32> {
     let f = unpack2x16snorm(w);
@@ -100,6 +102,52 @@ fn unfold(w: u32) -> vec3<f32> {
 }
 
 fn placed(rows: array<vec4<f32>, 3>, p: vec4<f32>) -> vec3<f32> { return vec3<f32>(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p)); }
+
+// Where a point of a thing's mesh is, before the thing's own place, and where it was in the frame before: asked by every vertex stage in these and nowhere else (own_points.blood). info.z is
+// how far off those of the frame before lie, 0 for a mesh whose points stay.
+// Or it hangs on joints: then the two highest bits of info.z are 10, and under them is the row of its head in `bones` (hung.blood).
+fn hangs(it: Thing) -> bool { return (it.info.z >> 30u) == 2u; }
+// Three rows for one point: the mean of its bones', from this row on.
+fn bones_of(point: u32, skin_from: u32, first: u32) -> array<vec4<f32>, 3> {
+    let s = skins[point + skin_from];
+    let b = vec4<u32>(s.x & 0xffffu, s.x >> 16u, s.y & 0xffffu, s.y >> 16u) * 3u + vec4<u32>(first);
+    let has = vec4<f32>(unpack2x16unorm(s.z), unpack2x16unorm(s.w));
+    let k = has / max(has.x + has.y + has.z + has.w, 0.0001);
+    return array<vec4<f32>, 3>(
+        bones[b.x] * k.x + bones[b.y] * k.y + bones[b.z] * k.z + bones[b.w] * k.w,
+        bones[b.x + 1u] * k.x + bones[b.y + 1u] * k.y + bones[b.z + 1u] * k.z + bones[b.w + 1u] * k.w,
+        bones[b.x + 2u] * k.x + bones[b.y + 2u] * k.y + bones[b.z + 2u] * k.z + bones[b.w + 2u] * k.w);
+}
+fn head_of(it: Thing) -> vec4<u32> { return bitcast<vec4<u32>>(bones[it.info.z & 0x3fffffffu]); }
+
+// The colour of a named part of a thing that hangs, 1 for what is of none.
+fn dye_of(it: Thing, part: u32) -> vec3<f32> {
+    if (part == 0u || !hangs(it)) { return vec3<f32>(1.0); }
+    return bones[head_of(it).w + part - 1u].rgb;
+}
+
+struct Placing { place: vec3<f32>, normal: vec3<f32>, tangent: vec3<f32> };
+fn place_now(it: Thing, point: u32) -> vec3<f32> {
+    let p = points[point].place_u.xyz;
+    if (!hangs(it)) { return p; }
+    let h = head_of(it);
+    return placed(bones_of(point, h.x, h.y), vec4<f32>(p, 1.0));
+}
+fn placing_now(it: Thing, point: u32) -> Placing {
+    let p = points[point];
+    var out = Placing(p.place_u.xyz, unfold(p.turns_v.x), unfold(p.turns_v.y));
+    if (hangs(it)) {
+        let h = head_of(it);
+        let rows = bones_of(point, h.x, h.y);
+        out = Placing(placed(rows, vec4<f32>(out.place, 1.0)), normalize(placed(rows, vec4<f32>(out.normal, 0.0))), normalize(placed(rows, vec4<f32>(out.tangent, 0.0))));
+    }
+    return out;
+}
+fn place_before(it: Thing, point: u32) -> vec3<f32> {
+    if (!hangs(it)) { return points[point + it.info.z].place_u.xyz; }
+    let h = head_of(it);
+    return placed(bones_of(point, h.x, h.z), vec4<f32>(points[point].place_u.xyz, 1.0));
+}
 "
 
 const CAST_WGSL: str = "
@@ -107,7 +155,7 @@ const CAST_WGSL: str = "
 
 @vertex
 fn vs_cast(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32) -> @builtin(position) vec4<f32> {
-    return cast_view * vec4<f32>(placed(things[lists[slot]].now, vec4<f32>(points[point].place_u.xyz, 1.0)), 1.0);
+    return cast_view * vec4<f32>(placed(things[lists[slot]].now, vec4<f32>(place_now(things[lists[slot]], point), 1.0)), 1.0);
 }
 "
 
@@ -141,20 +189,21 @@ fn tint_of(w: u32) -> vec3<f32> {
 fn vs_mesh(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32) -> Seen {
     let it = things[lists[slot]];
     let p = points[point];
-    let old = points[point + it.info.z];
-    let world = placed(it.now, vec4<f32>(p.place_u.xyz, 1.0));
+    let now = placing_now(it, point);
+    let old = place_before(it, point);
+    let world = placed(it.now, vec4<f32>(now.place, 1.0));
     var out: Seen;
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
-    out.normal = placed(it.now, vec4<f32>(unfold(p.turns_v.x) * it.unscale.xyz, 0.0));
-    out.tangent = placed(it.now, vec4<f32>(unfold(p.turns_v.y), 0.0));
+    out.normal = placed(it.now, vec4<f32>(now.normal * it.unscale.xyz, 0.0));
+    out.tangent = placed(it.now, vec4<f32>(now.tangent, 0.0));
     out.uv = vec2<f32>(p.place_u.w, bitcast<f32>(p.turns_v.z));
     out.now = (g.view_proj_still * vec4<f32>(world, 1.0)).xyw;
-    out.before = (g.view_proj_before * vec4<f32>(placed(it.before, vec4<f32>(old.place_u.xyz, 1.0)), 1.0)).xyw;
+    out.before = (g.view_proj_before * vec4<f32>(placed(it.before, vec4<f32>(old, 1.0)), 1.0)).xyw;
     out.material = it.info.x | (p.turns_v.w & 0x1000000u);
     let white = vec3<f32>(1.0) - unpack4x8unorm(p.turns_v.w).xyz;
     let tint = tint_of(it.info.w);
-    out.paint = white * white * tint;
+    out.paint = white * white * tint * dye_of(it, p.turns_v.w >> 25u);
     out.lit = tint * (1.0 - it.unscale.w);
     return out;
 }
@@ -247,6 +296,8 @@ fn surface(in: Seen) -> Surface {
 const GBUFFER_WGSL: str = "
 @group(1) @binding(3) var<storage, read> materials: array<Material>;
 
+// What stands in the normal's fourth number for a leaf of a whole; it is 1 for all else that is there.
+const WHOLE_THERE: f32 = 0.6667;
 struct Kept {
     // Its colour, and 1. Where a picture says how it glows, the colour it glows in, and the root of how much of its glow it has.
     @location(0) base: vec4<f32>,
@@ -400,13 +451,14 @@ fn thrown(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, rough: f32,
 // lightmaps go here and nowhere else.
 fn ambient_at(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let even = mix(g.from_below.rgb, g.from_above.rgb, n.y * 0.5 + 0.5);
-    if (!WIDE || !on(PART_SKY)) { return even; }
-    return mix(even, sky_round(n), g.sky_turn.w * g.sky_more.x * sky_reaches(p));
+    if (!WIDE) { return even; }
+    if (WIDE && !on(PART_SKY)) { return even * under_open(p); }
+    return mix(even, sky_round(n), g.sky_turn.w * g.sky_more.x * sky_reaches(p)) * under_open(p);
 }
 // The same for what a surface of that roughness mirrors, the way `r`.
 fn mirrored_at(p: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
     if (!WIDE || !on(PART_SKY)) { return ambient_at(p, r); }
-    return mix(mix(g.from_below.rgb, g.from_above.rgb, r.y * 0.5 + 0.5), sky_to(r, rough), g.sky_turn.w * sky_reaches(p));
+    return mix(mix(g.from_below.rgb, g.from_above.rgb, r.y * 0.5 + 0.5), sky_to(r, rough), g.sky_turn.w * sky_reaches(p)) * under_open(p);
 }
 
 // How much a surface mirrors of light from all around, by roughness and by how flat it is seen (Karis's fit).
@@ -421,6 +473,8 @@ struct Lit { thrown: vec3<f32>, mirrored: vec3<f32> };
 fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f32, px: vec2<f32>, ahead: f32) -> Lit {
     let v = normalize(g.eye.xyz - p);
     var out: Lit;
+    // What the clear skin throws back of each lamp: it is a sheen and nothing else.
+    var sheen = vec3<f32>(0.0);
     dot_now = px;
     out.thrown = ambient_at(p, n) * open_now * base * (1.0 - metal);
     if (thin_now > 0.0) { out.thrown += ambient_at(p, -n) * open_now * base * (thin_now * (1.0 - metal)); }
@@ -429,6 +483,9 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
         let a = star_arrives(p, n);
         if (a.light.x + a.light.y + a.light.z > 0.0) {
             var got = thrown(n, v, a.towards, base, rough, metal) * a.light;
+            // Only what is thrown on evenly is evened: a sheen is where it is.
+            if (g.star_more.x > 0.0) { let nl = max(dot(n, a.towards), 0.01); got += base * a.light * ((1.0 - metal) * nl * (pow(nl, -g.star_more.x) - 1.0) / PI); }
+            if (WIDE && over_now.x > 0.0) { sheen += thrown(n, v, a.towards, vec3<f32>(0.0), over_now.y, 0.0) * a.light; }
             if (g.star_how.z > 0.0 && on(PART_CONTACT)) { got *= near_shade(p, n, a.towards, g.star_how.z); }
             out.thrown += got;
         } else if (thin_now > 0.0) {
@@ -446,6 +503,7 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
             let a = arrives(lamps[i], p, n, 1.0);
             if (a.light.x + a.light.y + a.light.z > 0.0) {
                 var got = thrown(n, v, a.towards, base, rough, metal) * a.light;
+                if (WIDE && over_now.x > 0.0) { sheen += thrown(n, v, a.towards, vec3<f32>(0.0), over_now.y, 0.0) * a.light; }
                 // Not all the way to a lamp that is near: its own glass stands there.
                 // And not for light that is less than a step of a byte.
                 if (lamps[i].more.y > 0.0 && max(got.x, max(got.y, got.z)) > 0.0002 && on(PART_CONTACT)) { got *= near_shade(p, n, a.towards, min(lamps[i].more.y, 0.7 * distance(lamps[i].place.xyz, p))); }
@@ -459,6 +517,7 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
     }
     let nv = max(dot(n, v), 0.0);
     var around = mirrored_at(p, reflect(-v, n), rough) * open_now;
+    if (WIDE && over_now.z > 0.0) { around *= 1.0 - over_now.z; }
     if (on(PART_REFLECTIONS)) {
         // The mirror is half as wide as the picture and has one ray a dot: four looks smooth what single rays leave ragged.
         let uv = px * g.inner.zw;
@@ -469,6 +528,14 @@ fn lit_surface(p: vec3<f32>, n: vec3<f32>, base: vec3<f32>, rough: f32, metal: f
     }
     if (WIDE && g.mirrors_how.x > 0.0) { around = in_mirror(p, n, v, rough, around); }
     out.mirrored = around * mirrored(mix(vec3<f32>(0.04), base, metal), rough, nv);
+    if (WIDE && over_now.x > 0.0) {
+        // What the skin throws back does not get to what lies under it.
+        let f = over_now.x * min(0.04 + 0.96 * pow(1.0 - nv, 5.0), over_now.w);
+        // Paint that lies right under it has no face of its own towards the air, and mirrors nothing; metal does.
+        out.mirrored *= 1.0 - over_now.x * (1.0 - metal);
+        out.thrown *= 1.0 - f;
+        out.mirrored = out.mirrored * (1.0 - f) + mirrored_at(p, reflect(-v, n), over_now.y) * (open_now * (1.0 - over_now.z) * f) + sheen * over_now.x;
+    }
     return out;
 }
 
@@ -541,7 +608,7 @@ fn fs_lighting(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let base = textureLoad(kept_base, at, 0);
         let m = u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u);
         thin_now = materials[m].repeats.z;
-        if (WIDE) { flesh_of(materials[m]); }
+        if (WIDE) { flesh_of(materials[m]); over_now = materials[m].over; }
         var body = base.rgb;
         // Where it shines, `base` holds the colour it shines in; what light falls on is the material's own colour.
         let own_part = materials[m].pictures.z > 0u || materials[m].pictures.w > 0u;
@@ -576,7 +643,7 @@ fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
     let dims = g.cells.xyz;
     if (any(id >= dims)) { return; }
     // Another place inside the cell each frame, which the blend evens out.
-    let spread = fract(vec3<f32>(0.5) + f32(g.counts.z % 32u) * vec3<f32>(0.8191725, 0.6710436, 0.5497005));
+    let spread = fract(vec3<f32>(0.5) + f32(u32(g.star_more.z + 0.002) % 32u) * vec3<f32>(0.8191725, 0.6710436, 0.5497005));
     let at = cell_at((vec3<f32>(id) + spread) / vec3<f32>(dims));
     var density = g.fog.w + g.fog_low.x * exp(-max(at.y - g.fog_low.y, 0.0) * g.fog_low.z);
     for (var i = 0u; i < g.counts.y; i++) {
@@ -586,7 +653,10 @@ fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
     density = max(density, 0.0);
     let light = air_light(at.xyz, normalize(g.eye.xyz - at.xyz), cluster_of((vec2<f32>(id.xy) + spread.xy) / vec2<f32>(dims.xy) * g.inner.xy, at.w));
     let now = vec4<f32>(light.rgb * g.fog_colour.rgb * density, density);
-    var fresh = max(g.fog.z, light.w);
+    // `g.fog.z` was reckoned for the time since the frame before; what a lamp that moves asks for is said for a sixtieth.
+    var moved = light.w;
+    if (g.star_more.y != 1.0 && moved < 1.0) { moved = 1.0 - pow(1.0 - moved, g.star_more.y); }
+    var fresh = max(g.fog.z, moved);
     // Where the middle of this cell was in the frame before. What was outside the picture has no history.
     let middle = cell_at((vec3<f32>(id) + vec3<f32>(0.5)) / vec3<f32>(dims));
     let old = g.view_proj_before * vec4<f32>(middle.xyz, 1.0);
@@ -654,13 +724,23 @@ fn fs_clear(in: Seen) -> Over {
     let there = ahead_of(textureLoad(behind_depth, vec2<i32>(bent * g.inner.xy), 0));
     let seen = textureSampleLevel(behind, smooth_sampler, select(uv, bent, there > ahead), 0.0).rgb;
     thin_now = m.repeats.z;
+    if (WIDE) { over_now = m.over; }
     let l = lit_surface(in.world, s.normal, s.base, s.rough, s.metal, px, ahead);
     let f = fog_before(px, ahead);
     let v = normalize(g.eye.xyz - in.world);
     let through = m.wet.z * (1.0 - mirrored(vec3<f32>(0.04), s.rough, max(dot(s.normal, v), 0.0)).x);
     var out: Over;
+    // Light that hangs in the air: as much of it as one looks through, and the picture behind it as it is.
+    if (m.own.x > 0.0) {
+        let much = pow(abs(dot(shape, v)), m.own.x) * exp2(-m.own.y * in.uv.y);
+        let clean = textureSampleLevel(behind, smooth_sampler, uv, 0.0).rgb;
+        out.light = vec4<f32>(clean + m.glow.rgb * s.shine * (much * f.w), 1.0);
+        out.loose = vec4<f32>(0.35, 0.0, 0.0, 1.0);
+        return out;
+    }
+    // Its own dull light is what the stuff itself holds back, and does not grow with what it mirrors: else clear glass is white plaster to one who looks along it.
     // What is behind has the fog in front of it in it already; only what this surface adds is fogged here.
-    out.light = vec4<f32>(seen * s.base * through + (l.thrown * (1.0 - through) + l.mirrored + m.glow.rgb * s.shine) * f.w + f.rgb * (1.0 - through), 1.0);
+    out.light = vec4<f32>(seen * s.base * through + (l.thrown * (1.0 - m.wet.z) + l.mirrored + m.glow.rgb * s.shine) * f.w + f.rgb * (1.0 - through), 1.0);
     out.loose = vec4<f32>(0.35, 0.0, 0.0, 1.0);
     return out;
 }

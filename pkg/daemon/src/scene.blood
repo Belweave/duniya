@@ -166,6 +166,7 @@ priv fn tick_both(mut s: daemon.Scene, record: sim.Record) needs { daemon.Stage 
 
 /// Keeps a snapshot for `rewind` when the tick is one of those kept.
 priv fn note(mut s: daemon.Scene) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.forgets { return }
     if s.sessions.is_empty() {
         try { s.rewind.note(mut s.world, no_game())? } catch { _ => fail stopped("the world's state could not be read at tick ${s.world.tick}") }
         return
@@ -288,6 +289,8 @@ pub struct Listing {
     pub made: Option<daemon.MadeHere>,
     /// What the game shows beside its level's things (`kit.shows`), by form: pictures, with a body of their own or without. `show shown/FORM-NUMBER` tells of one.
     pub shown: Vec<daemon.ShownOf>,
+    /// The files of its models, each once, from the project's folder.
+    pub models: Vec<str>,
 }
 
 /// What the game remembers at a tick.
@@ -611,6 +614,9 @@ pub struct Scene {
     priv world: sim.World,
     priv names: world.Names,
     priv tape: sim.Tape,
+    /// The world where the tape begins, if that is later than tick 0 (`world.TapeFile.whole`); and whether the game wants none of its ticks kept (`kit.Tape.Never`).
+    priv whole: Vec<u8> = [],
+    priv forgets: bool = false,
     priv rewind: sim.Rewind,
     /// Edits done to the world since the last tick, in order. The next new tick records them.
     priv waiting: Vec<sim.Edit>,
@@ -740,6 +746,7 @@ priv fn begun(level: str, plan: daemon.GamePlan, move placed: daemon.Placed) -> 
     if !level.is_empty() && level != place.level.name { fail not(.NoLevel, "no level is called `$level`: this project's own place is `${place.level.name}`", "load") }
     let (fresh, names, elsewhere, run) = stood_up(place, clips, own)?
     let s = scene_of(place.level.name, move fresh, move names, plan)
+    s.forgets = place.tape is .Never
     s.mark = place.mark()
     s.chip = place.chip_mark()
     s.drawn = id.clone()
@@ -854,7 +861,7 @@ pub fn Scene.things(s: daemon.Scene) -> daemon.Listing fails { cmd.Refusal } {
         if !s.place.is_empty() && p.kind == "fixed body" && row.name.contains("/piece-") { unnamed += 1; continue }
         rows.push(daemon.ThingRow { name: row.name.clone(), kind: p.kind.clone(), at: at_of(p.at), awake: p.awake })
     }
-    daemon.Listing { level: s.level.clone(), tick: s.world.tick, things: rows, unnamed, made: made_here(s, made), shown: shown_here(s) }
+    daemon.Listing { level: s.level.clone(), tick: s.world.tick, things: rows, unnamed, made: made_here(s, made), shown: shown_here(s), models: if s.shown.is_empty() { [] } else { s.shown[s.shown.len() - 1].room.shelf.paths() } }
 }
 
 /// The row of a name. A text that is not written as a name is refused before
@@ -929,7 +936,7 @@ priv fn names_it(e: sim.Edit, thing: world.Thing) -> bool {
         .PushBody { body, .. } => thing is .Body { body: held } && held == body,
         .PlaceWalker { walker, .. } => thing is .Walker { walker: held } && held == walker,
         // Who steers it is no change of a thing, and nor is how far another place is.
-        .Readies { .. } => false,
+        .Readies { .. } | .Brings { .. } | .PutsAway => false,
         .TakeSeat { .. } => false,
         .LeaveSeat { .. } => false,
     }
@@ -948,6 +955,7 @@ priv fn edits_of(s: daemon.Scene, thing: world.Thing) -> u64 {
     let count: u64 = 0
     // A handle can come back after 65,536 bodies at one place, so of a made body only what came after its own tick is asked: the record at `t` is of tick t + 1.
     let since = match made_of(s, thing) { .Some(m) => m.tick, .None => 0 }
+    let since = std.num.max(since, s.tape.first())
     for t in since..std.num.max(since, std.num.min(s.world.tick, s.tape.len())) {
         for e in s.tape.at(t).edits {
             if names_it(e, thing) && !is_empty_push(e) { count = count + 1 }
@@ -1071,6 +1079,7 @@ priv fn tick_once(mut s: daemon.Scene, inputs: [sim.Input]) -> bool needs { daem
             r => fail recover(mut s, good, "the physics or the game said no (${r.what})"),
         }
         try {
+            if s.forgets { s.tape.forgets(good) }
             if !s.shown.is_empty() { s.tape.speaks(good, s.shown[0].hands.text())? }
             s.tape.push_all(inputs, s.waiting.view_of())?
         } catch { _ => fail recover(mut s, good, "the tick could not be written into the tape") }
@@ -1163,9 +1172,16 @@ pub fn Scene.step(mut s: daemon.Scene, n: u64, hold: daemon.Steer, fresh: bool) 
     }
 }
 
+/// Refuses to go to a tick of which nothing is known any more.
+priv fn is_kept(s: daemon.Scene, to: u64, what: str) fails { cmd.Refusal } {
+    if s.forgets { fail not(.NoSuchTick, "$what goes over ticks that were made before, and this game keeps none of them: its door.blood says `kit.tape(mut t, .Never)`", "take that line out, or say `.All`, and `load --replace`") }
+    if to < s.tape.first() { fail not(.NoSuchTick, "the tape begins after tick ${s.tape.first()}, for the game that made it keeps its last minutes only, and $what asks for tick $to", "a tick from ${s.tape.first()} on") }
+}
+
 /// Replays the level from tick 0 to `to`, in place of the world held. A game half starts
 /// again on the first image the tape names.
 priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { cmd.Refusal } {
+    is_kept(s, to, "this")?
     s.tips = .None
     let again = !s.sessions.is_empty()
     let setup = s.plan.setup(s.home, [])
@@ -1201,6 +1217,7 @@ priv fn from_start(mut s: daemon.Scene, to: u64) needs { daemon.Stage } fails { 
         let session = Stage.open(setup, s.images[0].id)?
         s.sessions.push(move session)
         s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))
+        if !s.whole.is_empty() { Stage.take_whole(s.sessions[0], mut s.world, s.whole)? }
         speaks_now(mut s)
         put_there(mut s)
     }
@@ -1225,6 +1242,7 @@ pub fn Scene.rewind(mut s: daemon.Scene, to: u64) -> daemon.Rewound needs { daem
     if to > s.tape.len() {
         fail not(.NoSuchTick, "tick $to is past the end of the tape, which is at tick ${s.tape.len()}; the world is at tick $from", "step, to go on from here")
     }
+    if to != from { is_kept(s, to, "`rewind`")? }
     let dropped = s.waiting.len()
     // The last step led to where the world stood, and not to where it goes back to.
     if to != from { s.last.clear() }
@@ -1259,7 +1277,9 @@ pub fn Scene.rewind(mut s: daemon.Scene, to: u64) -> daemon.Rewound needs { daem
 /// The tape as a file's bytes: the level's name, the hash of its tick 0, which image of the
 /// game ran from which tick, `sim`'s tape, and the hash of the world's tick when one was
 /// reported there.
+/// Nothing for a game that keeps no tape.
 pub fn Scene.tape_bytes(s: daemon.Scene) -> Vec<u8> {
+    if s.forgets { return [] }
     let out = std.bytes.Bytes.with_capacity(128 + s.tape.len() * 6)
     // With edits waiting the world is not the one of its tick, and no hash of the tick is said.
     let saved: Option<world.Saved> = if !s.waiting.is_empty() || s.world.tick > s.tape.len() { .None } else {
@@ -1268,12 +1288,13 @@ pub fn Scene.tape_bytes(s: daemon.Scene) -> Vec<u8> {
             .None => .None,
         }
     }
-    world.TapeFile.encode(s.home, s.start, saved, s.images.view_of(), s.tape, mut out)
+    world.TapeFile.encode_from(s.whole, s.home, s.start, saved, s.images.view_of(), s.tape, mut out)
     out.into_vec()
 }
 
 /// What `tape-save` says of the tape, the path and the size aside.
 pub fn Scene.tape_facts(mut s: daemon.Scene) -> daemon.TapeOut needs { daemon.Stage } fails { cmd.Refusal } {
+    is_kept(s, s.world.tick, "a tape")?
     // With edits waiting the world's state is not the one of its tick; the hash of the tick is the one marked.
     let hash = match marked(s, s.world.tick) {
         .Some(seen) => seen,
@@ -1298,7 +1319,7 @@ pub fn Scene.tape_facts(mut s: daemon.Scene) -> daemon.TapeOut needs { daemon.St
 /// `anew` plays the inputs alone, all of them on the image of the sources as they are now: neither the tape's images nor its
 /// tick 0 is asked for, and whether the hash is the one saved is said and not demanded.
 pub fn Scene.play(move file: world.TapeFile, until: Option<u64>, every: u64, anew: bool, plan: daemon.GamePlan, light: daemon.LightFrom = .Tape) -> (daemon.Scene, daemon.Played) needs { daemon.Stage } fails { cmd.Refusal } {
-    let world.TapeFile { level, start, saved, images, tape } = move file
+    let world.TapeFile { level, start, saved, images, tape, whole } = move file
     let first: Option<str> = if images.is_empty() { .None } else if anew { .Some("") } else { .Some(images[0].id.clone()) }
     let opened: Result<daemon.Scene, cmd.Refusal> = try built(level, plan, first)
     let s = match move opened {
@@ -1318,12 +1339,18 @@ pub fn Scene.play(move file: world.TapeFile, until: Option<u64>, every: u64, ane
         s.close()
         fail not(.NoSuchTick, "the tape holds ${tape.len()} ticks and `--until` asks for tick $end", "leave `--until` out to run it all")
     }
+    if end < tape.first() {
+        s.close()
+        fail not(.NoSuchTick, "the tape begins after tick ${tape.first()}, for the game that made it keeps its last minutes only, and `--until` asks for tick $end", "a tick from ${tape.first()} on")
+    }
     s.tape = move tape
+    s.forgets = false
+    s.whole = whole
     // Opened from the sources, the scene has their image on its list already, from tick 0.
     if !anew { s.images = move images }
     let lit: Result<(), cmd.Refusal> = try drawn_for(mut s, light)
     if lit is .Err(refusal) { s.close(); fail refusal }
-    let run: Result<daemon.Played, cmd.Refusal> = try played(mut s, end, every, anew, saved)
+    let run: Result<daemon.Played, cmd.Refusal> = try { begins_later(mut s)?; played(mut s, end, every, anew, saved)? }
     match move run {
         .Ok(played) => (s, played),
         .Err(refusal) => {
@@ -1331,6 +1358,17 @@ pub fn Scene.play(move file: world.TapeFile, until: Option<u64>, every: u64, ane
             fail refusal
         },
     }
+}
+
+/// A tape that forgot its beginning goes on from the world it has with it.
+priv fn begins_later(mut s: daemon.Scene) needs { daemon.Stage } fails { cmd.Refusal } {
+    if s.whole.is_empty() { return }
+    if s.sessions.is_empty() { fail not(.NotATape, "the tape begins after tick ${s.tape.first()} with the world of a game, and names no image of one", "a tape that a finished game handed out") }
+    Stage.take_whole(s.sessions[0], mut s.world, s.whole)?
+    s.replays[0] = play.Rewind.new(SNAP_EVERY, SNAP_KEEP)
+    speaks_now(mut s)
+    put_there(mut s)
+    note(mut s)?
 }
 
 /// The light a tape is drawn with: that of its last image, or of the sources as they are now if they still have the tape's level.
@@ -1556,8 +1594,8 @@ priv fn taken_up(mut s: daemon.Scene, move placed: daemon.Placed, id: str) -> Ve
     let names = place.all_places()
     let shown = s.shown[0].room.called.clone()
     for i in 0..std.num.min(names.len(), own.len()) {
-        if names[i] == shown { s.shown[0].room.own = own[i].clone() }
-        for k in 0..s.shown[0].away.len() { if s.shown[0].away[k].room.called == names[i] { s.shown[0].away[k].room.own = own[i].clone() } }
+        if names[i] == shown { s.shown[0].room.hears(own[i]) }
+        for k in 0..s.shown[0].away.len() { if s.shown[0].away[k].room.called == names[i] { s.shown[0].away[k].room.hears(own[i]) } }
     }
     if clips != s.clips {
         let made = beside<Option<stage.NoPlace>>(mut s) { mut r => let f = try stage.figures_for(r.room, clips); match move f { .Ok(x) => { if move x is .Some(m) { r.takes_figure(move m) }; .None }, .Err(e) => .Some(e) } }
@@ -1653,17 +1691,22 @@ priv struct Held {
     waiting: Vec<sim.Edit>,
     marks: Vec<Mark>,
     hash: u64,
+    /// The world itself, of a game that keeps no tape.
+    whole: Vec<u8>,
 }
 
 /// Holds the world as it is now. One hold at a time: a second replaces the first.
 pub fn Scene.hold(mut s: daemon.Scene) -> daemon.Sizes needs { daemon.Stage } fails { cmd.Refusal } {
     let hash = hash_now(mut s)?
-    let bytes = std.bytes.Bytes.with_capacity(128 + s.tape.len() * 6)
-    world.TapeFile.encode(s.home, s.start, .None, s.images.view_of(), s.tape, mut bytes)
+    let bytes = std.bytes.Bytes.new()
+    let whole: Vec<u8> = if s.forgets { if !s.waiting.is_empty() { fail not(.NoSuchTick, "an edit waits for the next tick, and this game keeps no tape to come back to it by: its door.blood says `kit.tape(mut t, .Never)`", "step 1, then `run`") }; Stage.whole(s.sessions[0], mut s.world)? } else {
+        world.TapeFile.encode_from(s.whole, s.home, s.start, .None, s.images.view_of(), s.tape, mut bytes)
+        []
+    }
     s.held.clear()
     s.held.push(Held {
         tick: s.world.tick, tape: bytes.into_vec(), waiting: s.waiting.clone(),
-        marks: [Mark { tick: m.tick, hash: m.hash } for m in s.marks], hash,
+        marks: [Mark { tick: m.tick, hash: m.hash } for m in s.marks], hash, whole,
     })
     sizes(s, s.scratch.bytes().len, hash)
 }
@@ -1678,14 +1721,22 @@ pub fn Scene.let_stand(mut s: daemon.Scene) { s.held.clear() }
 pub fn Scene.put_back(mut s: daemon.Scene) -> daemon.Sizes needs { daemon.Stage } fails { cmd.Refusal } {
     let got: Option<Held> = try s.held.pop()
     let .Some(held) = move got else { fail stopped("nothing was held to put the world back to") }
-    let file = try { world.TapeFile.parse(held.tape.view_of())? } catch { _ => fail stopped("the tape held for putting the world back does not read") }
-    let world.TapeFile { tape, images, .. } = move file
-    s.tape = move tape
-    s.images = move images
     s.marks = [Mark { tick: m.tick, hash: m.hash } for m in held.marks]
     s.waiting.clear()
-    from_start(mut s, held.tick)?
-    settle_image(mut s)?
+    if held.whole.is_empty() {
+        let file = try { world.TapeFile.parse(held.tape.view_of())? } catch { _ => fail stopped("the tape held for putting the world back does not read") }
+        let world.TapeFile { tape, images, whole, .. } = move file
+        s.tape = move tape
+        s.images = move images
+        s.whole = whole
+        from_start(mut s, held.tick)?
+        settle_image(mut s)?
+    } else {
+        Stage.take_whole(s.sessions[0], mut s.world, held.whole)?
+        s.tape = sim.Tape.with_seats(0, s.tape.seats())
+        s.tape.begins_at(held.tick)
+        put_there(mut s)
+    }
     for e in held.waiting {
         if s.waiting.is_empty() { pack(mut s, .BeforeEdits)? }
         try { s.world.apply_edit(e)? } catch { _ => fail stopped("an edit that waited could not be done again while the world was put back") }

@@ -17,7 +17,7 @@
 #                     --words no   nothing is written over them; also with --pace
 #        with any form: --frame deferred|small   what draws: the deferred frame with the room's lamps and the torch (the default;
 #                     it needs Metal, and without it the small one draws and this terminal says so), or the small renderer
-#                     --with FILE.glb   a model somebody brings stands in the light, to walk round and to push; as often as wanted. Or a
+#                     --with FILE.glb   (or .fbx) a model somebody brings stands in the light, to walk round and to push; as often as wanted. Or a
 #                     list, FILE.txt, of lines such as `barrel.glb at=1,0,2 turned=0.5 loose`. --replay wants the same words. No window: add --script
 #   walk.sh --pace [FILE.tape]                 no window and no picture: a tape's frames through the deferred path, sixty a second;
 #                                              says what each part took and how many came late (tools/quiet.sh run ...)
@@ -59,7 +59,7 @@ while [ $# -gt 0 ]; do
         --shots) shots=${2:-}; [ -n "$shots" ] || usage; shift 2 ;;
         --swap) swap=${2:-}; [ -n "$swap" ] || usage; shift 2 ;;
         --body|--view|--sheet|--from|--frame|--without|--size|--menu|--device|--words) [ -n "${2:-}" ] || usage; more="$more ${1#--}=$2"; shift 2 ;;
-        --with) [ -f "${2:-}" ] || { echo "walk REFUSED no_file: ${2:-} is not there: give the path of a .glb file, or of a list"; exit 2; }
+        --with) [ -f "${2:-}" ] || { echo "walk REFUSED no_file: ${2:-} is not there: give the path of a .glb or an .fbx file, or of a list"; exit 2; }
             case "$2" in /*) w=$2 ;; *) w=$(pwd)/$2 ;; esac; with="$with
 $w"; shift 2 ;;
         --clean)

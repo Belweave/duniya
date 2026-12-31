@@ -22,6 +22,11 @@ pub struct Star {
     pub contact: f32 = 0.0
     /// How bright it is seen where it stands, as times its light. 0: it is not seen, as when the sky's picture has it.
     pub seen: f32 = 0.0
+    /// How evenly it lies on what faces it: 0 as light does, less the flatter it falls; 1 the same on all that it reaches, as a poster has it. A low sun lights a road at all only so.
+    pub even: f32 = 0.0
+    /// The maps further off are drawn by turns: the second in every other picture, the third in every sixth, and never both in one. Each then lies round a little more than it must, and is drawn at once when that is
+    /// not enough. What moves out there throws a shadow that is so many pictures old.
+    pub rests: bool = false
 }
 
 pub const STAR_MAPS: u32 = 3
@@ -41,6 +46,12 @@ fn Frame.star_dots(f: Frame) -> u32 { let .Some(s) = f.star else { return 0 }; l
 /// Where map `i` of `n` ends, as a part of the whole reach.
 fn share_of(i: u32, n: u32) -> f32 { if i + 1 >= n { 1.0 } else if n == 2 { 0.3 } else if i == 0 { 0.14 } else { 0.4 } }
 
+/// How much wider a box is that rests (`Star.rests`).
+const RESTING: f32 = 0.07
+/// Whether map `i` has its turn in this picture.
+fn has_turn(i: u32, number: u32) -> bool { if i == 1 { number % 2 == 1 } else if i == 2 { number % 6 == 0 } else { true } }
+/// How far a box that was made for another eye lies aside of where it would lie now, as a part of its half width.
+fn StarBox.aside(a: StarBox, b: StarBox) -> f32 { std.f32.max(std.f32.max(std.f32.abs(a.at[12] - b.at[12]), std.f32.abs(a.at[13] - b.at[13])), std.f32.abs(a.at[14] - b.at[14]) * 2.0) }
 /// The box of map `i`: round a ball that holds what the camera sees between two distances, so that it has one size whichever way one looks, and set by whole dots of its map, so
 /// that shadows' edges do not crawl when one walks.
 fn star_box(s: Star, lens: Lens, i: u32, n: u32, dots: u32) -> StarBox {
@@ -48,7 +59,7 @@ fn star_box(s: Star, lens: Lens, i: u32, n: u32, dots: u32) -> StarBox {
     let slope = std.f32.sqrt(1.0 / (lens.scale_x * lens.scale_x) + 1.0 / (lens.scale_y * lens.scale_y))
     // The middle of the smallest ball about both ends; at a wide angle it is the far end's own.
     let mid = std.f32.min(0.5 * (near + far) * (1.0 + slope * slope), far)
-    let radius = std.f32.ceil(std.f32.max(std.f32.sqrt((far - mid) * (far - mid) + far * far * slope * slope), 0.5) * 8.0) / 8.0
+    let radius = std.f32.ceil(std.f32.max(std.f32.sqrt((far - mid) * (far - mid) + far * far * slope * slope), 0.5) * 8.0 * (if s.rests && i > 0 { 1.0 + RESTING } else { 1.0 })) / 8.0
     let to = s.towards.unit()
     let lean = if std.f32.abs(to.y) > 0.95 { v3(0.0, 0.0, 1.0) } else { v3(0.0, 1.0, 0.0) }
     let side = lean.cross(to).unit()
@@ -85,8 +96,11 @@ fn FramePack.pack_star(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Len
         if i >= many { k.star[at] = NO_BOX; continue }
         let .Some(s) = f.star else { continue }
         let b = star_box(s, lens, i, many, dots)
+        // Not its turn: it stays as it is, if it still lies round what is seen.
+        if s.rests && i > 0 && k.star[at].shows != 0 && !has_turn(i, k.number) && k.star[at].dot == b.dot && k.star[at].aside(b) < RESTING { k.star[at].redraw = false; continue }
         let shows = mixed(1469598103934665603, dots)
         for x in b.at { shows = mixed(shows, x.to_bits()) }
+        if k.needs.sways { shows = mixed(shows, blown_maps(k.number, i)) }
         b.shows = k.shown_in(f, spans, shows, { (p: V3, r: f32) -> i32 => b.side_of(p, r) })
         // Else nothing moved, and the map stays.
         if b.shows != k.star[at].shows {
@@ -95,6 +109,7 @@ fn FramePack.pack_star(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Len
             b.cuts = its[1]
             b.redraw = true
             k.packs.cast_triangles += k.triangles(spans, b.runs) + k.triangles(spans, b.cuts)
+            k.packs.cast_calls += b.runs.many() + b.cuts.many()
         }
         k.star[at] = b
     }
@@ -116,7 +131,7 @@ fn put_star(mut out: Vec<u8>, mut casts: Vec<u8>, f: Frame, boxes: [StarBox; 3],
     for b in boxes {
         put_m4(mut out, b.at)
         put_m4(mut casts, b.at)
-        for _ in 0..CAST_BYTES / 4 - 16 { casts.push_u32_le(0) }
+        put_wind(mut casts, f)
     }
 }
 const NO_STAR: Star = Star { towards: V3 { x: 0.0, y: 1.0, z: 0.0 }, colour: Colour { r: 0.0, g: 0.0, b: 0.0 } }
@@ -211,7 +226,7 @@ fn StarSheets.new(d: bgpu.Device, w: Works, dots: u32, many: u32) -> StarSheets 
     let t = d.create_texture(label: "star maps", size: .{ width: dots, height: dots, depth_or_array_layers: many }, format: map_format(), usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
     let casts = d.create_buffer(label: "star casts", size: STAR_MAPS.to_u64() * CAST_BYTES, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
     let each = [d.create_view(t, dimension: .Some(.D2), base_array_layer: i, array_layer_count: .Some(1)) for i in 0..many]
-    let groups = [d.create_bind_group(label: "star cast", layout: w.globals_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: casts, offset: i.to_u64() * CAST_BYTES, size: .Some(64) }) }]) for i in 0..many]
+    let groups = [d.create_bind_group(label: "star cast", layout: w.globals_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: casts, offset: i.to_u64() * CAST_BYTES, size: .Some(CAST_BYTES) }) }]) for i in 0..many]
     let all = d.create_view(t, dimension: .Some(.D2Array))
     let made: Vec<bgpu.AnyResource> = []
     for x in groups { made.push(.BindGroup(x)) }
@@ -251,16 +266,16 @@ fn Studio.record_star(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Go
     for i in 0..3u64 { if k.star[i].redraw && i < m.each.len() { first = std.num.min(first, i); last = i; any = true } }
     if !any { return false }
     s.put(m.casts, k.star_casts)
+    let n: u64 = if k.needs.sways { 1 } else { 0 }
     for i in first..last + 1 {
         let b = k.star[i]
         if !b.redraw { continue }
         let cast = e.begin_render_pass(label: "star cast", color_attachments: [], depth_stencil_attachment: .Some(.{ view: m.each[i], depth_ops: .Some(.{ load: .Clear(0.0f32) }) }), timestamp_writes: t.marks(15, i == first, i == last))
-        if by.cast is .Some(p) { cast.set_pipeline(p) }
         cast.set_bind_group(0, m.groups[i])
         cast.set_bind_group(1, o.mesh_group)
         cast.set_index_buffer(o.corners, .Uint32)
-        draw_runs(mut cast, k, spans, b.runs)
-        if b.cuts.to > b.cuts.from && by.cast_cut is .Some(p) { cast.set_pipeline(p); draw_runs(mut cast, k, spans, b.cuts) }
+        draw_runs(mut cast, k, spans, o, b.runs, by.cast[n], by.cast_together[n])
+        draw_runs(mut cast, k, spans, o, b.cuts, by.cast_cut[n], by.cast_cut_together[n])
         cast.end(mut e)
     }
     true

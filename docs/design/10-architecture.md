@@ -160,7 +160,7 @@ assets are not.
 
 | What | How | Rule |
 |---|---|---|
-| Definitions and gameplay code | `blood build --dev --emit dylib`, swapped at the tick boundary by one blocking call, the command `swap` | The world holds only data. Stored functions are named in a registration table and re-resolved after a swap. |
+| Definitions and gameplay code | `blood build --emit dylib`, optimised for the first of a session and quick for a swap, swapped at the tick boundary by one blocking call, the command `swap` | The world holds only data. Stored functions are named in a registration table and re-resolved after a swap. |
 | Placement | A revision applied to the live world and the file together | A stale revision is refused. |
 | Assets | Re-cooked, pack patched in place | The content hash changes, dependants reload. |
 

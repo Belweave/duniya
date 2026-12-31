@@ -20,9 +20,12 @@ fn ground_of(g: kit.Ground) -> Ground { match g { .Stone => .Stone, .Wood => .Wo
 /// The room at tick 0 with the player at the start. The same level gives the same world on every machine. The place of a prop is that of its piece.
 /// `number`: which place of the game it is; no body of one has the number of a body of another. `seats`: for how many players at one screen (`kit.Hands.seats`). `models` are the files that the level names (`Said.models`), read by whoever has the game's folder: nothing is read here.
 pub fn placed(l: kit.Level, light: kit.Light, models: Vec<Carried> = [], seen: Vec<Seen> = [], seats: u32 = 1, number: u32 = 0) -> Room fails { NoPlace } {
+    placed_on(l, light, models, seen, seats, number, props.Shelf.new())?
+}
+fn placed_on(l: kit.Level, light: kit.Light, models: Vec<Carried>, seen: Vec<Seen>, seats: u32, number: u32, move shelf: props.Shelf) -> Room fails { NoPlace } {
     if l.fault() is .Some(why) { fail NoPlace { why: "the level: $why" } }
     if unlit(l, light, seen) is .Some(why) { fail NoPlace { why } }
-    let room = try { built(l, models, seats, number)? } catch { NoPlace { why } => fail NoPlace { why }, _ => fail NoPlace { why: "the level: the physics refused a piece of it, too thin or too far away" } }
+    let room = try { built(l, models, seats, number, light.pictures is .Some(_), move shelf)? } catch { NoPlace { why } => fail NoPlace { why }, _ => fail NoPlace { why: "the level: the physics refused a piece of it, too thin or too far away" } }
     room.lit_by(l, light, seen)
     room.roofs = roofs_of(l, room.props)
     room.cast_forms(l, models)?
@@ -55,20 +58,26 @@ pub fn unlit(l: kit.Level, light: kit.Light, seen: Vec<Seen>) -> Option<str> {
 /// touched, so it can go on. `unlit` has said that they fit.
 pub fn Room.lit_by(mut r: Room, l: kit.Level, light: kit.Light, seen: Vec<Seen>) {
     r.light = light_of(light)
+    for i in 0..light.shaders.len() { if light.shaders[i].kind is .Sky { r.light.sky_by = .Some(gfx.ShaderId { index: i.to_u32() }) } }
     // Nobody carries the player's torch where nobody is.
     if r.players() is .None { r.light.torch = false }
     r.skies = skies_in(seen, light)
     r.covers = covers_in(seen)
+    r.pages = pages_in(seen)
+    r.drifting = drifting_in(seen)
     r.motes = motes_laid(r.covers, l.all_pieces().view_of())
     // Whoever builds a place only to try it brings none: then none is up.
-    if r.skies.len() < light.skies.len() { r.light.takes_skies_down() }
+    if r.skies.len() < light.skies.len() && !light.lives() { r.light.takes_skies_down() }
 }
 
-fn built(l: kit.Level, models: Vec<Carried>, seats: u32, number: u32) -> Room fails { NoPlace, phys.Refusal, core.PoolFull, core.Stale } {
+/// `roomy`: what its models wear comes and goes, so it may be more than the chip has room for.
+fn built(l: kit.Level, models: Vec<Carried>, seats: u32, number: u32, roomy: bool, move shelf: props.Shelf) -> Room fails { NoPlace, phys.Refusal, core.PoolFull, core.Stale } {
     let moving: u32 = 0
     for p in l.pieces { if p.kind is .Loose { .. } || p.kind is .Goes { moving += 1 } }
     let world = sim.World.with_seats(phys.World.new(phys.WorldDef { number: number.to_u16(), fixed_bodies: l.pieces.len().to_u32() - moving + 1, moving_bodies: moving + 8 })?, 1, l.first() + l.people.len().to_u32(), seats)
-    let r = Room { world: move world, props: [], named: [], speaks: true }
+    let r = Room { world: move world, shelf: move shelf, props: [], named: [], speaks: true, lands: lands_read(l, models)?, fields: fields_read(l, models)?, sown: l.sown.clone() }
+    if roomy { r.shelf.budget.pictures = std.u64.MAX }
+    if !r.lands.is_empty() { r.lent.land.mark = files_mark(models, l.lands()) }
     for p in l.pieces {
         if p.model is .Some(m) {
             r.stand_model(p, m, models, !l.people.is_empty())?
@@ -78,10 +87,10 @@ fn built(l: kit.Level, models: Vec<Carried>, seats: u32, number: u32) -> Room fa
         let q = kit.turn_of(p.turn)
         let body = r.world.physics.add_body(phys.BodyDef { kind, position: p3(p.at), rotation: phys.Quat { x: q.x, y: q.y, z: q.z, w: q.w } })?
         let half = p3(p.half)
-        if !(p.kind is .Air) { met_as(mut r.world.physics, body, p, !l.people.is_empty())? }
+        if p.shape is .Filed { file, part } { r.stands_on(body, p, file, part)? } else if !(p.kind is .Air) { met_as(mut r.world.physics, body, p, !l.people.is_empty())? }
         let s: view kit.Stuff = p.stuff
         r.props.push(Prop {
-            body, half, colour: c_of(s.colour), ground: ground_of(s.underfoot), seen: !(p.kind is .Mark), piece: .Some(p.clone())
+            body, half, colour: c_of(s.colour), ground: ground_of(s.underfoot), seen: !(p.kind is .Mark || p.shape is .Filed { .. }), piece: .Some(p.clone())
             form: match p.shape { .Ball => .Ball, .Pillar | .Turned { .. } => .Pillar, _ => .Box }
         })
         r.piece_names.push(p.name.clone())
@@ -101,11 +110,12 @@ fn built(l: kit.Level, models: Vec<Carried>, seats: u32, number: u32) -> Room fa
     }
     r.people_in(l)?
     r.sounds = l.sounds.clone()
+    r.knobs = [if s.motor.is_empty() { kit.knobs_of(s.layers) } else { motor_knobs() } for s in l.sounds]
     r.steps = l.steps
     // How it rings: as large as what is in it, as open as it says.
     let (low, high) = (l.pieces[0].at, l.pieces[0].at)
     for p in l.pieces { low = kit.at(std.f32.min(low.x, p.at.x), 0.0, std.f32.min(low.z, p.at.z)); high = kit.at(std.f32.max(high.x, p.at.x), 0.0, std.f32.max(high.z, p.at.z)) }
-    r.outside = sound.Room { size: sound.Vec3.new(across(high.x - low.x), 5.0, across(high.z - low.z)), walls: .Stone, floor: .Stone, open: std.f32.clamp(l.open, 0.0, 0.95), soft: 0.08, wet: 0.6 }
+    r.outside = sound.Room { size: sound.Vec3.new(across(high.x - low.x), 5.0, across(high.z - low.z)), walls: .Stone, floor: .Stone, open: std.f32.clamp(l.open, 0.0, 0.95), soft: 0.08, wet: if l.open >= 1.0 { 0.0 } else { 0.6 } }
     for h in l.halls {
         let size = h.high.sub(h.low)
         let mid = h.low.add(h.high).scale(0.5)
@@ -120,7 +130,7 @@ fn across(a: f32) -> f32 { std.f32.clamp(a, 4.0, 60.0) }
 fn met_as(mut w: phys.World, body: phys.Body, p: kit.Piece, heard: bool) fails { phys.Refusal } {
     let (half, still) = (p3(p.half), !(p.kind is .Loose { .. } || p.kind is .Goes))
     let volume = match p.shape { .Ball => 4.1887902 * p.half.x * p.half.x * p.half.x, .Pillar => 6.2831853 * p.half.x * p.half.x * p.half.y, _ => 8.0 * p.half.x * p.half.y * p.half.z }
-    let of = phys.Material { sensor: p.kind is .Mark, density: if p.kind is .Loose { kg } { kg / volume } else { 1000.0 }, friction: p.grip, restitution: p.bounce, tells: heard && p.kind is .Loose { .. } }
+    let of = phys.Material { sensor: p.kind is .Mark, density: if p.kind is .Loose { kg } { kg / volume } else { 1000.0 }, friction: p.grip, restitution: p.bounce, layers: p.layers, tells: heard && p.kind is .Loose { .. } }
     match p.shape {
         .Ball => { let _ = w.add_sphere(body, p.half.x, of)? },
         .Pillar => { let _ = w.add_hull(body, rim_of(p.half.x, p.half.y), of, if p.half.x > 0.6 { 2 * MOST_SIDES.to_u64() } else { phys.HULL_CORNERS })? },
@@ -133,7 +143,7 @@ fn met_as(mut w: phys.World, body: phys.Body, p: kit.Piece, heard: bool) fails {
             if thick >= 0.03 { for i in 1..path.len() { let _ = w.add_capsule(body, p3(path[i - 1]), p3(path[i]), thick, of)? } }
         } else { let _ = w.add_box(body, half, of)? },
         .Mesh { mesh } => if still { let _ = w.add_mesh(body, [p3(x) for x in mesh.points], mesh.corners, of)? } else { let _ = w.add_box(body, half, of)? },
-        .Cloth { .. } | .Face => {},
+        .Cloth { .. } | .Face | .Filed { .. } => {},
         .Box | .Rounded { .. } => { let _ = w.add_box(body, half, of)? },
     }
 }
@@ -210,7 +220,7 @@ fn rim_of(radius: f32, half: f32) -> Vec<phys.Vec3> {
 
 /// A light as the frame, the ears and the small renderer read it.
 pub fn light_of(l: kit.Light) -> Light {
-    let out = Light { mood: mood_of(l.look), turns: [Turn { mood: mood_of(c.look), from: c.from, over: c.over } for c in l.changes], effects: l.effects.clone(), focus: l.focus.clone(), shut: [shut_of(b) for b in l.indoors], mirror_part: l.mirror_part, skin: l.skin, sun_maps: l.sun_maps, maps: l.maps(), map_dots: l.lamp_maps.dots, shaders: shaders_of(l), everything: named_shader([s.name.clone() for s in l.shaders], l.everything), fine: l.fine, lit: lit_by(l), curve: match l.curve { .Film => .Film, .Straight => .Straight }, torch: l.torch }
+    let out = Light { mood: mood_of(l.look), turns: [Turn { mood: mood_of(c.look), from: c.from, over: c.over } for c in l.changes], effects: l.effects.clone(), bursts: l.bursts.clone(), glosses: l.glosses.clone(), focus: l.focus.clone(), shut: [shut_of(b) for b in l.indoors], mirror_part: l.mirror_part, skin: l.skin, sun_maps: l.sun_maps, maps: l.maps(), map_dots: l.lamp_maps.dots, shaders: shaders_of(l), everything: named_shader([s.name.clone() for s in l.shaders], l.everything), wears: l.wears.clone(), cards: l.cards.clone(), fine: l.fine, lit: lit_by(l), curve: match l.curve { .Film => .Film, .Straight => .Straight }, torch: l.torch }
     for p in l.lamps {
         let outer = std.f32.clamp(0.5 * p.wide * kit.TO_RADIANS, 0.03, 1.29)
         out.lamps.push(Hung {

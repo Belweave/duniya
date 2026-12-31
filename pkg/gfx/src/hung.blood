@@ -1,0 +1,67 @@
+/// A thing that hangs on joints and has no points of its own: the vertex stage takes each point of the mesh to where its bones have it, in every pass that draws it. So a mesh is there once for all
+/// who wear it, and somebody more costs some thousand bytes. The other way, points of its own (skin.blood), bends each point once a frame and keeps two sets of all of them.
+namespace gfx
+
+/// How somebody stands. `bones` are as in `Bend`; `before` is the same in the frame before, and empty for one who was not there or has not moved. The ball holds them as they stand now.
+pub struct Pose { pub bones: Vec<[f32; 12]>, pub before: Vec<[f32; 12]> = [], pub centre: V3, pub radius: f32
+    /// The colour of each named part, the first for part 1 (`Solid.parts`). Whoever wears the same in other colours shares the mesh.
+    pub dyes: Vec<Colour> = []
+}
+
+/// What `info.z` of a thing says when it hangs: these two bits, and under them the row of `bones` that its head is in. An offset between two sets of points never has them so.
+const HANGS: u32 = 1u32 << 31
+
+/// How many bones a frame's list has to hold: of what is bent, of the poses, and a row for each dye and each thing that hangs.
+fn Frame.bones_in(f: Frame) -> u64 {
+    let (bent, rows): (u64, u64) = (0, 0)
+    for b in f.bends { bent += b.bones.len() }
+    for p in f.poses { rows += (p.bones.len() + p.before.len()) * 3 + p.dyes.len() }
+    if rows > 0 { for t in f.things { if t.pose > 0 { rows += 1 } } }
+    bent + (rows + 2) / 3
+}
+
+/// Refuses poses of too few bones, things that hang on none that is there or whose mesh has no bones, and more than one list on the chip holds.
+fn FramePack.refuse_poses(k: FramePack, f: Frame, spans: [SolidSpan]) fails { GpuError } {
+    for i in 0..f.poses.len() {
+        let p: view Pose = f.poses[i]
+        if !p.before.is_empty() && p.before.len() != p.bones.len() { fail GpuError { why: "pose $i has ${p.bones.len()} bones now and ${p.before.len()} before" } }
+    }
+    for i in 0..f.things.len() {
+        let t: view Thing = f.things[i]
+        if t.pose == 0 { continue }
+        if t.pose.to_u64() > f.poses.len() { fail GpuError { why: "thing $i hangs on pose ${t.pose} and there are ${f.poses.len()}" } }
+        let s: view SolidSpan = spans[t.solid.index.to_u64()]
+        if s.skin == 0 || s.from > 0 { fail GpuError { why: "thing $i hangs on joints and its mesh, ${t.solid.index}, has none to share" } }
+        if f.poses[t.pose.to_u64() - 1].bones.len() < s.bones.to_u64() { fail GpuError { why: "pose ${t.pose - 1} has ${f.poses[t.pose.to_u64() - 1].bones.len()} bones and mesh ${t.solid.index} goes by ${s.bones}" } }
+        if f.poses[t.pose.to_u64() - 1].dyes.len() < s.dyes.to_u64() { fail GpuError { why: "pose ${t.pose - 1} has ${f.poses[t.pose.to_u64() - 1].dyes.len()} dyes and mesh ${t.solid.index} has ${s.dyes} parts" } }
+    }
+    if (Sizes { bones: std.num.min(f.bones_in(), 0xFFFF_FFFF).to_u32(), ..k.sizes }).fault() is .Some(why) { fail GpuError { why } }
+}
+
+/// Puts the poses behind the bones of what is bent, and a head for each thing that hangs: where its mesh's skin lies from its points, where the rows of now and of before begin, and its dyes.
+fn FramePack.pack_poses(mut k: FramePack, f: Frame, spans: [SolidSpan], cut: bool) {
+    k.hung.clear()
+    if f.poses.is_empty() { return }
+    let first: Vec<(u32, u32, u32)> = []
+    for p in f.poses {
+        let (now, stamp) = ((k.bones.len() / 16).to_u32(), 1u64)
+        for row in p.bones { for x in row { put(mut k.bones, x); stamp = mixed(stamp, x.to_bits()) } }
+        let before = now
+        if !cut && !p.before.is_empty() {
+            before = (k.bones.len() / 16).to_u32()
+            for row in p.before { for x in row { put(mut k.bones, x) } }
+        }
+        let dyes = (k.bones.len() / 16).to_u32()
+        for c in p.dyes { put_colour(mut k.bones, c, 1.0) }
+        first.push((now, before, dyes))
+        k.stamps.push(stamp)
+    }
+    for t in f.things {
+        if t.pose == 0 { k.hung.push(0); continue }
+        let (s, (now, before, dyes)) = (spans[t.solid.index.to_u64()], first[t.pose.to_u64() - 1])
+        k.hung.push(HANGS | (k.bones.len() / 16).to_u32())
+        for x in [(s.skin - 1).wrapping_sub(s.first_point), now, before, dyes] { k.bones.push_u32_le(x) }
+    }
+}
+
+fn Solid.most_part(s: Solid) -> u32 { let n: u32 = 0; for p in s.parts { n = std.num.max(n, p.to_u32()) }; n }

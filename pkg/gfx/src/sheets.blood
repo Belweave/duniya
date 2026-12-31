@@ -32,8 +32,10 @@ pub enum Leaf {
     Shown
     /// What a short frame is drawn with: how far off things are, for as long as the pass lasts, and the finer dots that are laid together at its end.
     Flat
+    /// Whose each dot is; and light before it is painted over.
+    Whose, Bare
 }
-const LEAVES: [Leaf; 22] = [.Base, .Normal, .Kind, .Motion, .Depth, .Light, .LightCopy, .DepthCopy, .Loose, .Fog, .Rays, .Settled, .Corners, .Behind, .Time, .Lens, .Soft, .Streaks, .Glare, .Maps, .Shown, .Flat]
+const LEAVES: [Leaf; 24] = [.Base, .Normal, .Kind, .Motion, .Depth, .Light, .LightCopy, .DepthCopy, .Loose, .Fog, .Rays, .Settled, .Corners, .Behind, .Time, .Lens, .Soft, .Streaks, .Glare, .Maps, .Shown, .Flat, .Whose, .Bare]
 fn Leaf.at(p: Leaf) -> u64 { for i in 0..LEAVES.len() { if LEAVES[i] == p { return i } }; 0 }
 
 fn Needs.has(n: Needs, p: Leaf) -> bool {
@@ -44,12 +46,13 @@ fn Needs.has(n: Needs, p: Leaf) -> bool {
         .Motion => !n.short && n.moves(),
         .Depth => !n.short || n.kept_depth(),
         .Light => !n.short || n.two_steps,
-        .LightCopy => n.rays || n.clear,
+        .LightCopy => n.rays || n.clear || n.xray_light,
         .DepthCopy => n.clear || n.motes,
         .Loose => n.over_time || n.clear || n.motes,
         .Fog => n.fog, .Rays => n.rays, .Settled => n.settle, .Corners => n.corners, .Behind => n.mirrors, .Time => n.over_time, .Glare => n.glare, .Maps => (n.casts || n.lends) && !n.beside,
         .Lens => n.soft || n.streaks, .Soft => n.soft, .Streaks => n.streaks,
         .Shown => !n.window && !n.beside,
+        .Whose | .Bare => n.paints,
         .Flat => n.short && (!n.kept_depth() || n.samples > 1),
     }
 }
@@ -84,6 +87,7 @@ fn plans(p: Leaf, s: Sizes, cells: [u32; 3], n: Needs) -> Vec<Plan> {
         .Lens => [Plan { label: "lens, squares", w: (i.width + LENS_TILE - 1) / LENS_TILE, h: (i.height + LENS_TILE - 1) / LENS_TILE, format: LIGHT, usage: seen } for _ in 0..2u32]
         .Soft => [Plan { label: "soft", w: w, h: h, format: LIGHT, usage: seen } for (w, h) in [(std.num.max(o.width / 2, 1), std.num.max(o.height / 2, 1)), (std.num.max(o.width / 2, 1), std.num.max(o.height / 2, 1)), (o.width, o.height)]]
         .Streaks => [Plan { label: "drawn out", w: o.width, h: o.height, format: LIGHT, usage: seen }]
+        .Whose => [Plan { label: "whose", w: i.width, h: i.height, format: WHOSE, usage: seen }], .Bare => [Plan { label: "light, bare", w: i.width, h: i.height, format: LIGHT, usage: seen }]
         .Glare => [{ let b = bloom_size(o, l); Plan { label: "bloom", w: b.width, h: b.height, format: LIGHT, usage: seen } } for l in 0..BLOOM_LEVELS]
         .Maps => [Plan { label: "shadow maps", w: s.shadow_dots, h: s.shadow_dots, layers: s.shadows, format: map_format(), usage: seen }]
         .Shown => [Plan { label: "shown", w: o.width, h: o.height, format: SHOWN, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | out }]
@@ -146,6 +150,11 @@ struct Sheets {
     lent: bgpu.TextureView
     lent_of: u64 = 0
     film: Option<FilmSheets> = .None
+    /// What an xray draws on (xray_draw.blood).
+    xray: Option<XraySheets> = .None
+    /// What the paint looks at (cards.blood), and which dealing of them that is.
+    cards: [Option<bgpu.TextureView>; 2] = [.None; 2]
+    dealt: u64 = 0
 }
 
 /// What each pass looks at. Made anew whenever a picture comes or goes: a group is cheap and holds nothing.
@@ -155,6 +164,8 @@ struct Groups {
     kept: bgpu.BindGroup
     /// What the last look of a game's own may ask besides the picture.
     last: bgpu.BindGroup
+    /// And what something that paints may ask.
+    paint: bgpu.BindGroup
     mirror: bgpu.BindGroup
     settle: bgpu.BindGroup
     over: bgpu.BindGroup
@@ -170,7 +181,7 @@ struct Groups {
     glare_up: [bgpu.BindGroup; 5]
 }
 fn Groups.all(g: Groups) -> Vec<bgpu.BindGroup> {
-    let out = [g.kept, g.last, g.mirror, g.settle, g.over, g.occlude, g.soften, g.fill[0], g.fill[1], g.sum[0], g.sum[1], g.upscale[0], g.upscale[1], g.shown[0], g.shown[1], g.glare_first[0], g.glare_first[1]]
+    let out = [g.kept, g.last, g.paint, g.mirror, g.settle, g.over, g.occlude, g.soften, g.fill[0], g.fill[1], g.sum[0], g.sum[1], g.upscale[0], g.upscale[1], g.shown[0], g.shown[1], g.glare_first[0], g.glare_first[1]]
     for i in 0..5u64 { out.push(g.glare_down[i]); out.push(g.glare_up[i]) }
     out
 }
@@ -202,7 +213,7 @@ fn Sheets.new(d: bgpu.Device, w: Works, o: Goods, s: Sizes) -> Sheets needs { bg
     let lit = lit_from(d, w, o, w.globals, clusters, w.blanks.flat, o.skies_view, w.blanks.maps, w.blanks.deep, w.blanks.maps)
     // None of these is looked at before `Studio.want` has made them.
     let none = w.blanks.group
-    let groups = Groups { lit, kept: none, last: none, mirror: none, settle: none, over: none, occlude: none, soften: none, fill: [none; 2], sum: [none; 2], upscale: [none; 2], shown: [none; 2], glare_first: [none; 2], glare_down: [none; 5], glare_up: [none; 5] }
+    let groups = Groups { lit, kept: none, last: none, paint: none, mirror: none, settle: none, over: none, occlude: none, soften: none, fill: [none; 2], sum: [none; 2], upscale: [none; 2], shown: [none; 2], glare_first: [none; 2], glare_down: [none; 5], glare_up: [none; 5] }
     Sheets { sizes: s, works: w, cells: s.fog, clusters, clusters_group: clusters_from(d, w, w.globals, clusters), parts: empty, groups, star_view: w.blanks.maps, lent: w.blanks.maps }
 }
 
@@ -223,6 +234,7 @@ fn Sheets.grouped(t: Sheets, d: bgpu.Device, w: Works, o: Goods) -> Groups needs
             .{ binding: 4, resource: .TextureView(t.view_of(.Corners, 1, b)) },
         ])
         last: d.create_bind_group(label: "last look", layout: w.last_layout, entries: [.{ binding: 0, resource: .TextureView(depth) }, .{ binding: 1, resource: .TextureView(normal) }])
+        paint: if t.has(.Whose) { paint_from(d, w, o, t.view_of(.Bare, 0, b), t.view_of(.Whose, 0, b), t.cards) } else { b.group }
         occlude: d.create_bind_group(label: "occlusion", layout: w.occlude_layout, entries: [.{ binding: 0, resource: .TextureView(depth) }, .{ binding: 1, resource: .TextureView(normal) }])
         soften: d.create_bind_group(label: "soften", layout: w.soften_layout, entries: [.{ binding: 0, resource: .TextureView(t.view_of(.Corners, 0, b)) }])
         mirror: d.create_bind_group(label: "mirror", layout: w.mirror_layout, entries: [

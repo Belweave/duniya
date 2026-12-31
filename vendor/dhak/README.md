@@ -1,0 +1,1 @@
+DHAK v0.1.0, commit 558b58d: the engine-sound simulator in Blood that `pkg/stage/src/motors.blood` drives. Only `pkg/dhak` of it is here, unchanged; [LICENSE](LICENSE) (MIT, Copyright (c) 2026 Meenic, and the DHAK contributors) goes wherever it goes, in an app too.

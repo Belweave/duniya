@@ -1,0 +1,141 @@
+/// THE SHORE FOR `kit.Water`: from how high the ground is, a field of four numbers over it (`core.Field`): how deep the still water is, how far the shore, how many seconds a front of the swell needs from outside to
+/// here, and how open it lies to it. The third is why waves come round a headland, close up where it gets shallow and lie along the beach when they break: a front goes as fast as the depth lets it, and what
+/// `kit.Water` draws at a place is the wave that set out so many seconds ago.
+///
+///     let f = land.water_field(land.Shore { x: -760.0, z: -660.0, wide: 1320.0, long: 1080.0, every: 7.0, way: 100.0 }) { x, z => s.high(x, z, 3.0) }
+///     std.sys.Fs.write("land/bay.field", f.bytes())?
+namespace land
+
+/// The piece of ground, by its corner and its size in metres, a point every `cell`; the swell's seconds from wave to wave and which way it goes outside, as `kit.Swell` has them. `level`: how high the water stands.
+@derive(Copy) pub struct Shore {
+    pub x: f32, pub z: f32, pub wide: f32, pub long: f32, pub cell: f32 = 3.0
+    pub every: f32, pub way: f32, pub level: f32 = 0.0
+    /// How far out it is looked for what stands before a place; and what is left where nothing gets in, 0 to 1.
+    pub looks: f32 = 700.0
+    pub least: f32 = 0.06
+}
+const FAR_OFF: f32 = 1.0e9
+const FALLS: f32 = 10.0
+
+fn of_tanh(x: f32) -> f32 { if x > 9.0 { 1.0 } else { let e = std.f32.exp(2.0 * x); (e - 1.0) / (e + 1.0) } }
+/// How fast a wave of this many seconds goes over so much water, in m/s.
+pub fn wave_goes(every: f32, deep: f32) -> f32 {
+    let w = 6.2831855 / every
+    let d = std.f32.max(deep, 0.05)
+    let a = w * w * d / FALLS
+    w * d / (a / of_tanh(a).sqrt())
+}
+
+/// The seconds, or metres, from where `t` is known (below `FAR_OFF`) to everywhere, where a step at a place costs `cost` a metre: the first to arrive. Goes over the square from its four corners until nothing changes.
+fn arrives(mut t: Vec<f32>, cost: Vec<f32>, nx: u64, nz: u64, cell: f32, rounds: u32) {
+    for _ in 0..rounds {
+        let changed: f32 = 0.0
+        for corner in 0u32..4 {
+            for jj in 0..nz { for ii in 0..nx {
+                let i = if corner & 1 == 0 { ii } else { nx - 1 - ii }
+                let j = if corner & 2 == 0 { jj } else { nz - 1 - jj }
+                let k = j * nx + i
+                let a = std.f32.min(if i > 0 { t[k - 1] } else { FAR_OFF }, if i + 1 < nx { t[k + 1] } else { FAR_OFF })
+                let b = std.f32.min(if j > 0 { t[k - nx] } else { FAR_OFF }, if j + 1 < nz { t[k + nx] } else { FAR_OFF })
+                if a >= FAR_OFF && b >= FAR_OFF { continue }
+                let s = cost[k] * cell
+                let d = (a - b).abs()
+                let x = if d >= s { std.f32.min(a, b) + s } else { 0.5 * (a + b + (2.0 * s * s - d * d).sqrt()) }
+                if x < t[k] { changed = std.f32.max(changed, t[k] - x); t[k] = x }
+            } }
+        }
+        if changed < 0.001 { return }
+    }
+}
+/// The mean of every place and those beside it, `times` over: fronts that met keep no edge.
+fn softened(mut v: Vec<f32>, nx: u64, nz: u64, times: u32) {
+    for _ in 0..times {
+        let was = v.clone()
+        for j in 0..nz { for i in 0..nx {
+            let k = j * nx + i
+            let (l, r) = (if i > 0 { k - 1 } else { k }, if i + 1 < nx { k + 1 } else { k })
+            let (u, d) = (if j > 0 { k - nx } else { k }, if j + 1 < nz { k + nx } else { k })
+            v[k] = 0.5 * was[k] + 0.125 * (was[l] + was[r] + was[u] + was[d])
+        } }
+    }
+}
+
+pub fn water_field(s: Shore, ground: (f32, f32) -> f32) -> core.Field {
+    let (nx, nz) = ((s.wide / s.cell).round().to_u64() + 1, (s.long / s.cell).round().to_u64() + 1)
+    let many = nx * nz
+    let deep: Vec<f32> = Vec.with_capacity<f32>(many)
+    for j in 0..nz { for i in 0..nx { deep.push(s.level - ground(s.x + i.to_f32() * s.cell, s.z + j.to_f32() * s.cell)) } }
+
+    // To the shore: known beside it, by where between two points the ground goes under.
+    let shore: Vec<f32> = Vec.filled(many, FAR_OFF)
+    for j in 0..nz { for i in 0..nx {
+        let k = j * nx + i
+        for (there, n) in [(i + 1 < nx, k + 1), (j + 1 < nz, k + nx)] { if there && (deep[k] > 0.0) != (deep[n] > 0.0) {
+            let part = deep[k].abs() / std.f32.max(deep[k].abs() + deep[n].abs(), 0.0001)
+            shore[k] = std.f32.min(shore[k], part * s.cell)
+            shore[n] = std.f32.min(shore[n], (1.0 - part) * s.cell)
+        } }
+    } }
+    arrives(mut shore, Vec.filled(many, 1.0f32), nx, nz, s.cell, 12)
+
+    // The swell comes in over the sides that it goes away from, all along them as it does far out.
+    let (sx, sz) = (kit_sine(s.way), kit_sine(s.way + 90.0))
+    let out_there = wave_goes(s.every, 1000.0)
+    let late: Vec<f32> = Vec.filled(many, FAR_OFF)
+    let cost: Vec<f32> = Vec.with_capacity<f32>(many)
+    for k in 0..many { cost.push(1.0 / if deep[k] > -1.2 { wave_goes(s.every, std.f32.max(deep[k], 0.35)) } else { 0.7 }) }
+    for j in 0..nz { for i in 0..nx {
+        let comes = (sx > 0.02 && i == 0) || (sx < -0.02 && i == nx - 1) || (sz > 0.02 && j == 0) || (sz < -0.02 && j == nz - 1)
+        let k = j * nx + i
+        if comes && deep[k] > 0.0 { late[k] = ((s.x + i.to_f32() * s.cell) * sx + (s.z + j.to_f32() * s.cell) * sz) / out_there }
+    } }
+    // Along such a side the land may come before the open water: what lies in its lee waits for what comes round.
+    arrives(mut late, cost, nx, nz, s.cell, 24)
+    for k in 0..many { if late[k] >= FAR_OFF { late[k] = 0.0 } }
+    softened(mut late, nx, nz, 3)
+
+    // How much of what comes from there, sixty degrees to each side of it, is not kept off by land.
+    let open: Vec<f32> = Vec.with_capacity<f32>(many)
+    for j in 0..nz { for i in 0..nx {
+        if deep[j * nx + i] <= 0.0 { open.push(-1.0); continue }
+        let (got, all) = (0.0f32, 0.0f32)
+        for r in 0u32..41 {
+            let off = (r.to_f32() - 20.0) * 3.0
+            let much = kit_sine(90.0 + off * 1.35)
+            let (dx, dz) = (0.0 - kit_sine(s.way + off), 0.0 - kit_sine(s.way + off + 90.0))
+            let (go, free) = (s.cell * 1.5, true)
+            while go < s.looks && free {
+                let (u, w) = ((i.to_f32() + dx * go / s.cell).round(), (j.to_f32() + dz * go / s.cell).round())
+                if u < 0.0 || w < 0.0 || u >= nx.to_f32() || w >= nz.to_f32() { break }
+                if deep[w.to_u64() * nx + u.to_u64()] <= 0.0 { free = false }
+                go += s.cell * (1.0 + go * 0.006)
+            }
+            all += much
+            if free { got += much }
+        }
+        open.push(got / all)
+    } }
+    // A beach lies as open as the water before it.
+    for _ in 0u32..14 {
+        let was = open.clone()
+        for j in 1..nz - 1 { for i in 1..nx - 1 {
+            let k = j * nx + i
+            if was[k] >= 0.0 { continue }
+            let (sum, n) = (0.0f32, 0.0f32)
+            for q in [k - 1, k + 1, k - nx, k + nx, k - nx - 1, k - nx + 1, k + nx - 1, k + nx + 1] { if was[q] >= 0.0 { sum += was[q]; n += 1.0 } }
+            if n > 0.0 { open[k] = sum / n }
+        } }
+    }
+    for k in 0..many { open[k] = std.f32.max(open[k], 0.0) }
+    softened(mut open, nx, nz, 10)
+
+    let v: Vec<f32> = Vec.with_capacity<f32>(many * 4)
+    for k in 0..many {
+        v.push(std.f32.clamp(deep[k], -12.0, 60.0))
+        v.push(std.f32.clamp(if deep[k] > 0.0 { shore[k] } else { 0.0 - shore[k] }, -60.0, 400.0))
+        v.push(late[k])
+        v.push(s.least + (1.0 - s.least) * open[k])
+    }
+    core.Field { x: s.x, z: s.z, cell: s.cell, nx: nx.to_u32(), nz: nz.to_u32(), v: move v }
+}
+fn kit_sine(degrees: f32) -> f32 { std.f32.sin(degrees * 0.017453292) }

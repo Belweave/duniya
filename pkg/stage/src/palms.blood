@@ -1,0 +1,129 @@
+/// What the game says that hands feel (`kit.Say.hums` and its like), mixed seat by seat into what each pad does. It follows the ticks and changes nothing in them:
+/// the window's loop gives what comes of it to the pads, and `duniya feel` writes it down.
+namespace stage
+
+/// How many ticks after the last word of it a game counts as one that speaks to hands: until then a `Rumble` goes through the mixer with the rest.
+const SPEAKS_FOR: u32 = 120
+
+pub struct Palms {
+    seats: Vec<felt.Mix> = []
+    /// What each seat's pad does since the last picture, and how many ticks that is.
+    now: Vec<felt.Out> = []
+    priv ticks: u64 = 0
+    priv spoke: u32 = 0
+    /// What the followed sounds were in the last ticks, the newest first: a sound is mixed some time before it is heard, and a hand is not to be earlier than the ear.
+    priv lows: Vec<Vec<(str, f32)>> = []
+    late: f32 = 0.0
+    /// What waits for the sound of its tick: for each, when it is due.
+    priv waits: Vec<(u64, Vec<felt.Out>)> = []
+    priv made: u64 = 0
+    /// The mixers keep the names of what was felt.
+    tells: bool = false
+}
+
+/// A rumble of the old kind as a note: its strength is that of its stronger half, and how fine it is the light half's share.
+fn note_of(r: kit.Rumble) -> felt.Note {
+    let (strong, weak) = (felt.between(r.strong, 0.0, 1.0), felt.between(r.weak, 0.0, 1.0))
+    felt.Note { seconds: felt.between(r.seconds, 0.0, 5.0), strength: std.f32.max(strong, weak), fine: if strong + weak > 0.0 { weak / (strong + weak) } else { 0.0 } }
+}
+fn push_of(p: kit.Push) -> felt.Push {
+    match p {
+        .Free => .Free
+        .Weight { from, strength } => .Weight { from, strength }
+        .Wall { from, to, strength } => .Wall { from, to, strength }
+        .Bow { from, to, least, most } => .Bow { from, to, least, most }
+        .Buzz { from, strength, rate } => .Buzz { from, strength, rate }
+    }
+}
+fn grain_of(g: kit.Grain) -> felt.Grain {
+    match g { .None => .None, .Along { every, at } => .Along { every, at }, .Moving { every, speed } => .Moving { every, speed }, .Every { seconds } => .Each { seconds } }
+}
+/// What was said in a tick for one seat. The rumbles are among it when `rumbles`.
+fn low_in(lows: Vec<(str, f32)>, name: str) -> f32 { for (n, x) in lows { if n == name { return x } }; 0.0 }
+fn said_for(s: kit.Say, seat: u32, rumbles: bool, lows: Vec<(str, f32)>) -> felt.Said {
+    let out = felt.Said { stand_in: if s.felt_palm is .Some(p) { p.stand_in } else { false } }
+    for h in s.felt_hums { if h.seat == seat { out.hums.push(felt.Hum { name: h.name.clone(), strength: if h.sound.is_empty() { h.strength } else { h.strength * low_in(lows, h.sound) }, fine: h.fine, side: h.side, grain: grain_of(h.grain), disorder: h.disorder, rise: h.rise, fall: h.fall }) } }
+    for r in s.felt_rows { if r.seat == seat {
+        out.rows.push(felt.Row { name: r.name.clone(), notes: [felt.Note { at: k.at, seconds: k.seconds, strength: k.strength, fine: k.fine, side: k.side } for k in r.row], strength: r.strength, side: r.side, every: r.every })
+    } }
+    for p in s.felt_pushes { if p.seat == seat {
+        if p.side <= 0.0 { out.left = push_of(p.push) }
+        if p.side >= 0.0 { out.right = push_of(p.push) }
+    } }
+    for l in s.felt_lamps { if l.seat == seat { out.lamp = .Some(felt.Tint { r: felt.between(l.colour.r, 0.0, 1.0), g: felt.between(l.colour.g, 0.0, 1.0), b: felt.between(l.colour.b, 0.0, 1.0) }); out.player = l.player } }
+    if rumbles {
+        if s.rumbles is .Some(r) { if seat == 0 { out.rows.push(felt.Row { notes: [note_of(r)] }) } }
+        for r in s.seat_rumbles { if r.seat == seat { out.rows.push(felt.Row { notes: [note_of(r.rumble)] }) } }
+    }
+    out
+}
+fn rules_of(p: Option<kit.Palm>) -> felt.Rules { if p is .Some(x) { felt.Rules { ceiling: x.ceiling, apart: x.apart, together: x.together, knock: x.knock, finer: x.finer } } else { felt.Rules {} } }
+
+/// A knock and its sound belong together, and a sound is heard some hundredths of a second after its tick. So the hand waits too, by whole ticks: as long as the sound is late, less what a pad takes itself,
+/// but never longer than three, for the picture does not wait. 0 where nobody knows how late it is.
+const PAD_TAKES: f32 = 0.012
+const WAITS_MOST: f32 = 3.0
+fn ticks_later(late: f32) -> u64 { std.f32.clamp(((late - PAD_TAKES) * 60.0).round(), 0.0, WAITS_MOST).to_u64() }
+
+/// Whether the game speaks to hands with more than rumbles: then those are mixed with the rest, and else they go to the pad as ever.
+pub fn Palms.speaks(p: Palms) -> bool { p.spoke > 0 }
+
+/// One tick. A game that says nothing for hands pays for this look at four empty lists.
+pub fn Palms.tick(mut p: Palms, s: kit.Say, lows: Vec<(str, f32)> = []) {
+    // A row that was said once may be longer than the game's silence after it.
+    let goes_on = false
+    for m in p.seats { if !m.is_still() { goes_on = true } }
+    if !p.waits.is_empty() { goes_on = true }
+    if s.is_felt() { p.spoke = SPEAKS_FOR } else if goes_on { p.spoke = std.num.max(p.spoke, 1) } else if p.spoke > 0 { p.spoke -= 1 } else { return }
+    if !lows.is_empty() || !p.lows.is_empty() {
+        p.lows.insert(0, lows.clone()) ?? ()
+        p.lows.truncate(16)
+    }
+    let heard = if p.lows.is_empty() { [] } else { p.lows[std.num.min((std.f32.max(p.late, 0.0) * 60.0 + 0.5).to_u64().saturating_sub(ticks_later(p.late)), p.lows.len() - 1)].clone() }
+    let many: u64 = 1
+    for h in s.felt_hums { many = std.num.max(many, h.seat.to_u64() + 1) }
+    for r in s.felt_rows { many = std.num.max(many, r.seat.to_u64() + 1) }
+    for x in s.felt_pushes { many = std.num.max(many, x.seat.to_u64() + 1) }
+    for l in s.felt_lamps { many = std.num.max(many, l.seat.to_u64() + 1) }
+    while p.seats.len() < std.num.min(many, kit.SEATS_MOST.to_u64()) { let m = felt.Mix.new(felt.Rules {}); m.tells = p.tells; p.seats.push(move m); p.now.push(felt.Out {}) }
+    let outs: Vec<felt.Out> = []
+    for i in 0..p.seats.len() {
+        if s.felt_palm is .Some(_) { p.seats[i].rules = rules_of(s.felt_palm) }
+        outs.push(p.seats[i].tick(said_for(s, i.to_u32(), true, heard), sim.DT))
+    }
+    p.made += 1
+    p.waits.push((p.made + ticks_later(p.late), outs))
+    // Each is given once, also when how late the sound is has changed: then two may come together, or none.
+    let due = 0u64
+    for (when, _) in p.waits { if when <= p.made { due += 1 } else { break } }
+    for i in 0..p.seats.len() {
+        let now = p.now[i].clone()
+        for w in 0..due {
+            if i >= p.waits[w].1.len() { continue }
+            let o: view felt.Out = p.waits[w].1[i]
+            if p.ticks == 0 && w == 0 { now = o.to_owned() } else { now.then(o, p.ticks.to_f32() * sim.DT) }
+        }
+        // A trigger and a lamp wait for nothing: they are of the finger and of the eye.
+        let last: view felt.Out = p.waits[p.waits.len() - 1].1[i]
+        now.push_left = last.push_left
+        now.push_right = last.push_right
+        now.stand_in = last.stand_in
+        now.lamp = last.lamp
+        now.player = last.player
+        p.now[i] = now
+    }
+    if due > 0 { p.waits = p.waits[due..p.waits.len()].to_vec() }
+    p.ticks += 1
+}
+
+/// After a picture took what there is: the hums go on, the knocks were.
+pub fn Palms.taken(mut p: Palms) { p.ticks = 0; for o in mut p.now { o.knocks.clear() } }
+
+/// Nothing goes on: a pause, a menu, the end.
+pub fn Palms.stops(mut p: Palms) {
+    p.ticks = 0
+    p.spoke = 0
+    p.lows.clear()
+    p.waits.clear()
+    for i in 0..p.seats.len() { p.seats[i].stops(); p.now[i] = felt.Out {} }
+}

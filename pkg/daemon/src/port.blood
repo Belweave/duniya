@@ -76,7 +76,17 @@ pub struct PortFile {
     pub version: str,
     pub started: str,
     pub why: str,
+    /// The program it was started from, as that file was then (`stamp_of`). Empty from a daemon that is older than this.
+    pub program: str = "",
 }
+
+/// What tells one build of a program from the next: its size, when it was written, and which file it is, by whatever path it was called. Empty when it cannot be looked at.
+pub fn stamp_of(program: str) -> str needs { std.sys.Fs } {
+    let got: Option<std.sys.Stat> = try std.sys.Fs.stat(program)
+    match got { .Some(x) => "${x.len} ${x.modified} ${x.inode}", .None => "" }
+}
+/// Whether a daemon runs another build than the program `stamp` is of. One that cannot be looked at is taken for the same: a daemon that works is not ended on a guess.
+pub fn PortFile.is_of_another(f: PortFile, stamp: str) -> bool { !stamp.is_empty() && f.program != stamp }
 
 pub fn read_port_file(p: daemon.Paths) -> Option<daemon.PortFile> needs { std.sys.Fs } {
     let text = try { std.sys.Fs.read_text(p.file)? } catch { _ => return .None }
@@ -99,19 +109,34 @@ priv fn close_raw(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-/// Connects to the port named by the project's file. `.None` when nothing listens there.
-priv fn dial(p: daemon.Paths) -> Result<i32, str> needs { std.sys.Fs, std.sys.Unix } {
-    let .Some(file) = daemon.read_port_file(p) else { return .Err("") }
-    try {
-        let fd = std.sys.Unix.connect(file.socket)?
-        .Ok(std.os.into_raw(move fd))
-    } catch {
-        _ => .Err("the port file names pid ${file.pid}, started ${file.started}, and nothing listens there: that daemon ended without tidying up"),
+/// How long one asks again who was refused though the daemon's process is there.
+priv const ASKS_AGAIN_MS: u64 = 500
+
+/// What is to be said of a daemon that a port file names and that does not answer: whether its process is there decides.
+priv fn is_there(f: daemon.PortFile) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(f.pid, 0)) is .Ok(_) }
+priv fn silent_words(f: daemon.PortFile) -> str needs { std.sys.Process } {
+    if is_there(f) { return "the port file names pid ${f.pid}, started ${f.started}, and that process is there and took nobody in for $ASKS_AGAIN_MS ms: too many ask it at once, it hangs, or the number is another program's by now" }
+    "a port file is left from pid ${f.pid}, started ${f.started}, and nothing listens there: that daemon ended without tidying up"
+}
+
+/// Connects to the port named by the project's file, or says why not; nothing when there is no such file. A Mac refuses also when more wait at once than the port's queue holds, where a Linux
+/// lets them wait. So a refusal is no death while the process is there: it is asked again for a moment. Where the process is gone nobody waits.
+priv fn dial(p: daemon.Paths) -> Result<i32, str> needs { std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let .Some(file) = daemon.read_port_file(p) else { return .Err("") }
+        let gone = try {
+            let fd = std.sys.Unix.connect(file.socket)?
+            return .Ok(std.os.into_raw(move fd))
+        } catch { e => e.kind == .NotFound }
+        if gone || waited >= ASKS_AGAIN_MS || !is_there(file) { return .Err(silent_words(file)) }
+        std.sys.Clock.sleep(std.time.millis(10))
+        waited += 10
     }
 }
 
 /// Whether a daemon is listening for this project right now.
-pub fn listening(p: daemon.Paths) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+pub fn listening(p: daemon.Paths) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
     match dial(p) {
         .Ok(raw) => {
             close_raw(raw)
@@ -158,7 +183,7 @@ priv fn exchange(raw: i32, line: str, wait_ms: u64) -> Result<daemon.Answer, str
 
 /// Sends one request to the project's daemon if one is listening, and waits for the answer.
 /// Connecting starts nothing.
-pub fn ask(p: daemon.Paths, req: daemon.Request, wait_ms: u64) -> daemon.Found needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+pub fn ask(p: daemon.Paths, req: daemon.Request, wait_ms: u64) -> daemon.Found needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let raw = match dial(p) {
         .Ok(raw) => raw,
         .Err(note) => return .Absent { note },
@@ -203,13 +228,12 @@ pub fn start(p: daemon.Paths, program: str, why: str, quiet_s: u64) needs { std.
 }
 
 /// Waits until a daemon listens for the project, at most `wait_ms`.
-pub fn wait_ready(p: daemon.Paths, wait_ms: u64) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
-    let waited: u64 = 0
+pub fn wait_ready(p: daemon.Paths, wait_ms: u64) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let began = std.sys.Clock.now()
     loop {
         if daemon.listening(p) { return true }
-        if waited >= wait_ms { return false }
+        if std.sys.Clock.now() - began >= wait_ms * 1_000_000 { return false }
         std.sys.Clock.sleep(std.time.millis(20))
-        waited = waited + 20
         continue
     }
 }

@@ -1,6 +1,6 @@
 """A real browser with no window, for the page's check: a Chromium that is installed, a profile of its own that is removed, and a server on this
 machine alone. It is spoken to through two pipes (the DevTools protocol), so no port is open for it. Python's own library and nothing else."""
-import http.server, json, os, queue, shutil, subprocess, tempfile, threading, time
+import http.server, json, os, queue, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 PLACES = ["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -13,6 +13,14 @@ def found():
     for p in [os.environ["DUNIYA_BROWSER"]] if os.environ.get("DUNIYA_BROWSER") else PLACES:
         if (at := shutil.which(p)): return at
 
+
+# In headless Chrome on Linux, ANGLE and WebGPU must share the canvas. With only WebGPU on Vulkan, Chrome 159 fails to
+# create the shared image on the first frame. Draw fewer pixels on the software adapter, keeping the same layout.
+DRAWS = [] if sys.platform == "darwin" else [
+    "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--use-webgpu-adapter=swiftshader",
+    "--use-angle=vulkan", "--use-vulkan=swiftshader", "--disable-vulkan-surface", "--enable-features=Vulkan,VulkanFromANGLE",
+    "--force-device-scale-factor=0.5",
+]
 
 # In every page of a check, before anything of its own: a loudspeaker that is none, which plays into nothing at a loudspeaker's pace. `--mute-audio` below says it a
 # second time. `loud` holds what was opened.
@@ -31,7 +39,7 @@ class Browser:
         self.profile = tempfile.mkdtemp(prefix="duniya-page-profile-")
         ours, theirs = os.pipe(), os.pipe()  # to it, from it
         words = [found(), "--headless=new", "--remote-debugging-pipe", f"--user-data-dir={self.profile}", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--disable-background-networking",
-                 "--disable-component-update", "--disable-sync", "--disable-extensions", "--use-mock-keychain", "--password-store=basic", "--disable-features=Translate", *flags, "about:blank"]
+                 "--disable-component-update", "--disable-sync", "--disable-extensions", "--use-mock-keychain", "--password-store=basic", "--disable-features=Translate", *DRAWS, *flags, "about:blank"]
         self.process = subprocess.Popen(["/bin/sh", "-c", f'exec "$@" 3<&{ours[0]} 4>&{theirs[1]}', "sh", *words], pass_fds=(ours[0], theirs[1]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         os.close(ours[0]); os.close(theirs[1])
         self.to, self.of = os.fdopen(ours[1], "wb", 0), os.fdopen(theirs[0], "rb", 0)

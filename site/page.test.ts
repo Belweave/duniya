@@ -83,6 +83,7 @@ test("every demo that the page lists has its folder's link, two pictures and a s
   const says = (path: string, key: string) => rules.filter(r => new RegExp(`^${r.source}$`).test(path)).flatMap(r => r.headers).findLast(h => h.key === key)?.value
   for (const path of ["/", "/demos/"]) expect(says(path, "Content-Security-Policy")).toContain("script-src 'self';")
   expect(says(`/demos/${names[0]}/`, "Content-Security-Policy")).toBe("frame-ancestors 'none'")
+  expect(says("/tools/dhak/", "Content-Security-Policy")).toBe("frame-ancestors 'none'")
   expect(says(`/demos/${names[0]}/a.0123456789ab.wasm`, "Cache-Control")).toContain("immutable")
   expect(says(`/demos/${names[0]}/`, "Cache-Control")).toBeUndefined()
 })

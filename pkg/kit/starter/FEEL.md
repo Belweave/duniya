@@ -12,9 +12,10 @@ Every tick goes the same way, and each step of it can be yours:
 | What the body is to do | a `kit.Go`, from `hand.go("walk")`, and `kit.by_look`, `by_way`, `by_screen`, `by_wheel`: each a few lines in the engine's `pkg/kit/src/walk.blood`, to copy and change | any `kit.Steps { way, speed, faces, quick, jumps }` |
 | Edges | `.round_corners()` past piers and posts, `.keeps_off(1.0)` off drops | leave them out: a game about falling wants neither |
 | The legs | `kit.steps(steps, PACE)`: weight, start and stop are the numbers of `kit.Pace` | `start: 40.0, stop: 40.0, push: 60.0` turns on a coin; `start: 2.0, stop: 0.4` is ice |
+| In the air | `kit.Pace`: `air`, how hard the stick still steers; `air_stop`, how fast one turns and stops up there; `weight`, how heavy. `kit.flings(LEVEL, "player", kit.at(0.0, 9.0, 0.0))` throws them: a spring, a second jump, a blow | a second jump, a moment after the edge, a hop as high as the key is held: the engine's `starters/hop/game/src/jump.blood`, one file to copy |
 | The picture | a `kit.View`, anew in every tick | other numbers when something happens: it glides to them |
 | The keys | the lines `kit.by(..)` of `HANDS` | any key for any of them, several for one; an action that nobody does here goes out of `does` |
-| The pad shakes, the head turns | nothing, until you say `g.say.rumbles = .Some(kit.Rumble {})`, `g.say.head = .Some(kit.far_ahead(hand))` | |
+| The pad shakes, the head turns | nothing, until you say `g.say.rumbles = .Some(kit.Rumble {})` or what HAND.md has, `g.say.head = .Some(kit.far_ahead(hand))` | |
 
 Each piece below takes the place of the function of the same name in `feel.blood`, whole. `./duniya swap`, then `./duniya step 60 --walk right` and `./duniya look`.
 
@@ -193,4 +194,14 @@ seat again. `g.say.shuts_seats()` lets nobody new sit down, `g.say.frees_seat(1)
 
 **Fingers, a phone that is tilted or shaken.** `TOUCH.md`.
 
-**When in the tick.** `hand.ago("jump")` is how many ticks before the end of this one it went down, 0.4 for one not half a tick old: for a game that judges a beat.
+**When in the tick.** `hand.ago("jump")` is how many ticks before the end of this one it went down, 0.4 for one not half a tick old: for a game that judges a beat; `hand.late()` is how much later than said one hears, and `SOUND.md` has the small screen where a player sets the rest.
+
+## How fast it may run
+
+With nothing said there is one picture for every refresh of the screen. More of them, and the eye follows the hand sooner: in the light file, beside its lamps, `fine: kit.Fine { rate: .Free, ..kit.Fine {} }`
+takes as many as the machine makes, and `rate: .AtMost(144)` at most so many. To let the player choose, put `("Pictures: ${f.rate.word()}", .Rate)` among the
+entries of the menu: left and right go through 30, the screen's, 120, 144, 240 and free, and the choice is kept for the next play. A game with settings of its own says `g.say.runs_at(.AtMost(120))` in every tick.
+`./duniya play --pace free`, `--pace display` or `--pace 144` counts before all of them, and answers how the system really shows the pictures.
+
+**The world does not run faster.** It steps sixty times a second whatever is said, so tapes stay what they are. What you count, count in ticks or in `kit` seconds, never in pictures. In a menu that stands still and behind another
+window it goes down to thirty by itself, and a page or a phone can only follow its own screen.

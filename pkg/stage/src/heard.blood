@@ -21,7 +21,7 @@ pub fn Heard.word(h: Heard, w: What) -> str { if w is .Own(i) { if i < h.own.nam
 /// Something that groans while it moves: its place in `Room.named`, how loud, its voice, and ticks since it last moved.
 @derive(Copy) pub struct Gate { place: u64, loud: f32, voice: sound.Voice = sound.Voice {}, rest: u64 = 0 }
 
-/// Voices that play once and are remembered so that a pause can hold them.
+/// Voices that play once and are remembered so that whoever goes to another place leaves them behind.
 const REMEMBERED: u64 = 8
 
 pub struct Heard {
@@ -33,6 +33,8 @@ pub struct Heard {
     noises: Vec<sound.Sound> = []
     lamps: Vec<sound.Voice> = []
     own: Own = Own {}
+    /// The game's voices, and its mix (`sounding.blood`).
+    sounding: Sounding = Sounding {}
     gates: Vec<Gate> = []
     once: [sound.Voice; 8] = [sound.Voice {}; 8]
     /// Which of these are at a place, and so end when somebody goes to another place of the game.
@@ -49,6 +51,10 @@ pub struct Heard {
     variant: u64 = 0
     /// 0 silent to 1: a pause and its end glide along it.
     level: f32 = 0.0
+    /// How loud the player has everything (`kit.Say.volume`), and the groups of the game's sounds that were met so far: the first turns with dial 1. One keeps its number for as long as there
+    /// is a mixer, for a loop goes on from one place into another.
+    loudness: f32 = 1.0
+    groups: Vec<str> = []
     held: bool = false
     /// Every sound that began, if they are to be kept: it grows, so no game asks for it.
     pub keeps: bool = false
@@ -123,8 +129,7 @@ fn Heard.wants(mut h: Heard, room: Room) {
 fn Heard.stands_in(mut h: Heard, mut m: sound.Mixer, room: Room) {
     h.of = room.name
     h.lamps = Vec.filled(room.light.lamps.len(), sound.Voice {})
-    m.outside = room.outside
-    m.zones = room.zones.clone()
+    m.stands_in(room.outside, room.zones.clone())
     h.gates.clear()
     for (place, loud) in room.groans { h.gates.push(Gate { place, loud }) }
 }
@@ -135,6 +140,7 @@ fn Heard.goes_along(mut h: Heard, mut m: sound.Mixer, room: Room) -> bool {
     for x in h.lamps { m.stop(x, CHANGE) }
     for g in h.gates { m.stop(g.voice, CHANGE) }
     for i in 0..REMEMBERED { if h.placed[i] { m.stop(h.once[i], CHANGE) } }
+    h.sounding.leaves(mut m)
     let was = std.mem.replace(mut h.own, Own {})
     was.soon.clear()
     let left = h.of
@@ -182,7 +188,7 @@ pub fn Run.feet(r: Run) -> Option<Feet> {
     let .Some(m) = r.figure else { return .None }
     let out = Feet { stands: [m.figure.down[0] != 0, m.figure.down[1] != 0], at: [phys.Vec3 {}; 2] }
     for side in 0..2u64 {
-        let (sole, _, _) = m.figure.sole(side)
+        let sole = m.measure.sole(m.figure, side)
         out.at[side] = phys.Vec3.new(sole[0].x, sole[0].y, sole[0].z)
     }
     .Some(out)
@@ -220,6 +226,7 @@ pub fn Heard.tick(mut h: Heard, mut m: sound.Mixer, r: Run) {
 fn Heard.tick_with(mut h: Heard, mut m: sound.Mixer, r: Run, feet: Option<Feet>) {
     let tick = r.room.world.tick
     let _ = h.goes_along(mut m, r.room)
+    h.volumes(mut m, r.say)
     h.feet(mut m, r, feet, tick)
     h.others_step(mut m, r, tick)
     h.gate_moves(mut m, r, tick)
@@ -231,6 +238,7 @@ fn Heard.tick_with(mut h: Heard, mut m: sound.Mixer, r: Run, feet: Option<Feet>)
         h.note(tick, .Noise(c.noise), at, gain)
     } }
     h.own_goes(mut m, r, tick)
+    h.voices_go(mut m, r, tick)
     h.lamps_move(mut m, r)
     m.occlude { ears, at => wall_between(r.room.world.physics, ears, at) }
 }
@@ -251,7 +259,7 @@ fn Heard.feet(mut h: Heard, mut m: sound.Mixer, r: Run, feet: Option<Feet>, tick
     let me = r.room.world.walkers[0].mover
     let at = r.now.walker.position
     let sole = phys.Vec3.new(at.x, at.y - me.half_height - me.radius, at.z)
-    let landed = r.landed > 1.5
+    let landed = r.landed > LANDS
     if landed {
         let gain = std.f32.clamp(r.landed / 6.0, 0.3, 1.2) * r.room.steps
         h.play_once(mut m, h.landing, sole, gain)
@@ -307,6 +315,13 @@ fn Heard.gate_moves(mut h: Heard, mut m: sound.Mixer, r: Run, tick: u64) {
 pub fn Heard.look(mut h: Heard, mut m: sound.Mixer, r: Run, l: Looked, held: bool, seconds: f32) {
     m.others.clear()
     let first = true
+    // The game's own say of whose ears they are goes before all else.
+    for e in r.voiced.mix.ears {
+        let l = sound.Listener { pos: sound.Vec3.new(e.at.x, e.at.y, e.at.z), forward: sound.Vec3.new(e.ahead.x, e.ahead.y, e.ahead.z), vel: sound.Vec3.new(e.speed.x, e.speed.y, e.speed.z), head: m.listener.head }
+        if first { m.listener = l; first = false } else { m.others.push(l) }
+    }
+    if !first { h.fade(mut m, held, seconds); return }
+    m.listener.vel = sound.Vec3.new(0.0, 0.0, 0.0)
     for x in r.split {
         if !x.hears { continue }
         let e = r.ears_of(x, l.t)
@@ -317,6 +332,7 @@ pub fn Heard.look(mut h: Heard, mut m: sound.Mixer, r: Run, l: Looked, held: boo
         m.listener.pos = e.pos
         m.listener.forward = e.forward
     }
+    h.volumes(mut m, r.say)
     h.fade(mut m, held, seconds)
 }
 /// The ears of a pane: where it says itself (`Split.ears`), or on the head of whoever's it is. The picture of `kit.feel` beside panes in the world hears as it does alone.
@@ -341,21 +357,22 @@ pub fn Heard.fade(mut h: Heard, mut m: sound.Mixer, held: bool, seconds: f32) {
     if !held && h.held { h.hold(mut m, false) }
     let by = seconds / FADE
     h.level = std.f32.clamp(h.level + if held { 0.0 - by } else { by }, 0.0, 1.0)
-    m.set_bus(sound.MASTER, h.level * h.level)
+    m.set_bus(sound.MASTER, h.level * h.level * h.sounding.whole * h.loudness)
     if held && h.level == 0.0 && !h.held { h.hold(mut m, true) }
 }
 fn Heard.hold(mut h: Heard, mut m: sound.Mixer, on: bool) {
     // The loops stand still meanwhile, and one that arrives meanwhile is to go on with them.
     if on { h.own.held_at = m.now } else { h.own.from += std.num.max(m.now - h.own.held_at, sound.PAUSE_RUNS) - sound.PAUSE_RUNS }
     h.held = on
-    for x in h.lamps { m.pause(x, on) }
-    for x in h.own.loops { m.pause(x, on) }
-    for x in h.once { m.pause(x, on) }
-    for g in h.gates { m.pause(g.voice, on) }
+    m.pause_all(on)
 }
 
 /// The same for a room that is played by hand: the mixer is held for each change, for a thread of its own feeds the loudspeaker from it.
-pub struct Aloud { heard: Heard = Heard {}, on: bool = false, last: Option<u64> = .None, waits: bool = false }
+pub struct Aloud { heard: Heard = Heard {}, on: bool = false, last: Option<u64> = .None, waits: bool = false, priv later: f32 = -1.0
+    /// Seconds since the device was asked how late it is.
+    priv asked: f32 = 0.0 }
+/// No loudspeaker, and nothing made for one: for a program that cannot be heard and is to carry none of this. A page and a phone are other packages and cannot write `Aloud {}`.
+pub fn Aloud.silent() -> Aloud { Aloud {} }
 
 /// `on`: it is to be heard. If not, nothing is made and nothing is worked out; `a.on = false` later if there turns out to be no loudspeaker.
 pub fn Aloud.new(mixer: std.sync.Mutex<sound.Mixer>, room: Room, on: bool) -> Aloud {
@@ -377,16 +394,35 @@ pub fn Aloud.makes(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, room: Room)
     if a.on && !a.heard.unmade.is_empty() { mixer.with { mut m => let _ = a.heard.makes(mut m, room) } }
 }
 /// After each tick. What the player skips of a scene is not heard, as it is not seen.
-pub fn Aloud.tick(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, r: Run) {
-    if a.waits && (!r.say.cues.is_empty() || r.just_there() && r.room.is_heard()) { a = Aloud { on: true }; mixer.with { mut m => a.heard = Heard.begun(mut m, r.room) } }
+/// What the hums of this tick follow (`kit.Hum.out_of`), as it is in the mixer now. A low part this strong is all of it: a drum close by.
+const LOW_ALL: f32 = 0.25
+fn follow_lows(mut m: sound.Mixer, mut r: Run) {
+    r.lows.clear()
+    for h in r.say.felt_hums { if !h.sound.is_empty() { m.tells_low(); r.lows.push((h.sound.clone(), std.f32.min(m.low(h.sound) / LOW_ALL, 1.0))) } }
+}
+fn follows_sound(s: kit.Say) -> bool { for h in s.felt_hums { if !h.sound.is_empty() { return true } }; false }
+pub fn Aloud.tick(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut r: Run) {
+    if a.waits && (!r.say.cues.is_empty() || !r.voiced.said.is_empty() || r.just_there() && r.room.is_heard()) { a = Aloud { on: true }; mixer.with { mut m => a.heard = Heard.begun(mut m, r.room) } }
     if a.on && !r.seen.hurry { mixer.with { mut m => a.heard.tick(mut m, r) } }
+    if follows_sound(r.say) { if a.on { mixer.with { mut m => follow_lows(mut m, mut r) } } else { r.lows.clear() } }
 }
 /// For each picture. `now` is the caller's clock, in nanoseconds; while the menu is open the room is held.
 pub fn Aloud.look(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, r: Run, l: Looked, held: bool, now: u64) {
     if !a.on { return }
     let seconds = std.num.min(now - (a.last ?? now), LONGEST).to_f32() * 0.000000001
     a.last = .Some(now)
+    a.asked += seconds
     mixer.with { mut m => a.heard.look(mut m, r, l, held, seconds) }
+}
+/// Once a picture, after `look`: tells the hand how late the sound is (`kit.Hand.late`). The pad also waits for plain sounds.
+pub fn Aloud.tells_late(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>, mut h: Hand, r: Run) needs { host.Speakers } {
+    let voices = !r.voiced.said.is_empty()
+    if !a.on || !voices && !h.palms.speaks() { return }
+    // The device seldom changes, and to ask it takes a while.
+    if a.asked >= 1.0 || a.later < 0.0 { a.later = host.Speakers.later(); a.asked = 0.0 }
+    if !voices { h.hears_plainly(host.Speakers.state().waiting, a.later); return }
+    let given = mixer.with { mut m => m.given() }
+    h.hears(r, a, given, host.Speakers.state().waiting, a.later)
 }
 /// The last thing: silence, so that the loudspeaker is not let go of in the middle of a wave. Wait `ENDS` before that.
 pub fn Aloud.ends(mut a: Aloud, mixer: std.sync.Mutex<sound.Mixer>) { if a.on { mixer.with { mut m => a.heard.fade(mut m, true, FADE) } } }

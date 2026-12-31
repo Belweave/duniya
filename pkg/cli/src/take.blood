@@ -37,6 +37,7 @@ impl cmd.Arg for FilmRate {
 @derive(cmd.Arg, Copy, Eq) pub enum TakeFiles { Exr, Prores, Hevc }
 pub type Degrees = u64 where self <= 360
 pub type Looks = u64 where self >= 2 && self <= 64
+pub type DiskSpeed = u64 where self <= 20000
 pub type Settle = u64 where self >= 2 && self <= 64
 
 /// Film a scene of the game, or one shot of it, for a film studio: an EXR in linear light for every picture, what is heard in three stems, the camera's path, and what happened when.
@@ -46,7 +47,7 @@ pub type Settle = u64 where self >= 2 && self <= 64
     when_not: "you want to see how something moves: film is quicker, and is an .mp4",
     next: "cut shots",
     example: "take --rate 24",
-    errors: "no_world: the session holds no world, so load first; no_level: the session's world is not a game's own place; no_shots: the game names no scenes in its door.blood; no_shot: no scene and no shot has that name, or it has not run in this session; no_such_tick: the session has not that many ticks yet, or they are older than the last swap; edit_refused: an edit waits for the next tick, so step first; no_room: the disk has less room than the take may need; folder_kept: the folder holds something that is no take of this scene; no_chip: there is no deferred frame on this machine; look_failed: a picture could not be drawn; outside_project: the folder is not inside the project; file_failed: a file could not be read or written; hash_differs: going over the ticks again came to another world, a fault in the engine; sim_stopped: the ticks could not be made again, a fault in the engine; image_missing: the tape names an image of the game that is not kept here; game_refused: the game could not be started again; no_program: df is not there, or ffmpeg for movies; no_movie: a movie cannot hold what was asked for; no_engine: this process reaches nothing outside its project; daemon_only: the command was run outside the daemon, a fault in the front")
+    errors: "no_world: the session holds no world, so load first; no_level: the session's world is not a game's own place; no_shots: the game names no scenes in its door.blood; no_shot: no scene and no shot has that name, or it has not run in this session; bad_scene: the file of `--scene` is no scene, and the refusal shows one; no_such_tick: the session has not that many ticks yet, or they are older than the last swap; edit_refused: an edit waits for the next tick, so step first; no_room: the disk has less room than the take may need; folder_kept: the folder holds something that is no take of this scene; no_chip: there is no deferred frame on this machine; look_failed: a picture could not be drawn; outside_project: the folder is not inside the project; file_failed: a file could not be read or written; hash_differs: going over the ticks again came to another world, a fault in the engine; sim_stopped: the ticks could not be made again, a fault in the engine; image_missing: the tape names an image of the game that is not kept here; game_refused: the game could not be started again; no_program: df is not there, or ffmpeg for movies; no_movie: a movie cannot hold what was asked for; no_engine: this process reaches nothing outside its project; daemon_only: the command was run outside the daemon, a fault in the front")
 pub struct Take {
     /// A scene or a shot of one, by its name. Left out: the scene that ran last.
     @cmd.Command(positional: true)
@@ -80,6 +81,16 @@ pub struct Take {
     settle: Settle = 16,
     /// Every bit of the half floats is kept. Without this a value is written as the one that packs best within a quarter of a screen's step, or a part in 512 of the light: half the room.
     exact: bool = false,
+    /// A scene of your own from a file, in place of one of the game's: a `kit.Scene` as JSON, with shots alone. It films ticks that were made without it, from tick `from` on: a drive, a fight, a tape. The game knows nothing of it, and the world is the same.
+    scene: str = "",
+    /// The tick before the scene's first.
+    from: u64 = 0,
+    /// How the picture is made, laid over every picture of it, in place of what its shots say of that themselves (`Shot.peels`), written as for a look.
+    xray: Option<daemon.XrayText> = .None,
+    /// Also `counts.json`: for each picture what it drew by its own lists, how fine, what was left out, and milliseconds by pass. Each picture is waited for, so it takes longer.
+    counts: bool = false,
+    /// For a place that is streamed (`kit.Streams`): its pages come as they do while one plays, from a disk that brings so many megabytes a second: 8 is a slow stick, 1500 a laptop's own. Every picture is drawn anew. 0: each picture has at once all it wants.
+    disk: DiskSpeed = 0,
     /// Only say what it would hold and how large it can be.
     plan: bool = false,
 }
@@ -147,12 +158,20 @@ priv fn drawn_with() -> str needs { duniya.Shop } {
     "$me ${system.trim()}"
 }
 
+/// The scene that lies in a file of the project.
+priv fn scene_from(file: str, from: u64) -> Option<daemon.Outside> needs { daemon.Files } fails { cmd.Refusal } {
+    if file.is_empty() { return .None }
+    let text = std.text.from_utf8_slice(daemon.Files.read(file, false)?.bytes.view_of()) ?? ""
+    let scene = try { std.json.decode<kit.Scene>(text)? } catch { bad => fail cannot("bad_scene", "`$file` is no scene: $bad", "a `kit.Scene` as JSON, for instance ${std.json.encode(kit.Scene { name: "from-above", acts: [kit.after(0.0).films(kit.shot("above", .Drone).mark(0.0, kit.at(0.0, 20.0, -20.0), kit.at(0.0, 0.0, 0.0)), 0.0), kit.after(4.0).gives(0.0)] })}") }
+    .Some(daemon.Outside { scene, from })
+}
+
 @derive(cmd.Run, cmd.List)
 pub fn take(a: Take) -> cmd.Did<duniya.TakeMade> needs { duniya.Shop, daemon.Worlds, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
     let shutter: u64 = a.shutter
     let looks: u64 = a.looks
     let settle: u64 = a.settle
-    let ask = daemon.TakeAsk { what: a.name.clone(), rate: a.rate.of, after: a.after, shutter, looks: if shutter == 0 { 1 } else { looks }, size: gfx.Size { width: a.size.width, height: a.size.height } }
+    let ask = daemon.TakeAsk { what: a.name.clone(), rate: a.rate.of, after: a.after, shutter, looks: if shutter == 0 { 1 } else { looks }, size: gfx.Size { width: a.size.width, height: a.size.height }, xray: a.xray, counts: a.counts, outside: scene_from(a.scene, a.from)?, disk: if a.disk == 0 { .None } else { let mb: u64 = a.disk; .Some(mb.to_f32()) } }
     let plan = daemon.Worlds.take_plan(ask)?
     let size = gfx.Size { width: a.size.width, height: a.size.height }
     let light = if a.light is .AsShown { "as-shown" } else { "as-lit" }
@@ -191,7 +210,7 @@ pub fn take(a: Take) -> cmd.Did<duniya.TakeMade> needs { duniya.Shop, daemon.Wor
     let how = daemon.TakeHow { size, light: if a.light is .AsShown { .AsShown } else { .AsLit }, fine: a.fine, words: a.words, settle }
     let drawn_by = "$how ${drawn_with()} ${if a.exact { "exact" } else { "rounded" }}"
     let begun = daemon.Worlds.take_begins(ask, daemon.Eyes.on_chip())?
-    let done = try taken_into(folder, plan, how, a.files, a.exact, light, drawn_by, move begun.1, old)
+    let done = try taken_into(folder, plan, how, a.files, a.exact, light, drawn_by, a.counts, a.disk > 0, move begun.1, old)
     match move done {
         .Err(e) => { daemon.Worlds.take_left(); fail e },
         .Ok(got) => {
@@ -319,7 +338,7 @@ priv fn Desk.takes(mut d: Desk, p: Pending, plan: cut.Plan) needs { duniya.Shop,
     }
 }
 
-priv fn taken_into(folder: str, plan: cut.Plan, how: daemon.TakeHow, files: TakeFiles, exact: bool, light: str, drawn_by: str, move place: daemon.TakePlace, old: Option<cut.Record>) -> Taken needs { duniya.Shop, daemon.Worlds, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
+priv fn taken_into(folder: str, plan: cut.Plan, how: daemon.TakeHow, files: TakeFiles, exact: bool, light: str, drawn_by: str, counts: bool, comes: bool, move place: daemon.TakePlace, old: Option<cut.Record>) -> Taken needs { duniya.Shop, daemon.Worlds, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
     let size = how.size
     let record = cut.Record { plan: plan.clone(), size: [size.width, size.height], light: light.clone(), whole: false }
     let was = Map.new<str, cut.File>()
@@ -327,11 +346,13 @@ priv fn taken_into(folder: str, plan: cut.Plan, how: daemon.TakeHow, files: Take
     // First of all the folder says what it is, so that a take that is broken off can be gone on with.
     let _ = daemon.Files.write("$folder/${cut.RECORD}", as_file(std.json.encode(record)), false)?
     daemon.Files.clear(ROLLS)?
-    let daemon.TakePlace { mark, put, screen, .. } = move place
+    let daemon.TakePlace { mark, put, screen, names, .. } = move place
     daemon.Eyes.film_begins(how, screen, put, mark)?
     let desk = Desk { folder: folder.clone(), size, rate: plan.rate.clone(), files, rounding: if exact || !(files is .Exr) { gfx.Rounding {} } else { gfx.Rounding.new(how.light) }, deep: gfx.Deep.new(), reels: [] }
     if !(files is .Exr) { desk.reels.push(Reel { name: "" }); for x in plan.shots { desk.reels.push(Reel { name: x.id.clone() }) } }
     let camera: Vec<CameraRow> = []
+    // What was counted of pictures that need not be drawn again. One of which nothing was counted has to be.
+    let (counted, counted_before): (Vec<CountRow>, Map<str, CountRow>) = ([], counts_in(folder)?)
     let pending: Vec<Pending> = []
     let sheet_at: u64 = 0
     while true {
@@ -341,21 +362,26 @@ priv fn taken_into(folder: str, plan: cut.Plan, how: daemon.TakeHow, files: Take
             let file = cut.picture_file(plan, t.of)
             let made_from = daemon.hash_text(api.mix_text(t.mark, if how.words { "$drawn_by ${screen.mark} ${t.laid.screen}" } else { drawn_by }))
             let wanted = t.of is .Film { picture } && sheet_at < 12 && picture == sheet_at * (plan.pictures - 1) / 11
-            if wanted { sheet_at += 1 }
+            // A film of fewer than twelve has some places of the sheet on one picture.
+            if wanted { while sheet_at < 12 && t.of is .Film { picture: p } && p == sheet_at * (plan.pictures - 1) / 11 { sheet_at += 1 } }
             if t.of is .Film { picture } { camera.push(CameraRow.of(picture, t, size)) }
             // As it was: made from the same, and the file is still the one that was written.
+            let row = counted_before.lookup(file.clone())
+            // What a page brings goes to the chip with its picture: with a disk none can be left out.
+            let known = !comes && (!counts || row is .Some(c) && c.made_from == made_from)
             let same: Option<(cut.File, Vec<u8>)> = match was.lookup(file.clone()) {
-                .Some(p) if files is .Exr && p.mark == made_from => match try daemon.Files.read("$folder/$file", false) { .Ok(f) => if f.bytes.len() == p.bytes && sha_text(f.bytes.view_of()) == p.sha256 { .Some((p.clone(), f.bytes)) } else { .None }, .Err(_) => .None },
+                .Some(p) if files is .Exr && p.mark == made_from && known => match try daemon.Files.read("$folder/$file", false) { .Ok(f) => if f.bytes.len() == p.bytes && sha_text(f.bytes.view_of()) == p.sha256 { .Some((p.clone(), f.bytes)) } else { .None }, .Err(_) => .None },
                 _ => .None,
             }
             if same is .Some(s) {
                 desk.kept += 1
+                if counts && row is .Some(c) { counted.push(c) }
                 desk.pictures.push(s.0.clone())
                 if wanted && (try gfx.exr_read(s.1.view_of())) is .Ok(e) { desk.shows(e.rgba) }
                 continue
             }
             // While the chip draws this one, the processor packs the one before.
-            daemon.Eyes.film(t, how)?
+            if daemon.Eyes.film(t, how)? is .Some(c) { counted.push(CountRow.of(t, c, file, made_from, names)) }
             pending.push(Pending { of: t.of, file, made_from, wanted, looks: t.looks.len() })
             if pending.len() > 1 { let p = pending.remove(0) catch { _ => continue }; desk.takes(p, plan)? }
         }
@@ -391,6 +417,7 @@ priv fn taken_into(folder: str, plan: cut.Plan, how: daemon.TakeHow, files: Take
         if pictures.is_empty() { daemon.Files.take_away("$folder/${cut.PICTURES}/manifest.json")? }
     }
     write_manifest(folder, record, camera)?
+    if counts { let _ = daemon.Files.write("$folder/$COUNTS", as_file(std.json.encode(CountsFile.of(counted, plan.rate))), false)? }
     let _ = daemon.Files.write("$folder/${cut.RECORD}", as_file(std.json.encode(record)), false)?
     let small = small_of(size)
     let sheet = daemon.Files.write("${daemon.LOOKS_FOLDER}/take-${file_word_of(plan.scene)}-sheet.png", daemon.sheet_of(strip, small), false)?
@@ -398,6 +425,62 @@ priv fn taken_into(folder: str, plan: cut.Plan, how: daemon.TakeHow, files: Take
 }
 priv fn name_silent(h: daemon.TakeHeard, name: str) -> bool { h.silent.contains(name) }
 priv fn small_of(size: gfx.Size) -> gfx.Size { gfx.Size { width: 640, height: std.num.max(640 * size.height / size.width, 1) } }
+
+// ---- what each picture drew ----------------------------------------------------------------------
+
+pub const COUNTS: str = "counts.json"
+@derive(std.Json) pub struct CountOfName { name: str, draws: u32 = 0, copies: u32 = 0, triangles: u64 = 0 }
+priv fn by_name(all: Vec<gfx.MeshCount>, names: Vec<str>) -> Vec<CountOfName> {
+    let (out, at): (Vec<CountOfName>, Map<str, u64>) = ([], Map.new())
+    for m in all {
+        let name = if m.solid.to_u64() < names.len() { names[m.solid.to_u64()].clone() } else { "" }
+        let i = at.lookup(name.clone()) ?? { let _ = at.insert(name.clone(), out.len()); out.push(CountOfName { name: name.clone() }); out.len() - 1 }
+        out[i].draws += m.draws
+        out[i].copies += m.copies
+        out[i].triangles += m.triangles
+    }
+    out.sort_by { a, b => if a.triangles != b.triangles { b.triangles.cmp(a.triangles) } else { a.name.cmp(b.name) } }
+    out
+}
+/// One picture, counted. `frame` is its place in the film, and none for one after its shot's cut.
+@derive(std.Json, Copy) pub struct CountOf { triangles: u64, draws: u32, copies: u32, left_out: u32, groups_in: u32, groups_part: u32, groups_out: u32, shadow_draws: u32, shadow_triangles: u64, motes: u32 = 0, mesh_bytes: u64, picture_bytes: u64, chip_ms: f32 }
+@derive(std.Json) pub struct CountRow { file: str, made_from: str, @std.Json(omit_empty) frame: Option<u64> = .None, count: CountOf, things_by_fineness: Vec<u32>, triangles_by_fineness: Vec<u64>, passes_ms: Vec<f32>
+    /// Where the player's own eye is and which way it looks, when the shot looks on; in the engine's axes, y up.
+    /// What it was that was drawn, by the game's own names, most triangles first: the draws, copies and triangles of each. What has no name is the engine's, and is one.
+    by_name: Vec<CountOfName> = []
+    /// Of a streamed place: how many pages are wanted, on their way to the chip, there, going and away; the bytes of them that are on the chip, and how many may be.
+    @std.Json(omit_empty) pages: Vec<u32> = [], @std.Json(omit_empty) pages_bytes: Vec<u64> = []
+    @std.Json(omit_empty) first_eye: Vec<f32> = [], @std.Json(omit_empty) first_ahead: Vec<f32> = [] }
+/// `finenesses`: the colour that each has in the view `fineness`, 0 to 1, from the finest on. A pass that did not run has -1 milliseconds.
+@derive(std.Json) struct CountsFile { schema: str = "duniya.counts/1", rate: str, passes: Vec<str>, finenesses: Vec<Vec<f32>>, pictures: Vec<CountRow> }
+priv fn CountRow.of(t: daemon.TakeSight, x: daemon.TakeCounts, file: str, made_from: str, names: Vec<str>) -> CountRow {
+    let c = x.counts
+    let row = CountRow {
+        file: file.clone(), made_from: made_from.clone(), frame: match t.of { .Film { picture } => .Some(picture), _ => .None }
+        count: CountOf { triangles: c.triangles, draws: c.draws, copies: c.copies, left_out: c.left_out, groups_in: c.groups_in, groups_part: c.groups_part, groups_out: c.groups_out, shadow_draws: c.shadow_draws, shadow_triangles: c.shadow_triangles, motes: c.motes, mesh_bytes: c.mesh_bytes, picture_bytes: c.picture_bytes, chip_ms: x.times.chip }
+        things_by_fineness: [n for n in c.things_by_fineness], triangles_by_fineness: [n for n in c.triangles_by_fineness], passes_ms: [n for n in x.times.passes]
+    }
+    row.by_name = by_name(x.by, names)
+    if t.pages is .Some(p) { row.pages = [p.wanted, p.coming, p.there, p.going, p.away]; row.pages_bytes = [p.held, p.room] }
+    if t.first is .Some(e) { row.first_eye = [n for n in e[0]]; row.first_ahead = [n for n in e[1]] }
+    row
+}
+priv fn CountsFile.of(all: Vec<CountRow>, rate: str) -> CountsFile {
+    let rows = all.clone()
+    rows.sort_by { a, b => a.file.cmp(b.file) }
+    let colours: Vec<Vec<f32>> = []
+    for i in 0..gfx.FINENESSES { let c = gfx.fineness_colour(i); colours.push([c.r, c.g, c.b]) }
+    CountsFile { rate: rate.clone(), passes: [p.clone() for p in gfx.PASSES], finenesses: colours, pictures: rows }
+}
+/// What an earlier take into the folder has counted, by the picture's file.
+priv fn counts_in(folder: str) -> Map<str, CountRow> needs { daemon.Files } fails { cmd.Refusal } {
+    let out = Map.new<str, CountRow>()
+    if !daemon.Files.names(folder)?.contains(COUNTS) { return out }
+    let text = std.text.from_utf8_slice(daemon.Files.read("$folder/$COUNTS", false)?.bytes.view_of()) ?? ""
+    let got: Option<CountsFile> = try std.json.decode<CountsFile>(text)
+    if got is .Some(f) { for r in f.pictures { let _ = out.insert(r.file.clone(), r.clone()) } }
+    out
+}
 
 // ---- plate.take/1 --------------------------------------------------------------------------------
 

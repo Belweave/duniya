@@ -1,0 +1,102 @@
+/// Tests of settings in the state of a game (settings.blood), and of the tick in which it is put away.
+namespace play
+
+@derive(std.Json, Eq, Show) struct Ways { loud: u32 = 5, tongue: str = "en" }
+/// Somebody who counts: `n` goes back with the state, `mine` does not. `again` is what they saw of `mine` as it began again.
+@derive(std.Json, Eq, Show) struct Counter { n: u64 = 0, mine: Ways = Ways {}, again: u32 = 0, away: u64 = 0 }
+impl api.Half for Counter {
+    fn fresh(_seed: u64) -> Counter { Counter {} }
+    fn hash(g: Counter) -> u64 { api.mix_text(api.HASH_START, std.json.encode(g)) }
+    fn rows(_g: Counter) -> u64 { 0 }
+    fn systems(_g: Counter) -> Vec<str> { ["count"] }
+    fn mend(mut _g: Counter) {}
+}
+priv const LOUDER: u32 = 1
+priv const MARK_IT: u32 = 2
+priv const BACK: u32 = 4
+priv const ANEW: u32 = 8
+fn count(mut g: Counter) needs { api.World } {
+    let b = api.World.controls().buttons
+    g.n += 1
+    if b & LOUDER != 0 { g.mine.loud += 1 }
+    if b & MARK_IT != 0 { let _ = api.World.keep(api.MARK, api.name_of("here")) }
+    if b & BACK != 0 { let _ = api.World.keep(api.AGAIN, api.name_of("here")) }
+    if b & ANEW != 0 { let _ = api.World.keep(api.AGAIN, api.name_of(api.START)) }
+    if api.World.keep(api.IS_PUT_AWAY, api.Name {}) { g.away += 1 }
+}
+@export("play_settings_game")
+pub fn settings_door(what: u32, slot: u32, state: u64, arg: u64, hands: api.Hands) -> u64 {
+    let t = api.Turn.open(what, slot, state, arg, hands)
+    provide { std.Unsafe } { provide { api.Up, api.World.ViaHost(api.World_table(mut t)) } {
+        api.half<Counter>(mut t)
+        api.system<Counter>(mut t, "count") { mut g => count(mut g) }
+        // Louder than 11 there is not, and the game is who says so.
+        api.settings<Counter, Ways>(mut t, { g => g.mine.clone() }, { mut g, m => g.mine = m.clone(); if g.mine.loud > 11 { g.mine.loud = 11 } })
+        api.entry(mut t, api.GAME_AGAIN) { state, _before => let _ = std.hot.try_with_box_mut<Counter, ()>(state) { mut g => g.again = g.mine.loud }; 0 }
+    } }
+    t.close()
+}
+extern service SettingsDoors { @c_symbol("play_settings_game") fn game() -> std.ffi.CFn<fn(u32, u32, u64, u64, api.Hands) -> u64> }
+
+priv struct Desk { w: sim.World, s: Session, tape: sim.Tape }
+priv fn desk() -> Desk needs { SettingsDoors, api.Ask, Line } fails { live.Failed, api.Refused, phys.Refusal, core.PoolFull, core.Stale, sim.BadTape, sim.Nan } {
+    let Room { w, bodies, .. } = room(1)?
+    let image = live.Image.at(SettingsDoors.game().raw(), "settings")?
+    let s = start_on(Setup { sources: live.Sources { api: "", game: "", scratch: "", toolchain: "", kept: "nowhere" }, rehearser: [], seed: 7, bodies: bodies.clone() }, move image)?
+    let d = Desk { w: move w, s, tape: sim.Tape.new() }
+    d.w.begins_here()?
+    d
+}
+priv fn Desk.goes(mut d: Desk, buttons: u32, edits: [sim.Edit]) needs { api.Ask } fails { phys.Refusal, core.Stale, sim.GameStopped, sim.BadTape } {
+    d.tape.push(pressed(buttons), edits)?
+    d.s.step(mut d.w, d.tape.at(d.w.tick))?
+}
+priv fn Desk.game(d: Desk) -> Counter needs { api.Ask } fails { api.Refused } { try { std.json.decode<Counter>(d.s.live.text()?)? } catch { _ => fail api.Refused { why: "no counter" } } }
+
+test "settings: they come with the tape's first tick before the game's own, stay over a point and over the level's start, and the same tape makes the same world" {
+    provide { std.Unsafe } { provide { SettingsDoors, api.Ask, Line } {
+        let d = desk()?
+        assert d.s.has_settings() && d.s.settings(mut d.w) == .Some("{\"loud\":5,\"tongue\":\"en\"}")
+        d.goes(LOUDER, brings_settings("{\"tongue\":\"fr\",\"loud\":8}"))?
+        assert d.game()? == Counter { n: 1, mine: Ways { loud: 9, tongue: "fr" } }
+        d.goes(MARK_IT, [])?
+        d.goes(LOUDER, [])?
+        d.goes(BACK, [])?
+        // The count is what it was at the point; how loud it is, what it was a moment ago, and the game knew it when it was asked what it brings along.
+        assert d.game()? == Counter { n: 2, mine: Ways { loud: 10, tongue: "fr" }, again: 10 }
+        d.goes(ANEW, [])?
+        assert d.game()? == Counter { n: 0, mine: Ways { loud: 10, tongue: "fr" }, again: 10 }
+        d.goes(0, brings_settings("{\"loud\":99}"))?
+        assert d.game()?.mine == Ways { loud: 11, tongue: "fr" }
+        let e = desk()?
+        for i in 0..d.tape.len() { e.s.step(mut e.w, d.tape.at(i))? }
+        let (a, b) = (sim.Snapshot.new(), sim.Snapshot.new())
+        d.s.snapshot(mut d.w, mut a)?
+        e.s.snapshot(mut e.w, mut b)?
+        assert a.hash() == b.hash()
+        d.s.close(); e.s.close()
+    } }
+}
+
+test "settings: what is no text of any changes nothing, and nor does what the game does not know" {
+    provide { std.Unsafe } { provide { SettingsDoors, api.Ask, Line } {
+        let d = desk()?
+        for bytes in [[255u8, 254, 0].to_vec(), std.bytes.of_str("{\"loud\":"), std.bytes.of_str("[]"), Vec.filled(api.SETTINGS_MOST + 9, '9')] { d.goes(0, sim.brings(api.BRINGS_SETTINGS, bytes))? }
+        d.goes(0, sim.brings(77, std.bytes.of_str("{\"loud\":1}")))?
+        assert d.game()? == Counter { n: 5 }
+        assert d.s.sets(mut d.w, "{\"loud\":\"much\",\"tongue\":\"fr\"}") == .Some(1) && d.s.sets(mut d.w, "loud") is .None
+        assert d.game()? == Counter { n: 5, mine: Ways { tongue: "fr" } }
+        d.s.close()
+    } }
+}
+
+test "settings: a game is told in one tick that it is put away" {
+    provide { std.Unsafe } { provide { SettingsDoors, api.Ask, Line } {
+        let d = desk()?
+        d.goes(0, [])?
+        d.goes(0, [sim.Edit.PutsAway])?
+        d.goes(0, [])?
+        assert d.game()? == Counter { n: 3, away: 1 }
+        d.s.close()
+    } }
+}

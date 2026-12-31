@@ -1,6 +1,6 @@
 # Working on Duniya
 
-You need a Mac with Apple silicon and the Xcode Command Line Tools, or x86-64 Linux with `clang` and a Vulkan driver (Mesa's software one will do). Both need `git`, `curl` and Python 3. On Linux there is no window, and no app can be made.
+You need a Mac with Apple silicon and the Xcode Command Line Tools, or x86-64 Linux with `clang` and a Vulkan driver (Mesa's software one will do). Both need `git`, `curl` and Python 3. On Linux the Bare starter runs in an X11 window with Mesa llvmpipe. Building an app requires macOS.
 
 ## Build
 

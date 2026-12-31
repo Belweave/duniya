@@ -91,7 +91,7 @@ fn short_made(in: Seen, front: bool) -> Made {
     let s = SURFACE(in);
     var m: Made;
     m.base = s.base;
-    m.normal = select(-s.normal, s.normal, front);
+    m.normal = select(-s.normal, s.normal, front || (materials[in.material & 0xffffu].brought.y & 16u) != 0u);
     m.rough = s.rough;
     m.metal = s.metal;
     m.glow = materials[in.material & 0xffffu].glow.rgb * s.shine;
@@ -133,7 +133,9 @@ fn no_last_look(at: ShownAt, colour: vec3<f32>) -> vec3<f32> { return colour; }
 "
 
 /// What tells one short frame's pipelines from another's: which of the game's shaders draw it (`NONE` for none), and where to.
-@derive(Copy, Eq) struct ShortKey { light: u32, last: u32, film: bool, steps: bool, normal: bool, window: bool, samples: u32 }
+@derive(Copy, Eq) struct ShortKey { light: u32, last: u32, film: bool, steps: bool, normal: bool, window: bool, samples: u32
+    /// For the runs of a bunch (bunch.blood).
+    together: bool = false }
 const NONE: u32 = 99
 /// By the engine's surface, and by each of the game's own; what is drawn where nothing is; and what is wrong with a text that its shaders do not agree in.
 struct ShortKit { key: ShortKey, things: Option<bgpu.RenderPipeline> = .None, cut: Option<bgpu.RenderPipeline> = .None, own: [Option<bgpu.RenderPipeline>; 8] = [.None; 8], beyond: Option<bgpu.RenderPipeline> = .None, words: Option<bgpu.RenderPipeline> = .None, wrong: str = "" }
@@ -144,8 +146,8 @@ fn Studio.short_key(s: Studio, n: Needs, f: Frame) -> ShortKey {
 
 /// The text of a short frame, by the game's own surface if there is one.
 fn short_text(surface_: Option<Shader>, light: Option<Shader>, last: Option<Shader>, film: bool) -> Vec<str> {
-    let all: Vec<str> = [WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, GRADE_WGSL, OWN_NOISE_WGSL, OWN_SURFACE_WGSL, SHOWN_AT_WGSL]
-    if surface_ is .Some(x) { all.push("${x.code}\n"); all.push(OWN_ASKED_WGSL.clone()) }
+    let all: Vec<str> = [WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, MESH_WGSL, PICTURES_WGSL, SURFACE_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NO_NEAR_WGSL, GRADE_WGSL, OWN_NOISE_WGSL, SOFT_NOISE_WGSL, OWN_SURFACE_WGSL, SHOWN_AT_WGSL]
+    if surface_ is .Some(x) { all = before_own(all, x.code); all.push("${x.code}\n"); all.push(OWN_ASKED_WGSL.clone()) }
     if light is .Some(x) { all.push("${x.code}\n"); all.push(OWN_LIT_WGSL.clone()) } else { all.push(NO_LIT_WGSL.clone()) }
     if last is .Some(x) { all.push("${x.code}\n") }
     let word = match last { .Some(x) => if x.kind is .Curve { "curve_of" } else { "last_look" }, .None => "no_last_look" }
@@ -157,6 +159,8 @@ fn short_text(surface_: Option<Shader>, light: Option<Shader>, last: Option<Shad
 /// The text of a shader that has no fault.
 fn Going.sound_shader(g: Going, i: u32) -> Option<Shader> { if i.to_u64() < g.shaders.len() && g.shaders[i.to_u64()].module is .Some(_) { .Some(g.shaders[i.to_u64()].of.clone()) } else { .None } }
 
+fn ShortKey.text(k: ShortKey, t: Vec<str>) -> Vec<str> { if k.together { all_together(t) } else { t.clone() } }
+
 fn Studio.short_kit(s: Studio, g: Going, key: ShortKey, cut: bool) -> ShortKit needs { bgpu.Gpu, std.Log } {
     let w = s.works
     let d: view bgpu.Device = s.device
@@ -167,7 +171,7 @@ fn Studio.short_kit(s: Studio, g: Going, key: ShortKey, cut: bool) -> ShortKit n
     if key.normal { to.push(.Some(.{ format: NORMAL })) }
     let (seen, nothing) = if key.steps { ("fs_short", "fs_short_beyond") } else { ("fs_short_shown", "fs_short_beyond_shown") }
     let many = bgpu_types.MultisampleState { count: key.samples }
-    let m = module_of(d, "short", short_text(.None, light.clone(), last.clone(), key.film), mut faults)
+    let m = module_of(d, "short", key.text(short_text(.None, light.clone(), last.clone(), key.film)), mut faults)
     if faults.is_empty() {
         out.things = .Some(d.create_render_pipeline(label: "short", layout: .Some(layout), vertex: .{ module: m, entry_point: "vs_mesh" }, fragment: .Some(.{ module: m, entry_point: seen.clone(), targets: to.clone() }), primitive: solid_faces(), depth_stencil: .Some(nearer_wins()), multisample: many))
         out.beyond = .Some(d.create_render_pipeline(label: "short, beyond", layout: .Some(layout), vertex: .{ module: m, entry_point: "vs_full" }, fragment: .Some(.{ module: m, entry_point: nothing.clone(), targets: to.clone() }), depth_stencil: .Some(where_nothing_is()), multisample: many))
@@ -175,13 +179,13 @@ fn Studio.short_kit(s: Studio, g: Going, key: ShortKey, cut: bool) -> ShortKit n
     // Words go into the same pass: another would have a chip that draws in tiles write all out and take it in again.
     if !key.steps { out.words = .Some(w.brush.for_pass(d, if key.window { w.window_format ?? SHOWN } else { SHOWN }, nobody_nearer(), key.samples)) }
     if cut && faults.is_empty() {
-        let c = module_of(d, "short, cut", [t.replace("    let m = short_made(in, front);\n", "    if (holes(in)) { discard; }\n    let m = short_made(in, front);\n").replace("-> @location(0) vec4<f32> { return short_shown(own_lit(in.world, short_made(in, front)", "-> @location(0) vec4<f32> { if (holes(in)) { discard; } return short_shown(own_lit(in.world, short_made(in, front)") for t in short_text(.None, light.clone(), last.clone(), key.film)], mut faults)
+        let c = module_of(d, "short, cut", [t.replace("    let m = short_made(in, front);\n", "    if (holes(in)) { discard; }\n    let m = short_made(in, front);\n").replace("-> @location(0) vec4<f32> { return short_shown(own_lit(in.world, short_made(in, front)", "-> @location(0) vec4<f32> { if (holes(in)) { discard; } return short_shown(own_lit(in.world, short_made(in, front)") for t in key.text(short_text(.None, light.clone(), last.clone(), key.film))], mut faults)
         if faults.is_empty() { out.cut = .Some(d.create_render_pipeline(label: "short, cut", layout: .Some(layout), vertex: .{ module: c, entry_point: "vs_mesh" }, fragment: .Some(.{ module: c, entry_point: seen.clone(), targets: to.clone() }), depth_stencil: .Some(nearer_wins()), multisample: many)) }
     }
     for i in 0..std.num.min(g.shaders.len(), 8) {
         if !(g.shaders[i].of.kind is .Surface) || g.shaders[i].module is .None { continue }
         let its: Vec<str> = []
-        let o = module_of(d, "short, own", short_text(.Some(g.shaders[i].of.clone()), light.clone(), last.clone(), key.film), mut its)
+        let o = module_of(d, "short, own", key.text(short_text(.Some(g.shaders[i].of.clone()), light.clone(), last.clone(), key.film)), mut its)
         // Two of a game's own texts may name the same thing: each is right by itself, and they do not go together.
         if !its.is_empty() { faults.push("the shader `${g.shaders[i].of.name}` and the light or the last look beside it do not go into one text; give their functions other names. ${its[0]}"); continue }
         out.own[i] = .Some(d.create_render_pipeline(label: "short, own", layout: .Some(layout), vertex: .{ module: o, entry_point: "vs_mesh" }, fragment: .Some(.{ module: o, entry_point: seen.clone(), targets: to.clone() }), primitive: solid_faces(), depth_stencil: .Some(nearer_wins()), multisample: many))
@@ -192,6 +196,7 @@ fn Studio.short_kit(s: Studio, g: Going, key: ShortKey, cut: bool) -> ShortKit n
 
 /// The pipelines of a short frame, made when it is first drawn.
 fn Studio.want_short(s: Studio, mut g: Going, n: Needs, key: ShortKey) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if n.together && !key.together { s.want_short(mut g, n, ShortKey { together: true, ..key })? }
     for k in g.shorts { if k.key == key && (!n.cut || k.cut is .Some(_)) { return } }
     let k = s.short_kit(g, key, n.cut)
     if !k.wrong.is_empty() { fail GpuError { why: k.wrong.clone() } }
@@ -201,16 +206,19 @@ fn Studio.want_short(s: Studio, mut g: Going, n: Needs, key: ShortKey) needs { b
 /// Finer dots, and somebody who will ask how far off things are: that is found in a pass of its own.
 fn Needs.reads_beside(n: Needs) -> bool { n.samples > 1 && n.read }
 
+/// Those of a key for the runs of a bunch: with no pipeline where no frame had one.
+fn Going.short_together(g: Going, key: ShortKey) -> ShortKit { let want = ShortKey { together: true, ..key }; for x in g.shorts { if x.key == want { return x.clone() } }; ShortKit { key: want } }
+
 /// The passes of a short frame up to the last one, if that is one of its own.
 fn Studio.record_shorts(s: Studio, mut e: bgpu.CommandEncoder, g: Going, k: FramePack, o: Goods, t: Sheets, f: Frame, to: Glass, words: Inked) needs { bgpu.Gpu, std.Log } {
     let key = s.short_key(k.needs, f)
     // For whoever will ask how far off things are, which finer dots cannot say: the same once more, before it.
-    if k.needs.reads_beside() { let first = ShortKey { samples: 1, ..key }; for x in g.shorts { if x.key == first { s.record_short(mut e, k, o, t, x, k.spans, to, Inked {}) } } }
-    for x in g.shorts { if x.key == key { s.record_short(mut e, k, o, t, x, k.spans, to, words) } }
+    if k.needs.reads_beside() { let first = ShortKey { samples: 1, ..key }; for x in g.shorts { if x.key == first { s.record_short(mut e, k, o, t, x, g.short_together(first), k.spans, to, Inked {}) } } }
+    for x in g.shorts { if x.key == key { s.record_short(mut e, k, o, t, x, g.short_together(key), k.spans, to, words) } }
 }
 
 /// The one pass of a short frame. One in two steps is shown by the last pass of every other frame.
-fn Studio.record_short(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: ShortKit, spans: [SolidSpan], to: Glass, words: Inked) needs { bgpu.Gpu, std.Log } {
+fn Studio.record_short(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: ShortKit, together: ShortKit, spans: [SolidSpan], to: Glass, words: Inked) needs { bgpu.Gpu, std.Log } {
     let (n, b, v) = (k.needs, t.works.blanks, t.groups)
     let shown = if n.two_steps { t.view_of(.Light, 0, b) } else { to.view }
     // With finer dots all is drawn on those and laid together at the pass's end.
@@ -223,9 +231,9 @@ fn Studio.record_short(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: G
     pass.set_bind_group(0, v.lit)
     pass.set_bind_group(1, o.mesh_group)
     pass.set_index_buffer(o.corners, .Uint32)
-    if by.things is .Some(p) && k.opaque.to > k.opaque.from { pass.set_pipeline(p); draw_runs(mut pass, k, spans, k.opaque) }
-    for i in 0..8u64 { if by.own[i] is .Some(p) && k.shaded[i].to > k.shaded[i].from { pass.set_pipeline(p); draw_runs(mut pass, k, spans, k.shaded[i]) } }
-    if by.cut is .Some(p) && k.cut.to > k.cut.from { pass.set_pipeline(p); draw_runs(mut pass, k, spans, k.cut) }
+    if by.things is .Some(_) { draw_runs(mut pass, k, spans, o, k.opaque, by.things, together.things) }
+    for i in 0..8u64 { if by.own[i] is .Some(_) { draw_runs(mut pass, k, spans, o, k.shaded[i], by.own[i], together.own[i]) } }
+    if by.cut is .Some(_) { draw_runs(mut pass, k, spans, o, k.cut, by.cut, together.cut) }
     if by.beyond is .Some(p) { pass.set_pipeline(p); pass.draw(0..3) }
     if by.words is .Some(p) { t.works.brush.draw(mut pass, p, words) }
     pass.end(mut e)

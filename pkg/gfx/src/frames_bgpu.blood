@@ -6,11 +6,19 @@ namespace gfx
 
 /// What the real layer needs below it. A program's `main` provides it together with the layer:
 /// `provide { std.Unsafe } { provide { gfx.FramesBelow, gfx.Frames.Bgpu(gfx.Sizes {}, gfx.How {}) } { .. } }`.
-pub bundle FramesBelow = { bgpu.Gpu, std.Log.Null, Fx }
+pub bundle FrameDevice = { bgpu.Gpu, Fx }
+pub bundle FramesBelow = { FrameDevice, std.Log.Null }
 
 /// How a `Frames.Bgpu` is to work.
-@derive(Copy)
 pub struct How {
+    /// Path of a trusted Metal binary archive supplied by the application. Empty for ordinary rendering.
+    pub archive: str = ""
+    /// Trusted, compiled Metal libraries, keyed by the exact source bgpu generated.
+    pub libraries: Vec<u8> = []
+    /// Optional bundled archive to start from when collecting for a different GPU.
+    pub seed: str = ""
+    /// Collect the pipelines used and write them to archive at shutdown.
+    pub collect: bool = false
     /// Every frame is waited for and each part of it is timed.
     pub timed: bool = false
     /// The picture is enlarged by a plain filter and nothing is kept from the frame before: no MetalFX, no upscale of our own, no jitter.
@@ -29,13 +37,14 @@ const BASE: bgpu_types.TextureFormat = .Rgba8UnormSrgb
 const NORMAL: bgpu_types.TextureFormat = .Rgb10a2Unorm
 const KIND: bgpu_types.TextureFormat = .Rgba8Unorm
 const MOVED: bgpu_types.TextureFormat = .Rg16Float
+const WHOSE: bgpu_types.TextureFormat = .R32Uint
 const LOOSE: bgpu_types.TextureFormat = .R8Unorm
 /// How open a dot is to the light from all around, and the metres ahead of it.
 const OPEN: bgpu_types.TextureFormat = .Rg16Float
 
 const DARK: bgpu_types.Color = bgpu_types.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
 /// The places of a frame's marks in the buffer they are read from lie this far apart; bgpu wants a multiple of 256.
-const MARK_BYTES: u64 = 256
+const MARK_BYTES: u64 = 512
 /// Frames that may be on their way to the chip at once, when none is waited for.
 const AHEAD_BY: u64 = 2
 
@@ -53,9 +62,13 @@ struct Works {
     skin_layout: bgpu.BindGroupLayout
     globals_layout: bgpu.BindGroupLayout
     last_layout: bgpu.BindGroupLayout
+    paint_layout: bgpu.BindGroupLayout
+    card_layout: bgpu.BindGroupLayout
     pools_layout: bgpu.BindGroupLayout
     wrap: bgpu.Sampler
     water_view: bgpu.TextureView
+    /// A box of chance, for the noise of a game's own surfaces (own_shaders.blood).
+    noise_view: bgpu.TextureView
 
     /// Of the window's frames or of a film's, if there is either.
     window_format: Option<bgpu_types.TextureFormat>
@@ -67,6 +80,7 @@ struct Works {
 
     clusters_layout: bgpu.BindGroupLayout
     lit_layout: bgpu.BindGroupLayout
+    heaven: HeavenLayouts
     kept_layout: bgpu.BindGroupLayout
     mirror_layout: bgpu.BindGroupLayout
     settle_layout: bgpu.BindGroupLayout
@@ -95,7 +109,11 @@ struct Works {
 struct Going {
     pack: FramePack
     spans: Vec<SolidSpan> = []
+    /// The yard for meshes that come and go, and the number of its fence (loose.blood).
+    yard: Option<(YardAt, u32)> = .None
     images: Images = Images {}
+    /// The places for pictures that come and go: the first small one and how many, and the first large one and how many.
+    places: Option<(ImageId, u32, ImageId, u32)> = .None
     /// The last few submissions, oldest first.
     sent: [Option<u64>; 2] = [.None; 2]
     times: Times = Times {}
@@ -117,9 +135,13 @@ struct Going {
     anew: bool = false
     /// Whether the window's frames were made so that they can be read back.
     readable: bool = false
+    showing: Showing = Showing {}
     words: Written = Written {}
     goods: Option<Goods> = .None
     shaders: Vec<OwnShader> = []
+    /// What they have worked out for themselves (cards.blood), and how often that was made anew.
+    cards: Dealt = Dealt {}
+    dealt: u64 = 0
     /// Pictures of a film that are on their way (film.blood).
     films: Vec<bgpu.Buffer> = []
     /// What each view beside the first has of its own (views.blood), which this frame draws and which screens are dark in it, how many frames there have been, and whether the last had what
@@ -129,6 +151,8 @@ struct Going {
     lists_anew: bool = false
     turns: Vec<Called> = []
     dark: Vec<(u32, u64)> = []
+    /// Those in the world that this frame does not draw, for others had their turn (`Frame.screens`).
+    resting: Vec<u64> = []
     frames: u64 = 0
     kept_whole: bool = true
     /// How often the maps of lamps were made, for the views that look at them (`Studio.lend`).
@@ -164,6 +188,11 @@ fn depths() -> bgpu_types.BindingType { .Texture { sample_type: .Depth, view_dim
 /// A shader handed to the chip. If its text does not parse, what the compiler said is kept with its line.
 fn module_of(d: bgpu.Device, label: str, parts: [str], mut faults: Vec<str>) -> bgpu.ShaderModule needs { bgpu.Gpu, std.Log } {
     let text = frame_text(parts)
+    // Match the sampler used when the full picture arrives. The tent fits llvmpipe's filter
+    // across a wrap, but on Metal it blurs an edge which the full picture keeps sharp.
+    if d.adapter_info().name.contains("llvmpipe") {
+        text = text.replace("const LITTLE_TENT: bool = false;", "const LITTLE_TENT: bool = true;")
+    }
     let m = d.create_shader_module(label: label.clone(), source: .Wgsl(text.clone()))
     for said in d.get_compilation_info(m).messages {
         if said.message_type != .Error { continue }
@@ -212,7 +241,9 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
         .{ binding: 0, visibility: vertex, ty: list }, .{ binding: 1, visibility: vertex, ty: list }, .{ binding: 2, visibility: vertex, ty: list },
         .{ binding: 3, visibility: fragment, ty: list }, .{ binding: 4, visibility: fragment, ty: layers() }, .{ binding: 5, visibility: fragment, ty: layers() },
         .{ binding: 6, visibility: fragment, ty: .Sampler(.Filtering) }, .{ binding: 7, visibility: fragment, ty: layers() },
-        .{ binding: 8, visibility: fragment, ty: layers() }, .{ binding: 9, visibility: fragment, ty: layers() },
+        .{ binding: 8, visibility: fragment, ty: layers() }, .{ binding: 9, visibility: fragment, ty: layers() }, .{ binding: 10, visibility: vertex, ty: list }, .{ binding: 11, visibility: vertex, ty: list },
+        .{ binding: 12, visibility: fragment, ty: deep() },
+        .{ binding: 13, visibility: vertex | fragment, ty: .Texture { sample_type: .Float { filterable: false }, view_dimension: .D2, multisampled: false } },
     ])
     let lit_layout = d.create_bind_group_layout(label: "light", entries: [
         .{ binding: 0, visibility: all, ty: buffer_of(.Uniform) }, .{ binding: 1, visibility: all, ty: list }, .{ binding: 2, visibility: all, ty: list },
@@ -220,6 +251,8 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
         .{ binding: 5, visibility: all, ty: deep() }, .{ binding: 6, visibility: all, ty: .Sampler(.Filtering) }, .{ binding: 7, visibility: all, ty: list }, .{ binding: 8, visibility: all, ty: flat() },
         .{ binding: 9, visibility: all, ty: layers() }, .{ binding: 10, visibility: all, ty: .Sampler(.Filtering) }, .{ binding: 11, visibility: all, ty: layers() },
         .{ binding: 12, visibility: all, ty: .Texture { sample_type: .Depth, view_dimension: .D2Array, multisampled: false } },
+        // The clouds of a sky that lives. No buffer: the clusters stay the last. And no more than this one: what paints has the most pictures to look at, and sixteen is all that a chip promises.
+        .{ binding: 13, visibility: all, ty: layers() },
     ])
     let kept_layout = d.create_bind_group_layout(label: "gbuffer", entries: [
         .{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: flat() }, .{ binding: 2, visibility: fragment, ty: flat() }, .{ binding: 3, visibility: fragment, ty: depths() },
@@ -250,14 +283,16 @@ fn Works.new(d: bgpu.Device, s: Sizes, window_format: Option<bgpu_types.TextureF
 
     let last_layout = d.create_bind_group_layout(label: "last look", entries: [.{ binding: 0, visibility: fragment, ty: depths() }, .{ binding: 1, visibility: fragment, ty: flat() }])
 
-    let groups: Vec<bgpu.BindGroup> = [d.create_bind_group(label: "cast", layout: globals_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: casts, offset: i.to_u64() * CAST_BYTES, size: .Some(64) }) }]) for i in 0..MAPS_AT_MOST]
+    let (paint_layout, card_layout) = (paint_layout_of(d), card_layout_of(d))
+
+    let groups: Vec<bgpu.BindGroup> = [d.create_bind_group(label: "cast", layout: globals_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: casts, offset: i.to_u64() * CAST_BYTES, size: .Some(CAST_BYTES) }) }]) for i in 0..MAPS_AT_MOST]
     let cast_groups = [groups[0]; 32]
     for i in 1..groups.len() { cast_groups[i] = groups[i] }
     let globals_group = d.create_bind_group(label: "globals", layout: globals_layout, entries: [.{ binding: 0, resource: globals.as_entire_binding() }])
     Works {
-        globals, casts, lamps, boxes, pools, roofs, mesh_layout, skin_layout, pools_layout, globals_layout, last_layout, wrap, water_view: d.create_view(water, dimension: .Some(.D2Array))
+        globals, casts, lamps, boxes, pools, roofs, mesh_layout, skin_layout, pools_layout, globals_layout, last_layout, paint_layout, card_layout, wrap, water_view: d.create_view(water, dimension: .Some(.D2Array)), noise_view: d.create_view(noise_box(d))
         window_format, film, blanks: Blanks.new(d, globals_group), fill_layout, sum_layout, brush: Brush.new(d, window_format)
-        clusters_layout, lit_layout, kept_layout, mirror_layout, settle_layout, over_layout, occlude_layout, soften_layout, upscale_layout, bloom_layout, shown_layout, smooth, blocky, round, nearer_or_same
+        heaven: HeavenLayouts.new(d), clusters_layout, lit_layout, kept_layout, mirror_layout, settle_layout, over_layout, occlude_layout, soften_layout, upscale_layout, bloom_layout, shown_layout, smooth, blocky, round, nearer_or_same
         globals_group, cast_groups
         marks: if timed { .Some(d.create_query_set(label: "marks", ty: .Timestamp, count: (PASSES.len() * 2).to_u32())) } else { .None }
         numbers: d.create_buffer(label: "marks", size: MARK_BYTES, usage: bgpu_types.BufferUsages.QUERY_RESOLVE | bgpu_types.BufferUsages.COPY_SRC)
@@ -303,6 +338,7 @@ fn lit_from(d: bgpu.Device, w: Works, o: Goods, globals: bgpu.Buffer, clusters: 
         .{ binding: 3, resource: .TextureView(maps) }, .{ binding: 4, resource: .Sampler(w.nearer_or_same) },
         .{ binding: 5, resource: .TextureView(air) }, .{ binding: 6, resource: .Sampler(w.smooth) }, .{ binding: 7, resource: clusters.as_entire_binding() }, .{ binding: 8, resource: .TextureView(mirror) },
         .{ binding: 9, resource: .TextureView(o.skies_view) }, .{ binding: 10, resource: .Sampler(w.round) }, .{ binding: 11, resource: .TextureView(planar) }, .{ binding: 12, resource: .TextureView(star) },
+        .{ binding: 13, resource: .TextureView(o.heaven.slow_view) },
     ])
 }
 
@@ -329,6 +365,7 @@ fn Studio.ready(s: Studio, mut g: Going, like: Vec<Frame>) needs { bgpu.Gpu, std
 fn Studio.tools(s: Studio, mut g: Going, f: Frame, n: Needs) needs { bgpu.Gpu, std.Log } fails { GpuError } {
     let kits = g.kits
     kits.want(s.device, s.works, n, f.curve)?
+    if n.live { s.want_live(mut g, n, f)? }
     g.kits = kits
     s.want_own(mut g, n, f.curve)
     if n.short {
@@ -340,7 +377,7 @@ fn Studio.tools(s: Studio, mut g: Going, f: Frame, n: Needs) needs { bgpu.Gpu, s
 /// How a frame's surfaces are lit over the kept pictures. A light of the game's own that has a fault lights nothing: what is wrong with it was said when it was handed over.
 fn Studio.lit_by(s: Studio, k: FramePack, by: Kits, own: Vec<OwnShader>) -> Option<bgpu.RenderPipeline> {
     match k.lit {
-        .Lamps => by.lighters[if k.needs.wide { 1u64 } else { 0 }].lighting,
+        .Lamps => lights_of(by, own, k).lighting,
         .Nothing => by.unlit,
         .Own(id) => match own[id.index.to_u64()].light { .Some(p) => .Some(p), .None => by.unlit },
     }
@@ -355,15 +392,29 @@ fn Studio.enlarged_by(s: Studio, g: Going) -> str {
 }
 
 /// Writes one layer of a square picture with all its smaller copies.
-fn write_picture(d: bgpu.Device, t: bgpu.Texture, dots: u32, layer: u32, rgba: [u8], how: Copies = Copies.Plain) needs { bgpu.Gpu, std.Log } {
-    let all = copies_of(rgba, dots, how)
+fn write_picture(d: bgpu.Device, t: bgpu.Texture, dots: u32, layer: u32, rgba: [u8], how: Copies = Copies.Plain, smaller: [Vec<u8>] = []) needs { bgpu.Gpu, std.Log } {
+    let all: Vec<Vec<u8>> = if smaller.len() == 0 { copies_of(rgba, dots, how) } else { [] }
     for level in 0..levels_of(dots) {
         let n = dots >> level
-        d.write_texture(.{ texture: t, mip_level: level, origin: .{ z: layer } }, all[level.to_u64()], .{ bytes_per_row: .Some(n * 4), rows_per_image: .Some(n) }, .{ width: n, height: n, depth_or_array_layers: 1 })
+        let bytes = if level == 0 { rgba } else if smaller.len() > 0 { smaller[level.to_u64() - 1].view_of() } else { all[level.to_u64()].view_of() }
+        d.write_texture(.{ texture: t, mip_level: level, origin: .{ z: layer } }, bytes, .{ bytes_per_row: .Some(n * 4), rows_per_image: .Some(n) }, .{ width: n, height: n, depth_or_array_layers: 1 })
     }
 }
 
-fn Studio.open(sizes: Sizes, how: How) -> Studio needs { bgpu.Gpu, std.Log } fails { GpuError } {
+fn libraries(bytes: [u8]) -> Vec<bgpu_hal.MetalLibrary> {
+    let out: Vec<bgpu_hal.MetalLibrary> = []
+    let read = std.bytes.Reader.new(bytes)
+    while read.remaining() > 0 {
+        let hash = read.u64_le() ?? return []
+        let n = read.u64_le() ?? return []
+        if n > read.remaining() { return [] }
+        let at = bytes.len() - read.remaining()
+        out.push(bgpu_hal.MetalLibrary { hash, data: bytes[at..at + n] })
+        let _ = read.take(n)
+    }
+    out
+}
+fn Studio.open(sizes: Sizes, how: How) -> Studio needs { bgpu.Gpu, std.Log, std.Unsafe } fails { GpuError } {
     if sizes.fault() is .Some(why) { fail GpuError { why } }
     let door = Door.open(how.to)?
     let api = "${door.adapter.get_info().backend}".replace("Backend.", "")
@@ -371,7 +422,14 @@ fn Studio.open(sizes: Sizes, how: How) -> Studio needs { bgpu.Gpu, std.Log } fai
     let marks = bgpu_types.Features.TIMESTAMP_QUERY
     let timed = how.timed && door.adapter.features().contains(marks)
     let clock = how.to is .Window(_) && door.adapter.features().contains(marks)
-    let device = match try { if timed || clock { door.adapter.request_device(required_features: marks, required_limits: door.asks())? } else { door.adapter.request_device(required_limits: door.asks())? } } {
+    let cache = bgpu_types.Features.PIPELINE_CACHE
+    let archive: view str = how.archive
+    let collect = how.collect
+    let use_cache = !archive.is_empty() && api == "Metal" && door.adapter.features().contains(cache)
+    let ask = bgpu_types.Features.empty()
+    ask.set(marks, timed || clock)
+    ask.set(cache, use_cache)
+    let device = match try { door.adapter.request_device(required_features: ask, required_limits: door.asks())? } {
         .Ok(d) => move d,
         .Err(e) => {
             door.close()
@@ -379,13 +437,22 @@ fn Studio.open(sizes: Sizes, how: How) -> Studio needs { bgpu.Gpu, std.Log } fai
         }
     }
     device.keep_errors()
+    if api == "Metal" && !how.libraries.is_empty() {
+        // An older driver may not accept a newer metallib. bgpu still has every source.
+        let _ = try device.set_metal_libraries(libraries(how.libraries))
+    }
+    if use_cache {
+        let from: view str = if collect { how.seed } else { archive }
+        let saved = if from.is_empty() { device.create_pipeline_cache() } else { device.create_pipeline_cache(path: .Some(from), fallback: true) }
+        device.use_archive(saved, collect)
+    }
     let window_format = if how.film && door.surface is .None { Option<bgpu_types.TextureFormat>.Some(LIGHT) } else { door.window_format() }
     let faults: Vec<str> = []
     if how.to is .Window(_) && window_format is .None { faults.push("the adapter $name cannot show anything in the window") }
     let works = Works.new(device, sizes, window_format, timed, how.film && door.surface is .None, mut faults)
     let period = device.get_timestamp_period()
     let Door { instance, adapter, surface } = move door
-    let studio = Studio { instance: move instance, adapter: move adapter, device: move device, surface: move surface, works, how: How { timed, ..how }, name, metal: api == "Metal", clock, period }
+    let studio = Studio { instance: move instance, adapter: move adapter, device: move device, surface: move surface, works, how: How { timed, ..how.clone() }, name, metal: api == "Metal", clock, period }
     let wrongs: Option<str> = if !faults.is_empty() { .Some(faults[0].clone()) } else { match try { wrong(studio.device, "making the deferred path")? } { .Ok(_) => .None, .Err(e) => .Some(e.why.clone()) } }
     if wrongs is .Some(why) {
         studio.close()
@@ -403,7 +470,10 @@ fn Studio.close(move s: Studio) needs { bgpu.Gpu, std.Log } {
     adapter.close()
     instance.close()
 }
-fn close_studio(move s: Studio) needs { bgpu.Gpu, std.Log } { s.close() }
+fn close_studio(move s: Studio) needs { bgpu.Gpu, std.Log, std.Unsafe } {
+    if s.how.collect && s.device.archive_of() is .Some(cache) { let _ = try s.device.serialize_pipeline_cache(cache, s.how.archive) }
+    s.close()
+}
 
 /// Makes what is as large as the picture for these sizes, and lets go of what was there for others. The next frame is one
 /// after a cut: no history is of its size.
@@ -445,6 +515,7 @@ fn Studio.drop_sheets(s: Studio, move sheets: Sheets) needs { bgpu.Gpu, std.Log,
     let t = move sheets
     s.let_optics_go(mut t)
     s.let_planar_go(mut t)
+    s.let_xray_go(mut t)
     let gone: Vec<bgpu.BindGroup> = [t.clusters_group, t.groups.lit]
     for x in t.groups.all() { if x != s.works.blanks.group && !gone.contains(x) { gone.push(x) } }
     for x in gone { s.device.drop(bgpu.AnyResource.BindGroup(x)) }
@@ -470,7 +541,7 @@ fn Sheets.marks(t: Sheets, part: u64, first: bool, last: bool) -> Option<bgpu.Pa
 /// The part that every view begins with, and those that all views share.
 const EVERY_PASS: u32 = 0xffffffff
 const BEGINS: u32 = 1 | 4
-const SHARED: u32 = 2 | 4096
+const SHARED: u32 = 2 | 4096 | 131072
 fn Works.mark(w: Works, part: u64, first: bool, last: bool) -> Option<bgpu.PassTimestampWrites> {
     match w.marks {
         .Some(set) if first || last => .Some(bgpu.PassTimestampWrites { query_set: set, beginning_of_pass_write_index: if first { .Some((part * 2).to_u32()) } else { .None }, end_of_pass_write_index: if last { .Some((part * 2 + 1).to_u32()) } else { .None } }),
@@ -478,12 +549,26 @@ fn Works.mark(w: Works, part: u64, first: bool, last: bool) -> Option<bgpu.PassT
     }
 }
 
-fn draw_runs(mut pass: bgpu.RenderPass, k: FramePack, spans: [SolidSpan], of: Runs) {
+/// Draws a list by its pipeline: `by`, and `together` for the runs that are of a bunch, which stand among the others in their order. Without that pipeline they are left out.
+fn draw_runs(mut pass: bgpu.RenderPass, k: FramePack, spans: [SolidSpan], o: Goods, of: Runs, by: Option<bgpu.RenderPipeline>, together: Option<bgpu.RenderPipeline>) {
+    if of.to == of.from { return }
+    let in_bunch = false
+    if by is .Some(p) { pass.set_pipeline(p) }
     for i in of.from..of.to {
         let run = k.runs[i]
+        if run.bunch > 0 {
+            let (.Some(p), .Some(corners)) = (together, o.bunched) else { continue }
+            pass.set_pipeline(p)
+            pass.set_index_buffer(corners, .Uint32)
+            pass.draw_indexed(run.corner.to_u64()..(run.corner + run.corners).to_u64(), 0, run.first.to_u64()..(run.first + run.count).to_u64())
+            in_bunch = true
+            continue
+        }
+        if in_bunch { if by is .Some(p) { pass.set_pipeline(p) }; pass.set_index_buffer(o.corners, .Uint32); in_bunch = false }
         let span = spans[run.solid.to_u64()]
         pass.draw_indexed(span.first_corner.to_u64()..(span.first_corner + span.corners).to_u64(), span.first_point.to_i32(), run.first.to_u64()..(run.first + run.count).to_u64())
     }
+    if in_bunch { pass.set_index_buffer(o.corners, .Uint32) }
 }
 
 fn Studio.put(s: Studio, buffer: bgpu.Buffer, bytes: [u8]) needs { bgpu.Gpu, std.Log } { if !bytes.is_empty() { s.device.write_buffer(buffer, 0, bytes) } }
@@ -502,6 +587,7 @@ fn Studio.fill(s: Studio, w: Works, k: FramePack, o: Goods) needs { bgpu.Gpu, st
     s.put(o.bones, k.bones)
     s.put(o.jobs, k.jobs)
     s.put(o.work, k.work)
+    if o.fielded { write_rows(s.device, o.field, 0, k.numbers) }
 }
 
 /// What comes before anything is seen and is the same for every view: figures are bent, and lamps' maps drawn that something moved in. Returns which of `PASSES` it drew.
@@ -509,11 +595,7 @@ fn Studio.record_shared(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: 
     let (w, drawn) = (t.works, 0u32)
     // Figures first: every pass that draws a mesh reads what is written here.
     if !k.work.is_empty() {
-        let skin = e.begin_compute_pass(label: "skin", timestamp_writes: t.mark(12))
-        if by.skin is .Some(p) { skin.set_pipeline(p) }
-        skin.set_bind_group(0, o.skin_group)
-        skin.dispatch_workgroups((k.work.len() / 8).to_u32())
-        skin.end(mut e)
+        s.record_own_points(mut e, k, o, t, by)
         drawn = drawn | 4096
     }
 
@@ -524,15 +606,15 @@ fn Studio.record_shared(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: 
         first = std.num.min(first, m)
         last = m
     } }
+    let n: u64 = if k.needs.sways { 1 } else { 0 }
     for m in 0..maps {
         if !k.redraw[m] { continue }
         let cast = e.begin_render_pass(label: "cast", color_attachments: [], depth_stencil_attachment: .Some(.{ view: t.view_of(.Maps, 1 + m, w.blanks), depth_ops: .Some(.{ load: .Clear(0.0f32) }) }), timestamp_writes: t.marks(1, m == first, m == last))
-        if by.cast is .Some(p) { cast.set_pipeline(p) }
         cast.set_bind_group(0, w.cast_groups[m])
         cast.set_bind_group(1, o.mesh_group)
         cast.set_index_buffer(o.corners, .Uint32)
-        draw_runs(mut cast, k, spans, k.cast_runs[m])
-        if k.cast_cuts[m].to > k.cast_cuts[m].from && by.cast_cut is .Some(p) { cast.set_pipeline(p); draw_runs(mut cast, k, spans, k.cast_cuts[m]) }
+        draw_runs(mut cast, k, spans, o, k.cast_runs[m], by.cast[n], by.cast_together[n])
+        draw_runs(mut cast, k, spans, o, k.cast_cuts[m], by.cast_cut[n], by.cast_cut_together[n])
         cast.end(mut e)
         drawn = drawn | 2
     }
@@ -558,28 +640,33 @@ fn Studio.record_before(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: 
 /// Records everything up to the upscale. Returns which of `PASSES` it drew, as bits.
 fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: Kits, spans: [SolidSpan], own: Vec<OwnShader>) -> u32 needs { bgpu.Gpu, std.Log } {
     let (w, n, v, b) = (t.works, k.needs, t.groups, t.works.blanks)
-    let lights = by.lighters[if n.wide { 1u64 } else { 0 }]
+    let lights = lights_of(by, own, k)
     let drawn = s.record_before(mut e, k, o, t, by, spans) | 4 | 64
     let seen: Vec<Leaf> = Vec.with_capacity(4)
     for p in [Leaf.Base, .Normal, .Kind] { seen.push(p) }
     if n.moves() { seen.push(.Motion) }
+    // The answers are counted, so one that is not wanted leaves a hole.
+    let first = seen.len()
+    if n.paints { seen.push(.Whose) }
+    let onto: Vec<Option<bgpu.RenderPassColorAttachment>> = []
+    for i in 0..seen.len() { if i == first && !n.moves() { onto.push(.None) }; onto.push(.Some(bgpu.RenderPassColorAttachment { view: t.view_of(seen[i], 0, b), ops: .{ load: .Clear(DARK) } })) }
     let gbuffer = e.begin_render_pass(
         label: "gbuffer",
-        color_attachments: [Option.Some(bgpu.RenderPassColorAttachment { view: t.view_of(p, 0, b), ops: .{ load: .Clear(DARK) } }) for p in seen],
+        color_attachments: onto,
         depth_stencil_attachment: .Some(.{ view: t.view_of(.Depth, 0, b), depth_ops: .Some(.{ load: .Clear(0.0f32) }) }),
         timestamp_writes: t.mark(2),
     )
-    let moves: u64 = if n.moves() { 0 } else { 1 }
-    if by.kept[moves] is .Some(x) { gbuffer.set_pipeline(x.things) }
+    let moves = n.keeps()
     gbuffer.set_bind_group(0, w.globals_group)
     gbuffer.set_bind_group(1, o.mesh_group)
     gbuffer.set_index_buffer(o.corners, .Uint32)
-    draw_runs(mut gbuffer, k, spans, k.opaque)
-    for i in 0..own.len() {
+    let whole: Option<bgpu.RenderPipeline> = match by.kept[moves] { .Some(x) => .Some(x.things), .None => .None }
+    draw_runs(mut gbuffer, k, spans, o, k.opaque, whole, by.kept_together[moves])
+    for i in 0..std.num.min(own.len(), SHADERS.to_u64()) {
         if k.shaded[i].to == k.shaded[i].from { continue }
-        if own[i].surface[moves] is .Some(p) { gbuffer.set_pipeline(p); draw_runs(mut gbuffer, k, spans, k.shaded[i]) }
+        if own[i].surface[moves] is .Some(_) { draw_runs(mut gbuffer, k, spans, o, k.shaded[i], own[i].surface[moves], own[i].surface_together[moves]) }
     }
-    if k.cut.to > k.cut.from && by.kept_cut[moves] is .Some(p) { gbuffer.set_pipeline(p); draw_runs(mut gbuffer, k, spans, k.cut) }
+    draw_runs(mut gbuffer, k, spans, o, k.cut, by.kept_cut[moves], by.kept_cut_together[moves])
     if by.kept[moves] is .Some(x) { gbuffer.set_pipeline(x.nothing) }
     gbuffer.draw(0..3)
     gbuffer.end(mut e)
@@ -643,22 +730,25 @@ fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, 
         drawn = drawn | 1024
     }
     if s.record_mirrors(mut e, k, o, t, by, spans, own) { drawn = drawn | 16384 }
-    let lighting = e.begin_render_pass(label: "lighting", color_attachments: [.Some(.{ view: t.view_of(.Light, 0, b), ops: .{ load: .Clear(DARK) } })], timestamp_writes: t.mark(6))
+    let lighting = e.begin_render_pass(label: "lighting", color_attachments: [.Some(.{ view: t.view_of(if n.paints { .Bare } else { .Light }, 0, b), ops: .{ load: .Clear(DARK) } })], timestamp_writes: t.mark(6))
     if s.lit_by(k, by, own) is .Some(p) { lighting.set_pipeline(p) }
     lighting.set_bind_group(0, v.lit)
     lighting.set_bind_group(1, v.kept)
     lighting.draw(0..3)
     lighting.end(mut e)
+    if n.paints { s.record_paint(mut e, k, t, own); drawn = drawn | 65536 }
 
     // `needs` says whether there is anything clear in the place; these, whether any of it is in the picture.
     let clear_things = k.clear.to > k.clear.from
     let particles: u32 = 0
     for x in k.pool_counts { particles += x }
+    let thronged = false
+    for x in k.throng_runs { if x.count > 0 { thronged = true } }
     let all = bgpu_types.Extent3d { width: t.sizes.inner.width, height: t.sizes.inner.height, depth_or_array_layers: 1 }
     // What clear things bend and the next frame mirrors; and the depth before clear things write theirs.
-    if (clear_things || n.rays) && t.picture(.LightCopy, 0) is .Some(to) && t.picture(.Light, 0) is .Some(from) { e.copy_texture_to_texture(.{ texture: from }, .{ texture: to }, all) }
-    if (clear_things || particles > 0) && t.picture(.DepthCopy, 0) is .Some(to) && t.picture(.Depth, 0) is .Some(from) { e.copy_texture_to_texture(.{ texture: from }, .{ texture: to }, all) }
-    if clear_things || particles > 0 {
+    if (clear_things || n.rays || n.xray_light) && t.picture(.LightCopy, 0) is .Some(to) && t.picture(.Light, 0) is .Some(from) { e.copy_texture_to_texture(.{ texture: from }, .{ texture: to }, all) }
+    if (clear_things || particles > 0 || thronged) && t.picture(.DepthCopy, 0) is .Some(to) && t.picture(.Depth, 0) is .Some(from) { e.copy_texture_to_texture(.{ texture: from }, .{ texture: to }, all) }
+    if clear_things || particles > 0 || thronged {
         // One pass, clear things first: they write depth, so what is behind them is hidden and what is before them is not.
         // As two passes it was the same picture, and a tile chip stored and loaded all of it once more in between.
         let over = e.begin_render_pass(
@@ -668,19 +758,20 @@ fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, 
         over.set_bind_group(0, v.lit)
         over.set_bind_group(2, v.over)
         if clear_things && lights.clear is .Some(p) {
-            over.set_pipeline(p)
             over.set_bind_group(1, o.mesh_group)
             over.set_index_buffer(o.corners, .Uint32)
-            draw_runs(mut over, k, spans, k.clear)
+            // Glass is in no bunch.
+            draw_runs(mut over, k, spans, o, k.clear, .Some(p), .None)
         }
         if particles > 0 && lights.particles is .Some(p) {
             over.set_pipeline(p)
             over.set_bind_group(1, o.pools_group)
             for i in 0..k.pool_counts.len() {
                 let from = i << POOL_SHIFT.to_u64()
-                if k.pool_counts[i] > 0 { over.draw(0..6, from..from + k.pool_counts[i].to_u64()) }
+                if k.pool_counts[i] > 0 { over.draw(0..MOTE_CORNERS, from..from + k.pool_counts[i].to_u64()) }
             }
         }
+        if thronged { draw_throngs(mut over, by, k, n.wide, n.live) }
         over.end(mut e)
         drawn = drawn | 128
     } else if n.over_time {
@@ -694,7 +785,8 @@ fn Studio.record(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, 
 /// Our own upscale, if it is this one's. Where nothing was kept, as after a cut, that is emptied first, and so counts for nothing.
 fn Studio.record_own(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, by: Kits, turn: u64, anew: bool) -> bool needs { bgpu.Gpu, std.Log } {
     if t.scaler is .Some(_) || !t.has(.Time) { return false }
-    let .Some(p) = by.upscale else { return false }
+    let lives = if t.needs is .Some(n) && n.live { 1u64 } else { 0 }
+    let .Some(p) = by.upscale[lives] else { return false }
     let b = t.works.blanks
     if anew {
         let empty = e.begin_render_pass(label: "forget", color_attachments: [.Some(.{ view: t.view_of(.Time, 1 - turn, b), ops: .{ load: .Clear(DARK) } })])
@@ -749,10 +841,13 @@ fn Studio.record_shown(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, from: b
     show.set_bind_group(0, t.works.globals_group)
     show.set_bind_group(1, from)
     show.draw(0..3)
+    if t.xray_lay() is .Some(l) { l.draw(mut show, t.works.globals_group, to.window) }
     t.works.brush.draw(mut show, to.words, words)
     show.end(mut e)
 }
 
+/// A text that was read is never given back here, so those that are there are all that were read.
+fn Studio.compiled(s: Studio) -> Compiled { Compiled { texts: s.device.get_internal_counters().shader_modules.read().to_u32(), pipelines: s.pipelines() } }
 fn Studio.pipelines(s: Studio) -> u32 {
     let c = s.device.get_internal_counters()
     (c.render_pipelines.read() + c.compute_pipelines.read()).to_u32()
@@ -773,7 +868,8 @@ fn Studio.given(s: Studio, g: Going, f: Frame, window: bool, film: bool) -> Give
     let (own, asks, round): (bool, bool, bool) = (false, false, false)
     for x in g.pack.shaders { if x { own = true } }
     if f.last is .Some(l) && l.shader.index.to_u64() < g.shaders.len() { asks = g.shaders[l.shader.index.to_u64()].asks; round = g.shaders[l.shader.index.to_u64()].looks_round }
-    Given { images: g.images, plain: s.how.plain, own_surfaces: own, read: s.how.reads, window, film, scaled: g.scales, last_asks: asks, last_looks_round: round, to: if window { s.works.window_format ?? SHOWN } else { SHOWN } }
+    let paints = if f.parts.paint && f.paint is .Some(p) && p.shader.index.to_u64() < g.shaders.len() { let x: view OwnShader = g.shaders[p.shader.index.to_u64()]; x.of.kind is .Paint && x.module is .Some(_) } else { false }
+    Given { paints, live: g.pack.sizes.clouds > 0 && heaven_by(f.heaven, g.shaders) is .Some(_), images: g.images, plain: s.how.plain, own_surfaces: own, read: s.how.reads, window, film, scaled: g.scales, last_asks: asks, last_looks_round: round, to: if window { s.works.window_format ?? SHOWN } else { SHOWN } }
 }
 /// `prepare` for a frame with one view or with several.
 fn Studio.prepare_all(s: Studio, mut g: Going, f: Frame, window: bool, film: bool) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
@@ -784,7 +880,9 @@ fn Studio.prepare_all(s: Studio, mut g: Going, f: Frame, window: bool, film: boo
 /// Has all there that a frame needs, its pictures and its shaders, once it was found to be one that can be drawn. It may wait for the chip, so it comes before a window's texture is taken
 /// (`wait_for_room`).
 fn Studio.prepare(s: Studio, mut g: Going, f: Frame, window: bool, film: bool, at_once: bool) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
-    s.bring(mut g, f.brought, f.things.len())?
+    s.fills(mut g, f.fills)?; s.hangs(mut g, f.hangs)?
+    s.bring(mut g, f.brought, f.things.len() + f.sits(g.pack.bunches))?
+    s.bones_fit(mut g, f.bones_in())?
     g.pack.refuse(f, g.spans, g.images)?
     g.pack.given = s.given(g, f, window, film)
     // A view of several is told so once more every frame.
@@ -810,17 +908,17 @@ fn Studio.prepare_given(s: Studio, mut g: Going, f: Frame, at_once: bool) needs 
     wrong(s.device, "making ready what a frame needs")?
 }
 
-fn Studio.draw(s: Studio, mut g: Going, f: Frame) -> Drew needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+fn Studio.draw(s: Studio, mut g: Going, f: Frame, quick: bool = false) -> Drew needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
     s.wait_for_room(g)?
     s.reckons(mut g, f.reckon.most)?
     s.prepare_all(mut g, f, false, false)?
-    let to = Glass { view: g.laid()?.view_of(.Shown, 0, s.works.blanks), words: s.works.brush.pipeline }
+    let to = Glass { view: g.laid()?.view_of(.Shown, 0, s.works.blanks), words: s.works.brush.pipeline, quick }
     s.draw_to(mut g, f, to)?
 }
 /// The lens and the glare. What the last pass then looks at: what was enlarged, or what the lens made of it. And which of `PASSES` were drawn.
-fn Studio.record_late(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, by: Kits, f: Frame, turn: u64) -> (bgpu.BindGroup, u32) needs { bgpu.Gpu, std.Log } {
+fn Studio.record_late(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, by: Kits, f: Frame, spans: [SolidSpan], turn: u64) -> (bgpu.BindGroup, u32) needs { bgpu.Gpu, std.Log } {
     let (show, first, drawn) = (t.groups.shown[turn], t.groups.glare_first[turn], 0u32)
-    if s.record_optics(mut e, t, by, f, turn) is .Some((a, b)) {
+    if s.record_optics(mut e, t, by, f, spans, turn) is .Some((a, b)) {
         show = a
         first = b
         drawn = drawn | 8192
@@ -857,15 +955,21 @@ fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: Glass) -> Drew needs { 
     g.anew = false
     g.pack.pack(f, g.spans, g.images, jitter)?
     s.fill(g.laid()?.works, g.pack, g.stock()?)
+    s.fill_throngs(g.kits, g.pack)
     s.want_optics(mut g, f)?
     s.want_star(mut g, f)?
+    s.want_cards(mut g, f)?
+    let due = if g.pack.needs.paints { g.due(cut) } else { [] }
     s.want_mirrors(mut g)?
+    s.want_xray(mut g, f)?
     let t = g.laid()?
     let o = g.stock()?
     let e = s.device.create_command_encoder()
     to.begins(mut e)
+    s.record_cards(mut e, g, due, t)
     let (last, plain) = (f.last_by(g.shaders, to), to.plainly(g.kits, f.curve))
     let shared = s.record_shared(mut e, g.pack, o, t, g.kits, g.pack.spans)
+    shared = shared | s.record_heaven(mut e, g.pack, o, t, g.shaders)
     if g.pack.needs.short {
         // In one step the things are what the last pass is.
         let drawn = shared | s.record_before(mut e, g.pack, o, t, g.kits, g.pack.spans) | (if g.pack.needs.two_steps { 4 } else { 512 })
@@ -884,14 +988,16 @@ fn Studio.draw_to(s: Studio, mut g: Going, f: Frame, to: Glass) -> Drew needs { 
         drawn = drawn | 256
     }
     if s.record_own(mut e, t, g.kits, turn, anew) { drawn = drawn | 256 }
+    s.record_looks(mut e, t, g.kits, anew, g.pack.live)
     if to.unseen {
         sent = s.device.submit([e.finish()])
         wrong(s.device, "drawing a frame")?
         g.sent = [g.sent[1], sent]
         return Drew { packs: g.pack.packs, metalfx: scaler_there is .Some(_) }
     }
-    let (show, more) = s.record_late(mut e, t, g.kits, f, turn)
+    let (show, more) = s.record_late(mut e, t, g.kits, f, g.pack.spans, turn)
     drawn = drawn | more
+    s.record_forms(mut e, g.pack, o, t, g.kits, show, f.curve)
     s.record_shown(mut e, t, show, plain, last, to, words)
     s.sends(mut g, move e, drawn, if scaler_there is .Some(_) { .Some(upscale) } else { .None }, to, words)?
 }
@@ -903,13 +1009,13 @@ fn Studio.sends(s: Studio, mut g: Going, move e: bgpu.CommandEncoder, drawn: u32
     if s.how.timed && !to.quick {
         let _ = try { s.device.poll()? } catch { _ => fail GpuError { why: "the chip stopped answering" } }
         g.times = s.read_marks(drawn, metalfx is .Some(_))?
-        if metalfx is .Some(ms) { g.times.passes[8] = ms }
+        if metalfx is .Some(ms) { g.times.passes[8] = ms; g.times.waits = std.f32.max(g.times.waits - std.f32.max(ms, 0.0), 0.0) }
         if to.window && !g.told { let _ = g.steady.took(g.times.chip) }
     }
     let particles: u32 = 0
     for n in g.pack.pool_counts { particles += n }
     let sent = std.mem.replace(mut g.stands_sent, 0) + g.pack.things.len()
-    Drew { packs: g.pack.packs, sent, particles, words: words.items.to_u32(), metalfx: metalfx is .Some(_), pipelines: s.pipelines() }
+    Drew { packs: g.pack.packs, sent, particles, words: words.items.to_u32(), metalfx: metalfx is .Some(_), pipelines: s.pipelines(), counts: g.counted() }
 }
 
 /// Shows a frame in the window: `.None` if the window could not take one, else what was read back of it, which is nothing
@@ -918,12 +1024,12 @@ fn Studio.present(s: Studio, mut g: Going, f: Frame, size: Size, read: bool) -> 
     let .Some(surface) = s.surface else { fail GpuError { why: "this Frames was opened off screen: it has no window to present to" } }
     let (.Some(format), .Some(words)) = (s.works.window_format, s.works.brush.window) else { fail GpuError { why: "this Frames has no pipeline for the window" } }
     // Also what nobody sees brings along what later frames name.
-    if size.dots() == 0 { s.bring(mut g, f.brought, f.things.len())?; return .None }
+    if size.dots() == 0 { s.fills(mut g, f.fills)?; s.hangs(mut g, f.hangs)?; s.bring(mut g, f.brought, f.things.len() + f.sits(g.pack.bunches))?; return .None }
     if g.sheets is .None || g.pack.sizes.output != size { s.lay_out(mut g, Sizes { reckoned: g.asked, ..g.pack.sizes }.shown_at(size))? }
     let configured = match surface.get_configuration() { .Some(now) => now.width == size.width && now.height == size.height, .None => false }
-    if !configured || (read && !g.readable) {
+    if !configured || g.showing.is_other() || (read && !g.readable) {
         g.readable = g.readable || read
-        configure(surface, s.adapter, s.device, s.name, format, size, g.readable)?
+        configure(surface, s.adapter, s.device, s.name, format, size, g.readable, mut g.showing)?
     }
     s.wait_for_room(g)?
     let pace = s.paced(mut g, f)
@@ -932,7 +1038,7 @@ fn Studio.present(s: Studio, mut g: Going, f: Frame, size: Size, read: bool) -> 
     s.prepare_all(mut g, f, true, false)?
     let shot = try { surface.get_current_texture(s.device)? } catch { why => {
         if why is .Lost | .Validation { fail GpuError { why: "the window gave no frame: $why" } }
-        if why is .Outdated { configure(surface, s.adapter, s.device, s.name, format, size, g.readable)? }
+        if why is .Outdated { configure(surface, s.adapter, s.device, s.name, format, size, g.readable, mut g.showing)? }
         // The caller's next frame says how things moved since this one, which nobody drew: so that one is a cut.
         g.pack.number = 0
         for b in mut g.besides { b.pack.number = 0 }
@@ -962,16 +1068,32 @@ fn Studio.read_marks(s: Studio, drawn: u32, metalfx: bool) -> Times needs { bgpu
     let _ = s.device.submit([e.finish()])
     let bytes = try { s.device.read_buffer(s.works.numbers_read)? } catch { bgpu.Error { message, .. } => fail GpuError { why: "the marks could not be read: $message" } }
     let (first, last): (u64, u64) = (std.u64.MAX, 0)
+    let ran: Vec<(u64, u64)> = []
     for p in 0..PASSES.len() {
         if drawn & (1u32 << p.to_u32()) == 0 || (p == 8 && metalfx) { continue }
         let (from, to) = (long(bytes, p * 16), long(bytes, p * 16 + 8))
         if to < from { continue }
+        ran.push((from, to))
         out.passes[p] = (to - from).to_f32() * s.period / 1000000.0
         first = std.num.min(first, from)
         last = std.num.max(last, to)
     }
-    if last > first { out.chip = (last - first).to_f32() * s.period / 1000000.0 }
+    if last > first {
+        out.chip = (last - first).to_f32() * s.period / 1000000.0
+        out.waits = none_ran(move ran).to_f32() * s.period / 1000000.0
+    }
     out
+}
+/// How long none of these ran, from the first one's beginning to the last one's end.
+fn none_ran(move ran: Vec<(u64, u64)>) -> u64 {
+    ran.sort_by { x, y => x.0.cmp(y.0) }
+    let (none, over) = (0u64, 0u64)
+    for i in 0..ran.len() {
+        let (from, to) = ran[i]
+        if i > 0 && from > over { none += from - over }
+        over = std.num.max(over, to)
+    }
+    none
 }
 fn long(bytes: [u8], at: u64) -> u64 { word(bytes, at).to_u64() | word(bytes, at + 4).to_u64() << 32 }
 
@@ -988,7 +1110,10 @@ fn Studio.add_solid(s: Studio, mut g: Going, solid: Solid) -> SolidId needs { bg
     g.pack.lay_coarser(solid, g.spans)
     s.write_solid(o, span, solid)
     for i in 0..solid.coarser.len() { s.write_solid(o, g.pack.coarser[first + i], solid.coarser[i].solid) }
-    if !solid.joints.is_empty() { s.device.write_buffer(o.skins, (span.skin - 1).to_u64() * SKIN_BYTES, solid.skin_bytes()) }
+    if !solid.joints.is_empty() {
+        s.device.write_buffer(o.skins, (span.skin - 1).to_u64() * SKIN_BYTES, solid.skin_bytes())
+        for i in 0..solid.coarser.len() { s.device.write_buffer(o.skins, (g.pack.coarser[first + i].skin - 1).to_u64() * SKIN_BYTES, solid.coarser[i].solid.skin_bytes()) }
+    }
     wrong(s.device, "putting a mesh on the chip")?
     SolidId { index: (g.spans.len() - 1).to_u32() }
 }
@@ -1001,7 +1126,7 @@ fn Studio.add_bent(s: Studio, mut g: Going, of: SolidId) -> SolidId fails { GpuE
 
 fn Studio.add_image(s: Studio, mut g: Going, i: Image) -> ImageId needs { bgpu.Gpu, std.Log } fails { GpuError } {
     let id = g.images.next(i, g.pack.sizes)?
-    if i.large { write_picture(s.device, g.stock()?.large, g.pack.sizes.large_dots, g.images.large, i.rgba, i.copies) } else { write_picture(s.device, g.stock()?.pictures, g.pack.sizes.image_dots, g.images.small, i.rgba, i.copies) }
+    if i.large { write_picture(s.device, g.stock()?.large, g.pack.sizes.large_dots, g.images.large, i.rgba, i.copies, i.smaller) } else { write_picture(s.device, g.stock()?.pictures, g.pack.sizes.image_dots, g.images.small, i.rgba, i.copies, i.smaller) }
     wrong(s.device, "putting a picture on the chip")?
     g.images.count(i)
     id
@@ -1076,16 +1201,33 @@ pub layer Frames.Bgpu(room: Sizes, how: How): Frames needs { bgpu.Gpu, std.Log, 
     let _laid: bool = lay_out_first(open, kept, room)?
 
     fn chip() -> str { open.name.clone() }
+    fn rate(r: core.Rate) { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => g.showing.rate = r }) }
+    fn shown_by() -> str { std.sync.Shared.with_mutex<Going, str>(kept, { (mut g: Going) -> str => g.showing.words(open.surface is .None) }) }
     fn sizes() -> Sizes { std.sync.Shared.with_mutex<Going, Sizes>(kept, { (mut g: Going) -> Sizes => g.pack.sizes }) }
     fn add_solid(s: Solid) -> SolidId fails { GpuError } { std.sync.Shared.with_mutex<Going, SolidId>(kept, { (mut g: Going) -> SolidId => open.add_solid(mut g, s)? }) }
     fn add_image(i: Image) -> ImageId fails { GpuError } { std.sync.Shared.with_mutex<Going, ImageId>(kept, { (mut g: Going) -> ImageId => open.add_image(mut g, i)? }) }
     fn add_sky(d: Dome) -> SkyId fails { GpuError } { std.sync.Shared.with_mutex<Going, SkyId>(kept, { (mut g: Going) -> SkyId => open.add_sky(mut g, d)? }) }
     fn bring(stands: Vec<Stand>) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.bring(mut g, stands, 0)? }) }
+    fn fields(all: Vec<core.Field>) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.take_fields(mut g, all)? }) }
     fn shaders(all: Vec<Shader>) -> Vec<str> { std.sync.Shared.with_mutex<Going, Vec<str>>(kept, { (mut g: Going) -> Vec<str> => open.take_shaders(mut g, all) }) }
+    fn add_bunch(of: Vec<SolidId>, all: Vec<Solid>, alone: bool) -> BunchId fails { GpuError } { std.sync.Shared.with_mutex<Going, BunchId>(kept, { (mut g: Going) -> BunchId => open.add_bunch(mut g, of, all, alone)? }) }
     fn add_bent(of: SolidId) -> SolidId fails { GpuError } { std.sync.Shared.with_mutex<Going, SolidId>(kept, { (mut g: Going) -> SolidId => open.add_bent(mut g, of)? }) }
     fn make_room(room: Sizes) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.make_room(mut g, room)? }) }
-    fn clear() { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => g.spans.clear(); g.images = Images {}; g.pack.forget() }) }
+    fn clear() { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.drop_bunches(mut g); g.spans.clear(); g.yard = .None; g.places = .None; g.images = Images {}; g.pack.forget() }) }
+    fn hang(all: Vec<Hang>) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.hangs(mut g, all)? }) }
+    fn add_places(small: u32, large: u32) -> (ImageId, ImageId) fails { GpuError } { std.sync.Shared.with_mutex<Going, (ImageId, ImageId)>(kept, { (mut g: Going) -> (ImageId, ImageId) => let at = g.images.places(small, large, g.pack.sizes)?; g.places = .Some((at.0, small, at.1, large)); at }) }
+    fn add_yard(y: Yard) -> YardAt fails { GpuError } { std.sync.Shared.with_mutex<Going, YardAt>(kept, { (mut g: Going) -> YardAt => open.add_yard(mut g, y)? }) }
+    fn fill(all: Vec<Fill>) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.fills(mut g, all)? }) }
     fn write(mut words: text.Canvas) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.works.brush.take(open.device, mut g.words, mut words)? }) }
+    fn make_way(all: bool) fails { GpuError } {
+        std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () =>
+            if all { let _ = try { open.device.poll()? } catch { _ => fail GpuError { why: "the chip stopped answering" } } }
+            else { open.wait_for_last(g)? }
+        })
+    }
+    fn queue(f: Frame) fails { GpuError } {
+        std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => let _ = open.draw(mut g, f, true)? })
+    }
     fn draw(f: Frame) -> Drew fails { GpuError } { std.sync.Shared.with_mutex<Going, Drew>(kept, { (mut g: Going) -> Drew => open.draw(mut g, f)? }) }
     fn present(f: Frame, size: Size) -> Shown fails { GpuError } { std.sync.Shared.with_mutex<Going, Shown>(kept, { (mut g: Going) -> Shown => if open.present(mut g, f, size, false)? is .Some(_) { Shown.Presented } else { Shown.Skipped } }) }
     fn present_and_read(f: Frame, size: Size) -> Option<Vec<u8>> fails { GpuError } { std.sync.Shared.with_mutex<Going, Option<Vec<u8>>>(kept, { (mut g: Going) -> Option<Vec<u8>> => open.present(mut g, f, size, true)? }) }
@@ -1093,11 +1235,14 @@ pub layer Frames.Bgpu(room: Sizes, how: How): Frames needs { bgpu.Gpu, std.Log, 
     fn film(first: Frame, then: Frame, settle: u32, uncounted: u32, of: FilmLight) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.film(mut g, first, then, settle, uncounted, of)? }) }
     fn filmed() -> Vec<u8> fails { GpuError } { std.sync.Shared.with_mutex<Going, Vec<u8>>(kept, { (mut g: Going) -> Vec<u8> => open.filmed(mut g)? }) }
     fn ready(like: Vec<Frame>) fails { GpuError } { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => open.ready(mut g, like)? }) }
+    fn compiled() -> Compiled { open.compiled() }
     fn weighed() -> Weighed { std.sync.Shared.with_mutex<Going, Weighed>(kept, { (mut g: Going) -> Weighed => open.weighed(g) }) }
     fn took(ms: f32) { std.sync.Shared.with_mutex<Going, ()>(kept, { (mut g: Going) -> () => g.told = true; let _ = g.steady.took(ms) }) }
     fn steady() -> Steady { std.sync.Shared.with_mutex<Going, Steady>(kept, { (mut g: Going) -> Steady => g.steady }) }
     fn enlarged_by() -> str { std.sync.Shared.with_mutex<Going, str>(kept, { (mut g: Going) -> str => open.enlarged_by(g) }) }
     fn times() -> Times { std.sync.Shared.with_mutex<Going, Times>(kept, { (mut g: Going) -> Times => g.times }) }
+    fn counted() -> Option<Counts> { std.sync.Shared.with_mutex<Going, Option<Counts>>(kept, { (mut g: Going) -> Option<Counts> => g.counted() }) }
+    fn counted_by() -> Vec<MeshCount> { std.sync.Shared.with_mutex<Going, Vec<MeshCount>>(kept, { (mut g: Going) -> Vec<MeshCount> => g.counted_by() }) }
     fn read_of(view: u64, which: Which) -> Option<OfView> fails { GpuError } { std.sync.Shared.with_mutex<Going, Option<OfView>>(kept, { (mut g: Going) -> Option<OfView> => open.read_of(mut g, view, which)? }) }
     fn read(which: Which) -> Vec<u8> fails { GpuError } { std.sync.Shared.with_mutex<Going, Vec<u8>>(kept, { (mut g: Going) -> Vec<u8> => open.read(g, which)? }) }
 }

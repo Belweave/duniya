@@ -1,0 +1,366 @@
+/// Edges of any form made round. An edge catches the light, and nothing that somebody has used has a sharp one.
+namespace forge
+
+/// All that is known of one hard edge at one of its ends.
+@derive(Copy) priv struct Edge { way: glb.Vec3, turn: f32 }
+/// The faces round a corner that share one light, between two hard edges: which corners of triangles, and where they meet from now on.
+priv struct Fan { corners: Vec<u32>, at: glb.Vec3, n: glb.Vec3 }
+/// The triangles with what lies beside what.
+priv struct Net {
+    /// Three points of the form for each triangle, and the place each point of the form is at.
+    idx: Vec<u32>, place: Vec<u32>,
+    face: Vec<glb.Vec3>,
+    /// Which corner an edge from one place to another begins at.
+    begins: Map<u64, u32>,
+    /// Of the edge that begins at a corner: how far the two faces lean apart, or nought where light goes over it or nothing is on its other side.
+    lean: Vec<f32>,
+}
+priv fn net_of(f: Form, from: [u32], move place: Vec<u32>) -> Net {
+    let g = Net { idx: [], place, face: [], begins: Map.new(), lean: [] }
+    for t in 0..from.len() / 3 {
+        let v = [from[t * 3], from[t * 3 + 1], from[t * 3 + 2]]
+        let p = [f.pos[v[0].to_u64()], f.pos[v[1].to_u64()], f.pos[v[2].to_u64()]]
+        let k = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalize_or_zero()
+        let q = [g.place[v[0].to_u64()], g.place[v[1].to_u64()], g.place[v[2].to_u64()]]
+        if q[0] == q[1] || q[1] == q[2] || q[2] == q[0] { continue }
+        for i in v { g.idx.push(i) }
+        g.face.push(k)
+    }
+    // Where more than two faces meet in one edge nobody can say which belongs to which: it counts as a rim, and stays.
+    let many_: Vec<(u32, u32)> = []
+    for c in 0..g.idx.len() {
+        let (a, b) = (g.at(c), g.at(next(c)))
+        if g.begins.lookup(key(a, b)) is .Some(_) { many_.push((a, b)) }
+        g.begins.insert(key(a, b), c.to_u32())
+    }
+    for m in many_ { let _ = g.begins.remove(key(m.0, m.1)); let _ = g.begins.remove(key(m.1, m.0)) }
+    let hard = core.maths.cos(f.sharp / 180.0 * std.f32.PI) - 0.00001
+    for c in 0..g.idx.len() {
+        let lean: f32 = 0.0
+        if g.over(c) is .Some(o) {
+            let (a, b) = (g.face[c / 3], g.face[o / 3])
+            if a != glb.Vec3.ZERO && b != glb.Vec3.ZERO && a.dot(b) < hard { lean = core.maths.atan2(a.cross(b).length(), a.dot(b)) }
+        }
+        g.lean.push(lean)
+    }
+    g
+}
+/// The place of a corner.
+priv fn Net.at(g: Net, c: u64) -> u32 { g.place[g.idx[c].to_u64()] }
+/// The corner that the same edge begins at on its other side.
+priv fn Net.over(g: Net, c: u64) -> Option<u64> { if g.begins.lookup(key(g.at(next(c)), g.at(c))) is .Some(o) { .Some(o.to_u64()) } else { .None } }
+/// The same, when both sides are one flat face.
+priv fn Net.flat_over(g: Net, c: u64) -> Option<u64> { if g.lean[c] > 0.0 { return .None }; if g.over(c) is .Some(o) && g.face[o / 3].dot(g.face[c / 3]) > 0.99999 { .Some(o) } else { .None } }
+/// The corners round a corner's place, against the clock, or none when the place is at a rim.
+priv fn Net.ring(g: Net, c0: u64) -> Vec<u64> {
+    let (ring, c): (Vec<u64>, u64) = ([], c0)
+    while true {
+        ring.push(c)
+        let .Some(o) = g.over(next(next(c))) else { return [] }
+        c = o
+        if c == c0 { return ring }
+        if ring.len() > 4096 { return [] }
+    }
+    []
+}
+/// The triangles that make one flat face with this one.
+priv fn Net.flat_with(g: Net, t: u64) -> Vec<u32> {
+    let (flat, had, i): (Vec<u32>, Map<u32, bool>, u64) = ([t.to_u32()], Map.new(), 0)
+    had.insert(t.to_u32(), true)
+    while i < flat.len() {
+        for c in flat[i].to_u64() * 3..flat[i].to_u64() * 3 + 3 { if g.flat_over(c) is .Some(o) && had.lookup((o / 3).to_u32()) is .None { had.insert((o / 3).to_u32(), true); flat.push((o / 3).to_u32()) } }
+        i += 1
+    }
+    flat
+}
+
+/// Every edge over which light does not go becomes round, with `radius` and in `n` steps; edges that lead inwards are filled in the same way. It is for closed bodies; the rim of an open sheet stays as it is.
+/// Where there is no room for so large a radius, or a corner would fold over, the edge takes half of it there, or a quarter, and so on. A flat face may be cut into other triangles: paint it and give it joints afterwards.
+pub fn Form.rounded(move f: Form, radius: f32, n: u64 = 2) -> Form {
+    if radius <= 0.0 || f.idx.is_empty() { return f }
+    let g = without_idle(f, net_of(f, f.idx, glb.same_places(f.pos, std.f32.max(f.size() * 0.000005, 1.0e-7))))
+    let part: Vec<f32> = [radius for _p in f.pos]
+    for _try in 0..24u32 {
+        let tight: Map<u32, bool> = Map.new()
+        if rounded_by(f, g, part, std.num.max(n, 1), mut tight) is .Some(o) { return o }
+        for p in 0..part.len() { if tight.lookup(p.to_u32()) is .Some(_) { part[p] = if part[p] < radius * 0.03 { 0.0 } else { part[p] * 0.5 } } }
+    }
+    f
+}
+/// A straight edge between two flat faces needs no points on its way; a cut leaves some, and a corner that is drawn in further than to the next of them would overtake it.
+priv fn without_idle(f: Form, move g: Net) -> Net {
+    if f.paint.len() > 0 || f.held.len() > 0 { return g }
+    let (idle, looked, any): (Vec<bool>, Vec<bool>, bool) = ([false for _p in f.pos], [false for _p in f.pos], false)
+    for c0 in 0..g.idx.len() {
+        let v = g.at(c0).to_u64()
+        if looked[v] { continue }
+        looked[v] = true
+        let ring = g.ring(c0)
+        let hard = [c for c in ring if g.lean[c] > 0.0]
+        if hard.len() != 2 { continue }
+        let (a, b) = (f.pos[g.idx[next(hard[0])].to_u64()].sub(f.pos[v]).normalize_or_zero(), f.pos[g.idx[next(hard[1])].to_u64()].sub(f.pos[v]).normalize_or_zero())
+        if a.dot(b) > -0.999999 { continue }
+        if ring.all({ c => g.lean[c] > 0.0 || g.flat_over(c) is .Some(_) }) { idle[v] = true; any = true }
+    }
+    if !any { return g }
+    let where_ = [f.pos[i.to_u64()] for i in g.idx]
+    // A face that cannot be cut anew keeps its points, and so does whatever lies beside it.
+    for _try in 0..8u32 {
+        let (out, done, held): (Vec<u32>, Vec<bool>, bool) = ([], [false for _t in g.face], false)
+        for t in 0..g.face.len() {
+            if done[t] { continue }
+            let flat = g.flat_with(t)
+            for q in flat { done[q.to_u64()] = true }
+            if !flat.any({ q => idle[g.at(q.to_u64() * 3).to_u64()] || idle[g.at(q.to_u64() * 3 + 1).to_u64()] || idle[g.at(q.to_u64() * 3 + 2).to_u64()] }) { for q in flat { for c in q.to_u64() * 3..q.to_u64() * 3 + 3 { out.push(g.idx[c]) } }; continue }
+            if g.cut_anew(flat, where_, idle) is .Some(fresh) { for c in fresh { out.push(g.idx[c.to_u64()]) } } else { held = true; for q in flat { for c in q.to_u64() * 3..q.to_u64() * 3 + 3 { idle[g.at(c).to_u64()] = false } } }
+        }
+        if !held { let place = g.place.clone(); return net_of(f, out, place) }
+    }
+    g
+}
+/// None when a triangle would be turned over or an edge would run backwards; `tight` has the places where that is.
+priv fn rounded_by(f: Form, g: Net, part: [f32], n: u64, mut tight: Map<u32, bool>) -> Option<Form> {
+    let out = Form { stuff: f.stuff.clone(), sharp: f.sharp, wrong: f.wrong.clone() }
+    // Every triangle keeps corners of its own; `smooth` joins them again. What it gives them is where they go.
+    let moved: Vec<glb.Vec3> = [f.pos[i.to_u64()] for i in g.idx]
+    // Of each hard edge, by the corner it begins at: the places from this side of it over to the other, at that end.
+    let arcs: Map<u32, Vec<glb.Vec3>> = Map.new()
+    let patches: Vec<(Vec<glb.Vec3>, Option<glb.Vec3>, glb.Vec3, u32, f32)> = []
+    let done: Vec<bool> = [false for _p in f.pos]
+    for c0 in 0..g.idx.len() {
+        if done[g.at(c0).to_u64()] { continue }
+        done[g.at(c0).to_u64()] = true
+        let ring = g.ring(c0)
+        let starts = [i for i in 0..ring.len() if g.lean[ring[i]] > 0.0]
+        // One hard edge alone runs out here.
+        if starts.len() < 2 { continue }
+        let (v, r) = (f.pos[g.at(c0).to_u64()], part[g.at(c0).to_u64()])
+        let edges = [Edge { way: f.pos[g.idx[next(ring[i])].to_u64()].sub(v).normalize_or_zero(), turn: g.lean[ring[i]] } for i in starts]
+        let fans: Vec<Fan> = []
+        for k in 0..starts.len() {
+            let (from, to) = (starts[k], if k + 1 < starts.len() { starts[k + 1] } else { starts[0] + ring.len() })
+            let (all, wide, sum): (Vec<u32>, f32, glb.Vec3) = ([], 0.0, glb.Vec3.ZERO)
+            for i in from..to {
+                let q = ring[i % ring.len()]
+                let (d, e) = (f.pos[g.idx[next(q)].to_u64()].sub(v), f.pos[g.idx[next(next(q))].to_u64()].sub(v))
+                let a = core.maths.atan2(d.cross(e).length(), d.dot(e))
+                all.push(q.to_u32())
+                wide += a
+                sum = sum.add(g.face[q / 3].scale(a))
+            }
+            let m = (k + 1) % starts.len()
+            let (light, u1, u2) = (sum.normalize_or_zero(), edges[k].way, edges[m].way)
+            let (d1, d2) = (r * std.f32.min(half_tan(edges[k].turn), 3.0), r * std.f32.min(half_tan(edges[m].turn), 3.0))
+            let s = core.maths.sin(wide)
+            // So far from the one edge and so far from the other; along a straight line there is only one way to go.
+            let by = if s.abs() < 0.05 || starts.len() == 2 && (wide - std.f32.PI).abs() < 0.6 { let mid = light.cross(u1.sub(u2)).normalize_or_zero(); mid.scale((d1 + d2) * 0.5 / std.f32.max(core.maths.cos((wide - std.f32.PI) * 0.5), 0.3)) } else { u1.scale(d2 / s).add(u2.scale(d1 / s)) }
+            fans.push(Fan { corners: all, at: v.add(by), n: light })
+        }
+        for h in fans { for q in h.corners { moved[q.to_u64()] = h.at } }
+        // Over each edge, from the fan behind it to the one before it.
+        let loop_: Vec<glb.Vec3> = []
+        for k in 0..starts.len() {
+            let (behind, ahead) = ((k + starts.len() - 1) % starts.len(), k)
+            let one = starts.len() == 2
+            // An edge that only passes by is crossed at one place, whichever way one comes along it.
+            let (a, b) = if one && k == 1 { (ahead, behind) } else { (behind, ahead) }
+            let way = if one { edges[0].way.sub(edges[1].way).normalize_or_zero() } else { edges[k].way }
+            let turn = if one { (edges[0].turn + edges[1].turn) * 0.5 } else { edges[k].turn }
+            let (p, q) = (fans[a].at, fans[b].at)
+            let m = v.add(way.scale(p.add(q).scale(0.5).sub(v).dot(way)))
+            let w = core.maths.cos(turn * 0.5)
+            let line: Vec<glb.Vec3> = [{
+                let t = i.to_f32() / n.to_f32()
+                let (x, y, z) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t)
+                if i == 0 { p } else if i == n { q } else { p.scale(x).add(m.scale(y)).add(q.scale(z)).scale(1.0 / (x + y + z)) }
+            } for i in 0..=n]
+            if a == ahead && one { line.reverse() }
+            // Now it goes from behind to ahead.
+            for i in 0..n { loop_.push(line[i]) }
+            arcs.insert(ring[starts[k]].to_u32(), line)
+        }
+        if starts.len() > 2 {
+            // A corner of a box is a piece of a ball: all of its fans are as far from that ball's middle. Where edges lead outwards and inwards at once there is no such ball.
+            let (ways, lights) = (glb.Vec3.ZERO, glb.Vec3.ZERO)
+            for e in edges { ways = ways.add(e.way) }
+            for h in fans { lights = lights.add(h.n) }
+            // Of a corner that stands out the edges lead away from where its faces look.
+            let sign: f32 = if ways.dot(lights) < 0.0 { 1.0 } else { -1.0 }
+            let (middle, light) = (glb.Vec3.ZERO, glb.Vec3.ZERO)
+            for h in fans { middle = middle.add(h.at.sub(h.n.scale(r * sign))); light = light.add(h.n) }
+            middle = middle.scale(1.0 / fans.len().to_f32())
+            let far: f32 = 0.0
+            for h in fans { far = std.f32.max(far, (h.at.sub(middle).length() - r).abs()) }
+            patches.push((loop_, if far < r * 0.12 { .Some(middle) } else { .None }, light.normalize_or_zero().scale(sign), g.idx[c0], r))
+        }
+    }
+    let fits = true
+    for c in 0..g.idx.len() {
+        if g.lean[c] <= 0.0 { continue }
+        if moved[next(c)].sub(moved[c]).dot(f.pos[g.idx[next(c)].to_u64()].sub(f.pos[g.idx[c].to_u64()])) < 0.0 { fits = false; tight.insert(g.at(c), true); tight.insert(g.at(next(c)), true) }
+    }
+    if !fits { return .None }
+    // The old triangles, drawn in. A flat face one of whose triangles would be turned over is cut into triangles anew; if that cannot be, so much is too much.
+    let afresh: Vec<bool> = [false for _t in g.face]
+    for t in 0..g.face.len() {
+        if afresh[t] || !turned_over(moved, t, g.face[t]) { continue }
+        let flat = g.flat_with(t)
+        for q in flat { afresh[q.to_u64()] = true }
+        if g.cut_anew(flat, moved, []) is .Some(fresh) { for c in fresh { out.idx.push(out.keeps(f, g.idx[c.to_u64()].to_u64(), moved[c.to_u64()])) } } else { fits = false; for v in g.tangled(flat, moved) { tight.insert(v, true) } }
+    }
+    if !fits { return .None }
+    for t in 0..g.face.len() { if !afresh[t] { for i in t * 3..t * 3 + 3 { out.idx.push(out.keeps(f, g.idx[i].to_u64(), moved[i])) } } }
+    // Of each triangle that is new, the places it comes from.
+    let from: Vec<(u32, u32)> = [(NOBODY, NOBODY) for _t in 0..out.triangles()]
+    // A strip along each hard edge.
+    for c in 0..g.idx.len() {
+        if g.lean[c] <= 0.0 { continue }
+        let o = g.over(c) ?? 0
+        if o < c { continue }
+        // From this face (c) to the other (o). At the edge's beginning the walk comes from the other face to this one, at its end from this to the other.
+        let (at_v, at_w) = (arcs.lookup(c.to_u32()) ?? [], arcs.lookup(o.to_u32()) ?? [])
+        let (v, w) = (g.idx[c].to_u64(), g.idx[next(c)].to_u64())
+        for k in 0..n {
+            let (a, b) = (if at_v.is_empty() { f.pos[v] } else { at_v[n - k] }, if at_v.is_empty() { f.pos[v] } else { at_v[n - k - 1] })
+            let (d, e) = (if at_w.is_empty() { f.pos[w] } else { at_w[k] }, if at_w.is_empty() { f.pos[w] } else { at_w[k + 1] })
+            let (ia, ib, id, ie) = (out.keeps(f, v, a), out.keeps(f, v, b), out.keeps(f, w, d), out.keeps(f, w, e))
+            out.tri(id, ia, ib)
+            out.tri(id, ib, ie)
+            while from.len() < out.triangles() { from.push((g.at(c), g.at(next(c)))) }
+        }
+    }
+    for q in patches {
+        let (m, count) = (q.0.len(), std.num.max(n / 2, 1))
+        let .Some(ball_) = q.1 else {
+            for k in least_skin(q.0) { let (a, b, d) = (out.keeps(f, q.3.to_u64(), q.0[k.0]), out.keeps(f, q.3.to_u64(), q.0[k.1]), out.keeps(f, q.3.to_u64(), q.0[k.2])); out.tri(a, b, d) }
+            while from.len() < out.triangles() { from.push((g.place[q.3.to_u64()], NOBODY)) }
+            continue
+        }
+        let top = ball_.add(q.2.scale(q.4))
+        let had = q.0.clone()
+        for s in 1..=count {
+            let t = s.to_f32() / count.to_f32()
+            let now: Vec<glb.Vec3> = [if s == count { top } else { ball_.add(q.0[i].lerp(top, t).sub(ball_).normalize_or_zero().scale(q.4)) } for i in 0..m]
+            for i in 0..m {
+                let j = (i + 1) % m
+                let (a, b, d, e) = (out.keeps(f, q.3.to_u64(), had[i]), out.keeps(f, q.3.to_u64(), had[j]), out.keeps(f, q.3.to_u64(), now[i]), out.keeps(f, q.3.to_u64(), now[j]))
+                out.tri(a, b, e)
+                if s < count { out.tri(a, e, d) }
+            }
+            had = now
+        }
+        while from.len() < out.triangles() { from.push((g.place[q.3.to_u64()], NOBODY)) }
+    }
+    if out.folds(from, part, mut tight) { return .None }
+    .Some(healed(move out).smooth(std.f32.max(f.sharp, 100.0 / n.to_f32())))
+}
+priv fn half_tan(a: f32) -> f32 { let (s, c) = core.maths.sin_cos(a * 0.5); if c > 0.05 { s / c } else { 20.0 } }
+/// Point `i` of another form once more, somewhere else.
+priv fn Form.keeps(mut to: Form, from: Form, i: u64, at_: glb.Vec3) -> u32 {
+    to.pos.push(at_)
+    to.nrm.push(glb.Vec3.Y)
+    if i < from.uv.len() { to.uv.push(from.uv[i]) }
+    if i < from.way.len() { to.way.push(from.way[i]) }
+    if i < from.paint.len() { to.paint.push(from.paint[i]) }
+    if i < from.held.len() { to.held.push(from.held[i]) }
+    (to.pos.len() - 1).to_u32()
+}
+priv fn turned_over(moved: [glb.Vec3], t: u64, n: glb.Vec3) -> bool { moved[t * 3 + 1].sub(moved[t * 3]).cross(moved[t * 3 + 2].sub(moved[t * 3])).dot(n) < 0.0 }
+/// A flat face in other triangles over the same rim: its corners, three and three. None when its rim crosses itself where it is now. What was inside it goes, for it was flat there; and so do the places of the rim that are `idle`.
+priv fn Net.cut_anew(g: Net, flat: [u32], moved: [glb.Vec3], idle: [bool]) -> Option<Vec<u32>> {
+    let n = g.face[flat[0].to_u64()]
+    let x = (if n.x.abs() < 0.8 { glb.Vec3.X } else { glb.Vec3.Y }).cross(n).normalize_or_zero()
+    let y = n.cross(x)
+    let seen: Map<u32, bool> = Map.new()
+    let (outside, holes, first, others): (Vec<(f32, f32)>, Vec<Vec<(f32, f32)>>, Vec<u32>, Vec<u32>) = ([], [], [], [])
+    for t in flat { for c0 in t.to_u64() * 3..t.to_u64() * 3 + 3 {
+        if seen.lookup(c0.to_u32()) is .Some(_) || g.flat_over(c0) is .Some(_) { continue }
+        let (loop_, c): (Vec<u32>, u64) = ([], c0)
+        while seen.lookup(c.to_u32()) is .None {
+            seen.insert(c.to_u32(), true)
+            if idle.is_empty() || !idle[g.at(c).to_u64()] { loop_.push(c.to_u32()) }
+            c = next(c)
+            while g.flat_over(c) is .Some(o) { c = next(o) }
+        }
+        if loop_.len() < 3 { return .None }
+        let line = [(moved[k.to_u64()].dot(x), moved[k.to_u64()].dot(y)) for k in loop_]
+        if turning(line) > 0.0 { if !outside.is_empty() { return .None }; outside = line; first = loop_ } else { holes.push(line); others.append_move(move loop_) }
+    } }
+    if outside.is_empty() { return .None }
+    first.append_move(move others)
+    let (whole, sum): (f32, f32) = (turning(outside), 0.0)
+    for h in holes { whole += turning(h) }
+    let out = [first[k.to_u64()] for k in filled(outside, holes)]
+    for t in 0..out.len() / 3 {
+        let (a, b, c) = (moved[out[t * 3].to_u64()], moved[out[t * 3 + 1].to_u64()], moved[out[t * 3 + 2].to_u64()])
+        let k = b.sub(a).cross(c.sub(a)).dot(n)
+        if k < 0.0 - whole * 0.000001 { return .None }
+        sum += k
+    }
+    // As much as its rim holds, or it is not filled as it should be.
+    if (sum - whole).abs() > whole * 0.001 { .None } else { .Some(out) }
+}
+/// The places where the rim of a flat face runs into itself; all of its places, if it does not and is wrong all the same.
+priv fn Net.tangled(g: Net, flat: [u32], moved: [glb.Vec3]) -> Vec<u32> {
+    let n = g.face[flat[0].to_u64()]
+    let x = (if n.x.abs() < 0.8 { glb.Vec3.X } else { glb.Vec3.Y }).cross(n).normalize_or_zero()
+    let y = n.cross(x)
+    let rim: Vec<((f32, f32), (f32, f32), u32, u32)> = []
+    for t in flat { for c in t.to_u64() * 3..t.to_u64() * 3 + 3 { if g.flat_over(c) is .None { let (a, b) = (moved[c], moved[next(c)]); rim.push(((a.dot(x), a.dot(y)), (b.dot(x), b.dot(y)), g.at(c), g.at(next(c)))) } } }
+    let out: Vec<u32> = []
+    for i in 0..rim.len() { for j in 0..i {
+        let (a, b) = (rim[i], rim[j])
+        if a.2 == b.2 || a.2 == b.3 || a.3 == b.2 || a.3 == b.3 || !crossed(a.0, a.1, b.0, b.1) { continue }
+        for v in [a.2, a.3, b.2, b.3] { out.push(v) }
+    } }
+    if out.is_empty() { for t in flat { for c in t.to_u64() * 3..t.to_u64() * 3 + 3 { out.push(g.at(c)) } } }
+    out
+}
+/// The triangles that fill a loop in space with the least surface, by the numbers of its places: across a narrow ditch and never along it. Of three places at least.
+priv fn least_skin(p: [glb.Vec3]) -> Vec<(u64, u64, u64)> {
+    let m = p.len()
+    // Of each stretch of the loop, closed by a line from its first place to its last: how much surface it takes at least, and the third corner over that line.
+    let (cost, by): (Vec<f32>, Vec<u32>) = (Vec.filled(m * m, 0.0f32), Vec.filled(m * m, 0u32))
+    for wide in 2..m { for i in 0..m - wide {
+        let (j, least) = (i + wide, 1.0e30f32)
+        for k in i + 1..j {
+            let c = cost[i * m + k] + cost[k * m + j] + p[k].sub(p[i]).cross(p[j].sub(p[i])).length()
+            if c < least { least = c; by[i * m + j] = k.to_u32() }
+        }
+        cost[i * m + j] = least
+    } }
+    let (out, left): (Vec<(u64, u64, u64)>, Vec<(u64, u64)>) = ([], [(0, m - 1)])
+    let at_: u64 = 0
+    while at_ < left.len() {
+        let s = left[at_]
+        at_ += 1
+        if s.1 < s.0 + 2 { continue }
+        let k = by[s.0 * m + s.1].to_u64()
+        out.push((s.0, k, s.1))
+        left.push((s.0, k))
+        left.push((k, s.1))
+    }
+    out
+}
+/// Whether new triangles lie on their neighbours like a folded page; `tight` gets the places they come from, as far as those can still give way.
+priv fn Form.folds(f: Form, from: [(u32, u32)], part: [f32], mut tight: Map<u32, bool>) -> bool {
+    let size = f.size()
+    let place = glb.same_places(f.pos, std.f32.max(size * 0.000005, 1.0e-7))
+    let of: Map<u64, u32> = Map.new()
+    let across: Vec<glb.Vec3> = []
+    for t in 0..f.triangles() {
+        let (a, b, c) = (f.pos[f.idx[t * 3].to_u64()], f.pos[f.idx[t * 3 + 1].to_u64()], f.pos[f.idx[t * 3 + 2].to_u64()])
+        across.push(b.sub(a).cross(c.sub(a)))
+    }
+    for c in 0..f.idx.len() { of.insert(key(place[f.idx[c].to_u64()], place[f.idx[next(c)].to_u64()]), (c / 3).to_u32()) }
+    // Smaller ones nobody sees, and they have no way of their own to look.
+    let (crumb, any) = (size * size * 0.000002, false)
+    for c in 0..f.idx.len() {
+        let .Some(o) = of.lookup(key(place[f.idx[next(c)].to_u64()], place[f.idx[c].to_u64()])) else { continue }
+        let (p, q) = (across[c / 3], across[o.to_u64()])
+        let (l, m) = (p.length(), q.length())
+        if l < crumb || m < crumb || p.dot(q) > -0.3 * l * m { continue }
+        for v in [from[c / 3].0, from[c / 3].1, from[o.to_u64()].0, from[o.to_u64()].1] { if v != NOBODY && part[v.to_u64()] > 0.0 { tight.insert(v, true); any = true } }
+    }
+    any
+}

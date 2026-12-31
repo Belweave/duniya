@@ -9,11 +9,22 @@ pub struct Run {
     priv marks: u64 = 0
     /// The host makes what a place is seen and heard by a little at a time, and says itself how far that is. Else a place is ready in the tick after the game asked for it.
     makes: bool = false
+    /// A camera from outside sees it now (`take --scene FILE`), and none of the game's own scenes.
+    onlooks: bool = false
     /// The records come from a tape, and how far a place was is in them.
     taped: bool = false
     tape: sim.Tape = sim.Tape.new()
-    /// The hash of both halves after each tick.
+    /// The hash of both halves after each tick, when all of them are kept.
     hashes: Vec<u64> = []
+    /// What is kept of the ticks (`remembers.blood`), the world as it was where the tape begins and now and then since, and whether a tick could not be made.
+    remembers: Remembers = .All
+    priv wholes: Vec<Whole> = []
+    priv stopped: bool = false
+    /// The game has said that what is kept becomes a file (`kit.Say.hands_out_tape`), and nobody has made one since.
+    pub hands_out: bool = false
+    /// And that the next picture is kept as a file (`photos.blood`): until one was drawn. Only where the pictures go through a `Shutter`, which sets `shutter`: elsewhere none can be kept.
+    pub photo: Option<kit.Photo> = .None
+    pub shutter: bool = false
     before: Still = Still {}
     now: Still = Still {}
     /// Which bodies are elsewhere, or turned, since the tick before, by their places in `now`; and how often that was asked, more by two where everything may be (`settle`).
@@ -48,6 +59,14 @@ pub struct Run {
     parts: Shifted = Shifted {}
     /// What it shows beside what stands in the level (`forth.blood`).
     forth: Forth = Forth {}
+    /// What the game told its own shaders last (`kit.shader_numbers`).
+    numbers: Vec<[f32; 4]> = []
+    /// What it has let off (`bursts.blood`).
+    in_air: InAir = InAir {}
+    throngs: Option<Vec<kit.Throng>> = .None
+    throngs_wrong: str = ""
+    /// What it says sounds (`voiced.blood`).
+    voiced: Voiced = Voiced {}
     /// The camera as the game has it, after the tick before and after the last, and its numbers on their way there (`eyes.blood`).
     view: kit.View = kit.View {}
     view_before: kit.View = kit.View {}
@@ -63,6 +82,12 @@ pub struct Run {
     screen: kit.Screen = kit.Screen {}
     screen_before: kit.Screen = kit.Screen {}
     frame: kit.Frame = kit.Frame {}
+    /// How strongly the player wants to feel the pad, in hundredths: only what stands on the screen is told of it.
+    pub feels: u32 = 100
+    /// How many pictures a second are wanted now (rate.blood).
+    pub rate: core.Rate = .Display
+    /// How strong the low part of each sound is that a hum follows, 0 to 1, by whoever hears the run.
+    pub lows: Vec<(str, f32)> = []
     /// On a page: nobody has clicked or pressed anything yet. Only what stands on the screen is told of it.
     pub waits: bool = false
     /// Which lamp of the drawn light is meant by a place, where that is not the same (`took.blood`).
@@ -75,6 +100,8 @@ pub struct Run {
     scenes: Vec<kit.Scene> = []
     shots: Vec<ShotReady> = []
     through: Through = Through {}
+    /// Where a shot looks on from (`kit.Watch`), while the player's own camera is the one of the picture.
+    pub second: Option<camera.Pose> = .None
     carried: Hands3 = Hands3 {}
     priv grips: Vec<(u64, bloodgrip.Grip)> = []
     /// Where the player looked in the last tick.
@@ -119,15 +146,17 @@ pub fn Run.start(move room: Room) -> Run fails { phys.Refusal } {
 pub fn Run.tick(mut r: Run, input: sim.Input, session: play.Session) needs { api.Ask } fails { Stopped } { r.ticks([input], session)? }
 /// The same with a record a seat.
 pub fn Run.ticks(mut r: Run, given: [sim.Input], session: play.Session) needs { api.Ask } fails { Stopped } {
+    r.stopped = true
     let inputs = r.hears(given, session)?
     r.with_figure { mut m, mut w => m.numbers(mut w, session) }
     let edits = std.mem.take(mut r.edits)
     if !r.makes && !r.taped { edits.append_move(readied(r.room.world)) }
+    r.forgets()
     if (try r.tape.push_all(inputs, edits)) is .Err(why) { fail Stopped { why: "tick ${r.room.world.tick}: the tape cannot hold what the hands did: $why" } }
     try {
         session.step(mut r.room.world, r.tape.at(r.room.world.tick))?
         if session.missed() is .Some(m) { fail Stopped { why: "tick ${r.room.world.tick}: ${missed_why(r.hands, m)}" } }
-        session.snapshot(mut r.room.world, mut r.snap)?
+        r.remembers_tick(session)?
         let _ = r.is_where_it_is()
         r.was_seen = r.seen
         r.seen = scene.View.of({ i => session.ask(mut r.room.world, "view", i) })
@@ -143,7 +172,13 @@ pub fn Run.ticks(mut r: Run, given: [sim.Input], session: play.Session) needs { 
         api.Refused { why } => fail Stopped { why: "tick ${r.room.world.tick}: the game's half could not be packed: $why" },
         _ => fail Stopped { why: "tick ${r.room.world.tick}: the physics world or a walker refused" },
     }
+    r.stopped = false
     r.after_tick()
+    if r.room.speaks {
+        let feet = r.fallen()
+        let falls = falls_by(session, mut r.room.world, feet)
+        r.takes_falls(move falls)
+    }
 }
 
 /// The records as the image that runs now hears them: those of the time before games named their actions in its words, and those made with another image's hands with each action in its new
@@ -160,7 +195,7 @@ fn Run.hears(mut r: Run, given: [sim.Input], session: play.Session) -> Vec<sim.I
         if !was.is_empty() && was != r.hands.does { for i in mut out { i = renamed(i, was, r.hands.does) } }
     }
     let n = r.tape.len()
-    for i in 0..out.len() { out[i] = heard(r.bound, out[i], if n > 0 { r.tape.at(n - 1).input(i) } else { sim.Input {} }) }
+    for i in 0..out.len() { out[i] = heard(r.bound, out[i], if n > r.tape.first() { r.tape.at(n - 1).input(i) } else { sim.Input {} }) }
     try { r.tape.speaks(n, r.hands.text())? } catch { _ => fail Stopped { why: "the names of the game's actions are too long for a tape" } }
     out
 }
@@ -177,6 +212,14 @@ fn Run.asks_what_is_seen(mut r: Run, session: play.Session) needs { api.Ask } {
     r.moves_parts(parts_by(session, mut r.room.world))
     let shown = forth_by(session, mut r.room.world)
     r.takes_shown(move shown, r.room.world.tick)
+    if follows_point(r.room.world) { r.forth.arcs.bends.clear() }
+    r.numbers = numbers_by(session, mut r.room.world)
+    let gone_off = let_off_by(session, mut r.room.world)
+    r.takes_let_off(move gone_off, r.room.world.tick)
+    let throngs = throngs_by(session, mut r.room.world)
+    r.takes_throngs(move throngs)
+    let voices = voices_by(session, mut r.room.world, r.room.sounds)
+    r.takes_voices(move voices)
     // Out of `r` while it is asked with `r`'s world.
     if r.hands_from != session.id() || r.asks_scenes {
         r.asks_scenes = false
@@ -214,7 +257,7 @@ fn Run.with_figure(mut r: Run, f: (mut Moving, mut sim.World) -> ()) {
 }
 
 fn Run.after_tick(mut r: Run) {
-    r.hashes.push(r.snap.hash())
+    if r.remembers is .All { r.hashes.push(r.snap.hash()) }
     if r.tape.len() > 0 && r.room.light.torch { r.torch.tick(r.tape.at(r.tape.len() - 1).input(0), r.room.speaks, r.say.torch) }
     if r.tape.len() > 0 { r.looks_by(r.tape.at(r.tape.len() - 1).input(0)) }
     if !r.panes.is_empty() && r.tape.len() > 0 { for i in 1..r.room.world.seats.len() { if look_in(r.tape.at(r.tape.len() - 1).input(i)) is .Some(l) { r.others_look(i, l) } } }
@@ -255,7 +298,8 @@ pub fn Run.follow(mut r: Run) {
     let _ = r.is_where_it_is()
     if r.room.world.frame.again { r.begins_again(); return }
     let was = std.mem.replace(mut r.now, r.still(r.view))
-    r.before = was
+    let old = std.mem.replace(mut r.before, move was)
+    let from_point = follows_point(r.room.world)
     // What the picture is about is said after the tick, and that of the tick before was said then.
     if r.room.players() is .None { r.before.walker = about_of(r.view_before) }
     r.landed = 0.0
@@ -276,6 +320,7 @@ pub fn Run.follow(mut r: Run) {
         if a == b { continue }
         r.stirred.push(i.to_u32())
         if a.body == b.body && b.position.sub(a.position).length_squared() > LEAPS * LEAPS { r.before.bodies[i] = b }
+        else if !from_point && a.body == b.body && i < old.bodies.len() && old.bodies[i].body == a.body { r.now.arcs.learn(i, old.bodies[i].position, a.position, b.position) }
     }
     // Before those who were put elsewhere are drawn as if they had always been there.
     r.carries()
@@ -290,6 +335,8 @@ pub fn Run.heed(mut r: Run, move said: Option<kit.Say>) {
     r.dims_before = std.mem.take(mut r.dims)
     let now = r.understood(move said ?? kit.Say {})
     r.say_before = std.mem.replace(mut r.say, move now)
+    if r.say.hands_tape == .Some(true) { r.hands_out = true }
+    if r.shutter && r.say.photo is .Some(p) { r.photo = .Some(p.clone()) }
     for l in r.room.light.lamps { r.dims.push(l.unsaid()) }
     for d in r.say.dims { if d.lamp < r.dims.len() { r.dims[d.lamp] = std.f32.clamp(d.to, 0.0, 8.0) } }
 }
@@ -314,7 +361,8 @@ pub fn Run.settle(mut r: Run) {
     r.stirred.clear()
     r.landed = 0.0
     r.leapt = false
-    if r.room.walks { r.with_figure { mut m, mut w => m.settle(w) } }
+    let built = if r.room.player is .Some(p) { p.build } else { kit.Build {} }
+    if r.room.walks { r.with_figure { mut m, mut w => m.measure = Measure.of(built); m.settle(w) } }
     r.others_settle()
     r.carried_back()
     r.panes_settle()
@@ -377,6 +425,7 @@ fn Run.look_whole(mut r: Run, look: camera.Look, t: f32, seconds: f32) -> camera
     // At the very first picture nobody has made a tick.
     if r.room.world.tick == 0 { r.looked = look }
     r.carries()
+    r.second = .None
     let seen = r.by_view(look, t, seconds)
     seen = r.by_hand(seen, t)
     let inside = r.inside_of(t)
@@ -396,6 +445,7 @@ fn Run.look_whole(mut r: Run, look: camera.Look, t: f32, seconds: f32) -> camera
     if v.eyes < 1.0 {
         pose.eye = camera.in_sight(pose.eye, inside, ball, camera.eased(v.eyes)) { from, radius, along => free(r.room.world.physics, from, radius, along) }
     }
+    if r.peeled() is .Some(p) { if p.own { return seen }; if p.watch is .Some(w) { if w.rides { pose.eye = pose.eye.add(seen.pose.eye) }; r.second = .Some(pose); return seen } }
     // What is said of the player's camera is said of the picture: how far it is from the walker, and nothing is in the way of a scene's.
     camera.Seen { pose, away: pose.eye.sub(inside).length(), blocked: seen.blocked && v.eyes < 1.0, jumped: seen.jumped && v.eyes < 1.0 || r.through.of != shot && r.through.part >= 1.0 && v.eyes >= 1.0 }
 }

@@ -9,9 +9,10 @@ fn Mixer.arrange(mut m: Mixer) {
     for i in 0..m.busy {
         if !m.slots[i].on { continue }
         let s = m.slots[i]
-        let level = std.f32.max(s.now.gl, s.now.gr) * std.f32.max(s.gain, s.gain_to) * s.loud
+        let level = std.f32.max(s.now.gl, s.now.gr) * std.f32.max(s.gain, s.gain_to) * std.f32.max(m.dials[s.dial].now, m.dials[s.dial].to) * s.loud
         s.score = to_db(level) + s.priority * 0.6
         s.chosen = level > 0.00003 && !s.paused && s.start < m.now + BLOCK
+        s.left_out = false
         m.slots[i] = s
         if s.chosen { m.scores.push(s.score) }
     }
@@ -23,7 +24,7 @@ fn Mixer.arrange(mut m: Mixer) {
     for i in 0..m.busy { if m.slots[i].on && m.slots[i].chosen && m.slots[i].score > bar { ties -= 1 } }
     for i in 0..m.busy { if m.slots[i].on && m.slots[i].chosen && m.slots[i].score <= bar {
         m.slots[i].chosen = m.slots[i].score == bar && ties > 0
-        if m.slots[i].chosen { ties -= 1 }
+        if m.slots[i].chosen { ties -= 1 } else { m.slots[i].left_out = true; if !m.felt.is_empty() { m.felt[i].left = true } }
     } }
 }
 /// The `k`th highest of `x`, 1 being the highest. It changes the order of `x` and asks for no memory: a heap, and `k` taken from its top.
@@ -169,47 +170,92 @@ fn Mixer.mix_voice(mut m: Mixer, i: u64) {
     if s.start >= m.now + BLOCK { return }
     let lead = if s.start > m.now { s.start - m.now } else { 0 }
     // All that glides moves once a block.
-    let gain0 = s.gain * s.live
+    let dial = m.dials[s.dial]
+    let gain0 = s.gain * s.live * s.leased * dial.was
+    s.leased = if s.lease > 0 && m.now > s.lease { std.f32.max(s.leased - LEASE_FALLS, 0.0) } else { std.f32.min(s.leased + LEASE_FALLS * 4.0, 1.0) }
     if s.gain < s.gain_to { s.gain = std.f32.min(s.gain + s.gain_step, s.gain_to) } else { s.gain = std.f32.max(s.gain - s.gain_step, s.gain_to) }
     s.live = if s.chosen { std.f32.min(s.live + 0.5, 1.0) } else { std.f32.max(s.live - 0.5, 0.0) }
-    let gain1 = s.gain * s.live
+    let gain1 = s.gain * s.live * s.leased * dial.now
     let rate0 = s.rate * s.pitch * s.was.pitch
-    s.pitch += (s.pitch_to - s.pitch) * 0.15
-    if (s.pitch - s.pitch_to).abs() < 0.0001 { s.pitch = s.pitch_to }
+    if s.pitch_left > 0 {
+        s.pitch = if s.pitch_left == 1 { s.pitch_to } else { s.pitch + (s.pitch_to - s.pitch) / s.pitch_left.to_f32() }
+        s.pitch_left -= 1
+    }
     let rate1 = s.rate * s.pitch * s.now.pitch
     if s.fresh { rate0 = rate1 }
+    if s.slip != 0.0 {
+        let by = s.slip.clamp(-SLIPS, SLIPS)
+        s.slip -= by
+        rate1 *= 1.0 - by / BLOCK.to_f32()
+        rate0 = rate1
+    }
     if s.paused && s.live == 0.0 && gain0 == 0.0 {
-        if s.ending { s.on = false }
+        if s.ending { s.on = false; m.rig_free(s.rig) }
         m.slots[i] = s
         return
     }
     let c = s.index
-    let wide = m.sounds[c].r.len() > 0
+    let wide = m.sounds[c].is_wide()
     let (a, b) = (m.sounds[c].loop_start, m.sounds[c].loop_end)
     let end = if s.looped && b > 0 { b } else { m.sounds[c].frames }
     let turn = if s.looped { (if b > 0 { b - a } else { m.sounds[c].frames }).to_i64() << 32 } else { 0 }
     let stop = end.to_i64() << 32
     let (alive, loud) = (true, 0.0f32)
+    let round = s.round[1] > 0 && !s.looped
+    if round { end = m.sounds[c].frames; stop = end.to_i64() << 32 }
     if gain0 == 0.0 && gain1 == 0.0 {
         // A voice that nobody hears only keeps its place in the sound.
-        s.pos += fixed_step(rate1) * (BLOCK - lead).to_i64()
-        while turn > 0 && s.pos >= stop { s.pos -= turn }
-        alive = s.pos < stop
+        if s.rig > 0 { if m.sounds[c].made is .Some(made) { alive = m.rigs[s.rig.to_u64() - 1].skip_block(made, rate1 / s.rate, lead) } } else {
+            if m.sounds[c].flows { s.read = m.sounds[c].written - std.num.min(m.sounds[c].written, s.ready) } else {
+                // Sum exactly the steps read_clip would take. Using only the last rate loses phase on every glide.
+                let (n, first) = ((BLOCK - lead).to_i64(), fixed_step(rate0))
+                let by = (fixed_step(rate1) - first) / BLOCK.to_i64()
+                s.pos += n * first + by * (n * (n - 1) / 2)
+                while turn > 0 && s.pos >= stop { s.pos -= turn }
+                if round { s.pos = gone_round(s.pos, s.round) }
+                alive = s.pos < stop
+            }
+        }
     } else {
         let p = s.pos
-        alive = read_clip(m.sounds[c].l, stop, turn, mut p, fixed_step(rate0), fixed_step(rate1), lead, mut m.xl[HISTORY..HISTORY + BLOCK])
-        if wide {
+        if s.long { alive = m.long_block(mut s, rate0, rate1, lead); p = s.pos } else if s.rig > 0 { if m.sounds[c].made is .Some(made) { alive = m.rigs[s.rig.to_u64() - 1].run_block(made, rate1 / s.rate, lead, mut m.rows, mut m.xl[HISTORY..HISTORY + BLOCK]) } } else if m.sounds[c].flows { flow_block(mut s, m.sounds[c].l, m.sounds[c].written, lead, mut m.xl[HISTORY..HISTORY + BLOCK]) } else { alive = read_clip(m.sounds[c].l, stop, turn, mut p, fixed_step(rate0), fixed_step(rate1), lead, mut m.xl[HISTORY..HISTORY + BLOCK]) }
+        if wide && !s.long {
             p = s.pos
             let _ = read_clip(m.sounds[c].r, stop, turn, mut p, fixed_step(rate0), fixed_step(rate1), lead, mut m.xr[HISTORY..HISTORY + BLOCK])
+        }
+        if round && s.rig == 0 && !s.long {
+            // Before it goes round, what comes before the first moment is blended in under what comes before the second: no seam is heard.
+            let (soft, from) = (seam(s.round).to_i64() << 32, s.pos)
+            if p >= (s.round[1].to_i64() << 32) - soft {
+                let span = (s.round[1] - s.round[0]).to_i64() << 32
+                for side in 0..(if wide { 2u64 } else { 1 }) {
+                    let (q, other) = (from - span, [0.0f32; 128])
+                    let _ = read_clip(if side == 0 { m.sounds[c].l } else { m.sounds[c].r }, stop, 0, mut q, fixed_step(rate0), fixed_step(rate1), lead, mut other)
+                    if side == 0 { blended(from, p, s.round[1], soft, lead, other, mut m.xl[HISTORY..HISTORY + BLOCK]) } else { blended(from, p, s.round[1], soft, lead, other, mut m.xr[HISTORY..HISTORY + BLOCK]) }
+                }
+                p = gone_round(p, s.round)
+                alive = true
+            }
         }
         s.pos = p
         for k in 0..lead {
             m.xl[HISTORY + k] = 0.0
             m.xr[HISTORY + k] = 0.0
         }
+        if !(s.filter.pass is .All) || s.wet != 0.0 { filtered(mut s, wide, mut m.xl[HISTORY..HISTORY + BLOCK], mut m.xr[HISTORY..HISTORY + BLOCK]) }
+        // One number that is none, or beyond all sense, ends this voice before it gets into anything that rings.
+        if !sane(m.xl[HISTORY..HISTORY + BLOCK]) || (wide && !sane(m.xr[HISTORY..HISTORY + BLOCK])) {
+            m.bad += 1
+            m.rig_free(s.rig)
+            s.on = false
+            m.slots[i] = s
+            return
+        }
         m.mixed += 1
         for k in 0..BLOCK / 4 { loud += m.xl[HISTORY + k * 4] * m.xl[HISTORY + k * 4] }
         let (e0, e1) = (if s.fresh { s.now } else { s.was }, s.now)
+        if !m.felt.is_empty() { m.felt[i].feels(m.xl[HISTORY..HISTORY + BLOCK], gain1 * std.f32.max(e1.gl, e1.gr)) }
+        if !m.lows.is_empty() { m.lows[i].hears(m.xl[HISTORY..HISTORY + BLOCK], gain1 * std.f32.max(e1.gl, e1.gr)) }
         if s.placed {
             if wide { for k in HISTORY..HISTORY + BLOCK { m.xl[k] = (m.xl[k] + m.xr[k]) * 0.5 } }
             copy(mut m.xl[0..HISTORY], m.past[i * HISTORY..(i + 1) * HISTORY])
@@ -232,9 +278,95 @@ fn Mixer.mix_voice(mut m: Mixer, i: u64) {
     s.vu += ((loud / (BLOCK / 4).to_f32()).sqrt() * gain1 - s.vu) * 0.25
     s.fresh = false
     s.was = s.now
-    if !alive || (s.ending && s.gain == 0.0) { s.on = false }
+    if !alive || (s.ending && s.gain == 0.0) { s.on = false; m.rig_free(s.rig) }
     m.slots[i] = s
 }
+/// One block of a voice, as loud as the ears get it.
+/// The low part of a block as it goes to the ears: twice through a filter at 120 turns a second, and how strong that is, quick up and slower down.
+fn Low.hears(mut l: Low, x: [f32], gain: f32) {
+    let sum: f32 = 0.0
+    for v in x { l.a += (v * gain - l.a) * 0.0156; l.b += (l.a - l.b) * 0.0156; sum += l.b * l.b }
+    let now = (sum / x.len().to_f32()).sqrt()
+    l.is += (now - l.is) * if now > l.is { 0.5 } else { 0.12 }
+}
+fn Felt.feels(mut f: Felt, x: [f32], gain: f32) {
+    if f.ring.is_empty() { f.ring = Vec.filled(FELT, 0.0f32) }
+    for v in x { let y = v * gain; f.ring[f.at % FELT] = y; f.at += 1; f.sum += y * y }
+    f.n += x.len().to_u32()
+}
+/// Samples in a block by which a voice that slips is slower or faster: a thousandth, 1.7 cents.
+const SLIPS: f32 = 0.128
+/// Frames over which the end of a round goes over into its beginning: 10 ms, or as much as there is before the beginning.
+fn seam(round: [u64; 2]) -> u64 { std.num.min(480u64, std.num.min(round[0], (round[1] - round[0]) / 2)) }
+fn gone_round(pos: i64, round: [u64; 2]) -> i64 {
+    let (p, end, span) = (pos, round[1].to_i64() << 32, (round[1] - round[0]).to_i64() << 32)
+    while p >= end { p -= span }
+    p
+}
+/// Goes from `x` to `other` over the `soft` before `end`; `from` and `to` are where the voice is in its clip at both ends of the block.
+fn blended(from: i64, to: i64, end: u64, soft: i64, lead: u64, other: [f32], mut x: [f32]) {
+    let (a, b) = ((from >> 16).to_f64(), (to >> 16).to_f64())
+    let (last, long) = ((end.to_i64() << 16).to_f64(), std.num.max(soft >> 16, 1i64).to_f64())
+    for k in lead..BLOCK {
+        let p = a + (b - a) * (k - lead).to_f64() / (BLOCK - lead).to_f64()
+        let w = std.f64.clamp(1.0 - (last - p) / long, 0.0, 1.0).to_f32()
+        x[k] += (other[k] - x[k]) * w
+    }
+}
+/// The next block of a sound that is handed over. Where the pieces do not come it goes down and waits until enough lies ready, a little more than before;
+/// where too much has piled up it goes on with the newest.
+fn flow_block(mut s: Slot, ring: [f32], written: u64, lead: u64, mut x: [f32]) {
+    for k in 0..BLOCK { x[k] = 0.0 }
+    let rises = s.runs_dry
+    let have = written - std.num.min(s.read, written)
+    if rises { if have < s.ready { return }; s.runs_dry = false; s.read = written - s.ready; have = s.ready }
+    let n = std.num.min(have, BLOCK - lead)
+    for k in 0..n { x[lead + k] = ring[(s.read + k) % RING] }
+    s.read += n
+    let left = have - n
+    let falls = left < BLOCK || left > s.ready + 4000
+    if rises { for k in 0..n { x[lead + k] *= (k + 1).to_f32() / n.to_f32() } }
+    if falls {
+        for k in 0..n { x[lead + k] *= 1.0 - (k + 1).to_f32() / n.to_f32() }
+        s.runs_dry = true
+        if left < BLOCK { s.ready = std.num.min(s.ready + 400, 4800u64) } else { s.read = written - s.ready }
+    }
+}
+/// How much of a voice goes in a block once its lease is over: a quarter of a second to nothing. It is back four times as fast.
+const LEASE_FALLS: f32 = 0.0107
+/// A voice's own filter. One that comes, goes or becomes another kind does so over a few blocks, beside the sound as it was.
+@overflow(wrap) fn filtered(mut s: Slot, wide: bool, mut l: [f32], mut r: [f32]) {
+    let f = s.filter
+    if s.wet == 0.0 {
+        s.runs = f.pass
+        s.t1 = [0.0; 2]
+        s.t2 = [0.0; 2]
+        s.open = 0.0
+        if s.fresh { s.wet = 1.0 }
+    }
+    if s.runs is .All { return }
+    let g1 = std.f32.tan(3.1415927 * f.hz / SR)
+    let g0 = if s.open == 0.0 { g1 } else { s.open }
+    // Not all of the way in one block: a jump of the number is a slide of a few milliseconds.
+    if !(f.pass is .All) { g1 = g0 + (g1 - g0) * 0.4 } else { g1 = g0 }
+    let w1 = if f.pass == s.runs { std.f32.min(s.wet + 0.25, 1.0) } else { std.f32.max(s.wet - 0.25, 0.0) }
+    one_side(mut s, 0, g0, g1, w1, mut l)
+    if wide { one_side(mut s, 1, g0, g1, w1, mut r) }
+    s.open = g1
+    s.wet = w1
+}
+@overflow(wrap) fn one_side(mut s: Slot, side: u64, g0: f32, g1: f32, w1: f32, mut x: [f32]) {
+    let dry: [f32; 128] = [0.0; 128]
+    copy(mut dry, x)
+    let (a, b) = (s.t1[side], s.t2[side])
+    swept_through(s.runs, g0, g1, 1.0 / s.filter.q, mut a, mut b, mut x)
+    s.t1[side] = a
+    s.t2[side] = b
+    if s.wet == 1.0 && w1 == 1.0 { return }
+    let (w, dw) = (s.wet, (w1 - s.wet) / BLOCK.to_f32())
+    for k in 0..BLOCK { w += dw; x[k] = dry[k] + (x[k] - dry[k]) * w }
+}
+fn sane(x: [f32]) -> bool { let t: f32 = 0.0; for v in x { t += v * v }; t < 1.0e12 }
 @overflow(wrap) fn add_line(x: [f32], g0: f32, g1: f32, mut out: [f32]) {
     let d = (g1 - g0) / BLOCK.to_f32()
     let y = x[0..BLOCK]
@@ -291,6 +423,7 @@ fn Mixer.block(mut m: Mixer) {
         for x in mut n.r { x = 0.0 }
     }
     m.mixed = 0
+    for k in mut m.dials { k.was = k.now; k.now = if (k.to - k.now).abs() < 0.0001 { k.to } else { k.now + (k.to - k.now) * 0.25 } }
     let head = m.head.clamp(0.0, 1.0)
     while m.busy > 0 && !m.slots[m.busy - 1].on { m.busy -= 1 }
     for i in 0..m.busy { if m.slots[i].on && m.slots[i].start < m.now + BLOCK {
@@ -333,10 +466,21 @@ fn Mixer.mix_bus(mut m: Mixer, i: u64) {
         m.nodes[i].r = move r
     }
     let hold = m.nodes[i].ducked
-    if m.nodes[i].duck is .Some(d) {
-        let on = to_db(m.nodes[d.by.id.to_u64()].level) > d.threshold_db
-        let goal = if on { d.amount_db } else { 0.0 }
-        hold += (goal - hold) * std.f32.min(BLOCK.to_f32() / SR / std.f32.max(if goal > hold { d.attack } else { d.release }, 0.003), 1.0)
+    if !m.nodes[i].ducks.is_empty() {
+        let (goal, most) = (0.0f32, 0u64)
+        for k in 0..m.nodes[i].ducks.len() {
+            let d = m.nodes[i].ducks[k]
+            let on = to_db(m.nodes[d.by.id.to_u64()].level) > d.threshold_db
+            if on && d.amount_db > goal { goal = d.amount_db; most = k }
+        }
+        // One that pushed deeper and is quiet now says how fast it comes back, until it is where the others have it.
+        if goal > 0.0 && goal > hold - 0.1 { m.nodes[i].pusher = most }
+        let by = m.nodes[i].ducks[std.num.min(m.nodes[i].pusher, m.nodes[i].ducks.len() - 1)]
+        hold += (goal - hold) * std.f32.min(BLOCK.to_f32() / SR / std.f32.max(if goal > hold { by.attack } else { by.release }, 0.003), 1.0)
+        m.nodes[i].ducked = hold
+    } else if hold > 0.0 {
+        // Nobody pushes it any more.
+        hold = if hold < 0.01 { 0.0 } else { hold - hold * BLOCK.to_f32() / SR / 0.1 }
         m.nodes[i].ducked = hold
     }
     let goal = if m.heard(i) { m.nodes[i].gain * db(-hold) } else { 0.0 }

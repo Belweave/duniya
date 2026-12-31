@@ -1,5 +1,7 @@
 # More commands
 
+**How is something done?** `duniya guide` and your own words: `duniya guide a boss with a health bar`. `duniya guide how` lists the pages.
+
 `duniya describe` lists them all, `duniya describe NAME --full` says everything about one. Add `--json` for one JSON answer.
 
 **Views.** In a game of your own `look` is what the player sees, lit. In the test room it frames what can move. Or say where to stand, in either:
@@ -43,6 +45,10 @@ The stick is the game's own: `forward` is up on it, and where that leads is said
 
 **What the kit has.** `duniya words` lists it, `duniya words lantern` says one with its fields. The words are read from the engine's own sources.
 
+**A place larger than the chip.** `duniya cells land/coast.land` cuts a land (the engine's `pkg/land`) into cells with three finenesses, as `land/coast.pages`, and answers the line for the light:
+`streams: .Some(kit.Streams { file: "land/coast.pages", megabytes: 48.0 })`. Then only what the picture needs is on the chip, the coarsest form of everything always. It is a matter of what is seen: the world, its
+bodies and every hash stay as they are. `way:` in it is a road or a rail that the game knows one goes along. Cut it again whenever the land was made anew.
+
 **A page.** `duniya page`, in a game's folder, makes `out/` + the game's name + ` page`: files for any web server, from any path. The answer has the size, the
 browser it was tried in, a picture from that browser, and the line that shows it on this machine. With no browser here `--untried` makes it all the same, and says so.
 
@@ -62,6 +68,8 @@ After you have changed the game, `duniya tape-run tapes/try-1.tape --anew --repl
 printf 'move gym/crate-1 --to 0,3,-4.5\nstep 60\n' > drop-crate.txt
 duniya run drop-crate.txt --rollback
 ```
+
+**A test of a game** is such a file with questions in it: `game-state score --equals 80`, `game-state gate --least 0.99`. One that does not hold is refused, `run` stops there with its line, and the exit code is not 0.
 
 **What a frame costs.** `duniya film out/f.mp4 --ticks 120` says it in `cost`, by the chip's own clock; `measure` is only the world's.
 

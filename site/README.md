@@ -20,6 +20,7 @@ It needs Bun, and for a release the demos, which are made first and are in no re
 | `src/feel.ts` | Springs for the eye and the hand: the drop when touched, lanterns, rings on the water, who looks where |
 | `src/page.ts`, `src/define.ts`, `src/twin.ts` | The exhibits |
 | `demos/` | [The page of demos](https://duniya.belweave.com/demos/), in plain HTML and CSS. Each demo is a folder of its own under it, a page that `duniya page` or `pkg/page` made |
+| `tools/` | The card and the head of [Dhak's page](https://duniya.belweave.com/tools/dhak/). The page itself is made in Dhak's own folder: `bin/dhak live PATH/out/tools/dhak.html` |
 | `brand/` | The mark. `brand/sheet.html` shows every size and ground |
 | `engine/` | Real pictures from the engine: two from `duniya look`, and the stall of [`examples/ramen`](../examples/ramen/) |
 

@@ -181,6 +181,8 @@ somebody still has the picture.
 
 ## Sounds of its own
 
+This is for files that go round or are struck once. For sounds that change while they sound, made with no file, or kept to a beat: `SOUND.md`.
+
 WAV files in a folder `sounds/` beside `game/`, and `sounds/CREDITS.txt` that says where each is from and on what terms: it goes into the app. In `level.blood`, beside `people`:
 
 ```blood

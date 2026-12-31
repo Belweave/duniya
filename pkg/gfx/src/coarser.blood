@@ -8,7 +8,7 @@ pub struct Coarser { pub solid: Solid, pub errors: [f32; 3], pub shape: f32 }
 
 /// A mesh with fewer triangles has little to give, and one with more would keep a level waiting.
 const COARSER_FROM: u64 = 128
-const COARSER_TO: u64 = 200000
+const COARSER_TO: u64 = 400000
 /// How much brighter or darker each of the three kinds of surface gets where its normal turns (`shine_of`): the most of its kind. What shines more than the last is always drawn as it is.
 const SHINES: [f32; 3] = [1.5, 6.0, 40.0]
 const NO_KIND: u8 = 3
@@ -19,7 +19,8 @@ fn shine_kind(m: Material) -> u8 {
     if m.cut > 0.0 || m.clear > 0.0 { NO_KIND } else if shine <= SHINES[0] { 0 } else if shine <= SHINES[1] { 1 } else if shine <= SHINES[2] { 2 } else { NO_KIND }
 }
 
-/// Makes the coarser meshes of this one, if it is worth it: about three microseconds a triangle on an M4. The same mesh gets the same bytes on every machine. A mesh that goes with bones gets none.
+/// Makes the coarser meshes of this one, if it is worth it: about three microseconds a triangle on an M4. The same mesh gets the same bytes on every machine. One that hangs on joints keeps more where
+/// it bends: what looks right while it stands straight would be cut short at the knee.
 /// `plain`: no picture lies on it, so where on a picture its corners are does not matter, and a round thing has no seam.
 pub fn Solid.coarsen(mut s: Solid, plain: bool = false) {
     let began = s.begins_coarser(plain)
@@ -45,8 +46,9 @@ pub fn Coarsening.step(mut c: Coarsening, mut all: Vec<Solid>, work: u64) -> boo
     false
 }
 fn Solid.begins_coarser(mut s: Solid, plain: bool) -> Option<fewer.Chain> {
+    if s.as_it_is { return .None }
     s.coarser.clear()
-    if s.triangles() < COARSER_FROM || s.triangles() > COARSER_TO || !s.joints.is_empty() || s.fault() is .Some(_) { return .None }
+    if s.triangles() < COARSER_FROM || s.triangles() > COARSER_TO || s.fault() is .Some(_) { return .None }
     let (low, high) = (s.points[0], s.points[0])
     for p in s.points { low = v3(std.f32.min(low.x, p.x), std.f32.min(low.y, p.y), std.f32.min(low.z, p.z)); high = v3(std.f32.max(high.x, p.x), std.f32.max(high.y, p.y), std.f32.max(high.z, p.z)) }
     let (centre, radius) = (low.add(high).scale(0.5), 0.0f32)
@@ -77,20 +79,27 @@ fn Solid.welded(s: Solid, plain: bool, centre: V3, radius: f32) -> fewer.Soup {
     let grid = 50000.0 / radius
     for p in s.points { let d = p.sub(centre); for x in [d.x, d.y, d.z] { words.push((x * grid + 60000.37).to_u32()) } }
     let (place, first) = fewer.weld(n, 3, words)
-    let looks: Vec<u32> = Vec.with_capacity(n * 10)
+    let looks: Vec<u32> = Vec.with_capacity(n * 11)
     let attr: Vec<f32> = Vec.with_capacity(n * fewer.ATTRS)
     for i in 0..n {
         let c = if s.colours.is_empty() { Colour { r: 1.0, g: 1.0, b: 1.0 } } else { s.colours[i] }
         let uv = if plain || s.uvs.is_empty() { [0.0f32, 0.0] } else { s.uvs[i] }
         looks.push(place[i])
+        looks.push(if s.parts.is_empty() { 0 } else { s.parts[i].to_u32() })
         for x in [s.normals[i].x, s.normals[i].y, s.normals[i].z, c.r, c.g, c.b, if !s.mirrored.is_empty() && s.mirrored[i] { 1.0 } else { 0.0 }, uv[0], uv[1]] { looks.push((x + 0.0).to_bits()); attr.push(x) }
     }
-    let (corner, from) = fewer.weld(n, 10, looks)
-    let out = fewer.Soup { locked: Vec.filled(first.len(), false) }
+    let (corner, from) = fewer.weld(n, 11, looks)
+    let out = fewer.Soup { locked: Vec.filled(first.len(), false), limp: if s.limp > 0 { s.limp } else { std.u32.MAX } }
     for i in first { for x in [s.points[i.to_u64()].x, s.points[i.to_u64()].y, s.points[i.to_u64()].z] { out.pos.push(x) } }
     for i in from {
         out.wpos.push(place[i.to_u64()])
         out.src.push(i)
+        if !s.joints.is_empty() {
+            let (j, w) = (s.joints[i.to_u64()], s.weights[i.to_u64()])
+            let (sum, k) = (std.f32.max(w[0] + w[1] + w[2] + w[3], 0.0001), 0u32)
+            for n in 0u64..4 { k |= (std.f32.clamp(w[n] / sum, 0.0, 1.0) * 255.0 + 0.5).to_u32() << (8 * n.to_u32()) }
+            for x in [j[0] | j[1] << 16, j[2] | j[3] << 16, k] { out.skin.push(x) }
+        }
         for k in 0..fewer.ATTRS { out.attr.push(attr[i.to_u64() * fewer.ATTRS + k]) }
     }
     for c in s.corners { out.tri.push(corner[c.to_u64()]) }
@@ -108,6 +117,8 @@ fn Solid.from_soup(s: Solid, l: fewer.Soup) -> Solid {
         if !s.uvs.is_empty() { o.uvs.push([l.attr[a + 7], l.attr[a + 8]]) }
         if !s.colours.is_empty() { o.colours.push(Colour { r: l.attr[a + 3], g: l.attr[a + 4], b: l.attr[a + 5] }) }
         if !s.mirrored.is_empty() { o.mirrored.push(s.mirrored[was]) }
+        if !s.parts.is_empty() { o.parts.push(s.parts[was]) }
+        if !s.joints.is_empty() { o.joints.push(s.joints[was]); o.weights.push(s.weights[was]) }
     }
     o
 }
@@ -117,7 +128,9 @@ fn FramePack.lay_coarser(mut k: FramePack, s: Solid, spans: [SolidSpan]) {
     for c in s.coarser {
         let (points, corners) = taken(spans, k.coarser)
         let it = spans[spans.len - 1]
-        k.coarser.push(SolidSpan { first_corner: corners.to_u32(), corners: c.solid.corners.len().to_u32(), first_point: points.to_u32(), points: c.solid.points.len().to_u32(), centre: it.centre, radius: it.radius, errors: c.errors, shape: c.shape, finer: spans.len.to_u32() })
+        k.coarser.push(SolidSpan { first_corner: corners.to_u32(), corners: c.solid.corners.len().to_u32(), first_point: points.to_u32(), points: c.solid.points.len().to_u32(), centre: it.centre, radius: it.radius, errors: c.errors, shape: c.shape, finer: spans.len.to_u32()
+            // Its points lie behind those of the mesh, and their skin behind its skin: so one number says how far off the skin is for all of them (hung.blood).
+            skin: if it.skin > 0 { it.skin + points.to_u32() - it.first_point } else { 0 }, bones: it.bones, dyes: it.dyes })
     }
 }
 /// The first point and the first corner that no mesh has.

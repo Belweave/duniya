@@ -1,0 +1,197 @@
+/// PAGES: one file with the heavy data of a place, cut so that each part can come and go by itself. Before the pages lies a list of everything there is (the items, their finenesses, each page's place,
+/// size and name), and it alone is read at first; then the floors, one behind the other, so that they are one read; then the next fineness of everything, neighbours beside each other, for those are wanted together; and so on.
+///
+/// A page is what the chip wants, to the byte, in one or two blocks of rows of whole words: points and corners, places, the dots of a picture. Packed it is about a third (`squeezed`). Its name is the hash of
+/// what is in it, so a page that came wrong is known, and two that are the same are one.
+namespace stream
+
+/// A page before it is packed: rows of `wide` bytes, and behind them rows of `wide2`. Both are multiples of 4.
+pub struct Block { pub wide: u32 = 4, pub bytes: Vec<u8> = [] }
+pub struct Raw { pub first: Block, pub second: Block = Block {} }
+pub fn Raw.len(r: Raw) -> u64 { r.first.bytes.len() + r.second.bytes.len() }
+
+/// Where a page lies in the file, packed; what it is unpacked: `rows` of `wide` bytes, then `rows2` of `wide2`.
+@derive(Copy, Eq, Show) pub struct Page { pub hash: u64, pub at: u64, pub packed: u32, pub rows: u32, pub wide: u32, pub rows2: u32, pub wide2: u32 }
+pub fn Page.bytes(p: Page) -> u32 { p.rows * p.wide + p.rows2 * p.wide2 }
+
+/// The list at the head of a file. `kinds`: what an item is of, by name (`Item.kind`).
+pub struct Book { pub kinds: Vec<str> = [], pub items: Vec<Item> = [], pub fines: Vec<Fine> = [], pub pages: Vec<Page> = [], pub floors: u32 = 0, pub head: u64 = 0 }
+pub fn Book.loads(b: Book) -> Vec<Load> { [Load { packed: p.packed, bytes: p.bytes(), rows: p.rows, rows2: p.rows2 } for p in b.pages] }
+pub fn Book.keeper(b: Book, room: Room = Room {}, taste: Taste = Taste {}) -> Keeper { Keeper.new(b.items.clone(), b.fines.clone(), b.loads(), room, taste) }
+
+/// Why bytes are no such file, or no such page.
+@derive(Eq, Show) pub struct Damaged { pub why: str }
+
+const HEAD: str = "DUNPAGE1"
+
+/// Column by column: each word less the word above it, its four bytes apart, and then packed. What is laid out for the chip changes little from row to row, and packs to a third that way.
+pub fn squeezed(b: Block) -> Vec<u8> {
+    let (wide, n) = (b.wide.to_u64(), b.bytes.len() / b.wide.to_u64())
+    let words = wide / 4
+    let flat: Vec<u8> = Vec.filled(n * wide, 0u8)
+    for c in 0..words {
+        let last: u32 = 0
+        for i in 0..n {
+            let x = std.bytes.load_u32_le(b.bytes, i * wide + c * 4)
+            let d = less(x, last)
+            last = x
+            let z = d << 1 ^ (if d >> 31 != 0 { 0xFFFF_FFFF } else { 0 })
+            for k in 0u64..4 { flat[(c * 4 + k) * n + i] = (z >> (8 * k.to_u32()) & 0xFF).to_u8() }
+        }
+    }
+    std.compress.deflate.deflate_level(flat, 6)
+}
+@overflow(wrap) fn less(a: u32, b: u32) -> u32 { a - b }
+@overflow(wrap) fn more(a: u32, b: u32) -> u32 { a + b }
+fn unsqueezed(packed: [u8], n: u64, wide: u64, mut out: Vec<u8>) fails { Damaged } {
+    let want = n * wide
+    let flat = try { std.compress.deflate.inflate(packed, std.compress.deflate.Options { max_out: want, size_hint: want })? } catch { _ => fail Damaged { why: "a page does not unpack" } }
+    if flat.len() != want { fail Damaged { why: "a page unpacks to ${flat.len()} bytes and should be $want" } }
+    let base = out.len()
+    for _ in 0..want { out.push(0u8) }
+    for c in 0..wide / 4 {
+        let last: u32 = 0
+        let (p0, p1, p2, p3) = (c * 4 * n, (c * 4 + 1) * n, (c * 4 + 2) * n, (c * 4 + 3) * n)
+        for i in 0..n {
+            let z = flat[p0 + i].to_u32() | flat[p1 + i].to_u32() << 8 | flat[p2 + i].to_u32() << 16 | flat[p3 + i].to_u32() << 24
+            last = more(last, z >> 1 ^ (if z & 1 != 0 { 0xFFFF_FFFF } else { 0 }))
+            let at = base + i * wide + c * 4
+            out[at] = (last & 0xFF).to_u8()
+            out[at + 1] = (last >> 8 & 0xFF).to_u8()
+            out[at + 2] = (last >> 16 & 0xFF).to_u8()
+            out[at + 3] = (last >> 24).to_u8()
+        }
+    }
+}
+
+/// A page as it lies in the file: the length of its first block, packed, then both.
+pub fn Raw.packed(r: Raw) -> Vec<u8> {
+    let (a, b) = (squeezed(r.first), if r.second.bytes.is_empty() { [] } else { squeezed(r.second) })
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + 4)
+    out.push_u32_le(a.len().to_u32())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+/// What the chip wants of it: both blocks behind each other. It is held against its name.
+pub fn Page.unpacked(p: Page, packed: [u8]) -> Vec<u8> fails { Damaged } {
+    if packed.len != p.packed.to_u64() || packed.len < 4 { fail Damaged { why: "a page of ${p.packed} bytes came as ${packed.len}" } }
+    let first = std.bytes.load_u32_le(packed, 0).to_u64()
+    if first + 4 > packed.len { fail Damaged { why: "a page says that its first part is $first bytes long" } }
+    let out: Vec<u8> = Vec.with_capacity(p.bytes().to_u64())
+    unsqueezed(packed[4..4 + first], p.rows.to_u64(), p.wide.to_u64(), mut out)?
+    if p.rows2 > 0 { unsqueezed(packed[4 + first..packed.len], p.rows2.to_u64(), p.wide2.to_u64(), mut out)? }
+    if std.hash.xxh64(out.view_of(), 0) != p.hash { fail Damaged { why: "a page is not what its name says" } }
+    move out
+}
+
+/// What a tool hands over: each item with its pages, the coarsest first; a page may be nothing.
+pub struct Made { pub kind: str, pub middle: Spot, pub round: f32, pub far: f32 = 0.0, pub fines: Vec<(Option<Packed>, f32)> = [] }
+/// A page that is packed, which takes the time: whoever makes many makes them side by side.
+pub struct Packed { pub hash: u64, pub rows: u32, pub wide: u32, pub rows2: u32, pub wide2: u32, pub bytes: Vec<u8> }
+pub fn Raw.done(r: Raw) -> Packed {
+    let whole = r.first.bytes.clone()
+    for b in r.second.bytes { whole.push(b) }
+    Packed { hash: std.hash.xxh64(whole.view_of(), 0), rows: (r.first.bytes.len() / r.first.wide.to_u64()).to_u32(), wide: r.first.wide, rows2: (r.second.bytes.len() / r.second.wide.to_u64()).to_u32(), wide2: r.second.wide, bytes: r.packed() }
+}
+
+/// Bits of two numbers, one after another: what is near on the ground is mostly near in this.
+fn woven(x: u32, z: u32) -> u64 { let out: u64 = 0; for b in 0u32..16 { out |= ((x >> b) & 1).to_u64() << (2 * b) | ((z >> b) & 1).to_u64() << (2 * b + 1) }; out }
+
+/// The file. Items are put in the order of the ground, and their pages lie in that order: all floors, then all of the next fineness, and so on.
+pub fn bound(all: Vec<Made>) -> Vec<u8> {
+    let order: Vec<(u64, u32)> = []
+    let (x, z) = (0.0f32, 0.0f32)
+    for m in all { x = std.f32.min(x, m.middle.x); z = std.f32.min(z, m.middle.z) }
+    for i in 0..all.len() { order.push((woven(((all[i].middle.x - x) / 32.0).to_u32(), ((all[i].middle.z - z) / 32.0).to_u32()), i.to_u32())) }
+    order.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let book = Book {}
+    let data = std.bytes.Bytes.new()
+    // Which page each fineness has: the floors get their numbers first.
+    let of: Vec<Vec<u32>> = [Vec.filled(m.fines.len(), NOTHING) for m in all]
+    let most: u64 = 0
+    for m in all { most = std.num.max(most, m.fines.len()) }
+    for round in 0..most { for (_, i) in order {
+        let m: view Made = all[i.to_u64()]
+        // The finest pages are large and lie by themselves; of the others neighbours of one fineness are wanted together.
+        for l in round..std.num.min(m.fines.len(), round + 1) {
+            if m.fines[l].0 is .Some(p) {
+                of[i.to_u64()][l] = book.pages.len().to_u32()
+                book.pages.push(Page { hash: p.hash, at: data.len(), packed: p.bytes.len().to_u32(), rows: p.rows, wide: p.wide, rows2: p.rows2, wide2: p.wide2 })
+                data.push_bytes(p.bytes)
+            }
+        }
+        if round == 0 { book.floors = book.pages.len().to_u32() }
+    } }
+    let b = std.bytes.Bytes.new()
+    for (_, i) in order {
+        let m: view Made = all[i.to_u64()]
+        let kind = book.kinds.len()
+        for k in 0..book.kinds.len() { if book.kinds[k] == m.kind { kind = k } }
+        if kind == book.kinds.len() { book.kinds.push(m.kind.clone()) }
+        for f in [m.middle.x, m.middle.y, m.middle.z, m.round, m.far] { b.push_u32_le(f.to_bits()) }
+        b.push_u32_le(kind.to_u32())
+        b.push_u32_le(m.fines.len().to_u32())
+        for l in 0..m.fines.len() { b.push_u32_le(of[i.to_u64()][l]); b.push_u32_le(m.fines[l].1.to_bits()) }
+    }
+    for p in book.pages { b.push_u64_le(p.hash); b.push_u64_le(p.at); for w in [p.packed, p.rows, p.wide, p.rows2, p.wide2] { b.push_u32_le(w) } }
+    for k in book.kinds { b.push_u32_le(k.len().to_u32()); b.push_str(k) }
+    let out = std.bytes.Bytes.with_capacity(b.len() + data.len() + 40)
+    out.push_str(HEAD)
+    out.push_u64_le(b.len())
+    out.push_u64_le(std.hash.xxh64(b.view_of(), 0))
+    for n in [all.len().to_u32(), book.pages.len().to_u32(), book.kinds.len().to_u32(), book.floors] { out.push_u32_le(n) }
+    out.push_bytes(b.view_of())
+    out.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+/// So many bytes of a file say how long its list is (`listed`).
+pub const FRONT: u64 = 40
+/// How many bytes from the beginning on the list needs, by the first `FRONT` bytes of a file.
+pub fn listed(b: [u8]) -> u64 fails { Damaged } {
+    if b.len < FRONT || b[0..8] != std.bytes.of_str(HEAD).view_of() { fail Damaged { why: "it does not begin with $HEAD" } }
+    let n = std.bytes.load_u64_le(b, 8)
+    if n > 1u64 << 32 { fail Damaged { why: "its list is $n bytes long" } }
+    FRONT + n
+}
+/// The list, of the first `listed` bytes of a file or more.
+pub fn opened(b: [u8]) -> Book fails { Damaged } {
+    let end = listed(b)?
+    if b.len < end { fail Damaged { why: "its list ends after ${b.len} bytes and not after $end" } }
+    if std.hash.xxh64(b[FRONT..end], 0) != std.bytes.load_u64_le(b, 16) { fail Damaged { why: "its list is not what was written" } }
+    let (items, pages, kinds) = (std.bytes.load_u32_le(b, 24), std.bytes.load_u32_le(b, 28), std.bytes.load_u32_le(b, 32))
+    let out = Book { floors: std.bytes.load_u32_le(b, 36), head: end }
+    let at = FRONT
+    for _ in 0..items {
+        room(at, 28, end)?
+        let f = [std.f32.from_bits(std.bytes.load_u32_le(b, at + k * 4)) for k in 0u64..5]
+        let (kind, count) = (std.bytes.load_u32_le(b, at + 20), std.bytes.load_u32_le(b, at + 24))
+        at += 28
+        if count == 0 || count > 16 || kind >= kinds { fail Damaged { why: "an item has $count finenesses and is of kind $kind" } }
+        room(at, count.to_u64() * 8, end)?
+        out.items.push(Item { middle: spot(f[0], f[1], f[2]), round: f[3], far: f[4], kind, first: out.fines.len().to_u32(), count })
+        for l in 0..count {
+            let page = std.bytes.load_u32_le(b, at)
+            if page >= pages && !(page == NOTHING && l == 0) { fail Damaged { why: "an item names page $page of $pages" } }
+            out.fines.push(Fine { page, off: std.f32.from_bits(std.bytes.load_u32_le(b, at + 4)) })
+            at += 8
+        }
+    }
+    for _ in 0..pages {
+        room(at, 36, end)?
+        let w = [std.bytes.load_u32_le(b, at + 16 + k * 4) for k in 0u64..5]
+        // A page is no more than a chip's buffer, and its rows are whole words.
+        if w[2] == 0 || w[2] % 4 != 0 || w[2] > 1024 || w[4] == 0 || w[4] % 4 != 0 || w[4] > 1024 || w[1].to_u64() * w[2].to_u64() + w[3].to_u64() * w[4].to_u64() > 1u64 << 28 { fail Damaged { why: "a page has ${w[1]} rows of ${w[2]} and ${w[3]} of ${w[4]} bytes" } }
+        out.pages.push(Page { hash: std.bytes.load_u64_le(b, at), at: std.bytes.load_u64_le(b, at + 8), packed: w[0], rows: w[1], wide: w[2], rows2: w[3], wide2: w[4] })
+        at += 36
+    }
+    for _ in 0..kinds {
+        room(at, 4, end)?
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        room(at + 4, n, end)?
+        out.kinds.push(try { std.text.from_utf8_slice(b[at + 4..at + 4 + n])? } catch { _ => fail Damaged { why: "a name in it is no text" } })
+        at += 4 + n
+    }
+    move out
+}
+fn room(at: u64, wants: u64, end: u64) fails { Damaged } { if at + wants > end { fail Damaged { why: "its list is cut short" } } }

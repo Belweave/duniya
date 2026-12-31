@@ -44,7 +44,11 @@ AXES = "a device's axes become those of the picture, whichever way it was turned
 OF_PAGE = "what a page says of its device is taken as it is meant"
 HELD_FROM = "hands that are fingers anywhere in a list hold a phone from the first look on, and a shake alone is one of a device that says how it is held"
 
+NOTHING = "a caller who shows nothing goes on, and that it is put away is told in one frame"
+
 PLANTS = [
+    ("put away: it is told in every frame from then on", "run.blood", "    l.frame.put_away = false\n", "", NOTHING, "told =="),
+    ("put away: a script holds it as a key is held", "script.blood", "if since == 0 && now.away && now.looks > 0", "if now.away && now.looks > 0", NOTHING, "away =="),
     ("fingers: a device lying on its side is held upright", "glass.blood", "{ 1 => [0.0 - v[1], v[0], v[2]],", "{ 1 => v,", AXES, "[1] == -1.0"),
     ("fingers: a page's left edge is its lower one", "glass.blood", "left: dots_of(x[1]), bottom: dots_of(x[2])", "left: dots_of(x[2]), bottom: dots_of(x[1])", OF_PAGE, "f.edges == "),
     ("fingers: made-up ones hold a phone only while they are down", "script.blood", "    for p in s.parts { if !p.fingers.is_empty() { f.by_fingers = true } }\n", "    if !now.fingers.is_empty() { f.by_fingers = true }\n", HELD_FROM, "f.by_fingers && "),
@@ -126,7 +130,7 @@ PLANTS = [
      "Frame { number: 0, size, input: Input {}, seen: .None }", "Frame { number: 1, size, input: Input {}, seen: .None }",
      ASKS, "assert numbers == [0u64, 1, 2]"),
     ("a frame the window did not take is counted as shown", "run.blood",
-     "{ if shown { l.frames += 1 } else { l.skipped += 1 } }\n", "{ if shown || true { l.frames += 1 } else { l.skipped += 1 } }\n",
+     "l.missed = !shown; if shown { l.frames += 1 }", "l.missed = !shown; if shown || true { l.frames += 1 }",
      SIZE, "assert l.frames == 1"),
     ("a new size does not reach the caller", "run.blood",
      "    if e is .Resized { width, height } { l.frame.size = gfx.Size { width, height } }\n", "",
@@ -173,6 +177,38 @@ PLANTS = [
 ]
 
 
+# What a hand feels: the mixing is in pkg/felt, and a file there is written `felt/NAME`.
+HOLDS = "a hum is there in the tick in which it is said, holds as long as it is said, and ends by itself"
+SIDES = "each side has its own, and several at once add as squares do"
+CEILING = "never over the ceiling, however much is said at once"
+GRAINS = "grains at five speeds: one by one when slow, a hum when fast, finer still when faster"
+BACK = "the knocks lie in the way: whoever goes back feels the same ones, also with disorder"
+STOPS = "at a pause everything stops at once, and what goes on afterwards comes softly"
+ONE_PATTERN = "a hum that changes sixty times a second for ten seconds is one pattern in each grip, and ends when it is said no more"
+THREE = "knocks of one kind are made at most three times, however many there are"
+WATCHED = "when no picture comes for half a second the pad falls silent, once, and the next picture has the hum again"
+TRIGGER = "a trigger is told when its push changed and not before, by its own numbers; the lamp gets its colour back"
+PLANTS += [
+    ("hand: a hum that is said no more goes on", "felt/mix.blood", "let to = if h.said {", "let to = if h.said || true {", HOLDS, "ticks < 10"),
+    ("hand: two hums add as they are", "felt/mix.blood", "    s.left += l * l\n", "    s.left += l * l * 1.3\n", SIDES, "0.5099"),
+    ("hand: a knock does not ask what the hum leaves", "felt/mix.blood", "k.strength = std.f32.min(k.strength, core.maths.sqrt(std.f32.max(c * c - hum * hum, 0.0)))", "k.strength = std.f32.min(k.strength, c)", CEILING, "k.strength * k.strength"),
+    ("hand: knocks never run together", "felt/mix.blood", "    share = share * share * (3.0 - 2.0 * share)\n", "    share = 0.0\n", GRAINS, "some"),
+    ("hand: a knock lies elsewhere on the way back", "felt/mix.blood", "* chance(h.hum.name, k).to_f64())", "* chance(h.hum.name, k + if at < from { 1 } else { 0 }).to_f64())", BACK, "there.len() == back.len()"),
+    ("hand: a pause forgets no row", "felt/mix.blood", "m.hums.clear(); m.rows.clear(); m.told.clear()", "m.hums.clear(); m.told.clear()", STOPS, "is_still()"),
+    ("hand: a pattern is made anew at each change", "feels.blood", "        if l.player == 0 {\n            let pattern", "        if true {\n            let pattern", ONE_PATTERN, "createAdvancedPlayerWithPattern"),
+    ("hand: the players of knocks are never let go", "feels.blood", "    for m in s.made { if m.place == place { let _ = g.get(m.player, c\"release\") } }\n", "", THREE, "release"),
+    ("hand: connection before the start answers", "feels.blood", "answer_of(l.start) == BEGAN", "l.start != 0", "a late start admits neither a hum nor a knock until its own completion", "createAdvancedPlayer"),
+    ("hand: connection after a failed start", "feels.blood", "answer_of(l.start) == BEGAN && !l.lost()", "answer_of(l.start) != 0", "a pad with one place, one that cannot shake and one whose engine died are no harm", "createAdvancedPlayer"),
+    ("hand: connection after a stop", "feels.blood", "answer_of(l.stopped) != 0", "false", "stop and reset invalidate both kinds of player even after a successful start", "engine == 0"),
+    ("hand: connection after a reset", "feels.blood", "answer_of(l.reset) != 0", "false", "stop and reset invalidate both kinds of player even after a successful start", "engine == 0"),
+    ("hand: connection to both pads lost on unplug", "feels.blood", "f.all.retain { s => s.of != 0 }", "f.all.clear()", "unplug during a hum and a knock leaves the other pad running", "f.all.len()"),
+    ("hand: connection leaks a hum player on unplug", "feels.blood", "    let _ = g.get(l.player, c\"release\")\n", "", "unplug during a hum and a knock leaves the other pad running", "many(a, \"release\")"),
+    ("hand: nobody silences a pad whose picture stands", "watch.blood", "if l.for_ != LOOKS || now == 0 { return }", "return", WATCHED, "stopAtTime"),
+    ("hand: a pad that was silenced stays so", "feels.blood", "for s in mut f.all { for i in 0..2u64 { s.grips[i].runs = false } } }", "for s in mut f.all { for i in 0..2u64 { s.grips[i].waits = 0 } } }", WATCHED, "begun + 2"),
+    ("hand: a trigger is told in every picture", "feels.blood", "if s.push[1] != o.push_right {", "if s.push[1] != o.push_right || true {", TRIGGER, "setModeWeapon"),
+]
+
+
 def run(args):
     p = subprocess.run(args, env=ENV, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
@@ -182,8 +218,8 @@ def failures(out):
     """Each failed test's name, with the text blood printed under it."""
     found, name, lines = {}, None, out.splitlines()
     for i, line in enumerate(lines):
-        if line.startswith("host.") and " (depth" in line:
-            name = line.split(" (depth")[0][len("host."):]
+        if re.match(r"(host|felt)\.", line) and " (depth" in line:
+            name = line.split(" (depth")[0].split(".", 1)[1]
             if i + 1 < len(lines) and lines[i + 1].lstrip().startswith("fail "):
                 found[name] = ""
             else:
@@ -195,7 +231,7 @@ def failures(out):
 
 def fired(text):
     """The failure text of one test, with the source line of the assert that fired put after it."""
-    m = re.search(r"\((pkg/host/src/[a-z_/]+\.blood):(\d+)\)", text)
+    m = re.search(r"\((pkg/(?:host|felt)/src/[a-z_/]+\.blood):(\d+)\)", text)
     if not m:
         return text, ""
     lines = open(m.group(1)).read().split("\n")
@@ -211,7 +247,7 @@ def main():
     for what, name, find, put, catcher, words in PLANTS:
         if only not in what:
             continue
-        path = SRC + name
+        package, path = ("pkg/felt", "pkg/felt/src/" + name[5:]) if name.startswith("felt/") else ("pkg/host", SRC + name)
         clean = open(path).read()
         ran += 1
         if os.environ.get("PLANT_STALE") and clean.count(find) == 1:
@@ -222,7 +258,7 @@ def main():
             continue
         try:
             open(path, "w").write(clean.replace(find, put))
-            code, out = run(["blood", "test", "pkg/host"])
+            code, out = run(["blood", "test", package])
             failed = failures(out)
             at = {name: fired(text)[1] for name, text in failed.items()}
             refused = "definition(s) refused" in out or " refused=0" not in out or " skipped=0" not in out

@@ -1,0 +1,154 @@
+/// THE FLIGHT RECORDER of a game that is played in a window: what its pictures took, stretch by stretch of the way, the program and the chip apart, and which were slow and why. It is there in every
+/// finished game, for the machine it is played on is the one that counts, and nobody has to measure anything.
+///
+/// While the game is played it counts in memory that is there from the start, and touches no disk. At the end it says a few lines (`Flight.words`), which go where all a game says goes: `run.txt`
+/// (pkg/ship), and there is room for them in the last 4 kB. However long the play was, there are at most `STRETCHES` stretches: when they are full, two and two become one.
+///
+/// The chip's own time is known only in a game whose dots follow it (`kit.Fine.ms`), some pictures late. At what pace the chip runs it does not say: a chip that has little to do goes slower, and then
+/// the same picture takes longer. So `busy` is told, the part of the time that the chip worked: long pictures of a chip that is half idle are no sign of too much to draw.
+namespace stage
+
+pub const STRETCHES: u64 = 16
+/// Nanoseconds that a stretch lasts at first.
+const STRETCH: u64 = 5_000_000_000
+/// So many of the slowest pictures are told, and from how many milliseconds a picture is slow.
+const SLOWEST: u64 = 10
+const SLOW: f32 = 25.0
+/// What the chip says of a picture comes so many pictures later at most.
+const CHIP_LATE: u64 = 4
+/// Longer than this with a program that did little is nobody playing: the window was put away, or the machine slept.
+const AWAY: f32 = 1000.0
+
+/// Eighths of a millisecond up to 8, for a game of hundreds of pictures a second, then halves up to 40; what is longer is in the last.
+const BINS: u64 = 128
+fn bin_of(ms: f32) -> u64 { let x = std.f32.max(ms, 0.0); if x < 8.0 { (x * 8.0).to_u64() } else { std.num.min(64 + ((x - 8.0) * 2.0).to_u64(), BINS - 1) } }
+fn bin_ends(k: u64) -> f32 { if k < 64 { (k + 1).to_f32() * 0.125 } else { 8.0 + (k - 63).to_f32() * 0.5 } }
+@derive(Copy)
+struct Spread { bins: [u32; 128] = [0; 128], many: u32 = 0, most: f32 = 0.0, all: f32 = 0.0 }
+fn Spread.takes(mut s: Spread, ms: f32) {
+    let k = bin_of(ms)
+    s.bins[k] += 1
+    s.many += 1
+    s.all += ms
+    s.most = std.f32.max(s.most, ms)
+}
+fn Spread.joins(mut s: Spread, o: Spread) {
+    for k in 0..BINS { s.bins[k] += o.bins[k] }
+    s.many += o.many
+    s.all += o.all
+    s.most = std.f32.max(s.most, o.most)
+}
+/// The one that so many of a hundred are not over, to an eighth of a millisecond, or to a half over 8.
+fn Spread.of_hundred(s: Spread, part: u32) -> f32 {
+    let (want, so_far) = (s.many.to_u64() * part.to_u64(), 0u64)
+    for k in 0..BINS { so_far += s.bins[k].to_u64() * 100; if so_far >= want && so_far > 0 { return std.f32.min(bin_ends(k), s.most) } }
+    s.most
+}
+fn told_ms(x: f32) -> str { let n = (std.f32.max(x, 0.0) * 10.0 + 0.5).to_u64(); "${n / 10}.${n % 10}" }
+/// The middle one, the one that 99 of 100 are not over, and the longest.
+fn Spread.words(s: Spread) -> str { if s.many == 0 { "-" } else { "${told_ms(s.of_hundred(50))}/${told_ms(s.of_hundred(99))}/${told_ms(s.most)}" } }
+
+/// One picture, as the window's loop knows it.
+@derive(Copy)
+pub struct Flown {
+    /// When its turn began and when the program had it ready to be drawn, in nanoseconds of one clock.
+    pub began: u64
+    pub ready: u64
+    /// Where the eye is.
+    pub eye: [f32; 3] = [0.0; 3]
+    /// The world's tick, the dots that are reckoned, and how many pipelines were compiled since the start.
+    pub tick: u64 = 0
+    pub dots: u64 = 0
+    pub made: u32 = 0
+    /// How many pictures the chip has told of so far, and what the last of them took.
+    pub told: u64 = 0
+    pub chip: f32 = -1.0
+    /// Another place came, or a part of one.
+    pub came: bool = false
+}
+
+@derive(Copy)
+struct Stretch { from: u64 = 0, eye: [f32; 3] = [0.0; 3], whole: Spread = Spread {}, program: Spread = Spread {}, chip: Spread = Spread {}, fewest: u64 = 0, most: u64 = 0 }
+@derive(Copy)
+struct Slow { number: u64 = 0, at: u64 = 0, eye: [f32; 3] = [0.0; 3], whole: f32 = 0.0, program: f32 = 0.0, chip: f32 = -1.0, ticks: u64 = 0, made: u32 = 0, dots: bool = false, came: bool = false }
+
+pub struct Flight { priv stretches: Vec<Stretch>, priv slow: Vec<Slow>, priv every: u64 = STRETCH, priv began: u64 = 0, priv before: Option<Flown> = .None, priv pictures: u64 = 0, priv away: u32 = 0, priv late: [u32; 3] = [0; 3] }
+pub fn Flight.new() -> Flight { Flight { stretches: Vec.with_capacity(STRETCHES), slow: Vec.with_capacity(SLOWEST) } }
+
+/// Told of each picture once it is ready. How long a picture was there is known when the next begins.
+pub fn Flight.picture(mut f: Flight, p: Flown) {
+    let .Some(was) = f.before else { f.began = p.began; f.before = .Some(p); return }
+    f.before = .Some(p)
+    f.pictures += 1
+    let (whole, program) = (span_ms(was.began, p.began), span_ms(was.began, was.ready))
+    if whole > AWAY && program < AWAY / 10.0 { f.away += 1; return }
+    let k = f.stretch_at(was)
+    let s = f.stretches[k]
+    s.whole.takes(whole)
+    s.program.takes(program)
+    if p.told > was.told && p.chip >= 0.0 {
+        s.chip.takes(p.chip)
+        for x in mut f.slow { if f.pictures - x.number <= CHIP_LATE { x.chip = std.f32.max(x.chip, p.chip) } }
+    }
+    s.fewest = if s.fewest == 0 { was.dots } else { std.num.min(s.fewest, was.dots) }
+    s.most = std.num.max(s.most, was.dots)
+    f.stretches[k] = s
+    for (i, over) in [(0u64, 17.5f32), (1, SLOW), (2, 50.0)] { if whole > over { f.late[i] += 1 } }
+    if whole <= SLOW { return }
+    let x = Slow { number: f.pictures, at: was.began, eye: was.eye, whole, program, ticks: p.tick - std.num.min(was.tick, p.tick), made: p.made - std.num.min(was.made, p.made), dots: p.dots != was.dots, came: was.came || p.came }
+    if f.slow.len() < SLOWEST { f.slow.push(x); return }
+    let least: u64 = 0
+    for i in 1..SLOWEST { if f.slow[i].whole < f.slow[least].whole { least = i } }
+    if whole > f.slow[least].whole { f.slow[least] = x }
+}
+fn span_ms(from: u64, to: u64) -> f32 { (to - std.num.min(from, to)).to_f32() / 1000000.0 }
+
+/// Which stretch a picture belongs to: a new one when the last is over, and room for it is made when there is none.
+fn Flight.stretch_at(mut f: Flight, p: Flown) -> u64 {
+    let n = f.stretches.len()
+    if n > 0 && p.began < f.stretches[n - 1].from + f.every { return n - 1 }
+    if n == STRETCHES {
+        for i in 0..STRETCHES / 2 {
+            let (a, b) = (f.stretches[2 * i], f.stretches[2 * i + 1])
+            a.whole.joins(b.whole)
+            a.program.joins(b.program)
+            a.chip.joins(b.chip)
+            a.fewest = std.num.min(a.fewest, b.fewest)
+            a.most = std.num.max(a.most, b.most)
+            f.stretches[i] = a
+        }
+        f.stretches.truncate(STRETCHES / 2)
+        f.every *= 2
+        return f.stretch_at(p)
+    }
+    f.stretches.push(Stretch { from: p.began, eye: p.eye })
+    n
+}
+
+/// Why a picture was slow, as far as it is known: what is sure first, and nothing that is only supposed.
+fn Slow.why(x: Slow) -> str {
+    let all: Vec<str> = []
+    if x.came { all.push("a place came") }
+    if x.made > 0 { all.push("${x.made} pipelines compiled") }
+    if x.dots { all.push("another number of dots") }
+    if x.program > SLOW / 2.0 { all.push("the program, ${x.ticks} ticks") }
+    if x.chip > SLOW / 2.0 { all.push("the chip") }
+    if all.is_empty() { "not known: neither the program nor the chip" } else { std.text.join(all, ", ") }
+}
+fn metres(e: [f32; 3]) -> str { "${e[0].to_i32()},${e[1].to_i32()},${e[2].to_i32()}" }
+
+/// What there is to say at the end; nothing of a play without pictures.
+pub fn Flight.words(f: Flight) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.pictures == 0 || f.stretches.is_empty() { return out }
+    let (whole, chip) = (Spread {}, Spread {})
+    for s in f.stretches { whole.joins(s.whole); chip.joins(s.chip) }
+    let busy = if chip.many == 0 || whole.all <= 0.0 { "-" } else { "${(chip.all / chip.many.to_f32() * whole.many.to_f32() / whole.all * 100.0 + 0.5).to_u64()}%" }
+    out.push("flight pictures=${f.pictures} over_17.5=${f.late[0]} over_25=${f.late[1]} over_50=${f.late[2]} away=${f.away} chip_busy=$busy; ms below: middle/99 of 100/longest")
+    for s in f.stretches { out.push("at ${span_ms(f.began, s.from).to_u64() / 1000}s ${metres(s.eye)} n=${s.whole.many} whole=${s.whole.words()} program=${s.program.words()} chip=${s.chip.words()} dots=${s.fewest / 1000}k-${s.most / 1000}k") }
+    // By the clock, for whoever looks for where.
+    let slow = f.slow.clone()
+    for i in 1..slow.len() { let j = i; while j > 0 && slow[j - 1].at > slow[j].at { let x = slow[j]; slow[j] = slow[j - 1]; slow[j - 1] = x; j -= 1 } }
+    for x in slow { out.push("slow ${told_ms(span_ms(f.began, x.at) / 1000.0)}s ${metres(x.eye)} whole=${told_ms(x.whole)} program=${told_ms(x.program)} chip=${if x.chip < 0.0 { "-" } else { told_ms(x.chip) }}: ${x.why()}") }
+    out
+}

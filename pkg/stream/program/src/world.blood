@@ -1,0 +1,163 @@
+/// A WORLD MADE FROM A NUMBER, larger than a chip has room for: `stream.tool world SEED KM OUT` writes `OUT.pages` (ground in cells of 128 m with sides of 2, 4, 8 and 16 m; the sea; trees and grass by the cell),
+/// `OUT.land` (a coarse body of the same ground, for a level) and `OUT.way` (a way through it for `course` and `live`). It is made cell by cell on all threads, and never held whole.
+///
+/// The cells are squares of a grid and no pieces of a mesh, so here a border is no line that nobody moves: along it every fineness has the heights of the coarsest, straight between them, and an apron hangs down from it
+/// over the few millimetres that rounding leaves.
+namespace stream.tool
+
+const CELL: f32 = 128.0
+/// Squares across a cell, the coarsest first.
+const FINE_NESSES: [u32; 4] = [8, 16, 32, 64]
+const APRON: f32 = 1.5
+
+struct World { seed: u32, half: f32 }
+fn layered(x: f32, z: f32, wide: f32, many: u32, seed: u32) -> f32 {
+    let (sum, part, k, all) = (0.0f32, 1.0f32, 1.0 / wide, 0.0f32)
+    for i in 0..many { sum += part * kit.gradient(x * k, z * k, seed + i * 17); all += part; part *= 0.5; k *= 2.03 }
+    sum / all
+}
+/// How high it is: mountains with edges, plains, and valleys that the sea has filled.
+fn World.high(w: World, x: f32, z: f32) -> f32 {
+    let broad = layered(x, z, 2600.0, 3, w.seed)
+    let ridge = 1.0 - layered(x + 400.0 * broad, z - 300.0 * broad, 900.0, 5, w.seed + 101).abs() * 2.2
+    let up = std.f32.clamp(broad * 1.6 + 0.35, 0.0, 1.0)
+    let small = layered(x, z, 60.0, 4, w.seed + 202)
+    -14.0 + 70.0 * up + 330.0 * up * up * ridge * ridge + (1.5 + 9.0 * up) * small
+}
+/// Heights at every second metre of a cell, with one more all round for the slopes.
+fn World.heights(w: World, x: f32, z: f32) -> Vec<f32> { let out: Vec<f32> = Vec.with_capacity(67 * 67); for j in 0u32..67 { for i in 0u32..67 { out.push(w.high(x + (i.to_f32() - 1.0) * 2.0, z + (j.to_f32() - 1.0) * 2.0)) } }; out }
+
+struct Sheet { points: std.bytes.Bytes, corners: std.bytes.Bytes, off: f32 }
+/// A cell with `n` squares across. `h` are its heights.
+fn sheet(h: Vec<f32>, x: f32, z: f32, n: u32) -> Sheet {
+    let step = 64 / n
+    let s = Sheet { points: std.bytes.Bytes.new(), corners: std.bytes.Bytes.new(), off: 0.0 }
+    for j in 0..n + 1 { for i in 0..n + 1 { s.point(h, x, z, i * step, j * step, 0.0) } }
+    let row = n + 1
+    for j in 0..n { for i in 0..n { let a = j * row + i; for c in [a, a + row, a + 1, a + 1, a + row, a + row + 1] { s.corners.push_u32_le(c) } } }
+    // The apron: round the border, seen from outside.
+    for side in 0u32..4 {
+        let first = (s.points.len() / 32).to_u32()
+        for k in 0..n + 1 {
+            let (i, j) = [(k * step, 0u32), (64, k * step), (64 - k * step, 64), (0, 64 - k * step)][side.to_u64()]
+            s.point(h, x, z, i, j, 0.0)
+            s.point(h, x, z, i, j, APRON)
+        }
+        for k in 0..n { let a = first + k * 2; for c in [a, a + 2, a + 1, a + 1, a + 2, a + 3] { s.corners.push_u32_le(c) } }
+    }
+    // How far the true heights lie off its squares.
+    if step > 1 { for j in 0u32..65 { for i in 0u32..65 {
+        let (a, b) = (std.num.min(i / step, n - 1) * step, std.num.min(j / step, n - 1) * step)
+        let (u, v) = ((i - a).to_f32() / step.to_f32(), (j - b).to_f32() / step.to_f32())
+        let (p, q, r, t) = (held(h, a, b), held(h, a + step, b), held(h, a, b + step), held(h, a + step, b + step))
+        // The square is two triangles, and its fold runs from the one to the other.
+        let y = if u + v <= 1.0 { p + (q - p) * u + (r - p) * v } else { t + (r - t) * (1.0 - u) + (q - t) * (1.0 - v) }
+        s.off = std.f32.max(s.off, (held(h, i, j) - y).abs())
+    } } }
+    s
+}
+/// A height as every fineness has it: on the border straight between the coarsest's points, and on the grid of a page.
+fn held(h: Vec<f32>, i: u32, j: u32) -> f32 {
+    let y = if (i == 0 || i == 64) && j % 8 != 0 { let b = j / 8 * 8; let t = (j - b).to_f32() / 8.0; h[spot_of(i, b)] * (1.0 - t) + h[spot_of(i, b + 8)] * t } else if (j == 0 || j == 64) && i % 8 != 0 { let a = i / 8 * 8; let t = (i - a).to_f32() / 8.0; h[spot_of(a, j)] * (1.0 - t) + h[spot_of(a + 8, j)] * t } else { h[spot_of(i, j)] }
+    (y * 256.0).round() / 256.0
+}
+fn spot_of(i: u32, j: u32) -> u64 { ((j + 1) * 67 + i + 1).to_u64() }
+fn Sheet.point(mut s: Sheet, h: Vec<f32>, x: f32, z: f32, i: u32, j: u32, down: f32) {
+    let y = held(h, i, j)
+    let n = gfx.v3(h[spot_of(i, j) - 1] - h[spot_of(i, j) + 1], 4.0, h[spot_of(i, j) - 67] - h[spot_of(i, j) + 67]).unit()
+    for f in [x + i.to_f32() * 2.0, y - down, z + j.to_f32() * 2.0, y] { s.points.push_u32_le(f.to_bits()) }
+    s.points.push_u32_le(gfx.folded(n)); s.points.push_u32_le(gfx.folded(gfx.v3(1.0, 0.0, 0.0)))
+    s.points.push_u32_le(0.0f32.to_bits())
+    let rock = std.f32.clamp((1.0 - n.y) * 4.0 - 0.7, 0.0, 1.0)
+    let sand = std.f32.clamp(1.0 - (y - 1.0) / 3.0, 0.0, 1.0) * (1.0 - rock)
+    let dry = std.f32.clamp(0.45 + 0.5 * kit.gradient((x + i.to_f32() * 2.0) * 0.01, (z + j.to_f32() * 2.0) * 0.01, 77), 0.0, 1.0)
+    s.points.push_u32_le(gfx.painted(.Some(gfx.rgb(rock, dry, sand)), false))
+}
+fn raw_of(points: [u8], corners: [u8]) -> stream.Raw { stream.Raw { first: stream.Block { wide: 32, bytes: points.to_vec() }, second: stream.Block { wide: 4, bytes: corners.to_vec() } } }
+
+/// One cell of it: the ground, and what grows there.
+fn World.cell(w: World, x: f32, z: f32) -> Vec<stream.Made> {
+    let h = w.heights(x, z)
+    let (low, high) = (h[0], h[0])
+    for y in h { low = std.f32.min(low, y); high = std.f32.max(high, y) }
+    let ground = stream.Made { kind: "ground", middle: stream.spot(x + 64.0, (low + high) * 0.5, z + 64.0), round: (64.0f32 * 64.0 * 2.0 + (high - low) * (high - low) * 0.25).sqrt() + APRON }
+    for n in FINE_NESSES { let s = sheet(h, x, z, n); ground.fines.push((.Some(raw_of(s.points.view_of(), s.corners.view_of()).done()), s.off)) }
+    let out: Vec<stream.Made> = [move ground]
+    let cell = ((x + w.half) / CELL).to_u32() * 4096 + ((z + w.half) / CELL).to_u32()
+    for (kind, tries, off, k) in [("sown/tree", 90u32, 4.0f32, 0u32), ("sown/tuft", 420, 0.25, 1)] {
+        let (b, n) = (std.bytes.Bytes.new(), 0u32)
+        for i in 0..tries {
+            let (u, v) = (kit.chance(i.to_f32() + 0.5, cell.to_f32() * 0.37, w.seed + k * 5 + 1) * 63.9, kit.chance(i.to_f32() + 0.5, cell.to_f32() * 0.37, w.seed + k * 5 + 2) * 63.9)
+            let (a, c) = (u.to_u32(), v.to_u32())
+            let (y, steep) = (held(h, a, c) + (held(h, a + 1, c) - held(h, a, c)) * (u - a.to_f32()) + (held(h, a, c + 1) - held(h, a, c)) * (v - c.to_f32()), (h[spot_of(a, c) + 1] - h[spot_of(a, c) - 1]).abs() + (h[spot_of(a, c) + 67] - h[spot_of(a, c) - 67]).abs())
+            // Not in the sea, not on rock, and trees where there are others.
+            if y < 3.0 || steep > 3.2 || y > 210.0 && k == 0 || k == 0 && kit.gradient((x + u * 2.0) * 0.004, (z + v * 2.0) * 0.004, w.seed + 9) < 0.02 { continue }
+            let big = 0.75 + 0.6 * kit.chance(i.to_f32(), cell.to_f32() * 0.71, w.seed + 3)
+            land.Stood { at: kit.at(x + u * 2.0, y - 0.05, z + v * 2.0), turn: kit.turn_of(kit.at(0.0, 360.0 * big * 7.0 % 360.0, 0.0)), wide: big, tall: big, tint: kit.rgb(0.8 + 0.3 * big * 0.5, 1.0, 0.8) }.row(mut b)
+            n += 1
+        }
+        if n > 0 { out.push(stream.Made { kind: kind.clone(), middle: stream.spot(x + 64.0, (low + high) * 0.5, z + 64.0), round: 95.0 + (high - low) * 0.5, fines: [(.None, off), (.Some(stream.Raw { first: stream.Block { wide: 32, bytes: std.bytes.Bytes.into_vec(move b) } }.done()), 0.0)] }) }
+    }
+    out
+}
+/// The sea, to beyond where one sees.
+fn World.sea(w: World) -> stream.Made {
+    let (s, n, wide) = (Sheet { points: std.bytes.Bytes.new(), corners: std.bytes.Bytes.new(), off: 0.0 }, 32u32, w.half * 3.0)
+    for j in 0..n + 1 { for i in 0..n + 1 {
+        for f in [(i.to_f32() / n.to_f32() - 0.5) * 2.0 * wide, 0.0, (j.to_f32() / n.to_f32() - 0.5) * 2.0 * wide, 20.0] { s.points.push_u32_le(f.to_bits()) }
+        s.points.push_u32_le(gfx.folded(gfx.v3(0.0, 1.0, 0.0))); s.points.push_u32_le(gfx.folded(gfx.v3(1.0, 0.0, 0.0))); s.points.push_u32_le(500.0f32.to_bits()); s.points.push_u32_le(gfx.painted(.None, false))
+    } }
+    for j in 0..n { for i in 0..n { let a = j * (n + 1) + i; for c in [a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2] { s.corners.push_u32_le(c) } } }
+    stream.Made { kind: "sea", middle: stream.spot(0.0, 0.0, 0.0), round: wide * 1.42, fines: [(.Some(raw_of(s.points.view_of(), s.corners.view_of()).done()), 0.0)] }
+}
+/// A way of `long` metres through it, three metres over the ground, that turns to where it is flattest ahead and stays off the rim: nobody drew it.
+fn World.way(w: World, long: f32) -> Vec<stream.Spot> {
+    let (x, z, facing, out) = (0.0 - w.half * 0.8, 0.0 - w.half * 0.7, 0.7f32, Vec.new<stream.Spot>())
+    let y = std.f32.max(w.high(x, z), 0.5)
+    for _ in 0..(long / 8.0).to_u32() {
+        out.push(stream.spot(x, y, z))
+        let (best, turn) = (1.0e30f32, 0.0f32)
+        for k in 0u32..9 {
+            let t = (k.to_f32() - 4.0) * 0.03
+            let bad = t.abs() * 60.0
+            for d in [40.0f32, 120.0, 260.0] {
+                let (px, pz) = (x + std.f32.sin(facing + t * d / 40.0) * d, z + std.f32.cos(facing + t * d / 40.0) * d)
+                let py = w.high(px, pz)
+                let rim = std.f32.max(std.f32.max(px.abs(), pz.abs()) - w.half * 0.86, 0.0)
+                bad += (py - y).abs() * 40.0 / d + std.f32.max(2.0 - py, 0.0) * 6.0 + rim * 3.0
+            }
+            if bad < best { best = bad; turn = t }
+        }
+        facing += turn
+        x += std.f32.sin(facing) * 8.0; z += std.f32.cos(facing) * 8.0
+        let ground = std.f32.max(std.f32.max(w.high(x, z), w.high(x + std.f32.sin(facing) * 14.0, z + std.f32.cos(facing) * 14.0)), 0.5)
+        y += std.f32.clamp(ground - y, -1.2, 1.2)
+        if y < w.high(x, z) { y = w.high(x, z) }
+    }
+    out
+}
+
+fn world(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let (seed, km, to, began) = ((std.num.parse_u64(a[1]) ?? fail std.Malformed { at: 1 }).to_u32(), std.num.parse_f64(a[2])?.to_f32(), a[3].clone(), std.sys.Clock.now())
+    let n = (km * 1000.0 / CELL).round().to_u32()
+    let w = World { seed, half: n.to_f32() * CELL * 0.5 }
+    let spots: Vec<(f32, f32)> = []
+    for i in 0..n { for j in 0..n { spots.push((i.to_f32() * CELL - w.half, j.to_f32() * CELL - w.half)) } }
+    let made = std.tasks.par_map_dynamic(spots, 8) { s => w.cell(s.0, s.1) }
+    let all: Vec<stream.Made> = [w.sea()]
+    for lot in move made { for m in move lot { all.push(move m) } }
+    let (raw, floor, plants) = (0u64, 0u64, 0u64)
+    for m in all { for l in 0..m.fines.len() { if m.fines[l].0 is .Some(p) { let b = p.rows.to_u64() * p.wide.to_u64() + p.rows2.to_u64() * p.wide2.to_u64(); raw += b; if l == 0 { floor += b }; if m.kind.starts_with("sown/") { plants += p.rows.to_u64() } } } }
+    let bytes = stream.bound(all)
+    std.sys.Fs.write("$to.pages", bytes)?
+    std.sys.write_text("$to.way", std.text.join(["${p.x} ${p.y} ${p.z}" for p in w.way(km * 1500.0)], "\n"))?
+    // A body as coarse as a hill needs, for a level that wants one; and the names of what grows there, whose places are in the pages.
+    let body = land.Part { name: "ground" }
+    let sea = land.Part { name: "sea", solid: false, points: [kit.at(-10.0, -30.0, -10.0), kit.at(10.0, -30.0, -10.0), kit.at(0.0, -30.0, 10.0)], normals: Vec.filled(3, kit.at(0.0, 1.0, 0.0)), corners: [0, 2, 1] }
+    let m = n * 2
+    for j in 0..m + 1 { for i in 0..m + 1 { let (x, z) = (i.to_f32() * 64.0 - w.half, j.to_f32() * 64.0 - w.half); body.points.push(kit.at(x, w.high(x, z), z)); body.normals.push(kit.at(0.0, 1.0, 0.0)) } }
+    for j in 0..m { for i in 0..m { let c = j * (m + 1) + i; for k in [c, c + m + 1, c + 1, c + 1, c + m + 1, c + m + 2] { body.corners.push(k) } } }
+    std.sys.Fs.write("$to.land", land.Land { parts: [move body, move sea], stands: [land.Stand { form: "tree" }, land.Stand { form: "tuft" }] }.bytes())?
+    std.sys.Stdio.eprintln("$to: $km by $km km from the number $seed: ${n * n} cells, ${n.to_u64() * n.to_u64() * 8192} triangles, $plants plants; whole $raw bytes, the floor $floor, packed ${bytes.len()}; ${(std.sys.Clock.now() - began) / 1_000_000} ms")
+    0
+}

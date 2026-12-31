@@ -1,0 +1,68 @@
+/// How a point of a mesh finds its place, one question with three answers: it stands where the mesh has it; it hangs on joints (skin.blood, hung.blood); or somebody says for every picture where it is. The
+/// shaders ask it in functions of one text and nowhere else (`placing_now`, or `place_now` for a shadow, and `place_before`, in `MESH_WGSL`), and what is the same for every mesh that has points of its own is here: two sets of them in the list of points, written
+/// by turns before anything else is drawn, so that the picture before is still there and nothing smears; and what a shadow map must know to see that it stands otherwise.
+///
+/// A new way of placing points brings a file of its own: what a frame says of it, a mesh of its own by `own_span`, a call of `takes_turn` for each that is written in this frame, and its
+/// pipeline in `record_own_points`. No shader that draws knows of it.
+namespace gfx
+
+/// What is known of a mesh with points of its own from frame to frame.
+@derive(Copy, Eq, Show)
+struct Turn {
+    /// Which of its two sets it stands in, and in which frame it was put there. 0: never yet.
+    set: u32 = 0
+    frame: u64 = 0
+}
+
+/// Where a mesh's own points would lie, for one thing that is not shaped as another of the same mesh: two sets, and its triangles where the mesh has them.
+fn own_span(of: SolidId, spans: [SolidSpan], coarser: [SolidSpan], sizes: Sizes) -> SolidSpan fails { GpuError } {
+    if of.index.to_u64() >= spans.len() { fail GpuError { why: "there is no mesh ${of.index} to have points of its own" } }
+    let s = spans[of.index.to_u64()]
+    if s.from > 0 { fail GpuError { why: "mesh ${of.index} is one thing's own already" } }
+    if spans.len() >= sizes.solids.to_u64() { fail GpuError { why: "there is room for ${sizes.solids} meshes and all of it is taken" } }
+    let first = taken(spans, coarser).0
+    let all = first + 2 * s.points.to_u64()
+    if all > sizes.points.to_u64() { fail GpuError { why: "$all points is over the budget of ${sizes.points}: what has points of its own has two more sets of its mesh's" } }
+    SolidSpan { first_point: first.to_u32(), from: s.first_point + 1, ..s }
+}
+/// How many points are taken by these meshes.
+fn points_taken(spans: [SolidSpan]) -> u64 {
+    let n: u64 = 0
+    for s in spans { n = std.num.max(n, s.first_point.to_u64() + s.points.to_u64() * if s.from > 0 { 2 } else { 1 }) }
+    n
+}
+
+/// Before anything takes its turn in a frame.
+fn FramePack.begin_turns(mut k: FramePack, spans: [SolidSpan]) {
+    k.frame += 1
+    while k.turns.len() < spans.len { k.turns.push(Turn {}) }
+}
+/// Mesh `i` has its points written anew in this frame. Gives the first of the set that they go to. `stamp` is one number for how it stands: another one, and a shadow map that has it is drawn again.
+/// The ball holds it as it stands now. One that takes no turn stays as it stood.
+fn FramePack.takes_turn(mut k: FramePack, mut spans: Vec<SolidSpan>, i: u64, cut: bool, stamp: u64, centre: V3, radius: f32) -> u32 {
+    let (s, was) = (spans[i], k.turns[i])
+    // Only what stood somewhere in the frame before has a place there.
+    let had = !cut && was.frame > 0 && was.frame + 1 == k.frame
+    let set: u32 = if had { 1 - was.set } else { 0 }
+    k.turns[i] = Turn { set, frame: k.frame }
+    spans[i].centre = centre
+    spans[i].radius = radius
+    // The other set lies after this one or before it; the shader's sum goes round.
+    spans[i].old = if !had { 0 } else if set == 0 { s.points } else { 0u32.wrapping_sub(s.points) }
+    spans[i].stamp = ((stamp ^ (stamp >> 32)) & 0xFFFFFFFF).to_u32()
+    s.first_point + set * s.points
+}
+/// After the last: every mesh of a thing's own begins at the set that it stands in.
+fn FramePack.end_turns(k: FramePack, mut spans: Vec<SolidSpan>) { for i in 0..spans.len() { if spans[i].from > 0 { spans[i].first_point += k.turns[i].set * spans[i].points } } }
+
+/// The one pass in which points are written, each way with its own pipeline, one after another.
+fn Studio.record_own_points(_s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: Kits) needs { bgpu.Gpu, std.Log } {
+    if k.work.is_empty() { return }
+    let pass = e.begin_compute_pass(label: "skin", timestamp_writes: t.mark(12))
+    if by.skin is .Some(p) {
+        pass.set_pipeline(p)
+        pass.set_bind_group(0, o.skin_group)
+        pass.dispatch_workgroups((k.work.len() / 8).to_u32())
+    }
+    pass.end(mut e)
+}

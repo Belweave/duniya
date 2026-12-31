@@ -35,7 +35,7 @@ extern service Own { @c_symbol("duniya_phone_game") fn game() -> std.ffi.CFn<fn(
 layer Machine = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, ship.Linked, api.Ask, play.Line, host.System, phone.Facts }
 
 /// The game, begun: its place with what happens in it, and what was asked.
-struct Going { j: ship.Journal, w: Wanted, r: stage.Run, s: play.Session, start: u64, level: str, began: u64 }
+struct Going { j: ship.Journal, w: Wanted, set: stage_app.Set, r: stage.Run, s: play.Session, start: u64, level: str, began: u64 }
 struct NotBegun { code: i32 }
 
 fn begins() -> Going needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, ship.Linked, api.Ask, play.Line } fails { NotBegun } {
@@ -46,21 +46,23 @@ fn begins() -> Going needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys
     let w = try { wanted(phone.words(), j.place.saves)? } catch { ship.NotUnderstood { word } => { j.say("STOPPED '$word' is not understood"); fail NotBegun { code: 2 } } }
     let begun = try { provide { props.Files.Folder(j.place.packs.clone()) } { stage_app.begin(j)? } } catch { stage_app.Stop { why } => { let _ = stage_app.stopped(mut j, why); fail NotBegun { code: 1 } } }
     let stage.Begun { run, session, said, start } = move begun
+    stage_app.keeps_what(mut run, w.a, said)
+    let set = stage_app.Set.from_file(w.a, mut j, mut run, session)
     j.say("ready_ms=${(std.sys.Clock.now() - began) / 1_000_000}")
-    Going { j: move j, w: move w, r: run, s: session, start, level: said.level.name.clone(), began }
+    Going { j: move j, w: move w, set: move set, r: run, s: session, start, level: said.level.name.clone(), began }
 }
 
 fn Going.ends(move g: Going, code: u8) -> i32 needs { api.Ask, std.sys.Fs, std.sys.Stdio } {
     let Going { j, w, r, s, .. } = move g
     s.close()
     // Every tick's hash, for whoever holds them against another machine's.
-    if !w.a.replay.is_empty() { let there = j.place.keep("replay.log", std.bytes.of_str(ship.log_text(.None, built.APP.half, r.hashes, []))); j.say("kept replay.log=$there") }
+    if !w.a.replay.is_empty() { let there = j.place.keep("replay.log", std.bytes.of_str(ship.log_text(.None, built.APP.half, r.hashes, [], r.tape.first()))); j.say("kept replay.log=$there") }
     j.say("ended code=$code")
     code.to_i32()
 }
 
 fn Going.unseen(mut g: Going) -> u8 needs { api.Ask, std.sys.Fs, std.sys.Stdio } {
-    match try stage_app.unseen(g.w.a, mut g.j, mut g.r, g.s, g.level, g.start) { .Ok(_) => 0, .Err(e) => stage_app.stopped(mut g.j, e.why) }
+    match try stage_app.unseen(g.w.a, mut g.j, mut g.set, mut g.r, g.s, g.level, g.start) { .Ok(_) => 0, .Err(e) => stage_app.stopped(mut g.j, e.why) }
 }
 
 /// Why something was not done, in words.
@@ -118,12 +120,13 @@ fn Wanted.sizes(w: Wanted, dots: gfx.Size) -> gfx.Sizes {
     s.shown_at(dots)
 }
 
-/// The tape that was named, if one was; it must be of this place.
-fn tape_of(a: ship.Asked, start: u64) -> Option<world.TapeFile> needs { std.sys.Fs } fails { Stop } {
+/// The tape that was named, if one was; it must be of this place. The run goes on from where it begins.
+fn tape_of(a: ship.Asked, start: u64, mut r: stage.Run, s: play.Session) -> Option<world.TapeFile> needs { api.Ask, std.sys.Fs } fails { Stop } {
     if a.replay.is_empty() { return .None }
     let bytes = try { std.sys.Fs.read(a.replay)? } catch { _ => fail Stop { why: "${a.replay} could not be read" } }
     let file = try { world.TapeFile.parse(bytes)? } catch { e => fail Stop { why: "${a.replay} is not a tape file: ${e.words()}" } }
     if file.start != start { fail Stop { why: "the tape began in another place than this one" } }
+    try { r.goes_on_from(s, file)? } catch { stage.NoPlace { why } => fail Stop { why } }
     .Some(move file)
 }
 
@@ -139,7 +142,7 @@ fn ticked(tape: sim.Tape, mut r: stage.Run, s: play.Session) -> camera.Look need
 
 /// The ticks that were named, each drawn with no window as `stage_app.first` draws a player's first picture, and kept as `tick-T.png`.
 fn pictures(mut g: Going) needs { gfx.Frames, phone.Facts, api.Ask, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError, Stop } {
-    let .Some(file) = tape_of(g.w.a, g.start)? else { fail Stop { why: "pictures of which tape? replay=FILE" } }
+    let .Some(file) = tape_of(g.w.a, g.start, mut g.r, g.s)? else { fail Stop { why: "pictures of which tape? replay=FILE" } }
     g.r.taped = true
     let z = gfx.Frames.sizes()
     g.j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()} reckoned=${z.inner.width}x${z.inner.height} shown=${z.output.width}x${z.output.height}")
@@ -161,27 +164,35 @@ fn pictures(mut g: Going) needs { gfx.Frames, phone.Facts, api.Ask, std.sys.Fs, 
 }
 
 fn in_window(mut g: Going, mut window: host.Window) needs { gfx.Frames, host.System, phone.Facts, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError, Stop } {
-    let file = tape_of(g.w.a, g.start)?
+    let file = tape_of(g.w.a, g.start, mut g.r, g.s)?
     let h = stage.Hand.new()
     h.look = camera.Look { yaw: g.r.room.faces() }
     let (e, z) = (window.edges(), gfx.Frames.sizes())
     g.j.say("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()} reckoned=${z.inner.width}x${z.inner.height} window=${window.size().width}x${window.size().height} edges=${e.left},${e.top},${e.right},${e.bottom}")
     g.r.taped = file is .Some(_)
-    let n = match file { .Some(f) => by_tape(mut g, mut window, mut h, f.tape)?, .None => by_hand(mut g.j, mut window, mut h, mut g.r, g.s, g.began)? }
+    let n = match file { .Some(f) => by_tape(mut g, mut window, mut h, f.tape)?, .None => by_hand(mut g.j, mut window, mut g.set, mut h, mut g.r, g.s, g.level, g.start, g.began)? }
     g.j.say("window frames=${n.frames} skipped=${n.skipped} size=${n.size.width}x${n.size.height} stopped=${n.stopped.word()}")
     stage.dots_told { said => g.j.say(said) }
 }
 
 /// `stage_app.in_window`, silent, and with the words clear of the phone's edges.
-fn by_hand(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut r: stage.Run, s: play.Session, began: u64) -> host.Ran needs { gfx.Frames, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
-    let goods = stage.Goods.new(mut r)
-    goods.lit.put()?
-    let (words, mixer, none) = (stage.Speech.new(), std.sync.Mutex.new(sound.Mixer.new()), stage.Aloud {})
+fn by_hand(mut j: ship.Journal, mut window: host.Window, mut set: stage_app.Set, mut h: stage.Hand, mut r: stage.Run, s: play.Session, level: str, start: u64, began: u64) -> host.Ran needs { gfx.Frames, host.System, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError } {
+    let goods = stage.Goods.shown(mut r)?
+    let (words, mixer, none) = (stage.Speech.new(), std.sync.Mutex.new(sound.Mixer.new()), stage.Aloud.silent())
     let size = gfx.Size { width: 0, height: 0 }
     let ran = try host.run_frames(mut window, .None, { (mut frame: host.Frame) -> host.NextFrame =>
         if frame.size != size { size = frame.size; j.say("window=${size.width}x${size.height} edges=${frame.edges.left},${frame.edges.top},${frame.edges.right},${frame.edges.bottom} tick=${r.room.world.tick}") }
+        // Nothing may be drawn once it is away, and the phone gives it a moment only.
+        if frame.put_away {
+            stage_app.puts_away(mut j, mut h, mut r, s, frame.by_fingers)
+            stage_app.keeps(mut j, mut h, mut r, s, level, start)
+            set.files(mut j, mut r, s, true)
+            return host.NextFrame.Nothing
+        }
         match stage_app.turn(mut j, mut h, mut none, mixer, mut r, s, mut frame, began) {
             .Some(l) => {
+                stage_app.keeps(mut j, mut h, mut r, s, level, start)
+                set.files(mut j, mut r, s, false, frame.passed)
                 let why = stage_app.changed(mut j, mut goods, mut r)
                 if why.is_empty() { why = words.over_lit(mut r, s, l, mut h, frame.size) }
                 if !why.is_empty() { j.say("STOPPED $why"); return host.NextFrame.Quit }
@@ -191,13 +202,16 @@ fn by_hand(mut j: ship.Journal, mut window: host.Window, mut h: stage.Hand, mut 
         }
     })
     let _ = std.sync.Mutex.into_inner(move mixer)
+    stage_app.puts_away(mut j, mut h, mut r, s)
+    set.files(mut j, mut r, s, true)
+    stage_app.keeps(mut j, mut h, mut r, s, level, start)
+    stage_app.ends(mut j, mut r, s, level, start)
     ran?
 }
 
 /// A picture for every tick of the tape, one for each time the display asks. The ticks named as `pictures` are read back from the window as `window-T.png`.
 fn by_tape(mut g: Going, mut window: host.Window, mut h: stage.Hand, tape: sim.Tape) -> host.Ran needs { gfx.Frames, host.System, phone.Facts, api.Ask, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { gfx.GpuError, Stop } {
-    let goods = stage.Goods.new(mut g.r)
-    goods.lit.put()?
+    let goods = stage.Goods.shown(mut g.r)?
     let (words, wrong) = (stage.Speech.new(), "")
     let last = std.num.min(g.w.ticks, tape.len())
     h.seconds = sim.DT
@@ -220,7 +234,7 @@ fn by_tape(mut g: Going, mut window: host.Window, mut h: stage.Hand, tape: sim.T
         if g.w.a.pictures.contains(now + 1) { host.NextFrame.ShowAndKeep(f) } else { host.NextFrame.Show(f) }
     })?
     if !wrong.is_empty() { fail Stop { why: wrong } }
-    let hash = if g.r.hashes.is_empty() { 0u64 } else { g.r.hashes[g.r.hashes.len() - 1] }
+    let hash = match g.r.saved(g.s) { .Some(k) => k.hash, .None => 0u64 }
     let text = m.told(n, g.r.room.world.tick, hash)
     let there = g.j.place.keep(if g.w.timed { "chip.json" } else { "pace.json" }, std.bytes.of_str(text))
     g.j.say("measured $text kept=$there")

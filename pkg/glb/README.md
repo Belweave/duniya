@@ -6,7 +6,7 @@ file, reads no clock, draws nothing and is granted nothing (`caps: []`); it depe
 To put a model into a level, read ["Bring a model"](../props/README.md#bring-a-model).
 
 ```sh
-pkg/glb/tools/look-at.sh FILE.glb              # what is in a file, what was left behind, what the judge says
+pkg/glb/tools/look-at.sh FILE.glb              # what is in a file (an .fbx too: it becomes a GLB first, by pkg/fbx), what was left behind, what the judge says
 pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png     # and a picture of it, from the front and from the back, as a level would show it
 blood test pkg/glb                             # on GLBs made in the tests: nobody's model is needed
 python3 pkg/glb/tools/plant.py                 # plants faults, each of which a test must catch (in copies only)
@@ -25,7 +25,7 @@ for g in b.model.meshes { draw(g.pos, g.nrm, g.idx, b.model.materials[g.material
 |---|---|
 | `read(bytes, limits)` | The reader. Any bytes are safe: a `Brought` or a `Refusal`, never a trap. |
 | `Limits` | `max_bytes` (1 GiB) for everything the read asks for, and `key_rate` (30 keys a second) for curves. |
-| `Brought` | `model`, `warnings`, `lights`, `charged` (the most at one time: a limit of this much is just enough), `asked`, `hash()`. |
+| `Brought` | `model`, `said` (what the maker of the GLB says it was before: `pkg/fbx`), `warnings`, `lights`, `charged` (the most at one time: a limit of this much is just enough), `asked`, `hash()`. |
 | `Refusal` | `code`, `at` (a path into the JSON such as `/accessors/3`, or `byte 12`), `what`, `next`. |
 | `Model` | Lists that name each other by index: `meshes`, `materials`, `pictures`, `nodes`, `skeletons`, `clips`. `weight()`, `hash()`. |
 | `Mesh` | Flat lists: `pos nrm tan uv uv2 color joints weights idx`, and `morphs`. `flat` when the file had no normals. `problem()`, `bounds()`. |
@@ -35,6 +35,9 @@ for g in b.model.meshes { draw(g.pos, g.nrm, g.idx, b.model.materials[g.material
 | `READ` | The extensions that are read. |
 | `judge(model, name)` | What is wrong with the shape. `name` says what it is, for its usual size: the file's name will do. |
 | `Judged`, `Finding` | `about`, `faults`, `notes`, `unlooked`; each finding with its places. `scale`: what to scale it by when its unit is a fault. `sound()`: no fault. `text(long)`: one a line. |
+| `write(model, pics, told, most)`, `Model.packed()` | The other way: the model as a GLB. What it writes `read` gives back. `Told.joins` are parts that are meant to touch; the file keeps them, `Brought.joins` gives them back |
+| `survey(model, joins, look)` | A THING part by part ([below](#the-survey)): `Surveyed.parts`, `pairs`, `faults`, `notes`, `unlooked` |
+| `mended(bytes, limits)` | The file with its bodies that look inwards turned round, in its own bytes and nothing else: `turned` says which, `left` what could not be and why. A room is left alone |
 | `Model.problem()` | Nothing, or which index names nothing or which number is none. What `read` gives has no problem. |
 | `Model.standing()` | How many triangles that will be: a small file can show one mesh a million times. |
 | `Model.at_rest()` | The meshes where their nodes and joints put them, for a look at the whole. |
@@ -94,6 +97,24 @@ and what hangs, over 300 bodies what hangs, and each look ends after a counted n
 gets the same words everywhere. Its own memory is **not** charged against `Limits`: it grows with the number of triangles.
 
 It does not judge clips, weights, pictures or taste, nor whether a body cuts through another.
+
+## The survey
+
+The judge asks what is wrong with a shape for every use. The survey asks what is wrong with a thing that somebody put together from parts; a part is a node with a name. `duniya thing-check` prints both.
+
+| Looked at | Fault | Note |
+|---|---|---|
+| The eye | Of more than 4% of a part one sees the back, from the side or above, and its stuff has one side | A part that nobody sees from outside |
+| Daylight | Two parts that are meant to touch (`joins`) and do not; a part that hangs in the air a fiftieth of the whole from another | Two that touch in some places of their seam only; what hangs far off |
+| Wires | One that ends just short of something, or holds on to nothing | One with an end far from all: an aerial, a twig |
+| Through | | Parts that go into one another, and how deep |
+
+Each part is looked at in 240 places, always the same, twenty ways from each; so it takes 0.4 s for a car of 74,000 triangles and a hole smaller than a two hundredth of its part can be missed. A wire is a body that is long, thin
+and round with no hole through it, so hoops and boards are none. Over 400,000 triangles it looks at nothing, and says so. Parts are looked at as they stand at rest.
+
+`moving(model, part, swing, steps)` sends one part on its way, and all that hangs on it: what it runs into that it was not in as deep at rest, from how much of the way on, how deep and where; and whether it turns about a place that
+is beside it. `Model.posed` is the model as it stands then, and `Model.during` as one of its own clips has it at a moment. `duniya thing-check car.glb --turn door_l=y:-62`, and the same for `thing-look`. Into a closed body it says how far it is from its skin; through a sheet how far the
+nearer end of an edge is behind it, which is a little less than the truth. It takes a step every so many degrees, so a thin post between two steps can be missed.
 
 ## The same bits
 

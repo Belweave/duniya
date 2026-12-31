@@ -4,6 +4,11 @@ A game made with Duniya, an engine that is driven by commands. It is a yard at n
 of it is yours to change. The engine lies elsewhere and is not part of this folder: do not copy it, and do not build it. When a level, a lamp or a rule
 changes, only this game's own code is built, in under a second or two.
 
+## How do I ..
+
+Ask in your own words, before you search these files: `./duniya guide a door that needs a key`, `./duniya guide jump higher when held`, `./duniya guide what is slow`. It answers with one short page, with code that a check of the engine builds and
+plays, and names what is near. `./duniya guide how` lists them all: a boss, an inventory, a menu, bullets, another language, tests for your game. Every part of the pages below is found so too.
+
 ## The files
 
 | File | What it says |
@@ -15,13 +20,18 @@ changes, only this game's own code is built, in under a second or two.
 | `game/src/words.blood` | what stands on the screen: the prompt, a line, what there is to do, the menu when the game is stopped. The engine puts nothing there. `WORDS.md` first |
 | `game/src/door.blood` | the names of what the engine calls. Nothing to change until you add a system |
 | `props/` | models of your own, if you bring any: see below |
-| `FEEL.md` | other feels, each to put in as it stands: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; the edges of a level; two players at one screen, the mouse as a pointer, letters, keys of the player's own |
+| `FEEL.md` | other feels, each to put in as it stands, and how many pictures a second (its last part): through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; the edges of a level; two players at one screen, the mouse as a pointer, letters, keys of the player's own |
 | `WORDS.md` | what words can be made of and where they can stand, and two games' worth of it that nobody would take for one another |
 | `TOUCH.md` | a phone, a tablet, a page on one: areas and fingers, the phone itself as a wheel, a knock in the hand, how large a thing must be. A new game has no controls for fingers: this page gives it some, and others |
+| `HAND.md` | what the hand feels: hums, knocks, planks and stairs, triggers that push back, at the left or at the right, how strongly the player wants it, and five games' worth of it. A new game says nothing to the hand |
+| `SOUND.md` | what is heard: sounds put together from layers, voices, a mix, a motor, time in music, how late one hears and how a player sets it. A new game says none of its own: this page gives it some |
 | `MORE.md` | people who walk and hunt, water, a scene, sounds of your own, lamps that move, what people wear: each as code to put in |
 | `FILM.md` | a scene filmed for a film studio, cut there by hand, and brought back as code |
 | `DRIVES.md`, `drives/` | a kart, a lorry with its trailer, a boat on waves, two aeroplanes, a helicopter: a file each, to be copied into `game/src/` and changed; a road, and rivals who drive it. Nothing the game reads |
 | `PLACES.md` | a game with nobody in it, one that is begun again, one of several places: cards on a table, a race once more, a ship from harbour to island. Nothing the game reads |
+| `MINDS.md`, `minds/` | somebody who plays against you: they try futures by your game's own rule and go by prices that you say; how good they are, with nobody quicker; two on a frozen river, whole. And one who hunts. Nothing the game reads |
+| `KEPT.md` | player settings, volume by group, the tick when the player leaves, and a replayable report. Nothing the game reads |
+| `WAYS.md` | roads, streets and rivers made from a number: seamless, with what stands beside them, and whether one that you drew is whole. Nothing the game reads |
 | `RECIPES.md` | ten finished things to put in: a sign and its puddle, a lantern that sways, an awning, fire, a power cut, a model from a file. Nothing the game reads |
 | `LOOKS.md` | a look of its own: a lens, a sky, a sun or a moon, mirrors, skin, surfaces and particles of your own, a cartoon, a light of your own or none at all, and how much of the picture is reckoned. Nothing the game reads |
 | `app.json`, `app/icon.png` | the name and the icon of the finished app or page |
@@ -133,8 +143,8 @@ fn after(mut g: State) needs { api.World } { g.near_door = kit.stands_in(LEVEL, 
     }
 ```
 
-Sounds are made by rule: `.Click`, `.Thud`, `.Chime`, `.Drip`, `.Creak`, `.Hiss`. Nothing else is heard unless the
-game asks: `steps: 1.0` in the level for feet, `.goes().groans(0.6)` for a gate, `hum: 0.5` in a lamp, and files of your own (`MORE.md`). Ask for few: what goes on all
+These six are the engine's own for a first evening: `.Click`, `.Thud`, `.Chime`, `.Drip`, `.Creak`, `.Hiss`. Nothing else is heard unless the
+game asks: `steps: 1.0` in the level for feet, `.goes().groans(0.6)` for a gate, `hum: 0.5` in a lamp, files of your own (`MORE.md`), and **what this game itself makes: `SOUND.md`**. Ask for few: what goes on all
 the time wears on whoever plays. You cannot hear them: `./duniya listen` says what the last seconds sound like, by numbers and with a picture.
 
 **6. Look at it, and keep it.**
@@ -148,12 +158,12 @@ the time wears on whoever plays. You cannot hear them: `./duniya listen` says wh
 ./duniya listen --ticks 560
 ./duniya film out/walk.mp4 --ticks 180
 ./duniya tape-save tapes/first.tape
-./duniya app
+./duniya app --start
 ```
 
 `film` is silent, ten seconds at most, and wants `ffmpeg`. `app` wants a Mac and makes `out/{{NAME}}.app`, which needs neither the engine nor this folder.
-What somebody plays in it is kept in their `~/Library/Application Support/`, in the folder that has the app's identifier: `session.tape`, and the nine plays before
-it as `session-1.tape`, the latest of them, to `session-9.tape`. Put one that you were sent into this folder, and `./duniya tape-run FILE` plays it.
+What somebody plays in it is not kept, neither on their disk nor in memory: the app leaves `run.txt`, what its last run said, in their `~/Library/Application Support/`, in the
+folder that has the app's identifier. Player preferences live alongside it. If you want a report from a player that you can play again, that is one line: `KEPT.md`.
 
 **A page for a browser:** `./duniya page` makes a folder in `out/` that any web server can show, from any path. It says how large it is, in which browser it was
 tried and how to look at it here. Its sound begins at the first click or key, as every browser wants it. It wants a keyboard and a mouse or a gamepad, and a browser with
@@ -172,12 +182,15 @@ there what the hands do. While it loads the page shows a plain line; `"page": { 
   down, a jacket, a skirt, hats, a scarf, a pack, boots. `./duniya words Wear` has them all.
 - **One who hunts:** `g.folk.hunts(LEVEL, "guard", GUARD)`, with a `kit.Hunter` of numbers: a round, how far and wide it sees, what it hears. It answers what he is doing and
   whether he has caught the player. What follows is yours: `kit.puts(LEVEL, "player", ..)` sets somebody elsewhere at once. For another kind of hunter copy `minds/hunter.blood` and change it.
+- **Somebody who plays against you,** on wheels, on foot or at sea: `kit.Mind` tries futures by your game's own rule. `MINDS.md` has the parts and a game of two.
 - **A mind that is no hunter's:** the parts are there for anybody: `kit.sees`, `g.folk.hears`, `kit.Gauge`, `g.folk.follows`, `.flees`, `.circles`, `.goes_round`. MORE.md has a cat made of them.
 - **Asking the world:** `kit.between`, `kit.is_seen`, `kit.TORCH.shines_on`, `kit.lamp_shines_at`, `kit.lamp_shines_on`, `kit.depth_of`, `kit.stands_on`.
 - **Water:** `pools: [kit.Pool { name: "pool", .. }]`, `kit.fills(LEVEL, "pool", height, seconds)`. What is light enough floats up with it. `look: kit.DARK_WATER` for a night.
   Nobody swims.
 - **Lamps that move:** `wire` and `sway` hang one and swing it; `.turns(24.0)`, `.carried("guard")` behind a lamp, or `g.say.moves(..)`. What is `.with("NAME")` goes along.
 - **A scene:** a `kit.Scene` of acts by the second, played by `g.playing.plays(..)`. It gives the picture back with no cut, and Enter skips it.
+- **What is heard, all of it yours:** `kit.made("bell", [..])` puts a sound together from layers, `kit.sounds` in the door says after each tick which voices sound, where and how, `kit.mix` which goes down under
+  which, `kit.tempo(120.0, 4)` keeps time in music. SOUND.md.
 - **Sounds of your own:** WAV files in `sounds/`, named in the level: once at a place, or a loop at a place, on a thing, or everywhere.
 
 `step 60 --press torch` presses what does the action `torch` once, `--hold softly` holds it as long as the step is; both take several names, `--press jump,use`. The names are those of `HANDS` in `feel.blood`.
@@ -207,12 +220,17 @@ Then `./duniya swap` and `./duniya look --cut keeper`. The place in the line is 
 it stands for good; `.air()` is only seen. What one bumps into is chosen by a rule: `./duniya show chest` says what it was and why, how large the thing is and
 what of the file is not shown, and `.bumps(.Box)` is a choice of your own. A file that was written again is taken by the next `swap`, or by the open window.
 
-**Out of the program that made it:** one binary `.glb` with its pictures in it, in metres, y up, the front along +z, named by what it is (`barrel.glb`: then a
+**Out of the program that made it:** one binary `.glb` with its pictures in it (an `.fbx` is taken too, with its pictures beside it), in metres, y up, the front along +z, named by what it is (`barrel.glb`: then a
 wrong unit is found). Up to 20,000 triangles for a thing and one or two materials; pictures of 1024 dots at most, larger ones are made smaller; clips baked to the bones, walking on the
 spot. Not packed with Draco or meshopt. `./duniya guide models` has all of it, with what does not come.
+
+**Something to put in at once**: `./duniya thing --list` has forty things and creatures from a shelf, `./duniya thing crate` writes `things/crate.glb`, and `./duniya thing crate --code` gives you its program to change.
+
+**With no such program**: a wheel, a chair, a tree or a sheet of tiles is made by a small Blood program of your own, `./duniya thing make things/make/wheel.blood`: `./duniya guide making`. `./duniya thing check FILE` says
+what is wrong with any model part by part, and `./duniya thing look FILE` draws it from all sides without a chip.
 
 `./duniya app` and `./duniya page` carry the models, pictures and skies that the game names. Each folder of them wants a `credits.txt`, as `props/credits.txt`, that says who made each and on which terms it may be given away.
 
 ## What is not there
 
-Faces that move and hands that do things, cloth that the wind takes, people who talk with each other, posts and cover for those who hunt, music that is streamed, saves other than tapes. On Linux there is no window and no lit picture: `look` shows the place in plain day, and everything else but `app` works.
+Simulated cloth, conversations between characters, posts and cover for those who hunt, and general saved games. For faces with bones see `duniya words Face`. For long sounds played from a file see `SOUND.md`. On Linux, `look` uses daylight unless the daemon starts with `DUNIYA_SLOW_LIGHT=1`. The Bare starter runs in an X11 window with Mesa llvmpipe and `play --quiet`. No packaged Linux app.

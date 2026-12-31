@@ -13,7 +13,7 @@
 file of the game is changed. Its workspace is ship's, with `pkg/stage/app/phone` and `pkg/phone` in it.
 
 Blood makes a library for a phone and no program, and will not export a `main`. So Apple's linker is told which of the library's functions is the first
-(`duniya_main`). Nothing else is linked: no file of C, Objective-C or Swift, and no framework by name, for those are opened while it runs.
+(`duniya_main`). Nothing else is linked but the system's own Objective-C library: no file of C, Objective-C or Swift, and no framework by name, for those are opened while it runs.
 The rules are in `faults`. Nothing is sent anywhere.
 Exit: 0 made and every rule held; 1 a rule did not hold, and no app is left; 2 a wrong word or a part that is missing; 3 this Mac has no SDK for it."""
 import fcntl, hashlib, os, plistlib, re, shutil, subprocess, sys, tempfile, time
@@ -56,9 +56,12 @@ def built(ws, entry, to, kind):
     r = subprocess.run(["blood", "build", "--dev" if DEV else "--release", "--emit", "staticlib", *(["--target", triple] if triple else []), entry, "-o", str(library)], cwd=ws, capture_output=True, text=True, env=dict(ship.ENV, **{variable: where}))
     if r.returncode: raise Refused(f"it was not built:\n{r.stdout}{r.stderr}")
     r = subprocess.run(["xcrun", "--sdk", name, "clang", "-target", f"arm64-apple-ios{OLDEST}{end}" if triple else "arm64-apple-macos26.0", str(library), "-Wl,-e,_duniya_main", "-Wl,-dead_strip", "-Wl,-x",
+                        # Blood catches what Objective-C throws (a pad's motors that have stopped: `pkg/host/src/gamepad.blood`), and that wants this. A program that never asks goes without it.
+                        "-lobjc", "-Wl,-dead_strip_dylibs",
                         # What stopped it, if something did: `pkg/host/src/phone.blood` asks for this by its name.
                         "-Wl,-u,_blood_last_trap_msg", "-Wl,-exported_symbol,_blood_last_trap_msg", "-Wl,-exported_symbol,_duniya_main", "-o", str(to)], capture_output=True, text=True)
-    if r.returncode or "warning" in r.stderr: raise Refused(f"it was not linked:\n{r.stdout}{r.stderr}")
+    # Set flush left: the check shows no line that begins with a space, and the names of what is missing did.
+    if r.returncode or "warning" in r.stderr: raise Refused("it was not linked:\n" + re.sub(r"(?m)^ +", "", r.stdout + r.stderr))
 
 
 TURNS = [f"UIInterfaceOrientation{w}" for w in ("LandscapeRight", "LandscapeLeft", "Portrait", "PortraitUpsideDown")]
@@ -112,7 +115,8 @@ def faults(app):
         if w in there[program]: bad.append(f"making: the program has {what} in it ({w.decode()!r})")
     bad += ship.uncredited(there[program], there.get("Notices.txt", b"").decode())
     libraries = [l.split(" (")[0].strip() for l in ship.run("otool", "-L", app / program).stdout.splitlines()[1:]]
-    if libraries != ["/usr/lib/libSystem.B.dylib"]: bad.append(f"libraries: it is linked to {libraries}, and not to the system's one alone")
+    system, thrown = "/usr/lib/libSystem.B.dylib", "/usr/lib/libobjc.A.dylib"
+    if system not in libraries or set(libraries) - {system, thrown}: bad.append(f"libraries: it is linked to {libraries}, and not to the system's own and Objective-C's alone")
     told = ship.run("otool", "-l", app / program).stdout
     platform = {"1": "MacOSX", "2": "iPhoneOS", "7": "iPhoneSimulator"}.get((re.search(r"platform (\S+)", told) or [0, "?"])[1])
     if ship.run("lipo", "-archs", app / program).stdout.strip() != "arm64" or [platform] != said["CFBundleSupportedPlatforms"]: bad.append(f"program: it is for {platform} and Info.plist says {said['CFBundleSupportedPlatforms']}")
@@ -160,6 +164,10 @@ def make(manifest, out, kinds, half=None):
     if asks:
         alone = page.without_page(ws)
         works.append(lambda: page.build(alone, app["entry"], SCRATCH / "asked"))
+    # Blood makes no library of a package that names what else is to be linked, as `host` does for a Mac's program. `built` links it here, so this copy of the sources says nothing of it.
+    f, says = ws / "pkg/host/package.blood", '        macos: Link { libs: ["objc"] }\n'
+    if f.read_text().count(says) != 1: raise Refused("pkg/host/package.blood names other libraries for a Mac than `built` links: hold the two against each other")
+    f.write_text(f.read_text().replace(says, ""))
     side_by_side(*works)
     if asks: ship.models_of_level(app, SCRATCH / "asked")
     notices = ship.notices(app, used)

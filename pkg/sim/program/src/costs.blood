@@ -1,0 +1,100 @@
+/// `sim.costs.main [WORD]`: worlds of several kinds, and of each what a snapshot costs by its parts, in microseconds (the middle of some rounds),
+/// and how long the ticks of a game are that keeps one every 60 ticks: the middle one and the longest, for the longest is the one a player feels.
+/// With WORD only the worlds whose name contains it. The hash behind each line is that of the last tick: a change that makes it cheaper leaves it as it is.
+namespace sim.costs
+
+/// So many still boxes, a ground of so many triangles, so many loose boxes that fall on it, and what the game's half packs, in bytes.
+priv struct Kind { name: str, still: u32 = 0, across: u32 = 0, loose: u32 = 0, game: u64 = 4000 }
+
+priv fn kinds() -> Vec<Kind> {
+    [
+        Kind { name: "a room", still: 12, loose: 20 }
+        Kind { name: "still: 1,000 boxes", still: 1000 }
+        Kind { name: "still: 8,000 boxes", still: 8000 }
+        Kind { name: "ground: 20,000 triangles", across: 100, loose: 4 }
+        Kind { name: "ground: 320,000 triangles", across: 400, loose: 4 }
+        Kind { name: "moving: 1,000 boxes", across: 40, loose: 1000 }
+        Kind { name: "game: 2 MB of its own", still: 12, loose: 4, game: 2000000 }
+    ]
+}
+
+priv fn build(k: Kind) -> sim.World fails { phys.Refusal } {
+    let w = phys.World.new(phys.WorldDef { fixed_bodies: k.still + 1, moving_bodies: k.loose + 1, contacts: 4 * k.loose + 16 })?
+    let ground = w.add_body(phys.BodyDef { name: "ground" })?
+    if k.across == 0 { let _ = w.add_box(ground, phys.Vec3.new(200.0, 0.5, 200.0), phys.Material {})? } else {
+        let n = k.across
+        let points: Vec<phys.Vec3> = []
+        for z in 0..n + 1 { for x in 0..n + 1 { points.push(phys.Vec3.new(x.to_f32() - n.to_f32() / 2.0, 0.5 + 0.05 * ((x * 7 + z * 3) % 5).to_f32(), z.to_f32() - n.to_f32() / 2.0)) } }
+        let corners: Vec<u32> = []
+        for z in 0..n { for x in 0..n {
+            let a = z * (n + 1) + x
+            for i in [a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2] { corners.push(i) }
+        } }
+        let _ = w.add_mesh(ground, points, corners, phys.Material {})?
+    }
+    for i in 0..k.still {
+        let b = w.add_body(phys.BodyDef { position: phys.Vec3.new((i % 90).to_f32() * 2.0 - 90.0, 1.0, (i / 90).to_f32() * 2.0 - 90.0) })?
+        let _ = w.add_box(b, phys.Vec3.new(0.5, 0.5, 0.5), phys.Material {})?
+    }
+    for i in 0..k.loose {
+        let b = w.add_body(phys.BodyDef { kind: .Dynamic, position: phys.Vec3.new((i % 30).to_f32() * 1.3 - 19.0, 1.6 + (i / 300).to_f32() * 1.2, (i / 30 % 10).to_f32() * 1.3 + 3.0) })?
+        let _ = w.add_box(b, phys.Vec3.new(0.5, 0.5, 0.5), phys.Material { density: 300.0 })?
+    }
+    sim.World.new(move w, 7, 4)
+}
+
+/// The middle and the longest of some times, in microseconds.
+priv fn of(mut t: Vec<u64>) -> (f64, f64) {
+    t.sort()
+    if t.is_empty() { return (0.0, 0.0) }
+    (t[t.len() / 2].to_f64() / 1000.0, t[t.len() - 1].to_f64() / 1000.0)
+}
+priv fn us(x: f64) -> str { "${((x * 10.0).round() / 10.0)}" }
+
+priv fn told(k: Kind) needs { std.sys.Clock, std.sys.Stdio } fails { phys.Refusal, sim.Nan, core.Stale, sim.GameStopped, std.sys.IoError } {
+    let w = build(k)?
+    let still = sim.Record { inputs: [], edits: [] }
+    let own: Vec<u8> = Vec.filled(k.game, 7)
+    let snap = sim.Snapshot.new()
+    for _ in 0..60 { sim.step(mut w, sim.Game.none(), still)? }
+    let (nan, image, sum, pack, whole, nothing): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [], [], [])
+    let room = sim.Snapshot.new()
+    let bytes: u64 = 0
+    for _ in 0..9 {
+        let state = std.bytes.Bytes.new()
+        let a = std.sys.Clock.now()
+        let _ = w.physics.find_nan()?
+        let b = std.sys.Clock.now()
+        w.physics.save_state(mut state)
+        let c = std.sys.Clock.now()
+        let kept = std.hash.xxh64(state.view_of(), 0)
+        let d = std.sys.Clock.now()
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(own)
+        let e = std.sys.Clock.now()
+        w.snapshot_with(mut snap) { mut o => o.push_bytes(own) }?
+        let f = std.sys.Clock.now()
+        w.is_finite(mut room)?
+        nothing.push(std.sys.Clock.now() - f)
+        nan.push(b - a); image.push(c - b); sum.push(d - c); pack.push(e - d); whole.push(f - e)
+        bytes = state.len() + if kept == 1 { 1 } else { 0 }
+    }
+    // The ticks of a game that keeps one every 60.
+    let ring = sim.Rewind.new(60, 8)
+    let ticks: Vec<u64> = []
+    for _ in 0..600 {
+        let a = std.sys.Clock.now()
+        sim.step(mut w, sim.Game.none(), still)?
+        ring.note_with(mut w) { mut o => o.push_bytes(own) }?
+        ticks.push(std.sys.Clock.now() - a)
+    }
+    w.snapshot_with(mut snap) { mut o => o.push_bytes(own) }?
+    let (tick, longest) = of(mut ticks)
+    std.sys.Stdio.write_out("${k.name}\n    a snapshot ${us(of(mut whole).0)} us, ${snap.bytes().len / 1000} kB: is a number none ${us(of(mut nan).0)}, physics ${us(of(mut image).0)} (${bytes / 1000} kB), one sum ${us(of(mut sum).0)}, the game's bytes ${us(of(mut pack).0)}\n    a game that keeps nothing pays ${us(of(mut nothing).0)} us a tick for it\n    a tick ${us(tick)} us, the longest ${us(longest)}; eight kept snapshots take ${ring.bytes() / 1000} kB; hash ${snap.hash()}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let word = if args.len() > 0 { args[0].clone() } else { "" }
+    try { for k in kinds() { if k.name.contains(word) { told(k)? } }; 0 } catch { _ => { std.sys.Stdio.eprintln("costs: a world could not be made or stepped"); 1 } }
+}

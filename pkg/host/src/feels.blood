@@ -1,0 +1,422 @@
+/// What a hand feels, given to the pads the system has: a hum for each grip that changes with every picture, knocks, triggers that push back, the lamp. What it is to be comes mixed (`felt.Out`);
+/// here is only the way to the device. **It holds for one picture**: what is not said again in the next one stops, so a loop that ends, a window that is left and a pad that is pulled out are silent.
+///
+/// On macOS each grip has one CoreHaptics player that runs for as long as anything is felt and is told its strength by dynamic parameters: no pattern is made while one drives. On a page the browser's
+/// own effects are asked for anew ten times a second, each a fifth of a second long.
+namespace host
+
+/// For whom: the pad that was used last, one of `Frame.pads`, or the device under the fingers.
+@derive(Copy, Eq, Show)
+pub enum ToHand { Pad, PadOne(u64), Glass }
+
+/// For the caller to set in every picture (`Frame.felt`). `seconds` is how long the picture before it was.
+@derive(Eq, Show)
+pub struct Feels { pub to: ToHand = .Pad, pub out: felt.Out = felt.Out {}, pub seconds: f32 = 0.0166667 }
+
+/// One player that goes on, in one place of a pad.
+@derive(Copy) struct Long {
+    engine: u64 = 0
+    player: u64 = 0
+    silence: u64 = 0
+    runs: bool = false
+    strength: f32 = -1.0
+    fine: f32 = -1.0
+    /// Seconds since it was begun.
+    age: f32 = 0.0
+    start: u64 = 0
+    stopped: u64 = 0
+    reset: u64 = 0
+    waits: f32 = 0.0
+    failed: bool = false
+}
+/// A knock that was made before: which place, how strong and how fine in steps, which of its kind.
+@derive(Copy) struct Made { place: u64, strong: u32, fine: u32, turn: u32, player: u64 }
+
+/// What is kept of one pad while it is spoken to.
+struct Spoken {
+    of: u64
+    haptics: u64 = 0
+    /// The left grip and the right one; for a pad that has only one place, the first alone.
+    grips: [Long; 2] = [Long {}; 2]
+    apart: bool = false
+    made: Vec<Made> = []
+    /// Neither of its engines could be made: it cannot be felt.
+    mute: bool = false
+    push: [felt.Push; 2] = [felt.Push.Free; 2]
+    /// Its triggers can push back.
+    pushes: bool = false
+    lamp: Option<felt.Tint> = .None
+    lamp_was: u64 = 0
+    player: Option<u32> = .None
+    /// For pads that have only motors.
+    swell: felt.Swell = felt.Swell {}
+    /// Seconds since something was felt; below 0 once its engines rest for that.
+    still: f32 = 0.0
+    /// Spoken to in this picture.
+    now: bool = false
+}
+
+/// What is kept of the pads that are spoken to.
+pub struct Feeling { priv all: Vec<Spoken> = [] }
+pub fn Feeling.new() -> Feeling { Feeling {} }
+
+/// So many seconds after the last feeling the engines are stopped too.
+const RESTS_AFTER: f32 = 10.0
+/// Seconds before trying a new engine after a failure.
+const LATER: f32 = 1.0
+/// A change smaller than this is not sent: nobody feels it.
+const STRENGTH_STEP: f32 = 0.004
+const FINE_STEP: f32 = 0.02
+/// Knocks come in so many strengths and finenesses, and three of a kind can overlap.
+const STRONGS: f32 = 16.0
+const FINES: f32 = 4.0
+const TURNS: u32 = 3
+/// How fast Apple's trigger trembles at its 1.0, in times a second. Not in Apple's pages: a guess, until a hand compares.
+const APPLES_FASTEST: f32 = 40.0
+
+/// The device itself among those that are spoken to: no pad has this number.
+const GLASS: u64 = 2
+
+/// Gives the picture's feelings to the pads. With `off` nobody feels anything: the window is not the one that is used.
+fn Hands.feels(mut h: Hands, mut l: Loop, off: bool) needs { System } {
+    let said = std.mem.take(mut l.frame.felt)
+    if std.os.target() is .Wasm { if !said.is_empty() || !h.feeling.all.is_empty() { h.feels_on_page(said, l.frame, off) }; return }
+    // Withdraw under the same lock as the watch's stop, before any player can be released.
+    if h.watch.at != 0 && h.watch.beats(0, 0, []) { for s in mut h.feeling.all { for i in 0..2u64 { s.grips[i].runs = false } } }
+    h.pads.feel(mut h.feeling, if off { [] } else { said }, h.on_phone)
+    if h.watch.at != 0 { h.pads.is_watched(mut h.feeling, h.watch) }
+}
+/// Tells the watch that a picture came and which players run. Those that it had silenced begin again with this one.
+fn Gamepads.is_watched(g: Gamepads, mut f: Feeling, w: Watch) needs { PadSystem, WatchSystem } {
+    let players: Vec<Long> = []
+    for s in f.all { for l in s.grips { if l.runs && l.awake() { players.push(l) } } }
+    if w.beats(if g.pads == 0 { g.send } else { 0 }, if g.send == 0 { 0 } else if g.pads != 0 { PadSystem.look_up(g.register, c"invoke") } else { PadSystem.look_up(g.register, c"stopAtTime:error:") }, players) { for s in mut f.all { for i in 0..2u64 { s.grips[i].runs = false } } }
+}
+/// The same without the loop: call it some 60 times a second, for as long as anything is felt and once with nothing. Not on a page.
+pub fn Gamepads.feel(mut g: Gamepads, mut f: Feeling, said: Vec<Feels>, on_phone: bool = false) needs { PadSystem, LinuxPadFiles } {
+    if std.os.target() is .Linux { g.linux.feels(said); return }
+    if g.send == 0 || said.is_empty() && f.all.is_empty() { return }
+    let pool = PadSystem.plain(g.push_pool)
+    for s in mut f.all { s.now = false }
+    for x in said {
+        let c = match x.to { .Pad => g.controller(), .PadOne(id) => if g.has(id) { id } else { 0 }, .Glass => if on_phone { GLASS } else { continue } }
+        if c == 0 || c != GLASS && !g.has(c) { continue }
+        let at = f.place(c)
+        if at == f.all.len() {
+            if x.out.is_still() && x.out.lamp is .None { continue }
+            f.all.push(if c == GLASS { g.speaks_to_phone() } else { g.speaks_to(c) })
+        }
+        if c != GLASS && f.all[at].haptics != g.get(c, c"haptics") {
+            g.forgets(mut f.all[at])
+            f.all[at] = g.speaks_to(c)
+        }
+        let state = if c == GLASS { PadState {} } else { g.state_of(c) }
+        g.gives(mut f.all[at], x.out, state, x.seconds)
+    }
+    // Whoever was not spoken to is still.
+    let gone = false
+    for s in mut f.all {
+        if s.of != GLASS && !g.has(s.of) { gone = true; g.forgets(mut s); continue }
+        if !s.now { g.gives(mut s, felt.Out {}, PadState {}) }
+    }
+    if gone { f.prune() }
+    PadSystem.drop_pool(g.pop_pool, pool)
+}
+fn Feeling.prune(mut f: Feeling) { f.all.retain { s => s.of != 0 } }
+fn Feeling.place(f: Feeling, of: u64) -> u64 { for i in 0..f.all.len() { if f.all[i].of == of { return i } }; f.all.len() }
+
+/// The end of the loop, however it came: every pad is still, its triggers free, its lamp as it was.
+fn Hands.feels_no_more(mut h: Hands) needs { System } {
+    if std.os.target() is .Linux { h.pads.linux.shuts(); return }
+    if std.os.target() is .Wasm { h.feels_on_page([], Frame { number: 0, size: gfx.Size { width: 1, height: 1 }, input: Input.new(), seen: .None }, true); return }
+    if h.pads.send == 0 || h.feeling.all.is_empty() { return }
+    let _ = h.watch.beats(0, 0, [])
+    let pool = PadSystem.plain(h.pads.push_pool)
+    for s in mut h.feeling.all { if s.of == GLASS || h.pads.has(s.of) { h.pads.gives(mut s, felt.Out {}, PadState {}) }; h.pads.forgets(mut s) }
+    h.feeling.all.clear()
+    PadSystem.drop_pool(h.pads.pop_pool, pool)
+}
+
+// ---- macOS ---------------------------------------------------------------------------------
+
+fn Gamepads.has_selector(g: Gamepads, of: u64, name: std.ffi.CStr) -> bool needs { PadSystem } {
+    of != 0 && PadSystem.get_with(g.send, of, PadSystem.look_up(g.register, c"respondsToSelector:"), PadSystem.look_up(g.register, name)) & 0xFF != 0
+}
+/// One of the framework's own names; `else_` is what it was called when this was written.
+fn Gamepads.named(g: Gamepads, symbol: std.ffi.CStr, else_: std.ffi.CStr) -> u64 needs { PadSystem } {
+    let is: [u64; 1] = [0]
+    if std.os.target() is std.os.Os.MacOs { let at = PadSystem.find(g.pads, symbol); if at != 0 { let _ = PadSystem.copy_u64(mut is, at, 8) } }
+    if is[0] != 0 { is[0] } else { g.words(else_) }
+}
+/// An engine for one place of a pad, ours until it is let go; 0 where it has none.
+fn Gamepads.engine_at(g: Gamepads, haptics: u64, place: u64) -> u64 needs { PadSystem } {
+    if haptics == 0 { return 0 }
+    g.get(g.haptic(haptics, c"createEngineWithLocality:", place), c"retain")
+}
+/// Gets to know a pad: which places it has, and whether its triggers push.
+fn Gamepads.speaks_to(g: Gamepads, controller: u64) -> Spoken needs { PadSystem } {
+    let haptics = g.get(g.get(controller, c"haptics"), c"retain")
+    let s = Spoken { of: g.get(controller, c"retain"), haptics }
+    let places = g.get(haptics, c"supportedLocalities")
+    let holds = PadSystem.look_up(g.register, c"containsObject:")
+    s.apart = places != 0 && PadSystem.get_with(g.send, places, holds, g.named(c"GCHapticsLocalityLeftHandle", c"LeftHandle")) & 0xFF != 0 && PadSystem.get_with(g.send, places, holds, g.named(c"GCHapticsLocalityRightHandle", c"RightHandle")) & 0xFF != 0
+    if s.apart {
+        s.grips[0].engine = g.engine_at(haptics, g.named(c"GCHapticsLocalityLeftHandle", c"LeftHandle"))
+        s.grips[1].engine = g.engine_at(haptics, g.named(c"GCHapticsLocalityRightHandle", c"RightHandle"))
+        if s.grips[0].engine == 0 || s.grips[1].engine == 0 {
+            for i in 0..2u64 { if s.grips[i].engine != 0 { let _ = g.get(s.grips[i].engine, c"release"); s.grips[i].engine = 0 } }
+            s.apart = false
+        }
+    }
+    if !s.apart { s.grips[0].engine = g.engine_at(haptics, g.named(c"GCHapticsLocalityDefault", c"Default")) }
+    s.mute = s.grips[0].engine == 0
+    let pad = g.get(controller, c"extendedGamepad")
+    s.pushes = g.has_selector(g.get(pad, c"leftTrigger"), c"setModeWeaponWithStartPosition:endPosition:resistiveStrength:")
+    s
+}
+/// The phone itself: one place, no triggers, no lamp. One without a motor for it (every iPad) is mute.
+fn Gamepads.speaks_to_phone(g: Gamepads) -> Spoken needs { PadSystem } {
+    let s = Spoken { of: GLASS, mute: true }
+    let class = g.class(c"CHHapticEngine")
+    if g.get(g.get(class, c"capabilitiesForHardware"), c"supportsHaptics") & 0xFF == 0 { return s }
+    let engine = PadSystem.get_with(g.send, g.get(class, c"alloc"), PadSystem.look_up(g.register, c"initAndReturnError:"), 0)
+    if engine != 0 { let _ = PadSystem.get_with(g.send, engine, PadSystem.look_up(g.register, c"setPlaysHapticsOnly:"), 1) }
+    s.grips[0].engine = engine
+    s.mute = engine == 0
+    s
+}
+/// Lets go of all that was made for a pad.
+fn Gamepads.forgets(g: Gamepads, mut s: Spoken) needs { PadSystem } {
+    for i in 0..2u64 { g.retire(mut s, i, 0.0) }
+    if s.of != GLASS { let _ = g.get(s.haptics, c"release"); let _ = g.get(s.of, c"release") }
+    s.of = 0
+    s.haptics = 0
+    if s.lamp_was != 0 { let _ = g.get(s.lamp_was, c"release"); s.lamp_was = 0 }
+}
+
+/// A stop or reset wins even over a late successful start. Only the frame thread owns players.
+fn Long.lost(l: Long) -> bool needs { PadSystem } {
+    l.failed || answer_of(l.start) == LOST || answer_of(l.stopped) != 0 || answer_of(l.reset) != 0
+}
+fn Long.awake(l: Long) -> bool needs { PadSystem } { l.engine != 0 && answer_of(l.start) == BEGAN && !l.lost() }
+
+fn Gamepads.retire(g: Gamepads, mut s: Spoken, place: u64, wait: f32) needs { PadSystem } {
+    let l = s.grips[place]
+    s.grips[place] = Long { waits: wait }
+    if l.awake() { let _ = g.haptic(l.engine, c"stopWithCompletionHandler:", 0) }
+    for m in s.made { if m.place == place { let _ = g.get(m.player, c"release") } }
+    s.made.retain { m => m.place != place }
+    let _ = g.get(l.silence, c"release")
+    let _ = g.get(l.player, c"release")
+    let _ = g.get(l.engine, c"release")
+    for b in [l.start, l.stopped, l.reset] { drop_pad_block(b) }
+}
+
+/// No synchronous wait on the window thread. A missed knock is never played late.
+fn Gamepads.wake(g: Gamepads, mut l: Long, of: u64, haptics: u64, apart: bool, i: u64) needs { PadSystem } {
+    if l.waits > 0.0 || l.start != 0 || l.failed { return }
+    if l.engine == 0 {
+        if of == GLASS { l.engine = g.speaks_to_phone().grips[0].engine }
+        else { l.engine = g.engine_at(haptics, if !apart { g.named(c"GCHapticsLocalityDefault", c"Default") } else if i == 0 { g.named(c"GCHapticsLocalityLeftHandle", c"LeftHandle") } else { g.named(c"GCHapticsLocalityRightHandle", c"RightHandle") }) }
+        if l.engine == 0 { l.waits = LATER; return }
+    }
+    l.start = pad_block(0)
+    l.stopped = pad_block(1)
+    l.reset = pad_block(2)
+    if l.start == 0 || l.stopped == 0 || l.reset == 0 { l.failed = true; return }
+    let _ = g.haptic(l.engine, c"setStoppedHandler:", l.stopped)
+    let _ = g.haptic(l.engine, c"setResetHandler:", l.reset)
+    if !l.lost() { let _ = g.haptic(l.engine, c"startWithCompletionHandler:", l.start) }
+}
+
+/// What one side of a knock or of a hum is.
+fn on_side(strength: f32, side: f32, right: bool) -> f32 { strength * (1.0 - felt.between(if right { -side } else { side }, 0.0, 1.0)) }
+
+fn Gamepads.gives(g: Gamepads, mut s: Spoken, o: felt.Out, state: PadState, seconds: f32 = 0.0166667) needs { PadSystem } {
+    s.now = true
+    for i in 0..2u64 { s.grips[i].waits = std.f32.max(s.grips[i].waits - seconds, 0.0) }
+    // A light hum in place of triggers that cannot push, if the game asks for it.
+    let (left, right) = (o.left, o.right)
+    if o.stand_in && !s.pushes {
+        left.strength = std.f32.max(left.strength, o.push_left.stand_in(state.left_trigger))
+        right.strength = std.f32.max(right.strength, o.push_right.stand_in(state.right_trigger))
+    }
+    if !s.mute {
+        if !s.apart { let one = if right.strength > left.strength { right } else { left }; left = one; right = felt.Level {} }
+        let (of, haptics, apart) = (s.of, s.haptics, s.apart)
+        for i in 0..2u64 {
+            if i == 1 && !apart { break }
+            if s.grips[i].lost() { g.retire(mut s, i, LATER) }
+            let level = if i == 0 { left } else { right }
+            if level.strength > 0.0 || !o.knocks.is_empty() { g.wake(mut s.grips[i], of, haptics, apart, i) }
+            g.goes_on(mut s.grips[i], level, seconds)
+        }
+        let first: f32 = if o.knocks.is_empty() { 0.0 } else { o.knocks[0].at }
+        for k in o.knocks {
+            let l = on_side(k.strength, k.side, false)
+            let r = on_side(k.strength, k.side, true)
+            if !s.apart { g.knocks(mut s, 0, std.f32.max(l, r), k.fine, k.at - first); continue }
+            g.knocks(mut s, 0, l, k.fine, k.at - first)
+            g.knocks(mut s, 1, r, k.fine, k.at - first)
+        }
+        if left.strength > 0.0 || right.strength > 0.0 || !o.knocks.is_empty() { s.still = 0.0 } else if s.still >= 0.0 { s.still += seconds }
+        if s.still >= RESTS_AFTER { s.still = -1.0; for i in 0..2u64 { g.retire(mut s, i, 0.0) } }
+    }
+    if s.pushes {
+        let pad = g.get(s.of, c"extendedGamepad")
+        if s.push[0] != o.push_left { g.pushes(g.get(pad, c"leftTrigger"), o.push_left); s.push[0] = o.push_left }
+        if s.push[1] != o.push_right { g.pushes(g.get(pad, c"rightTrigger"), o.push_right); s.push[1] = o.push_right }
+    }
+    if s.of != GLASS { g.lamps(mut s, o) }
+}
+
+/// The hum of one grip. The player is made once, begins at nothing, and is told how strong and how fine it is whenever that changed.
+fn Gamepads.goes_on(g: Gamepads, mut l: Long, to: felt.Level, seconds: f32) needs { PadSystem } {
+    if !l.awake() { return }
+    l.age += seconds
+    // Where there is none without end, this one is begun again a second before it is over.
+    if l.runs && l.age > 29.0 && g.lasts() <= 30.0 { l.runs = false }
+    if to.strength <= 0.0 {
+        if l.runs { if g.tells(l, 0.0, to.fine) && l.awake() { let _ = g.haptic(l.player, c"stopAtTime:error:", 0, 1, 0.0) } else { l.failed = true } }
+        l.runs = false
+        l.strength = -1.0
+        return
+    }
+    if !l.runs {
+        if l.player == 0 {
+            let pattern = g.long_pattern()
+            if pattern == 0 || !l.awake() { l.failed = true; return }
+            // The macOS controller service can drop its connection decoding an advanced
+            // sequence. A regular player accepts the same continuous event and live controls.
+            l.player = g.get(g.haptic(l.engine, c"createPlayerWithPattern:error:", pattern), c"retain")
+            if g.pads != 0 { l.silence = g.haptic(l.player, c"stopAtTime:error:", 0, 4) }
+        }
+        if l.player == 0 || g.pads != 0 && l.silence == 0 || !l.awake() { l.failed = true; return }
+        l.runs = g.haptic(l.player, c"startAtTime:error:", 0, 1, 0.0) & 0xFF != 0
+        if !l.runs { l.failed = true; return }
+        l.strength = -1.0
+        l.age = 0.0
+    }
+    if (to.strength - l.strength).abs() < STRENGTH_STEP && (to.fine - l.fine).abs() < FINE_STEP { return }
+    if g.tells(l, to.strength, to.fine) { l.strength = to.strength; l.fine = to.fine } else { l.runs = false; l.failed = true }
+}
+fn Gamepads.dynamic(g: Gamepads, id: std.ffi.CStr, value: f32) -> u64 needs { PadSystem } {
+    g.get(PadSystem.new_dynamic(g.send, g.get(g.class(c"CHHapticDynamicParameter"), c"alloc"), PadSystem.look_up(g.register, c"initWithParameterID:value:relativeTime:"), g.words(id), value, 0.0), c"autorelease")
+}
+/// Its strength is a factor of the player's 1.0; how fine it is, is added to the player's 0.5.
+fn Gamepads.tells(g: Gamepads, l: Long, strength: f32, fine: f32) -> bool needs { PadSystem } {
+    let list = g.list([g.dynamic(c"HapticIntensityControl", strength), g.dynamic(c"HapticSharpnessControl", fine - 0.5)])
+    l.awake() && g.haptic(l.player, c"sendParameters:atTime:error:", list, 2) & 0xFF != 0
+}
+fn Gamepads.list(g: Gamepads, all: [u64; 2]) -> u64 needs { PadSystem } {
+    let out = g.get(g.get(g.class(c"NSMutableArray"), c"new"), c"autorelease")
+    for x in all { if x != 0 { let _ = PadSystem.get_with(g.send, out, PadSystem.look_up(g.register, c"addObject:"), x) } }
+    out
+}
+fn Gamepads.event(g: Gamepads, kind: std.ffi.CStr, strength: f32, fine: f32, seconds: f64) -> u64 needs { PadSystem } {
+    let list = g.list([g.fixed(c"HapticIntensity", strength), g.fixed(c"HapticSharpness", fine)])
+    g.get(PadSystem.new_event(g.send, g.get(g.class(c"CHHapticEvent"), c"alloc"), PadSystem.look_up(g.register, c"initWithEventType:parameters:relativeTime:duration:"), g.words(kind), list, 0.0, seconds), c"autorelease")
+}
+fn Gamepads.fixed(g: Gamepads, id: std.ffi.CStr, value: f32) -> u64 needs { PadSystem } {
+    g.get(PadSystem.new_parameter(g.send, g.get(g.class(c"CHHapticEventParameter"), c"alloc"), PadSystem.look_up(g.register, c"initWithParameterID:value:"), g.words(id), value), c"autorelease")
+}
+fn Gamepads.pattern_of(g: Gamepads, event: u64, begins: u64) -> u64 needs { PadSystem } {
+    g.get(PadSystem.get_with_three(g.send, g.get(g.class(c"CHHapticPattern"), c"alloc"), PadSystem.look_up(g.register, c"initWithEvents:parameters:error:"), g.list([event, 0]), g.list([begins, 0]), 0), c"autorelease")
+}
+/// How long the longest hum can be: Apple's framework says it for a pad's event without end; where it does not, 30 seconds, the most that CoreHaptics gives one event.
+fn Gamepads.lasts(g: Gamepads) -> f32 needs { PadSystem } {
+    let long: [f32; 1] = [30.0]
+    if std.os.target() is std.os.Os.MacOs { let at = PadSystem.find(g.pads, c"GCHapticDurationInfinite"); if at != 0 { let _ = PadSystem.copy_f32(mut long, at, 4) } }
+    long[0]
+}
+/// A hum as long as there is one, and it begins at no strength: nothing is felt before its first word.
+fn Gamepads.long_pattern(g: Gamepads) -> u64 needs { PadSystem } { g.pattern_of(g.event(c"HapticContinuous", 1.0, 0.5, g.lasts().to_f64()), g.dynamic(c"HapticIntensityControl", 0.0)) }
+
+/// One knock in one place, `later` seconds from now. Its player was made the first time that such a one was wanted.
+fn Gamepads.knocks(g: Gamepads, mut s: Spoken, place: u64, strength: f32, fine: f32, later: f32) needs { PadSystem } {
+    let strong = (felt.between(strength, 0.0, 1.0) * STRONGS + 0.5).to_u32()
+    if strong == 0 { return }
+    let sharp = (felt.between(fine, 0.0, 1.0) * FINES + 0.5).to_u32()
+    let engine = s.grips[place].engine
+    if !s.grips[place].awake() { return }
+    // The one of its kind that was used longest ago stands first.
+    let (many, first) = (0u32, s.made.len())
+    for i in 0..s.made.len() { let m = s.made[i]; if m.place == place && m.strong == strong && m.fine == sharp { many += 1; if first == s.made.len() { first = i } } }
+    let m = Made { place, strong, fine: sharp, turn: many, player: 0 }
+    if many < TURNS {
+        let pattern = g.pattern_of(g.event(c"HapticTransient", strong.to_f32() / STRONGS, sharp.to_f32() / FINES, 0.0), 0)
+        if pattern == 0 || !s.grips[place].awake() { return }
+        m.player = g.get(g.haptic(engine, c"createPlayerWithPattern:error:", pattern), c"retain")
+        if m.player == 0 { s.grips[place].failed = true; return }
+    } else { m = s.made.remove(first) ?? return }
+    if !s.grips[place].awake() { let _ = g.get(m.player, c"release"); return }
+    let when = if later > 0.001 { std.f64.from_bits(g.haptic(engine, c"currentTime", 0, 3)) + later.to_f64() } else { 0.0 }
+    if !s.grips[place].awake() || g.haptic(m.player, c"startAtTime:error:", 0, 1, when) & 0xFF == 0 { let _ = g.get(m.player, c"release"); s.grips[place].failed = true; return }
+    s.made.push(m)
+}
+
+/// How one trigger pushes back from now on.
+fn Gamepads.pushes(g: Gamepads, trigger: u64, p: felt.Push) needs { PadSystem } {
+    if !g.has_selector(trigger, c"setModeWeaponWithStartPosition:endPosition:resistiveStrength:") { return }
+    match p {
+        .Free => { let _ = g.get(trigger, c"setModeOff") },
+        .Weight { from, strength } => PadSystem.set_two_f32(g.send, trigger, PadSystem.look_up(g.register, c"setModeFeedbackWithStartPosition:resistiveStrength:"), from, strength),
+        .Wall { from, to, strength } => PadSystem.set_three_f32(g.send, trigger, PadSystem.look_up(g.register, c"setModeWeaponWithStartPosition:endPosition:resistiveStrength:"), from, to, strength),
+        .Buzz { from, strength, rate } => PadSystem.set_three_f32(g.send, trigger, PadSystem.look_up(g.register, c"setModeVibrationWithStartPosition:amplitude:frequency:"), from, strength, felt.between(rate / APPLES_FASTEST, 0.0, 1.0)),
+        .Bow { from, to, least, most } => {
+            // From macOS 12.3 on; before it a weight half way between the two.
+            if g.has_selector(trigger, c"setModeSlopeFeedbackWithStartPosition:endPosition:startStrength:endStrength:") { PadSystem.set_four_f32(g.send, trigger, PadSystem.look_up(g.register, c"setModeSlopeFeedbackWithStartPosition:endPosition:startStrength:endStrength:"), from, to, least, most) }
+            else { PadSystem.set_two_f32(g.send, trigger, PadSystem.look_up(g.register, c"setModeFeedbackWithStartPosition:resistiveStrength:"), from, (least + most) * 0.5) }
+        },
+    }
+}
+
+/// The lamp's colour while the game says one, and else the one it had; and the player's lamps.
+fn Gamepads.lamps(g: Gamepads, mut s: Spoken, o: felt.Out) needs { PadSystem } {
+    if s.lamp != o.lamp {
+        let light = g.get(s.of, c"light")
+        if light != 0 {
+            if s.lamp_was == 0 { s.lamp_was = g.get(g.get(light, c"color"), c"retain") }
+            let colour = match o.lamp { .Some(t) => g.get(PadSystem.new_colour(g.send, g.get(g.class(c"GCColor"), c"alloc"), PadSystem.look_up(g.register, c"initWithRed:green:blue:"), t.r, t.g, t.b), c"autorelease"), .None => s.lamp_was }
+            if colour != 0 { let _ = PadSystem.get_with(g.send, light, PadSystem.look_up(g.register, c"setColor:"), colour) }
+        }
+        s.lamp = o.lamp
+    }
+    if s.player != o.player {
+        // -1 is Apple's number for none.
+        let _ = PadSystem.get_with(g.send, s.of, PadSystem.look_up(g.register, c"setPlayerIndex:"), match o.player { .Some(n) => std.num.min(n, 3).to_u64(), .None => std.u64.MAX })
+        s.player = o.player
+    }
+}
+
+// ---- a page --------------------------------------------------------------------------------
+
+/// The browser has two motors, and in some pads one in each trigger; it knows no knocks, no push and no lamp.
+fn Hands.feels_on_page(mut h: Hands, said: Vec<Feels>, frame: Frame, off: bool) needs { System } {
+    for s in mut h.feeling.all { s.now = false }
+    if !off { for x in said {
+        let (place, state): (i32, PadState) = match x.to {
+            .Pad => (-1, frame.pad)
+            .PadOne(id) => { let st = PadState {}; for p in frame.pads { if p.id == id { st = p.state } }; (id.to_i32() - 1, st) }
+            .Glass => (-2, PadState {})
+        }
+        let of: u64 = if place == -2 { GLASS_ON_PAGE } else { (place + 1).to_u64() }
+        let at = h.feeling.place(of)
+        if at == h.feeling.all.len() { if x.out.is_still() { continue }; h.feeling.all.push(Spoken { of }) }
+        let m = h.feeling.all[at].swell.motors(x.out, x.seconds)
+        h.feeling.all[at].now = true
+        if place == -2 { h.feeling.all[at].on_glass(x.out, m, x.seconds); continue }
+        let (l, r): (f32, f32) = if x.out.stand_in { (x.out.push_left.stand_in(state.left_trigger), x.out.push_right.stand_in(state.right_trigger)) } else { (0.0, 0.0) }
+        PadSystem.feels_on_page(place, m.heavy.to_f64(), m.light.to_f64(), l.to_f64(), r.to_f64())
+    } }
+    for s in h.feeling.all { if !s.now && s.of != GLASS_ON_PAGE { PadSystem.feels_on_page(s.of.to_i32() - 1, 0.0, 0.0, 0.0, 0.0) } }
+    h.feeling.all.retain { s => s.now }
+}
+const GLASS_ON_PAGE: u64 = 1000
+/// A browser's phone can only be told to shake for so long: a hum is told anew ten times a second, a tenth each, and a knock is one short shake.
+fn Spoken.on_glass(mut s: Spoken, o: felt.Out, m: felt.Motors, seconds: f32) needs { System } {
+    s.still += seconds
+    let hum = std.f32.max(o.left.strength, o.right.strength)
+    if !o.knocks.is_empty() { let k = o.knocks[0]; GlassSystem.knock(k.strength.to_f64(), 0.0, 0.0); s.still = 0.0; return }
+    if hum > 0.05 && s.still >= 0.0999 { GlassSystem.knock(std.f32.max(m.heavy, m.light).to_f64(), 0.0, 0.1); s.still = 0.0 }
+}

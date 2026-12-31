@@ -251,7 +251,7 @@ echo "\$ (cd $ROOT && duniya lint)"
 before=$(cat "$ROOT/.duniya/daemon" 2>/dev/null)
 out=$(cd "$ROOT" && timeout 30 "$BIN" lint 2>&1); code=$?
 printf '%s\n' "$out"
-status_is 0; want "ok lint"; want "source files of the fronts were read line by line"; want '"words-from-definitions","tools-made-in-one-place","guide-made-in-one-place","lines-between-backticks"]'
+status_is 0; want "ok lint"; want "source files of the fronts were read line by line"; want '"words-from-definitions","tools-made-in-one-place","guide-made-in-one-place","lines-between-backticks","how-pages"]'
 wantnot '"sources_read":0'
 [ "$(cat "$ROOT/.duniya/daemon" 2>/dev/null)" = "$before" ] || { echo "MISMATCH: lint started a daemon in the repository"; bad=$((bad + 1)); }
 
@@ -692,7 +692,7 @@ run rewind 0 --session replay --json
 status_is 0; wantnot '"notes"'
 same "tick 600, in a session made again by the next daemon" "$H600" "$(pick "r['result']['hash']")"
 run status
-status_is 0; want '{"name":"a","calls":0,"idle_s":0,"level":"","tick":0,"asleep":true}'
+status_is 0; want '{"name":"a","calls":0,"idle_s":0,"level":"","tick":0,"asleep":true,"holds_mb":0}'
 
 # ---- the project is the nearest folder upward that holds duniya.project
 mkdir -p "$T/deep/down"

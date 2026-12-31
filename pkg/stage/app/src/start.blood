@@ -1,0 +1,141 @@
+/// A launch with no window or speaker. Times end at a submitted frame and a real tick of the hand.
+namespace stage_app
+
+struct Start { began: u64, last: u64, bake: bool = false, saved: Option<stage.Prepared> = .None }
+fn Start.mark(mut t: Start, part: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    std.sys.Stdio.write_out(std.bytes.of_str("start part=$part us=${(now - t.last) / 1000} total_us=${(now - t.began) / 1000}\n")) ?? ()
+    t.last = now
+}
+
+fn unpack_first(p: ship.Place, began: u64, bake: bool) -> Option<stage.Prepared> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { stage.NoPlace } {
+    if bake || !(std.sys.Fs.exists(std.path.join(p.packs, "opening.bin")) ?? false) { return .None }
+    let task = Start { began, last: std.sys.Clock.now() }
+    let data = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(std.path.join(p.packs, "opening.bin"))) ?? fail stage.NoPlace { why: "the prepared first place cannot be mapped" }
+    task.mark("map")
+    let result = try stage.prepared(data.view_of(), built.APP.half)
+    data.close() ?? fail stage.NoPlace { why: "the prepared first place cannot be unmapped" }
+    task.mark("unpack")
+    match move result { .Ok(x) => .Some(move x), .Err(e) => fail e }
+}
+
+fn load_files(mut t: Start, level: stage.Said, image: live.Image, all: bool) -> stage.Said needs { api.Ask, play.Line, props.Files, std.sys.Clock, std.sys.Stdio } fails { stage.NoPlace } {
+    let files = level.with_models()?
+    t.mark("files")
+    let said = files.with_own(image)?
+    if all { said = said.with_all_pages()? }
+    t.mark("skies_and_pictures")
+    move said
+}
+
+fn start_room(mut t: Start, j: ship.Journal, all: bool = false) -> stage.Begun needs { ship.Linked, api.Ask, play.Line, props.Files, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { stage.NoPlace } {
+    let image = try { ship.half(built.APP)? } catch { api.Refused { why } => fail stage.NoPlace { why } }
+    let clips: Vec<u8> = j.place.pack("clips.anim") ?? []
+    let .Some(level) = stage.asked_of(image)? else { fail stage.NoPlace { why: "the game says no place" } }
+    t.mark("level")
+    let (began, bake) = (t.began, t.bake)
+    let (said, sounds, saved) = scope {
+        let cache = fork { try unpack_first(j.place, began, bake) }
+        let music = fork {
+            let task = Start { began, last: std.sys.Clock.now() }
+            let clips = try stage.sounds_of_all(level, j.place.packs)
+            task.mark("sounds")
+            move clips
+        }
+        let files = try load_files(mut t, level, image, all)
+        (move files, std.tasks.Task.join_ok(move music), std.tasks.Task.join_ok(move cache))
+    }
+    let said = match move said { .Ok(x) => move x, .Err(e) => fail e }
+    let sounds = match move sounds { .Ok(x) => move x, .Err(e) => fail e }
+    t.saved = match move saved { .Ok(x) => move x, .Err(e) => fail e }
+    t.mark("joined")
+    let shelf = if t.saved is .Some(p) { p.shelf(said)? } else { props.Shelf.new() }
+    t.mark("models")
+    let run = stage.places_on(said, clips, sounds, move shelf)?
+    t.mark("world")
+    let none = live.Sources { api: "", game: "", scratch: "", toolchain: "" }
+    stage.enter(move image, play.Setup { sources: none, rehearser: [], files: j.place.packs.clone() }, move said, move run, .None)?
+}
+
+fn put_first(mut t: Start, mut r: stage.Run, j: ship.Journal) -> stage.Goods needs { gfx.Frames, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { gfx.GpuError } {
+    t.mark("device")
+    r.makes = !r.away.is_empty()
+    let images = stage.pictures(r.room)
+    let means = r.room.means(images)
+    t.mark("paint")
+    let lit = stage.Stage.fine(r, move images, move means)
+    t.mark("meshes")
+    lit.reductions(std.mem.take(mut t.saved))?
+    t.mark("coarser")
+    if t.bake && !j.place.keep("opening.bin", stage.prepared_bytes(built.APP.half, r, lit)) { fail gfx.GpuError { why: "cannot keep the prepared first place" } }
+    lit.prime()
+    t.mark("groups")
+    gfx.Frames.make_room(lit.sizes())?
+    t.mark("buffers")
+    props.put_solids(lit.solids)?
+    t.mark("vertices")
+    props.put_images(lit.images)?
+    t.mark("textures")
+    lit.put_rest()?
+    t.mark("scenery")
+    let goods = stage.Goods { lit: move lit, of: r.room.name }
+    goods.installed(mut r)
+    t.mark("release")
+    move goods
+}
+
+fn start_frame(mut t: Start, mut r: stage.Run, s: play.Session, j: ship.Journal) needs { gfx.Frames, api.Ask, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { gfx.GpuError } {
+    let goods = put_first(mut t, mut r, j)?
+    let (h, words) = (stage.Hand.new(), stage.Speech.new())
+    h.look = camera.Look { yaw: r.room.faces() }
+    let frame = host.Frame { number: 0, size: WINDOW, input: host.Input.new(), seen: .None }
+    let now = std.sys.Clock.now()
+    let looked = h.turn(mut r, mut frame, now) { mut run, inputs => tick(mut run, inputs, s) }
+    let .Some(l) = looked else { fail gfx.GpuError { why: "the game ended before the first frame" } }
+    let why = words.over_lit(mut r, s, l, mut h, frame.size)
+    if !why.is_empty() { fail gfx.GpuError { why } }
+    let f = goods.lit.frame(r, l.seen, h.look, l.t, h.capsule, stage.Corner {})
+    t.mark("frame")
+    let _ = gfx.Frames.draw(f)?
+    t.mark("submission")
+    frame.number += 1
+    // Keep the opening at tick zero. Exercise the next input collection with a dated, synthetic step.
+    frame.input.take(.Key { key: .Right, down: true })
+    let responded = h.turn(mut r, mut frame, now + 17_000_000) { mut run, inputs => tick(mut run, inputs, s) }
+    if responded is .None { fail gfx.GpuError { why: "the game stopped during its first input tick" } }
+    t.mark("input")
+    let dots = gfx.Frames.read(.Shown)?
+    t.mark("readback")
+    if !j.place.keep(if t.bake { "opening.png" } else { "live.png" }, gfx.png(dots, WINDOW)) { fail gfx.GpuError { why: "cannot keep the first picture" } }
+    std.sys.Stdio.write_out(std.bytes.of_str("tick=${r.room.world.tick} pipelines=${gfx.Frames.compiled().pipelines} check=${gfx.check(dots).word()}\n")) ?? ()
+}
+
+/// Compilation is synchronous on this handle. Keep each pair beside the interval that includes it.
+layer Pipelines(folder: str): std.Log needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    fn enabled(_level: std.log.Level, target: str) -> bool { target == "pipeline.begin" || target == "pipeline.end" || (!folder.is_empty() && target == "metal.source") }
+    fn emit(_level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if target == "metal.source" {
+            let at = msg.find("\n") ?? return
+            let key = std.num.parse_u64(msg[0..at]) ?? return
+            std.sys.Fs.write(std.path.join(folder, "$key.metal"), std.bytes.of_str(msg[at + 1..msg.len()])) ?? ()
+            return
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("$target ${std.sys.Clock.now()} $msg\n")) ?? ()
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+fn how_to_start(p: ship.Place, bake: bool) -> gfx.How needs { std.sys.Fs } {
+    let libraries = p.pack("opening.air") ?? []
+    if bake { return gfx.How { archive: std.path.join(p.saves, "opening.metallib"), collect: true, libraries } }
+    if p.saves.is_empty() { return gfx.How { libraries } }
+    let local = "opening-${built.APP.half}.metallib"
+    let archive = std.path.join(p.saves, local)
+    if std.sys.Fs.exists(archive) ?? false { return gfx.How { archive, libraries } }
+    // Serializing a Metal archive can move the source file. Give Metal a writable
+    // copy, never a path inside the signed bundle. An incompatible GPU starts empty.
+    let bytes = p.pack("opening.metallib") ?? []
+    let seed = if !bytes.is_empty() && p.keep(local, bytes) { archive.clone() } else { "" }
+    gfx.How { archive, seed, collect: true, libraries }
+}

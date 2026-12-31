@@ -1,0 +1,133 @@
+/// CARDS: pictures that a game's paint works out for itself and then only looks at (`Paint.cards`). What is dear and hardly changes is reckoned once, or a band at a time: a pattern of strokes, a sky whose
+/// clouds drift, a noise. The game's text has `fn paint_card(k: u32, uv: vec2<f32>) -> vec4<f32>` beside its `paint_of`, which reads them with `card_near(k, uv)`, smoothly and round and round across, and
+/// with `card_dot(k, dot)`. Four half floats a dot.
+///
+/// They are the frame's and not a view's: a mirror looks at the same ones. A paint that names none has none of this.
+namespace gfx
+
+/// How many a paint can have.
+pub const CARDS: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub struct Card {
+    pub wide: u32
+    pub high: u32
+    /// 0: it is made once. Else in so many bands, one in each sixtieth of a second, round and round, however many pictures that is; after a cut all of it at once.
+    pub bands: u32 = 0
+}
+fn Card.fault(c: Card) -> Option<str> { if c.wide < 8 || c.high < 8 || c.wide > 4096 || c.high > 4096 || c.bands > c.high { .Some("a card of ${c.wide} by ${c.high} dots in ${c.bands} bands: 8 to 4096 each way") } else { .None } }
+
+/// Those that lie there.
+struct Dealt {
+    of: [Option<Card>; 2] = [.None; 2]
+    shader: ShaderId = ShaderId { index: 0 }
+    code: u64 = 0
+    views: [Option<bgpu.TextureView>; 2] = [.None; 2]
+    groups: Vec<bgpu.BindGroup> = []
+    how: Vec<bgpu.Buffer> = []
+    made: Vec<bgpu.AnyResource> = []
+    /// Not worked out yet; and which band is the next.
+    fresh: [bool; 2] = [true; 2]
+    next: [u32; 2] = [0; 2]
+    /// How many bands are due, a part of one kept for the next picture.
+    owed: [f32; 2] = [0.0; 2]
+}
+
+const CARD_WGSL: str = "
+@group(1) @binding(0) var card_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(1) var<uniform> card_how: vec4<u32>;
+@compute @workgroup_size(8, 8)
+fn cs_card(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(card_out);
+    let at = vec2<u32>(id.x, id.y + card_how.y);
+    if (at.x >= size.x || at.y >= size.y || id.y >= card_how.z) { return; }
+    textureStore(card_out, vec2<i32>(at), paint_card(card_how.x, (vec2<f32>(at) + 0.5) / vec2<f32>(size)));
+}
+"
+
+fn card_layout_of(d: bgpu.Device) -> bgpu.BindGroupLayout needs { bgpu.Gpu, std.Log } {
+    let c = bgpu_types.ShaderStages.COMPUTE
+    d.create_bind_group_layout(label: "card", entries: [.{ binding: 0, visibility: c, ty: .StorageTexture { access: .WriteOnly, format: LIGHT, view_dimension: .D2 } }, .{ binding: 1, visibility: c, ty: buffer_of(.Uniform) }])
+}
+
+/// Has the cards there that this frame's paint asks for, and its sheets look at them.
+fn Studio.want_cards(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if !g.pack.needs.paints { return }
+    let .Some(p) = f.paint else { return }
+    let code = g.shaders[p.shader.index.to_u64()].stamp
+    if g.cards.of != p.cards || g.cards.shader != p.shader || g.cards.code != code {
+        let _ = try { s.device.poll()? }
+        // Whoever looked at the old ones looks at a single dot until it is told of the new.
+        for x in g.cards.made { s.device.drop(x) }
+        let new = Dealt { of: p.cards, shader: p.shader, code }
+        for i in 0..CARDS.to_u64() {
+            let .Some(c) = p.cards[i] else { continue }
+            if c.fault() is .Some(why) { fail GpuError { why } }
+            let t = s.device.create_texture(label: "card", size: .{ width: c.wide, height: c.high, depth_or_array_layers: 1 }, format: LIGHT, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.STORAGE_BINDING)
+            let v = s.device.create_view(t)
+            let how = s.device.create_buffer(label: "card", size: 16, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+            let group = s.device.create_bind_group(label: "card", layout: s.works.card_layout, entries: [.{ binding: 0, resource: .TextureView(v) }, .{ binding: 1, resource: how.as_entire_binding() }])
+            new.views[i] = .Some(v)
+            new.how.push(how)
+            new.groups.push(group)
+            for x in [bgpu.AnyResource.BindGroup(group), .TextureView(v), .Texture(t), .Buffer(how)] { new.made.push(x) }
+        }
+        g.cards = move new
+        g.dealt += 1
+        wrong(s.device, "making the cards of what paints")?
+    }
+    let t = g.laid()?
+    if t.dealt == g.dealt { return }
+    let o = g.stock()?
+    let old = std.mem.replace(mut g.sheets, .None)
+    if move old is .Some(x) {
+        let t = x
+        t.cards = g.cards.views
+        t.dealt = g.dealt
+        s.regroup(mut t, o)
+        g.sheets = .Some(move t)
+    }
+}
+
+/// A band of a card that is due: which card, which of those that are there, its first row and how many.
+@derive(Copy) struct Due { card: u32, at: u64, first: u32, rows: u32, wide: u32 }
+/// What of them this picture works out. `anew`: it has nothing to do with the one before.
+fn Going.due(mut g: Going, anew: bool) -> Vec<Due> {
+    let out: Vec<Due> = []
+    if g.cards.groups.is_empty() || g.shaders[g.cards.shader.index.to_u64()].card is .None { return out }
+    let at: u64 = 0
+    for i in 0..CARDS.to_u64() {
+        let .Some(c) = g.cards.of[i] else { continue }
+        let all = g.cards.fresh[i] || (anew && c.bands > 0)
+        if all || c.bands > 0 {
+            g.cards.owed[i] = if all { 0.0 } else { g.cards.owed[i] + g.pack.passed }
+            // Those of one picture lie side by side; at the card's end the rest waits for the next.
+            let many = std.f32.floor(g.cards.owed[i] + 0.001)
+            g.cards.owed[i] -= many
+            let each = if all { c.high } else { (c.high + c.bands - 1) / c.bands }
+            let from = if all { 0 } else { g.cards.next[i] * each }
+            let rows = if all { c.high } else { std.num.min(each * many.to_u32(), c.high - std.num.min(from, c.high)) }
+            g.cards.next[i] = if all || from + rows >= c.high { 0 } else { g.cards.next[i] + many.to_u32() }
+            g.cards.fresh[i] = false
+            if rows > 0 { out.push(Due { card: i.to_u32(), at, first: from, rows, wide: c.wide }) }
+        }
+        at += 1
+    }
+    out
+}
+/// Works it out, before the first view that is painted.
+fn Studio.record_cards(s: Studio, mut e: bgpu.CommandEncoder, g: Going, due: Vec<Due>, t: Sheets) needs { bgpu.Gpu, std.Log } {
+    if due.is_empty() { return }
+    let .Some(p) = g.shaders[g.cards.shader.index.to_u64()].card else { return }
+    for d in due {
+        let words: Vec<u8> = []
+        for x in [d.card, d.first, d.rows, 0] { words.push_u32_le(x) }
+        s.device.write_buffer(g.cards.how[d.at], 0, words)
+        let pass = e.begin_compute_pass(label: "card")
+        pass.set_pipeline(p)
+        pass.set_bind_group(0, t.groups.lit)
+        pass.set_bind_group(1, g.cards.groups[d.at])
+        pass.dispatch_workgroups((d.wide + 7) / 8, (d.rows + 7) / 8)
+        pass.end(mut e)
+    }
+}

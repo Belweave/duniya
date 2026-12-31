@@ -89,6 +89,9 @@ the script instances, the task graph, the generator state and the tick number. P
   snapshot an older image packed is read by a newer one. Floats cross as text: the M3 and the
   Haswell write the same text over the tape's 10,000 ticks, which is a run and not a proof for
   every float.
+- **Settings** are a part of the game's state that the game names (`kit.settings`), and are no part of a play (D-202). The host keeps them as text and brings them in the record of the first tick, as
+  edits (kind 8: a byte that says what it is, and 20 bytes; as many as it takes). They are taken before the game's first system runs, by field name, and one that does not fit costs no other. A point,
+  a start and a place leave them as they are. That a player puts the game away is an edit too (kind 9). A tape made before has neither and keeps its bytes and its hash.
 - A **save** is durable and small: the current task, the declared persistent variables, and the
   player's inventory and position. The world is rebuilt by entering the task. This is what the public
   record suggests Naughty Dog does ("task = check point"; Gregory 2014). Not built.

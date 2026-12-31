@@ -1,5 +1,7 @@
 # Drive it for five minutes
 
+Run `bin/duniya new --list` to see the starters. Try `bin/duniya new ../sky --like hop` for a jumping game or `bin/duniya new ../one --bare` for a single file. In the new folder run `./duniya load` and `./duniya look`.
+
 The first half is in a terminal, the second from an agent. Nothing here opens a window or makes a sound; pictures are files.
 
 This is the engine's plain test room, where every command can be tried. **To make a game of your own**, lit and walkable, run `bin/duniya new ../my-game`

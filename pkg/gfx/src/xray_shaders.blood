@@ -1,0 +1,332 @@
+/// The shaders of the xray (xray.blood), in WGSL. The looks read the four kept pictures and light them by the engine's own functions; the forms draw the frame's own lists once more; and the last lays one
+/// view on the picture.
+namespace gfx
+
+/// A picture's number that is meant as a screen shows it, in linear light.
+const XRAY_CODE_WGSL: str = "
+fn code(c: vec3<f32>) -> vec3<f32> { return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)); }
+// From cold and dark to hot and bright, 0 to 1.
+fn heat_of(t: f32) -> vec3<f32> {
+    let x = clamp(t, 0.0, 1.0) * 5.0;
+    let steps = array<vec3<f32>, 6>(vec3<f32>(0.02, 0.03, 0.10), vec3<f32>(0.08, 0.16, 0.62), vec3<f32>(0.05, 0.62, 0.62), vec3<f32>(0.62, 0.80, 0.12), vec3<f32>(1.0, 0.50, 0.05), vec3<f32>(1.0, 0.95, 0.88));
+    let i = u32(min(floor(x), 4.0));
+    return mix(steps[i], steps[i + 1u], x - f32(i));
+}
+"
+
+/// The looks, as they are numbered for the shader.
+fn XrayView.look(v: XrayView) -> Option<u32> { match v { .Clay => .Some(1), .Flat => .Some(2), .Normals => .Some(3), .Rough => .Some(4), .Depth => .Some(5), .Lights => .Some(6), .Shadow => .Some(7), .Occlusion => .Some(8), .Reflections => .Some(9), .Fog => .Some(10), .Effects => .Some(11), .Motion => .Some(12), _ => .None } }
+/// The same in a frame that is painted (paint.blood): then what was there before the paint is a picture that is kept, and not what the last pass would have made.
+fn XrayView.look_in(v: XrayView, n: Needs) -> Option<u32> { if v is .BeforePaint && n.paints { .Some(13) } else { v.look() } }
+/// The forms: what is drawn from the meshes once more.
+fn XrayView.form(v: XrayView) -> Option<u32> { match v { .Wire => .Some(0), .Fineness => .Some(1), .Crowd => .Some(2), .Heat => .Some(3), .Memory => .Some(5), _ => .None } }
+
+/// After the text of the lighting pass, in its wide form: the kept pictures, the lamps, the far light, their maps and the air are what that one reads. What comes out is what is shown, from 0 to 1.
+const XRAY_LOOK_WGSL: str = "
+@group(2) @binding(0) var moved: texture_2d<f32>;
+@group(2) @binding(1) var light_now: texture_2d<f32>;
+@group(2) @binding(2) var light_before: texture_2d<f32>;
+@group(2) @binding(3) var solid_depth: texture_depth_2d;
+// Which look; which of the lights, 0 all, 1 the far one, 2 what comes from around, 3 on: a lamp and its place among them.
+@group(2) @binding(4) var<uniform> look: vec4<u32>;
+
+fn as_shown(c: vec3<f32>) -> vec3<f32> {
+    let x = max(c, vec3<f32>(0.0)) * g.jitter.z;
+    return clamp(x * (2.51 * x + vec3<f32>(0.03)) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+// Behind everything: darker below, so that a thing stands before it.
+fn backdrop(px: vec2<f32>) -> vec3<f32> { return mix(vec3<f32>(0.030, 0.036, 0.046), vec3<f32>(0.010, 0.012, 0.016), px.y * g.inner.w); }
+
+// Nearly white stuff that throws all light back evenly.
+fn on_white(n: vec3<f32>, a: Arrives) -> vec3<f32> { return a.light * max(dot(n, a.towards), 0.0) * (0.8 / PI); }
+fn light_alone(p: vec3<f32>, n: vec3<f32>, px: vec2<f32>, ahead: f32) -> vec3<f32> {
+    dot_now = px;
+    var sum = vec3<f32>(0.0);
+    if (look.y == 0u || look.y == 2u) { sum += ambient_at(p, n) * open_now * 0.8; }
+    if (look.y == 0u || look.y == 1u) { sum += on_white(n, star_arrives(p, n)); }
+    if (look.y == 3u) { if (look.z < g.counts.x) { sum += on_white(n, arrives(lamps[look.z], p, n, 1.0)); } }
+    if (look.y == 0u) {
+        let words = cluster_of(px, ahead);
+        for (var w = 0u; w < 4u; w++) {
+            var bits = words[w];
+            while (bits != 0u) {
+                let i = w * 32u + firstTrailingBit(bits);
+                bits &= bits - 1u;
+                sum += on_white(n, arrives(lamps[i], p, n, 1.0));
+            }
+        }
+    }
+    return sum;
+}
+
+// The dots of a map as a board of light and dark squares, and even where they are too small to be seen.
+fn board(at: vec2<f32>, wide: f32) -> f32 {
+    let odd = (i32(floor(at.x)) + i32(floor(at.y))) & 1;
+    return mix(1.0, select(0.72, 1.0, odd == 1), smoothstep(1.2, 3.0, wide));
+}
+fn map_colour(i: u32) -> vec3<f32> {
+    let all = array<vec3<f32>, 6>(vec3<f32>(1.0, 0.34, 0.20), vec3<f32>(0.24, 0.90, 0.36), vec3<f32>(0.22, 0.48, 1.0), vec3<f32>(1.0, 0.80, 0.20), vec3<f32>(0.85, 0.30, 0.95), vec3<f32>(0.20, 0.90, 0.92));
+    return all[i % 6u];
+}
+fn map_of_place(p: vec3<f32>, n: vec3<f32>, px: vec2<f32>, ahead: f32) -> vec3<f32> {
+    dot_now = px;
+    // How many dots of this picture a metre is at this place.
+    let metre = 0.5 * g.inner.y * g.lens.y / max(ahead, 0.01);
+    var colour = vec3<f32>(0.16);
+    let many = i32(g.star_how.x);
+    if (many > 0) {
+        for (var i = 0; i < many; i++) {
+            let at = in_star_map(i, p);
+            if (at.w <= 0.02 || at.z < 0.0) { continue; }
+            var held = 0.0;
+            if (dot(n, g.star_towards.xyz) > 0.0) { held = star_shadow(p, n, 1.0); }
+            colour = map_colour(u32(i)) * (0.14 + 0.86 * held) * board(at.xy * g.star_how.y, g.star_dot[i] * metre);
+            break;
+        }
+    }
+    // A lamp's cone with a map lies over it.
+    let words = cluster_of(px, ahead);
+    for (var w = 0u; w < 4u; w++) {
+        var bits = words[w];
+        while (bits != 0u) {
+            let i = w * 32u + firstTrailingBit(bits);
+            bits &= bits - 1u;
+            let l = lamps[i];
+            if (l.axis.w <= -1.5 || l.shape.y <= 0.0 || l.colour.w < 0.0) { continue; }
+            let m = g.maps[i32(l.colour.w)];
+            let q = m * vec4<f32>(p, 1.0);
+            if (q.w <= 0.0) { continue; }
+            let c = q.xy / q.w;
+            if (max(abs(c.x), abs(c.y)) > 1.0) { continue; }
+            let to = normalize(l.place.xyz - p);
+            var held = 0.0;
+            if (dot(n, to) > 0.0) { held = shadow_at(i32(l.colour.w), p, n, to); }
+            let dots = f32(g.cells.w);
+            let wide = q.w * 2.0 / (length(vec3<f32>(m[0].x, m[1].x, m[2].x)) * dots);
+            colour = mix(colour, map_colour(3u + u32(l.colour.w)) * (0.14 + 0.86 * held) * board((c * 0.5 + 0.5) * dots, wide * metre), 0.75);
+        }
+    }
+    return colour;
+}
+
+@fragment
+fn fs_look(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(pos.xy);
+    let depth = textureLoad(solid_depth, at, 0);
+    var shown = backdrop(pos.xy);
+    // What needs no surface.
+    if (look.x == 10u) { return vec4<f32>(as_shown(fog_before(pos.xy, select(1000000.0, ahead_of(depth), depth > 0.0)).rgb), 1.0); }
+    if (look.x == 11u) { return vec4<f32>(as_shown(abs(textureLoad(light_now, at, 0).rgb - textureLoad(light_before, at, 0).rgb)), 1.0); }
+    if (look.x == 13u) { return vec4<f32>(as_shown(textureLoad(light_now, at, 0).rgb), 1.0); }
+    if (look.x == 12u) {
+        let way = textureLoad(moved, at, 0).xy * g.inner.xy;
+        let far = length(way);
+        let turn = atan2(way.y, way.x) / (2.0 * PI) * 6.0;
+        let hue = clamp(abs(fract(vec3<f32>(turn, turn + 4.0, turn + 2.0) / 6.0) * 6.0 - 3.0) - 1.0, vec3<f32>(0.0), vec3<f32>(1.0));
+        // A whole dot is seen well, and sixty are as bright as can be.
+        return vec4<f32>(hue * (far / (far + 1.0)) * (0.35 + 0.65 * clamp(log2(1.0 + far) / 6.0, 0.0, 1.0)), 1.0);
+    }
+    if (depth <= 0.0) { return vec4<f32>(shown, 1.0); }
+    let ahead = ahead_of(depth);
+    let s = textureLoad(kept_surface, at, 0);
+    let n = normalize(textureLoad(kept_normal, at, 0).xyz * 2.0 - vec3<f32>(1.0));
+    let p = (g.inv_view * vec4<f32>(view_at(pos.xy, ahead), 1.0)).xyz;
+    open_now = open_at(pos.xy, ahead);
+    let base = textureLoad(kept_base, at, 0);
+    let m = u32(s.z * 255.0 + 0.5) + (u32(s.w * 255.0 + 0.5) << 8u);
+    var body = base.rgb;
+    if (materials[m].pictures.z > 0u || materials[m].pictures.w > 0u) { body = mix(body, materials[m].base.rgb, smoothstep(0.02, 0.2, base.a * base.a)); }
+    if (materials[m].own_glow.w > 0.5) { body = base.rgb * (1.0 - smoothstep(0.02, 0.2, base.a * base.a * OWN_GLOW)); }
+    switch (look.x) {
+        case 1u: { thin_now = 0.0; skin_now = 0.0; shown = as_shown(lit_surface(p, n, vec3<f32>(0.42, 0.41, 0.40), 0.85, 0.0, pos.xy, ahead).thrown); }
+        case 2u: { shown = clamp(body, vec3<f32>(0.0), vec3<f32>(1.0)); }
+        case 3u: { shown = code(n * 0.5 + vec3<f32>(0.5)); }
+        case 4u: { shown = code(mix(vec3<f32>(s.x), vec3<f32>(1.0, 0.62, 0.22) * (0.35 + 0.65 * s.x), s.y)); }
+        case 5u: { shown = heat_of(1.0 - clamp(log2(max(ahead, 0.5) / 0.5) / 13.0, 0.0, 0.96)); }
+        case 6u: { shown = as_shown(light_alone(p, n, pos.xy, ahead)); }
+        case 7u: { shown = map_of_place(p, n, pos.xy, ahead); }
+        case 8u: { shown = code(vec3<f32>(open_now)); }
+        case 9u: { shown = as_shown(lit_surface(p, n, body, s.x, s.y, pos.xy, ahead).mirrored); }
+        default: {}
+    }
+    return vec4<f32>(shown, 1.0);
+}
+"
+
+/// The forms. A corner is looked up by its number and not by the chip's own list, for only so does it know which of its triangle's three it is.
+const XRAY_FORM_WGSL: str = "
+@group(1) @binding(12) var<storage, read> corners: array<u32>;
+@group(1) @binding(13) var<storage, read> tells: array<vec4<u32>>;
+struct Forming {
+    // Which form, how wide a line is in dots, how much ground, how strong all of it is.
+    how: vec4<f32>,
+    ink: vec4<f32>,
+    ground: vec4<f32>,
+    // Where the light for the forms comes from.
+    towards: vec4<f32>,
+};
+@group(1) @binding(14) var<uniform> x: Forming;
+
+struct Form { @builtin(position) clip: vec4<f32>, @location(0) bary: vec3<f32>, @location(1) shade: f32, @location(2) @interpolate(flat) colour: vec3<f32> };
+
+@vertex
+fn vs_form(@builtin(vertex_index) corner: u32, @builtin(instance_index) slot: u32) -> Form {
+    let it = things[lists[slot]];
+    let tell = tells[slot];
+    let now = placing_now(it, corners[corner] + tell.x);
+    let world = blown(it, foot_of(it.now), placed(it.now, vec4<f32>(now.place, 1.0)), g.wind, g.gone, 0.0);
+    var out: Form;
+    out.clip = g.view_proj_still * vec4<f32>(world, 1.0);
+    let k = corner % 3u;
+    out.bary = vec3<f32>(f32(k == 0u), f32(k == 1u), f32(k == 2u));
+    let n = normalize(placed(it.now, vec4<f32>(now.normal * it.unscale.xyz, 0.0)));
+    out.shade = 0.34 + 0.66 * pow(0.5 + 0.5 * dot(n, x.towards.xyz), 1.5);
+    var packed = tell.y;
+    if (x.how.x > 1.5) { packed = tell.z; }
+    if (x.how.x > 3.5) { packed = tell.w; }
+    out.colour = code(unpack4x8unorm(packed).rgb);
+    // A ghost with no colour of its own has that of all ghosts.
+    if (x.how.x > 3.5 && packed == 0u) { out.colour = x.ink.rgb; }
+    return out;
+}
+// Only where it is.
+@vertex
+fn vs_where(@builtin(vertex_index) corner: u32, @builtin(instance_index) slot: u32) -> @builtin(position) vec4<f32> {
+    let it = things[lists[slot]];
+    return g.view_proj_still * vec4<f32>(blown(it, foot_of(it.now), placed(it.now, vec4<f32>(place_now(it, corners[corner] + tells[slot].x), 1.0)), g.wind, g.gone, 0.0), 1.0);
+}
+
+// How much of a line lies on this dot: a line is half as wide on each side of an edge, for the triangle beside it draws the other half.
+fn edge_of(bary: vec3<f32>, wide: f32) -> f32 {
+    let step = max(fwidth(bary), vec3<f32>(0.000001));
+    let off = bary / step;
+    let near = min(off.x, min(off.y, off.z));
+    // A triangle that is hardly larger than its own lines would be all line: what is far off gets fainter, not solid.
+    let size = 1.0 / max(step.x, max(step.y, step.z));
+    return (1.0 - smoothstep(wide * 0.5 - 0.5, wide * 0.5 + 0.5, near)) * clamp(size / (wide * 3.0), 0.22, 1.0);
+}
+
+@fragment
+fn fs_form(in: Form) -> @location(0) vec4<f32> {
+    if (x.how.x < 0.5) {
+        let line = edge_of(in.bary, x.how.y);
+        let ground = x.how.z * (1.0 - line);
+        return vec4<f32>(x.ink.rgb * line + x.ground.rgb * (ground * (0.6 + 0.8 * in.shade)), line + ground);
+    }
+    return vec4<f32>(in.colour * (in.shade * (1.0 - 0.45 * edge_of(in.bary, 1.0))), 1.0);
+}
+@fragment
+fn fs_layer() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+// For the second eye: below the horizon, where the first one has nothing drawn, there is nothing. A sky is made for who looks up, and would lie there as a floor.
+@vertex
+fn vs_void(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - vec2<f32>(1.0), 0.0, 1.0); }
+@fragment
+fn fs_void(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = vec2<f32>(pos.x * g.shown.z * 2.0 - 1.0, 1.0 - pos.y * g.shown.w * 2.0);
+    let way = normalize((g.inv_view * vec4<f32>(c.x / g.lens.x, c.y / g.lens.y, -1.0, 0.0)).xyz);
+    let much = smoothstep(0.0, 0.012, -way.y);
+    return vec4<f32>(x.ground.rgb * much, much);
+}
+@fragment
+fn fs_ghost(in: Form) -> @location(0) vec4<f32> {
+    // Where triangles are smaller than their edges a ghost is a haze, and no more.
+    let step = max(fwidth(in.bary), vec3<f32>(0.000001));
+    let size = 1.0 / max(step.x, max(step.y, step.z));
+    let much = x.how.w * (0.10 + 0.90 * edge_of(in.bary, 1.0) * clamp(size / 7.0, 0.12, 1.0));
+    return vec4<f32>(in.colour * much, much * 0.6);
+}
+"
+
+/// Lines in the world, each a thin sheet that faces the eye. What is behind something is faint.
+const XRAY_LINES_WGSL: str = "
+struct Line { from_wide: vec4<f32>, to: vec4<f32>, colour: vec4<f32> };
+@group(1) @binding(0) var<storage, read> all: array<Line>;
+struct Drawn { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) colour: vec4<f32>, @location(1) across: vec2<f32> };
+
+@vertex
+fn vs_line(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Drawn {
+    let l = all[n];
+    var a = g.view_proj_still * vec4<f32>(l.from_wide.xyz, 1.0);
+    var b = g.view_proj_still * vec4<f32>(l.to.xyz, 1.0);
+    var out: Drawn;
+    // What is behind the eye is cut off where the picture begins.
+    let near = g.lens.z;
+    if (a.w < near && b.w < near) { out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0); return out; }
+    if (a.w < near) { a = mix(a, b, (near - a.w) / (b.w - a.w)); }
+    if (b.w < near) { b = mix(b, a, (near - b.w) / (a.w - b.w)); }
+    let half = 0.5 * g.shown.xy;
+    let way = b.xy / b.w * half - a.xy / a.w * half;
+    let far = length(way);
+    let along = select(vec2<f32>(1.0, 0.0), way / far, far > 0.0001);
+    let side = select(-1.0, 1.0, (i == 1u || i == 2u || i == 4u));
+    var at = a;
+    if (i == 2u || i == 4u || i == 5u) { at = b; }
+    let wide = l.from_wide.w * 0.5 + 0.75;
+    out.clip = vec4<f32>(at.xy + vec2<f32>(-along.y, along.x) * (side * wide) / half * at.w, at.z, at.w);
+    out.colour = l.colour;
+    out.across = vec2<f32>(side * wide, l.from_wide.w * 0.5);
+    return out;
+}
+@fragment
+fn fs_line(in: Drawn) -> @location(0) vec4<f32> {
+    let much = in.colour.w * (1.0 - smoothstep(in.across.y - 0.5, in.across.y + 0.5, abs(in.across.x)));
+    return vec4<f32>(in.colour.rgb * much, much);
+}
+@fragment
+fn fs_line_behind(in: Drawn) -> @location(0) vec4<f32> {
+    let much = 0.22 * in.colour.w * (1.0 - smoothstep(in.across.y - 0.5, in.across.y + 0.5, abs(in.across.x)));
+    return vec4<f32>(in.colour.rgb * much, much);
+}
+"
+
+/// Lays one view on the picture.
+const XRAY_LAY_WGSL: str = "
+@group(1) @binding(0) var view: texture_2d<f32>;
+@group(1) @binding(1) var smooth_sampler: sampler;
+struct Laying {
+    within: vec4<f32>,
+    // 0 all, 1 what a line crossed, 2 a circle; its three numbers.
+    part: vec4<f32>,
+    // 0 it says itself how much of it there is, 1 it is all there, 2 its red is a count of layers. How much; 1 for the rest; how wide the rim.
+    how: vec4<f32>,
+};
+@group(1) @binding(2) var<uniform> l: Laying;
+struct Laid { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex
+fn vs_lay(@builtin(vertex_index) i: u32) -> Laid {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return Laid(vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0), vec2<f32>(p.x, select(1.0 - p.y, p.y, g.star_deep.w < -90000.0)));
+}
+// How many dots inside the part this one lies; less than 0 is outside.
+fn inside(uv: vec2<f32>) -> f32 {
+    let size = g.shown.xy;
+    if (l.part.x < 0.5) { return 1000000.0; }
+    if (l.part.x < 1.5) {
+        let way = vec2<f32>(cos(l.part.z), sin(l.part.z));
+        // From the corner that it begins at to the one it ends at.
+        let reach = abs(way.x) * size.x + abs(way.y) * size.y;
+        return l.part.y * (reach + 2.0) - 1.0 - (dot((uv - vec2<f32>(0.5)) * size, way) + 0.5 * reach);
+    }
+    return l.part.w * size.y - distance(uv * size, l.part.yz * size);
+}
+@fragment
+fn fs_lay(in: Laid) -> @location(0) vec4<f32> {
+    let c = textureSampleLevel(view, smooth_sampler, in.uv, 0.0);
+    let size = g.shown.xy;
+    let box = min((in.uv - l.within.xy) * size, (l.within.xy + l.within.zw - in.uv) * size);
+    var held = clamp(min(box.x, box.y) + 0.5, 0.0, 1.0);
+    let far = inside(in.uv);
+    let part = clamp(select(far, -far, l.how.z > 0.5) + 0.5, 0.0, 1.0);
+    let much = held * part * l.how.y;
+    var out = c * much;
+    if (l.how.x > 1.5) { out = vec4<f32>(heat_of(log2(1.0 + c.r) / 5.0), 1.0) * much; }
+    else if (l.how.x > 0.5) { out = vec4<f32>(c.rgb, 1.0) * much; }
+    if (l.how.w > 0.0) {
+        let rim = held * (1.0 - smoothstep(l.how.w * 0.5 - 0.5, l.how.w * 0.5 + 0.5, abs(far)));
+        out = mix(out, vec4<f32>(1.0), rim);
+    }
+    return out;
+}
+"
+/// So many layers on a dot are as hot as can be: each step of a fifth is twice as many.
+pub const HEAT_FULL: f32 = 31.0

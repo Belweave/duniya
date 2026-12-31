@@ -382,6 +382,106 @@ and `kit.shown_as("crate", 1, body)` lies as a body does that `api.World.make_bo
 game about a third of a millisecond for each thousand. It is a picture and no more: nobody bumps into it, and no state, tape or hash has it. A form's name that the level does not have is refused by
 `load`, and said by the `step` or `swap` after which the game first asked for it.
 
+
+## A swarm that goes by a rule of its own
+
+Birds, fish, bees, leaves in a gust, sparks, spray: thousands of small things that the GAME moves. The game has whatever list it likes, moves it by whatever rule it likes, and after each tick hands over where each is and how fast it goes. All of
+one kind are one draw. Here four hundred bees go round the round step in the middle of the yard, each on its way to a place of its own, and out of the way of whoever comes near.
+
+`bees.blood`, a new file:
+
+```blood
+namespace game
+
+@derive(Copy, std.Json) pub struct Bee { at: kit.V3 = kit.V3 {}, goes: kit.V3 = kit.V3 {} }
+/// Two triangles for a wing, and a body: for one of size 1, x to its left, z ahead. The last number is how far that corner swings with the beat.
+const BEE: Vec<kit.Tip> = kit.both_sides([kit.tip(0.0, 0.0, 0.1, 0.0), kit.tip(0.0, 0.0, -0.1, 0.0), kit.tip(0.5, 0.0, 0.0, 0.3), kit.tip(0.0, 0.12, 0.0, 0.0), kit.tip(0.0, 0.0, 0.4, 0.0), kit.tip(0.0, 0.0, -0.4, 0.0)])
+
+/// THE RULE. Each is drawn to where it wants to be now, and away from the player.
+fn bees_go(mut all: Vec<Bee>, tick: u64) needs { api.World } {
+    if all.is_empty() { for i in 0u32..400 { all.push(Bee { at: kit.at(kit.chance(i.to_f32(), 0.5, 1) * 4.0 - 2.0, 1.5, kit.chance(i.to_f32(), 0.5, 2) * 4.0) }) } }
+    let you = kit.player().add(kit.at(0.0, 1.0, 0.0))
+    for i in 0..all.len() {
+        let a = tick.to_f32() * 0.02 + i.to_f32() * 2.4
+        let want = kit.at(1.2 * std.f32.sin(a), 1.4 + 0.5 * std.f32.sin(a * 1.7), 1.2 * std.f32.cos(a * 1.1))
+        let off = all[i].at.sub(you)
+        let flees = if off.length() < 1.2 { off.scale(9.0) } else { kit.V3 {} }
+        all[i].goes = all[i].goes.scale(0.96).add(want.sub(all[i].at).scale(0.08)).add(flees.scale(1.0 / 60.0))
+        all[i].at = all[i].at.add(all[i].goes.scale(1.0 / 60.0))
+    }
+}
+fn bees_shown(all: Vec<Bee>) -> kit.Throng needs { api.World } {
+    let out = kit.throng(.Winged).of(BEE).coloured(kit.rgb(0.75, 0.45, 0.08))
+    for i in 0..all.len() { out.put(all[i].at, all[i].goes, 0.05, api.World.tick().to_f32() * 0.37 + 0.1 * i.to_f32(), 0.0, 1.0, 0.0) }
+    out
+}
+```
+
+`game.blood`, into `State`:
+
+```blood
+    bees: Vec<Bee> = [],
+```
+
+`game.blood`, at the end of `happens`:
+
+```blood
+    bees_go(mut g.bees, api.World.tick())
+```
+
+`door.blood`, into `table`:
+
+```blood
+    kit.throngs<State>(mut t) { g => [bees_shown(g.bees)] }
+```
+
+```sh
+./duniya step 200
+./duniya look --view from:3.0,1.8,-2.0:at:0.0,1.4,0.0
+```
+
+`.Winged` heads where it goes; `.Soft` is a round dot, for fireflies; `.Flat` lies level, for foam or light on water, and is a ring with `leans`; `.Streaks` is as long as it goes while the shutter is open, for spray. With `.glowing(light, hides)` it shines.
+They meet nothing, throw no shadow and stand in no report. **A state is written out as text in every tick, for its hash**: some hundreds of things in it are nothing, some thousands cost more than the rest of a game. Then let the list's type write its bits (a `std.Json` of
+its own), and answer for the hash yourself: `fn hash_now(mut g: State) -> u64` beside `hash` in `door.blood` may leave the list out and mix in a number of its own for it.
+
+## A crowd, each built otherwise
+
+Two dozen people who stand about and are two dozen people: tall and small, broad and slight, in colours of their own. How somebody is built is `kit.Build`: metres from sole to crown, and how many times as broad, as long in the
+leg and as large in the head as is usual for that height. They walk with the stride their legs have. Nobody bumps into anything otherwise for it.
+
+`level.blood`, into `kit.Level`:
+
+```blood
+        people: crowd(),
+```
+
+`crowd.blood`, a new file:
+
+```blood
+namespace game
+
+/// Numbers that look thrown and are the same each time: part of one, from 0 to 1.
+fn part(i: u32, k: u32) -> f32 { ((i * 7919 + k * 104729) % 1009).to_f32() / 1009.0 }
+
+fn crowd() -> Vec<kit.Person> {
+    let out: Vec<kit.Person> = []
+    for i in 0u32..24 {
+        let coat = kit.rgb(0.05 + 0.4 * part(i, 1), 0.05 + 0.3 * part(i, 2), 0.05 + 0.4 * part(i, 3))
+        let who = kit.person("guest-$i", kit.at(-5.2 + 0.8 * (i % 6).to_f32(), 0.0, 1.4 + 0.8 * (i / 6).to_f32()), 150.0 + 60.0 * part(i, 4))
+            .built(kit.Build { tall: 1.55 + 0.4 * part(i, 5), broad: 0.88 + 0.3 * part(i, 6), legs: 0.97 + 0.06 * part(i, 7) })
+        out.push(match i % 3 { 0 => who.with(.Coat, coat).with(.Hat, coat), 1 => who.with(.Jacket, coat), _ => who.with(.Shirt, coat).with(.Skirt, kit.rgb(0.1, 0.1, 0.12)) }.coarse(2.0))
+    }
+    out
+}
+```
+
+```sh
+./duniya look --view from:-2.6,2.6,-3.4:at:-3.2,0.9,2.6
+```
+
+Those who wear the same share it, whatever its colours and however they are built, so the hundredth costs little more than the second. A level takes 400. `.coarse(2.0)` lets a coarser mesh stand for one who is small in
+the picture a little sooner; 4 is hard to see on one of hundreds who move. Send them somewhere with `g.folk.goes(..)`.
+
 ## A map in a corner, and a screen that shows another place
 
 A picture can be made of several, and each is a line: what it looks through, and where it stands. The first here is the player's own, the second a map from above in a corner, and the third is no part of

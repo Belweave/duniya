@@ -1,0 +1,194 @@
+namespace dhak
+
+/// Game controls for the next block. The game owns the road speed and gear.
+/// Distance is in metres. Level is independent of distance so the host can
+/// apply its own attenuation and occlusion after placing the sources.
+@derive(Copy) pub struct Controls {
+    pub rpm: f64
+    pub gas: f64 = 0.0
+    pub load: f64 = 0.0
+    pub gear: i32 = 0
+    pub speed: f64 = 0.0
+    pub distance: f64 = 0.0
+    pub cut: bool = false
+    pub on: bool = true
+}
+
+/// Dry signals at 48 kHz, before panning, room response and limiting.
+@derive(Copy) pub struct Parts {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+    pub intake: f32 = 0.0
+    pub block: f32 = 0.0
+    pub gearbox: f32 = 0.0
+    pub turbo: f32 = 0.0
+}
+
+pub fn Parts.mono(p: Parts) -> f32 {
+    0.5 * (p.left + p.right) + 0.55 * (p.intake + p.turbo) + 0.8 * (p.block + p.gearbox)
+}
+
+fn Parts.add(mut p: Parts, x: Parts, gain: f32) {
+    p.left += x.left * gain
+    p.right += x.right * gain
+    p.intake += x.intake * gain
+    p.block += x.block * gain
+    p.gearbox += x.gearbox * gain
+    p.turbo += x.turbo * gain
+}
+
+pub struct Motor {
+    core: Engine
+    taps: [f64; 47]
+    mean: Parts = Parts {}
+    history: [Parts; 47] = [Parts {}; 47]
+    index: u64 = 0
+    near: f64 = 0.0
+    middle: f64 = 0.0
+    first: bool = true
+    rpm: f64 = 0.0
+    gas: f64 = 0.0
+    load: f64 = 0.0
+    degrees: f64 = 0.0
+    whine: f64 = 0.0
+    mesh: f64 = 0.0
+    low: Distant = Distant {}
+}
+
+/// Prepare a single model at load time. Voices share the calibration,
+/// but never the state of cylinders, delay lines or random generators.
+pub struct Model {
+    spec: EngineSpec
+    exhaust: f64
+    inlet: f64
+    block: f64
+}
+
+pub fn prepare(s: EngineSpec) -> Model {
+    let e = engine(s, true, 0)
+    Model { spec: s.clone(), exhaust: e.gEx, inlet: e.gIn, block: e.gMech }
+}
+
+pub fn motor(s: EngineSpec, seed: u32) -> Motor {
+    let model = prepare(s)
+    model.spawn(seed)
+}
+
+pub fn Model.spawn(model: Model, seed: u32) -> Motor {
+    let s: view EngineSpec = model.spec
+    let e = engine(s, false, seed)
+    e.gEx = model.exhaust
+    e.gIn = model.inlet
+    e.gMech = model.block
+    e.warmStart()
+    let st = Studio {}
+    st.prepare()
+    let low = distant(s, seed)
+    Motor { core: move e, taps: st.fir, low: move low, rpm: s.idle }
+}
+
+/// Pressure includes a static component. Remove it at the source, on each
+/// port separately, before the host moves a fader or changes microphone.
+@inline(always) fn ac(x: f32, mut mean: f32) -> f32 {
+    // First-order high pass at 27 Hz with a sample rate of 48 kHz.
+    mean += 0.00352805 * (x - mean)
+    x - mean
+}
+
+/// Decimate the independent feeds with the recorder's antialiasing kernel.
+fn Motor.physical(mut m: Motor) -> Parts {
+    for _ in 0..2 {
+        let a = 0.0f64
+        let b = 0.0f64
+        let c = 0.0f64
+        let d = 0.0f64
+        m.core.advance(mut a, mut b, mut c, mut d)
+        let air = m.core.induction * m.core.still
+        let box = m.core.transmission * m.core.still
+        let hiss = smooth01(m.core.hissBlend)
+        m.history[m.index] = Parts {
+            left: (a + hiss * m.core.hissDelta[0]).to_f32(),
+            right: (b + hiss * m.core.hissDelta[1]).to_f32(),
+            intake: (c - air + hiss * m.core.hissDelta[2]).to_f32(),
+            turbo: air.to_f32(), block: (d - box).to_f32(), gearbox: box.to_f32()
+        }
+        m.index = (m.index + 1) % 47
+    }
+    let p = Parts {}
+    for i in 0..47 { p.add(m.history[(m.index + i) % 47], m.taps[i].to_f32()) }
+    Parts {
+        left: ac(p.left, mut m.mean.left), right: ac(p.right, mut m.mean.right),
+        intake: ac(p.intake, mut m.mean.intake), block: ac(p.block, mut m.mean.block),
+        gearbox: ac(p.gearbox, mut m.mean.gearbox), turbo: ac(p.turbo, mut m.mean.turbo)
+    }
+}
+
+/// Move towards a new listening distance over at least 75 ms. Near is the
+/// full simulation, middle retains inlet and block resonances, far keeps
+/// the individual bank rhythms and the two lowest exhaust resonances.
+pub fn Motor.render(mut m: Motor, controls: Controls, mut out: [Parts]) -> Events {
+    let n = out.len()
+    if n == 0 { return Events { degrees: m.degrees } }
+    let distance = std.num.max(0.0, controls.distance)
+    let close = 1.0 - smooth01((distance - 8.0) / 12.0)
+    let detailed = 1.0 - smooth01((distance - 35.0) / 45.0)
+    let rpm = clampd(controls.rpm, 0.0, 1.15 * m.core.spec.redline)
+    let gas = clampd(controls.gas, 0.0, 1.0)
+    let load = clampd(controls.load, 0.0, 1.0)
+    if m.first {
+        m.first = false
+        m.near = close
+        m.middle = detailed
+        m.rpm = rpm
+        m.load = load
+        m.gas = gas
+        m.core.hold(rpm, gas, controls.cut, controls.on, 0.0)
+    }
+    let dt = n.to_f64() / 48000.0
+    let physical = m.near > 0.0 || close > 0.0
+    if physical {
+        if m.near == 0.0 {
+            m.core.thetaDeg = m.degrees
+            m.core.hold(m.rpm, m.gas, controls.cut, controls.on, 0.0)
+        }
+        m.core.hold(rpm, gas, controls.cut, controls.on, dt)
+    }
+    let rise = 1.0f64 / 3600.0
+    let revStep = (rpm - m.rpm) / n.to_f64()
+    let gasStep = (gas - m.gas) / n.to_f64()
+    let loadStep = (load - m.load) / n.to_f64()
+    let phaseStep = 2.0 * PI * controls.speed.abs() * (8.0 + 0.53 * controls.gear.to_f64()) / 48000.0
+    let mesh = if controls.gear == 0 { 0.0f64 } else { m.core.spec.gearWhine * clampd(controls.speed.abs() / 18.0, 0.0, 1.0) }
+    let events = Events {}
+    for i in 0..n {
+        m.rpm += revStep
+        m.load += loadStep
+        m.gas += gasStep
+        m.near += clampd(close - m.near, -rise, rise)
+        m.middle += clampd(detailed - m.middle, -rise, rise)
+        let p = Parts {}
+        if physical {
+            let full = m.physical()
+            m.degrees = m.core.thetaDeg
+            p.add(full, (m.near * (0.28 + 0.22 * m.load)).to_f32())
+        } else {
+            m.degrees += m.rpm / 8000.0
+            if m.degrees >= m.low.cycle { m.degrees -= m.low.cycle }
+        }
+        if m.near < 1.0 {
+            let hit = if controls.cut || !controls.on { 0.0f64 } else { 2.1 + 4.8 * m.gas + 2.4 * m.load }
+            let distant = m.low.run(m.degrees, hit, m.middle, mut events)
+            p.add(distant, (1.0 - m.near).to_f32())
+        } else { m.low.last = m.degrees }
+        if mesh > 0.0 || m.mesh > 0.000001 {
+            m.mesh += (mesh - m.mesh) * 0.006
+            m.whine += phaseStep
+            if m.whine >= 2.0 * PI { m.whine -= 2.0 * PI }
+            p.gearbox += (0.03 * m.mesh * (0.3 + m.load) * std.f64.sin(m.whine)).to_f32()
+        }
+        out[i] = p
+    }
+    if physical { events = m.core.takeEvents() }
+    events.degrees = m.degrees
+    events
+}

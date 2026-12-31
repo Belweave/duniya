@@ -12,14 +12,6 @@ pub struct Bend {
     pub radius: f32
 }
 
-/// What is known of a bent mesh from frame to frame.
-@derive(Copy, Eq, Show)
-struct Turn {
-    /// Which of its two sets it stands in, and in which frame it was put there. 0: never yet.
-    set: u32 = 0
-    frame: u64 = 0
-}
-
 pub const BONE_BYTES: u64 = 48
 pub const SKIN_BYTES: u64 = 16
 const JOB_BYTES: u64 = 32
@@ -44,23 +36,13 @@ fn Solid.bones_named(s: Solid) -> u32 {
 }
 fn sixteenth(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 65535.0 + 0.5).to_u32() }
 
-/// Where a figure's own copy of a mesh with bones would lie: two sets of its points, and its triangles where they are.
+/// A figure's own copy of a mesh with bones.
 fn bent_span(of: SolidId, spans: [SolidSpan], coarser: [SolidSpan], sizes: Sizes) -> SolidSpan fails { GpuError } {
     if of.index.to_u64() >= spans.len() { fail GpuError { why: "there is no mesh ${of.index} to bend" } }
-    let s = spans[of.index.to_u64()]
-    if s.skin == 0 || s.from > 0 { fail GpuError { why: "mesh ${of.index} has no bones of its own" } }
-    if spans.len() >= sizes.solids.to_u64() { fail GpuError { why: "there is room for ${sizes.solids} meshes and all of it is taken" } }
-    let first = taken(spans, coarser).0
-    let all = first + 2 * s.points.to_u64()
-    if all > sizes.points.to_u64() { fail GpuError { why: "$all points is over the budget of ${sizes.points}: a figure has two more sets of its mesh's" } }
-    SolidSpan { first_point: first.to_u32(), from: s.first_point + 1, ..s }
+    if spans[of.index.to_u64()].skin == 0 || spans[of.index.to_u64()].from > 0 { fail GpuError { why: "mesh ${of.index} has no bones of its own" } }
+    own_span(of, spans, coarser, sizes)?
 }
-/// How many points are taken by these meshes.
-fn points_taken(spans: [SolidSpan]) -> u64 {
-    let n: u64 = 0
-    for s in spans { n = std.num.max(n, s.first_point.to_u64() + s.points.to_u64() * if s.from > 0 { 2 } else { 1 }) }
-    n
-}
+/// How many places of the list of skins are taken by these meshes.
 fn skins_taken(spans: [SolidSpan]) -> u64 {
     let n: u64 = 0
     for s in spans { if s.skin > 0 { n = std.num.max(n, (s.skin - 1 + s.points).to_u64()) } }
@@ -68,11 +50,10 @@ fn skins_taken(spans: [SolidSpan]) -> u64 {
 }
 
 /// Forgets every figure: the meshes they were of are gone.
-fn FramePack.forget(mut k: FramePack) { k.turns.clear(); k.skies.clear(); k.stands.forget(); k.coarser.clear() }
+fn FramePack.forget(mut k: FramePack) { k.turns.clear(); k.skies.clear(); k.turning = Turning {}; k.stands.forget(); k.coarser.clear(); k.bunches.clear(); k.alone.clear() }
 
 /// Refuses bends that name what is not there or are more than there is room for, and a figure that is drawn and was never bent.
 fn FramePack.refuse_bends(k: FramePack, f: Frame, spans: [SolidSpan]) fails { GpuError } {
-    let bones: u64 = 0
     if f.bends.len() > k.sizes.bends.to_u64() { fail GpuError { why: "${f.bends.len()} figures is over the budget of ${k.sizes.bends}" } }
     for i in 0..f.bends.len() {
         let b = f.bends[i]
@@ -80,9 +61,7 @@ fn FramePack.refuse_bends(k: FramePack, f: Frame, spans: [SolidSpan]) fails { Gp
         let wants = spans[b.solid.index.to_u64()].bones.to_u64()
         if b.bones.len() < wants { fail GpuError { why: "bend $i has ${b.bones.len()} bones and its mesh goes by $wants" } }
         for j in 0..i { if f.bends[j].solid == b.solid { fail GpuError { why: "mesh ${b.solid.index} is bent twice in one frame" } } }
-        bones += b.bones.len()
     }
-    if bones > k.sizes.bones.to_u64() { fail GpuError { why: "$bones bones is over the budget of ${k.sizes.bones}" } }
     for i in 0..f.things.len() {
         let s = f.things[i].solid.index.to_u64()
         if s >= spans.len() || spans[s].from == 0 || (s < k.turns.len() && k.turns[s].frame > 0) { continue }
@@ -92,34 +71,22 @@ fn FramePack.refuse_bends(k: FramePack, f: Frame, spans: [SolidSpan]) fails { Gp
     }
 }
 
-/// Packs the bends, and makes of `spans` those of this frame: where each figure's points are now, how far off those of the frame before lie, and its ball.
+/// Packs the bends: a job for each figure, and where its points go in this frame (`takes_turn`).
 fn FramePack.pack_bends(mut k: FramePack, f: Frame, mut spans: Vec<SolidSpan>, cut: bool) {
     k.bones.clear()
     k.jobs.clear()
     k.work.clear()
-    k.frame += 1
-    while k.turns.len() < spans.len() { k.turns.push(Turn {}) }
     let first_bone: u32 = 0
     for n in 0..f.bends.len() {
         let b = f.bends[n]
         let i = b.solid.index.to_u64()
-        let (s, was) = (spans[i], k.turns[i])
-        // Only what stood somewhere in the frame before has a place there.
-        let had = !cut && was.frame > 0 && was.frame + 1 == k.frame
-        let set: u32 = if had { 1 - was.set } else { 0 }
-        k.turns[i] = Turn { set, frame: k.frame }
-        for x in [s.from - 1, s.first_point + set * s.points, s.skin - 1, first_bone, s.points, 0u32, 0, 0] { k.jobs.push_u32_le(x) }
-        for g in 0..(s.points + BENT_AT_ONCE - 1) / BENT_AT_ONCE { k.work.push_u32_le(n.to_u32()); k.work.push_u32_le(g * BENT_AT_ONCE) }
-        let stamp: u64 = 1
+        let (s, stamp) = (spans[i], 1u64)
         for row in b.bones { for x in row { put(mut k.bones, x); stamp = mixed(stamp, x.to_bits()) } }
+        let to = k.takes_turn(mut spans, i, cut, stamp, b.centre, b.radius)
+        for x in [s.from - 1, to, s.skin - 1, first_bone, s.points, 0u32, 0, 0] { k.jobs.push_u32_le(x) }
+        for g in 0..(s.points + BENT_AT_ONCE - 1) / BENT_AT_ONCE { k.work.push_u32_le(n.to_u32()); k.work.push_u32_le(g * BENT_AT_ONCE) }
         first_bone += b.bones.len().to_u32()
-        spans[i].centre = b.centre
-        spans[i].radius = b.radius
-        // The other set lies after this one or before it; the shader's sum goes round.
-        spans[i].old = if !had { 0 } else if set == 0 { s.points } else { 0u32.wrapping_sub(s.points) }
-        spans[i].stamp = ((stamp ^ (stamp >> 32)) & 0xFFFFFFFF).to_u32()
     }
-    for i in 0..spans.len() { if spans[i].from > 0 { spans[i].first_point += k.turns[i].set * spans[i].points } }
 }
 
 const SKIN_WGSL: str = "

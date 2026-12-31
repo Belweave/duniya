@@ -21,4 +21,4 @@ notice is in [LICENSE-BONES](LICENSE-BONES) in full. Nothing here depends on Bon
 
 `src/joined.blood` (a model as it stands, its joints counted in) and `src/vec.blood` are our own.
 
-Left out: Bones' cutting of solids and its flat faces, writing files, other formats (FBX, OBJ, PLY, STL), KTX2, levels of detail, and Bones' own notes in a file's `extras`.
+Left out: Bones' cutting of solids and its flat faces, writing files, other formats (FBX is [`pkg/fbx`](../fbx/COPIED.md); OBJ, PLY, STL), KTX2, levels of detail, and Bones' own notes in a file's `extras`.

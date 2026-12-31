@@ -8,17 +8,33 @@ pub service Files {
     fn read(name: str) -> Vec<u8> fails { NoFile };
     /// A number that is another when the file was written again; it costs far less than reading it. 0 for one that is not there.
     fn stamp(name: str) -> u64;
+    /// Bytes `from` on, `long` of them, without reading the rest: of a file that is larger than anybody wants whole. And where it lies, for whoever reads on by themselves.
+    fn part(name: str, from: u64, long: u64) -> Vec<u8> fails { NoFile };
+    fn path(name: str) -> str;
 }
 @derive(Eq, Show) pub struct NoFile { pub why: str, pub next: str }
 
 /// Files of a folder. A name that begins with `/` is a file anywhere.
 pub layer Files.Folder(root: str): Files needs { std.sys.Fs } {
     fn stamp(name: str) -> u64 { stamp_at(place_in(root, name)) }
+    fn part(name: str, from: u64, long: u64) -> Vec<u8> fails { NoFile } { part_at(place_in(root, name), from, long)? }
+    fn path(name: str) -> str { place_in(root, name) }
     fn read(name: str) -> Vec<u8> fails { NoFile } {
         let at = place_in(root, name)
         try { std.sys.Fs.read(at)? } catch { std.sys.IoError { kind, .. } => fail NoFile { why: "it cannot be read ($kind): $at", next: "put the file there, or name the one that is meant" } }
     }
 }
+fn part_at(path: str, from: u64, long: u64) -> Vec<u8> needs { std.sys.Fs } fails { NoFile } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let b = std.bytes.Bytes.with_capacity(long)
+        while b.len() < long { if std.sys.Fs.read_at(fd, from + b.len(), long - b.len(), mut b)? == 0 { break } }
+        if b.len() < long { fail NoFile { why: "it ends before byte ${from + long}: $path", next: "make it again" } }
+        std.bytes.Bytes.into_vec(move b)
+    } catch { std.sys.IoError { kind, .. } => fail NoFile { why: "it cannot be read ($kind): $path", next: "put the file there, or name the one that is meant" }, NoFile { why, next } => fail NoFile { why, next } }
+}
+fn part_of(b: Vec<u8>, from: u64, long: u64) -> Vec<u8> fails { NoFile } { if from + long > b.len() { fail NoFile { why: "it ends before byte ${from + long}", next: "make it again" } }; b.view_of()[from..from + long].to_vec() }
 fn place_in(root: str, name: str) -> str { if name.starts_with("/") { name.clone() } else { std.path.join(root, name) } }
 fn stamp_at(path: str) -> u64 needs { std.sys.Fs } {
     let got: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
@@ -27,6 +43,8 @@ fn stamp_at(path: str) -> u64 needs { std.sys.Fs } {
 /// Files that are in the hand already: for tests.
 pub layer Files.Held(files: Vec<(str, Vec<u8>)>): Files {
     fn stamp(name: str) -> u64 { for (n, b) in files { if n == name { return std.hash.xxh64(b.view_of(), 0) | 1 } }; 0 }
+    fn part(name: str, from: u64, long: u64) -> Vec<u8> fails { NoFile } { for (n, b) in files { if n == name { return part_of(b, from, long)? } }; fail NoFile { why: "it is not there", next: "" } }
+    fn path(name: str) -> str { name.clone() }
     fn read(name: str) -> Vec<u8> fails { NoFile } {
         for (n, b) in files { if n == name { return b.clone() } }
         fail NoFile { why: "it is not there", next: "name one that is" }
@@ -39,8 +57,8 @@ pub struct Budget {
     /// While one file is read (`glb.Limits`).
     pub reading: u64 = 1_073_741_824
     /// Triangles that a file draws, and all files of the level together, each counted once.
-    pub triangles: u64 = 200_000
-    pub all_triangles: u64 = 600_000
+    pub triangles: u64 = 400_000
+    pub all_triangles: u64 = 3_000_000
     /// Bytes of all pictures on the chip, with their smaller copies.
     pub pictures: u64 = 268_435_456
     pub dots: Dots = Dots {}
@@ -94,6 +112,8 @@ pub struct Kept {
     pub hash: str
     pub look: Look
     pub judged: glb.Judged
+    /// What it was before it became a GLB, and what was turned into something else then: an FBX says so (`bring`).
+    pub said: Vec<str>
     /// What the reader left behind.
     pub warnings: Vec<glb.Warning>
     pub triangles: u64
@@ -139,8 +159,12 @@ pub struct Shelf {
     pub molds: Vec<Mold> = []
     /// Each form that is in use, once.
     priv forms: Vec<Form> = []
+    /// What of a picture is left in 32 x 32 dots, by its mark: for `fold`.
+    priv faces: Map<str, Vec<f32>> = Map.new()
     /// The names files were asked for by, for one name is not read twice.
     priv asked: Vec<(str, u64)> = []
+    /// The marks of all pictures that are here. The dots of each lie with the first file that has it, and nowhere else (`Shelf.once_each`).
+    priv here: Set<str> = Set.new()
 }
 
 pub fn Shelf.new(budget: Budget = Budget {}) -> Shelf { Shelf { budget } }
@@ -191,15 +215,13 @@ fn refused(file: str, code: str, what: str, next: str) -> Refused { Refused { fi
 fn short(x: f32) -> str { let t = "${(x * 100000.0).round() / 100000.0}"; t }
 fn turn(q: phys.Quat, v: phys.Vec3) -> phys.Vec3 { p3(gfx.Quat { x: q.x, y: q.y, z: q.z, w: q.w }.turn(gfx.v3(v.x, v.y, v.z))) }
 
-/// Readies a file that is on the shelf to be shown anywhere: of `how` its place, scale, clip and parts are read. In a file with a clip all of them go by it together, so no part of one
-/// alone can be moved. Gives its place in `molds`.
+/// Readies a file that is on the shelf to be shown anywhere: of `how` its place, scale, clip and parts are read. Gives its place in `molds`.
 pub fn Shelf.cast(mut s: Shelf, file: str, how: Put) -> u64 fails { Refused } {
     let k = s.known(file) ?? fail refused(file, "no_file", "nobody has read it", "take it from its folder first")
     if !(how.scale > 0.0001 && how.scale < 10000.0) { fail refused(file, "bad_line", "a scale of ${how.scale}", "scale is a number over 0; 0.01 makes metres of centimetres") }
     s.sized_right(k, how, file)?
     let playing = s.clip_of(k, how.clip, file)?
     let (parts, part_names) = s.parts_of(k, how.parts, file)?
-    if !parts.is_empty() && s.files[k].look.motion is .Some(_) { fail refused(file, "no_part", "it has a clip, so all that are shown of it are drawn as one and no part of one alone can be moved", "export it again without its clips") }
     let off = if how.by_origin { how.at.add(turn(how.turned, p3(s.files[k].look.foot).scale(how.scale))) } else { how.at }
     s.molds.push(Mold { file: k, scale: how.scale, off, playing, parts: move parts, part_names: move part_names })
     s.molds.len() - 1
@@ -241,16 +263,36 @@ pub fn Shelf.take(mut s: Shelf, file: str, bytes: [u8]) -> u64 fails { Refused }
     let hash = file_hash(bytes)
     // The same bytes under another name are the same model.
     for k in 0..s.files.len() { if s.files[k].hash == hash { s.asked.push((file.clone(), k)); return k } }
-    s.files.push(taken(file, bytes, hash, s.budget)?)
+    s.add_file(file, taken(file, bytes, hash, s.budget)?)?
+}
+
+fn Shelf.add_file(mut s: Shelf, file: str, move made: Kept) -> u64 fails { Refused } {
+    s.files.push(move made)
     let k = s.files.len() - 1
+    for i in 0..s.files[k].look.pictures.len() { if !s.here.insert(s.files[k].look.marks[i].clone()) { s.files[k].look.pictures[i].rgba = [] } }
+    // Only a level whose pictures would not fit is looked through for copies: one that fits keeps each to the bit.
+    if s.picture_bytes() > s.budget.pictures { s.fold(); s.once_each() }
     let fault = s.over()
-    if fault is .Some((what, next)) { s.files.truncate(s.files.len() - 1); fail refused(file, "over_budget", what, next) }
+    if fault is .Some((what, next)) { s.files.truncate(s.files.len() - 1); s.once_each(); fail refused(file, "over_budget", what, next) }
     s.asked.push((file.clone(), k))
     k
 }
 
+/// Puts the dots of every picture with the first file that has it: of hundreds of files with the same few pictures each would have its own otherwise. Whoever wants them takes them there (`Look.dress`, `fold`).
+fn Shelf.once_each(mut s: Shelf) {
+    let first: Map<str, (u64, u64)> = Map.new()
+    s.here.clear()
+    for f in 0..s.files.len() { for i in 0..s.files[f].look.pictures.len() {
+        let mark = s.files[f].look.marks[i].clone()
+        let dots = std.mem.take(mut s.files[f].look.pictures[i].rgba)
+        let (a, b) = first.lookup(mark) ?? (f, i)
+        if s.here.insert(mark.clone()) { first.insert(mark, (f, i)) }
+        if !dots.is_empty() && s.files[a].look.pictures[b].rgba.is_empty() { s.files[a].look.pictures[b].rgba = move dots }
+    } }
+}
+
 /// One file read, judged and made ready.
-fn taken(file: str, bytes: [u8], hash: str, budget: Budget) -> Kept fails { Refused } {
+fn taken(file: str, bytes: [u8], hash: str, budget: Budget, checked: Option<glb.Judged> = .None) -> Kept fails { Refused } {
     let b = try { glb.read(bytes, glb.Limits { max_bytes: budget.reading })? } catch { e => fail refused(file, e.code, "${e.what} (at ${if e.at.is_empty() { "the file" } else { e.at.clone() }})", e.next) }
     let m = b.model
     // Before anything is made of it: a small file can show one mesh a million times.
@@ -258,12 +300,12 @@ fn taken(file: str, bytes: [u8], hash: str, budget: Budget) -> Kept fails { Refu
     if triangles == 0 { fail refused(file, "empty", "there is nothing to be seen in it", "export the meshes with it") }
     if triangles > budget.triangles { fail refused(file, "over_budget", "$triangles triangles, where one file may have ${budget.triangles}", "make a simpler model of it, or raise Budget.triangles") }
     if m.materials.len() > budget.materials { fail refused(file, "over_budget", "${m.materials.len()} materials, where one file may have ${budget.materials}: each is a draw of its own", "join materials in the program that made it, or raise Budget.materials") }
-    let judged = glb.judge(m, last_name(file))
+    let judged = if checked is .Some(j) { j.clone() } else { glb.judge(m, last_name(file)) }
     let rest = m.at_rest()
     let look = Look.of(m, rest, budget.dots)
     if !(look.size.length() > 0.0001) { fail refused(file, "empty", "all of it lies in one point", "export it again") }
     let bulk = Bulk.of(m, rest, look.foot)
-    Kept { name: last_name(file), hash: hash.clone(), look, judged, warnings: b.warnings, triangles, bulk }
+    Kept { name: last_name(file), hash: hash.clone(), look, judged, said: b.said, warnings: b.warnings, triangles, bulk }
 }
 
 /// What all files together have too much of, if anything.
@@ -276,10 +318,14 @@ fn Shelf.over(s: Shelf) -> Option<(str, str)> {
     .None
 }
 
-/// How many pictures of each size the files bring, and what they take on the chip.
+/// Its files, by the path each was first asked for: one that is there under two names is one model.
+pub fn Shelf.paths(s: Shelf) -> Vec<str> { let (out, had): (Vec<str>, Set<u64>) = ([], Set.new()); for q in s.asked { if had.insert(q.1) { out.push(q.0.clone()) } }; out }
+
+/// How many pictures of each size the files bring, each once though many files have it, and what they take on the chip.
 pub fn Shelf.images(s: Shelf) -> gfx.Images {
     let n = gfx.Images {}
-    for f in s.files { for p in f.look.pictures { if p.large { n.large += 1 } else { n.small += 1 } } }
+    let had: Set<str> = Set.new()
+    for f in s.files { for i in 0..f.look.pictures.len() { if had.insert(f.look.marks[i].clone()) { if f.look.pictures[i].large { n.large += 1 } else { n.small += 1 } } } }
     n
 }
 pub fn Shelf.picture_bytes(s: Shelf) -> u64 {
@@ -334,6 +380,26 @@ pub fn Shelf.mark(s: Shelf, room: u64) -> u64 {
     std.hash.xxh64(b.view_of(), 0)
 }
 
+/// Lets go of what only they need who put it on the chip or stand another thing of it in a world: meshes, pictures, and what a shape is made from. What stands there goes on as it did. For a finished game that has
+/// put it there and never will again.
+pub fn Shelf.is_put(mut s: Shelf) {
+    for f in mut s.files {
+        for x in mut f.look.solids { x = gfx.Solid { points: [], normals: [], corners: [] } }
+        for x in mut f.look.pictures { x.rgba = [] }
+        f.bulk.points = []; f.bulk.corners = []; f.bulk.both = []; f.bulk.bodies = []
+    }
+    s.faces.clear()
+}
+
+/// One number for what lies on it: two shelves with the same can do with one set of files between them, and `Shelf.files` can go from one to the other.
+pub fn Shelf.files_mark(s: Shelf) -> u64 {
+    if s.files.is_empty() { return 0 }
+    let b = std.bytes.Bytes.new()
+    for f in s.files { b.push_str("${f.hash} ${f.name} ${f.look.marks} ${f.forms} ") }
+    b.push_str("${s.budget}")
+    std.hash.xxh64(b.view_of(), 3) | 1
+}
+
 /// A thing in words: what it is, how large, what it is to bump into, what it weighs, what is not shown.
 pub fn Shelf.line(s: Shelf, i: u64) -> str {
     let t = s.things[i].clone()
@@ -367,6 +433,7 @@ fn tenth(x: f32) -> str { "${(x * 100.0).round() / 100.0}" }
 pub fn Kept.notes(f: Kept) -> Vec<str> {
     let out: Vec<str> = []
     for x in f.judged.faults { out.push("FAULT ${x.text}") }
+    for t in f.said { out.push(t.clone()) }
     for w in f.warnings { out.push("${w.at}: ${w.what}") }
     for t in f.bulk.said { out.push(t.clone()) }
     if f.look.part_names().len() > 1 { out.push("its parts, by name: ${f.look.names_said()}") }

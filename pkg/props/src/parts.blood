@@ -30,6 +30,33 @@ pub struct Shift {
     pub through: Option<gfx.V3> = .None
     /// The turn is about the part's own axes in the file, and not about the model's.
     pub own: bool = false
+    /// After all else its front is turned towards a place.
+    pub aims: Option<Aim> = .None
+}
+/// A PART THAT LOOKS AT A PLACE: a head, an eye, a gun, a lamp on its arm. Its front is the way that is ahead of the model when the file is at rest; wherever its parents and its clip have it by now, that way is
+/// turned towards `at`, the shortest way round.
+@derive(Copy, Eq, Show)
+pub struct Aim {
+    /// From the middle of the model's foot, along the model's axes, in the level's metres.
+    pub at: gfx.V3
+    /// How much of the way it turns, 0 to 1: a neck does some of it and leaves the rest to the head.
+    pub share: f32 = 1.0
+    /// No further than so many degrees from where it was without this.
+    pub far: f32 = 180.0
+}
+const UPSIDE: f32 = 0.0001
+/// The turn that takes `front` as far towards `way` as the aim says.
+fn Aim.turn(a: Aim, front: gfx.V3, way: gfx.V3) -> gfx.Quat {
+    let (f, long) = (front.unit(), way.length())
+    if !(long > 0.000001) || !(a.share > 0.0) { return gfx.Quat.none() }
+    let w = way.scale(1.0 / long)
+    let side = f.cross(w)
+    let (s, c) = (side.length(), std.f32.clamp(f.dot(w), -1.0, 1.0))
+    let whole = core.maths.atan2(s, c)
+    let angle = std.f32.min(whole, a.far * 0.017453292) * std.f32.min(a.share, 1.0)
+    // Right behind it: about whatever is upright to it, for there is no shortest way.
+    let axis = if s > UPSIDE { side.scale(1.0 / s) } else if c > 0.0 { return gfx.Quat.none() } else if f.y.abs() < 0.9 { f.cross(gfx.v3(0.0, 1.0, 0.0)).cross(f).unit() } else { f.cross(gfx.v3(1.0, 0.0, 0.0)).unit() }
+    gfx.Quat.about(axis, angle)
 }
 pub const AT_REST: Shift = Shift {}
 
@@ -182,11 +209,25 @@ fn Shift.turned(s: Shift, t: Twig) -> gfx.Quat {
 pub fn Shift.towards(a: Shift, b: Shift, t: f32) -> Shift {
     if a == b { return b }
     let q = turned_between(glb.Quat { x: a.turn.x, y: a.turn.y, z: a.turn.z, w: a.turn.w }, glb.Quat { x: b.turn.x, y: b.turn.y, z: b.turn.z, w: b.turn.w }, t)
-    Shift { turn: gfx.Quat { x: q.x, y: q.y, z: q.z, w: q.w }, by: a.by.add(b.by.sub(a.by).scale(t)), ..b }
+    // One that begins to look, or leaves off, does it over the tick and not at once.
+    let aims: Option<Aim> = match (a.aims, b.aims) {
+        (.Some(x), .Some(y)) => Option<Aim>.Some(Aim { at: x.at.add(y.at.sub(x.at).scale(t)), share: x.share + (y.share - x.share) * t, far: x.far + (y.far - x.far) * t })
+        (.None, .Some(y)) => Option<Aim>.Some(Aim { share: y.share * t, ..y })
+        (.Some(x), .None) => Option<Aim>.Some(Aim { share: x.share * (1.0 - t), ..x })
+        _ => Option<Aim>.None
+    }
+    Shift { turn: gfx.Quat { x: q.x, y: q.y, z: q.z, w: q.w }, by: a.by.add(b.by.sub(a.by).scale(t)), aims, ..b }
 }
 
 /// The same in the units of a file that stands `scale` times as large.
-fn Shift.in_file(s: Shift, scale: f32) -> Shift { Shift { by: s.by.scale(1.0 / scale), through: if s.through is .Some(p) { .Some(p.scale(1.0 / scale)) } else { .None }, ..s } }
+fn Shift.in_file(s: Shift, scale: f32) -> Shift { Shift { by: s.by.scale(1.0 / scale), through: if s.through is .Some(p) { .Some(p.scale(1.0 / scale)) } else { .None }, aims: if s.aims is .Some(a) { .Some(Aim { at: a.at.scale(1.0 / scale), ..a }) } else { .None }, ..s } }
+fn over(v: f32, k: f32) -> f32 { if k.abs() > 0.000001 { v / k } else { 0.0 } }
+/// The same whose aims are places of the world, for a model that stands so: what `Look.moved` and `Look.stands` want.
+pub fn Shift.from_world(s: Shift, foot: gfx.Place) -> Shift {
+    let .Some(a) = s.aims else { return s }
+    let p = foot.rotation.back().turn(a.at.sub(foot.position))
+    Shift { aims: .Some(Aim { at: gfx.v3(over(p.x, foot.scale.x), over(p.y, foot.scale.y), over(p.z, foot.scale.z)), ..a }), ..s }
+}
 
 /// Where each of `parts` is, from where the file has it, with all that it hangs on. `parts` are in the order of the tree; `shifts` may be shorter: the rest is at rest.
 /// `scale` is how many times as large the model stands in the level. In the units of the file.
@@ -201,7 +242,13 @@ fn Look.moved(k: Look, parts: [u32], shifts: [Shift], scale: f32) -> Vec<Moved> 
             let (q, o) = (s.turned(t), s.through ?? t.at)
             Moved { turn: q, to: o.add(s.by).sub(q.turn(o)) }
         } else { UNMOVED }
-        out.push(Moved { turn: own.turn.then(base.turn), to: base.turn.turn(own.to).add(base.to) })
+        let all = Moved { turn: own.turn.then(base.turn), to: base.turn.turn(own.to).add(base.to) }
+        if i < shifts.len && shifts[i].aims is .Some(a) {
+            let o = all.turn.turn(t.at).add(all.to)
+            let q = a.turn(all.turn.turn(gfx.v3(0.0, 0.0, 1.0)), a.at.scale(1.0 / scale).sub(o))
+            all = Moved { turn: all.turn.then(q), to: o.sub(all.turn.then(q).turn(t.at)) }
+        }
+        out.push(all)
     }
     out
 }
@@ -218,6 +265,14 @@ fn Shift.bends(s: Shift, t: Twig, over: glb.Transform, place: glb.Transform, foo
     let turn = glb.Transform.of(glb.Vec3.ZERO, glb.Quat { x: q.x, y: q.y, z: q.z, w: q.w }, glb.Vec3.ONE)
     let does = glb.Transform { at: o.add(glb.Vec3.new(s.by.x, s.by.y, s.by.z)).sub(turn.way(o)), ..turn }
     match undone(over) { .Some(back) => back.then(does).then(over).then(place), .None => place }
+}
+/// And where it looks at a place: `above` is where its parent is by now, `rest` where the part itself is when the file is at rest.
+fn Aim.bends(a: Aim, rest: glb.Transform, above: glb.Transform, place: glb.Transform, foot: glb.Vec3) -> glb.Transform {
+    let (.Some(home), .Some(back)) = (undone(rest), undone(above)) else { return place }
+    let now = above.then(place)
+    let q = a.turn(g3(now.way(home.way(glb.Vec3.new(0.0, 0.0, 1.0)))), g3(glb.Vec3.new(a.at.x, a.at.y, a.at.z).add(foot).sub(now.at)))
+    let turn = glb.Transform.of(glb.Vec3.ZERO, glb.Quat { x: q.x, y: q.y, z: q.z, w: q.w }, glb.Vec3.ONE)
+    back.then(glb.Transform { at: now.at.sub(turn.way(now.at)), ..turn }).then(now)
 }
 /// What takes back what `t` does, if anything can.
 fn undone(t: glb.Transform) -> Option<glb.Transform> {

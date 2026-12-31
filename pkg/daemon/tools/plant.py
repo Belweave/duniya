@@ -12,6 +12,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "cli", "tools"))
 import planting
 
+FULL_QUEUE = "a daemon that takes nobody in for a moment is asked again and is not called dead; one that is gone is named at once, and nobody asks for ever"
 COLD = "a cold start: no world, then load, list, show, move and step, each receipt leading to the next"
 NUMBERS = "what is not three finite numbers never reaches the world"
 EDITS = "an edit the world cannot do is refused, changes nothing, and leaves the tape alone"
@@ -32,6 +33,9 @@ LEFT = "a world whose game was left out stays without it: in step, after rewind,
 PROJECT = "the project is the nearest folder upward that holds duniya.project, or else the folder asked from"
 
 # (what the fault is, file, text to find, text to put, kind, what must catch it)
+COMES_BACK = "what a dropped session held comes back, to the system too"
+ONCE = "three sessions of one place hold what is large once, whoever is asked, and each finds all of it"
+LEAVES = "a session whose files are to change leaves a copy for those who wait for them, one between them"
 PLANTS = [
     ("a request loses its session on the way", "wire.blood",
      "let head = \"{\\\"session\\\":${std.json.encode(r.session)},", "let head = \"{\\\"session\\\":\\\"\\\",",
@@ -263,7 +267,7 @@ PLANTS = [
      "            for t in std.mem.take(mut k.seat.kept) { s.unread.push(t.clone()) }\n", "",
      "test", ASIDE),
     ("world: a kept session is made again without a word", "serve.blood",
-     "mut st => (st.take_notes(), st.take_unread()) }", "mut st => (Vec<str>.new(), st.take_unread()) }",
+     "st.tidies(); (st.take_notes(), st.take_unread()) }", "st.tidies(); (Vec<str>.new(), st.take_unread()) }",
      "test", WAKES),
     ("world: the note of a waking is on every receipt after it", "engine.blood",
      "pub fn State.take_notes(mut s: daemon.State) -> Vec<str> { std.mem.take(mut s.notes) }", "pub fn State.take_notes(mut s: daemon.State) -> Vec<str> { s.notes.clone() }",
@@ -367,6 +371,33 @@ PLANTS = [
     ("made: a system that was only refused is said to have done nothing", "told.blood",
      "!can_have_moved(t) && t.refused == 0", "!can_have_moved(t)",
      "test", "what a system made, took away and was refused is told, by names that outlive the bodies"),
+    ("dial: a daemon whose queue is full for a moment is called dead", "port.blood",
+     "if gone || waited >= ASKS_AGAIN_MS || !is_there(file)", "if true",
+     "test", FULL_QUEUE),
+    ("dial: one that is gone is waited for", "port.blood",
+     "waited >= ASKS_AGAIN_MS || !is_there(file)", "waited >= ASKS_AGAIN_MS",
+     "test", FULL_QUEUE),
+    ("dial: one that never lets anybody in is asked for seconds", "port.blood",
+     "priv const ASKS_AGAIN_MS: u64 = 500", "priv const ASKS_AGAIN_MS: u64 = 5000",
+     "test", FULL_QUEUE),
+    ("shares: what a dropped session held stays with the allocator", "shares.blood",
+     "    if st.heavy { let _ = std.mem.trim_heap() }\n", "",
+     "test", COMES_BACK),
+    ("shares: a dropped session takes with it what others wait for", "engine.blood",
+     "if s.sessions[i].name == name { hands_on(mut s, i) }", "if s.sessions[i].name == name { let _ = i }",
+     "test", ONCE),
+    ("shares: what is there twice stays there twice", "pkg/stage/src/holds.blood",
+     "    let was = b.out\n", "    let was = b.out\n    if !was { return .Stays }\n",
+     "test", ONCE),
+    ("shares: what is another is taken for the same", "pkg/stage/src/holds.blood",
+     "a.mark == 0 || a.mark != b.mark || a.out ||", "a.mark == 0 || a.out ||",
+     "test", LEAVES),
+    ("shares: no copy is left before a swap", "shares.blood",
+     "        between(mut st, i, j, true)\n", "",
+     "test", LEAVES),
+    ("shares: everybody who waits gets a copy", "shares.blood",
+     "        for k in 0..j { if k != i { between(mut st, k, j, false) } }\n", "",
+     "test", LEAVES),
 ]
 
 planting.main("daemon", PLANTS)

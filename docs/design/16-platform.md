@@ -154,7 +154,7 @@ that keep the bits equal are in [chapter 12, section 1](12-simulation-and-script
 ## 9. What runs where
 
 - **macOS on Apple silicon**: everything there is.
-- **x86-64 Linux**: the simulation, the daemon, the MCP server, and pictures drawn off screen. No window.
+- **x86-64 Linux**: the simulation, the daemon, the MCP server, and pictures drawn off screen. Bare also runs in an X11 window with Mesa llvmpipe and `play --quiet`.
 - **A browser**: the grey room, played (section 11). Run in one kind of browser only, on the M3.
 - **Windows**: nothing yet.
 

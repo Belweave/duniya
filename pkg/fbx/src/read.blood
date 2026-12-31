@@ -1,0 +1,289 @@
+namespace fbx
+
+/// The model on its way, with what the file calls everything.
+struct Building {
+    r: Reader
+    m: glb.Model = glb.Model {}
+    /// The pictures of the GLB: name, bytes and what they are.
+    pics: Vec<glb.Packed> = []
+    files: [File]
+    /// Keys a second where a curve bends.
+    rate: f32
+    /// The node each object became, or `NOBODY`; and the object of each node.
+    node: Vec<u32> = []
+    obj: Vec<u32> = []
+    /// In the file's own axes and units: what places each node, where it is in its parent and in the world, and where it was bound.
+    joint: Vec<Joint> = []
+    local: Vec<Trs> = []
+    world: Vec<M> = []
+    pose: Vec<Option<M>> = []
+    /// Skeletons, and whether each belongs to one skin alone.
+    frames: Vec<(Frame, bool)> = []
+    sliders: Vec<Slider> = []
+    /// Nodes for the second and further meshes of a node; they come after all others.
+    extra: Vec<glb.Node> = []
+    /// The materials of the file, by object.
+    paint: Map<u32, u32> = Map.new()
+    /// For each material how its texture coordinates are changed, and which set it wants.
+    lay: Vec<([f32; 4], str)> = []
+    /// The clips in which nothing leaves its place at rest, by number.
+    rests: Vec<u64> = []
+    /// The file holds moves.
+    moving: bool = false
+    work: Work = Work {}
+    tally: Tally = Tally {}
+}
+/// What was turned into something else, for `Made.said`.
+struct Tally { wide: u64 = 0, holes: u64 = 0, old: u64 = 0, pivots: u64 = 0, offsets: u64 = 0 }
+
+fn convert(b: [u8], limits: glb.Limits, files: [File]) -> Made fails { glb.Refusal } {
+    let r = Reader.new(limits.max_bytes)
+    let s = Scene.open(b, mut r)?
+    let u = Building { r: Reader { budget: r.budget, least: r.least, all: r.all, said: r.said.clone(), warnings: r.warnings.clone(), left_out: r.left_out }, files, rate: limits.key_rate, work: Work { left: 200_000_000 + b.len() * 1000 } }
+    s.introduce(mut u.r)
+    u.nodes(s)?
+    u.poses(s)?
+    u.paints(s)?
+    u.meshes(s)?
+    u.moving = s.t.path(["Takes"]) != 0
+    for q in s.objs { if q.kind is .Stack { u.moving = true } }
+    u.skeletons(s)?
+    u.m.nodes.append_move(std.mem.take(mut u.extra))
+    u.clips(s)?
+    u.rest(s)?
+    for g in u.m.meshes { if g.problem() is .Some(why) { fail no("does_not_fit", called("mesh", g.name), why, AGAIN) } }
+    u.weigh(s)
+    u.unread(s)
+    u.count_up()
+    u.written()?
+}
+/// Who made the file, and in what unit and axes: what an author must know to tell a wrong size from a right one.
+fn Scene.introduce(s: Scene, mut r: Reader) {
+    let v = s.t.version
+    r.tell("it is FBX ${v / 1000}.${v / 100 % 10}, ${if s.t.text { "as text" } else { "binary" }}${if s.creator.is_empty() { "" } else { ", by ${short(s.creator)}" }}")
+    let a = s.axes
+    let cm = (a.unit * 1.0e8).round() / 1.0e6
+    if cm == 100.0 { r.tell("its unit is the metre") } else { r.tell("its unit was ${if cm == 1.0 { "the centimetre" } else if cm == 2.54 { "the inch" } else { "$cm centimetres" }}, and is now the metre") }
+    let way = ["x", "y", "z"]
+    let (up, front) = ("${if a.sign[1] < 0.0 { "-" } else { "" }}${way[a.from[1].to_u64()]}", "${if a.sign[2] < 0.0 { "-" } else { "" }}${way[a.from[2].to_u64()]}")
+    if up != "y" || front != "z" || a.sign[0] < 0.0 { r.tell("$up was up and $front in front, and now y is up and z in front${if a.hand < 0.0 { "; it was left-handed and is now right-handed" } else { "" }}") }
+}
+fn Building.count_up(mut u: Building) {
+    let t = u.tally
+    if t.pivots > 0 { u.r.tell("${if t.pivots == 1 { "1 node has" } else { "${t.pivots} nodes have" }} pivots, offsets or turns before and after the plain ones; these were worked into where everything stands") }
+    if t.offsets > 0 { u.r.tell("${if t.offsets == 1 { "1 node has an offset for its mesh" } else { "${t.offsets} nodes have an offset for their mesh" }} alone; it was worked into the points") }
+    if t.wide > 0 { u.r.tell("${if t.wide == 1 { "1 polygon with more than 4 corners was" } else { "${t.wide} polygons with more than 4 corners were" }} cut into triangles") }
+    if t.holes > 0 { u.r.tell("${if t.holes == 1 { "1 face is marked as a hole and was" } else { "${t.holes} faces are marked as holes and were" }} left open") }
+    if t.old > 0 { u.r.tell("${if t.old == 1 { "1 surface is" } else { "${t.old} surfaces are" }} Lambert or Phong, which know no roughness and no metal; both were worked out from how they shine, so look at them") }
+    if u.m.clips.len() > 1 { u.r.tell("its ${u.m.clips.len()} takes became clips") }
+}
+
+/// Says what the file holds that nobody here can read.
+fn Building.unread(mut u: Building, s: Scene) {
+    let (curved, stored) = (false, false)
+    let (smooth, caged) = ("", 0u64)
+    for q in 0..s.objs.len() {
+        let i = q.to_u32()
+        // 0 is the cage alone, 1 and 3 the smooth surface with and without it, 2 the surface.
+        if (s.kind(i) is .Mesh || s.old && s.kind(i) is .Model) && (s.t.int(s.t.child(s.objs[q].rec, "Smoothness")) ?? 0) > 0 {
+            if caged == 0 {
+                smooth = s.name(i)
+                let (c, d) = s.over(i)
+                if smooth.is_empty() && c < d { smooth = s.name(s.links[s.up[c].to_u64()].parent) }
+            }
+            caged += 1
+        }
+        if s.kind(i) is .Model && !curved {
+            let sort = s.sort(i)
+            if sort == "NurbsSurface" || sort == "Patch" || sort == "TrimNurbsSurface" || sort == "Boundary" {
+                curved = true
+                u.r.warn(called("node", s.name(i)), "it is a $sort, which is not read; turn it into polygons before exporting")
+            }
+        }
+        if !stored && s.sort(i) == "VertexCacheDeformer" {
+            stored = true
+            u.r.warn(called("deformer", s.name(i)), "it moves by a cache of points in a file of its own, which is not read; only its first shape is here")
+        }
+    }
+    let (lamps, eyes): (u64, u64) = (0, 0)
+    for i in u.obj {
+        let sort = s.sort(i)
+        if sort == "Light" { lamps += 1 }
+        if sort == "Camera" { eyes += 1 }
+    }
+    if lamps > 0 { u.r.warn("Objects", "$lamps lamps were left behind: a level says its own light") }
+    if eyes > 0 { u.r.warn("Objects", "$eyes cameras were left behind") }
+    if caged > 0 { u.r.warn(called("mesh", smooth), "it${if caged > 1 { " and ${caged - 1} more" } else { "" }} is shown subdivided in its program; here it keeps the corners of its cage, so subdivide it for good before exporting") }
+}
+
+/// The tree of nodes, parents first. A ring of parents is cut where it is first met.
+fn Building.nodes(mut u: Building, s: Scene) fails { glb.Refusal } {
+    let n = s.objs.len()
+    u.r.charge(n * 12)?
+    u.node = Vec.filled(n, NOBODY)
+    let parent: Vec<u32> = Vec.filled(n, NOBODY)
+    let queue: Vec<u32> = []
+    for i in 0..n {
+        if !(s.objs[i].kind is .Model) { continue }
+        // Every old file has the same seven cameras of its program.
+        if s.old && s.sort(i.to_u32()).starts_with("Camera") && (s.name(i.to_u32()).starts_with("Producer ") || s.sort(i.to_u32()) == "CameraSwitcher") { continue }
+        parent[i] = s.owner(i.to_u32(), .Model)
+        if parent[i] == NOBODY { queue.push(i.to_u32()) }
+    }
+    let (at, look) = (0u64, 0u64)
+    loop {
+        if at == queue.len() {
+            // Whoever is not reached from the top hangs in a ring.
+            while look < n && !(s.objs[look].kind is .Model && u.node[look] == NOBODY && parent[look] != NOBODY) { look += 1 }
+            if look == n { break }
+            u.r.warn(called("node", s.name(look.to_u32())), "it is its own ancestor; it was put at the top")
+            parent[look] = NOBODY
+            queue.push(look.to_u32())
+        }
+        let i = queue[at]
+        at += 1
+        if u.node[i.to_u64()] != NOBODY { continue }
+        u.r.charge(640)?
+        let up = if parent[i.to_u64()] == NOBODY { NOBODY } else { u.node[parent[i.to_u64()].to_u64()] }
+        let j = s.joint(i)
+        let big = if up == NOBODY { ONE } else { u.local[up.to_u64()].s }
+        let x = j.place(j.t, euler(j.r, j.order), j.s, big)
+        let w = if up == NOBODY { x.whole() } else { u.world[up.to_u64()].mul(x.whole()) }
+        let mine = s.axes.trs(x)
+        let made = standing(s.name(i), if up == NOBODY { -1 } else { up.to_i32() }, mine)
+        if !made.place.is_finite() || !w.is_finite() { fail no("bad_value", called("node", s.name(i)), "it stands at no finite place", AGAIN) }
+        if j.odd() { u.tally.pivots += 1 }
+        u.node[i.to_u64()] = u.m.nodes.len().to_u32()
+        u.obj.push(i)
+        u.joint.push(j)
+        u.local.push(x)
+        u.world.push(w)
+        u.m.nodes.push(made)
+        let (a, b) = s.under(i)
+        for k in a..b {
+            let c = s.links[k].child
+            if s.kind(c) is .Model && parent[c.to_u64()] == i && u.node[c.to_u64()] == NOBODY { queue.push(c) }
+        }
+    }
+    u.pose = Vec.filled(u.m.nodes.len(), Option<M>.None)
+}
+/// Where the nodes stood when skins were bound.
+fn Building.poses(mut u: Building, s: Scene) fails { glb.Refusal } {
+    for q in s.objs {
+        if !(q.kind is .Pose) || s.t.word(s.t.child(q.rec, "Type")) == "RestPose" { continue }
+        let c = s.t.inner(q.rec)
+        while c != 0 {
+            if s.t.is(c, "PoseNode") {
+                let o = find(s.ids, id_of(s.t, s.t.first(s.t.child(c, "Node"))))
+                if o != NOBODY && u.node[o.to_u64()] != NOBODY {
+                    let left = u.r.budget
+                    let m = M.of(s.t.f64s(s.t.child(c, "Matrix"), mut u.r)?)
+                    let i = u.node[o.to_u64()].to_u64()
+                    u.pose[i] = m
+                    u.r.budget = left
+                }
+            }
+            c = s.t.after(c)
+        }
+    }
+}
+fn Building.meshes(mut u: Building, s: Scene) fails { glb.Refusal } {
+    // The last thing each geometry became, for nodes that show the same one.
+    let shown: Map<u32, (M, Vec<u32>, u64, u64)> = Map.new()
+    // What its maker hid stays out: old versions, boxes for physics. Children are hidden with their parents.
+    let hidden: Vec<bool> = Vec.filled(u.obj.len(), false)
+    let (some, any) = (false, false)
+    for at in 0..u.obj.len() {
+        let up = u.m.nodes[at].parent
+        hidden[at] = s.num(u.obj[at], "Visibility", 1.0) <= 0.0 || up >= 0 && hidden[up.to_u64()] && s.num(u.obj[at], "Visibility Inheritance", 1.0) != 0.0
+        if s.owned(u.obj[at], .Mesh).len() > 0 { if hidden[at] { some = true } else { any = true } }
+    }
+    for at in 0..u.obj.len() {
+        let o = u.obj[at]
+        let first = true
+        if some && any && hidden[at] {
+            if s.owned(o, .Mesh).len() > 0 { u.r.warn(called("node", s.name(o)), "it is hidden in the file and was left out") }
+            continue
+        }
+        for g in s.owned(o, .Mesh) {
+            let rec = s.objs[g.to_u64()].rec
+            let (a, b) = s.under(o)
+            let (c, d) = s.under(g)
+            u.spend(1000 + (b - a) * 2 + (d - c) * 2)?
+            let mats = [u.paint.lookup(k) ?? 0 for k in s.owned(o, .Material)]
+            let points = s.t.child(rec, "Vertices")
+            let count = if points == 0 { 0u64 } else if s.t.first(points) is .Some(v) && v is .List { n, .. } { n / 3 } else { s.t.recs[points.to_u64()].count / 3 }
+            let skin = u.skin(s, g, at.to_u32(), count)?
+            let offset = s.offset(o)
+            if !offset.like(SAME) { u.tally.offsets += 1 }
+            let into = s.axes.whole().mul(if skin is .Some(k) { k.bind.mul(offset) } else { offset })
+            let (from, to) = (u.m.meshes.len(), u.m.meshes.len())
+            let same = skin is .None && (if shown.get_view(g) is .Some(q) { q.0.like(into) && q.1 == mats } else { false })
+            if same { if shown.get_view(g) is .Some(q) {
+                from = q.2
+                to = q.3
+            } } else {
+                let k = Making { into, mats: mats.clone(), place: [u.lay[q.to_u64()].0 for q in mats] }
+                for q in mats { if k.uv.is_empty() { k.uv = u.lay[q.to_u64()].1.clone() } }
+                if skin is .Some(q) {
+                    k.joints = q.joints.clone()
+                    k.weights = q.weights.clone()
+                }
+                let name = s.name(g)
+                if name.is_empty() || s.old { name = s.name(o) }
+                u.spend(mats.len() * 4 + count * 4)?
+                let made = s.build(rec, name, k, mut u.m, mut u.r, mut u.work, mut u.tally)?
+                u.shapes(s, g, at.to_u32(), made, into)?
+                to = u.m.meshes.len()
+                shown.insert(g, (into, mats.clone(), from, to))
+            }
+            if from == to { continue }
+            let of = if skin is .Some(k) { k.frame.to_i32() } else { -1 }
+            if s.t.word(s.t.child(s.objs[o.to_u64()].rec, "Culling")) is "CullingOnCW" | "CullingOnCCW" {} else { for q in mats { if q.to_u64() < u.m.materials.len() { u.m.materials[q.to_u64()].double_sided = true } } }
+            if first {
+                u.m.nodes[at].first = from.to_u32()
+                u.m.nodes[at].shows = (to - from).to_u32()
+                u.m.nodes[at].skin = of
+                first = false
+                continue
+            }
+            u.r.charge(256 + u.m.nodes[at].name.len())?
+            u.extra.push(glb.Node { name: s.name(g), parent: at.to_i32(), place: glb.Transform.IDENTITY, first: from.to_u32(), shows: (to - from).to_u32(), skin: of })
+        }
+    }
+}
+
+/// The longest side of everything that can be seen at rest, metres.
+fn widest(m: glb.Model) -> f32 {
+    let (lo, hi) = (glb.Vec3.splat(std.f32.INFINITY), glb.Vec3.splat(-std.f32.INFINITY))
+    let boxes: Vec<glb.Aabb> = [g.bounds() for g in m.meshes]
+    let world: Vec<glb.Transform> = []
+    for n in m.nodes {
+        let w = if n.parent < 0 || n.parent.to_u64() >= world.len() { n.place } else { world[n.parent.to_u64()].then(n.place) }
+        world.push(w)
+        for g in n.first.to_u64()..n.first.to_u64() + n.shows.to_u64() {
+            let b = boxes[g]
+            for k in 0..8u32 {
+                let p = glb.Vec3.new(if k & 1 == 0 { b.min.x } else { b.max.x }, if k & 2 == 0 { b.min.y } else { b.max.y }, if k & 4 == 0 { b.min.z } else { b.max.z })
+                let at = if m.meshes[g].joints.len() > 0 { p } else { w.point(p) }
+                lo = lo.min(at)
+                hi = hi.max(at)
+            }
+        }
+    }
+    let d = hi.sub(lo)
+    if d.x >= 0.0 { std.f32.max(d.x, std.f32.max(d.y, d.z)) } else { 0.0 }
+}
+/// Old Blender calls its metres centimetres. A thing that is small by that is a hundred times larger. All other sizes are for the judge.
+fn Building.weigh(mut u: Building, s: Scene) {
+    if !s.old || !s.creator.contains("Blender") || s.axes.unit >= 0.02 { return }
+    let wide = widest(u.m)
+    if wide > 0.0 && wide < 0.3 { u.r.warn("GlobalSettings", "the model is $wide m at its widest: old text files of this program call metres centimetres, so it is likely 100 times too small; say scale=100 in its line, or export it again as binary FBX") }
+}
+fn Building.colour(u: Building, v: V) -> glb.Vec3 { glb.Vec3.new(std.f64.clamp(v.x, 0.0, 1.0e6).to_f32(), std.f64.clamp(v.y, 0.0, 1.0e6).to_f32(), std.f64.clamp(v.z, 0.0, 1.0e6).to_f32()) }
+/// A node that stands by three parts.
+fn standing(name: str, parent: i32, x: Trs) -> glb.Node {
+    let q = glb.Quat { x: x.q.x.to_f32(), y: x.q.y.to_f32(), z: x.q.z.to_f32(), w: x.q.w.to_f32() }.normalize_or_identity()
+    let (t, s) = (x.t.small(), x.s.small())
+    glb.Node { name: name.clone(), parent, place: glb.Transform.of(t, q, s), translation: t, rotation: q, scale: s }
+}

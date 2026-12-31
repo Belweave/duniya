@@ -43,13 +43,14 @@ priv fn Steer.in_words(s: daemon.Steer) -> bool { !s.press.is_empty() || !s.hold
 priv fn Steer.sits(s: daemon.Steer) -> bool { s.walk is .Some(_) || s.turn != 0 || s.tilt != 0 || s.jump || !s.to.is_empty() || !s.press.is_empty() || !s.hold.is_empty() || !s.push.is_empty() }
 
 /// The same in the places of a record.
-priv struct Grasp { press: u64 = 0, hold: u64 = 0, stick: Option<u64> = .None, axes: Vec<(u64, f32)> = [], point: Option<sim.Point> = .None, letters: Vec<u32> = [] }
+priv struct Grasp { press: u64 = 0, hold: u64 = 0, continuous: u64 = 0, stick: Option<u64> = .None, axes: Vec<(u64, f32)> = [], point: Option<sim.Point> = .None, letters: Vec<u32> = [] }
 
 /// Which of the game's buttons are down in the step's tick `i`: what is pressed in the first tick only, what is held in all. One that `was` down when the step began is let go for
-/// a tick first, or its press would be none.
-pub fn buttons_at(press: u64, hold: u64, i: u64, was: u64) -> u64 {
+/// a tick first, or its press would be none. A physical-key marker describes the input
+/// device for every tick of a hold, including across consecutive calls to step.
+pub fn buttons_at(press: u64, hold: u64, i: u64, was: u64, continuous: u64 = 0) -> u64 {
     let asked = press | hold
-    let late = asked & was
+    let late = asked & was & ~(continuous & hold)
     if i == 0 { asked & ~late } else if i == 1 { late | hold } else { hold }
 }
 
@@ -75,6 +76,11 @@ priv fn grasp_of(mut s: daemon.Scene, a: daemon.Steer, look: camera.Look, n: u64
                 .None => fail not(.NoAction, "this game has no action `$name`; it has $there", NAMES_THEM)
             }
         }
+    }
+    if out.hold != 0 {
+        for way in hands.ways { for b in way.by {
+            if b.inputs.starts_with("keys.") && hands.slot(b.act) is .Some((.Button, at)) { out.continuous = out.continuous | (1u64 << at) }
+        } }
     }
     for h in hands.does { if h.kind is .Stick && out.stick is .None && hands.slot(h.name) is .Some((_, at)) { out.stick = .Some(at) } }
     if out.stick is .None && (a.walk is .Some(_) || !a.to.is_empty()) { fail not(.NoAction, "this game has no stick that one walks with; its actions are $there", "`step --push \"NAME=1\"`") }
@@ -123,13 +129,13 @@ priv fn heard_at(s: daemon.Scene, tick: u64, record: sim.Record) -> Vec<sim.Inpu
     if s.shown.is_empty() { return record.inputs.to_vec() }
     let r: view stage.Run = s.shown[0]
     let out = stage.as_named(record.inputs, if tick < s.tape.len() { s.tape.words_at(tick) } else { "" }, r.hands)
-    for i in 0..out.len() { out[i] = stage.heard(r.bound, out[i], if tick > 0 && tick <= s.tape.len() { s.tape.at(tick - 1).input(i) } else { sim.Input {} }) }
+    for i in 0..out.len() { out[i] = stage.heard(r.bound, out[i], if tick > 0 && s.tape.has(tick - 1) { s.tape.at(tick - 1).input(i) } else { sim.Input {} }) }
     out
 }
 /// What all hands did in the tick before this one.
 priv fn hands_before(s: daemon.Scene) -> Vec<sim.Input> {
     let t = s.world.tick
-    if t > 0 && t <= s.tape.len() { heard_at(s, t - 1, s.tape.at(t - 1)) } else { [] }
+    if t > 0 && s.tape.has(t - 1) { heard_at(s, t - 1, s.tape.at(t - 1)) } else { [] }
 }
 /// Whether something that is to be pressed is still down.
 priv fn down_in(before: Vec<sim.Input>, seat: u32) -> u64 { if seat.to_u64() < before.len() && before[seat.to_u64()].acts is .Some(x) { x.down } else { 0 } }
@@ -152,7 +158,7 @@ priv fn needs_a_body(s: daemon.Scene, seat: u32) fails { cmd.Refusal } {
 /// Where a seat looks: as the last tick of the tape has it, or as its walker faces.
 priv fn look_of(s: daemon.Scene, seat: u32) -> camera.Look {
     if seat == 0 { return look_now(s) }
-    if s.world.tick > 0 && s.world.tick <= s.tape.len() { if stage.look_in(s.tape.at(s.world.tick - 1).input(seat.to_u64())) is .Some(l) { return l } }
+    if s.world.tick > 0 && s.tape.has(s.world.tick - 1) { if stage.look_in(s.tape.at(s.world.tick - 1).input(seat.to_u64())) is .Some(l) { return l } }
     camera.Look { yaw: match walker_of(s, seat) { .Some(i) => s.world.walkers[i].facing, .None => 0.0 } }
 }
 
@@ -180,8 +186,8 @@ priv fn hands_of(s: daemon.Scene, a: daemon.Steer, g: Grasp, i: u64, before: Vec
     let v = s.shown[0].view
     look = look.turned(0.0 - turn.to_f32() * 0.006, a.tilt.to_f32() * 0.006, v.lowest * kit.TO_RADIANS, v.highest * kit.TO_RADIANS)
     let was = down_in(before, a.seat)
-    let down = buttons_at(g.press, g.hold, i, was)
-    let x = sim.Acts { down, pressed: down & ~(if i == 0 { was } else { buttons_at(g.press, g.hold, i - 1, was) }), yaw: sim.yaw_units(look.yaw), pitch: sim.pitch_units(look.pitch) }
+    let down = buttons_at(g.press, g.hold, i, was, g.continuous)
+    let x = sim.Acts { down, pressed: down & ~(if i == 0 { was } else { buttons_at(g.press, g.hold, i - 1, was, g.continuous) }), yaw: sim.yaw_units(look.yaw), pitch: sim.pitch_units(look.pitch) }
     if g.stick is .Some(at) { x.axes[at] = plain.move_x; x.axes[at + 1] = plain.move_y }
     for (at, far) in g.axes { x.axes[at] = (far * 127.0).round().to_i32().to_i8() }
     if g.point is .Some(p) { x.points[0] = if i == 0 { p } else { sim.Point { down: 0, pressed: 0, ..p } } }

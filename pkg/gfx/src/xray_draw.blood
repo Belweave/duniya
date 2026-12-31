@@ -1,0 +1,425 @@
+/// The xray on the chip. Each view of a frame becomes a picture of its own, as large as what is shown, and is laid on the finished one in the last pass, under the words. A look (clay, normals, light alone)
+/// is reckoned from the kept pictures and goes through the engine's own upscale, so its edges are as smooth as the picture's; a form (edges, fineness, copies) is drawn from the frame's lists at the full
+/// size with four looks a dot. All that is made here goes with the last frame that names an xray.
+namespace gfx
+
+/// Its pipelines, made at the first frame that asks for one.
+@derive(Copy) struct XrayKit {
+    look_layout: bgpu.BindGroupLayout, form_layout: bgpu.BindGroupLayout, line_layout: bgpu.BindGroupLayout, lay_layout: bgpu.BindGroupLayout
+    look: bgpu.RenderPipeline, upscale: bgpu.RenderPipeline
+    /// The same under a sky that lives (heaven.blood), whose light comes from elsewhere.
+    look_live: Option<bgpu.RenderPipeline> = .None
+    form: bgpu.RenderPipeline, heat: bgpu.RenderPipeline, there: bgpu.RenderPipeline, haunt: bgpu.RenderPipeline, nowhere: bgpu.RenderPipeline, ghost: bgpu.RenderPipeline, line: bgpu.RenderPipeline, line_behind: bgpu.RenderPipeline
+    lay: bgpu.RenderPipeline
+    /// To the window or a film.
+    lay_window: Option<bgpu.RenderPipeline>
+}
+const XRAY_SAMPLES: u32 = 4
+
+/// The looks with all that lights: the kept pictures by the names that the lighting pass has for them, and not that pass itself, which would want the game's own sky.
+fn look_text(live: bool) -> Vec<str> {
+    let kept = LIGHTING_WGSL.split("@fragment")[0].clone()
+    lived([WIDE_FORM, GLOBALS_WGSL, FULL_WGSL, shade_text(), SKY_WGSL, PLANAR_WGSL, STAR_WGSL, FLESH_WGSL, FLESH_LIT_WGSL, LIGHT_WGSL, NEAR_WGSL, OPEN_WGSL, kept, XRAY_CODE_WGSL, XRAY_LOOK_WGSL], if live { .Some("") } else { .None })
+}
+fn XrayKit.wants_live(mut k: XrayKit, d: bgpu.Device, w: Works) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if k.look_live is .Some(_) { return }
+    let faults: Vec<str> = []
+    let m = module_of(d, "xray look, live", look_text(true), mut faults)
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    k.look_live = .Some(full_of(d, "xray look, live", [w.lit_layout, w.kept_layout, k.look_layout], m, "fs_look", [LIGHT]))
+}
+
+fn XrayKit.new(d: bgpu.Device, w: Works) -> XrayKit needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let faults: Vec<str> = []
+    let (vertex, fragment) = (bgpu_types.ShaderStages.VERTEX, bgpu_types.ShaderStages.FRAGMENT)
+    let (list, uniform) = (buffer_of(.Storage { read_only: true }), buffer_of(.Uniform))
+    let look_layout = d.create_bind_group_layout(label: "xray look", entries: [
+        .{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: flat() }, .{ binding: 2, visibility: fragment, ty: flat() }, .{ binding: 3, visibility: fragment, ty: depths() }, .{ binding: 4, visibility: fragment, ty: uniform },
+    ])
+    let form_layout = d.create_bind_group_layout(label: "xray form", entries: [
+        .{ binding: 0, visibility: vertex, ty: list }, .{ binding: 1, visibility: vertex, ty: list }, .{ binding: 2, visibility: vertex, ty: list }, .{ binding: 10, visibility: vertex, ty: list }, .{ binding: 11, visibility: vertex, ty: list },
+        .{ binding: 12, visibility: vertex, ty: list }, .{ binding: 13, visibility: vertex, ty: list }, .{ binding: 14, visibility: vertex | fragment, ty: uniform },
+    ])
+    let line_layout = d.create_bind_group_layout(label: "xray lines", entries: [.{ binding: 0, visibility: vertex, ty: list }])
+    let lay_layout = d.create_bind_group_layout(label: "xray layer", entries: [.{ binding: 0, visibility: fragment, ty: flat() }, .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }, .{ binding: 2, visibility: fragment, ty: uniform }])
+
+    let looks = module_of(d, "xray look", look_text(false), mut faults)
+    let forms = module_of(d, "xray form", [GLOBALS_WGSL, MESH_WGSL, WIND_WGSL, WIND_SEEN_WGSL, XRAY_CODE_WGSL, XRAY_FORM_WGSL], mut faults)
+    let lines = module_of(d, "xray lines", [GLOBALS_WGSL, XRAY_LINES_WGSL], mut faults)
+    let lays = module_of(d, "xray layer", [GLOBALS_WGSL, XRAY_CODE_WGSL, XRAY_LAY_WGSL], mut faults)
+    let upscales = module_of(d, "xray upscale", [GLOBALS_WGSL, FULL_WGSL, UPSCALE_WGSL], mut faults)
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+
+    let form_place = layout_of(d, [w.globals_layout, form_layout])
+    let line_place = layout_of(d, [w.globals_layout, line_layout])
+    let lay_place = layout_of(d, [w.globals_layout, lay_layout])
+    let laid: Option<bgpu_types.BlendState> = .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING)
+    let one_more = bgpu_types.BlendComponent { src_factor: .One, dst_factor: .One, operation: .Add }
+    let summed: Option<bgpu_types.BlendState> = .Some(bgpu_types.BlendState { color: one_more, alpha: one_more })
+    // The depth is near over metres: what is before something has the greater number.
+    let before = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.GreaterEqual) }
+    let behind = bgpu_types.DepthStencilState { format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.Less) }
+    let kit = XrayKit {
+        look_layout, form_layout, line_layout, lay_layout
+        look: full_of(d, "xray look", [w.lit_layout, w.kept_layout, look_layout], looks, "fs_look", [LIGHT])
+        upscale: full_of(d, "xray upscale", [w.globals_layout, w.upscale_layout], upscales, "fs_upscale", [LIGHT])
+        form: drawn_finer(d, "xray form", form_place, forms, "vs_form", "fs_form", .None, nearer_wins(), solid_faces()), heat: drawn_finer(d, "xray layers", form_place, forms, "vs_form", "fs_layer", summed, nobody_nearer(), solid_faces())
+        nowhere: drawn_finer(d, "xray, nothing there", form_place, forms, "vs_void", "fs_void", laid, where_nothing_is(), bgpu_types.PrimitiveState {})
+        ghost: drawn_finer(d, "xray ghost", form_place, forms, "vs_form", "fs_ghost", laid, before, solid_faces())
+        // The first eye's picture as it lies in depth, for what is drawn before and behind it. Nothing of it is seen.
+        there: d.create_render_pipeline(label: "xray there", layout: .Some(form_place), vertex: .{ module: forms, entry_point: "vs_where" }, fragment: .Some(.{ module: forms, entry_point: "fs_layer", targets: [.Some(.{ format: LIGHT, write_mask: 0 })] }), primitive: solid_faces(), depth_stencil: .Some(nearer_wins()), multisample: bgpu_types.MultisampleState { count: XRAY_SAMPLES })
+        haunt: d.create_render_pipeline(label: "xray haunts", layout: .Some(form_place), vertex: .{ module: forms, entry_point: "vs_form" }, fragment: .Some(.{ module: forms, entry_point: "fs_layer", targets: [.Some(.{ format: LIGHT, write_mask: 0 })] }), primitive: solid_faces(), depth_stencil: .Some(nearer_wins()), multisample: bgpu_types.MultisampleState { count: XRAY_SAMPLES })
+        line: drawn_finer(d, "xray line", line_place, lines, "vs_line", "fs_line", laid, before, bgpu_types.PrimitiveState {}), line_behind: drawn_finer(d, "xray line behind", line_place, lines, "vs_line", "fs_line_behind", laid, behind, bgpu_types.PrimitiveState {})
+        lay: laid_by(d, lay_place, lays, SHOWN), lay_window: match w.window_format { .Some(x) => .Some(laid_by(d, lay_place, lays, x)), .None => .None }
+    }
+    wrong(d, "making the shaders of the xray")?
+    kit
+}
+
+/// On four looks a dot, which are laid together at the pass's end.
+fn drawn_finer(d: bgpu.Device, label: str, layout: bgpu.PipelineLayout, m: bgpu.ShaderModule, vertex: str, fragment: str, blend: Option<bgpu_types.BlendState>, depth: bgpu_types.DepthStencilState, faces: bgpu_types.PrimitiveState) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
+    d.create_render_pipeline(label: label.clone(), layout: .Some(layout), vertex: .{ module: m, entry_point: vertex.clone() }, fragment: .Some(.{ module: m, entry_point: fragment.clone(), targets: [.Some(.{ format: LIGHT, blend: blend })] }), primitive: faces, depth_stencil: .Some(depth), multisample: bgpu_types.MultisampleState { count: XRAY_SAMPLES })
+}
+fn laid_by(d: bgpu.Device, layout: bgpu.PipelineLayout, m: bgpu.ShaderModule, format: bgpu_types.TextureFormat) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } {
+    d.create_render_pipeline(label: "xray layer", layout: .Some(layout), vertex: .{ module: m, entry_point: "vs_lay" }, fragment: .Some(.{ module: m, entry_point: "fs_lay", targets: [.Some(.{ format: format, blend: .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING) })] }))
+}
+
+/// What one layer has of its own from frame to frame.
+struct XrayPlace {
+    view: XrayView, of: XrayLight
+    /// A look as it was reckoned, and what the upscale has of it, by turns.
+    looked: Option<bgpu.TextureView> = .None
+    kept: [Option<bgpu.TextureView>; 2] = [.None; 2]
+    /// A form, or what the last pass would have shown.
+    shown: Option<bgpu.TextureView> = .None
+    made: Vec<bgpu.AnyResource> = []
+    anew: bool = true
+    /// Of this frame.
+    look_group: Option<bgpu.BindGroup> = .None
+    upscale_group: Option<bgpu.BindGroup> = .None
+    form_group: Option<bgpu.BindGroup> = .None
+    mote_group: Option<bgpu.BindGroup> = .None
+    clear: [f64; 4] = [0.0; 4]
+}
+/// What an xray draws on.
+struct XraySheets {
+    places: Vec<XrayPlace> = []
+    /// What is drawn in lines, and what is left out.
+    over: Option<XrayPlace> = .None
+    finer: Option<[bgpu.TextureView; 2]> = .None
+    finer_made: Vec<bgpu.AnyResource> = []
+    turn: u64 = 0
+    /// Groups and lists of the last frame.
+    passing: Vec<bgpu.AnyResource> = []
+    ghosts: Vec<DrawRun> = []
+    lines: Option<(bgpu.BindGroup, u32)> = .None
+    lay: XrayLay
+    counts: Counts
+    counted: bool = false
+    looks_on: bool = false
+    by: Vec<MeshCount> = []
+}
+/// The layers as the last pass takes them, in their order.
+@derive(Copy) struct XrayLay { by: bgpu.RenderPipeline, by_window: Option<bgpu.RenderPipeline>, groups: [Option<bgpu.BindGroup>; 9] = [.None; 9] }
+
+fn Studio.let_xray_go(s: Studio, mut t: Sheets) needs { bgpu.Gpu, std.Log } {
+    let old = std.mem.replace(mut t.xray, .None)
+    if move old is .Some(x) {
+        for r in x.passing { s.device.drop(r) }
+        for p in x.places { for r in p.made { s.device.drop(r) } }
+        if x.over is .Some(p) { for r in p.made { s.device.drop(r) } }
+        for r in x.finer_made { s.device.drop(r) }
+    }
+}
+
+fn Studio.xray_picture(s: Studio, mut made: Vec<bgpu.AnyResource>, label: str, size: Size, format: bgpu_types.TextureFormat, samples: u32) -> bgpu.TextureView needs { bgpu.Gpu, std.Log } {
+    let usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT | if samples > 1 { 0 } else { bgpu_types.TextureUsages.TEXTURE_BINDING }
+    let t = s.device.create_texture(label: label.clone(), size: .{ width: size.width, height: size.height, depth_or_array_layers: 1 }, sample_count: samples, format: format, usage: usage)
+    let v = s.device.create_view(t)
+    // A view goes before what it is of.
+    made.push(.TextureView(v))
+    made.push(.Texture(t))
+    v
+}
+fn Studio.xray_place(s: Studio, l: XrayLayer, z: Sizes, n: Needs) -> XrayPlace needs { bgpu.Gpu, std.Log } {
+    let p = XrayPlace { view: l.view, of: l.of }
+    if l.view.look_in(n) is .Some(_) {
+        p.looked = .Some(s.xray_picture(mut p.made, "xray look", z.inner, LIGHT, 1))
+        if n.over_time { for i in 0u64..2 { p.kept[i] = .Some(s.xray_picture(mut p.made, "xray over time", z.output, LIGHT, 1)) } }
+    } else { p.shown = .Some(s.xray_picture(mut p.made, "xray", z.output, if l.view is .BeforePaint { SHOWN } else { LIGHT }, 1)) }
+    p
+}
+
+/// A small list for one frame.
+fn Studio.passing(s: Studio, mut all: Vec<bgpu.AnyResource>, label: str, bytes: [u8], usage: u64) -> bgpu.Buffer needs { bgpu.Gpu, std.Log } {
+    let b = s.device.create_buffer(label: label.clone(), size: std.num.max(bytes.len, 64), usage: usage | bgpu_types.BufferUsages.COPY_DST)
+    s.put(b, bytes)
+    all.push(.Buffer(b))
+    b
+}
+
+/// What every form's group names.
+@derive(Copy) struct Formed { layout: bgpu.BindGroupLayout, o: Goods, lists: bgpu.Buffer, tells: bgpu.Buffer, towards: V3 }
+fn Studio.form_group(s: Studio, mut all: Vec<bgpu.AnyResource>, by: Formed, how: [f32; 4], ink: Colour, ground: Colour) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    let b: Vec<u8> = []
+    for q in how { put(mut b, q) }
+    put_colour(mut b, ink, 1.0)
+    put_colour(mut b, ground, 1.0)
+    put3(mut b, by.towards, 0.0)
+    let (u, o) = (s.passing(mut all, "xray form", b.view_of(), bgpu_types.BufferUsages.UNIFORM), by.o)
+    let made = s.device.create_bind_group(label: "xray form", layout: by.layout, entries: [
+        .{ binding: 0, resource: o.points.as_entire_binding() }, .{ binding: 1, resource: o.things.as_entire_binding() }, .{ binding: 2, resource: by.lists.as_entire_binding() }, .{ binding: 10, resource: o.skins.as_entire_binding() },
+        .{ binding: 11, resource: o.bones.as_entire_binding() }, .{ binding: 12, resource: o.corners.as_entire_binding() }, .{ binding: 13, resource: by.tells.as_entire_binding() }, .{ binding: 14, resource: u.as_entire_binding() },
+    ])
+    all.push(.BindGroup(made))
+    made
+}
+fn Studio.layer_group(s: Studio, mut all: Vec<bgpu.AnyResource>, kit: XrayKit, w: Works, view: bgpu.TextureView, within: [f32; 4], part: [f32; 4], how: [f32; 4]) -> bgpu.BindGroup needs { bgpu.Gpu, std.Log } {
+    let b: Vec<u8> = []
+    for q in [within, part, how] { for v in q { put(mut b, v) } }
+    let u = s.passing(mut all, "xray layer", b.view_of(), bgpu_types.BufferUsages.UNIFORM)
+    let made = s.device.create_bind_group(label: "xray layer", layout: kit.lay_layout, entries: [.{ binding: 0, resource: .TextureView(view) }, .{ binding: 1, resource: .Sampler(w.smooth) }, .{ binding: 2, resource: u.as_entire_binding() }])
+    all.push(.BindGroup(made))
+    made
+}
+
+/// The number of a lamp's place among those the frame lights by; none if it is not one of them.
+fn FramePack.lamp_place(k: FramePack, f: Frame, id: u32) -> Option<u32> {
+    for l in f.lamps {
+        if l.id != id { continue }
+        for i in 0..k.lamps.len() / LAMP_BYTES {
+            let at = i * LAMP_BYTES
+            if word(k.lamps, at) == l.position.x.to_bits() && word(k.lamps, at + 4) == l.position.y.to_bits() && word(k.lamps, at + 8) == l.position.z.to_bits() { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+/// Has all there that the xray of this frame draws on, and tells the chip what it needs to know. After everything else was packed and made. With none it gives back what the last had.
+fn Studio.want_xray(s: Studio, mut g: Going, f: Frame) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let there = g.sheets is .Some(t) && t.xray is .Some(_)
+    if !f.asks_xray() {
+        if !there { return }
+        let _ = try { s.device.poll()? }
+        let .Some(t) = std.mem.replace(mut g.sheets, .None) else { return }
+        s.let_xray_go(mut t)
+        g.sheets = .Some(move t)
+        return
+    }
+    let .Some(x) = f.xray else { return }
+    if x.fault() is .Some(why) { fail GpuError { why } }
+    let kit = match g.kits.xray { .Some(k) => k, .None => { let k = XrayKit.new(s.device, s.works)?; g.kits.xray = .Some(k); k } }
+    if g.pack.needs.live && kit.look_live is .None { let k = kit; k.wants_live(s.device, s.works)?; g.kits.xray = .Some(k); kit = k }
+    if x.shows(.Wire) || x.shows(.Heat) { let kits = g.kits; kits.want_xray_motes(s.device, s.works, g.pack.needs)?; g.kits = kits }
+    let motes: Option<bgpu.BindGroupLayout> = match g.kits.xray_motes { .Some(m) => .Some(m.layout), .None => .None }
+    let .Some(told) = std.mem.replace(mut g.pack.told, .None) else { return }
+    let o = g.stock()?
+    let _ = try { s.device.poll()? }
+    let .Some(t) = std.mem.replace(mut g.sheets, .None) else { fail GpuError { why: "there is no picture to draw on: the last change of size failed" } }
+    let before = std.mem.replace(mut t.xray, .None)
+    let w = t.works
+    let z = t.sizes
+    let y = match move before { .Some(b) => move b, .None => XraySheets { counts: Counts {}, lay: XrayLay { by: kit.lay, by_window: kit.lay_window } } }
+    for r in std.mem.take(mut y.passing) { s.device.drop(r) }
+    y.turn = 1 - y.turn
+    y.lay.groups = [.None; 9]
+    y.counts = told.counts
+    y.counted = x.counts
+    y.by = told.by.clone()
+    y.looks_on = x.eye is .Some(_)
+    let (k, n): (view FramePack, Needs) = (g.pack, g.pack.needs)
+    let (uniform, storage) = (bgpu_types.BufferUsages.UNIFORM, bgpu_types.BufferUsages.STORAGE)
+
+    // The places of the layers that are there, each with what it had: another view in its stead begins anew.
+    let old = std.mem.take(mut y.places)
+    let layers: Vec<XrayLayer> = []
+    for l in x.layers { if l is .Some(a) && a.much > 0.0 { layers.push(a) } }
+    for l in layers {
+        let at: Option<u64> = .None
+        for i in 0..old.len() { if at is .None && old[i].view == l.view && old[i].of == l.of && (old[i].looked is .Some(_)) == (l.view.look_in(n) is .Some(_)) && (l.view.look_in(n) is .None || (old[i].kept[0] is .Some(_)) == n.over_time) { at = .Some(i) } }
+        if at is .Some(i) { let p = try { old.remove(i)? }; if move p is .Ok(q) { let r = q; r.anew = false; y.places.push(move r); continue } }
+        y.places.push(s.xray_place(l, z, n))
+    }
+    for p in old { for r in p.made { s.device.drop(r) } }
+
+    let forms = false
+    for l in layers { if l.view.form() is .Some(_) { forms = true } }
+    let overlay = x.eye is .Some(_) || x.is_seen() && !f.cells.is_empty()
+    if (forms || overlay) && y.finer is .None { y.finer = .Some([s.xray_picture(mut y.finer_made, "xray, finer dots", z.output, LIGHT, XRAY_SAMPLES), s.xray_picture(mut y.finer_made, "xray, finer depth", z.output, DEPTH, XRAY_SAMPLES)]) }
+    if !forms && !overlay && y.finer is .Some(_) { for r in std.mem.take(mut y.finer_made) { s.device.drop(r) }; y.finer = .None }
+
+    let towards = if f.star is .Some(a) { a.towards.unit() } else { v3(0.45, 0.8, 0.4).unit() }
+    let blank = w.blanks
+    let (lists, tells) = if forms || overlay { (s.passing(mut y.passing, "xray lists", told.lists.view_of(), storage), s.passing(mut y.passing, "xray tells", told.tells.view_of(), storage)) } else { (o.lists, o.lists) }
+    let by = Formed { layout: kit.form_layout, o, lists, tells, towards }
+    for i in 0..layers.len() {
+        let l = layers[i]
+        let from = blank.flat
+        if l.view.look_in(n) is .Some(which) {
+            let words: Vec<u8> = []
+            let (light, lamp) = match l.of { .All => (0u32, 0u32), .Star => (1u32, 0u32), .Around => (2u32, 0u32), .Lamp(id) => (3u32, k.lamp_place(f, id) ?? 0xFFFF_FFFF) }
+            for v in [which, light, lamp, 0u32] { words.push_u32_le(v) }
+            let u = s.passing(mut y.passing, "xray look", words.view_of(), uniform)
+            // The kept pictures are of what is solid; glass wrote its own depth over that.
+            let solid = if k.clear.to > k.clear.from && t.has(.DepthCopy) { t.view_of(.DepthCopy, 0, blank) } else { t.view_of(.Depth, 0, blank) }
+            let group = s.device.create_bind_group(label: "xray look", layout: kit.look_layout, entries: [
+                .{ binding: 0, resource: .TextureView(t.view_of(.Motion, 0, blank)) }, .{ binding: 1, resource: .TextureView(t.view_of(if which == 13 { .Bare } else { .Light }, 0, blank)) }, .{ binding: 2, resource: .TextureView(t.view_of(.LightCopy, 0, blank)) }, .{ binding: 3, resource: .TextureView(solid) }, .{ binding: 4, resource: u.as_entire_binding() },
+            ])
+            y.passing.push(.BindGroup(group))
+            y.places[i].look_group = .Some(group)
+            let .Some(looked) = y.places[i].looked else { continue }
+            from = looked
+            if y.places[i].kept[y.turn] is .Some(to) && y.places[i].kept[1 - y.turn] is .Some(had) {
+                let up = upscale_from(s.device, w, [looked, t.view_of(.Depth, 0, blank), t.view_of(.Motion, 0, blank), if l.view is .Effects | .Fog { t.view_of(.Loose, 0, blank) } else { blank.flat }], had)
+                y.passing.push(.BindGroup(up))
+                y.places[i].upscale_group = .Some(up)
+                from = to
+            }
+        } else {
+            if y.places[i].shown is .Some(v) { from = v }
+            if l.view.form() is .Some(which) {
+                let ground = rgb(0.012, 0.016, 0.024)
+                y.places[i].form_group = .Some(s.form_group(mut y.passing, by, [which.to_f32(), l.line, l.ground, 1.0], l.ink, ground))
+                y.places[i].mote_group = .None
+                if (l.view is .Wire | .Heat) && motes is .Some(layout) {
+                    let b: Vec<u8> = []
+                    for q in [which.to_f32(), l.line, 0.0, 1.0] { put(mut b, q) }
+                    put_colour(mut b, l.ink, 1.0)
+                    for _ in 0u32..8 { put(mut b, 0.0) }
+                    let u = s.passing(mut y.passing, "xray motes", b.view_of(), uniform)
+                    let made = s.device.create_bind_group(label: "xray motes", layout: layout, entries: [.{ binding: 0, resource: u.as_entire_binding() }])
+                    y.passing.push(.BindGroup(made))
+                    y.places[i].mote_group = .Some(made)
+                }
+                y.places[i].clear = if which == 0 { [(ground.r * l.ground).to_f64(), (ground.g * l.ground).to_f64(), (ground.b * l.ground).to_f64(), l.ground.to_f64()] } else if which == 3 { [0.0, 0.0, 0.0, 1.0] } else { [0.012, 0.016, 0.024, 1.0] }
+            }
+        }
+        let part: [f32; 4] = match l.part { .Whole => [0.0, 0.0, 0.0, 0.0], .Line { gone, turn } => [1.0, gone, turn * 3.14159265 / 180.0, 0.0], .Circle { x: cx, y: cy, wide } => [2.0, cx, cy, wide] }
+        y.lay.groups[i] = .Some(s.layer_group(mut y.passing, kit, w, from, l.within, part, [if l.view is .Wire { 0.0 } else if l.view is .Heat { 2.0 } else { 1.0 }, l.much, if l.rest { 1.0 } else { 0.0 }, l.rim]))
+    }
+
+    y.ghosts = []
+    y.lines = .None
+    if overlay {
+        if y.over is .None { y.over = .Some(s.xray_place(XrayLayer {}, z, n)) }
+        for r in told.ghosts { y.ghosts.push(r) }
+        if told.lines.many > 0 {
+            let b = s.passing(mut y.passing, "xray lines", told.lines.bytes.view_of(), storage)
+            let group = s.device.create_bind_group(label: "xray lines", layout: kit.line_layout, entries: [.{ binding: 0, resource: b.as_entire_binding() }])
+            y.passing.push(.BindGroup(group))
+            y.lines = .Some((group, told.lines.many))
+        }
+        let much = if x.eye is .Some(e) { e.ghost } else { 0.0 }
+        let group = s.form_group(mut y.passing, by, [4.0, 1.0, 0.0, much], rgb(0.45, 0.62, 0.95), rgb(0.012, 0.016, 0.024))
+        let made = std.mem.replace(mut y.over, .None)
+        if move made is .Some(q) {
+            let p = q
+            p.form_group = .Some(group)
+            if p.shown is .Some(v) { y.lay.groups[XRAY_LAYERS] = .Some(s.layer_group(mut y.passing, kit, w, v, [0.0, 0.0, 1.0, 1.0], [0.0; 4], [0.0, 1.0, 0.0, 0.0])) }
+            y.over = .Some(move p)
+        }
+    } else if y.over is .Some(p) { for r in p.made { s.device.drop(r) }; y.over = .None }
+    t.xray = .Some(move y)
+    g.sheets = .Some(move t)
+    wrong(s.device, "making ready an xray")?
+}
+
+/// The looks of this frame, and what each was before laid over with them. In every frame, also in those that nobody sees and that only let the light settle. `anew`: nothing before this one counts.
+fn Studio.record_looks(s: Studio, mut e: bgpu.CommandEncoder, t: Sheets, by: Kits, anew: bool, live: bool) needs { bgpu.Gpu, std.Log } {
+    let .Some(kit) = by.xray else { return }
+    let .Some(y) = t.xray else { return }
+    for p in y.places {
+        let (.Some(group), .Some(looked)) = (p.look_group, p.looked) else { continue }
+        let pass = e.begin_render_pass(label: "xray look", color_attachments: [.Some(.{ view: looked, ops: .{ load: .Clear(DARK) } })])
+        pass.set_pipeline(if live { kit.look_live ?? kit.look } else { kit.look })
+        pass.set_bind_group(0, t.groups.lit)
+        pass.set_bind_group(1, t.groups.kept)
+        pass.set_bind_group(2, group)
+        pass.draw(0..3)
+        pass.end(mut e)
+        let (.Some(up), .Some(to), .Some(had)) = (p.upscale_group, p.kept[y.turn], p.kept[1 - y.turn]) else { continue }
+        if anew || p.anew { let empty = e.begin_render_pass(label: "xray, forget", color_attachments: [.Some(.{ view: had, ops: .{ load: .Clear(DARK) } })]); empty.end(mut e) }
+        let larger = e.begin_render_pass(label: "xray upscale", color_attachments: [.Some(.{ view: to, ops: .{ load: .Clear(DARK) } })])
+        larger.set_pipeline(kit.upscale)
+        larger.set_bind_group(0, t.works.globals_group)
+        larger.set_bind_group(1, up)
+        larger.draw(0..3)
+        larger.end(mut e)
+    }
+}
+/// What the last frame drew by its lists, if it asked for that.
+fn Going.counted(g: Going) -> Option<Counts> {
+    let .Some(t) = g.sheets else { return .None }
+    let .Some(y) = t.xray else { return .None }
+    if !y.counted { return .None }
+    let c = y.counts
+    c.mesh_bytes = points_and_corners_bytes(g.spans, g.pack.coarser)
+    c.picture_bytes = g.weigh().held
+    .Some(c)
+}
+fn Going.counted_by(g: Going) -> Vec<MeshCount> { match g.sheets { .Some(t) => match t.xray { .Some(y) if y.counted => y.by.clone(), _ => [] }, .None => [] } }
+fn points_and_corners_bytes(spans: [SolidSpan], coarser: [SolidSpan]) -> u64 { let (points, corners) = taken(spans, coarser); points * SOLID_POINT_BYTES + corners * 4 }
+
+/// The meshes of these lists, each corner by its number.
+fn draw_corners(mut pass: bgpu.RenderPass, spans: [SolidSpan], runs: [DrawRun]) {
+    for r in runs { let l: view SolidSpan = spans[r.solid.to_u64()]; pass.draw(l.first_corner.to_u64()..(l.first_corner + l.corners).to_u64(), r.first.to_u64()..(r.first + r.count).to_u64()) }
+}
+fn FramePack.draw_eyes(k: FramePack, mut pass: bgpu.RenderPass) { for list in k.eyes_runs() { if list.to > list.from { draw_corners(mut pass, k.spans, k.runs[list.from..list.to]) } } }
+
+/// The forms, what lies over all, and the picture without the game's last look: once, before the last pass. `from` is what that one looks at.
+fn Studio.record_forms(s: Studio, mut e: bgpu.CommandEncoder, k: FramePack, o: Goods, t: Sheets, by: Kits, from: bgpu.BindGroup, curve: Curve) needs { bgpu.Gpu, std.Log } {
+    let .Some(kit) = by.xray else { return }
+    let .Some(y) = t.xray else { return }
+    for p in y.places {
+        let .Some(shown) = p.shown else { continue }
+        if p.view is .BeforePaint {
+            let .Some(plain) = by.shown[if curve is .Film { 0u64 } else { 1 }] else { continue }
+            let pass = e.begin_render_pass(label: "xray, before paint", color_attachments: [.Some(.{ view: shown, ops: .{ load: .Clear(DARK) } })])
+            pass.set_pipeline(plain)
+            pass.set_bind_group(0, t.works.globals_group)
+            pass.set_bind_group(1, from)
+            pass.draw(0..3)
+            pass.end(mut e)
+            continue
+        }
+        let (.Some(finer), .Some(group)) = (y.finer, p.form_group) else { continue }
+        let pass = s.finer_pass(mut e, finer, shown, p.clear)
+        pass.set_pipeline(if p.view is .Heat { kit.heat } else { kit.form })
+        pass.set_bind_group(0, t.works.globals_group)
+        pass.set_bind_group(1, group)
+        k.draw_eyes(mut pass)
+        if p.mote_group is .Some(m) { draw_motes(mut pass, k, t, o, by, if p.view is .Heat { 1 } else { 0 }, m) }
+        pass.end(mut e)
+    }
+    let .Some(p) = y.over else { return }
+    let (.Some(finer), .Some(group), .Some(shown)) = (y.finer, p.form_group, p.shown) else { return }
+    let pass = s.finer_pass(mut e, finer, shown, [0.0; 4])
+    pass.set_bind_group(0, t.works.globals_group)
+    pass.set_bind_group(1, group)
+    pass.set_pipeline(kit.there)
+    k.draw_eyes(mut pass)
+    if y.looks_on { pass.set_pipeline(kit.nowhere); pass.draw(0..3) }
+    // Ghosts are one layer deep: the foremost of them, so that a wood of them is no wall.
+    if !y.ghosts.is_empty() { for by in [kit.haunt, kit.ghost] { pass.set_pipeline(by); draw_corners(mut pass, k.spans, y.ghosts) } }
+    if y.lines is .Some((lines, many)) {
+        pass.set_bind_group(1, lines)
+        for x in [kit.line_behind, kit.line] { pass.set_pipeline(x); pass.draw(0..6, 0..many.to_u64()) }
+    }
+    pass.end(mut e)
+}
+fn Studio.finer_pass(s: Studio, mut e: bgpu.CommandEncoder, finer: [bgpu.TextureView; 2], shown: bgpu.TextureView, clear: [f64; 4]) -> bgpu.RenderPass needs { bgpu.Gpu, std.Log } {
+    e.begin_render_pass(label: "xray form", color_attachments: [.Some(.{ view: finer[0], resolve_target: .Some(shown), ops: .{ load: .Clear(bgpu_types.Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] }), store: .Discard } })], depth_stencil_attachment: .Some(.{ view: finer[1], depth_ops: .Some(.{ load: .Clear(0.0f32), store: .Discard }) }))
+}
+
+/// Lays the layers on the picture, in the last pass itself.
+fn XrayLay.draw(l: XrayLay, mut show: bgpu.RenderPass, globals: bgpu.BindGroup, window: bool) {
+    let by = if window { l.by_window ?? l.by } else { l.by }
+    let first = true
+    for x in l.groups {
+        let .Some(group) = x else { continue }
+        if first { show.set_pipeline(by); show.set_bind_group(0, globals); first = false }
+        show.set_bind_group(1, group)
+        show.draw(0..3)
+    }
+}
+fn Sheets.xray_lay(t: Sheets) -> Option<XrayLay> { match t.xray { .Some(y) => .Some(y.lay), .None => .None } }

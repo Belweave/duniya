@@ -143,7 +143,7 @@ pub service Eyes {
     fn film_begins(how: daemon.TakeHow, screen: stage.Dressing, put: Option<stage.Stage>, mark: u64) fails { cmd.Refusal };
     /// Has the chip draw one picture of a take, and does not wait for it; `filmed` gives the oldest of them back, of so many looks: four half floats a dot. Between the two there is time
     /// for what the processor has to do with the one before.
-    fn film(t: daemon.TakeSight, how: daemon.TakeHow) fails { cmd.Refusal };
+    fn film(t: daemon.TakeSight, how: daemon.TakeHow) -> Option<daemon.TakeCounts> fails { cmd.Refusal };
     fn filmed(looks: u64) -> Vec<u8> fails { cmd.Refusal };
 }
 
@@ -160,10 +160,17 @@ pub service Eyes {
 }
 
 
+/// What one picture of a take drew, by its own lists, and what each of its passes took by the chip's clock (-1: it was not there, or the chip keeps no time).
+pub struct TakeCounts { pub counts: gfx.Counts, pub times: gfx.Times, pub by: Vec<gfx.MeshCount> = [] }
+
 /// A film's pictures, and what each of its frames took the chip by its own clock, the first few left out; none where the chip keeps no time.
-pub struct Shot { pub pictures: Vec<Vec<u8>>, pub chip_ms: Vec<f32> }
+pub struct Shot {
+    pub chip: str = "", pub frame_ms: Vec<f32> = [], pub cpu_ms: Vec<f32> = [], pub per_second: f32 = 0.0
+    pub pictures: Vec<Vec<u8>>, pub chip_ms: Vec<f32>, pub waits_ms: Vec<f32> = [], pub costs: Vec<gfx.Cost> = [], pub taken: Option<gfx.Taken> = .None, pub dots: u64 = 0 }
 /// Frames until the chip runs at its speed again after the pictures were read.
 priv const UNCOUNTED: u64 = 6
+/// So many frames are drawn before any is timed: a chip that had time to rest, as it has while pictures are read back, comes to its full pace only after some two hundred. A short film was half as slow again.
+priv const WARMS: u64 = 240
 
 priv fn no_frames(why: str) -> cmd.Refusal { cmd.Refusal { code: "no_chip", what: "a film is drawn by the deferred frame, and there is none here: ${live.one_line(why)}", next: "look, for single pictures" } }
 
@@ -187,12 +194,12 @@ pub layer Eyes.Chip(move why: str): Eyes needs { gfx.Gpu } {
     fn light(p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { by_small(p, why)? }
     fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames(why) }
     fn film_begins(_how: daemon.TakeHow, _screen: stage.Dressing, _put: Option<stage.Stage>, _mark: u64) fails { cmd.Refusal } { fail no_frames(why) }
-    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) fails { cmd.Refusal } { fail no_frames(why) }
+    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) -> Option<daemon.TakeCounts> fails { cmd.Refusal } { fail no_frames(why) }
     fn filmed(_looks: u64) -> Vec<u8> fails { cmd.Refusal } { fail no_frames(why) }
 }
 
 /// The same with the deferred frame beside it, of the size `LIT`: the device that `main` made at the first lit look.
-pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): Eyes needs { gfx.Gpu, gfx.Frames } {
+pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): Eyes needs { gfx.Gpu, gfx.Frames, std.sys.Clock } {
     fn see(ask: sense.Ask) -> daemon.Sighted fails { cmd.Refusal } {
         let seen = try { sense.look(ask)? } catch { e => fail not_seen(e, ask.things.len()) }
         daemon.Sighted { seen, drawn_by: "chip", note: "" }
@@ -256,22 +263,35 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
                     k.mark = r.mark
                 }
                 k.speech.dress(r.screen)
+                if r.samples > 0 {
+                    for j in 0..std.num.min(WARMS, 60) { let _ = gfx.Frames.draw(r.frames[j % r.frames.len()])? }
+                    timed_run(mut k, r, mut out)?
+                } else {
                 for i in 0..r.frames.len() {
                     comes_to(mut k, r, i)?
                     // The first is drawn until its shadows are there and its light has settled.
                     if i == 0 { for _ in 0..LEAD { let _ = gfx.Frames.draw(r.frames[0])? } }
-                    if k.speech.lays(r.laid[i], .Keys, r.size, if i == 0 { .None } else { .Some(1.0 / 30.0) }) { gfx.Frames.write(mut k.speech.canvas)? }
+                    if k.speech.lays(r.laid[i], .Keys, r.size, if i == 0 { .None } else { .Some(if r.whole { 1.0 / 60.0 } else { 1.0 / 30.0 }) }) { gfx.Frames.write(mut k.speech.canvas)? }
                     let _ = gfx.Frames.draw(r.frames[i])?
-                    out.pictures.push(daemon.smaller(gfx.Frames.read(.Shown)?.view_of(), r.size, gfx.Size { width: r.size.width / 2, height: r.size.height / 2 }))
+                    out.pictures.push(if r.whole { gfx.Frames.read(.Shown)? } else { daemon.smaller(gfx.Frames.read(.Shown)?.view_of(), r.size, r.shown()) })
                 }
                 // Once more, one frame after another with nothing read back between them, for what they cost: a chip that waits runs slower.
+                let begins = if r.turns.len() > 0 { r.turns[r.turns.len() - 1].0 } else { 0 }
+                if begins < r.frames.len() { for n in 0..WARMS { let _ = gfx.Frames.draw(r.frames[begins + n % (r.frames.len() - begins)])? } }
                 for i in 0..r.frames.len() {
                     // One that goes through several places is counted in the last of them: what a change costs is no part of what a frame does.
                     if r.turns.len() > 0 && i < r.turns[r.turns.len() - 1].0 { continue }
-                    if k.speech.lays(r.laid[i], .Keys, r.size, if i == 0 { .None } else { .Some(1.0 / 30.0) }) { gfx.Frames.write(mut k.speech.canvas)? }
+                    if k.speech.lays(r.laid[i], .Keys, r.size, if i == 0 { .None } else { .Some(if r.whole { 1.0 / 60.0 } else { 1.0 / 30.0 }) }) { gfx.Frames.write(mut k.speech.canvas)? }
                     let _ = gfx.Frames.draw(r.frames[i])?
                     let ms = gfx.Frames.times().chip
-                    if i >= UNCOUNTED && ms >= 0.0 { out.chip_ms.push(ms) }
+                    if i >= UNCOUNTED && ms >= 0.0 { out.chip_ms.push(ms); out.waits_ms.push(gfx.Frames.times().waits) }
+                }
+                if r.costs {
+                    let many = std.num.min(r.frames.len(), 45)
+                    out.taken = .Some(gfx.times_of(many.to_u32(), { (i: u32) -> gfx.Frame => r.frames[i.to_u64() % many].clone() })?)
+                    out.costs = gfx.costs(24, { (i: u32) -> gfx.Frame => r.frames[i.to_u64() % many].clone() })?
+                    out.dots = gfx.Frames.sizes().inner.dots()
+                }
                 }
             } catch { gfx.GpuError { why } => { k.mark = 0; fail failed_look(why) } }
         }
@@ -291,7 +311,8 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
             } catch { gfx.GpuError { why } => { k.mark = 0; fail failed_look(why) } }
         }
     }
-    fn film(t: daemon.TakeSight, how: daemon.TakeHow) fails { cmd.Refusal } {
+    fn film(t: daemon.TakeSight, how: daemon.TakeHow) -> Option<daemon.TakeCounts> fails { cmd.Refusal } {
+        let told: Option<daemon.TakeCounts> = .None
         std.sync.Shared.with_mutex(shelf) { mut k =>
             try {
                 for each in t.looks {
@@ -301,9 +322,12 @@ pub layer Eyes.Lit(move shelf: std.sync.Shared<std.sync.Mutex<daemon.Shelf>>): E
                     if how.words && k.speech.lays(t.laid, .Keys, how.size, .None) { gfx.Frames.write(mut k.speech.canvas)? }
                     // A film's grain is another in every picture; without this it would be the same in all, for each is as many frames after a cut.
                     gfx.Frames.film(x[0], x[1], how.settle.to_u32(), if x[1].grade.grain > 0.0 { gfx.JITTERS * 2 * (1 + (t.mark % 65536).to_u32()) } else { 0 }, how.light)?
+                    // Of a picture made of several looks the first one's: they are a fraction of a tick apart.
+                    if told is .None && gfx.Frames.counted() is .Some(c) { told = .Some(daemon.TakeCounts { counts: c, times: gfx.Frames.times(), by: gfx.Frames.counted_by() }) }
                 }
             } catch { gfx.GpuError { why } => { k.mark = 0; fail failed_look(why) } }
         }
+        told
     }
     fn filmed(looks: u64) -> Vec<u8> fails { cmd.Refusal } { try { mean_of_films(looks)? } catch { gfx.GpuError { why } => fail failed_look(why) } }
 }
@@ -393,7 +417,7 @@ pub layer Eyes.Rays(move why: str): Eyes {
     }
     fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames(why) }
     fn film_begins(_how: daemon.TakeHow, _screen: stage.Dressing, _put: Option<stage.Stage>, _mark: u64) fails { cmd.Refusal } { fail no_frames(why) }
-    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) fails { cmd.Refusal } { fail no_frames(why) }
+    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) -> Option<daemon.TakeCounts> fails { cmd.Refusal } { fail no_frames(why) }
     fn filmed(_looks: u64) -> Vec<u8> fails { cmd.Refusal } { fail no_frames(why) }
 }
 
@@ -407,7 +431,7 @@ pub layer Eyes.Shut: Eyes {
     fn light(_p: daemon.LitSight) -> daemon.LitSeen fails { cmd.Refusal } { fail daemon.refusal(.DaemonOnly, "look needs the daemon's graphics device, and this process has none open", "report it; the front must send this command to the daemon") }
     fn shoot(_r: daemon.Reel) -> daemon.Shot fails { cmd.Refusal } { fail no_frames("this process has no device open") }
     fn film_begins(_how: daemon.TakeHow, _screen: stage.Dressing, _put: Option<stage.Stage>, _mark: u64) fails { cmd.Refusal } { fail no_frames("this process has no device open") }
-    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) fails { cmd.Refusal } { fail no_frames("this process has no device open") }
+    fn film(_t: daemon.TakeSight, _how: daemon.TakeHow) -> Option<daemon.TakeCounts> fails { cmd.Refusal } { fail no_frames("this process has no device open") }
     fn filmed(_looks: u64) -> Vec<u8> fails { cmd.Refusal } { fail no_frames("this process has no device open") }
 }
 
@@ -525,6 +549,8 @@ pub struct Look {
     fingers: bool = false,
     /// With a pad in the hand: the caps of keys are the pad's buttons.
     pad: bool = false,
+    /// With `pad`: whose signs are on its buttons, `letters` (A below), `shapes` (a cross below) or `crossed` (B below). Left out, nobody knows whose pad it is, and a cap says both names.
+    signs: Option<str> = .None,
     /// With the game's menu open and this entry of it chosen, from 0. The world does not notice.
     menu: Option<u32> = .None,
     /// The picture's width.
@@ -536,6 +562,10 @@ pub struct Look {
     /// Also a part of the lit picture at its full size: round a thing or a lamp by its name (`gate`), or round a place in the picture, as X,Y from 0,0 (its upper left corner) to 1,1.
     @cmd.Command(most: 4)
     cut: Vec<str>,
+    /// How the lit picture is made, laid over it: `wire`, `clay`, `fineness`. Several one over the other with `+`: `fineness+wire`. `clay@0.5` lies only on the half that a line has crossed.
+    xray: Option<daemon.XrayText> = .None,
+    /// The view is a second eye that looks on: what is drawn, how fine and with which shadows is what the player's own eye asks for, and nothing else is there. With `ghost+groups+pyramid:80` as the xray one sees too what was left out, the groups things stand in, and that eye's pyramid.
+    second: bool = false,
     /// Draw a game's own place by the small renderer, in plain day: every thing can be told from the next, and none of its light is seen.
     plain: bool = false,
 }
@@ -544,14 +574,21 @@ pub struct Look {
 pub fn look(a: Look) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
     if !a.plain {
         let view = match a.view { .Some(v) => if v.to_text() == PLAYERS { "" } else { v.to_text() }, .None => "" }
+        let signs: kit.Signs = match a.signs ?? "" { "" => .Both, "letters" => .Letters, "shapes" => .Shapes, "crossed" => .Crossed, _ => fail not(.BadView, "`--signs` is one of letters, shapes and crossed", "`look --signs shapes`") }
+        if a.second && view.is_empty() { fail not(.BadView, "a second eye needs a place of its own: `--view`", "`look --second --view from:0,60,-80:at:0,0,0`") }
         if a.pane is .Some(name) {
             if !view.is_empty() { fail not(.BadView, "`--view` and `--pane` are two places to look from", "`look --pane $name`") }
             if name.is_empty() { fail not(.BadView, "`--pane` wants the name of one", "look") }
             view = "$PANE$name"
         }
-        if WorldRead.lit(view, daemon.OnScreen { size: if a.screen is .Some(x) { x.size } else { LIT }, pad: a.pad, menu: a.menu, fingers: a.fingers }, Eyes.on_chip())? is .Some(p) { return look_lit(a, view, p)? }
+        if WorldRead.lit(view, daemon.OnScreen { size: if a.screen is .Some(x) { x.size } else { LIT }, pad: a.pad || a.signs is .Some(_), signs, menu: a.menu, fingers: a.fingers, pages: a.xray is .Some(q) && (q.seen.pages || q.of.shows(.Memory)), second: if a.second { .Some(match a.xray { .Some(x) => x.seen, .None => daemon.SecondSees { ghost: true, pyramid: 60.0 } }) } else { .None } }, Eyes.on_chip())? is .Some(p) {
+            let lit = p
+            if a.xray is .Some(x) { for f in mut lit.frames { let eye: Option<gfx.XrayEye> = match f.xray { .Some(y) => y.eye, .None => .None }; f.xray = .Some(gfx.Xray { eye, ..x.of }) } }
+            return look_lit(a, view, move lit)?
+        }
     }
     if a.pane is .Some(_) { fail not(.BadView, "a pane is a part of a lit picture, and this look has none: the level has no light of its own, or `--plain` was said", "look") }
+    if a.xray is .Some(_) { fail not(.BadView, "an xray is laid over a lit picture, and this look has none: the level has no light of its own, or `--plain` was said", "look") }
     if !a.cut.is_empty() { fail not(.BadView, "a cut is made of a lit picture, and this look has none: the level has no light of its own, or `--plain` was said", "look") }
     let sight = WorldRead.sight()?
     let daemon.Sight { session, level, tick, waiting_edits, things, people } = move sight
@@ -598,10 +635,13 @@ priv fn pane_lines(seen: daemon.LitSeen) -> str {
 priv const LIT_ROWS: u64 = 16
 
 /// The lit look of a game's own place: a small whole and the cuts, which go with the answer over MCP, and the full picture as a file.
-priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
+priv fn look_lit(a: Look, view: str, move given: daemon.LitSight) -> cmd.Did<daemon.Looked> needs { daemon.WorldRead, daemon.Eyes, daemon.Files } fails { cmd.Refusal } {
     let sight = WorldRead.sight()?
     let (session, level, tick, waiting_edits) = (sight.session.clone(), sight.level.clone(), sight.tick, sight.waiting_edits)
+    let p = given
     let seen = Eyes.light(p)?
+    let back = std.mem.take(mut p.put)
+    if move back is .Some(x) { WorldRead.lit_back(p.mark, move x) }
     let whose = p.light.clone()
     let facts = daemon.facts_of(p, seen)
     let wide: u64 = a.width
@@ -613,6 +653,11 @@ priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looke
     let stem = "$LOOKS_FOLDER/$session-t$tick-${if view.is_empty() { "player" } else { file_word(view) }}-lit-${full_hash[3..11]}"
     let plain = Files.write("$stem.png", whole, false)?
     facts.full = Files.write("$stem-full.png", full, false)?
+    let album = ""
+    if p.photo is .Some(photo) {
+        let (dots, its) = stage.developed(photo, seen.shown.view_of(), seen.size)
+        album = "the game keeps this picture as `${photo.file}.png`, ${its.width}x${its.height}: ${Files.write("$stem-kept.png", gfx.png(dots.view_of(), its), false)?}\n"
+    }
     let done = cmd.Unchecked.of("nobody has looked at this picture: what is said of it was counted, and whether it is good, or shows what you meant, is for whoever opens it")
     if !seen.note.is_empty() { done = done.and(seen.note) }
     if whose is .Some(l) && l.newer { done = done.and("the game's sources have been changed since the image that this light is of was built: `swap` takes them, then look again") }
@@ -625,7 +670,7 @@ priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looke
     if !facts.areas.is_empty() { page.push("areas for fingers, the last on top:\n"); for w in facts.areas { page.push("  $w\n") } }
     for w in facts.advice { page.push("ADVICE: $w\n") }
     for w in facts.elsewhere { page.push("on another picture: $w\n") }
-    page.push("picture (${size.width}x${size.height}): $plain\nfull size (${seen.size.width}x${seen.size.height}, a file only): ${facts.full}\n")
+    page.push("picture (${size.width}x${size.height}): $plain\nfull size (${seen.size.width}x${seen.size.height}, a file only): ${facts.full}\n$album")
     for of in a.cut {
         let (left, top, w, h) = cut_at(of, level, p, seen)?
         let bytes = gfx.png(daemon.cut_out(seen.shown.view_of(), seen.size, left, top, w, h), gfx.Size { width: w, height: h })
@@ -653,4 +698,33 @@ priv fn look_lit(a: Look, view: str, p: daemon.LitSight) -> cmd.Did<daemon.Looke
     out.with_proof("picture-full", facts.full, full_hash).with_page(page).answer(daemon.Looked {
         level, tick, waiting_edits, missed: .None, marked: "", plain, hash: report.hash.clone(), chip: seen.chip.clone(), drawn_by: seen.drawn_by.clone(), report, people: sight.people.clone(), lit: .Some(facts), panes, light: whose,
     })
+}
+
+/// A second pass like a window, with two pictures in flight. The first pass measures the chip by itself.
+/// Every repetition uses the same prepared frames. No screen is read back, and a slow submission counts.
+priv fn timed_run(mut k: daemon.Shelf, r: daemon.Reel, mut out: daemon.Shot) needs { gfx.Frames, std.sys.Clock } fails { gfx.GpuError } {
+    let n = r.frames.len()
+    out.chip = gfx.Frames.chip()
+    for i in 0..n {
+        if k.speech.lays(r.laid[i], .Keys, r.size, .Some(sim.DT)) { gfx.Frames.write(mut k.speech.canvas)? }
+        let _ = gfx.Frames.draw(r.frames[i])?
+        let ms = gfx.Frames.times().chip
+        if ms >= 0.0 { out.chip_ms.push(ms) }
+    }
+    let began = std.sys.Clock.now()
+    let previous = began
+    for j in 0..r.samples {
+        let i = j % n
+        gfx.Frames.make_way(false)?
+        let free = std.sys.Clock.now()
+        if k.speech.lays(r.laid[i], .Keys, r.size, .Some(sim.DT)) { gfx.Frames.write(mut k.speech.canvas)? }
+        gfx.Frames.queue(r.frames[i])?
+        let now = std.sys.Clock.now()
+        out.cpu_ms.push((now - free).to_f32() / 1_000_000.0)
+        out.frame_ms.push((now - previous).to_f32() / 1_000_000.0)
+        previous = now
+    }
+    gfx.Frames.make_way(true)?
+    let spent = std.sys.Clock.now() - began
+    if spent > 0 { out.per_second = r.samples.to_f32() * 1_000_000_000.0 / spent.to_f32() }
 }

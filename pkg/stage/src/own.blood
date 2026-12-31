@@ -11,9 +11,20 @@ const SEAM: f32 = 0.08
 pub fn sounds_of(l: kit.Level, folder: str) -> Vec<sound.Clip> needs { std.sys.Fs } fails { NoPlace } {
     let out: Vec<sound.Clip> = []
     for s in l.sounds {
+        // One that is made has no file: an empty clip keeps its place in the list.
+        if !s.is_filed() {
+            if !s.motor.is_empty() {
+                let engine = try { dhak.readSpec(s.motor)? } catch { err => fail NoPlace { why: "the motor `${s.name}` has bad data ($err)" } }
+                if engine.problem() is .Some(why) { fail NoPlace { why: "the motor `${s.name}`: $why" } }
+            }
+            if !s.layers.is_empty() && made_of_layers(s).fault() is .Some(why) { fail NoPlace { why: "the level: the sound `${s.name}`: $why" } }
+            out.push(sound.Clip {})
+            continue
+        }
         let inside = std.path.join(folder, s.file)
         let at = if std.sys.Fs.exists(inside) ?? false { inside } else { std.path.join(folder, kit.file_name(s.file)) }
         if std.os.target() is .Wasm && !(std.sys.Fs.exists(at) ?? false) { out.push(sound.Clip {}); continue }
+        if s.long { out.push(try { long_of(s, at)? } catch { NoPlace { why } => fail NoPlace { why } }); continue }
         let bytes = try { std.sys.Fs.read(at)? } catch { _ => fail NoPlace { why: "the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder" } }
         if bytes.len() > FILE_MOST { fail NoPlace { why: "the level: the sound `${s.name}`: `${s.file}` has ${bytes.len() / 1_000_000} MB, and one sound may have ${FILE_MOST / 1_000_000}" } }
         match sound.decode(s.name, bytes) {
@@ -25,6 +36,46 @@ pub fn sounds_of(l: kit.Level, folder: str) -> Vec<sound.Clip> needs { std.sys.F
         }
     }
     out
+}
+
+/// One that stays in its file: only its first bytes are read.
+fn long_of(s: kit.Sound, at: str) -> sound.Clip needs { std.sys.Fs } fails { NoPlace } {
+    let (head, long) = try { head_of(at)? } catch { _ => fail NoPlace { why: "the level: the sound `${s.name}` is not there: no file `${s.file}` in the game's folder" } }
+    match sound.reel(s.name, head, long) {
+        .Ok(r) => sound.Clip { name: s.name.clone(), rate: r.rate, origin: sound.Origin { kind: "file", source: s.file.clone() }, reel: .Some(sound.Reel { file: at.clone(), ..r.clone() }) },
+        .Err(why) => fail NoPlace { why: "the level: the sound `${s.name}`: `${s.file}` cannot be played in parts: $why" },
+    }
+}
+fn head_of(at: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(at, .Read)?
+    let got = std.bytes.Bytes.with_capacity(sound.REEL_HEAD)
+    let read = try std.sys.Fs.read_at(fd, 0, sound.REEL_HEAD, mut got)
+    let long = try std.sys.Fs.size(fd)
+    std.sys.Fs.close(move fd)?
+    let _ = read?
+    (std.bytes.Bytes.into_vec(move got), long?)
+}
+/// Brings the parts that long sounds want next out of their files, at most so many: what is done now is one a picture and not a second of reading at once. Where a file has gone the part is silent.
+pub fn brings_parts(mixer: std.sync.Mutex<sound.Mixer>, most: u32) needs { std.sys.Fs } {
+    for _ in 0..most {
+        let (wanted, file) = mixer.with { mut m => let w = m.wants(); let f = if w is .Some(x) { m.file_of(x) } else { "" }; (w, f) }
+        let .Some(w) = wanted else { return }
+        // The file is read with nobody waiting for the mixer.
+        let bytes = part_of(file, w)
+        mixer.with { mut m => let _ = m.brings(w, bytes) }
+    }
+}
+/// Parts that are brought in one picture: a voice that begins wants four, and one that goes on one in ten pictures.
+pub const PARTS_A_PICTURE: u32 = 6
+fn part_of(file: str, w: sound.Want) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        let got = std.bytes.Bytes.with_capacity(w.len)
+        let read = try std.sys.Fs.read_at(fd, w.at, w.len, mut got)
+        std.sys.Fs.close(move fd)?
+        let _ = read?
+        std.bytes.Bytes.into_vec(move got)
+    } catch { _ => [] }
 }
 
 /// A clip as the level uses it: one that goes round has its end blended into its beginning, if its file does not say how it loops.
@@ -42,6 +93,7 @@ pub struct Own {
     sounds: Vec<sound.Sound> = [], loops: Vec<sound.Voice> = [], names: Vec<str> = []
     /// As the level says each.
     says: Vec<kit.Sound> = []
+    models: Vec<(u32, dhak.Model)> = []
     /// Since when the loops go, on the mixer's clock, less what they were held for; and when they were held last.
     from: u64 = 0, held_at: u64 = 0
     soon: Vec<TooSoon> = []
@@ -64,11 +116,44 @@ fn own_place(r: Room, s: kit.Sound) -> Option<phys.Vec3> {
     }
 }
 
-fn loop_of(mut m: sound.Mixer, kept: sound.Sound, r: Room, s: kit.Sound, from: f32) -> sound.Voice {
+/// The dial of a group, 0 for "". A new one is as loud as it was made.
+fn Heard.dial(mut h: Heard, mut m: sound.Mixer, group: str) -> u32 {
+    if group.is_empty() { return 0 }
+    for i in 0..h.groups.len() { if h.groups[i] == group { return (i + 1).to_u32() } }
+    h.groups.push(group.clone())
+    m.set_dial(h.groups.len().to_u32(), 1.0)
+    h.groups.len().to_u32()
+}
+/// Everything as loud as the player has it. What nobody speaks of is as it was made.
+fn Heard.volumes(mut h: Heard, mut m: sound.Mixer, say: kit.Say) {
+    let all = say.loudness ?? 1.0
+    h.loudness = if all.is_finite() { all.clamp(0.0, 8.0) } else { 1.0 }
+    for i in 0..h.groups.len() + 1 {
+        let to: f32 = 1.0
+        for v in say.volumes { if (if i == 0 { v.of.is_empty() } else { v.of == h.groups[i - 1] }) { to = v.to } }
+        m.set_dial(i.to_u32(), to)
+    }
+}
+/// The groups that a game turns up and down and that no level of it has a sound of, in words.
+fn Run.no_such_volume(r: Run) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in r.say.volumes {
+        let there = v.of.is_empty()
+        for s in r.room.sounds { if s.of == v.of { there = true } }
+        for a in r.away { for s in a.room.sounds { if s.of == v.of { there = true } } }
+        if there { continue }
+        let mixed = false
+        for g in r.voiced.mix.groups { if g.name == v.of { mixed = true } }
+        out.push("the game says how loud `${v.of}` is, and no sound of any level is `.among(\"${v.of}\")`${if mixed { ": it is a group of the mix, which is turned there, `kit.group(\"${v.of}\").loud(..)`" } else { "" }}")
+    }
+    out
+}
+
+fn loop_of(mut m: sound.Mixer, kept: sound.Sound, r: Room, s: kit.Sound, from: f32, dial: u32) -> sound.Voice {
     let at = own_place(r, s)
     // One that is on something is at a place from its first sample on: `own_goes` puts it there before any is made.
     if at is .None && s.heard is .On { .. } { at = .Some(phys.Vec3 {}) }
-    m.play(kept, sound.Play { bus: own_bus(s), gain: s.gain, looped: true, from, priority: 60.0, fade_in: 0.6, place: if at is .Some(p) { .Some(sound.Place { pos: s3(p), near: s.near, far: s.far }) } else { .None } })
+    m.play(kept, sound.Play { bus: own_bus(s), dial, gain: s.gain, looped: true, from, priority: 60.0, fade_in: 0.6, place: if at is .Some(p) { .Some(sound.Place { pos: s3(p), near: s.near, far: s.far }) } else { .None } })
 }
 
 /// `on`: loops that go on from the place before. `h.own.sounds` holds what is made of this level's already, if somebody was here.
@@ -78,13 +163,19 @@ fn Heard.own_begins(mut h: Heard, mut m: sound.Mixer, r: Room, on: Vec<(kit.Soun
     let made = std.mem.take(mut h.own.sounds)
     for i in 0..std.num.min(r.own.len(), r.sounds.len()) {
         let s: view kit.Sound = r.sounds[i]
-        let kept = if i < made.len() && made[i].id != 0 { made[i] } else { m.add(r.own[i].clone()) }
+        let kept = if i < made.len() && made[i].id != 0 { made[i] } else if s.flows { m.add_flow(s.name) } else if !s.layers.is_empty() { m.add_made(made_of_layers(s)) } else { m.add(r.own[i].clone()) }
+        if !s.motor.is_empty() {
+            let model: Option<dhak.EngineSpec> = try dhak.readSpec(s.motor)
+            if model is .Some(spec) { h.own.models.push((i.to_u32(), dhak.prepare(spec))) }
+        }
         h.own.sounds.push(kept)
         h.own.names.push(s.name.clone())
         h.own.says.push(r.sounds[i].clone())
         let goes_on: Option<sound.Voice> = .None
         for (of, v) in on { if of == s { goes_on = .Some(v) } }
-        h.own.loops.push(match goes_on { .Some(v) => v, .None => if s.heard is .Once { sound.Voice {} } else { loop_of(mut m, kept, r, s, 0.0) } })
+        // Register one-shots too, so a saved volume applies before the first voice starts.
+        let dial = h.dial(mut m, s.of)
+        h.own.loops.push(match goes_on { .Some(v) => v, .None => if s.heard is .Once { sound.Voice {} } else { loop_of(mut m, kept, r, s, 0.0, dial) } })
         if h.held { m.pause(h.own.loops[i], true) }
     }
 }
@@ -97,7 +188,8 @@ const STILL: u64 = 9600
 fn Heard.own_comes(mut h: Heard, mut m: sound.Mixer, r: Room, i: u64, move clip: sound.Clip) {
     if i >= h.own.sounds.len() || h.own.sounds[i].id != 0 { return }
     let s: view kit.Sound = r.sounds[i]
-    let (rate, begins, ends) = (clip.rate.to_f64(), if clip.loop_end > 0 { clip.loop_start } else { 0 }, if clip.loop_end > 0 { clip.loop_end } else { clip.frames() })
+    let whole = if clip.reel is .Some(x) { x.frames } else { clip.frames() }
+    let (rate, begins, ends) = (clip.rate.to_f64(), if clip.loop_end > 0 { clip.loop_start } else { 0 }, if clip.loop_end > 0 { clip.loop_end } else { whole })
     let kept = m.add(move clip)
     h.own.sounds[i] = kept
     if !(s.heard is .Once) && ends > begins {
@@ -105,7 +197,8 @@ fn Heard.own_comes(mut h: Heard, mut m: sound.Mixer, r: Room, i: u64, move clip:
         let at = gone.to_u64()
         if at >= ends { at = begins + (at - begins) % (ends - begins) }
         // The middle of the sample: its beginning, in seconds, may round to the one before.
-        let v = loop_of(mut m, kept, r, s, ((at.to_f64() + 0.5) / rate).to_f32())
+        let dial = h.dial(mut m, s.of)
+        let v = loop_of(mut m, kept, r, s, ((at.to_f64() + 0.5) / rate).to_f32(), dial)
         if h.held { m.pause(v, true) }
         h.own.loops[i] = v
     }
@@ -123,10 +216,13 @@ fn Heard.own_plays(mut h: Heard, mut m: sound.Mixer, r: Room, i: u64, at: Option
         h.own.soon.push(TooSoon { sound: i, when: m.now, at, gain })
         return
     }
-    let v = m.play(h.own.sounds[i], sound.Play { bus: own_bus(s), gain, place: if at is .Some(p) { .Some(sound.Place { pos: s3(p3(p)), near: s.near, far: s.far }) } else { .None } })
+    let dial = h.dial(mut m, s.of)
+    let v = m.play(h.own.sounds[i], sound.Play { bus: own_bus(s), dial, gain, place: if at is .Some(p) { .Some(sound.Place { pos: s3(p3(p)), near: s.near, far: s.far }) } else { .None } })
     h.once[h.next % REMEMBERED] = v
     h.placed[h.next % REMEMBERED] = at is .Some(_)
     h.next += 1
+    // One that would stay on for ever is let go of at once: it is as long as its beginning and its end.
+    if s.flows || stays_on(s) { m.let_go(v, TAIL) }
 }
 
 fn Heard.own_goes(mut h: Heard, mut m: sound.Mixer, r: Run, tick: u64) {
@@ -157,18 +253,28 @@ pub struct Coming { parts: Vec<(sim.Name, u64, sound.Unpacking)> = [], waits: Ve
 /// Frames of a packed sound that are read in a picture: 41,000 samples, of a loop of ten seconds a twelfth.
 const PIECE: u64 = 8
 
+/// Where a page keeps the long sounds that have come.
+const LONG_CAME: str = "/came"
 /// A file has come. Why it is no sound of this level, or nothing.
-pub fn Coming.take(mut c: Coming, r: Run, file: str, bytes: Vec<u8>) -> str {
+pub fn Coming.take(mut c: Coming, r: Run, file: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } {
     let found = c.takes(r.room, file, bytes)
     for a in r.away { let here = c.takes(a.room, file, bytes); if here is .Some(why) && (found is .None || !why.is_empty()) { found = .Some(why) } }
     found ?? "`$file` is no sound of this level"
 }
 /// Nothing if this room has no such sound; else why it cannot be read, or an empty word.
-fn Coming.takes(mut c: Coming, r: Room, file: str, bytes: Vec<u8>) -> Option<str> {
+fn Coming.takes(mut c: Coming, r: Room, file: str, bytes: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
     let found: Option<str> = .None
     for i in 0..r.sounds.len() {
         if kit.file_name(r.sounds[i].file) != file { continue }
         found = .Some("")
+        // A long one stays packed, as a file of the page's own memory, and is read from there in parts as it is from a disk.
+        if r.sounds[i].long {
+            let at = std.path.join(LONG_CAME, file)
+            let kept = try { std.sys.Fs.make_dir_all(LONG_CAME)?; std.sys.Fs.write(at, bytes.clone())?; true } catch { _ => false }
+            match try long_of(r.sounds[i], at) { .Ok(clip) => c.waits.push((r.name, i, clip.clone())), .Err(e) => return .Some(e.why.clone()) }
+            if !kept { return .Some("`$file` could not be kept") }
+            continue
+        }
         match sound.unpacking(r.sounds[i].name, bytes.clone()) { .Ok(u) => c.parts.push((r.name, i, move u)), .Err(why) => return .Some(why.clone()) }
     }
     found

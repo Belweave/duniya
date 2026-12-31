@@ -1,0 +1,86 @@
+/// The sound of rotating machinery. Its pressure history belongs to a voice
+/// and lives entirely on the audio side, outside the saved and replayed world.
+namespace stage
+
+struct RunningMotor {
+    sound: u32
+    id: u64
+    list: u64 = 0
+    sources: [sound.Sound; 7] = [sound.Sound {}; 7]
+    written: [u64; 7] = [0; 7]
+    machine: dhak.Motor
+    parts: Vec<dhak.Parts>
+    mono: Vec<f32>
+    idle: f64
+}
+
+fn motor_knobs() -> Vec<str> { ["rpm", "gas", "load", "gear", "speed", "cut", "on"] }
+
+fn motor_controls(m: sound.Mixer, x: kit.Voice, idle: f64) -> dhak.Controls {
+    let controls = dhak.Controls { rpm: idle }
+    if x.place is .Some(p) {
+        let at = sound.Vec3.new(p.x, p.y, p.z)
+        controls.distance = at.sub(m.ears_for(sound.Place { pos: at }).pos).length().to_f64()
+    }
+    for k in x.knobs {
+        if k.name == "rpm" { controls.rpm = k.to.to_f64() }
+        if k.name == "gas" { controls.gas = k.to.to_f64() }
+        if k.name == "load" { controls.load = k.to.to_f64() }
+        if k.name == "gear" { controls.gear = k.to.clamp(-1.0, 32.0).to_i32() }
+        if k.name == "speed" { controls.speed = k.to.to_f64() }
+        if k.name == "cut" { controls.cut = k.to > 0.5 }
+        if k.name == "on" { controls.on = k.to > 0.5 }
+    }
+    controls
+}
+
+fn Sounding.motor_tick(mut s: Sounding, mut mixer: sound.Mixer, line: kit.Sound, x: kit.Voice, of: u32, own: Own) -> sound.Sound {
+    let id = if x.motor_id is .Some(shared) { shared } else { x.id }
+    let port: u64 = match x.part { .Mix => 0, .Left => 1, .Right => 2, .Intake => 3, .Block => 4, .Gearbox => 5, .Turbo => 6 }
+    let i = s.motors.len()
+    let taken = false
+    let spare = i
+    for j in 0..s.motors.len() {
+        if s.motors[j].sound != of { continue }
+        taken = true
+        if s.motors[j].id == id { i = j; break }
+        if s.motors[j].list + 1 < s.list { spare = j }
+    }
+    if i == s.motors.len() {
+        let k = 0u64
+        while k < own.models.len() && own.models[k].0 != of { k += 1 }
+        if k >= own.models.len() { return sound.Sound {} }
+        let model: view dhak.Model = own.models[k].1
+        let seed = ((id ^ (id >> 32)) & 0xFFFF_FFFF).to_u32()
+        let running = RunningMotor {
+            sound: of, id, idle: model.spec.idle, machine: model.spawn(seed),
+            parts: Vec.filled(kit.TICK_SAMPLES, dhak.Parts {}), mono: Vec.filled(kit.TICK_SAMPLES, 0.0f32)
+        }
+        if !taken { running.sources[port] = own.sounds[of.to_u64()] }
+        if spare < i {
+            running.sources = s.motors[spare].sources
+            s.motors[spare] = move running
+            i = spare
+        } else { s.motors.push(move running) }
+    }
+    if s.motors[i].sources[port].id == 0 { s.motors[i].sources[port] = mixer.add_flow(line.name) }
+    let source = s.motors[i].sources[port]
+    if s.motors[i].written[port] == s.list { return source }
+    s.motors[i].written[port] = s.list
+    let parts = std.mem.take(mut s.motors[i].parts)
+    if s.motors[i].list != s.list {
+        let controls = motor_controls(mixer, x, s.motors[i].idle)
+        let _ = s.motors[i].machine.render(controls, mut parts[..])
+        s.motors[i].list = s.list
+    }
+    for j in 0..kit.TICK_SAMPLES {
+        let p = parts[j]
+        s.motors[i].mono[j] = match x.part {
+            .Mix => p.mono(), .Left => p.left, .Right => p.right, .Intake => p.intake,
+            .Block => p.block, .Gearbox => p.gearbox, .Turbo => p.turbo
+        }
+    }
+    s.motors[i].parts = move parts
+    s.bad += mixer.hand_over(source, s.motors[i].mono.view_of())
+    source
+}

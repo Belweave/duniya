@@ -48,6 +48,7 @@ T_ACT = "the image's systems act on the real bodies, and the game phase comes af
 T_TALLY = "the tally says which system did what to which body, and that it did nothing to the others"
 T_REPORT = "the tally is no state: the hash of both halves is the same whether it is read, cleared or left; and the same ticks give the same tally after a rewind"
 T_STILL = "a push on a body that does not give way is not counted as something the game did to it"
+T_ROUND = "whoever walks goes round somebody who stands in their way, be that the second in the world or the three-hundredth"
 T_SEATS = "a game reads each player's controls and which walker is theirs, and seat 0 is the one a game for one asks"
 T_MADE = "a game makes a box, a ball and a capsule, moves them, meets them and takes them away; and never a body of the level"
 T_TWICE = "seventy thousand bodies at one place: bbox3d's handle comes round again, and no number does"
@@ -64,7 +65,14 @@ T_STAYS = "a place that is not there, one where one is, a way that it does not h
 T_FRO = "a tape that goes to and fro is the same run twice; whoever goes back over it in time is where they were at every tick; and another program can be there too"
 
 # name, what the fault is, file, text to find, text to put, test that catches it, case that catches it
+SETTINGS = "pkg/play/src/settings.blood"
+T_SET = "settings: they come with the tape's first tick before the game's own, stay over a point and over the level's start, and the same tape makes the same world"
+T_AWAY = "settings: a game is told in one tick that it is put away"
+
 PLANTS = [
+    ("settings-go-back", "how loud it is goes back with the race", "pkg/play/src/again.blood", "    if settings is .Some(text) { let _ = s.sets(mut w, text) }\n", "", T_SET, None),
+    ("settings-late", "the game's first tick is made without them", SESSION, "    if when == .Before { s.takes_brought(mut w) }", "    if when == .After { s.takes_brought(mut w) }", T_SET, None),
+    ("settings-away", "a game is never told that it is put away", "pkg/play/src/again.blood", "return s.world[0].brought.away", "return false", T_AWAY, None),
     ("places-bodies", "the bodies a game may name stay those of the place it began in", PLACES, "        std.mem.swap(mut s.bodies, mut s.elsewhere[i].bodies)\n", "", T_SAILS, None),
     ("places-offered", "a number of one place's body names one of another's", PLACES, "    if s.here == here { return }", "    if true { return }", T_SAILS, None),
     ("places-untold", "the game is not told that it has arrived", PLACES, "contains(api.GAME_ARRIVES)", "contains(\"nothing\")", T_SAILS, None),
@@ -204,6 +212,9 @@ PLANTS = [
     ("seat-number", "a seat says its own number and not its walker's", STAGE,
      "api.Seat { taken: true, walker: id.handle.index }", "api.Seat { taken: true, walker: id.handle.index * 0 + place }",
      T_SEATS, None),
+    ("near-256", "the way-finding knows the first 256 walkers alone", "pkg/play/src/minds.blood",
+     "for i in 0..w.walkers.len() { let k = w.walkers[i]; m.near.push(", "for i in 0..std.num.min(w.walkers.len(), 256) { let k = w.walkers[i]; m.near.push(",
+     T_ROUND, None),
 ]
 
 

@@ -62,7 +62,7 @@ priv fn look_now(s: daemon.Scene) -> camera.Look {
     if !s.shown.is_empty() && s.shown[0].say.looks is .Some(to) { return stage.look_to(to) }
     // Whoever has just come to another place looks the way they came in.
     if s.world.just_came() { if walker_of(s, 0) is .Some(i) { return camera.Look { yaw: s.world.walkers[i].facing } } }
-    if s.world.tick > 0 && s.world.tick <= s.tape.len() {
+    if s.world.tick > 0 && s.tape.has(s.world.tick - 1) {
         if stage.look_in(s.tape.at(s.world.tick - 1).input(0)) is .Some(l) { return l }
     }
     if s.turned is .Some(l) { return l }
@@ -101,7 +101,8 @@ priv fn took_up(mut s: daemon.Scene, input: sim.Input) needs { daemon.Stage } {
     if s.shown.is_empty() || s.sessions.is_empty() { return }
     follows_place(mut s)
     Stage.asks(s.sessions[0], mut s.world, mut s.shown[0])
-    let _ = beside<()>(mut s) { mut r => r.took(input) }
+    let feet = beside<Vec<kit.Foot>>(mut s) { mut r => r.took(input); r.fallen() } ?? []
+    if !feet.is_empty() { let said = Stage.falls(s.sessions[0], mut s.world, feet); s.shown[0].takes_falls(move said) }
 }
 
 /// After the world was put to another tick: everything is where it is now, and everybody stands as they stood there.
@@ -196,10 +197,16 @@ pub const LIT: gfx.Size = gfx.Size { width: 1920, height: 1200 }
 /// What sort of screen a place is looked at on: how large, with a pad in the hand, and with the game standing at such an entry of its menu.
 @derive(Copy, Eq) pub struct OnScreen { pub size: gfx.Size = LIT, pub pad: bool = false, pub menu: Option<u32> = .None
     /// It is touched, as a phone or a tablet always is; and the areas and the fingers are to be drawn.
-    pub fingers: bool = false }
+    pub fingers: bool = false
+    /// Whose signs are on the pad's buttons.
+    pub signs: kit.Signs = .Both
+    /// The view is a second eye: what is drawn is what the player's own eye asks for (gfx's xray.blood), with this shown beside it.
+    pub second: Option<daemon.SecondSees> = .None
+    /// The cells of what is streamed are drawn as boxes, in an xray.
+    pub pages: bool = false }
 fn OnScreen.glass(x: daemon.OnScreen) -> stage.OnGlass { stage.device_by(x.size) }
 priv fn OnScreen.device(x: daemon.OnScreen) -> kit.InHand { if x.pad { .Pad } else if x.fingers || x.glass().is_device() { .Fingers } else { .Keys } }
-priv fn frame_of(x: daemon.OnScreen) -> kit.Frame { stage.frame_on(x.size, x.device(), if x.menu is .Some(n) { text.Pause { on: true, at: n.to_u64() } } else { text.Pause {} }, x.glass()) }
+priv fn frame_of(x: daemon.OnScreen) -> kit.Frame { kit.Frame { signs: x.signs, ..stage.frame_on(x.size, x.device(), if x.menu is .Some(n) { text.Pause { on: true, at: n.to_u64() } } else { text.Pause {} }, x.glass()) } }
 /// Has the game say its screen for a picture of another size than the one before.
 priv fn screen_as(mut s: daemon.Scene, x: daemon.OnScreen) needs { daemon.Stage } { if !s.shown.is_empty() && !s.sessions.is_empty() { Stage.screen(s.sessions[0], mut s.world, mut s.shown[0], frame_of(x)) } }
 /// How many frames lead up to the one that is kept: its shadows have come then, and the light and the fog have settled.
@@ -236,6 +243,8 @@ pub struct LitSight {
     pub light: Option<daemon.DrawnWith> = .None
     /// The words are on it: it is what the player sees, and not from somewhere else.
     pub words: bool
+    /// The game keeps this picture as a file (`kit.Say.keeps_picture`): then no word is on it.
+    pub photo: Option<kit.Photo> = .None
     /// The pictures that this one is made of (`kit.panes`), those on it, the first one first; empty where it is one.
     pub panes: Vec<daemon.PaneAt> = []
     /// What the game wants of the parts of its models that cannot be (`stage.Shifted`).
@@ -257,6 +266,9 @@ priv fn fitted(shape: f32, size: gfx.Size) -> gfx.Size {
 priv fn named(all: Vec<str>) -> str { let out = ""; for x in all { if x.is_empty() { continue }; if !out.is_empty() { out.push(", ") }; out.push("`$x`") }; out }
 
 pub fn Scene.is_place(s: daemon.Scene) -> bool { !s.place.is_empty() }
+
+/// The stage that went out with a `LitSight` for the chip. One that does not come back is made again by the next picture.
+pub fn Scene.lit_back(mut s: daemon.Scene, mark: u64, move put: stage.Stage) { if s.chip == mark && s.lit.is_empty() { s.lit.push(move put) } }
 
 /// The place as a picture is drawn from it. `view` is empty for what the player sees, and `pane:left` for one of the pictures which that is made of, as large as it fits on the screen. `on_chip` is the mark of what the chip holds, 0 for nothing.
 pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.OnScreen, on_chip: u64) -> daemon.LitSight needs { daemon.Stage } fails { cmd.Refusal } {
@@ -284,6 +296,7 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
     if !s.waiting.is_empty() { let _ = beside<()>(mut s) { mut r => r.settle() } }
     let lamp_places: Vec<gfx.V3> = []
     let cut_short: Vec<str> = []
+    let photo: Option<kit.Photo> = .None
     let (names, whose, there): (Vec<str>, Vec<Option<u64>>, bool) = ([], [], pane.is_empty())
     let (areas, advice): (Vec<str>, Vec<str>) = ([], [])
     let drawn = beside<(Vec<gfx.Frame>, gfx.Scene, gfx.Camera, stage.Laid)>(mut s) { mut r =>
@@ -295,7 +308,7 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
         r.view_before = r.view
         r.panes_anew()
         let seen = r.look(look, 1.0, sim.DT)
-        if asked is .Some(c) {
+        if asked is .Some(c) && on.second is .None {
             let d = c.target.sub(c.eye).unit()
             seen.pose = camera.Pose { eye: camera.v3(c.eye.x, c.eye.y, c.eye.z), look: camera.Look { yaw: core.maths.atan2(d.x, d.z), pitch: std.f32.clamp(core.maths.atan2(d.y, core.maths.sqrt(d.x * d.x + d.z * d.z)), -1.5, 1.5) }, fov_y: c.fov_y }
             seen.away = 100.0
@@ -310,9 +323,12 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
             names = ["".clone()]
         }
         let frames: Vec<gfx.Frame> = []
+        lit.looks_anew()
         for i in 0..LEAD {
             let f = lit.frame(r, seen, look, 1.0, false, stage.Corner {})
-            if asked is .Some(c) { f.camera = gfx.Camera { exposure: f.camera.exposure, far: std.f32.min(c.far, 400.0), ..c }; f.camera_before = f.camera; if !f.views.is_empty() { f.views[0].camera = f.camera; f.views[0].camera_before = f.camera } }
+            if on.pages { f.cells = lit.page_boxes(); f.states = lit.page_states() }
+            if on.second is .Some(sees) && asked is .Some(c) { f.xray = .Some(seen_second(f.xray ?? gfx.Xray {}, gfx.Camera { exposure: f.camera.exposure, ..c }, sees)) }
+            else if asked is .Some(c) { f.camera = gfx.Camera { exposure: f.camera.exposure, far: std.f32.min(c.far, 400.0), ..c }; f.camera_before = f.camera; if !f.views.is_empty() { f.views[0].camera = f.camera; f.views[0].camera_before = f.camera } }
             // The rain falls on while the picture settles; everything else stands.
             f.seconds += i.to_f32() * sim.DT
             if i == 0 { f.cut = true } else { f.goes_on() }
@@ -322,7 +338,8 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
         let small = r.shown(seen, 1.0, false)
         let eye = frames[0].camera
         small.camera = eye
-        let laid = if asked is .None { r.laid(seen, 1.0) } else { stage.Laid {} }
+        if asked is .None && pane.is_empty() { photo = r.say.photo.clone() }
+        let laid = if asked is .None && photo is .None { r.laid(seen, 1.0) } else { stage.Laid {} }
         if asked is .None && pane.is_empty() && on.device() is .Fingers {
             let t = stage.Tips.new()
             t.lays(mut r, look, size, on.glass())
@@ -333,7 +350,6 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
         if !pane.is_empty() { laid.only(pane) }
         (move frames, move small, eye, move laid)
     }
-    let put: Option<stage.Stage> = if on_chip == mark { .None } else { .Some(lit.clone()) }
     s.lit.push(move lit)
     screen_as(mut s, OnScreen {})
     let .Some(all) = move drawn else { fail stopped("the place has nothing that follows it") }
@@ -363,5 +379,11 @@ pub fn Scene.lit_sight(mut s: daemon.Scene, session: str, view: str, on: daemon.
     let (told, before) = (shown_told(s.shown[0]), props.len())
     for _ in 0..std.num.min(s.shown[0].forth.now.len(), stage.SHOWN_NUMBERED) { props.push("") }
     for i in told { if before + i < props.len() { props[before + i] = s.shown[0].shown_name(i) } }
-    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, laid: move laid, screen: s.shown[0].room.screen.clone(), size, device: on.device(), glass: on.glass(), fingers: if on.fingers { .Some(match s.tips { .Some(t) => t.places(size), .None => [] }) } else { .None }, areas: move areas, advice: move advice, ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, cut_short, light: s.drawn_with(), words: asked is .None, wrong: s.shown[0].wrongs(), panes: if panes.len() > 1 { move panes } else { [] } }
+    // What the picture had to do without because too little of it may be on the chip.
+    let short = s.shown[0].wrongs()
+    if s.lit.len() > 0 { let why = s.lit[0].short_of(); if !why.is_empty() { short.push(move why) } }
+    laid.grips.signs = on.signs
+    // Whole, and not a copy: it is hundreds of megabytes in a large place. `lit_back` brings it again.
+    let put: Option<stage.Stage> = if on_chip == mark { .None } else { try s.lit.pop() }
+    daemon.LitSight { mark, put: move put, frames: move frames, small: move small, laid: move laid, screen: s.shown[0].room.screen.clone(), size, device: on.device(), glass: on.glass(), fingers: if on.fingers { .Some(match s.tips { .Some(t) => t.places(size), .None => [] }) } else { .None }, areas: move areas, advice: move advice, ask: move ask, player: me, props, lamps: s.shown[0].room.light.names.clone(), lamp_places: lamp_places, cut_short, light: s.drawn_with(), words: asked is .None && photo is .None, photo: photo.clone(), wrong: short, panes: if panes.len() > 1 { move panes } else { [] } }
 }

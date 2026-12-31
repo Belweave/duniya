@@ -7,15 +7,19 @@ pub struct OutOfRange { pub tick: u64 }
 
 pub struct Rewind {
     /// `keep` snapshots. The one of tick `t` is at place `(t / every) % keep`.
-    priv ring: Vec<Snapshot>
+    priv ring: Vec<Noted>
     priv every: u64
+    /// Where their bytes lie, each block once however many of them have it; which of `ring` was taken last; and the room in which one is written or put together.
+    priv blocks: Blocks
+    priv last: u64
+    priv now: Snapshot
 }
 
 /// Keeps a snapshot every `every` ticks, and the last `keep` of them.
 pub fn Rewind.new(every: u64, keep: u64) -> Rewind requires every > 0 && keep > 0 {
-    let ring: Vec<Snapshot> = Vec.with_capacity<Snapshot>(keep)
-    for _ in 0..keep { ring.push(Snapshot.new()) }
-    Rewind { ring: move ring, every: every }
+    let ring: Vec<Noted> = Vec.with_capacity<Noted>(keep)
+    for _ in 0..keep { ring.push(Noted {}) }
+    Rewind { ring: move ring, every: every, blocks: Blocks {}, last: 0, now: Snapshot.nothing() }
 }
 
 priv fn place(r: Rewind, tick: u64) -> u64 { (tick / r.every) % r.ring.len() }
@@ -39,6 +43,9 @@ pub fn Rewind.oldest(r: Rewind) -> Option<u64> {
 
 /// How many ticks apart its snapshots are.
 pub fn Rewind.every(r: Rewind) -> u64 { r.every }
+
+/// How many bytes all that it keeps takes: what is the same in several is counted once.
+pub fn Rewind.bytes(r: Rewind) -> u64 { r.blocks.bytes() }
 
 /// The ticks whose snapshots are kept, oldest first.
 pub fn Rewind.ticks(r: Rewind) -> Vec<u64> {
@@ -90,7 +97,15 @@ pub fn Rewind.note(mut r: Rewind, mut w: World, game: Game) fails { Nan, phys.Re
 pub fn Rewind.note_with(mut r: Rewind, mut w: World, pack: (mut std.bytes.Bytes) -> ()) fails { Nan, phys.Refusal } {
     if w.tick % r.every != 0 { return }
     let at = place(r, w.tick)
-    w.snapshot_with(mut r.ring[at], pack)?
+    try { w.snapshot_with(mut r.now, pack)? } catch {
+        // What was there before is not of this tick.
+        Nan { field, index } => { r.blocks.gives_up(mut r.ring[at]); fail Nan { field, index } },
+        why => { r.blocks.gives_up(mut r.ring[at]); fail why },
+    }
+    let new = r.blocks.takes(r.now, r.ring[r.last].blocks)
+    r.blocks.gives_up(mut r.ring[at])
+    r.ring[at] = move new
+    r.last = at
 }
 
 /// Makes both halves the ones they were after tick `tick`: goes back to the last snapshot at or
@@ -114,9 +129,11 @@ pub fn Rewind.seek_with(mut r: Rewind, mut w: World, tape: Tape, tick: u64, game
     if !tape.fits(mut w) { fail BadSnapshot.OtherShapes }
     if tick < w.tick {
         let from = r.from(tick) ?? fail OutOfRange { tick: tick }
-        w.restore_with(r.ring[place(r, from)], pack, unpack)?
+        r.blocks.whole(r.ring[place(r, from)], mut r.now)
+        w.restore_with(r.now, pack, unpack)?
+        r.last = place(r, from)
     }
-    for s in mut r.ring { if !s.is_empty() && s.tick() > tick { s.clear() } }
+    for s in mut r.ring { if !s.is_empty() && s.tick() > tick { r.blocks.gives_up(mut s) } }
     while w.tick < tick {
         step_in_two(mut w, tape.at(w.tick), game)?
         r.note_with(mut w, pack)?

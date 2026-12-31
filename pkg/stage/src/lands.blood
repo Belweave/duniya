@@ -1,0 +1,219 @@
+/// What a level has from `.land` files (`kit.land_part`, `Level.sown`): read once with the level, met as it is seen, and told to the chip once. Ground in one piece of the level is many meshes, for a camera
+/// leaves out those behind it; places in thousands are things of the level's forms.
+namespace stage
+
+/// The files of a level that are lands, as they are used.
+fn lands_read(l: kit.Level, models: Vec<Carried>) -> Vec<(str, land.Land)> fails { NoPlace } {
+    let out: Vec<(str, land.Land)> = []
+    for file in l.lands() {
+        let found = false
+        for c in models { if c.file == file && !found {
+            found = true
+            let read = try { land.read(c.bytes.view_of())? } catch { land.Damaged { why } => fail NoPlace { why: "the level: the land `$file`: $why. Next: make it again with the game's own tool" } }
+            out.push((file.clone(), move read))
+        } }
+        if !found { fail NoPlace { why: "the level: the land `$file` was not read" } }
+    }
+    for s in l.sown { for (file, read) in out { if file == s.file && !read.stands.any({ x => x.form == s.form }) { fail NoPlace { why: "the level: `${s.form}` stands where `$file` says, and it has: ${std.text.join([x.form.clone() for x in read.stands], ", ")}" } } } }
+    move out
+}
+
+/// The fields of a level, in its order.
+fn fields_read(l: kit.Level, models: Vec<Carried>) -> Vec<core.Field> fails { NoPlace } {
+    let out: Vec<core.Field> = []
+    for file in l.fields {
+        let found = false
+        for c in models { if c.file == file && !found {
+            found = true
+            out.push(try { core.read_field(c.bytes.view_of())? } catch { core.NoField { why } => fail NoPlace { why: "the level: the field `$file`: $why. Next: make it again with the game's own tool" } })
+        } }
+        if !found { fail NoPlace { why: "the level: the field `$file` was not read" } }
+    }
+    move out
+}
+
+/// The body of a piece whose triangles a file has: those that are met there.
+fn Room.stands_on(mut r: Room, body: phys.Body, p: kit.Piece, file: str, part: str) fails { NoPlace, phys.Refusal, core.Stale } {
+    let of = phys.Material { friction: p.grip, restitution: p.bounce, layers: p.layers }
+    let known: u64 = 0
+    for (name, read) in r.lands { if name == file { for x in read.parts { if x.name == part {
+        known += 1
+        if x.solid && !(p.kind is .Air) { let _ = r.world.physics.add_mesh(body, [p3(q) for q in x.points], x.corners, of)? }
+    } } } }
+    if known == 0 { fail NoPlace { why: "the level: the land `$file` has no part `$part`" } }
+}
+
+fn solid_of_land(p: land.Part) -> gfx.Solid {
+    gfx.Solid { points: [k3(x) for x in p.points], normals: [k3(x) for x in p.normals], tangents: along_v(p), uvs: [[u, v] for (u, v) in p.uvs], colours: [c_of(c) for c in p.paints], corners: p.corners.clone(), as_it_is: true }
+}
+
+/// Which way the second number of its picture grows over the mesh: along a road, along a wall. Strokes and bumps lie that way. Empty where the numbers are no picture's, as in ground cut from a square.
+fn along_v(p: land.Part) -> Vec<gfx.V3> {
+    if p.ways.is_empty() { return [] }
+    [k3(w) for w in p.ways]
+}
+
+/// Puts all of it among what stands, behind everything else that the stage has.
+fn Stage.lays_land(mut s: Stage, r: Room) {
+    let number: u32 = 1 << 25
+    let streamed = names_streamed(r)
+    for i in 0..r.props.len() {
+        let .Some(p) = r.props[i].piece else { continue }
+        let .Filed { file, part } = p.shape else { continue }
+        if streamed.contains(part) { continue }
+        let material = s.drawn[i].1
+        let mine: Vec<gfx.SolidId> = []
+        for (name, read) in r.lands { if name == file { for x in read.parts { if x.name == part && x.seen {
+            let solid = s.solid(solid_of_land(x))
+            if x.points.len() <= gfx.BUNCH_POINTS { mine.push(gfx.SolidId { index: solid }) }
+            s.land_named.push((solid, part.clone()))
+            number += 1
+            let _ = s.standing.put(gfx.Thing { number, sways: s.sways_at(material), casts: p.stuff.clear == 0.0 && p.casts, coarse: p.coarse, ..gfx.Thing.still(gfx.SolidId { index: solid }, material, gfx.Place { position: k3(p.at) }) })
+        } } } }
+        s.tiles_of(mine, material)
+    }
+    let rows = s.rows_of(r)
+    let here: Vec<gfx.Thing> = []
+    for w in rows {
+        // What is seen from near only and lies in pages comes with them.
+        if w.end > 0.0 && streamed.contains("sown/${w.one.form}") { continue }
+        for (name, read) in r.lands { if name == w.one.file { for x in read.stands { if x.form == w.one.form { for t in x.all { here.clear(); s.sows(r, w, t, mut number, mut here); for x in here { let _ = s.standing.put(x) } } } } } }
+    }
+    s.begins_streaming(r, move rows)
+}
+/// A row of the level's `sown` with those that follow it on the same places, all as one thing on the chip.
+struct Row {
+    one: kit.Sown, form: u64
+    /// Where the last of them ends, 0 for nowhere; and whether any of them throws a shadow.
+    end: f32, shadow: bool
+    /// Where others follow: each surface with what it goes on as. Empty: it is alone.
+    all: Vec<(Surface, [Option<gfx.Step>; 3])> = []
+}
+/// The rows that are drawn. Forms that follow one at the same places are further meshes of the same things, where they are made alike.
+fn Stage.rows_of(mut s: Stage, r: Room) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let taken: Vec<bool> = [false for _ in r.sown]
+    let rooted: Vec<(u32, gfx.Place, u32)> = []
+    for n in 0..r.sown.len() {
+        if taken[n] { continue }
+        let one: view kit.Sown = r.sown[n]
+        let .Some(k) = r.form_named(one.shows()) else { continue }
+        let then: Vec<(u64, Vec<Option<gfx.SolidId>>)> = []
+        let (end, shadow) = (one.far, one.shadow)
+        for m in n + 1..r.sown.len() {
+            let next: view kit.Sown = r.sown[m]
+            if taken[m] || then.len() == 3 || end <= 0.0 || next.near != end || (next.far > 0.0 && next.far <= end) || next.file != one.file || next.form != one.form || next.ragged != one.ragged { continue }
+            let .Some(q) = r.form_named(next.shows()) else { continue }
+            let .Some(meshes) = s.goes_on_as(r, k, q, mut rooted) else { continue }
+            // What was left out once does not come again.
+            let again = false
+            if then.len() > 0 { for i in 0..meshes.len() { if meshes[i] is .Some(_) && then[then.len() - 1].1[i] is .None { again = true } } }
+            if again { continue }
+            taken[m] = true
+            then.push((m, move meshes))
+            end = next.far
+            shadow = shadow || next.shadow
+        }
+        let row = Row { one: one.to_owned(), form: k, end, shadow }
+        if !then.is_empty() {
+            for q in s.surfaces(r, k) {
+                let i = row.all.len()
+                let further: [Option<gfx.Step>; 3] = [.None; 3]
+                for c in 0..then.len() { if then[c].1[i] is .Some(solid) { let x: view kit.Sown = r.sown[then[c].0]; further[c] = .Some(gfx.Step { solid, far: x.far, casts: q.casts && x.shadow }) } }
+                row.all.push((Surface { solid: s.rooted(q, mut rooted), ..q }, further))
+            }
+        }
+        out.push(move row)
+    }
+    move out
+}
+/// What is shown of a row at one place, as things that stand. They have the numbers behind `number`.
+fn Stage.sows(s: Stage, r: Room, w: Row, t: land.Stood, mut number: u32, mut out: Vec<gfx.Thing>) {
+    let at = gfx.Place { position: k3(t.at), rotation: gq(t.turn), scale: gfx.v3(t.wide, t.tall, t.wide) }
+    let (one, k): (view kit.Sown, u64) = (w.one, w.form)
+    // Those of a chain stand by the form's own nought, all alike: so they change over at one distance and the wind bends each from the ground up.
+    if !w.all.is_empty() {
+        for (q, then) in w.all {
+            number += 1
+            out.push(gfx.Thing { number, tint: c_of(t.tint), near: one.near, far: one.far, ragged: one.ragged, then, sways: s.sways_at(q.material), casts: q.casts && one.shadow, coarse: q.coarse, ..gfx.Thing.still(gfx.SolidId { index: q.solid }, q.material, at) })
+        }
+        return
+    }
+    // Forms that stand alone and give way to one another do so at one distance too: from where the plant stands.
+    let root = if one.near > 0.0 || one.far > 0.0 { Option.Some(at.position) } else { Option<gfx.V3>.None }
+    for i in 0..s.casts[k].bits.len() {
+        let b = s.casts[k].bits[i]
+        let place = gfx.Place { position: at.position.add(at.rotation.turn(gfx.v3(b.at.x * at.scale.x, b.at.y * at.scale.y, b.at.z * at.scale.z))), rotation: b.turn.then(at.rotation), scale: size_along(at.scale, b.turn) }
+        number += 1
+        out.push(gfx.Thing { number, tint: c_of(t.tint), near: one.near, far: one.far, ragged: one.ragged, root, sways: s.sways_at(b.material), casts: b.casts && one.shadow, coarse: b.coarse, ..gfx.Thing.still(gfx.SolidId { index: b.solid }, b.material, place) })
+    }
+    for i in 0..s.casts[k].molds.len() {
+        let m = s.casts[k].molds[i]
+        let (places, still): (Vec<gfx.Place>, Vec<props.Shift>) = ([], [])
+        r.shelf.mold_places(m, s.molded[m], at, still, mut places)
+        for j in 0..places.len() {
+            let q = s.molded[m][j]
+            number += 1
+            out.push(gfx.Thing { number, tint: c_of(t.tint), near: one.near, far: one.far, ragged: one.ragged, root, sways: s.sways_at(q.material), casts: s.materials[q.material.to_u64()].clear == 0.0 && one.shadow, coarse: r.molded[m].coarse, ..gfx.Thing.still(q.solid, q.material, places[j]) })
+        }
+    }
+}
+fn Room.form_named(r: Room, name: str) -> Option<u64> { let at: Option<u64> = .None; for k in 0..r.form_names.len() { if r.form_names[k] == name { at = .Some(k) } }; at }
+
+/// A surface of a form, and where its mesh is when the form stands at nought.
+@derive(Copy) struct Surface { solid: u32, material: u32, at: gfx.Place, coarse: f32, casts: bool }
+/// Those it has in code and then those of its files, in the order in which they are put.
+fn Stage.surfaces(s: Stage, r: Room, form: u64) -> Vec<Surface> {
+    let out: Vec<Surface> = [Surface { solid: b.solid, material: b.material, at: gfx.Place { position: b.at, rotation: b.turn }, coarse: b.coarse, casts: b.casts } for b in s.casts[form].bits]
+    for m in s.casts[form].molds {
+        let places: Vec<gfx.Place> = []
+        r.shelf.mold_places(m, s.molded[m], gfx.Place { position: gfx.v3(0.0, 0.0, 0.0) }, [], mut places)
+        for j in 0..places.len() { let q = s.molded[m][j]; out.push(Surface { solid: q.solid.index, material: q.material, at: places[j], coarse: r.molded[m].coarse, casts: s.materials[q.material.to_u64()].clear == 0.0 }) }
+    }
+    move out
+}
+/// The mesh of a surface with its points where they are in the form: a mesh of a file is laid by the middle of its own foot, which is another for each fineness. `known`: those that were made.
+fn Stage.rooted(mut s: Stage, x: Surface, mut known: Vec<(u32, gfx.Place, u32)>) -> u32 {
+    if x.at == (gfx.Place { position: gfx.v3(0.0, 0.0, 0.0) }) { return x.solid }
+    for (solid, at, made) in known { if solid == x.solid && at == x.at { return made } }
+    let its = s.solids[x.solid.to_u64()].clone()
+    for p in mut its.points { p = p.scale(x.at.scale.x).add(x.at.position) }
+    let made = s.solid(its)
+    known.push((x.solid, x.at, made))
+    s.laid_anew.push((made, x.solid))
+    made
+}
+/// Whether form `b` is form `a` with fewer triangles: every surface of it is one of those of `a`, of the same material. Says for each surface of `a` which mesh it goes on as, and none where `b` has left it out (the bark of a bush
+/// far away). Then both are one thing on the chip. Not where one is turned in its form, or larger one way than another.
+fn Stage.goes_on_as(mut s: Stage, r: Room, a: u64, b: u64, mut known: Vec<(u32, gfx.Place, u32)>) -> Option<Vec<Option<gfx.SolidId>>> {
+    let (fine, less) = (s.surfaces(r, a), s.surfaces(r, b))
+    let which: Vec<Option<u64>> = [.None for _ in fine]
+    if less.is_empty() { return .None }
+    for x in fine { if !unturned(x.at) { return .None } }
+    for k in 0..less.len() {
+        let (x, found) = (less[k], false)
+        if !unturned(x.at) { return .None }
+        for i in 0..fine.len() {
+            let y = fine[i]
+            if found || which[i] is .Some(_) || y.coarse != x.coarse || s.materials[y.material.to_u64()] != s.materials[x.material.to_u64()] || s.sways_at(y.material) != s.sways_at(x.material) { continue }
+            which[i] = .Some(k)
+            found = true
+        }
+        if !found { return .None }
+    }
+    let out: Vec<Option<gfx.SolidId>> = []
+    for w in which { out.push(match w { .Some(k) => .Some(gfx.SolidId { index: s.rooted(less[k], mut known) }), .None => .None }) }
+    .Some(move out)
+}
+fn unturned(p: gfx.Place) -> bool { p.rotation == gfx.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } && p.scale.x == p.scale.y && p.scale.x == p.scale.z && p.scale.x > 0.0 }
+
+/// All tiles of one piece are drawn together, in the order of the file: those that lie near each other mostly come one after another there.
+fn Stage.tiles_of(mut s: Stage, all: Vec<gfx.SolidId>, material: u32) {
+    let at: u64 = 0
+    while all.len() - at >= BUNCH_FROM {
+        let many = std.num.min(all.len() - at, gfx.BUNCH_MOST)
+        s.tiles.push(all[at..at + many].to_vec())
+        if !s.tiled.contains(material) { s.tiled.push(material) }
+        at += many
+    }
+}

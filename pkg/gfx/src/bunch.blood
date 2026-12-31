@@ -1,0 +1,274 @@
+/// A BUNCH: meshes that belong together, of a machine with a hundred parts that each go their own way, drawn in one call. Every part is a `Thing` as before, with its own place now and before, its own
+/// material, tint and number, and what asks for a thing asks for the part. What is shared is the call: all corners of the bunch lie in one list, and each says of which part it is, by the part's SEAT.
+///
+/// For each view a table says who sits in each seat: which thing, and where the points begin of the mesh that is fine enough for it there; or nobody, where the part is outside the view, hidden in it, or
+/// drawn by a coarser list. So parts are left out, hidden, made coarser and thrown as shadows one by one, as things alone are. From the table on the vertex stage does what it does for every thing, by the
+/// same text (`together_of`), so a dot is what it was.
+///
+/// MESHES THAT STAND, each in one place only, as the tiles that a land is cut into, can be a bunch as well (`add_bunch` with `alone`). A frame does not name it, it says of which
+/// materials such tiles are (`Frame.tiled`): whatever stands, is of one of those meshes and of one of those materials has its seat, and all that a view sees of a land is a few calls and not one for each tile.
+///
+/// Glass is not in it: it is drawn one after another, over what is behind. Nor is what hangs on joints. A frame that names no bunch has none of this: no table, and no second form of a shader is made.
+namespace gfx
+
+/// Meshes that are drawn together, given back by `Frames.add_bunch`.
+@derive(Copy, Eq, Show)
+pub struct BunchId { pub index: u32 }
+
+/// One bunch in a frame: its parts are `Frame.things` from `first` on, one for each of its meshes and in their order.
+@derive(Copy, Eq, Show)
+pub struct Bunched { pub bunch: BunchId, pub first: u32 }
+
+/// What the processor knows of one: its meshes, and for each fineness and each seat where the corners lie in the list of the bunch, and how many.
+struct Bunch { solids: Vec<u32>, levels: u64, stretches: Vec<(u32, u32)> }
+
+/// A corner of a bunch is a point's number within its own mesh, and above these bits its seat.
+const SEAT_SHIFT: u32 = 22
+/// The most meshes in a bunch and the most points in one of them.
+pub const BUNCH_MOST: u64 = 1024
+pub const BUNCH_POINTS: u64 = 4194304
+/// In a table: nobody sits here.
+const NOBODY_SITS: u32 = 0xFFFF_FFFF
+/// So many corners of parts that nobody sees are gone through rather than begin another call: 1,000 triangles that end in one place. A guess, not measured.
+const BUNCH_GAP: u32 = 3000
+
+fn Bunch.seats(b: Bunch) -> u64 { b.solids.len() }
+fn Bunch.stretch(b: Bunch, level: u64, seat: u64) -> (u32, u32) { b.stretches[level * b.seats() + seat] }
+
+/// Why these cannot be a bunch.
+fn bunch_fault(of: Vec<SolidId>, all: Vec<Solid>) -> Option<str> {
+    if of.is_empty() { return .Some("a bunch of no meshes") }
+    if of.len() > BUNCH_MOST { return .Some("a bunch of ${of.len()} meshes, and there is room for $BUNCH_MOST in one") }
+    for o in of {
+        if o.index.to_u64() >= all.len() { return .Some("a bunch names mesh ${o.index} and ${all.len()} were given") }
+        let s: view Solid = all[o.index.to_u64()]
+        if !s.joints.is_empty() { return .Some("mesh ${o.index} of a bunch has bones: what hangs on joints is drawn by itself") }
+        if s.points.len() > BUNCH_POINTS { return .Some("mesh ${o.index} of a bunch has ${s.points.len()} points, and there is room for $BUNCH_POINTS in one") }
+    }
+    .None
+}
+
+/// The list of corners of a bunch, and where in it each mesh lies: first all as they are, then all by their first coarser mesh, and so on. `all` are the meshes in the order in which they went to the chip,
+/// and `from` is how many corners the bunches before it have.
+fn bunch_of(of: Vec<SolidId>, all: Vec<Solid>, from: u32) -> (Bunch, Vec<u8>) {
+    let (b, out, at): (Bunch, Vec<u8>, u32) = (Bunch { solids: [o.index for o in of], levels: 1, stretches: [] }, [], from)
+    for o in of { b.levels = std.num.max(b.levels, 1 + all[o.index.to_u64()].coarser.len()) }
+    for level in 0..b.levels { for seat in 0..of.len() {
+        let s: view Solid = all[of[seat].index.to_u64()]
+        if level > s.coarser.len() { b.stretches.push((at, 0)); continue }
+        let corners: view Vec<u32> = if level == 0 { s.corners } else { s.coarser[level - 1].solid.corners }
+        b.stretches.push((at, corners.len().to_u32()))
+        for c in corners { out.push_u32_le(seat.to_u32() << SEAT_SHIFT | c) }
+        at += corners.len().to_u32()
+    } }
+    (move b, move out)
+}
+
+/// Of each mesh that is alone in its bunch: which bunch plus one, and its seat; 0 for every other mesh.
+fn FramePack.seat_alone(mut k: FramePack, of: Vec<SolidId>) {
+    let bunch = k.bunches.len().to_u32()
+    for seat in 0..of.len() {
+        while k.alone.len() <= of[seat].index.to_u64() { k.alone.push((0, 0)) }
+        k.alone[of[seat].index.to_u64()] = (bunch, seat.to_u32())
+    }
+}
+/// In a table those that stand have this in the place of which of the frame's bunches they are in: all of one bunch are one.
+const STANDS_ALONE: u32 = 1 << 31
+
+/// How many numbers more than its things the tables of a frame may take in the list of one view: for each bunch and each fineness a head, and two numbers a seat.
+fn Frame.sits(f: Frame, bunches: Vec<Bunch>) -> u64 {
+    let n: u64 = 0
+    // One that stands alone is in no frame's list and in every frame; those that a frame names are reckoned twice for it, which is room and no more.
+    for its in bunches { n += its.levels * (1 + 2 * its.seats()) }
+    for b in f.bunches { if b.bunch.index.to_u64() < bunches.len() { let its: view Bunch = bunches[b.bunch.index.to_u64()]; n += its.levels * (1 + 2 * its.seats()) } }
+    n
+}
+
+/// Refuses a bunch that is not there, and things that are not its parts.
+fn FramePack.refuse_bunches(k: FramePack, f: Frame) fails { GpuError } {
+    for m in f.tiled { if m.to_u64() >= f.materials.len() { fail GpuError { why: "the frame's tiles are of material $m and there are ${f.materials.len()}" } } }
+    for i in 0..f.bunches.len() {
+        let b = f.bunches[i]
+        if b.bunch.index.to_u64() >= k.bunches.len() { fail GpuError { why: "bunch $i of the frame is ${b.bunch.index} and there are ${k.bunches.len()}" } }
+        let its: view Bunch = k.bunches[b.bunch.index.to_u64()]
+        let first = b.first.to_u64()
+        if first + its.seats() > f.things.len() { fail GpuError { why: "bunch $i of the frame begins at thing $first and has ${its.seats()} parts, and there are ${f.things.len()} things" } }
+        if i > 0 && first < f.bunches[i - 1].first.to_u64() + k.bunches[f.bunches[i - 1].bunch.index.to_u64()].seats() { fail GpuError { why: "bunch $i of the frame begins at thing $first, which is a part of the one before it: they come in the order of their things" } }
+        for seat in 0..its.seats() { if f.things[first + seat].solid.index != its.solids[seat] { fail GpuError { why: "thing ${first + seat} is of mesh ${f.things[first + seat].solid.index}, and part $seat of bunch $i is mesh ${its.solids[seat]}" } } }
+    }
+}
+
+/// Whether a frame's bunches are drawn as such. One whose dots are looked into (xray.blood) is drawn thing by thing, for that tells of each run what it is.
+fn Frame.bunches_up(f: Frame) -> bool { !f.bunches.is_empty() && !f.xrayed() }
+fn Frame.tiles_up(f: Frame) -> bool { !f.tiled.is_empty() && !f.xrayed() }
+
+/// By which of the game's own surfaces parts of a bunch may be drawn: a bit for each.
+fn Frame.own_in_bunches(f: Frame) -> u32 {
+    let own: u32 = 0
+    if !f.tiled.is_empty() { for m in f.tiled { if f.materials[m.to_u64()].shader is .Some(s) && s.index < 8 { own |= 1 << s.index } } }
+    if f.bunches.is_empty() { return own }
+    for i in f.bunches[0].first.to_u64()..f.things.len() { if f.materials[f.things[i].material.to_u64()].shader is .Some(s) && s.index < 8 { own |= 1 << s.index } }
+    own
+}
+
+/// One part that a view sees: in which list and of which bunch of the frame, how fine, in which seat, which place in `things`, and which mesh.
+@derive(Copy) struct Sits { list: u32, bunch: u32, level: u32, which: u32, seat: u32, slot: u32, solid: u32 }
+fn Sits.before(a: Sits, b: Sits) -> Ordering {
+    for (x, y) in [(a.list, b.list), (a.bunch, b.bunch), (a.level, b.level), (a.which, b.which)] { if x != y { return x.cmp(y) } }
+    a.seat.cmp(b.seat)
+}
+fn Sits.together(a: Sits, b: Sits) -> bool { a.list == b.list && a.bunch == b.bunch && a.level == b.level }
+/// Those of one list, one bunch and one fineness, from one place in `Sorting.sits` to another; and where among the runs of meshes they come: at the first mesh that is in them, so that of two things equally
+/// near a dot the one is seen that was seen before.
+@derive(Copy) struct Table { key: u32, from: u64, to: u64, many: u32, at: u32 = 0 }
+
+/// Who sits where, before anything is drawn of it: which bunch each thing is in, and in which seat; 0 for one that is in none.
+fn Sorting.seats(mut s: Sorting, f: Frame, bunches: Vec<Bunch>) {
+    s.seated.clear()
+    s.tiled.clear()
+    if f.tiles_up() { for i in 0..f.materials.len() { s.tiled.push(f.tiled.contains(i.to_u32())) } }
+    if !f.bunches_up() { return }
+    while s.seated.len() < f.things.len() { s.seated.push((0, 0)) }
+    for i in 0..f.bunches.len() {
+        let b = f.bunches[i]
+        for seat in 0..bunches[b.bunch.index.to_u64()].seats() { if f.things[b.first.to_u64() + seat].pose == 0 { s.seated[b.first.to_u64() + seat] = (i.to_u32() + 1, seat.to_u32()) } }
+    }
+}
+/// How many steps coarser than `solid` the mesh `its` is.
+fn steps_to(spans: [SolidSpan], solid: u32, its: u32) -> u32 {
+    let (at, n): (u32, u32) = (solid, 0)
+    while at != its && spans[at.to_u64()].coarser > 0 { at = spans[at.to_u64()].coarser - 1; n += 1 }
+    n
+}
+
+/// Puts those of one table together, and says how many bunches of the frame are in each.
+fn Sorting.lays_tables(mut s: Sorting, many: u32) {
+    s.tables.clear()
+    if s.sits.is_empty() { return }
+    s.sits.sort_unstable_by { a, b => a.before(b) }
+    // A mesh that was said to stand alone and stands twice: the second has a table of its own.
+    let twice = false
+    for i in 1..s.sits.len() { let (a, b) = (s.sits[i - 1], s.sits[i]); if b.which >= STANDS_ALONE && a.together(b) && a.seat == b.seat && a.which <= b.which { s.sits[i].which = a.which + 1; twice = true } }
+    if twice { s.sits.sort_unstable_by { a, b => a.before(b) } }
+    let from: u64 = 0
+    while from < s.sits.len() {
+        let first = s.sits[from]
+        let (to, least, n, last) = (from, first.solid, 0u32, NOBODY_SITS)
+        while to < s.sits.len() && s.sits[to].together(first) {
+            least = std.num.min(least, s.sits[to].solid)
+            if s.sits[to].which != last { n += 1; last = s.sits[to].which }
+            to += 1
+        }
+        s.tables.push(Table { key: first.list * many + least, from, to, many: n })
+        from = to
+    }
+    s.tables.sort_unstable_by { a, b => a.key.cmp(b.key) }
+}
+/// How many numbers a table is in the lists: a head for each bunch of the frame that is in it, and then two for each seat of each.
+fn Table.words(t: Table, seats: u64) -> u32 { t.many * (1 + 2 * seats.to_u32()) }
+
+/// The runs of one table: as few as leave no more than `BUNCH_GAP` corners of nobody between two parts.
+fn FramePack.runs_of(mut k: FramePack, s: Sorting, t: Table) {
+    let first = s.sits[t.from]
+    let id = first.bunch
+    let seats = k.bunches[id.to_u64()].seats()
+    k.sat.clear()
+    while k.sat.len() < seats { k.sat.push(false) }
+    for i in t.from..t.to { k.sat[s.sits[i].seat.to_u64()] = true }
+    let (open, begin, end, skipped): (bool, u32, u32, u32) = (false, 0, 0, 0)
+    for seat in 0..seats {
+        let corners = k.bunches[id.to_u64()].stretch(first.level.to_u64(), seat).1
+        if !k.sat[seat] { skipped += corners; continue }
+        if open && skipped > BUNCH_GAP { k.runs_from(s, t, begin, end); open = false }
+        if !open { open = true; begin = seat.to_u32() }
+        end = seat.to_u32() + 1
+        skipped = 0
+    }
+    if open { k.runs_from(s, t, begin, end) }
+}
+/// One run of a table, from one seat to another.
+fn FramePack.runs_from(mut k: FramePack, s: Sorting, t: Table, seat: u32, seat_end: u32) {
+    let (id, level) = (s.sits[t.from].bunch, s.sits[t.from].level)
+    let b: view Bunch = k.bunches[id.to_u64()]
+    let (corner, (last, many)) = (b.stretch(level.to_u64(), seat.to_u64()).0, b.stretch(level.to_u64(), seat_end.to_u64() - 1))
+    k.runs.push(DrawRun { solid: t.key % s.many, first: t.at, count: t.many, bunch: id + 1, level, seat, seat_end, corner, corners: last + many - corner })
+}
+/// Writes a table where its runs look for it.
+fn write_table(mut lists: Vec<u8>, s: Sorting, t: Table, seats: u64, spans: [SolidSpan]) {
+    let heads = t.at.to_u64()
+    let (n, last, row): (u64, u32, u64) = (0, NOBODY_SITS, 0)
+    for i in 0..t.many.to_u64() * seats * 2 { std.bytes.store_u32_le_slice(mut lists[..], (heads + t.many.to_u64() + i) * 4, NOBODY_SITS) }
+    for i in t.from..t.to {
+        let x = s.sits[i]
+        if x.which != last {
+            row = heads + t.many.to_u64() + n * seats * 2
+            std.bytes.store_u32_le_slice(mut lists[..], (heads + n) * 4, row.to_u32())
+            n += 1
+            last = x.which
+        }
+        std.bytes.store_u32_le_slice(mut lists[..], (row + 2 * x.seat.to_u64()) * 4, x.slot)
+        std.bytes.store_u32_le_slice(mut lists[..], (row + 2 * x.seat.to_u64() + 1) * 4, spans[x.solid.to_u64()].first_point)
+    }
+}
+
+/// How many things a run draws, and how many triangles they have: of a bunch only the parts that somebody sits in.
+fn FramePack.drawn_by(k: FramePack, spans: [SolidSpan], run: DrawRun) -> (u32, u64) {
+    if run.bunch == 0 { return (run.count, run.count.to_u64() * (spans[run.solid.to_u64()].corners / 3).to_u64()) }
+    let b: view Bunch = k.bunches[run.bunch.to_u64() - 1]
+    let (things, corners): (u32, u64) = (0, 0)
+    for i in 0..run.count.to_u64() {
+        let row = word(k.lists, (run.first.to_u64() + i) * 4).to_u64()
+        for seat in run.seat.to_u64()..run.seat_end.to_u64() { if word(k.lists, (row + 2 * seat) * 4) != NOBODY_SITS { things += 1; corners += b.stretch(run.level.to_u64(), seat).1.to_u64() } }
+    }
+    (things, corners / 3)
+}
+
+// ---- on the chip ------------------------------------------------------------------------------
+
+/// What the vertex stages of a bunch begin with. `point` and `slot` then say what they say for a thing alone, and the rest of the text is the same.
+const SEATED_WGSL: str = "    let slot = lists[head] + 2u * (corner >> 22u);
+    if (lists[slot] == 0xffffffffu) { NOBODY }
+    let point = lists[slot + 1u] + (corner & 0x3fffffu);
+"
+/// A text whose vertex stages draw a bunch. Nobody's corners all end in one place, outside of the picture.
+fn together_of(text: str) -> str {
+    let out = text.clone()
+    for (named, answer, none) in [("vs_mesh", "Seen", "var none: Seen; none.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); return none;"), ("vs_cast", "@builtin(position) vec4<f32>", "return vec4<f32>(2.0, 2.0, 2.0, 1.0);"), ("vs_cast_cut", "Falls", "var none: Falls; none.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); return none;")] {
+        out = out.replace("fn $named(@builtin(vertex_index) point: u32, @builtin(instance_index) slot: u32) -> $answer {\n", "fn $named(@builtin(vertex_index) corner: u32, @builtin(instance_index) head: u32) -> $answer {\n${SEATED_WGSL.replace("NOBODY", none)}")
+    }
+    out
+}
+fn all_together(parts: Vec<str>) -> Vec<str> { [together_of(p) for p in parts] }
+
+/// Puts a bunch on the chip.
+fn Studio.add_bunch(s: Studio, mut g: Going, of: Vec<SolidId>, all: Vec<Solid>, alone: bool) -> BunchId needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if bunch_fault(of, all) is .Some(why) { fail GpuError { why } }
+    for o in of { if o.index.to_u64() >= g.spans.len() { fail GpuError { why: "a bunch names mesh ${o.index} and there are ${g.spans.len()} on the chip" } } }
+    let (o, had) = (g.stock()?, corners_in(g.pack.bunches))
+    let (b, corners) = bunch_of(of, all, had)
+    // One list for all of them: a longer one takes the place of the one there was.
+    let its = s.device.create_buffer(label: "corners of bunches", size: had.to_u64() * 4 + corners.len(), usage: bgpu_types.BufferUsages.INDEX | bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.COPY_SRC)
+    if o.bunched is .Some(old) {
+        let e = s.device.create_command_encoder()
+        e.copy_buffer_to_buffer(old, 0, its, 0, .Some(had.to_u64() * 4))
+        let _ = s.device.submit([e.finish()])
+        s.device.drop(bgpu.AnyResource.Buffer(old))
+    }
+    s.device.write_buffer(its, had.to_u64() * 4, corners)
+    wrong(s.device, "putting a bunch on the chip")?
+    g.goods = .Some(Goods { bunched: .Some(its), ..o })
+    g.pack.bunches.push(move b)
+    if alone { g.pack.seat_alone(of) }
+    // The views beside the first name the list there was.
+    g.lists_anew = true
+    BunchId { index: (g.pack.bunches.len() - 1).to_u32() }
+}
+/// How many corners the lists of these have together.
+fn corners_in(all: Vec<Bunch>) -> u32 { if all.is_empty() { 0 } else { let l: view Bunch = all[all.len() - 1]; let (first, many) = l.stretches[l.stretches.len() - 1]; first + many } }
+/// Nothing of any bunch is there any more: the meshes it was made of go.
+fn Studio.drop_bunches(s: Studio, mut g: Going) needs { bgpu.Gpu, std.Log } {
+    let .Some(o) = g.goods else { return }
+    if o.bunched is .Some(b) { s.device.drop(bgpu.AnyResource.Buffer(b)) }
+    g.goods = .Some(Goods { bunched: .None, ..o })
+    g.lists_anew = true
+}

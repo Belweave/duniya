@@ -404,6 +404,11 @@ The simulation holds the water; presentation draws it. The part is in chapter 12
   picture at 256 samples. What is behind glass is not in its id and depth pictures, so `judge`
   cannot compare geometry under water. Absorption was not tried.
 
+**Open water is another thing** (built; `kit.Water`, `pkg/kit/src/water.blood`): no box and no pane of glass, but a mesh of the game's that its own surface function lifts (`moved_of`) and paints. How it moves is data and one rule,
+written for the world in Blood and for the chip by `Water.code()`, with a test that lays the two side by side dot by dot. The swell is not a train that goes straight on: a tool works out how many seconds a front needs to every place
+(`land.water_field`, the first to arrive over a cost of one over the pace that the depth allows), and the wave at a place is the one that set out so long ago. So it bends, crowds and turns to a beach with no case of its own for any of it.
+Each train goes a whole number of times into ten minutes, for a picture's seconds begin anew then. It is opaque: what lies under it is said by its colour. Bent light under water, and a camera below the surface, are not there.
+
 Leans on reading the opaque depth while drawing against it (a read-only depth attachment, or a copy
 of depth). The alley did it through bgpu v0.1.3 with a copy. Left open: a camera under the surface, caustics, shore foam.
 
@@ -541,7 +546,7 @@ pictures of the lens, the mirrors and the far light's maps are made on the chip 
 | Part | How | What it does not do |
 |---|---|---|
 | **Lens** (`optics.blood`) | After the upscale, before the glare. A circle by the opening in metres and the distance it is set to; 30 looks at half the size, nine dots sharing nine sets; what is sharp throws nothing about. Streaks along the longest movement of a tile of 32 dots, the camera's part and the things' each by its own time | One gather for before and behind: at the rim of something soft that is near, what lies behind it is guessed. What is seen in a mirror or through glass is as sharp as the mirror and the glass |
-| **Sky** (`dome.blood`, `sky.blood`) | Twice as wide as high, from an `.hdr` file or a function. Worked out on the processor when the place is made: six copies of growing roughness for what mirrors, nine numbers for what is dull. Two at a time, one turning into the other | It is infinitely far off and goes through walls: boxes shut it out (`Shut`), softly from their sides inward. **What leaks:** a room with no box has the whole sky in it; near a doorway the box's edge does not know where the door is, so the wall beside it is as light as the opening; what is under a table has only `hidden_within`. A sun in the picture gives no shadow |
+| **Sky** (`dome.blood`, `sky.blood`) | Twice as wide as high, from an `.hdr` file or a function. Worked out on the processor when the place is made: six copies of growing roughness for what mirrors, nine numbers for what is dull. Two at a time, one turning into the other | It is infinitely far off and goes through walls: boxes shut it out (`Shut`), softly from their sides inward. **What leaks:** a room with no box has the whole sky in it; near a doorway the box's edge does not know where the door is, so the wall beside it is as light as the opening; what goes about, a car, a boat, a market stall, takes the light from around off the ground under it (`Shut.under`, `kit.Shown.shades`), and without that floats on a grey day. A sky may light by another picture than it is seen and mirrored as (`Dome.lit_by`, `kit.OwnSky.lights`): chrome wants a dark ground with an edge, a face in the shade a warm one. A sun in the picture gives no shadow |
 | **Far light** (`star.blood`) | One to three boxes of shadow, set by whole dots, drawn again only when something in one moved. Its edge gets soft by how far off what throws it stands | Light on what is inside a wall thinner than two dots of its map. One such light |
 | **Planar mirror** (`planar.blood`) | The scene once more from behind the mirror, forward, with clusters of its own and depth reckoned from the mirror on. The surface's own ripples lean it, its roughness blurs it over five copies | Clear things, particles and other mirrors are not in it. At the flattest angle a line one dot high shows at the foot of a wall |
 | **Skin** (`flesh.blood`) | No pass of its own: light goes round the edge by a width for each colour, and through what is thin by the lamp's own map | The light of one wrinkle does not run into the next. A lamp without a map shines through nothing |
@@ -656,6 +661,11 @@ for the new size. What is not drawn for 120 frames is given back.
 **A screen in the world** is drawn before what looks at it, and only when some view sees something that wears it. A screen that is seen in itself is drawn again for each depth, up to the number that is said (four at most), and
 beyond it is dark. Each is laid into the place's own album with its smaller copies, so it is looked at as every other picture is: a mirror, and later the far side of a door, take the light itself and are not bent twice.
 
+**A budget for them.** A picture in the world is drawn for all the dots of its own picture (512 or 1024 each way) and seen on far fewer, so fewer dots alone save next to nothing: what it costs is what stands in
+it. A view may be so many times coarser than the frame (`View.coarse`, `kit.Pane.coarse`), and leave out what is less wide than so many of its dots (`View.least`, `.least`); a frame may draw at most so many of them
+(`Frame.screens`, `kit.Fine.screens`), those first that have waited longest, while the others keep the picture they have. After a cut, and where one comes into sight, nobody waits. What a resting one is
+enlarged by later is the camera it was last drawn with. A driving game's three mirrors then cost what one does; so do a guard's six monitors.
+
 **A drawing.** A view with no light, nothing kept over time and none of the extras is one pass over the things, each dot from four: a map in a corner costs next to nothing.
 
 **What it cannot do yet.** Things are sorted out for each view by its own camera, so four views of a place with very many things draw each up to four times, each with the mesh that is fine enough for its own dots; what stands lies on the chip once for all of them (section 21). Smoke and rain are as many in each view as in one picture. A view in the
@@ -693,7 +703,7 @@ lacks. Drawing the near ones first was tried and gained nothing on an M4, for co
 **Coarser meshes** come by themselves when a place is made: a mesh of 128 triangles or more has a few behind it, each with about two fifths of the triangles of the one before (`fewer.blood`, from Bones). The edge whose loss moves the
 surface least goes first; borders and the seams of pictures stay; the same mesh gives the same bytes on every machine. With each goes how far it is off: its surface, and what looks different on it, on a dull thing, on one that
 shines and on polished metal. It is drawn where that is less than one dot of what is shown, an outline half a dot. A shadow map goes by its own dots, a quarter of one: with a whole one a pin near the eye had too thin a shadow. What is clear,
-has holes, or shines like a mirror stays as it is, and so do figures. A game says of a piece `.coarse(3.0)`, `.coarse(0.0)` for never, and `coarse` in `kit.Fine` for everything; at 0 a picture is to the bit what it is with none made.
+has holes, or shines like a mirror stays as it is. A game says of a piece `.coarse(3.0)`, `.coarse(0.0)` for never, and `coarse` in `kit.Fine` for everything; at 0 a picture is to the bit what it is with none made.
 
 **A level's stage** looks at a picture's time only at what stirred in the last tick, what does not rest yet and what hangs on a lamp. A level holds 5,000 pieces.
 
@@ -713,12 +723,51 @@ The same 100,000 seen from one, two and four places at once, each a part of the 
 Marble, the Pump House and a new game's yard take what they took: 5.9, 7.0 and 6.3 ms of chip at 2556x1179 with our own upscale, before and after, the middle one of seven moments of a tape. Making their coarser meshes takes 20 ms at the start of
 Marble and 70 at that of the Pump House.
 
-A town of 5,000 pieces, 1,129 of them in the picture, at 1920x1248: a tick takes 0.84 ms, most of it the snapshot that its hash is made of; telling the picture 0.005, packing and sending it 1.3, the chip 4.4.
+A town of 5,000 pieces, 1,129 of them in the picture, at 1920x1248: a tick takes 0.84 ms, most of it the snapshot that its hash is made of and that a finished game does not take (D-194: 0.27 ms for 1.08 on an M3); telling the picture 0.005, packing and sending it 1.3, the chip 4.4.
 
 `look frame many --still 100000 --bare` prints a row. The finished games are other by no more than an rms of 0.5 of 255 (22 pictures); on a walk past 60 balls, through every place where one mesh gives way to the next, 83 of 100,000 dots
 are off by more than 24 of 255.
 
-## 22. Sources
+## 22. People, and whatever else has joints, hang on them (D-197)
+
+**One mesh for all who wear the same.** A thing may name a pose of its frame (`Thing.pose`, `pkg/gfx/src/hung.blood`): the vertex stage then takes each point of the mesh to where the joints have it, in the picture and in every
+map, and to where they had it in the frame before. Nobody is bent into points of their own first. That way had a wall: each figure had two more sets of its points, all in one list, and a list on the chip ends at 134 MB, which
+was about 150 people. The list of joints grows with the frame, as that of things does. A mesh names its parts and a pose says their colours, so those who are dressed alike but for the colours share it. The engine finds that out from
+the clothes; no game says it.
+
+**How somebody is built** (`kit.Build`) is carried by the bones, so it breaks no sharing. The figure is ticked where everything is as much smaller as its legs are longer: its place, its speed and the ground it asks for are
+divided by them, and what it does is as much larger again. So the stride goes with the leg (for legs of 1.207 and 0.775 the steps are 1.207 and 0.775 times as long), and the soles are where the ground is. The trunk has what legs and head leave of the
+height. The world knows nothing of it: whoever walks is met as before, and one of whom nothing is said has the very bones there were.
+
+**What has joints has coarser meshes too.** A point that follows the wrong joint goes astray when that turns, so each joint counts, or a knee would be cut short. The threads that a coat hangs by count a quarter: each goes almost as its
+neighbours do. Counted whole, a coat of 3,312 triangles was said to be 51 mm off; in a walk, a run and a crouch it is 9 to 20, and now it says 25.
+
+**In a map** who hangs on joints is as fine as one sees it: the shadow may be two dots of the picture off, seen from as near as it may fall, a height and a half before them. A shadow's edge is softened over more than that. Who
+is nearer than some four metres throws the shadow of the finest mesh. All else goes by the map's own dots, as in section 21.
+
+**Models from files** hang in the same way. Each that a game shows plays its clip at a moment the game gives (`kit.shown(..).plays("wave", seconds)`), and those of one file who stand alike are reckoned once, so a wave through a stand of
+thousands is as many poses as the clip has sixtieths.
+
+**What it costs.** People in rows from four metres on, a sun and two round lanterns with shadows, 1920x1080, on an Apple M4 on a quiet machine (29 December 2026): the median of 40 frames, the span of three to six rounds.
+
+| People | one view, chip ms | of it maps | four views, chip ms | telling, processor ms | packing and sending |
+|---|---|---|---|---|---|
+| 24 | 7.9 to 8.0 | 0.7 | 11.4 | 0.35 | 1.4 to 1.5 |
+| 100 | 10.3 to 10.4 | 1.9 | 15.2 to 15.4 | 1.4 | 2.2 |
+| 300 | 13.1 to 13.2 | 2.6 to 2.7 | 20.7 to 20.9 | 3.8 to 4.1 | 3.3 to 3.5 |
+| 300 with `.coarse(4.0)` | 9.7 | 0.9 | 13.7 to 14.1 | 4.0 to 4.1 | 3.3 to 3.4 |
+| 300, hung, each with meshes of their own and none coarser | 22.6 to 24.4 | 16 to 17 | 50 to 55 | 6.4 to 7.7 | not taken |
+
+One dot stands for whoever says nothing: in a crowd the last bit of quality is a third of the chip's time, and `.coarse(4.0)` is there for the maker who has one. Enlarged three times it can hardly be told from 1 on people who
+walk.
+
+A tick with 300 who walk takes 3.5 to 3.9 ms. By a profile (its shares, not its times: the machine was not quiet) 26 of 100 are finding the way, 25 choosing the next step from the clips, 13 what goes between the game and the
+engine for each of them, 9 standing the figures on the ground, 7 moving the bodies, 4 looking people up by name.
+
+**Open: the processor.** Tick and telling are 7.3 to 8 ms for 300 together, and 4 is what a game should pay. Three things are known and not built: poses kept over several pictures for whoever is small in them, as a coarser mesh is;
+the choosing of steps spread over ticks; and names looked up once.
+
+## 23. Sources
 
 - Iwanicki, "Lighting Technology of The Last of Us", SIGGRAPH 2013.
 - Doghramachi, "Lighting Technology of The Last of Us Part II"; Saraswat, "Low-Level Optimizations"; Kovalovs, "Volumetric Effects"; Brinck and Tang, "The Technical Art", all of The Last of Us Part II, SIGGRAPH 2020.

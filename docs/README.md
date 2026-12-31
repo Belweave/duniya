@@ -4,6 +4,11 @@
 |---|---|
 | [status.md](status.md) | What works today and what does not, each with the command that shows it |
 | [drive.md](drive.md) | Five minutes with the engine, from a terminal and from an agent |
+| [things.md](things.md) | Make a model from the shelf and change the numbers that give it shape |
+| [making.md](making.md) | Making things in Blood: a wheel, a chair, a stair, and whatever you want next |
+| [how/](how/README.md) | How do I ..: a page for each thing a game wants in its first weeks, with code that is checked |
+| [choose.md](choose.md) | Whether this is the right engine for you, and when it is not |
+| [from/](from/README.md) | What is what, if you come from Unity, Godot, Unreal, three.js or the web |
 | [decisions.md](decisions.md) | What was decided, and why. Code and pages point to it by number, as in D-126 |
 | [lessons.md](lessons.md) | What cost time once, about Blood, the libraries and the machines |
 

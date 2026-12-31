@@ -182,7 +182,7 @@ commands address moments by name, never by seconds, because the scene will grow.
 | `look` | A picture. Colour, depth, normals, ids, overdraw, lightmap density, motion vectors. `--sheet` puts several moments on one sheet so motion is judged in motion. `--around THING` is a turntable: front, side, behind. Built: a game's own place as the player sees it, lit, small, with full-size cuts (`--cut`) and what was counted of its light; a plain picture, a marked one with a numbered box round each thing, and a report that needs no eyes (below). Not built: normals, overdraw, lightmap density, motion vectors, `--sheet`, `--around`. |
 | `pick X,Y` | The entity, mesh, material, triangle and texel under a pixel. Not built as a command. In `pkg/sense` a dot is answered with the thing's number and name, metres ahead and the colour (`seen.at(x, y)`), and no mesh, material, triangle or texel. |
 | `listen` | Loudness (LUFS), true peak, gaps, a spectrogram picture, and the list of sound events with time, place and level at the listener. |
-| `feel` | Input-to-picture latency, camera response to a stick step, foot slide, time spent in hit stop. |
+| `feel` | What the last ticks were in the player's hands: how strong at each side, each hum and knock by its name, the triggers, a picture against time. Not built, and to have another name: input-to-picture latency, camera response to a stick step, foot slide, time spent in hit stop. |
 | `trace` | One frame taken apart: time per pass, draws, memory, late frames. |
 
 Pictures come back with the file's path beside them. `listen` is to state each time that nobody has listened.
@@ -263,7 +263,8 @@ made from the program itself. A command of two parts may be typed as two words (
 | `lint` | `lint` | holds the program against its own rules: every surface made from the registry, the two lists equal. No budgets |
 | `measure` | `measure` | how fast the world steps: one round to warm, 3 to 15 measured, median and worst, one line under `metrics/`. Not the frame, a throttled machine, or old against new |
 | `listen` | `listen --ticks N` | the last ticks of a game's own place again: loudness, true peak, what is wrong, a picture, and each sound that began with its tick and its level at the ears. The grey room has the same as `pkg/walk/tools/walk.sh --listen FILE.tape` |
-| `bot`, `feel`, `trace`, `why`, `check`, `test`, `judge`, `qa`, `cook`, `bake`, `pack`, `bring`, `mocap`, `scan`, `task`, `note` | not built | the gate is the script `tools/check.sh` |
+| `feel` | `feel --ticks N` | the last ticks again, mixed as the window mixes them: mean, peak and the share over 0.2 of each side, a line for each name, what wears on a hand, a picture. No pad is asked and nobody has felt it, and it says so |
+| `bot`, `trace`, `why`, `check`, `test`, `judge`, `qa`, `cook`, `bake`, `pack`, `bring`, `mocap`, `scan`, `task`, `note` | not built | the gate is the script `tools/check.sh` |
 | sessions (section 6) | `session-new`, `session-list`, `session-drop`, `daemon-stop`, `daemon`, `mcp` | three commands, not one with sub-verbs |
 | not in the tables | `load [LEVEL]` | with no name the place of the project's own game, a plain value in its code (`pkg/kit`); `gym` is the engine's test room, a Blood function in `pkg/world`. `--without-game` leaves the project's game out of that world |
 | not in the tables | `call NAME ARGS` | any command by name, its arguments as one JSON object |

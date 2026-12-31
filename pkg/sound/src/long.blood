@@ -1,0 +1,203 @@
+/// LONG SOUNDS: music, a broadcast, a minute of sea, played out of a file in small parts and never whole in memory.
+/// The file is QOA, whose every part of 5,120 samples can be read without those before it. The mixer opens no file: it says which part it wants next, and whoever has the file brings it:
+///
+///     let s = mixer.add_long(sound.reel("song", first_bytes, size_of_file)?)
+///     while mixer.wants() is .Some(w) { mixer.brings(w, read(w.sound, w.at, w.len)) }      // once a picture, before what it plays runs out
+///
+/// All voices of all long sounds share one store of read parts, as large as what is HEARD at once wants: a game with none has no store, and one with a hundred sounds of which two are heard has the same as one with two. A voice that nobody hears wants nothing.
+/// Where a part does not come in time the voice goes down softly and comes back softly: one that began at a moment (`Play.since`) is then where it would be by now, any other goes on where it stopped.
+namespace sound
+
+/// What the first bytes of a packed file and its length say of it.
+@derive(Eq, Show) pub struct Reel { pub name: str, pub rate: u32, pub channels: u64, pub frames: u64, pub bytes: u64, pub file: str = "" }
+/// How many bytes `reel` wants to see.
+pub const REEL_HEAD: u64 = 16
+/// Reads what a long sound is; why it is none, in words. `bytes`: how long the whole file is.
+pub fn reel(name: str, head: [u8], bytes: u64) -> Result<Reel, str> {
+    if head.len() < REEL_HEAD { return .Err("$name is cut short: it has ${head.len()} bytes") }
+    if !tag(head, 0, "qoaf") { return .Err("$name is no QOA file, and only of one can a part be read alone: `pkg/host/sound_tool` packs a WAV") }
+    let (frames, channels, rate) = (be32(head, 4).to_u64(), head[8].to_u64(), be32(head, 8) & 0xffffff)
+    if frames == 0 { return .Err("$name does not say how long it is") }
+    if channels == 0 || channels > 2 { return .Err("$name has $channels channels, and one or two are read") }
+    if rate < 1000 || rate > 192000 { return .Err("$name has no usable sample rate: $rate Hz") }
+    let r = Reel { name: name.clone(), rate, channels, frames, bytes }
+    let (at, len) = r.part(r.parts() - 1)
+    if at + len > bytes { return .Err("$name is cut short: it says $frames samples, for which it needs ${at + len} bytes, and it has $bytes") }
+    .Ok(r)
+}
+pub fn Reel.parts(r: Reel) -> u64 { (r.frames + QOA_FRAME - 1) / QOA_FRAME }
+pub fn Reel.seconds(r: Reel) -> f32 { r.frames.to_f32() / r.rate.to_f32() }
+/// Where part `i` lies in the file, and how many bytes it has.
+pub fn Reel.part(r: Reel, i: u64) -> (u64, u64) {
+    let whole = 8 + r.channels * 16 + QOA_FRAME / QOA_SLICE * r.channels * 8
+    let n = std.num.min(QOA_FRAME, r.frames - std.num.min(i * QOA_FRAME, r.frames))
+    (8 + i * whole, 8 + r.channels * 16 + (n + QOA_SLICE - 1) / QOA_SLICE * r.channels * 8)
+}
+
+/// A part that is wanted: of which sound, which one, and where it lies in the file.
+@derive(Copy, Eq, Show) pub struct Want { pub sound: u32, pub part: u64, pub at: u64, pub len: u64 }
+/// A part that was read. `sound` 0: nothing is in it.
+struct Kept { sound: u32 = 0, part: u64 = 0, clip: Clip = Clip {} }
+/// How many are kept to begin with, enough for eight voices, and at most; and how many a voice wants there: the one it is in and those behind it. At 32 kHz a part is 0.16 s.
+const KEEPS: u64 = 32
+const KEEPS_MOST: u64 = 256
+const AHEAD_PARTS: u64 = 4
+/// No faster than this through a long sound, in samples of it for one that is heard.
+const LONG_RATE: f32 = 4.0
+
+/// Keeps what is known of a long sound. The store for the parts is asked for with the first.
+pub fn Mixer.add_long(mut m: Mixer, move r: Reel) -> Sound {
+    if m.kept.is_empty() {
+        for _ in 0..KEEPS { m.kept.push(Kept { clip: Clip { l: Vec.with_capacity<f32>(QOA_FRAME), r: Vec.with_capacity<f32>(QOA_FRAME) } }) }
+        let window = (BLOCK.to_f32() * LONG_RATE).to_u64() + 8
+        m.wound = Vec.filled(window, 0.0f32)
+    }
+    m.sounds.push(Stored { name: r.name.clone(), frames: r.frames, rate: r.rate, origin: Origin { kind: "file", source: if r.file.is_empty() { r.name.clone() } else { r.file.clone() } }, reel: .Some(move r) })
+    Sound { id: (m.sounds.len() - 1).to_u32() }
+}
+/// The file of a sound, as `Reel.file` said it.
+pub fn Mixer.file_of(m: Mixer, w: Want) -> str { if m.sounds[w.sound.to_u64()].reel is .Some(r) { r.file.clone() } else { "" } }
+
+/// A voice of a long sound that is heard, or is about to be.
+fn Slot.reads(s: Slot) -> bool { s.on && s.long && !s.paused && s.leased > 0.0 && (s.gain > 0.0 || s.gain_to > 0.0) && (s.chosen || s.fresh || s.gain == 0.0) }
+/// The part that is `k` further than where a voice is.
+fn Slot.part_in(s: Slot, frames: u64, k: u64) -> Option<u64> {
+    let i = s.pos >> 32
+    if i < 0 { i = 0 }
+    let at = i.to_u64() + k * QOA_FRAME
+    if s.round[1] > 0 && at >= s.round[1] { at = s.round[0] - std.num.min(s.round[0], if k == 1 { 480u64 } else { 0 }) + (at - s.round[1]) % (s.round[1] - s.round[0]) } else if s.looped { at = at % frames }
+    if at >= frames { .None } else { .Some(at / QOA_FRAME) }
+}
+fn Mixer.keeps_part(m: Mixer, sound: u64, part: u64) -> bool { for k in m.kept { if k.sound.to_u64() == sound && k.part == part { return true } }; false }
+/// The part that is needed soonest and is not there; nothing if none is.
+pub fn Mixer.wants(m: Mixer) -> Option<Want> {
+    if m.kept.is_empty() { return .None }
+    for k in 0..AHEAD_PARTS { for i in 0..m.busy {
+        let s = m.slots[i]
+        if !s.reads() || s.start > m.now + SOON { continue }
+        let c = s.index
+        if s.part_in(m.sounds[c].frames, k) is .Some(part) && !m.keeps_part(c, part) { if m.sounds[c].reel is .Some(r) { let (at, len) = r.part(part); return .Some(Want { sound: c.to_u32(), part, at, len }) } }
+    } }
+    .None
+}
+/// One that begins later than this many samples from now is not read yet.
+const SOON: u64 = 24000
+/// Takes a part. One that is damaged or did not come whole is silent, and `torn` counts it. False if so.
+pub fn Mixer.brings(mut m: Mixer, w: Want, bytes: [u8]) -> bool {
+    let c = w.sound.to_u64()
+    if c >= m.sounds.len() || m.kept.is_empty() { return false }
+    let .Some(r) = m.sounds[c].reel else { return false }
+    let (frames, ch) = (std.num.min(QOA_FRAME, r.frames - std.num.min(w.part * QOA_FRAME, r.frames)), r.channels)
+    let (i, spare) = m.least_wanted()
+    // All that is kept is needed soon: more voices are heard than there is room for, and they would read one another's parts away for ever. This is no block, and may ask for memory.
+    if !spare && m.kept.len() < KEEPS_MOST { m.kept.push(Kept { clip: Clip { l: Vec.with_capacity<f32>(QOA_FRAME), r: Vec.with_capacity<f32>(QOA_FRAME) } }); i = m.kept.len() - 1 }
+    m.kept[i].sound = w.sound
+    m.kept[i].part = w.part
+    m.kept[i].clip.l.clear()
+    m.kept[i].clip.r.clear()
+    let good = bytes.len() == w.len && qoa_frame(bytes, 0, ch, mut m.kept[i].clip) == w.len && m.kept[i].clip.l.len() == frames
+    if !good {
+        m.torn += 1
+        m.kept[i].clip.l.clear()
+        m.kept[i].clip.r.clear()
+        for _ in 0..frames { m.kept[i].clip.l.push(0.0); if ch == 2 { m.kept[i].clip.r.push(0.0) } }
+    }
+    good
+}
+/// Where the next part may go: an empty place, or one that no voice comes to soon, or the one that is needed last; and whether nobody misses what is there.
+fn Mixer.least_wanted(m: Mixer) -> (u64, bool) {
+    for i in 0..m.kept.len() { if m.kept[i].sound == 0 { return (i, true) } }
+    let (best, last) = (0u64, 0u64)
+    for i in 0..m.kept.len() {
+        let needed = AHEAD_PARTS + 1
+        for j in 0..m.busy { if m.slots[j].reads() && m.slots[j].index == m.kept[i].sound.to_u64() {
+            let frames = m.sounds[m.slots[j].index].frames
+            for k in 0..AHEAD_PARTS { if m.slots[j].part_in(frames, k) == .Some(m.kept[i].part) { needed = std.num.min(needed, k) } }
+            // The one it has just left holds the sample before the next one still.
+            if m.slots[j].just_left(m.kept[i].part) { needed = 0 }
+        } }
+        if needed > last { last = needed; best = i }
+    }
+    (best, last > AHEAD_PARTS)
+}
+fn Slot.just_left(s: Slot, part: u64) -> bool { let i = (s.pos >> 32) - 2; i >= 0 && i.to_u64() / QOA_FRAME == part }
+
+/// Puts the samples from number `from` on into `x`, across parts, over the end of a loop or of a round. False if one of them is not there; before the beginning and behind the end is silence.
+fn unwound(kept: Vec<Kept>, sound: u64, frames: u64, looped: bool, round: [u64; 2], right: bool, from: i64, mut x: [f32]) -> bool {
+    let (n, j) = (x.len(), 0u64)
+    while j < n {
+        let i = from + j.to_i64()
+        if round[1] > 0 { while i >= round[1].to_i64() { i -= (round[1] - round[0]).to_i64() } } else if looped { while i >= frames.to_i64() { i -= frames.to_i64() } }
+        if i < 0 || i >= frames.to_i64() { x[j] = 0.0; j += 1; continue }
+        let at = i.to_u64()
+        let (part, off) = (at / QOA_FRAME, at % QOA_FRAME)
+        let stop = if round[1] > 0 { round[1] } else { frames }
+        let run = std.num.min(std.num.min(n - j, QOA_FRAME - off), stop - at)
+        let there = false
+        for k in kept { if k.sound.to_u64() == sound && k.part == part {
+            if right { copy(mut x[j..j + run], k.clip.r[off..off + run]) } else { copy(mut x[j..j + run], k.clip.l[off..off + run]) }
+            there = true
+            break
+        } }
+        if !there { return false }
+        j += run
+    }
+    true
+}
+/// The next block of a long sound into `xl` and `xr`. False when it has ended within it.
+fn Mixer.long_block(mut m: Mixer, mut s: Slot, rate0: f32, rate1: f32, lead: u64) -> bool {
+    let c = s.index
+    let (frames, wide) = (m.sounds[c].frames, m.sounds[c].is_wide())
+    let (step0, step1) = (fixed_step(std.f32.min(rate0, LONG_RATE)), fixed_step(std.f32.min(rate1, LONG_RATE)))
+    let (base, begins) = (s.pos >> 32, s.pos & 0xffffffff)
+    // As far as this block reads, and one like it behind: is that there as well, or does it go down now?
+    let reach = std.num.min(((std.num.max(step0, step1) * (BLOCK - lead).to_i64() + begins) >> 32).to_u64() + 5, m.wound.len())
+    // Where it is over, counted from here: behind that nothing is read, or its last sample would ring on for one more.
+    let ends = if s.looped || s.round[1] > 0 { m.wound.len().to_i64() << 32 } else { (frames.to_i64() - base) << 32 }
+    let moved = begins
+    let there = unwound(m.kept, c, frames, s.looped, s.round, false, base - 1, mut m.wound[0..reach])
+    if there { let _ = read_clip(m.wound, ends, 0, mut moved, step0, step1, lead, mut m.xl[HISTORY..HISTORY + BLOCK]) }
+    if there && wide {
+        let p = begins
+        let _ = unwound(m.kept, c, frames, s.looped, s.round, true, base - 1, mut m.wound[0..reach])
+        let _ = read_clip(m.wound, ends, 0, mut p, step0, step1, lead, mut m.xr[HISTORY..HISTORY + BLOCK])
+    }
+    if !there {
+        for k in HISTORY..HISTORY + BLOCK { m.xl[k] = 0.0; m.xr[k] = 0.0 }
+        s.runs_dry = true
+        // Time passes for a broadcast and not for a record.
+        if !s.timed { return true }
+        s.pos += step1 * (BLOCK - lead).to_i64()
+        return s.comes_round(frames)
+    }
+    let next = s.pos + (moved - begins)
+    // Before it goes round, what comes before the first moment is blended in, as with a sound that is held whole.
+    let soft = if s.round[1] > 0 { seam(s.round).to_i64() << 32 } else { 0 }
+    if soft > 0 && next >= (s.round[1].to_i64() << 32) - soft {
+        let back = s.pos - ((s.round[1] - s.round[0]).to_i64() << 32)
+        for side in 0..(if wide { 2u64 } else { 1 }) {
+            let (q, other) = (begins, [0.0f32; 128])
+            if !unwound(m.kept, c, frames, false, [0; 2], side == 1, (back >> 32) - 1, mut m.wound[0..reach]) { break }
+            let _ = read_clip(m.wound, ends, 0, mut q, step0, step1, lead, mut other)
+            if side == 0 { blended(s.pos, next, s.round[1], soft, lead, other, mut m.xl[HISTORY..HISTORY + BLOCK]) } else { blended(s.pos, next, s.round[1], soft, lead, other, mut m.xr[HISTORY..HISTORY + BLOCK]) }
+        }
+    }
+    let after = unwound(m.kept, c, frames, s.looped, s.round, false, (next >> 32) - 1, mut m.wound[0..reach])
+    let rises = s.runs_dry && !s.fresh
+    let (from, to) = (if rises { 0.0f32 } else { 1.0 }, if after { 1.0f32 } else { 0.0 })
+    if from < 1.0 || to < 1.0 { for k in lead..BLOCK {
+        let g = from + (to - from) * (k + 1 - lead).to_f32() / (BLOCK - lead).to_f32()
+        m.xl[HISTORY + k] *= g
+        m.xr[HISTORY + k] *= g
+    } }
+    s.runs_dry = !after
+    s.pos = next
+    s.comes_round(frames)
+}
+/// Over the end and back to the beginning, if it goes round. False if it is over.
+fn Slot.comes_round(mut s: Slot, frames: u64) -> bool {
+    if s.round[1] > 0 { s.pos = gone_round(s.pos, s.round); return true }
+    if s.looped { while s.pos >= frames.to_i64() << 32 { s.pos -= frames.to_i64() << 32 }; return true }
+    s.pos < frames.to_i64() << 32
+}
+fn Stored.is_wide(s: Stored) -> bool { if s.reel is .Some(r) { r.channels == 2 } else { s.r.len() > 0 } }

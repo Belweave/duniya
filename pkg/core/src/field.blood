@@ -1,0 +1,80 @@
+/// A GRID OF FOUR NUMBERS OVER THE GROUND, as data: how deep the water is, how much snow lies, which way the wind goes, what smells how. A tool of a game makes one beforehand and writes it to a
+/// `.field` file; the level names it (`kit.Level.fields`), and then the game and its own shaders ask the same numbers at the same place (`kit.field_at`, and `field_at` in WGSL).
+///
+/// Between its points it is smooth, and so is how it grows (the mean of nine points by a curve of the second degree): a slope taken from it has no edges. It is plain sums, so it is the same bits everywhere.
+namespace core
+
+/// `x`, `z`: where its first point lies. `cell`: metres from one to the next. `v`: four numbers a point, along x first.
+pub struct Field { pub x: f32, pub z: f32, pub cell: f32, pub nx: u32, pub nz: u32, pub v: Vec<f32> }
+
+/// What it says at a place, and how much more of it there is a metre further along x and along z.
+@derive(Copy, Eq, Show)
+pub struct Fielded { pub v: [f32; 4] = [0.0; 4], pub dx: [f32; 4] = [0.0; 4], pub dz: [f32; 4] = [0.0; 4] }
+
+/// Why bytes are no such file.
+@derive(Eq, Show) pub struct NoField { pub why: str }
+
+pub const FIELD_MOST: u32 = 2048
+const FIELD_HEAD: str = "DUNFIELD"
+const FIELD_BEGINS: u64 = 60
+
+fn field_number(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+fn field_near(i: i32, n: u32) -> u64 { if i < 0 { 0 } else if i >= n.to_i32() { (n - 1).to_u64() } else { i.to_u64() } }
+
+/// Outside of it is what its rim is.
+pub fn Field.at(f: Field, x: f32, z: f32) -> Fielded {
+    let (most_u, most_w) = ((f.nx - 1).to_f32(), (f.nz - 1).to_f32())
+    let (u, w) = (std.f32.clamp((x - f.x) / f.cell, 0.0, most_u), std.f32.clamp((z - f.z) / f.cell, 0.0, most_w))
+    let (cu, cw) = ((u + 0.5).floor(), (w + 0.5).floor())
+    let (a, b) = (u - cu, w - cw)
+    let wu = [0.5 * (0.5 - a) * (0.5 - a), 0.75 - a * a, 0.5 * (0.5 + a) * (0.5 + a)]
+    let ww = [0.5 * (0.5 - b) * (0.5 - b), 0.75 - b * b, 0.5 * (0.5 + b) * (0.5 + b)]
+    let du = [a - 0.5, -2.0 * a, a + 0.5]
+    let dw = [b - 0.5, -2.0 * b, b + 0.5]
+    let out = Fielded {}
+    for j in 0u64..3 { for i in 0u64..3 {
+        let at = (field_near(cw.to_i32() + j.to_i32() - 1, f.nz) * f.nx.to_u64() + field_near(cu.to_i32() + i.to_i32() - 1, f.nx)) * 4
+        let (k, kx, kz) = (wu[i] * ww[j], du[i] * ww[j] / f.cell, wu[i] * dw[j] / f.cell)
+        for c in 0u64..4 {
+            let n = f.v[at + c]
+            out.v[c] += k * n
+            out.dx[c] += kx * n
+            out.dz[c] += kz * n
+        }
+    } }
+    out
+}
+
+/// Its bytes: each number in two of them, as a part of the way from the least of its kind to the most.
+pub fn Field.bytes(f: Field) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(FIELD_HEAD)
+    b.push_u32_le(f.nx)
+    b.push_u32_le(f.nz)
+    for x in [f.x, f.z, f.cell] { b.push_u32_le(x.to_bits()) }
+    let (low, high): ([f32; 4], [f32; 4]) = ([3.0e30; 4], [-3.0e30; 4])
+    for i in 0..f.v.len() { let c = i % 4; low[c] = std.f32.min(low[c], f.v[i]); high[c] = std.f32.max(high[c], f.v[i]) }
+    let step: [f32; 4] = [0.0; 4]
+    for c in 0u64..4 { step[c] = (high[c] - low[c]) / 65535.0; b.push_u32_le(low[c].to_bits()); b.push_u32_le(step[c].to_bits()) }
+    for i in 0..f.v.len() { let c = i % 4; b.push_u16_le(if step[c] > 0.0 { std.f32.clamp(((f.v[i] - low[c]) / step[c]).round(), 0.0, 65535.0).to_u32().to_u16() } else { 0 }) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// What a file holds. Nothing in it is believed that a lookup would go wrong by.
+pub fn read_field(b: [u8]) -> Field fails { NoField } {
+    if b.len < FIELD_BEGINS || b[0..8] != std.bytes.of_str(FIELD_HEAD).view_of() { fail NoField { why: "it does not begin with $FIELD_HEAD" } }
+    let (nx, nz) = (std.bytes.load_u32_le(b, 8), std.bytes.load_u32_le(b, 12))
+    if nx < 2 || nz < 2 || nx > FIELD_MOST || nz > FIELD_MOST { fail NoField { why: "it is $nx by $nz points: from 2 to $FIELD_MOST each way" } }
+    let many = nx.to_u64() * nz.to_u64() * 4
+    if b.len != FIELD_BEGINS + many * 2 { fail NoField { why: "it has ${b.len} bytes, and $nx by $nz points want ${FIELD_BEGINS + many * 2}" } }
+    let out = Field { x: field_number(b, 16), z: field_number(b, 20), cell: field_number(b, 24), nx, nz, v: Vec.with_capacity<f32>(many) }
+    if !(out.cell > 0.001 && out.cell < 10000.0 && out.x.abs() < 100000.0 && out.z.abs() < 100000.0) { fail NoField { why: "its points lie ${out.cell} metres apart from ${out.x},${out.z}" } }
+    let (low, step): ([f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4])
+    for c in 0u64..4 {
+        low[c] = field_number(b, 28 + c * 8)
+        step[c] = field_number(b, 32 + c * 8)
+        if !(low[c].abs() < 1.0e9 && step[c] >= 0.0 && step[c] < 1.0e6) { fail NoField { why: "one of its kinds of number goes from ${low[c]} by ${step[c]}" } }
+    }
+    for i in 0..many { let c = i % 4; out.v.push(low[c] + step[c] * std.bytes.load_u16_le(b, FIELD_BEGINS + i * 2).to_f32()) }
+    out
+}

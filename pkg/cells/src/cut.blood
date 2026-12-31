@@ -1,0 +1,299 @@
+/// A LAND INTO CELLS. Each named part of a `.land` file is cut by the places of its triangles into squares that hold about as many of them, small ones by the road and large ones far off, and each cell gets two
+/// coarser forms by the engine's own rule (gfx's `fewer`), which leaves an open border as it is. So the border of a cell is the same line in every fineness, a cell fits its neighbour whichever each of them
+/// is drawn at, and there is no hole: `Cell.borders` proves it of every cell that is written.
+namespace cells
+
+/// More triangles than this are cut again, unless the square is this small.
+const MOST: u64 = 3200
+const LEAST: f32 = 24.0
+/// Places lie on a grid of this many to a metre, and pictures' numbers on one of so many: it is not seen, and packs to half.
+const GRID: f32 = 256.0
+const FINE_GRID: f32 = 1024.0
+
+/// Triangles of one part of the land: which piece of the file, and which triangle of it.
+@derive(Copy) struct Tri { piece: u32, at: u32 }
+/// `looks`: how much of what looks different on its surface (light that falls otherwise, another colour) counts beside how far the surface itself is off.
+pub struct Cell { name: str, tris: Vec<Tri>, looks: f32 = 0.3 }
+
+pub fn cells_of(l: land.Land, looks: f32) -> Vec<Cell> {
+    let names: Vec<str> = []
+    for p in l.parts { if p.seen && !names.contains(p.name) { names.push(p.name.clone()) } }
+    let out: Vec<Cell> = []
+    for n in names {
+        let all: Vec<Tri> = []
+        for i in 0..l.parts.len() { if l.parts[i].name == n && l.parts[i].seen { for t in 0..l.parts[i].triangles() { all.push(Tri { piece: i.to_u32(), at: t.to_u32() }) } } }
+        halved(l, n, move all, -32768.0, -32768.0, 65536.0, mut out)
+    }
+    for c in mut out { c.looks = looks }
+    move out
+}
+fn middle_of(l: land.Land, t: Tri) -> (f32, f32) {
+    let p: view land.Part = l.parts[t.piece.to_u64()]
+    let (x, z) = (0.0f32, 0.0f32)
+    for k in 0u64..3 { let q = p.points[p.corners[t.at.to_u64() * 3 + k].to_u64()]; x += q.x; z += q.z }
+    (x / 3.0, z / 3.0)
+}
+fn halved(l: land.Land, name: str, move all: Vec<Tri>, x: f32, z: f32, wide: f32, mut out: Vec<Cell>) {
+    if all.is_empty() { return }
+    if all.len() <= MOST || wide <= LEAST { out.push(Cell { name: name.clone(), tris: move all }); return }
+    let four: Vec<Vec<Tri>> = [[], [], [], []]
+    let h = wide * 0.5
+    for t in all { let (mx, mz) = middle_of(l, t); four[(if mx >= x + h { 1u64 } else { 0 }) + (if mz >= z + h { 2u64 } else { 0 })].push(t) }
+    for k in 0u64..4 { let one = std.mem.take(mut four[k]); halved(l, name, move one, x + h * (k % 2).to_f32(), z + h * (k / 2).to_f32(), h, mut out) }
+}
+
+/// GROUND AND SEA keep distances where others keep a place on a picture: how deep, how far from the shore. A metre more or less is seen at the shore and not a kilometre inland, so while they are weighed they
+/// are folded: a metre is a quarter of one at nought, and less and less further off. A part whose form has no way of its own (`land.Part.ways`) is taken for such a one.
+const FOLD: f32 = 8.0
+fn folds(x: f32) -> f32 { let y = 2.0 * std.f32.ln(1.0 + x.abs() / FOLD); if x < 0.0 { 0.0 - y } else { y } }
+fn unfolds(x: f32) -> f32 { let y = FOLD * (std.f32.exp(x.abs() * 0.5) - 1.0); if x < 0.0 { 0.0 - y } else { y } }
+fn onto(x: f32, grid: f32) -> f32 { (x * grid).round() / grid }
+fn g(p: kit.V3) -> gfx.V3 { gfx.v3(p.x, p.y, p.z) }
+/// The cell as one mesh, on the grid.
+fn Cell.solid(c: Cell, l: land.Land) -> gfx.Solid {
+    let s = gfx.Solid { points: [], normals: [], tangents: [], uvs: [], corners: [] }
+    let have: std.Map<u64, u32> = std.Map<u64, u32>.new()
+    for t in c.tris {
+        let p: view land.Part = l.parts[t.piece.to_u64()]
+        for k in 0u64..3 {
+            let i = p.corners[t.at.to_u64() * 3 + k]
+            let key = t.piece.to_u64() << 32 | i.to_u64()
+            if have.get_cloned(key) is .Some(at) { s.corners.push(at); continue }
+            let (q, n) = (p.points[i.to_u64()], s.points.len().to_u32())
+            s.points.push(gfx.v3(onto(q.x, GRID), onto(q.y, GRID), onto(q.z, GRID)))
+            s.normals.push(g(p.normals[i.to_u64()]))
+            if !p.ways.is_empty() { s.tangents.push(g(p.ways[i.to_u64()])) }
+            let uv = p.uvs[i.to_u64()]
+            s.uvs.push(if p.ways.is_empty() { [folds(uv.0), folds(uv.1)] } else { [onto(uv.0, FINE_GRID), onto(uv.1, FINE_GRID)] })
+            let c = p.paints[i.to_u64()]
+            s.colours.push(gfx.rgb(c.r, c.g, c.b))
+            have.insert(key, n)
+            s.corners.push(n)
+        }
+    }
+    if s.tangents.len() != s.points.len() { s.tangents = [] }
+    s
+}
+/// Points in the order in which they are first asked for, on the grid again, and no triangle that has become a line.
+fn tidy(s: gfx.Solid) -> gfx.Solid {
+    let folded = s.tangents.is_empty()
+    let o = gfx.Solid { points: [], normals: [], tangents: [], uvs: [], corners: [] }
+    let to: Vec<u32> = Vec.filled(s.points.len(), 0xFFFF_FFFFu32)
+    for t in 0..s.corners.len() / 3 {
+        let at = [grid_of(s.points[s.corners[t * 3 + k].to_u64()]) for k in 0u64..3]
+        if at[0] == at[1] || at[1] == at[2] || at[2] == at[0] { continue }
+        for k in 0u64..3 {
+            let i = s.corners[t * 3 + k].to_u64()
+            if to[i] == 0xFFFF_FFFF {
+                to[i] = o.points.len().to_u32()
+                let p = s.points[i]
+                o.points.push(gfx.v3(onto(p.x, GRID), onto(p.y, GRID), onto(p.z, GRID)))
+                o.normals.push(s.normals[i])
+                if !s.tangents.is_empty() { o.tangents.push(s.tangents[i]) }
+                let uv = if folded { [unfolds(s.uvs[i][0]), unfolds(s.uvs[i][1])] } else { s.uvs[i] }
+                o.uvs.push([onto(uv[0], FINE_GRID), onto(uv[1], FINE_GRID)])
+                o.colours.push(s.colours[i])
+            }
+            o.corners.push(to[i])
+        }
+    }
+    o
+}
+fn grid_of(p: gfx.V3) -> (i32, i32, i32) { ((p.x * GRID).round().to_i32(), (p.y * GRID).round().to_i32(), (p.z * GRID).round().to_i32()) }
+
+/// The sides of triangles that are no other triangle's too, by place, in an order of their own: a border.
+@derive(Copy, Eq, Ord, Hash) struct Side { a: i32, b: i32, c: i32, d: i32, e: i32, f: i32 }
+fn border(s: gfx.Solid) -> Vec<Side> {
+    let sides: std.Map<Side, i32> = std.Map<Side, i32>.new()
+    for t in 0..s.corners.len() / 3 { for k in 0u64..3 {
+        let (a, b) = (grid_of(s.points[s.corners[t * 3 + k].to_u64()]), grid_of(s.points[s.corners[t * 3 + (k + 1) % 3].to_u64()]))
+        let (there, back) = (Side { a: a.0, b: a.1, c: a.2, d: b.0, e: b.1, f: b.2 }, Side { a: b.0, b: b.1, c: b.2, d: a.0, e: a.1, f: a.2 })
+        let had: i32 = sides.get_cloned(back) ?? 0
+        if had > 1 { sides.insert(back, had - 1) } else if had == 1 { let _ = sides.remove(back) } else { let n: i32 = sides.get_cloned(there) ?? 0; sides.insert(there, n + 1) }
+    } }
+    let out: Vec<Side> = []
+    sides.for_each { k, n => for _ in 0..n { out.push(k) } }
+    out.sort_unstable()
+    out
+}
+
+fn block_of(s: gfx.Solid) -> stream.Raw {
+    let c = std.bytes.Bytes.with_capacity(s.corners.len() * 4)
+    for x in s.corners { c.push_u32_le(x) }
+    stream.Raw { first: stream.Block { wide: gfx.SOLID_POINT_BYTES.to_u32(), bytes: s.point_bytes() }, second: stream.Block { wide: 4, bytes: std.bytes.Bytes.into_vec(move c) } }
+}
+/// Coarser and coarser, as `gfx.Solid.coarsen`, but for one rule of it: a flat face that leaves its plane counts there as wrong by a quarter of its width, for a sign may lie a millimetre before a wall. Ground has
+/// nothing right behind it, so here it is off by as much as it is off.
+fn coarsens(mut s: gfx.Solid) {
+    let began = s.begins_coarser(false)
+    if move began is .Some(c) { let chain = c; let more = true; while more { for w in mut chain.r.wide { w = 0.0 }; more = s.goes_coarser(mut chain, std.u32.MAX.to_u64()) } }
+}
+/// ROCK, PLANKS, STEPS: where every face has points of its own, each of its sides is a crease, and what holds creases can leave nothing out. Then a soft copy, with one point at a place, is made coarser, and the
+/// edges are put back where faces of the coarse form really turn (`edged`): so it stays broken stone.
+fn soft(s: gfx.Solid) -> gfx.Solid {
+    let o = gfx.Solid { points: [], normals: [], tangents: [], uvs: [], corners: [] }
+    let have: std.Map<(i32, i32, i32), u32> = std.Map<(i32, i32, i32), u32>.new()
+    let many: Vec<f32> = []
+    let to: Vec<u32> = []
+    for i in 0..s.points.len() {
+        let key = grid_of(s.points[i])
+        let at = have.get_cloned(key) ?? {
+            let n = o.points.len().to_u32()
+            o.points.push(s.points[i]); o.normals.push(gfx.v3(0.0, 0.0, 0.0)); o.uvs.push([0.0, 0.0]); o.colours.push(gfx.rgb(0.0, 0.0, 0.0)); many.push(0.0)
+            if !s.tangents.is_empty() { o.tangents.push(s.tangents[i]) }
+            have.insert(key, n)
+            n
+        }
+        let k = at.to_u64()
+        o.normals[k] = o.normals[k].add(s.normals[i])
+        o.uvs[k] = [o.uvs[k][0] + s.uvs[i][0], o.uvs[k][1] + s.uvs[i][1]]
+        let (c, d) = (o.colours[k], s.colours[i])
+        o.colours[k] = gfx.rgb(c.r + d.r, c.g + d.g, c.b + d.b)
+        many[k] += 1.0
+        to.push(at)
+    }
+    for k in 0..o.points.len() {
+        let n = o.normals[k]
+        o.normals[k] = if n.length() > 0.001 { n.unit() } else { gfx.v3(0.0, 1.0, 0.0) }
+        o.uvs[k] = [o.uvs[k][0] / many[k], o.uvs[k][1] / many[k]]
+        let c = o.colours[k]
+        o.colours[k] = gfx.rgb(c.r / many[k], c.g / many[k], c.b / many[k])
+    }
+    for c in s.corners { o.corners.push(to[c.to_u64()]) }
+    o
+}
+/// Faces that turn by less than this (the cosine) are one round face.
+const TURNS: f32 = 0.80
+fn edged(s: gfx.Solid) -> gfx.Solid {
+    let faces: Vec<gfx.V3> = []
+    let at: Vec<Vec<u32>> = [[] for _ in s.points]
+    for t in 0..s.corners.len() / 3 {
+        let (a, b, c) = (s.corners[t * 3].to_u64(), s.corners[t * 3 + 1].to_u64(), s.corners[t * 3 + 2].to_u64())
+        faces.push(s.points[b].sub(s.points[a]).cross(s.points[c].sub(s.points[a])))
+        for k in [a, b, c] { at[k].push(t.to_u32()) }
+    }
+    let o = gfx.Solid { points: [], normals: [], tangents: [], uvs: [], corners: [] }
+    let made: Vec<Vec<u32>> = [[] for _ in s.points]
+    for t in 0..s.corners.len() / 3 {
+        let own = faces[t].unit()
+        for k in 0u64..3 {
+            let i = s.corners[t * 3 + k].to_u64()
+            let n = gfx.v3(0.0, 0.0, 0.0)
+            for q in at[i] { let f = faces[q.to_u64()]; if f.length() > 0.0 && f.unit().dot(own) > TURNS { n = n.add(f) } }
+            n = if n.length() > 0.0 { n.unit() } else { s.normals[i] }
+            let found: Option<u32> = .None
+            for m in made[i] { if o.normals[m.to_u64()].dot(n) > 0.995 { found = .Some(m) } }
+            let p = found ?? {
+                let m = o.points.len().to_u32()
+                o.points.push(s.points[i]); o.normals.push(n); o.uvs.push(s.uvs[i]); o.colours.push(s.colours[i])
+                if !s.tangents.is_empty() { o.tangents.push(s.tangents[i]) }
+                made[i].push(m)
+                m
+            }
+            o.corners.push(p)
+        }
+    }
+    o
+}
+/// What was made of a cell, and what of it is wrong.
+pub struct Cut { pub made: stream.Made, pub triangles: [u64; 3], pub raw: [u64; 3], pub packed: [u64; 3], pub wrong: str = "" }
+
+pub fn Cell.cut(c: Cell, l: land.Land) -> Cut {
+    let whole = c.solid(l)
+    coarsens(mut whole)
+    // So few that it was not worth it: the creases held it.
+    if whole.triangles() >= 64 && (whole.coarser.is_empty() || whole.coarser[whole.coarser.len() - 1].solid.triangles() * 3 > whole.triangles()) {
+        let round = soft(whole)
+        coarsens(mut round)
+        if !round.coarser.is_empty() {
+            whole.coarser.clear()
+            for c in round.coarser { whole.coarser.push(gfx.Coarser { solid: edged(c.solid), errors: c.errors, shape: c.shape }) }
+        }
+    }
+    // The coarsest is its floor, and between it and the whole the one in the middle by triangles.
+    let full = whole.triangles()
+    let n = whole.coarser.len()
+    let picks: Vec<u64> = if n == 0 { [] } else if n == 1 { [0] } else {
+        let want = (full.to_f32() * whole.coarser[n - 1].solid.triangles().to_f32()).sqrt()
+        let (best, off) = (0u64, 1.0e30f32)
+        for i in 0..n - 1 { let d = (whole.coarser[i].solid.triangles().to_f32() / want); let e = if d > 1.0 { d } else { 1.0 / d }; if e < off { off = e; best = i } }
+        [n - 1, best]
+    }
+    let finest = tidy(whole)
+    let (low, high) = (finest.points[0], finest.points[0])
+    for p in finest.points { low = gfx.v3(std.f32.min(low.x, p.x), std.f32.min(low.y, p.y), std.f32.min(low.z, p.z)); high = gfx.v3(std.f32.max(high.x, p.x), std.f32.max(high.y, p.y), std.f32.max(high.z, p.z)) }
+    let middle = low.add(high).scale(0.5)
+    let round: f32 = 0.0
+    for p in finest.points { round = std.f32.max(round, p.sub(middle).length()) }
+    let out = Cut { made: stream.Made { kind: c.name.clone(), middle: stream.spot(middle.x, middle.y, middle.z), round }, triangles: [0u64; 3], raw: [0u64; 3], packed: [0u64; 3] }
+    let edge = border(finest)
+    let all: Vec<(gfx.Solid, f32)> = [(tidy(whole.coarser[i].solid), std.f32.max(whole.coarser[i].errors[0] * c.looks, whole.coarser[i].shape)) for i in picks]
+    all.push((move finest, 0.0))
+    for (s, off) in all {
+        if border(s) != edge { out.wrong = "a cell of `${c.name}` at ${middle.x}, ${middle.z} has another border when it is off by $off m" }
+        let k = out.made.fines.len() + 3 - all.len()
+        let raw = block_of(s)
+        let done = raw.done()
+        out.triangles[k] = s.triangles()
+        out.raw[k] = raw.len()
+        out.packed[k] = done.bytes.len()
+        out.made.fines.push((.Some(move done), off))
+    }
+    move out
+}
+
+/// PLACES BY THE CELL: where the land's forms stand, a square of some metres each way together. Such a cell has two finenesses: nothing, and all of them. Its kind is `sown/` and the form's name; how far they are seen is the
+/// level's to say, and what nobody sees from there need not be there.
+pub fn places_of(l: land.Land) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    for s in l.stands {
+        // What stands far apart lies in larger cells: a page for each pine is no page.
+        let (wide, lots): (f32, Vec<Vec<u32>>) = (SQUARE, [])
+        while true { lots = squares(s, wide); if wide >= WIDEST || lots.len() * TOGETHER <= s.all.len() { break }; wide *= 2.0 }
+        for lot in lots {
+            let (b, low, high) = (std.bytes.Bytes.new(), s.all[lot[0].to_u64()].at, s.all[lot[0].to_u64()].at)
+            for i in lot { let t = s.all[i.to_u64()]; t.row(mut b); low = kit.at(std.f32.min(low.x, t.at.x), std.f32.min(low.y, t.at.y), std.f32.min(low.z, t.at.z)); high = kit.at(std.f32.max(high.x, t.at.x), std.f32.max(high.y, t.at.y), std.f32.max(high.z, t.at.z)) }
+            let (middle, raw) = (low.add(high).scale(0.5), stream.Raw { first: stream.Block { wide: land.STOOD.to_u32(), bytes: std.bytes.Bytes.into_vec(move b) } })
+            let (long, done) = (raw.len(), raw.done())
+            let packed = done.bytes.len()
+            out.push(Cut { made: stream.Made { kind: "sown/${s.form}", middle: stream.spot(middle.x, middle.y, middle.z), round: high.sub(low).length() * 0.5 + 1.0, fines: [(Option<stream.Packed>.None, GROWN), (.Some(move done), 0.0)] }
+                triangles: [0u64; 3], raw: [0, 0, long], packed: [0, 0, packed] })
+        }
+    }
+    out
+}
+pub const SQUARE: f32 = 48.0
+const WIDEST: f32 = 384.0
+/// So many are to stand in a cell in the mean.
+const TOGETHER: u64 = 40
+fn squares(s: land.Stand, wide: f32) -> Vec<Vec<u32>> {
+    let (of, lots): (std.Map<(i32, i32), u64>, Vec<Vec<u32>>) = (std.Map<(i32, i32), u64>.new(), [])
+    for i in 0..s.all.len() {
+        let key = ((s.all[i].at.x / wide).floor().to_i32(), (s.all[i].at.z / wide).floor().to_i32())
+        let k = of.get_cloned(key) ?? { of.insert(key, lots.len()); lots.push([]); lots.len() - 1 }
+        lots[k].push(i.to_u32())
+    }
+    lots
+}
+/// So many metres is the picture off where such a cell is not there.
+const GROWN: f32 = 0.6
+/// What came of all cells of one name.
+pub struct Sum { pub kind: str, pub cells: u64 = 0, pub triangles: [u64; 3] = [0, 0, 0], pub bytes: [u64; 3] = [0, 0, 0], pub packed: [u64; 3] = [0, 0, 0], pub off: f32 = 0.0, pub widest: f32 = 0.0 }
+pub fn Sum.line(s: Sum) -> str { "${s.kind}: ${s.cells} cells, triangles ${s.triangles[0]} ${s.triangles[1]} ${s.triangles[2]}, bytes ${s.bytes[0]} ${s.bytes[1]} ${s.bytes[2]}, packed ${s.packed[0]} ${s.packed[1]} ${s.packed[2]}, the floor off by up to ${s.off} m, the widest cell ${s.widest} m" }
+pub fn sums(cuts: Vec<Cut>) -> Vec<Sum> {
+    let out: Vec<Sum> = []
+    for c in cuts {
+        let at = out.len()
+        for i in 0..out.len() { if out[i].kind == c.made.kind { at = i } }
+        if at == out.len() { out.push(Sum { kind: c.made.kind.clone() }) }
+        out[at].cells += 1
+        for k in 0u64..3 { out[at].triangles[k] += c.triangles[k]; out[at].bytes[k] += c.raw[k]; out[at].packed[k] += c.packed[k] }
+        out[at].off = std.f32.max(out[at].off, if c.made.fines.is_empty() { 0.0 } else { c.made.fines[0].1 })
+        out[at].widest = std.f32.max(out[at].widest, c.made.round)
+    }
+    out
+}
+/// How much of what looks different on a surface counts beside its shape, where nobody says.
+pub const LOOKS: f32 = 0.3
+/// The file of all of them.
+pub fn bound(move cuts: Vec<Cut>) -> Vec<u8> { stream.bound([move c.made for c in move cuts]) }

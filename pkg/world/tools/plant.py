@@ -19,6 +19,7 @@ NAMES = "a name is level/thing in small letters, digits and dashes, and no name 
 TAPE = "a tape file says its level and comes back the same; anything else is refused"
 LOOKS = "what a thing of the gym is said to look like is the shape that collides, and no two things share a colour"
 IMAGES = "a tape file says which image ran from which tick and the hash it was saved with, and a file of version 1 is still read"
+LATER = "a tape file that begins later has with it what the world was then, whole or in pieces, and one that has not is refused"
 MOVING = "the bodies a game may act on are the level's dynamic bodies, in the order of the names"
 
 # (what the fault is, file, text to find, text to put, kind, what must catch it)
@@ -86,7 +87,7 @@ PLANTS = [
      "    for i in 0..7u64 { if data[i] != FILE_MAGIC[i] { fail .NotATapeFile } }", "",
      "test", TAPE),
     ("a tape file of another version is read as this one", "tapefile.blood",
-     "    if !old && data[7] != FILE_MAGIC[7] { fail .OtherVersion }", "",
+     "    if !old && !cut && data[7] != FILE_MAGIC[7] { fail .OtherVersion }", "",
      "test", TAPE),
     ("the level's name in a tape file is not held against the grammar", "tapefile.blood",
      "    if !good_level(level) { fail .BadLevelName }", "",
@@ -121,7 +122,7 @@ PLANTS = [
      "        if images[i].from_tick <= tick { found = .Some(images[i].id.clone()) }", "        if images[i].from_tick <= tick + 1 { found = .Some(images[i].id.clone()) }",
      "test", IMAGES),
     ("a file of version 1 is refused", "tapefile.blood",
-     "    if !old && data[7] != FILE_MAGIC[7] { fail .OtherVersion }", "    if data[7] != FILE_MAGIC[7] { fail .OtherVersion }",
+     "    if !old && !cut && data[7] != FILE_MAGIC[7] { fail .OtherVersion }", "    if !cut && data[7] != FILE_MAGIC[7] { fail .OtherVersion }",
      "test", IMAGES),
     ("a saved tick past the end of the tape is read", "tapefile.blood",
      "    if saved is .Some(s) { if s.tick > tape.len() { fail .BadSaved } }", "",
@@ -129,6 +130,13 @@ PLANTS = [
     ("an image's id that is not sixteen hex digits is read", "tapefile.blood",
      "        if !good_image(images[i].id) || images[i].from_tick > ticks { return false }", "        if images[i].from_tick > ticks { return false }",
      "test", IMAGES),
+    # version 3: of a game that keeps its last minutes only
+    ("kept: a file that begins later and has not what the world was then is read", "tapefile.blood",
+     "        if first == 0 || whole == 0 || whole > length - at { fail .BadWhole }", "        if whole > length - at { fail .BadWhole }",
+     "test", LATER),
+    ("kept: a tape that begins later is counted from 0", "tapefile.blood",
+     "    if first > 0 { tape.begins_at(first) }\n", "",
+     "test", LATER),
     # the bodies a game may act on
     ("a fixed body is handed to the game to push", "levels.blood",
      "            if kind == phys.BodyKind.Dynamic { out.push(body) }", "            out.push(body)",

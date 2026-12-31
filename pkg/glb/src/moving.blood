@@ -1,0 +1,198 @@
+/// Parts that move: a door on its hinge, a wheel that is steered, a drawer. The model as it stands then, and what a part runs into on its way there.
+namespace glb
+
+/// How a part is away from its place at rest: turned about the point where its node stands, by an axis of the whole model, and then moved.
+@derive(Copy) pub struct Swing { pub about: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }, pub degrees: f32 = 0.0, pub by: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub fn Swing.part(s: Swing, t: f32) -> Swing { Swing { about: s.about, degrees: s.degrees * t, by: s.by.scale(t) } }
+/// Where it brings a place of the model, for a part that stands at `hinge`.
+fn Swing.of(s: Swing, hinge: Vec3) -> Transform {
+    let a = s.about.normalize_or_zero()
+    let (sn, cs) = core.maths.sin_cos(s.degrees / 180.0 * std.f32.PI)
+    let turned = { let o: Vec<Vec3> = []; for v in [Vec3.X, Vec3.Y, Vec3.Z] { o.push(v.scale(cs).add(a.cross(v).scale(sn)).add(a.scale(a.dot(v) * (1.0 - cs)))) }; o }
+    let t = Transform { x: turned[0], y: turned[1], z: turned[2], at: Vec3.ZERO }
+    Transform { at: hinge.sub(t.way(hinge)).add(s.by), ..t }
+}
+/// The other way of a transform; none when it is flat.
+fn Transform.inverse(t: Transform) -> Option<Transform> {
+    let det = t.x.dot(t.y.cross(t.z))
+    if !(det.abs() > 1.0e-20) { return .None }
+    let (a, b, c) = (t.y.cross(t.z).scale(1.0 / det), t.z.cross(t.x).scale(1.0 / det), t.x.cross(t.y).scale(1.0 / det))
+    let r = Transform { x: Vec3.new(a.x, b.x, c.x), y: Vec3.new(a.y, b.y, c.y), z: Vec3.new(a.z, b.z, c.z), at: Vec3.ZERO }
+    .Some(Transform { at: r.way(t.at).neg(), ..r })
+}
+pub fn Model.node_of(m: Model, name: str) -> Option<u64> { for i in 0..m.nodes.len() { if m.nodes[i].name == name { return .Some(i) } }; .None }
+/// The model with some of its parts away from their places, and what hangs on them along with them. A name that is not there is passed over: ask `node_of` first.
+pub fn Model.posed(m: Model, all: [(str, Swing)]) -> Model {
+    let o = m.clone()
+    for q in all {
+        let .Some(i) = o.node_of(q.0) else { continue }
+        let world = o.worlds()
+        let new = q.1.of(world[i].at).then(world[i])
+        let up = if o.nodes[i].parent < 0 { Transform.IDENTITY } else { world[o.nodes[i].parent.to_u64()] }
+        let .Some(back) = up.inverse() else { continue }
+        o.nodes[i].place = back.then(new)
+        o.nodes[i].by_matrix = true
+    }
+    o
+}
+
+/// Every part moved away from the middle of the whole, `much` times as far as it is from there: how a thing is put together, seen at once. A skin stays with its joints.
+pub fn Model.apart(m: Model, much: f32) -> Model {
+    let o = m.clone()
+    let world = m.worlds()
+    let (boxes, lo, hi): (Vec<Option<Aabb>>, Vec3, Vec3) = ([], Vec3.splat(std.f32.MAX), Vec3.splat(-std.f32.MAX))
+    for i in 0..m.nodes.len() {
+        let (l, h) = (Vec3.splat(std.f32.MAX), Vec3.splat(-std.f32.MAX))
+        for g in m.nodes[i].first.to_u64()..m.nodes[i].first.to_u64() + m.nodes[i].shows.to_u64() { for v in 0..m.meshes[g].vertex_count() { let p = world[i].point(m.meshes[g].at(v)); l = l.min(p); h = h.max(p) } }
+        if l.x <= h.x { boxes.push(.Some(Aabb { min: l, max: h })); lo = lo.min(l); hi = hi.max(h) } else { boxes.push(.None) }
+    }
+    let middle = lo.add(hi).scale(0.5)
+    let new: Vec<Transform> = []
+    for i in 0..m.nodes.len() {
+        // What shows nothing itself stays, and what hangs on it goes by itself.
+        let by = if boxes[i] is .Some(b) && m.nodes[i].skin < 0 { b.middle().sub(middle).scale(much) } else { Vec3.ZERO }
+        new.push(Transform { at: world[i].at.add(by), ..world[i] })
+        let up = if m.nodes[i].parent < 0 { Transform.IDENTITY } else { new[m.nodes[i].parent.to_u64()] }
+        let .Some(back) = up.inverse() else { continue }
+        o.nodes[i].place = back.then(new[i])
+        o.nodes[i].by_matrix = true
+    }
+    o
+}
+fn Slot.later(s: Slot, by: i32) -> Slot { if s.picture < 0 { s } else { Slot { picture: s.picture + by, ..s } } }
+/// Several models as one, in a row along x with `gap` metres between them, each on the ground, the first at the left of whoever looks at them from in front. With it where the middle of each stands and how wide and high it is.
+pub fn in_a_row(all: Vec<Model>, gap: f32) -> (Model, Vec<(f32, f32, f32)>) {
+    let (o, places, x): (Model, Vec<(f32, f32, f32)>, f32) = (Model {}, [], 0.0)
+    for m in all {
+        let (lo, hi) = (Vec3.splat(std.f32.MAX), Vec3.splat(-std.f32.MAX))
+        for g in m.at_rest() { let b = g.bounds(); lo = lo.min(b.min); hi = hi.max(b.max) }
+        if !(lo.x <= hi.x) { places.push((x, 0.0, 0.0)); continue }
+        let (mesh, stuff, picture, node, skeleton) = (o.meshes.len().to_u32(), o.materials.len().to_u32(), o.pictures.len().to_i32(), o.nodes.len().to_i32(), o.skeletons.len().to_i32())
+        o.nodes.push(Node { name: m.name.clone(), place: Transform { at: Vec3.new(x - lo.x, 0.0 - lo.y, 0.0 - (lo.z + hi.z) * 0.5), ..Transform.IDENTITY }, by_matrix: true })
+        for g in m.meshes { o.meshes.push(Mesh { material: g.material + stuff, ..g.clone() }) }
+        for k in m.materials {
+            o.materials.push(Material { albedo_map: k.albedo_map.later(picture), rough_metal_map: k.rough_metal_map.later(picture), normal_map: k.normal_map.later(picture), occlusion_map: k.occlusion_map.later(picture), emissive_map: k.emissive_map.later(picture), ..k })
+        }
+        for n in m.material_names { o.material_names.push(n.clone()) }
+        for p in m.pictures { o.pictures.push(p.clone()) }
+        if m.nodes.is_empty() { o.nodes.push(Node { parent: node, place: Transform.IDENTITY, first: mesh, shows: m.meshes.len().to_u32() }) }
+        for n in m.nodes { o.nodes.push(Node { parent: if n.parent < 0 { node } else { n.parent + node + 1 }, first: n.first + mesh, skin: if n.skin < 0 { -1 } else { n.skin + skeleton }, ..n.clone() }) }
+        for k in m.skeletons { o.skeletons.push(Skeleton { joints: [j + (node + 1).to_u32() for j in k.joints], ..k.clone() }) }
+        places.push((x + (hi.x - lo.x) * 0.5, hi.x - lo.x, hi.y - lo.y))
+        x += hi.x - lo.x + gap
+    }
+    (o, places)
+}
+
+/// The model as a clip of its own has it at a moment, going round when it is over. None when there is no such clip; `clip` is its name or a part of one.
+pub fn Model.during(m: Model, clip: str, seconds: f32) -> Option<Model> {
+    let which: Option<u64> = .None
+    for i in 0..m.clips.len() { if m.clips[i].name == clip || (which is .None && m.clips[i].name.contains(clip)) { which = .Some(i) } }
+    let c = m.clips[which?]
+    let o = m.clone()
+    let t = if c.duration > 0.0 { seconds - (seconds / c.duration).floor() * c.duration } else { 0.0 }
+    for k in c.tracks {
+        if k.times.is_empty() { continue }
+        let w: u64 = if k.path is .Rotation { 4 } else { 3 }
+        let i: u64 = 0
+        while i + 2 < k.times.len() && k.times[i + 1] <= t { i += 1 }
+        let j = std.num.min(i + 1, k.times.len() - 1)
+        let part = if k.step || k.times[j] <= k.times[i] { if t >= k.times[j] { 1.0f32 } else { 0.0 } } else { std.f32.clamp((t - k.times[i]) / (k.times[j] - k.times[i]), 0.0, 1.0) }
+        let v = [0.0f32, 0.0, 0.0, 0.0]
+        // Two turns that are each other's other side are the same turn: the shorter way between them.
+        let dot: f32 = 0.0
+        for q in 0..w { dot += k.values[i * w + q] * k.values[j * w + q] }
+        for q in 0..w { v[q] = k.values[i * w + q] * (1.0 - part) + k.values[j * w + q] * part * (if w == 4 && dot < 0.0 { -1.0f32 } else { 1.0 }) }
+        let n = k.node.to_u64()
+        match k.path { .Translation => { o.nodes[n].translation = Vec3.new(v[0], v[1], v[2]) }, .Scale => { o.nodes[n].scale = Vec3.new(v[0], v[1], v[2]) }, .Rotation => { o.nodes[n].rotation = Quat { x: v[0], y: v[1], z: v[2], w: v[3] }.normalize_or_identity() } }
+        o.nodes[n].by_matrix = false
+        o.nodes[n].place = Transform.of(o.nodes[n].translation, o.nodes[n].rotation, o.nodes[n].scale)
+    }
+    .Some(o)
+}
+
+/// What a part runs into: which other, from how much of its way on (0 to 1), how deep at the worst and where that is, and at how much of the way.
+@derive(Eq, Show) pub struct Bump { pub other: str, pub from: f32, pub deep: f32, pub worst: f32, pub at: Vec3 }
+pub struct Way {
+    pub part: str
+    pub bumps: Vec<Bump> = []
+    /// How far the line it turns about is from the nearest of it, where that is further than a twentieth of the part: a hinge beside its door. Else nought.
+    pub off: f32 = 0.0
+    pub unlooked: Vec<str> = []
+}
+/// Sends a part along its way in `steps` steps and says what it goes into that it was not in as deep at rest. What it lies in at its hinge it may stay in. `slack`: so many metres deeper are none; nought: a three
+/// hundredth of the whole, and two millimetres at least.
+pub fn moving(m: Model, part: str, how: Swing, steps: u64 = 24, slack: f32 = 0.0) -> Way {
+    let out = Way { part: part.clone() }
+    if m.problem() is .Some(why) { out.unlooked.push(why); return out }
+    let .Some(root_) = m.node_of(part) else { out.unlooked.push("there is no part `$part`"); return out }
+    if m.standing() > LOOKED_THROUGH { out.unlooked.push("it has ${m.standing()} triangles, and up to $LOOKED_THROUGH are looked at"); return out }
+    let f = Joined.of(m, false)
+    if f.s.tri.is_empty() { return out }
+    // What goes along: the part and all that hangs on it.
+    let along: Vec<bool> = []
+    for i in 0..m.nodes.len() { along.push(i == root_ || (m.nodes[i].parent >= 0 && along[m.nodes[i].parent.to_u64()])) }
+    let owner: Vec<u64> = []
+    for i in 0..m.nodes.len() { for _g in 0..m.nodes[i].shows { owner.push(i) } }
+    let faces: Vec<Vec<u32>> = [[] for _n in m.nodes]
+    for t in 0..f.s.faces() { faces[owner[f.s.of[t].to_u64()]].push(t.to_u32()) }
+    let whole = bounds_of(f.s.p)
+    let size = whole.size().length()
+    let free = if slack > 0.0 { slack } else { std.f32.max(size * 0.0033, 0.002) }
+    let mine: Vec<u32> = []
+    for i in 0..m.nodes.len() { if along[i] { for t in faces[i] { mine.push(t) } } }
+    let body = f.s.part(mine)
+    let _ = body.weld(size * 0.00001)
+    let samples = body.strewn(600)
+    let hinge = m.worlds()[root_].at
+    if how.degrees != 0.0 {
+        let (a, near): (Vec3, f32) = (how.about.normalize_or_zero(), std.f32.MAX)
+        for s in samples { let d = s.p.sub(hinge); near = std.f32.min(near, d.sub(a.scale(d.dot(a))).length()) }
+        if near > bounds_of(body.p).size().length() * 0.05 && near > size * 0.002 { out.off = near }
+    }
+    let w = Work { left: STEPS }
+    // Anything it can come near to on its way.
+    let reach = { let r: f32 = 0.0; for p in body.p { r = std.f32.max(r, p.distance(hinge)) }; r + how.by.length() }
+    for i in 0..m.nodes.len() {
+        if along[i] || faces[i].is_empty() { continue }
+        let o = f.s.part(faces[i])
+        let _ = o.weld(size * 0.00001)
+        let box = bounds_of(o.p)
+        if hinge.max(box.min).min(box.max).distance(hinge) > reach { continue }
+        let tree = Tree.of(o.p, o.tri)
+        let shut = o.rims().is_empty() && o.holds() > 0.0
+        let rest = dips(body, samples, Transform.IDENTITY, o, tree, box, shut, mut w)
+        let worst: Option<Bump> = .None
+        for k in 1..=steps {
+            let t = k.to_f32() / steps.to_f32()
+            let d = dips(body, samples, how.part(t).of(hinge), o, tree, box, shut, mut w)
+            if d.0 <= rest.0 + free { continue }
+            if worst is .Some(b) { if d.0 > b.deep { worst = .Some(Bump { deep: d.0, at: d.1, worst: t, ..b.clone() }) } } else { worst = .Some(Bump { other: m.nodes[i].name.clone(), from: t, deep: d.0, worst: t, at: d.1 }) }
+        }
+        if move worst is .Some(b) { out.bumps.push(b) }
+    }
+    if w.spent() { out.unlooked.push("some of the way: it would take too long") }
+    out.bumps.sort_by { (a: Bump, b: Bump) -> Ordering => if a.deep > b.deep { Ordering.Less } else if a.deep < b.deep { Ordering.Greater } else { a.other.cmp(b.other) } }
+    out
+}
+/// How deep a body that is brought elsewhere goes into another, and where. Into a closed one: how far a place in it is from its surface. Through a sheet: how far the nearer end of an edge that goes through is from it, straight
+/// off the sheet, so that one that only grazes it counts for little.
+priv fn dips(b: Solid, samples: [Sample], t: Transform, o: Solid, tree: Tree, box: Aabb, shut: bool, mut w: Work) -> (f32, Vec3) {
+    let (deep, at) = (0.0f32, Vec3.ZERO)
+    if shut { for s in samples {
+        let p = t.point(s.p)
+        if !within(p, box.min, box.max) || !tree.inside(p, mut w) { continue }
+        let d = tree.nearest(p, std.f32.MAX, mut w).0
+        if d > deep { deep = d; at = p }
+    } }
+    for c in 0..b.tri.len() {
+        let (p, q) = (t.point(b.p[b.tri[c].to_u64()]), t.point(b.p[b.tri[after(c)].to_u64()]))
+        let long = p.distance(q)
+        if long * 0.5 <= deep || box_gap(Aabb { min: p.min(q), max: p.max(q) }, box) > 0.0 { continue }
+        let h = tree.ray(p, q.sub(p).scale(1.0 / long), long, false, mut w)
+        if h.0 < 0.0 { continue }
+        let d = std.f32.min(h.0, long - h.0) * q.sub(p).scale(1.0 / long).dot(o.normal(h.1.to_u64())).abs()
+        if d > deep { deep = d; at = p.lerp(q, h.0 / long) }
+    }
+    (deep, at)
+}

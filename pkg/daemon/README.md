@@ -66,6 +66,15 @@ a request is run as a program, joined into a shell line, or used as a path.
 `session-drop NAME` drops one with everything it holds. A request that names a session nobody
 made is refused with `no_session`; a session is never made by accident.
 
+Sessions of one place hold what is large in it once between them: the files as they were read,
+the meshes and pictures of its models, its land, its sounds, and all that made ready for the
+chip. The session whose call is answered has it, and it is handed over when another's turn
+comes, which costs about a millisecond whatever its size (`shares.blood`, `stage/holds.blood`).
+`session-list` says of each session how many megabytes it holds now (`holds_mb`). What differs
+between two of them, because one was swapped, each has for itself. When a call has let go of
+much, as `session-drop`, `load --replace`, a swap or a first look do, the system gets the
+memory back before the answer goes out.
+
 A session's name is a type, `daemon.Name`, with a text form of its own: 1 to 32 of
 `a-z 0-9 - _`, starting with a letter or a digit. Only `Name.from_text` makes one, so the
 service that opens a session cannot be handed a bad name. On the command line and in JSON a

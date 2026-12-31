@@ -95,7 +95,13 @@ V_REFUSED = "what cannot be joined is not"
 V_FORCE = "a force holds a body up through a tick"
 F_PAINT = "a form of a stuff that nothing had before"
 # (what the fault is, package, file, text to find, text to put, what must catch it)
+FOLD = "copies for afar wear the near ones' pictures when there is no room, and only then"
+OTHER = "a picture for afar that is of something else is no copy"
 PLANTS = [
+    ("a level that fits is looked through for copies too", "props", SHELF, "if s.picture_bytes() > s.budget.pictures { s.fold() }", "s.fold()", FOLD),
+    ("one that does not fit is refused as before", "props", SHELF, "if s.picture_bytes() > s.budget.pictures { s.fold() }", "", FOLD),
+    ("any likeness makes a copy", "props", "pkg/props/src/fold", "const ALIKE: f32 = 5.0", "const ALIKE: f32 = 60.0", OTHER),
+    ("the file that comes first brings its own small one", "props", "pkg/props/src/fold", "            s.files[f].look.pictures[i] = picture.clone()\n", "", FOLD),
     ("roughness is taken from red", "props", LOOK, "[p.rgba[i * 4 + 1].to_f32() / 255.0 * k.rough", "[p.rgba[i * 4].to_f32() / 255.0 * k.rough", CRATE),
     ("the file's roughness is multiplied in twice", "props", LOOK, "        g.rough = 1.0\n", "", CRATE),
     ("metal is lost", "props", LOOK, "p.rgba[i * 4 + 2].to_f32() / 255.0, 0.0, 0.0]", "0.0, 0.0, 0.0]", LADDER),
@@ -250,6 +256,9 @@ PLANTS = [
     ('joint: two that stand are joined', 'play', "pkg/play/src/joined", '!(s.is_loose(a) || s.is_loose(b)) || ', '', V_REFUSED),
     ('joint: a force is given at once', 'play', "pkg/phys/src/world", 'w.inner.apply_force_to_center(id, v3(force), true)?;', 'w.inner.apply_linear_impulse_to_center(id, v3(force.scale(0.016666668)), true)?;', V_FORCE),
     ('shown: a new stuff is not painted', 'stage', "pkg/stage/src/took", '    if a.patterns != b.patterns ||', '    if false ||', F_PAINT),
+    ('once: every file has its own dots', 'props', "pkg/props/src/shelf", '{ s.files[k].look.pictures[i].rgba = [] }', '{}', "files with the same pictures"),
+    ('once: a refused file takes them with it', 'props', "pkg/props/src/shelf", 's.files.truncate(s.files.len() - 1); s.once_each(); fail', 's.files.truncate(s.files.len() - 1); fail', "a file that is refused takes no picture"),
+    ('once: after a fold they lie where they lay', 'props', "pkg/props/src/shelf", '{ s.fold(); s.once_each() }', '{ s.fold() }', "copies for afar wear|a file that is refused takes no picture"),
 ]
 
 def main():

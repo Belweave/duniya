@@ -4,6 +4,8 @@ namespace daemon
 
 /// The frames of a film, each a thirtieth of a second after the one before, and what must be on the chip for them.
 pub struct Reel {
+    /// Off-screen timing instead of reading the pictures back. Zero makes an ordinary film.
+    pub samples: u64 = 0
     pub from_tick: u64
     pub to_tick: u64
     pub mark: u64
@@ -17,7 +19,12 @@ pub struct Reel {
     pub turns: Vec<(u64, u64, stage.Stage)> = []
     /// How large each is drawn; the film has half as many dots each way.
     pub size: gfx.Size = LIT
+    /// Every tick has a picture, and each keeps all of its dots.
+    pub whole: bool = false
+    /// What the parts of these frames cost is asked too, by drawing them again and again without each.
+    pub costs: bool = false
 }
+pub fn Reel.shown(r: Reel) -> gfx.Size { if r.whole { r.size } else { gfx.Size { width: r.size.width / 2, height: r.size.height / 2 } } }
 
 /// What a stretch of ticks sounds like.
 pub struct Hearing {
@@ -25,6 +32,16 @@ pub struct Hearing {
     pub to_tick: u64
     pub heard: stage.Listened
     pub wav: Vec<u8>
+    pub picture: Vec<u8>
+    /// Each group of the game's mix alone, by its name; the last is all that is in none.
+    pub alone: Vec<(str, Vec<u8>)>
+}
+
+/// What a stretch of ticks is in the hand.
+pub struct Handing {
+    pub from_tick: u64
+    pub to_tick: u64
+    pub handed: stage.Handed
     pub picture: Vec<u8>
 }
 
@@ -34,6 +51,7 @@ priv fn gone_over(mut s: daemon.Scene, n: u64, each: (mut stage.Run, camera.Look
     if s.place.is_empty() { fail cmd.Refusal { code: "no_light", what: "the level `${s.level}` is the engine's test room: it has no light, no words and no sounds of its own", next: "`new ../my-game` makes a game that has" } }
     if !s.waiting.is_empty() { fail not(.EditRefused, "there are edits that no tick has taken yet, and going over the last ticks would lose them", "step 1") }
     if n > to { fail not(.NoSuchTick, "the world is at tick $to, and $n ticks were asked for", "step $n") }
+    if n > 0 { is_kept(s, to - n, "this")? }
     let want = hash_now(mut s)?
     let near = try { seek(mut s, to - n)?; true } catch { _ => false }
     if !near { from_start(mut s, to - n)? }
@@ -50,13 +68,18 @@ priv fn gone_over(mut s: daemon.Scene, n: u64, each: (mut stage.Run, camera.Look
 }
 
 /// `pane` is the name of one of the pictures that the picture is made of, or empty for the whole.
-pub fn Scene.reel(mut s: daemon.Scene, n: u64, pane: str, on_chip: u64) -> daemon.Reel needs { daemon.Stage } fails { cmd.Refusal } {
+pub fn Scene.reel(mut s: daemon.Scene, n: u64, pane: str, on_chip: u64, whole: bool) -> daemon.Reel needs { daemon.Stage } fails { cmd.Refusal } {
     let frames: Vec<gfx.Frame> = []
     let laid: Vec<stage.Laid> = []
     let kept: Option<stage.Stage> = try s.lit.pop()
     if kept is .None && !s.shown.is_empty() { kept = beside<stage.Stage>(mut s) { mut r => stage.Stage.new(r) } }
     let had: Vec<stage.Stage> = []
-    if move kept is .Some(x) { had.push(move x) }
+    if move kept is .Some(x) {
+        // A fresh scene is uploaded once before the reel, just as it is before play.
+        // Keep changes of place and a renderer already in use on their usual path.
+        if s.elsewhere.is_empty() && on_chip != s.chip { x.prime() }
+        had.push(move x)
+    }
     let count: u64 = 0
     // The places that the game comes through, in their order: each has its own stage, made where there is none of it.
     let (of, at): (Vec<sim.Name>, u64) = ([sim.Name.of(s.level)], 0)
@@ -78,7 +101,7 @@ pub fn Scene.reel(mut s: daemon.Scene, n: u64, pane: str, on_chip: u64) -> daemo
             // It may come and go: what is not there is not in the film, whose size is that of the first.
             if r.only(pane, LIT) is .Some((its, shape)) { seen = its; if frames.is_empty() { size = fitted(shape, gfx.Size { width: LIT.width, height: LIT.height }) } } else { shown = false }
         }
-        if count % 2 == 0 && shown {
+        if (whole || count % 2 == 0) && shown {
             frames.push(had[at].frame(r, seen, look, 1.0, false, stage.Corner {}))
             let on = r.laid(seen, 1.0)
             if !pane.is_empty() { on.only(pane) }
@@ -97,19 +120,49 @@ pub fn Scene.reel(mut s: daemon.Scene, n: u64, pane: str, on_chip: u64) -> daemo
     if move kept_now is .Some(x) { s.lit.clear(); s.lit.push(move x) }
     match done { .Ok(_) => {}, .Err(r) => fail r }
     if frames.is_empty() { fail not(.BadView, "there was no pane `$pane` in the picture in these ticks", "look") }
-    daemon.Reel { from_tick: s.world.tick - n + 1, to_tick: s.world.tick, mark: if first < marks.len() { marks[first] } else { mark }, put: move put, turns: move changes, frames: move frames, laid: move laid, screen: if s.shown.is_empty() { stage.Dressing {} } else { s.shown[0].room.screen.clone() }, light: s.drawn_with(), size }
+    daemon.Reel { whole, from_tick: s.world.tick - n + 1, to_tick: s.world.tick, mark: if first < marks.len() { marks[first] } else { mark }, put: move put, turns: move changes, frames: move frames, laid: move laid, screen: if s.shown.is_empty() { stage.Dressing {} } else { s.shown[0].room.screen.clone() }, light: s.drawn_with(), size }
 }
 
-pub fn Scene.hear(mut s: daemon.Scene, n: u64) -> daemon.Hearing needs { daemon.Stage } fails { cmd.Refusal } {
+pub fn Scene.hear(mut s: daemon.Scene, n: u64, alone: bool) -> daemon.Hearing needs { daemon.Stage, std.sys.Fs } fails { cmd.Refusal } {
     let from = std.num.max(s.world.tick, n) - n
-    // Made in the first of these ticks: that may be in another place of the game than the last.
+    // Made in the first of these ticks: that may be in another place of the game than the last. Which groups there are is known then too: each has ears of its own, and all of them hear the same ticks.
     let ears: Vec<stage.Ear> = []
-    gone_over(mut s, n) { mut r, look => if ears.is_empty() { ears.push(stage.Ear.new(r.room, from + 1, n)) }; ears[0].follows(mut r, look) }?
+    let parts: Vec<(str, stage.Ear)> = []
+    gone_over(mut s, n) { mut r, look =>
+        if ears.is_empty() {
+            ears.push(stage.Ear.new(r.room, from + 1, n))
+            if alone {
+                for g in r.voiced.mix.groups { parts.push((g.name.clone(), stage.Ear.of_group(r.room, from + 1, n, g.name))) }
+                parts.push(("the rest", stage.Ear.of_group(r.room, from + 1, n, "")))
+            }
+        }
+        let seen = ears[0].follows(mut r, look)
+        for i in 0..parts.len() { parts[i].1.tick_filed(r, seen) }
+    }?
     if ears.is_empty() { ears.push(stage.Ear.new(s.shown[0].room, from + 1, n)) }
     let ear: view stage.Ear = ears[0]
-    let clip = ear.clip("${s.level}, ticks ${from + 1} to ${from + n}")
-    let drawn = sound.spectrogram(clip, 1200, 400)
-    daemon.Hearing { from_tick: from + 1, to_tick: from + n, heard: ear.judged(clip), wav: sound.wav_encode(clip, .Pcm24), picture: gfx.png(drawn.pixels, gfx.Size { width: drawn.w, height: drawn.h }) }
+    let named = "${s.level}, ticks ${from + 1} to ${from + n}"
+    let clip = ear.clip(named)
+    let drawn = ear.picture(clip)
+    daemon.Hearing { from_tick: from + 1, to_tick: from + n, heard: ear.judged(clip), wav: sound.wav_encode(clip, .Pcm24), picture: gfx.png(drawn.pixels, gfx.Size { width: drawn.w, height: drawn.h }), alone: [(p.0.clone(), sound.wav_encode(p.1.clip("$named, ${p.0} alone"), .Pcm24)) for p in parts] }
+}
+
+/// What the last `n` ticks are in one seat's hand. The second before them is mixed too, so that what goes on there is already up.
+pub fn Scene.feel(mut s: daemon.Scene, n: u64, seat: u32) -> daemon.Handing needs { daemon.Stage, std.sys.Fs } fails { cmd.Refusal } {
+    let from = std.num.max(s.world.tick, n) - n
+    let hand = stage.Touching.new(from + 1, seat)
+    let ears: Vec<stage.Ear> = []
+    gone_over(mut s, if n > s.world.tick { n } else { std.num.min(n + 60, s.world.tick) }) { mut r, look =>
+        // What follows a sound is felt as loud as it is heard: ears of its own, from the first tick on that asks for them.
+        if stage.Touching.wants_ears(r) || !ears.is_empty() {
+            if ears.is_empty() { ears.push(stage.Ear.new(r.room, from + 1, n)) }
+            let _ = ears[0].follows(mut r, look)
+            ears[0].gives_lows(mut r)
+        }
+        hand.tick(r)
+    }?
+    let drawn = hand.picture()
+    daemon.Handing { from_tick: from + 1, to_tick: from + n, handed: hand.judged(), picture: gfx.png(drawn.pixels, gfx.Size { width: drawn.w, height: drawn.h }) }
 }
 
 /// Twelve pictures of a film on one sheet, four beside one another, each in its own shape.

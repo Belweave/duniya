@@ -1,0 +1,133 @@
+namespace sound
+
+/// A wide sound in which no two moments are alike, packed: 1.5 s at 32 kHz, nine parts and a piece.
+fn aired(ch: u64) -> Vec<u8> {
+    let (r, n) = (Rng.new(11), 48000u64)
+    let l: Vec<f32> = [0.4 * (TAU * (300.0 + i.to_f32() * 0.01) * i.to_f32() / 32000.0).sin() + 0.02 * r.both() for i in 0..n]
+    let c = if ch == 2 { Clip.stereo("aired", l.clone(), [0.3 * (TAU * 777.0 * i.to_f32() / 32000.0).sin() for i in 0..n]) } else { Clip.mono("aired", move l) }
+    c.rate = 32000
+    qoa_encode(c)
+}
+fn whole(b: [u8]) -> Clip needs { std.test.Asserts } { match decode("aired", b) { .Ok(c) => c.clone(), .Err(why) => { std.test.fail_msg(why); Clip {} } } }
+fn on_reel(b: [u8]) -> Reel needs { std.test.Asserts } { match reel("aired", b[0..16], b.len()) { .Ok(r) => r.clone(), .Err(why) => { std.test.fail_msg(why); Reel { name: "", rate: 0, channels: 0, frames: 0, bytes: 0 } } } }
+fn fed(mut m: Mixer, b: [u8]) -> u64 { let n: u64 = 0; while m.wants() is .Some(w) { let _ = m.brings(w, b[w.at..w.at + w.len]); n += 1 }; n }
+/// Plays it for so many ticks, and brings it what it wants before each.
+fn heard_long(b: [u8], p: Play, ticks: u64) -> Vec<f32> needs { std.test.Asserts } {
+    let m = Mixer.new()
+    let s = m.add_long(on_reel(b))
+    let _ = m.play(s, p)
+    let (out, part): (Vec<f32>, [f32; 1600]) = ([], [0.0; 1600])
+    for _ in 0..ticks { let _ = fed(mut m, b); m.render(mut part); for x in part { out.push(x) } }
+    out
+}
+fn heard_whole(b: [u8], p: Play, ticks: u64) -> Vec<f32> needs { std.test.Asserts } {
+    let m = Mixer.new()
+    let c = whole(b)
+    // One that goes round is told where, or it reads three samples of nothing at its end; a long one does not need it.
+    if p.looped { c.loop_end = c.frames() }
+    let s = m.add(move c)
+    let _ = m.play(s, p)
+    let out: Vec<f32> = Vec.filled(ticks * 1600, 0.0f32)
+    m.render(mut out)
+    out
+}
+fn furthest(a: [f32], b: [f32]) -> f32 { let d: f32 = 0.0; for i in 0..std.num.min(a.len(), b.len()) { d = std.f32.max(d, (a[i] - b[i]).abs()) }; if a.len() == b.len() { d } else { 9.0 } }
+fn loudest(a: [f32]) -> f32 { let d: f32 = 0.0; for x in a { d = std.f32.max(d, x.abs()) }; d }
+
+test "a long sound comes out as the same file held whole" {
+    let (one, two) = (aired(1), aired(2))
+    let somewhere = Option<Place>.Some(Place { pos: Vec3.new(2.0, 0.0, -1.0) })
+    let ways: Vec<(str, Play)> = [("plain", Play {}), ("higher", Play { pitch: 1.37 }), ("lower", Play { pitch: 0.61, from: 0.4 }), ("placed", Play { place: somewhere }), ("looped", Play { looped: true, pitch: 1.1 }), ("round", Play { round: .Some((0.3, 0.9)) }), ("begun before", Play { since: .Some(-9000i64) })]
+    for (name, p) in ways { for b in [one.clone(), two.clone()] {
+        let (x, y) = (heard_long(b, p, 130), heard_whole(b, p, 130))
+        assert loudest(y) > 0.05
+        let far = furthest(x, y)
+        let worst = 0u64
+        for i in 0..x.len() { if (x[i] - y[i]).abs() > (x[worst] - y[worst]).abs() { worst = i } }
+        // At the turn of a loop the whole one takes the sample before its first for nothing, where the long one has the last: a hundredth at one sample; and within the blend of a round it looks over the seam.
+        if far > (if p.looped { 0.01f32 } else if p.round is .Some(_) { 0.001 } else { 0.00002 }) { std.test.fail_msg("$name: the two differ by $far, most at sample ${worst / 2} of ${x.len() / 2}") }
+    } }
+}
+
+test "a part that does not come is a silence without a click; a broadcast is then where it would be, a record where it stopped" {
+    let b = aired(1)
+    for timed in [true, false] {
+        let m = Mixer.new()
+        let s = m.add_long(on_reel(b))
+        let _ = m.play(s, Play { since: if timed { .Some(0i64) } else { .None } })
+        let (out, part): (Vec<f32>, [f32; 1600]) = ([], [0.0; 1600])
+        for t in 0..80u64 { if t < 12 || t >= 60 { let _ = fed(mut m, b) }; m.render(mut part); for i in 0..800u64 { out.push(part[i * 2]) } }
+        // No step in it that the sound itself does not have.
+        let w = heard_whole(b, Play {}, 80)
+        let (steepest, own) = (0.0f32, 0.0f32)
+        for i in 1..out.len() { steepest = std.f32.max(steepest, (out[i] - out[i - 1]).abs()); own = std.f32.max(own, (w[i * 2] - w[i * 2 - 2]).abs()) }
+        assert steepest <= own * 1.05
+        // Four parts were there: from 0.8 s to 1.0 nothing is heard.
+        assert loudest(out[41000..47900]) == 0.0
+        assert loudest(out[48500..56000]) > 0.2
+        let as_whole = furthest([out[i] for i in 49000..50000u64], [w[i * 2] for i in 49000..50000u64])
+        if timed { assert as_whole < 0.0001 } else { assert as_whole > 0.1 }
+    }
+}
+
+test "who is not heard wants nothing, and all that is read has one store" {
+    let b = aired(1)
+    let m = Mixer.new()
+    assert m.wants() is .None && m.kept.is_empty()
+    let all = [m.add_long(on_reel(b)) for _ in 0..40u64]
+    let voices = [m.play(s, Play { gain: 0.0, looped: true }) for s in all]
+    let out: [f32; 1600] = [0.0; 1600]
+    for _ in 0..5u64 { m.render(mut out); assert fed(mut m, b) == 0 }
+    m.set_gain(voices[7], 0.5, 0.01)
+    assert fed(mut m, b) == AHEAD_PARTS
+    for _ in 0..200u64 { let _ = fed(mut m, b); m.render(mut out) }
+    assert m.kept.len() == KEEPS && loudest(out) > 0.1
+    // It is where it would be: nobody heard it for five ticks, and it went on.
+    assert m.torn == 0
+}
+
+test "a damaged part is a silence that is counted, and what is no long sound is refused in words" {
+    let b = aired(1)
+    let m = Mixer.new()
+    let s = m.add_long(on_reel(b))
+    let _ = m.play(s, Play {})
+    let .Some(w) = m.wants() else { std.test.fail_msg("it wants nothing"); return }
+    assert w.part == 0 && w.at == 8
+    let bad = b[w.at..w.at + w.len].to_vec()
+    bad[4] = 0
+    assert !m.brings(w, bad) && m.torn == 1
+    assert !m.brings(Want { part: 1, ..w }, b[0..100]) && m.torn == 2
+    let out: [f32; 1600] = [0.0; 1600]
+    m.render(mut out)
+    assert loudest(out) == 0.0
+    for (head, bytes, word) in [(b[0..10].to_vec(), 10u64, "cut short"), (b[0..16].to_vec(), 5000, "cut short"), ([65u8 for _ in 0..16u64], 99, "no QOA")] {
+        match reel("x", head, bytes) { .Ok(_) => std.test.fail_msg("taken"), .Err(why) => assert why.contains(word) }
+    }
+}
+
+@budget(max_heap_allocs: 0) fn plays_on(mut m: Mixer, b: [u8], ticks: u64, mut out: [f32]) {
+    for _ in 0..ticks { while m.wants() is .Some(w) { let _ = m.brings(w, b[w.at..w.at + w.len]) }; m.render(mut out) }
+}
+test "bringing a part and mixing it ask for no memory" {
+    let b = aired(2)
+    let m = Mixer.new()
+    let s = m.add_long(on_reel(b))
+    for i in 0..6u64 { let _ = m.play(s, Play { looped: true, pitch: 1.0 + i.to_f32() * 0.1, place: .Some(Place { pos: Vec3.new(i.to_f32(), 0.0, 1.0) }) }) }
+    let out: [f32; 1600] = [0.0; 1600]
+    plays_on(mut m, b, 120, mut out)
+    assert loudest(out) > 0.05
+}
+
+test "twenty that are heard at once do not read one another's parts away: each part is brought once" {
+    let b = aired(1)
+    let m = Mixer.new()
+    let s = m.add_long(on_reel(b))
+    // Each somewhere else in the sound, so that they share little: 48,000 samples are ten parts, and what goes round comes back to them.
+    let all = [m.add_long(on_reel(b)) for _ in 0..20u64]
+    for i in 0..20u64 { let _ = m.play(all[i], Play { looped: true, from: i.to_f32() * 0.06, gain: 0.1 }) }
+    let (out, brought): ([f32; 1600], u64) = ([0.0; 1600], 0)
+    for _ in 0..60u64 { brought += fed(mut m, b); m.render(mut out) }
+    // A second of it is some seven parts for each, with the four it begins with, and at the turn one more.
+    if brought > 20 * 13 { std.test.fail_msg("$brought parts were brought in a second") }
+    assert loudest(out) > 0.05 && s.id > 0
+}

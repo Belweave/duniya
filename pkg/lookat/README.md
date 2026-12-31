@@ -1,12 +1,12 @@
 # lookat
 
-A look at one GLB file, for a person or an agent that was given one:
+A look at one GLB or FBX file, for a person or an agent that was given one:
 
 ```sh
-pkg/glb/tools/look-at.sh FILE.glb [--picture OUT.png [--clip NAME]] [--max-mb N]
+pkg/glb/tools/look-at.sh FILE.glb|FILE.fbx [--picture OUT.png [--clip NAME]] [--max-mb N]
 ```
 
-It prints a receipt: what [`glb`](../glb/README.md) read, what was left behind, what the judge says, and what nobody checked. Exit 0: read,
+It prints a receipt: what [`glb`](../glb/README.md) read, what an FBX was before it became a GLB ([`bring`](../bring/README.md)), what was left behind, what the judge says, and what nobody checked. Exit 0: read,
 also when the judge found faults. 1: refused. 2: called wrongly. 3: read, but the picture that was asked for could not be made. It is a package of its own because it opens a file and `glb` may not.
 
 It also says what the thing would be in a level, standing for good and loose: what one bumps into and why, and what it weighs ([`props`](../props/README.md)).

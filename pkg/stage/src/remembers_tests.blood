@@ -1,0 +1,99 @@
+/// What a run keeps of its ticks, with the game of three places from `places_tests.blood`: all of them, the last ones, none.
+namespace stage
+
+/// A minute that goes through all three places, and by the way out of them again.
+fn a_minute(tick: u64) -> sim.Input {
+    let i = stick(0, 127, (tick % 600).to_f32() * 0.01)
+    let doors = [PAD_EAST, PAD_SOUTH, PAD_EAST, PAD_EAST]
+    if tick % 200 == 150 { i.hands = .Some(sim.Hands { buttons: doors[(tick / 200) % 4], ..i.hands ?? sim.Hands {} }) }
+    i
+}
+fn kept_so(how: Remembers, ticks: u64) -> Played needs { VisitDoors, api.Ask, play.Line, std.test.Asserts } fails { NoPlace, live.Failed, api.Refused, Stopped } {
+    let p = at_visit(0)?
+    p.r.remembers = how
+    for i in 0..ticks {
+        p.go(1, a_minute(i))?
+        // Of the last ones never fewer than were asked for, after whichever tick somebody asks, and half as many again at most.
+        if how is .Last(n) { let had = p.r.tape.len() - p.r.tape.first(); if had < std.num.min(n, i + 1) || had > n + n / 2 { std.test.fail_msg("of the last $n ticks there are $had after ${i + 1}") } }
+    }
+    p
+}
+
+test "remembers: the world is the same whatever is kept of it, and with nothing kept nothing grows" {
+    provide { std.Unsafe } { provide { VisitDoors, api.Ask, play.Line } {
+        let (all, tape, last, none) = (kept_so(.All, 1500)?, kept_so(.Tape, 1500)?, kept_so(.Last(300), 1500)?, kept_so(.Nothing, 1500)?)
+        let hash = all.r.hash_now(all.s) ?? 0
+        assert hash != 0 && last.r.hash_now(last.s) == .Some(hash) && none.r.hash_now(none.s) == .Some(hash)
+        assert all.r.hashes.len() == 1500 && all.r.hashes[1499] == hash && all.r.tape.first() == 0 && all.r.wholes.is_empty()
+        // All of the tape, and its last tick's hash for the asking.
+        assert tape.r.hashes.is_empty() && tape.r.tape.first() == 0 && tape.r.tape.hash() == all.r.tape.hash() && tape.r.saved(tape.s) == all.r.saved(all.s)
+        assert all.r.saved(all.s) == .Some(world.Saved { tick: 1500, hash }) && none.r.saved(none.s) is .None && last.r.saved(last.s) == all.r.saved(all.s)
+        // The last record is there for the next tick, and no other.
+        assert none.r.hashes.is_empty() && none.r.wholes.is_empty() && none.r.tape.len() == 1500 && none.r.tape.first() == 1499
+        assert last.r.wholes.len() <= 4
+        assert last.r.hashes.is_empty() && last.r.wholes[0].tick == last.r.tape.first()
+        for i in last.r.tape.first()..1500 { assert last.r.tape.at(i).input(0) == all.r.tape.at(i).input(0) && last.r.tape.at(i).edits == all.r.tape.at(i).edits }
+        // Of a short play there is all of it, and one that made no tick has none.
+        let short = kept_so(.Last(300), 200)?
+        assert short.r.tape.first() == 0
+        short.s.close(); tape.s.close(); all.s.close(); last.s.close(); none.s.close()
+    } }
+}
+
+test "remembers: what is kept becomes a file that is played to the same world, from its beginning or from where it begins" {
+    provide { std.Unsafe } { provide { VisitDoors, api.Ask, play.Line } {
+        for how in [Remembers.All, .Tape, .Last(300)] {
+            let p = kept_so(how, 1400)?
+            let bytes = p.r.tape_file(p.s, "street", 9, "92f6f840903a5e70") ?? []
+            let file = world.TapeFile.parse(bytes)?
+            assert file.level == "street" && file.start == 9 && file.tape.len() == 1400 && (file.tape.first() == 0) == (how is .All | .Tape) && file.whole.is_empty() == (how is .All | .Tape)
+            let .Some(saved) = file.saved else { std.test.fail_msg("no hash was saved with it"); return }
+            let q = at_visit(0)?
+            q.r.taped = true
+            q.r.goes_on_from(q.s, file)?
+            assert q.r.room.world.tick == file.tape.first()
+            for i in file.tape.first()..1400 { let rec = file.tape.at(i); q.r.edits = rec.edits.to_vec(); q.r.tick(rec.input(0), q.s)? }
+            if q.r.hash_now(q.s) != .Some(saved.hash) || p.r.hash_now(p.s) != .Some(saved.hash) { std.test.fail_msg("$how: it is another world at its end") }
+            assert q.r.room.called == p.r.room.called && q.r.hashes.len() == 1400 - file.tape.first() && q.visit().n == p.visit().n
+            // And what it keeps itself is that file again.
+            assert q.r.tape_file(q.s, "street", 9, "92f6f840903a5e70") == .Some(bytes)
+            p.s.close(); q.s.close()
+        }
+        let none = kept_so(.Nothing, 40)?
+        assert none.r.tape_file(none.s, "street", 9, "92f6f840903a5e70") is .None
+        none.s.close()
+    } }
+}
+
+test "remembers: a number that is none stops the run in the same words with nothing kept, and what is kept of it ends with that tick and says no hash" {
+    provide { std.Unsafe } { provide { VisitDoors, api.Ask, play.Line } {
+        let said: Vec<str> = []
+        for how in [Remembers.All, .Tape, .Last(300), .Nothing] {
+            let p = kept_so(how, 100)?
+            let w = p.r.room.world.walkers[0]
+            w.look = 0.0 / 0.0
+            p.r.room.world.walkers[0] = w
+            match try p.r.tick(sim.Input {}, p.s) { .Ok(_) => std.test.fail_msg("$how: it went on"), .Err(Stopped { why }) => said.push(why.clone()) }
+            let file = p.r.tape_file(p.s, "street", 9, "92f6f840903a5e70")
+            if how is .Nothing { assert file is .None } else {
+                let f = world.TapeFile.parse(file ?? [])?
+                assert f.saved is .None && f.tape.len() == 101
+            }
+            p.s.close()
+        }
+        assert said[0].contains("is not a number") && said[1] == said[0] && said[2] == said[0] && said[3] == said[0]
+    } }
+}
+
+test "remembers: a finished game keeps what it asked for and while it is made all is kept, unless it wants none; and that it hands out is known until somebody did" {
+    assert remembers(.WhileMade, true) == .Nothing && remembers(.All, true) == .Tape && remembers(.Last(5.0), true) == .Last(18000) && remembers(.Never, true) == .Nothing
+    assert remembers(.WhileMade, false) == .Tape && remembers(.All, false) == .Tape && remembers(.Last(5.0), false) == .Tape && remembers(.Never, false) == .Nothing
+    let r = a_run()?
+    assert !r.hands_out
+    let g = kit.Say {}
+    g.hands_out_tape()
+    r.heed(.Some(g.clone()))
+    g.begin()
+    r.heed(.Some(g))
+    assert r.hands_out
+}

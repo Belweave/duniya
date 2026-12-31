@@ -147,7 +147,7 @@ the player's camera. What each motion is made of and how it looks is in [chapter
 
 ## How a picture is made
 
-`pkg/stage/src/hand.blood`, `Hand.frame`, once a refresh of the display. There is one such loop: `src/main.blood` takes edits of the game before a
+`pkg/stage/src/hand.blood`, `Hand.frame`, once a refresh of the display. There is one such loop: `program/src/main.blood` takes edits of the game before a
 tick of it, and the app of `app/` does not, nor does the page of `app/page`.
 
 1. The pad, the keys and the mouse are read. The look turns by them at once, and this very picture shows it.
@@ -161,7 +161,7 @@ The walker is therefore seen up to a tick late, and the look is not. Neither the
 
 ## What is written
 
-`out/session.tape` and `out/session.log`, every 30 seconds and at the end. The log has the mark of the room it was made in (a hash
+By the room as it is built here, `walk.sh`; the finished app and the page keep nothing of a play ([D-194](../../docs/decisions.md)). `out/session.tape` and `out/session.log`, every 30 seconds and at the end. The log has the mark of the room it was made in (a hash
 of the world as it is built, before anybody has moved in it), the image the game half began on, a line
 `swap TICK ID` for each edit that was taken, and the hash of both halves after every tick. The images are kept in `out/kept` by the
 id of their sources, so a session with edits in it plays again too. On a machine without those images the sources as they are now

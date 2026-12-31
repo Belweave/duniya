@@ -101,6 +101,9 @@ pub service Stage {
     /// Both halves as they are, into a snapshot.
     fn pack(s: play.Session, mut w: sim.World, mut into: sim.Snapshot) fails { cmd.Refusal };
     fn unpack(s: play.Session, mut w: sim.World, snap: sim.Snapshot) fails { cmd.Refusal };
+    /// The same as bytes that a tape's file has with it (`play.Session.whole`).
+    fn whole(s: play.Session, mut w: sim.World) -> Vec<u8> fails { cmd.Refusal };
+    fn take_whole(s: play.Session, mut w: sim.World, data: [u8]) fails { cmd.Refusal };
     fn note(mut r: play.Rewind, s: play.Session, mut w: sim.World) fails { cmd.Refusal };
     /// Both halves as they were after `tick`, by the image that runs now.
     fn seek(mut r: play.Rewind, s: play.Session, mut w: sim.World, tape: sim.Tape, tick: u64) fails { cmd.Refusal };
@@ -121,6 +124,8 @@ pub service Stage {
     fn place_of(s: play.Session) -> Option<stage.Said>;
     /// Asks the game what it says after a tick, for what follows the world.
     fn asks(s: play.Session, mut w: sim.World, mut r: stage.Run);
+    /// Asks it what these feet sound like, which have just come down.
+    fn falls(s: play.Session, mut w: sim.World, feet: Vec<kit.Foot>) -> Vec<kit.Voice>;
     /// Asks it for its screen, for another picture than it was told of.
     fn screen(s: play.Session, mut w: sim.World, mut r: stage.Run, frame: kit.Frame);
     /// Somebody goes everywhere from the world as it is; it is given back as it was.
@@ -162,6 +167,8 @@ pub layer Stage.None: Stage needs { std.sys.Fs } {
     fn missed(_s: play.Session) -> Option<(str, u32)> { .None }
     fn pack(_s: play.Session, mut _w: sim.World, mut _into: sim.Snapshot) fails { cmd.Refusal } { fail no_stage("a snapshot") }
     fn unpack(_s: play.Session, mut _w: sim.World, _snap: sim.Snapshot) fails { cmd.Refusal } { fail no_stage("a restore") }
+    fn whole(_s: play.Session, mut _w: sim.World) -> Vec<u8> fails { cmd.Refusal } { fail no_stage("a snapshot") }
+    fn take_whole(_s: play.Session, mut _w: sim.World, _data: [u8]) fails { cmd.Refusal } { fail no_stage("a restore") }
     fn note(mut _r: play.Rewind, _s: play.Session, mut _w: sim.World) fails { cmd.Refusal } { fail no_stage("a snapshot") }
     fn seek(mut _r: play.Rewind, _s: play.Session, mut _w: sim.World, _tape: sim.Tape, _tick: u64) fails { cmd.Refusal } { fail no_stage("a rewind") }
     fn take(mut s: play.Session, _id: str) -> live.Receipt { live.Receipt.refused(.Load, "this process runs no image", "", 0) }
@@ -173,6 +180,7 @@ pub layer Stage.None: Stage needs { std.sys.Fs } {
     fn place(_plan: daemon.GamePlan, _id: str) -> daemon.Placed fails { cmd.Refusal } { fail no_stage("a game's own place") }
     fn place_of(_s: play.Session) -> Option<stage.Said> { .None }
     fn asks(_s: play.Session, mut _w: sim.World, mut _r: stage.Run) {}
+    fn falls(_s: play.Session, mut _w: sim.World, _feet: Vec<kit.Foot>) -> Vec<kit.Voice> { [] }
     fn screen(_s: play.Session, mut _w: sim.World, mut _r: stage.Run, _frame: kit.Frame) {}
     fn roam(_s: play.Session, mut _w: sim.World, _level: kit.Level, _hands: kit.Hands, _named: Vec<phys.Body>, _plan: stage.Roam) -> stage.Roamed fails { cmd.Refusal } { fail no_stage("a search") }
     fn id_now(_plan: daemon.GamePlan) -> str { "" }
@@ -219,6 +227,12 @@ pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, props.Files
     fn unpack(s: play.Session, mut w: sim.World, snap: sim.Snapshot) fails { cmd.Refusal } {
         try { s.restore(mut w, snap)? } catch { _ => fail stage_said("the two halves could not be put back") }
     }
+    fn whole(s: play.Session, mut w: sim.World) -> Vec<u8> fails { cmd.Refusal } {
+        try { s.whole(mut w)? } catch { _ => fail stage_said("the two halves could not be read at tick ${w.tick}") }
+    }
+    fn take_whole(s: play.Session, mut w: sim.World, data: [u8]) fails { cmd.Refusal } {
+        try { s.take_whole(mut w, data)? } catch { _ => fail stage_said("the world that the tape begins with could not be taken: it is of another level, or this image does not read its state") }
+    }
     fn note(mut r: play.Rewind, s: play.Session, mut w: sim.World) fails { cmd.Refusal } {
         try { r.note(s, mut w)? } catch { _ => fail stage_said("the two halves could not be read at tick ${w.tick}") }
     }
@@ -252,13 +266,14 @@ pub layer Stage.Play: Stage needs { live.Loader, api.Ask, play.Line, props.Files
         let now = live.id_of(image.path) ?? ""
         if !id.is_empty() && now != id { fail not(.ImageMissing, "the game's image $id is not kept on this machine (${sources.kept}), and the game's sources here build $now, another image", "put the game's sources back as they were for $id; or load the level again for a new world") }
         let asked = try { stage.asked_of(image)? } catch { stage.NoPlace { why } => fail not(.GameRefused, why, "build the program again, `duniya daemon-stop`, then load again") }
-        let said: Option<stage.Said> = match move asked { .Some(s) => .Some(try { s.with_models()?.with_own(image)? } catch { stage.NoPlace { why } => fail refused_place(why) }), .None => .None }
+        let said: Option<stage.Said> = match move asked { .Some(s) => .Some(try { s.with_models()?.with_own(image)?.with_all_pages()? } catch { stage.NoPlace { why } => fail refused_place(why) }), .None => .None }
         let clips: Vec<u8> = if !plan.clips.is_empty() && there(plan.clips) { std.sys.Fs.read(plan.clips) ?? [] } else { [] }
         let own: Vec<Vec<sound.Clip>> = if said is .Some(s) && ill_made(s) is .None { try { stage.sounds_of_all(s, plan.folder())? } catch { stage.NoPlace { why } => fail refused_place(why) } } else { [] }
         daemon.Placed { id: now, said: move said, clips, own: move own, build_ns: ns }
     }
     fn place_of(s: play.Session) -> Option<stage.Said> { try { stage.asked_of(s.live.image)? } catch { _ => .None } }
     fn asks(s: play.Session, mut w: sim.World, mut r: stage.Run) { r.asks(mut w, s) }
+    fn falls(s: play.Session, mut w: sim.World, feet: Vec<kit.Foot>) -> Vec<kit.Voice> { stage.falls_by(s, mut w, feet) }
     fn screen(s: play.Session, mut w: sim.World, mut r: stage.Run, frame: kit.Frame) { r.screen_of(mut w, s, frame) }
     fn roam(s: play.Session, mut w: sim.World, level: kit.Level, hands: kit.Hands, named: Vec<phys.Body>, plan: stage.Roam) -> stage.Roamed fails { cmd.Refusal } {
         try { stage.roams(s, mut w, level, hands, named, plan)? } catch {

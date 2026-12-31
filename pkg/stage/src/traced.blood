@@ -1,0 +1,304 @@
+/// What `listen` tells of each voice, for one with no ears: when it was there, how loud it was at the ears, how high and which way that went, what drowned it, whether it gave way to others, and
+/// whether it began when the game said. Every number is measured where the voice goes into the mix; only the ears of a run that is listened to do that.
+namespace stage
+
+/// A voice in one tick.
+@derive(Copy) struct Heeded { power: f32, bands: [f32; 24], high: f32, hz: bool, metres: f32, blocked: f32, left: bool, here: bool }
+struct Trace { name: str, id: Option<u64>, group: str, slot: u64, gen: u32, from: u64, rows: Vec<Heeded> = [], open: bool = true
+    /// How far from the nearest quarter of a beat it began, in seconds, if the game says its time.
+    off: Option<f32> = .None
+    /// It is made of a wave that has edges, a saw or a square: they are its sound.
+    edged: bool = false }
+struct GroupTrace { name: str, loud: Vec<f32> = [], down: f32 = 0.0 }
+
+pub struct Traced {
+    priv all: Vec<Trace> = []
+    /// Which of them is in a slot of the mixer's: one more than its place.
+    priv at: Vec<u32> = []
+    priv groups: Vec<GroupTrace> = []
+    /// Moments of beats, as a part of a tick from the first that is kept; true for the first of a bar.
+    beats: Vec<(f32, bool)> = []
+}
+
+/// One voice of the receipt.
+@derive(std.Json, Show) pub struct HeardVoice {
+    pub what: str
+    /// The number that the game gave it, and its group; empty for the engine's own.
+    pub id: str
+    pub group: str
+    /// Seconds from the first tick that was listened to.
+    pub from: f32
+    pub to: f32
+    /// At the ears where it was loudest, in decibels.
+    pub level_db: f32
+    /// Turns a second as it began, as it ended, the least and the most; of a recording, times as high as it was made. Empty for noise.
+    pub pitch: Vec<f32>
+    pub pitch_in: str
+    /// Metres from the ears, the least and the most; empty for one with no place.
+    pub metres: Vec<f32>
+    /// For which part of its time something else was so much louder where it is loudest that nobody hears it, and what that was.
+    pub drowned: f32
+    pub drowned_by: str
+    /// Ticks in which there was no room for it.
+    pub gave_way: u64
+    /// Milliseconds from the nearest quarter of a beat (`kit.Mixed.beat`), below 0 early.
+    pub off_beat: Option<f32>
+}
+/// Whether its pitch is told in turns a second, and not in times as high as it was made.
+pub fn HeardVoice.in_hz(v: HeardVoice) -> bool { v.pitch_in == "hz" }
+@derive(std.Json, Show) pub struct HeardGroup {
+    pub name: str
+    pub level_db: f32
+    pub loudest_db: f32
+    pub ducked_db: f32
+    /// For which part of the time in which it sounds it stands 3 dB and more over everything else together, where on the scale it is itself: what must be heard leads. A group's own filter is not reckoned in.
+    pub leads: f32 = 0.0
+    /// The same on a loudspeaker as small as a phone's, that gives less and less of what is under 500 turns a second.
+    pub leads_small: f32 = 0.0
+}
+
+/// How long a while is for `HeardGroup.leads`, in ticks: about a beat. What is 25 dB under a group's loudest while is its ringing, and is not asked.
+const WHILE: u64 = 20
+const RINGS_ON: f32 = 0.003
+
+/// What is this much louder in the same part of the scale hides a voice there, as a factor of the power: 15 dB. And which parts count: those not more than 12 dB under its loudest.
+const HIDES: f32 = 31.6
+const COUNTS: f32 = 0.063
+
+/// After a tick was mixed, whose place among those kept is `n`.
+fn Traced.tick(mut t: Traced, mut m: sound.Mixer, h: Heard, r: Run, n: u64) {
+    if t.at.is_empty() { t.at = Vec.filled(sound.SLOTS, 0u32) }
+    let mix: view kit.Mixed = r.voiced.mix
+    let now = (r.room.world.tick.to_f64()) / 60.0
+    if mix.beat is .Some(song) {
+        let (a, b) = (song.beat_at(now), song.beat_at(now + 1.0 / 60.0))
+        let k = a.ceil()
+        while k < b { if k >= 0.0 { t.beats.push((n.to_f32() + ((k - a) / (b - a)).to_f32(), k.to_u64() % std.num.max(song.bar, 1).to_u64() == 0)) }; k += 1.0 }
+    }
+    // What a group does to all that is in it, it does to each: how loud it is said to be, and how far it is pushed down just now. Its filters are not reckoned in.
+    let through: Vec<(str, f32)> = []
+    for g in h.sounding.groups { for x in mix.groups { if x.name == g.name { let k = mix.gain * x.gain * std.f32.exp2(m.meter(g.bus).ducked_db * -0.16609640); through.push((g.name.clone(), k * k)) } } }
+    for (v, name) in m.voices() {
+        let slot = v.slot.to_u64()
+        let k = t.at[slot].to_u64()
+        if k == 0 || t.all[k - 1].gen != v.gen {
+            let (id, group, off): (Option<u64>, str, Option<f32>) = (.None, "", .None)
+            for g in h.sounding.going {
+                if g.voice != v { continue }
+                id = .Some(g.id)
+                for x in 0..r.voiced.said.len() { if r.voiced.said[x].id == g.id && r.voiced.of[x] == g.sound {
+                    group = r.voiced.said[x].group.clone()
+                    let began = r.voiced.said[x].on ?? now
+                    // One that is said a while before it begins is not late.
+                    if mix.beat is .Some(song) { let b = song.beat_at(began); off = .Some(((b - (b * 4.0).round() / 4.0) * 60.0 / song.a_minute).to_f32()) }
+                } }
+            }
+            t.all.push(Trace { name: name.clone(), id, group, slot, gen: v.gen, from: n, off, edged: is_edged(r.room.sounds, name) })
+            t.at[slot] = t.all.len().to_u32()
+        }
+        let i = t.at[slot].to_u64() - 1
+        if m.tells(v) is .Some(x) {
+            // One that has not begun is not there yet.
+            if !x.begun && t.all[i].rows.is_empty() { t.all[i].from = n + 1; continue }
+            let k = mix.gain * mix.gain
+            for g in through { if g.0 == t.all[i].group { k = g.1 } }
+            let bands = x.bands
+            for b in 0..24u64 { bands[b] *= k }
+            t.all[i].rows.push(Heeded { power: x.power * k, bands, high: if x.hz > 0.0 { x.hz } else { x.pitch }, hz: x.hz > 0.0, metres: x.metres, blocked: x.blocked, left: x.left_out, here: true })
+        }
+    }
+    for g in h.sounding.groups {
+        let at = t.groups.len()
+        for i in 0..t.groups.len() { if t.groups[i].name == g.name { at = i } }
+        if at == t.groups.len() { t.groups.push(GroupTrace { name: g.name.clone() }) }
+        let x = m.meter(g.bus)
+        t.groups[at].loud.push(x.rms_db)
+        t.groups[at].down = std.f32.max(t.groups[at].down, x.ducked_db)
+    }
+}
+
+/// Whether nothing of a voice is heard for the others: in every part of the scale where it is much itself, they are far louder. What sounds in one part hides some of the next as well, much more
+/// of what is higher (10 dB less a part) than of what is lower (27 dB less).
+fn Heeded.is_hidden(r: Heeded, all: [f32; 24]) -> bool {
+    let top: f32 = 0.0
+    for b in 0..24u64 { top = std.f32.max(top, r.bands[b]) }
+    let others = all
+    for b in 0..24u64 { others[b] = std.f32.max(all[b] - r.bands[b], 0.0) }
+    for b in 1..24u64 { others[b] = std.f32.max(others[b], others[b - 1] * 0.1) }
+    for k in 1..24u64 { let b = 23 - k; others[b] = std.f32.max(others[b], others[b + 1] * 0.002) }
+    for b in 0..24u64 { if r.bands[b] >= COUNTS * top && others[b] <= HIDES * r.bands[b] { return false } }
+    true
+}
+fn Trace.called(t: Trace) -> str { if t.id is .Some(i) { "${t.name} $i" } else { t.name.clone() } }
+
+/// A sound of the game's with all of its voices, before the judge.
+struct Judged { name: str, called: str, from: f32, voices: u64 = 0, heard: bool = false, gave: u64 = 0, ticks: u64 = 0, level: f32 = -180.0, by: str = "" }
+
+fn is_edged(sounds: Vec<kit.Sound>, name: str) -> bool {
+    for s in sounds { if s.name == name { for l in s.layers { if (l.form is .Saw | .Square | .Pulse { .. } | .Drawn { .. }) && l.pass != .Low { return true } } } }
+    false
+}
+/// A sudden step is no click while a voice with edges is heard: a chip tune is made of them. Those that are left are nobody's.
+fn Traced.clicks(t: Traced, all: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for at in all {
+        let n = (at * 60.0).to_u64()
+        let own = false
+        for x in t.all { if x.edged && n + 1 >= x.from && n <= x.from + x.rows.len() { for k in n - std.num.min(n, 1)..n + 2 { if k >= x.from && k - x.from < x.rows.len() && x.rows[k - x.from].power > 0.00001 { own = true } } } }
+        if !own { out.push(at) }
+    }
+    out
+}
+
+/// The list of the receipt, and what is wrong with a voice of the game's, in words.
+fn Traced.told(t: Traced, h: Heard, at: Vec<u64>, mut findings: Vec<str>) -> Vec<HeardVoice> {
+    let n = at.len()
+    let sums: Vec<[f32; 24]> = Vec.filled(n, [0.0f32; 24])
+    for x in t.all { for k in 0..x.rows.len() { if x.from + k < n { let s = sums[x.from + k]; for b in 0..24u64 { s[b] += x.rows[k].bands[b] }; sums[x.from + k] = s } } }
+    let out: Vec<HeardVoice> = []
+    let judged: Vec<Judged> = []
+    for i in 0..t.all.len() {
+        let x: view Trace = t.all[i]
+        if x.rows.is_empty() { continue }
+        let (whole, top): ([f32; 24], f32) = ([0.0; 24], 0.0)
+        for r in x.rows { for b in 0..24u64 { whole[b] += r.bands[b] }; top = std.f32.max(top, r.power) }
+        let b: u64 = 0
+        for k in 1..24u64 { if whole[k] > whole[b] { b = k } }
+        let (there, hidden, gave): (u64, u64, u64) = (0, 0, 0)
+        let hiding: Vec<u64> = []
+        for k in 0..x.rows.len() {
+            if x.from + k >= n { break }
+            if x.rows[k].left { gave += 1; continue }
+            // Its last ringing is always under something.
+            if x.rows[k].power < 0.001 * top { continue }
+            there += 1
+            if x.rows[k].is_hidden(sums[x.from + k]) { hidden += 1; hiding.push(x.from + k) }
+        }
+        let by = if hidden > 0 { t.loudest_at(hiding, b, i) } else { "" }
+        let first = x.rows[0].high
+        let (least, most, last, near, far) = (first, first, first, x.rows[0].metres, x.rows[0].metres)
+        for r in x.rows { least = std.f32.min(least, r.high); most = std.f32.max(most, r.high); last = r.high; near = std.f32.min(near, r.metres); far = std.f32.max(far, r.metres) }
+        let level = sound.to_db(std.f32.sqrt(top))
+        let part = if there > 0 { hidden.to_f32() / there.to_f32() } else { 0.0 }
+        let seconds = x.from.to_f32() / 60.0
+        // One that began before is heard in its end alone.
+        if x.id is .Some(_) && (x.from > 0 || x.rows.len() >= n) {
+            let at = judged.len()
+            for k in 0..judged.len() { if judged[k].name == x.name { at = k } }
+            if at == judged.len() { judged.push(Judged { name: x.name.clone(), called: x.called(), from: seconds }) }
+            let j = judged[at].clone()
+            j.voices += 1
+            if gave > 0 { j.gave += 1; j.ticks += gave }
+            let fault: u32 = if gave == x.rows.len() || level >= UNHEARD_DB && part <= 0.9 { 0 } else if level < UNHEARD_DB { 1 } else { 2 }
+            // Of what is over in three ticks nobody can say that it was under something.
+            if fault == 0 || fault == 2 && there <= 3 { j.heard = true } else if fault == 2 { j.by = by.clone() }
+            j.level = std.f32.max(j.level, level)
+            judged[at] = j
+        }
+        out.push(HeardVoice {
+            what: x.name.clone(), id: if x.id is .Some(k) { "$k" } else { "" }, group: x.group.clone(), from: seconds, to: (x.from + x.rows.len()).to_f32() / 60.0, level_db: level
+            pitch: [first, last, least, most], pitch_in: if x.rows[0].hz { "hz" } else { "times" }, metres: if far > 0.0 { [near, far] } else { [] }, drowned: part, drowned_by: by, gave_way: gave
+            off_beat: if x.off is .Some(o) { .Some(o * 1000.0) } else { .None }
+        })
+    }
+    // Of eight karts the farthest may well be under the nearest: only a sound that nobody hears in any of its voices is a fault.
+    for j in judged {
+        let who = if j.voices == 1 { "`${j.called}`" } else { "`${j.name}`, in all of its ${j.voices} voices" }
+        if j.gave > 0 { findings.push("GAVE WAY: ${if j.voices == 1 { "`${j.called}`" } else { "${j.gave} of the ${j.voices} voices of `${j.name}`" }} had no room for ${j.ticks} ticks in all, from ${j.from} s on: more sounds at once than `kit.Mixed.most`") }
+        if j.heard { continue }
+        findings.push(if j.by.is_empty() { "NOT HEARD: $who, from ${j.from} s on, is ${j.level} dB at the ears where it is loudest" } else { "DROWNED: $who, from ${j.from} s on, is under `${j.by}` all the time: 15 dB or more wherever on the scale it is itself" })
+    }
+    for (tick, of, id, by) in h.sounding.late { findings.push("LATE: the voice `${h.own.names[of.to_u64()]} $id` was said in tick $tick, ${(by * 1000.0).round().to_i64()} ms after the moment it was to begin: say it a tick or more before (`kit.Voice.on`)") }
+    out.sort_by { a, b => b.level_db.cmp(a.level_db) }
+    out
+}
+/// The name of what was loudest in a part of the scale over those ticks, but for the one at `but`.
+fn Traced.loudest_at(t: Traced, ticks: Vec<u64>, band: u64, but: u64) -> str {
+    let (best, name) = (0.0f32, "")
+    for i in 0..t.all.len() {
+        if i == but { continue }
+        let x: view Trace = t.all[i]
+        let sum: f32 = 0.0
+        for k in ticks { if k >= x.from && k - x.from < x.rows.len() { sum += x.rows[k - x.from].bands[band] } }
+        if sum > best { best = sum; name = x.called() }
+    }
+    name
+}
+/// Of the whiles in which a group sounds, how many it leads.
+fn Traced.leads(t: Traced, group: str, n: u64, small: bool) -> f32 {
+    let (own, rest): (Vec<[f32; 24]>, Vec<[f32; 24]>) = (Vec.filled(n / WHILE + 1, [0.0f32; 24]), Vec.filled(n / WHILE + 1, [0.0f32; 24]))
+    for x in t.all { for k in 0..x.rows.len() {
+        let at = (x.from + k) / WHILE
+        if x.from + k >= n || x.rows[k].left { continue }
+        let s = if x.group == group { own[at] } else { rest[at] }
+        for b in 0..24u64 { s[b] += x.rows[k].bands[b] * if small { of_small(b) } else { 1.0 } }
+        if x.group == group { own[at] = s } else { rest[at] = s }
+    } }
+    let sums = [sum24(o) for o in own]
+    let most: f32 = 0.0
+    for s in sums { most = std.f32.max(most, s) }
+    let (there, over): (u64, u64) = (0, 0)
+    for i in 0..own.len() {
+        if sums[i] <= most * RINGS_ON { continue }
+        there += 1
+        let (top, mine, others) = (0.0f32, 0.0f32, 0.0f32)
+        for b in 0..24u64 { top = std.f32.max(top, own[i][b]) }
+        for b in 0..24u64 { if own[i][b] >= 0.1 * top { mine += own[i][b]; others += rest[i][b] } }
+        if mine >= 2.0 * others { over += 1 }
+    }
+    if there > 0 { over.to_f32() / there.to_f32() } else { 0.0 }
+}
+fn sum24(x: [f32; 24]) -> f32 { let s: f32 = 0.0; for b in 0..24u64 { s += x[b] }; s }
+/// How much of a part of the scale a small loudspeaker gives, as a factor of the power: under 500 turns a second 12 dB less with each octave.
+fn of_small(part: u64) -> f32 { let hz = (sound.PARTS_OF_SCALE[part] + if part < 23 { sound.PARTS_OF_SCALE[part + 1] } else { 15500.0 }) * 0.5; let k = 500.0 / hz; 1.0 / (1.0 + k * k * k * k) }
+fn Traced.groups_told(t: Traced, n: u64) -> Vec<HeardGroup> {
+    let out: Vec<HeardGroup> = []
+    for g in t.groups {
+        let (sum, top) = (0.0f32, -180.0f32)
+        for x in g.loud { sum += std.f32.exp2(x * 0.33219281); top = std.f32.max(top, x) }
+        let (leads, leads_small) = (t.leads(g.name, n, false), t.leads(g.name, n, true))
+        out.push(HeardGroup { name: g.name.clone(), level_db: 10.0 * std.f32.log10(std.f32.max(sum / std.num.max(g.loud.len(), 1).to_f32(), 1.0e-18)), loudest_db: top, ducked_db: g.down, leads, leads_small })
+    }
+    out
+}
+/// What went wrong in the mixer itself.
+fn Ear.faults(e: Ear, mut findings: Vec<str>) {
+    if e.mixer.bad > 0 { findings.push("NO NUMBER: ${e.mixer.bad} voices were ended because a sample in them was none: a filter or a bend that was driven too far") }
+    if e.heard.sounding.bad > 0 { findings.push("NO NUMBER: `kit.wave` made ${e.heard.sounding.bad} samples that are none or beyond all sense: they were silence") }
+    if e.mixer.refused > 0 { findings.push("NO ROOM: ${e.mixer.refused} voices did not begin: ${sound.RIGS} made sounds and ${sound.SLOTS} voices can be there at once, heard or not") }
+    let (long, most) = (0u64, 0.0f32)
+    for x in e.held_back { if x > 6.0 { long += 1 }; most = std.f32.max(most, x) }
+    if long > 30 { findings.push("TOO LOUD: the limiter held the whole back by 6 dB or more for ${long.to_f32() / 60.0} s, by $most dB at the most: `kit.Mixed.loud`, or the groups") }
+}
+
+/// The picture: the whole, and a lane for each voice of the game's, or for the loudest of all if it says none.
+pub fn Ear.picture(e: Ear, c: sound.Clip) -> sound.Picture {
+    let own = false
+    for x in e.traced.all { if x.id is .Some(_) { own = true } }
+    let lanes: Vec<sound.Lane> = []
+    let n = e.at.len()
+    // Voices of one sound that follow one another share a lane.
+    let ends: Vec<u64> = []
+    for x in e.traced.all {
+        if x.rows.is_empty() || (own && x.id is .None) { continue }
+        let at = lanes.len()
+        for i in 0..lanes.len() { if ends[i] <= x.from && lanes[i].name == x.name { at = i; break } }
+        if at == lanes.len() {
+            if lanes.len() >= LANES { continue }
+            lanes.push(sound.Lane { name: x.name.clone(), from: 0, loud: [], high: [] })
+            ends.push(0)
+        }
+        let l: Vec<f32> = std.mem.take(mut lanes[at].loud)
+        let g: Vec<f32> = std.mem.take(mut lanes[at].high)
+        while l.len() < x.from { l.push(-180.0); g.push(-9.0) }
+        let middle = std.f32.max(x.rows[0].high, 0.001)
+        for r in x.rows { l.push(sound.to_db(std.f32.sqrt(r.power))); g.push(std.f32.log2(std.f32.max(r.high, 0.001) / middle)) }
+        ends[at] = l.len()
+        lanes[at].loud = move l
+        lanes[at].high = move g
+    }
+    if lanes.is_empty() { return sound.spectrogram(c, 1200, 400) }
+    let beats: Vec<(f32, bool)> = [(b.0 / std.num.max(n, 1).to_f32(), b.1) for b in e.traced.beats]
+    sound.voices_picture(c, lanes, n, beats, 1200)
+}
+const LANES: u64 = 40

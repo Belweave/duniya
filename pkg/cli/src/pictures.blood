@@ -1,0 +1,202 @@
+/// `picture`: commands that make pictures without a chip and without a game: numbers from a file as lines, a map or bars, many pictures on one sheet, and two pictures held against one another.
+namespace duniya
+
+/// How numbers of a file are shown.
+@derive(cmd.Arg, Copy, Eq) pub enum PlotAs { Lines, Dots, Steps, Map, Bars, Apart }
+
+/// Draw the numbers of a CSV file: how something goes along a way or through time, a map of places, or a bar for each thing.
+@derive(cmd.Command)
+@cmd.Command(name: "picture-plot", area: .Look,
+    when: "you have numbers over time, along a road or for each thing and want to see them",
+    when_not: "you want to see the world: use look or film",
+    next: "picture-sheet",
+    example: "picture-plot out/pace.csv --mode apart --title Pace",
+    errors: "not_numbers: the file is no CSV with a first line of names and numbers under it, or a column is not in it; no_file: there is no such file; outside_project: a file is not inside the project; file_failed: a file could not be read or written; bad_mark: a mark is not written NAME=NUMBER")
+pub struct PicturePlot {
+    /// The numbers: a first line of names, then a line for each moment, parted by commas. The first column goes across. An empty field is a gap.
+    @cmd.Command(positional: true)
+    file: str,
+    /// `lines`, `dots` or `steps`: every column over the first. `apart`: the same, each column in a chart of its own, for things of different kinds. `map`: the second column over the first with one scale both ways, and so for each two columns more. `bars`: the first column is names.
+    mode: PlotAs = .Lines,
+    /// Only these columns, by their names.
+    column: Vec<str> = [],
+    /// A height that means something, drawn across: `budget=12.5`.
+    mark: Vec<str> = [],
+    /// A place on the way, drawn upright: `storm=1800`.
+    at: Vec<str> = [],
+    title: str = "",
+    /// The unit of what goes up.
+    unit: str = "",
+    /// The picture. Left out: `out/pictures/` and the file's name.
+    to: str = "",
+    @cmd.Command(unit: "dots")
+    wide: ThingWide = 960u32,
+}
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct PlotRow { pub name: str, pub numbers: u64, pub least: f32, pub most: f32, pub last: f32 }
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct PictureMade {
+    pub picture: str,
+    pub width: u32,
+    pub height: u32,
+    /// Of each column that was drawn: how many numbers it has, the least, the most and the last.
+    pub rows: Vec<duniya.PlotRow>,
+}
+priv fn number_of(text: str) -> Option<f32> { let v: Option<f64> = try std.num.parse_f64(text.trim()); .Some(v?.to_f32()) }
+/// The fields of a line. One in quotes may hold commas.
+priv fn fields_of(line: str) -> Vec<str> {
+    let (out, word, open): (Vec<str>, str, bool) = ([], "", false)
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == 34 { open = !open; continue }
+        if c == 44 && !open { out.push(word.trim().clone()); word = ""; continue }
+        // A letter of more than one byte is put together again at its last.
+        if line.is_char_boundary(i) { let e = i + 1; while e < line.len() && !line.is_char_boundary(e) { e += 1 }; word.push(line[i..e]) }
+    }
+    out.push(word.trim().clone())
+    out
+}
+priv fn marks_of(all: Vec<str>) -> Vec<(str, f32)> fails { cmd.Refusal } {
+    [{
+        let two = m.split("=")
+        let v: Option<f32> = if two.len() == 2 { number_of(two[1]) } else { .None }
+        let .Some(n) = v else { fail cannot("bad_mark", "`$m` is no mark", "write a name, = and a number: `budget=12.5`") }
+        (two[0].clone(), n)
+    } for m in all]
+}
+priv fn stem_of(path: str) -> str { let n = file_name(path); let p = n.split("."); if p.len() > 1 { n[0..n.len() - p[p.len() - 1].len() - 1].clone() } else { n } }
+priv fn made_picture(p: text.Picture, to: str, rows: Vec<duniya.PlotRow>, not: str) -> cmd.Did<duniya.PictureMade> needs { daemon.Files } fails { cmd.Refusal } {
+    let bytes = easel.png(p)
+    let at = daemon.Files.write(to, bytes.clone(), false)?
+    cmd.Done.new(cmd.Unchecked.of(not)).with_proof("picture", at, daemon.file_hash(bytes.view_of())).answer(duniya.PictureMade { picture: at, width: p.w, height: p.h, rows: rows.clone() })
+}
+
+@derive(cmd.Run, cmd.List)
+pub fn picture_plot(a: PicturePlot) -> cmd.Did<duniya.PictureMade> needs { daemon.Files } fails { cmd.Refusal } {
+    let raw = std.text.from_utf8_lossy(daemon.Files.read(a.file, false)?.bytes.view_of())
+    let lines: Vec<Vec<str>> = [fields_of(l) for l in raw.lines() if !l.trim().is_empty()]
+    if lines.len() < 2 { fail cannot("not_numbers", "`${a.file}` has ${lines.len()} lines", "a first line of names, then a line of numbers for each moment, parted by commas") }
+    let names = lines[0].clone()
+    let title = if a.title.is_empty() { stem_of(a.file) } else { a.title.clone() }
+    let (marks, places) = (marks_of(a.mark)?, marks_of(a.at)?)
+    let to = if a.to.is_empty() { "out/pictures/${stem_of(a.file)}.png" } else { a.to.clone() }
+    for c in a.column { if !names.contains(c) { fail cannot("not_numbers", "there is no column `$c`", "the columns are ${std.text.join(names, ", ")}") } }
+    let wanted = [i for i in 1..names.len() if a.column.is_empty() || a.column.contains(names[i])]
+    if wanted.is_empty() { fail cannot("not_numbers", "`${a.file}` has one column", "the first goes across, and at least one more goes up") }
+    if a.mode is .Bars {
+        let all: Vec<(str, f32)> = []
+        for i in 1..lines.len() { if lines[i].len() > wanted[0] && number_of(lines[i][wanted[0]]) is .Some(v) { all.push((lines[i][0].clone(), v)) } }
+        if all.is_empty() { fail cannot("not_numbers", "there is no number in the column `${names[wanted[0]]}`", "the first column is names, the next is how much") }
+        let row = row_of(names[wanted[0]], [(0.0f32, b.1) for b in all])
+        return made_picture(easel.bars(title, all, a.unit, if marks.is_empty() { .None } else { .Some(marks[0].1) }, a.wide), to, [row], "whether the numbers are right")?
+    }
+    let map = a.mode is .Map
+    // For a map every two columns are one row: across and up.
+    let rows: Vec<(str, Vec<(f32, f32)>)> = []
+    for k in 0..wanted.len() {
+        if map && k % 2 == 1 { continue }
+        let (x, y) = if map { (if k == 0 { 0u64 } else { wanted[k - 1] }, wanted[k]) } else { (0u64, wanted[k]) }
+        let at: Vec<(f32, f32)> = []
+        for i in 1..lines.len() {
+            let l = lines[i]
+            let (u, v): (Option<f32>, Option<f32>) = (if x < l.len() { number_of(l[x]) } else { .None }, if y < l.len() { number_of(l[y]) } else { .None })
+            if u is .Some(p) { at.push((p, v ?? std.f32.INFINITY)) }
+        }
+        if at.all({ q => !q.1.is_finite() }) { fail cannot("not_numbers", "there is no number in the column `${names[y]}`", "write numbers with a point, 12.5; bars take names in the first column") }
+        rows.push((names[y].clone(), at))
+    }
+    let said: Vec<duniya.PlotRow> = [row_of(r.0, r.1) for r in rows]
+    let drawn: easel.Drawn = match a.mode { .Dots => .Dots, .Steps => .Steps, _ => .Line }
+    let sheet = easel.sheet(if a.mode is .Apart { title.clone() } else { "" }, "", 1)
+    let charts: Vec<Vec<u64>> = if a.mode is .Apart { [[i] for i in 0..rows.len()] } else { [[i for i in 0..rows.len()]] }
+    for g in charts {
+        let c = easel.chart(if a.mode is .Apart { rows[g[0]].0.clone() } else { title.clone() }, names[0], a.unit)
+        let wide: u32 = a.wide
+        c.w = wide
+        if map { c.square = true; c.h = a.wide * 3 / 4 } else if a.mode is .Apart { c.h = 200; c.left = 60.0 }
+        for i in g { c.row(rows[i].0, rows[i].1, drawn) }
+        for m in marks { c.mark(m.0, m.1) }
+        for m in places { c.mark(m.0, m.1, true) }
+        sheet.add(c.drawn())
+    }
+    made_picture(sheet.drawn(), to, said, "whether the numbers are right")?
+}
+priv fn row_of(name: str, at: [(f32, f32)]) -> duniya.PlotRow {
+    let (n, lo, hi, last): (u64, f32, f32, f32) = (0, std.f32.INFINITY, -std.f32.INFINITY, 0.0)
+    for q in at { if q.1.is_finite() { n += 1; lo = std.f32.min(lo, q.1); hi = std.f32.max(hi, q.1); last = q.1 } }
+    duniya.PlotRow { name: name.clone(), numbers: n, least: if n > 0 { lo } else { 0.0 }, most: if n > 0 { hi } else { 0.0 }, last }
+}
+
+/// Lay pictures side by side on one sheet, each with its name or your words under it.
+@derive(cmd.Command)
+@cmd.Command(name: "picture-sheet", area: .Look,
+    when: "several pictures are to be seen at once: before and after, a target beside what is there, one moment from many tapes",
+    when_not: "you want to know by how much two pictures differ: use picture-compare",
+    next: "picture-compare",
+    example: "picture-sheet out/a.png out/b.png --words before --words after",
+    errors: "not_a_picture: a file is no PNG, JPEG or WebP; no_file: there is no such file; outside_project: a file is not inside the project; file_failed: a file could not be read or written")
+pub struct PictureSheet {
+    /// The pictures, from the project's folder, in their order.
+    @cmd.Command(positional: true, least: 1, most: 60)
+    files: Vec<str>,
+    /// What stands under each, in the same order. Left out: the files' names.
+    words: Vec<str> = [],
+    title: str = "",
+    /// How many stand in a row. Left out: as many as make it about 2000 dots wide.
+    columns: Option<u64> = .None,
+    /// No picture is wider than this; a larger one is made smaller.
+    @cmd.Command(unit: "dots")
+    wide: ThingWide = 640u32,
+    /// The sheet. Left out: `out/pictures/sheet.png`.
+    to: str = "",
+}
+fn picture_in(file: str) -> text.Picture needs { daemon.Files } fails { cmd.Refusal } {
+    let raw = daemon.Files.read(file, false)?.bytes
+    let .Some(p) = easel.opened(raw) else { fail cannot("not_a_picture", "`$file` is no PNG, JPEG or WebP that can be read", "name a picture's file") }
+    p
+}
+@derive(cmd.Run, cmd.List)
+pub fn picture_sheet(a: PictureSheet) -> cmd.Did<duniya.PictureMade> needs { daemon.Files } fails { cmd.Refusal } {
+    let s = easel.sheet(a.title, "", a.columns ?? 0)
+    for i in 0..a.files.len() { s.add(easel.within(picture_in(a.files[i])?, a.wide, a.wide * 4), if i < a.words.len() { a.words[i].clone() } else { file_name(a.files[i]) }) }
+    made_picture(s.drawn(), if a.to.is_empty() { "out/pictures/sheet.png" } else { a.to.clone() }, [], "nobody has looked at this sheet")?
+}
+
+/// Say by how much two pictures of one size differ, and show where: both, and between them what is not the same, in red.
+@derive(cmd.Command)
+@cmd.Command(name: "picture-compare", area: .Judge,
+    when: "a change was to leave a picture as it is, or to change one place in it",
+    when_not: "they are of different size or from different places: lay them side by side with picture-sheet",
+    next: "picture-sheet",
+    example: "picture-compare out/before.png out/after.png",
+    errors: "other_size: the two are not of one size; not_a_picture: a file is no PNG, JPEG or WebP; no_file: there is no such file; outside_project: a file is not inside the project; file_failed: a file could not be read or written")
+pub struct PictureCompare {
+    /// The first picture.
+    @cmd.Command(positional: true)
+    one: str,
+    /// The second.
+    @cmd.Command(positional: true)
+    other: str,
+    /// The sheet. Left out: `out/pictures/compared.png`.
+    to: str = "",
+}
+@derive(std.Json, std.JsonSchema, Eq)
+pub struct PicturesCompared {
+    pub same: bool,
+    /// Of all dots, 0 to 1, how many differ by more than 2 of 255; and the greatest step of any.
+    pub differs: f32,
+    pub most: u32,
+    pub picture: str,
+}
+@derive(cmd.Run, cmd.List)
+pub fn picture_compare(a: PictureCompare) -> cmd.Did<duniya.PicturesCompared> needs { daemon.Files } fails { cmd.Refusal } {
+    let (p, q) = (picture_in(a.one)?, picture_in(a.other)?)
+    let .Some(d) = easel.differ(p, q) else { fail cannot("other_size", "one is ${p.w} x ${p.h} dots, the other ${q.w} x ${q.h}", "lay them side by side with `picture-sheet`") }
+    let s = easel.sheet("", "", 3)
+    s.add(easel.within(p, 900, 3600), file_name(a.one))
+    s.add(easel.within(d.0, 900, 3600), "${easel.written(d.1 * 100.0, 2)}% of all dots differ, the most by ${d.2} of 255")
+    s.add(easel.within(q, 900, 3600), file_name(a.other))
+    let bytes = easel.png(s.drawn())
+    let at = daemon.Files.write(if a.to.is_empty() { "out/pictures/compared.png" } else { a.to.clone() }, bytes.clone(), false)?
+    cmd.Done.new(cmd.Unchecked.of("whether what differs is better or worse")).with_proof("picture", at, daemon.file_hash(bytes.view_of())).answer(duniya.PicturesCompared { same: d.2 == 0, differs: d.1, most: d.2, picture: at })
+}

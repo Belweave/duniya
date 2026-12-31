@@ -60,10 +60,10 @@ pub fn read_line(args: Vec<str>) -> Result<duniya.Words, cmd.Refusal> {
 }
 
 /// A command whose name has two parts may be typed as two words: `tape save FILE` is
-/// `tape-save FILE`. Only when the first word is no command and the two together are one.
+/// `tape-save FILE`. The two together win when they are a command, also where the first alone is one: `thing make FILE` is `thing-make FILE`, and `thing crate` is `thing`. Not behind `daemon`: `daemon stop` must not end one.
 pub fn joined(registry: cmd.Registry, move w: duniya.Words) -> duniya.Words {
     let names = registry.names()
-    if names.contains(w.verb) || w.rest.is_empty() { return w }
+    if w.rest.is_empty() || !(duniya.special_of(w.verb) is .Plain) { return w }
     let both = "${w.verb}-${w.rest[0]}"
     if !names.contains(both) { return w }
     duniya.Words { verb: both, rest: [w.rest[k].clone() for k in 1..w.rest.len()], ..w }
@@ -246,19 +246,23 @@ pub fn unwrap(registry: cmd.Registry, name: str, move input: cmd.Input) -> duniy
     }
 }
 
-/// Whether a call, as it will really be answered, is for `look`: the one command a daemon
-/// makes its graphics device for. A call that cannot be read is not.
+/// These commands always need the deferred renderer, even when no look has been asked for yet.
+priv fn needs_frames(name: str) -> bool {
+    name == duniya.name_of<duniya.Film>() || name == duniya.name_of<duniya.Take>() || name == duniya.name_of<duniya.Pace>()
+}
+
+/// Whether a call needs a graphics device. A call that cannot be read does not.
 pub fn is_look(name: str, input: cmd.Input) -> bool needs { duniya.Book } {
     let registry = Book.registry()
     let asked = try { duniya.unwrap(registry, name, input.clone())? } catch { _ => return false }
-    asked.name == duniya.name_of<daemon.Look>() || asked.name == duniya.name_of<duniya.Film>() || asked.name == duniya.name_of<duniya.Take>()
+    asked.name == duniya.name_of<daemon.Look>() || needs_frames(asked.name)
 }
 
 /// Whether a call is for a look of a game's own place as it is lit: the one a daemon makes the deferred frame's device for.
 pub fn is_lit_look(name: str, input: cmd.Input, engine: std.sync.Shared<std.sync.Mutex<daemon.State>>) -> bool needs { duniya.Book } {
     let registry = Book.registry()
     let asked = try { duniya.unwrap(registry, name, input.clone())? } catch { _ => return false }
-    if asked.name == duniya.name_of<duniya.Film>() || asked.name == duniya.name_of<duniya.Take>() { return true }
+    if needs_frames(asked.name) { return true }
     if asked.name != duniya.name_of<daemon.Look>() { return false }
     let plain = try { cmd.Command.decode<daemon.Look>(cmd.settle(registry.spec(asked.name)?, asked.input.clone())?)?.plain } catch { _ => true }
     !plain && std.sync.Shared.with_mutex(engine) { mut st => st.has_place() }
@@ -318,6 +322,18 @@ priv fn unreachable(c: duniya.Caller, command: str, what: str) -> daemon.Answer 
         daemon.refusal(.DaemonUnreachable, what, "status; the daemon's log is ${c.paths.log}")))
 }
 
+/// Ends the project's daemon if it runs another build of the program than this one is. Says so, for the next one's `why`; empty when there was nothing to end.
+priv fn take_over(c: duniya.Caller, session: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let .Some(file) = daemon.read_port_file(c.paths) else { return .Ok("") }
+    if !file.is_of_another(daemon.stamp_of(c.program)) { return .Ok("") }
+    let req = daemon.Request { session: session.clone(), command: duniya.name_of<daemon.DaemonStop>(), input: .Words { words: [] }, from: c.from.clone() }
+    match daemon.ask(c.paths, req, c.wait_ms) {
+        .Answered { .. } => { daemon.wait_gone(c.paths, file, 8000); .Ok(", in place of pid ${file.pid}, which ran an earlier build of the program") },
+        .Absent { .. } => .Ok(""),
+        .Broken { what } => .Err("the daemon that runs for this project, pid ${file.pid}, was started from another build of this program and is to be ended first, and it did not answer: $what"),
+    }
+}
+
 /// Answers one call wherever its command must be answered: here, by the daemon if one runs,
 /// or by the daemon, started if need be. Only the last starts anything.
 pub fn deliver(c: duniya.Caller, name: str, move input: cmd.Input) -> daemon.Answer
@@ -354,6 +370,10 @@ pub fn deliver(c: duniya.Caller, name: str, move input: cmd.Input) -> daemon.Ans
     // These three run the compiler, and on a machine that others keep busy it takes its time. A caller who leaves is told that nothing was done, and then it is done.
     let builds = [duniya.name_of<daemon.Load>(), duniya.name_of<daemon.Swap>(), duniya.name_of<daemon.TapeRun>()]
     let wait_ms = if inner == duniya.name_of<daemon.Roam>() || inner == builds[0] || inner == builds[1] || inner == builds[2] { 20 * c.wait_ms } else if inner == duniya.name_of<duniya.Take>() { 1000 * c.wait_ms } else { c.wait_ms }
+    // A daemon of an earlier build would answer with the code it was started from, and nobody would see it. It keeps its sessions as it ends, and the next one takes them up.
+    let earlier = if route is .IfRunning || was is .Some(_) { "" } else {
+        match take_over(c, in_session) { .Ok(said) => said, .Err(what) => return unreachable(c, inner, what) }
+    }
     match daemon.ask(c.paths, req, wait_ms) {
         .Answered { answer } => {
             // The next call must find no daemon, not one on its way out.
@@ -367,7 +387,7 @@ pub fn deliver(c: duniya.Caller, name: str, move input: cmd.Input) -> daemon.Ans
         return daemon.Answer.of(duniya.ran(inner, move inner_input).receipt(c.machine, began))
     }
     let session = if in_session.is_empty() { daemon.MAIN } else { in_session.clone() }
-    let why = "started for `$inner` in session `$session`, asked by ${c.from} (pid ${std.sys.Process.pid()})"
+    let why = "started for `$inner` in session `$session`, asked by ${c.from} (pid ${std.sys.Process.pid()})$earlier"
     try { daemon.start(c.paths, c.program, why, c.quiet_s)? } catch {
         e => return unreachable(c, inner, "the daemon could not be started: ${e.kind} ${e.path}"),
     }

@@ -1,0 +1,58 @@
+/// Who asks a daemon that is there and takes nobody in just now, and who asks one that is gone. The port and the time are made up; whether a process is there is asked of the machine.
+namespace daemon
+
+/// A port that refuses so many times, as a Mac's does when its queue is full, and how often it was asked; and the milliseconds that were slept away.
+struct Door { refuses: u64, asked: u64 = 0, slept: u64 = 0 }
+
+/// What a Mac calls a refusal; a Linux calls it 111. Neither has a name in `std.sys.IoKind`.
+const REFUSED: std.sys.IoKind = .Other { code: 61 }
+
+layer Port.Queue(d: std.sync.Shared<std.sync.Mutex<Door>>): std.sys.Unix {
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        let takes = std.sync.Shared.with_mutex(d) { mut d => d.asked += 1; d.asked > d.refuses }
+        if !takes { fail std.sys.IoError { kind: REFUSED, path: path.clone() } }
+        std.os.from_raw(990)
+    }
+    fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.IoError { kind: .Invalid, path: "" } }
+}
+layer Port.Slept(d: std.sync.Shared<std.sync.Mutex<Door>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex(d) { mut d => d.slept * 1_000_000 } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(t: std.time.Duration) { std.sync.Shared.with_mutex(d) { mut d => d.slept += (t.ns / 1_000_000).to_u64() } }
+}
+
+/// What asking comes to at a port that refuses so often, how often it was asked and how long that took. The daemon's process is this one, or none.
+fn asked_at(refuses: u64, lives: bool) -> (Result<i32, str>, u64, u64) needs { std.sys.Process } {
+    let d = std.sync.Shared.new_mutex<Door>(Door { refuses })
+    let p = Paths.of("/project", "/tmp")
+    // No system numbers a process so high.
+    let pid: u64 = if lives { std.sys.Process.pid().to_u64() } else { 2_147_000_000 }
+    let got = provide { std.sys.MemFs, Port.Queue(d), Port.Slept(d) } {
+        std.sys.Fs.make_dir_all(p.dir) ?? ()
+        std.sys.Fs.write_atomic(p.file, std.json.encode(PortFile { pid, socket: p.socket.clone(), machine: "m", version: "v", started: "s", why: "w" })) ?? ()
+        dial(p)
+    }
+    let (asked, slept) = std.sync.Shared.with_mutex(d) { mut d => (d.asked, d.slept) }
+    std.sync.Shared.release_mutex(move d)
+    (move got, asked, slept)
+}
+
+test "a daemon that takes nobody in for a moment is asked again and is not called dead; one that is gone is named at once, and nobody asks for ever" { provide { std.sys.SystemProcess } {
+    let (got, asked, slept) = asked_at(7, true)
+    if got != .Ok(990) || asked != 8 || slept > 100 { std.test.fail_msg("a full queue: asked $asked times in $slept ms") }
+    // The first who comes is let in without a wait.
+    let (got, asked, slept) = asked_at(0, true)
+    assert got == .Ok(990) && asked == 1 && slept == 0
+    let (got, asked, slept) = asked_at(std.u64.MAX, false)
+    let .Err(why) = got else { std.test.fail_msg("one who is gone let somebody in"); return }
+    if asked != 1 || slept != 0 || !why.contains("ended without tidying up") { std.test.fail_msg("one who is gone: asked $asked times in $slept ms: $why") }
+    let (got, _, slept) = asked_at(std.u64.MAX, true)
+    let .Err(why) = got else { std.test.fail_msg("nobody was let in, and it says so"); return }
+    if slept < 300 || slept >= 1000 || !why.contains("that process is there") { std.test.fail_msg("one who never lets anybody in: $slept ms: $why") }
+} }

@@ -52,6 +52,27 @@ reads is not there for one. Each file is read, judged and made ready once, howev
   is a world, so a level is still plain values and a tick still has nothing to read with. A finished app asks its own level what to carry, and is not made while nobody says whose a model is.
 - **What it costs** is the start: every picture is decoded, made square and copied smaller each time a program begins. A cooker would do this once.
 
+## 2b. Ground, sea and places by the thousand (D-201)
+
+*Built in `pkg/land`, `kit.land_part` and `Level.sown`.* A constant of the game's image has narrow limits, and a coast does not fit through them. So a tool of the game's own makes it beforehand from a drawing in
+code and writes one `.land` file: meshes by name, cut in pieces that a camera can leave out, and places by the form that stands there. The level says in a line what each is made of.
+
+- **`pkg/land` has what any such tool needs**: heights with rain and slides that wear them, a square cut smaller where a rule wants it (`Square.cut`), a mesh from elsewhere cut in pieces (`parted`), the file. What the land
+  looks like is the game's drawing; the engine has none.
+- **There is no hole**, for a large cell takes the corners of the small ones beside it; and nothing jumps, for no mesh is ever another. That holds where one goes about in known places, along a road. A camera that goes
+  anywhere wants ground that follows it, and that is not built.
+- **One body**, one name and one surface for all pieces of a part; a wheel and a foot meet the very triangles that are seen. A piece the file has as only seen has no body.
+- **A piece may be in a layer** (`.in_layers(2)`): a smooth unseen edge that holds cars, with a gap for nobody and people walking through it, for `api.Gait.stops_at` leaves that layer out. A body of the file may be met and not seen (`Part.seen`).
+- **One place, several forms**: `kit.sown(..).shown_as(form).seen_from(40.0).seen_to(110.0)`; where one ends the next begins, and there is always one and never both. Rows that stand on the same places, are worn alike and begin where the last ends are told to the chip as one thing with further meshes (`gfx.Thing.then`), streamed or not: one record for each place and not one for each form, and every form stands on the same point, so nothing moves when it changes. A meadow of 200 000 places in three forms is 200 000 records, a wood or a field of stones likewise. A form that lacks a surface the others have ends the chain and is told apart.
+- **An app carries the file by itself**, as it does a model: `Said.files` names it, and `credits.txt` must lie beside it.
+- **What is sown** is told to the chip once, with what stands (D-190), each kind seen to its own distance (`seen_to`), and is a picture only. With `ragged` each place has distances a little of its own, so a meadow thins out without a ring. Leaves that wear the normals of their crown say so (`kit.Wearing.whole`). A picture that several files have is on the chip once.
+- **People who walk by themselves do not know such ground yet**: no mesh of ways is made of it.
+
+## 2c. Pages and their keeper
+
+*Built in [`pkg/stream`](../../pkg/stream/README.md): the file, the keeper, a carrier from a file, the cutter for lands ([`pkg/cells`](../../pkg/cells/README.md), `duniya cells`), the thread, and the picture of a game whose light says `kit.Streams`. Not built: pictures and models as pages, bodies by the cell, pages from the web, and a floor for several cells together.*
+Beside the level graph of section 5, which is for a string of rooms, this is for open ground: everything has a floor that never leaves, and what is finer comes by what the picture would lose without it.
+
 ## 3. Cooking
 
 - **Deterministic**: the same source bytes, cooker version and settings give the same output

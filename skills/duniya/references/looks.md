@@ -208,6 +208,41 @@ fn cold_fire(foot: kit.V3) -> kit.Effect {
 An effect with a name goes where the game says, in every tick: `g.say.moves(LIGHT, "spray", tail, .Some(tail.sub(ahead)))`. What it has thrown out stays behind in the air. The last place is where it is turned
 to: what its numbers say goes along +z goes there. `g.say.dims(LIGHT, "spray", pace / 20.0)` says how much there is of it. A name that nothing has is told by `./duniya look`.
 
+## Tall grass, a wind, and whoever goes through it
+
+`level.blood`, above `kit.Level {`:
+
+```blood
+    // Stalks as high as a hip, each bent by the wind by up to a third of its height.
+    for x in 0u32..9 { for z in 0u32..9 {
+        let foot = kit.at(-5.0 + x.to_f32() * 0.22 + z.to_f32() * 0.05, 0.0, -4.0 + z.to_f32() * 0.22)
+        all.push(kit.slab(foot, foot.add(kit.at(0.02, 0.85, 0.02)), kit.WOOD.tinted(kit.rgb(0.20, 0.24, 0.06))).sways(0.35).air())
+    } }
+```
+
+`game.blood`, into `State`:
+
+```blood
+    /// Where the player went through what grows.
+    parted: kit.Wake = kit.Wake {},
+```
+
+`game.blood`, at the end of `happens`:
+
+```blood
+    let legs = kit.person_now(LEVEL, "player").sub(kit.at(0.0, 0.88, 0.0))
+    g.parted.goes(legs.add(kit.at(0.0, 0.0, 0.15)), legs.sub(kit.at(0.0, 0.0, 0.15)), 0.5, 0.25)
+    g.say.parts(g.parted)
+```
+
+Gusts come over it with the light's `wind`: with none at all nothing bends. What goes through lays flat what it covers and draws along what stands beside it: a fox is 0.25 wide with an air of 0.1, a lorry 2.5 with 1.
+It swings back past where it stood and is still after a second. A picture shows two at once, those said first. A sky of your own (`kit.Heavens`) says with `drift` how far its air has gone, and the gusts go with that.
+
+```sh
+./duniya step 5
+./duniya look
+```
+
 ## A cartoon
 
 Two small functions in WGSL: what every surface is, and the last word over the picture.

@@ -1,0 +1,105 @@
+/// One-shot signals from Core Haptics. No callback borrows the window, a pad, an engine or a Blood value.
+/// Each start owns three separate heap blocks. The framework keeps its own references while callbacks are
+/// pending. In particular an old start can finish after unplug without waking a replacement on the same pad.
+namespace host
+
+/// A captured word in the block itself. Only the system callback writes it. Zero means no answer yet.
+const ANSWER: u64 = 32
+const BEGAN: u64 = 1
+const LOST: u64 = 2
+
+@c_fn("duniya_host_haptic_start")
+pub fn haptic_started(block: u64, error: u64) {
+    provide { std.Unsafe } { provide { RingMemory } {
+        if std.os.target() is .MacOs { RingMemory.store(block + ANSWER, if error == 0 { BEGAN } else { LOST }, RELEASE) }
+    } }
+}
+@c_fn("duniya_host_haptic_stop")
+pub fn haptic_stopped(block: u64, _reason: u64) { provide { std.Unsafe } { provide { RingMemory } { if std.os.target() is .MacOs { RingMemory.store(block + ANSWER, LOST, RELEASE) } } } }
+@c_fn("duniya_host_haptic_reset")
+pub fn haptic_reset(block: u64) { provide { std.Unsafe } { provide { RingMemory } { if std.os.target() is .MacOs { RingMemory.store(block + ANSWER, LOST, RELEASE) } } } }
+
+/// The first copy transfers ownership of the descriptor to the heap block. Subsequent copies of a heap
+/// block retain it. The last release, on whichever thread it happens, also frees the descriptor.
+@c_fn("duniya_host_haptic_copy")
+pub fn haptic_copied(_dest: u64, _source: u64) {}
+@c_fn("duniya_host_haptic_dispose")
+pub fn haptic_disposed(block: u64) {
+    if std.os.target() is .MacOs { provide { std.Unsafe } { provide { RingMemory } {
+        RingMemory.free(std.ffi.Ptr<u64>.from_raw(block).read_at(3))
+    } } }
+}
+
+fn callback_for(which: u64) -> u64 needs { PadSystem } {
+    if which == 0 { PadSystem.started().raw() } else if which == 1 { PadSystem.stopped().raw() } else { PadSystem.reset().raw() }
+}
+fn helpers() -> (u64, u64) needs { PadSystem } { (PadSystem.copied().raw(), PadSystem.disposed().raw()) }
+fn pad_block(which: u64) -> u64 needs { PadSystem } {
+    if std.os.target() is .MacOs {
+        let isa = PadSystem.find(std.u64.MAX - 1, c"_NSConcreteStackBlock")
+        if isa == 0 { return 0 }
+        let desc = PadSystem.allocate(4, 8)
+        if desc == 0 { return 0 }
+        let (copy, dispose) = helpers()
+        let words: [u64; 4] = [0, 40, copy, dispose]
+        let _ = PadSystem.put(desc, words, 32)
+        // Apple Block ABI: isa, flags (has copy/dispose) and reserved, invoke, descriptor, capture.
+        let literal: [u64; 5] = [isa, 1 << 25, callback_for(which), desc, 0]
+        let block = PadSystem.copy_block(literal)
+        if block == 0 { PadSystem.discard(desc) }
+        return block
+    }
+    // The simulated controller runs on Linux too.
+    if std.os.target() is .Linux { return PadSystem.allocate(5, 8) }
+    0
+}
+fn drop_pad_block(block: u64) needs { PadSystem } {
+    if block == 0 { return }
+    if std.os.target() is .MacOs { PadSystem.drop_block(block) }
+    if std.os.target() is .Linux { PadSystem.discard(block) }
+}
+fn answer_of(block: u64) -> u64 needs { PadSystem } {
+    if block == 0 { return 0 }
+    if std.os.target() is .MacOs { return PadSystem.signal(block + ANSWER, ACQUIRE) }
+    let a: [u64; 1] = [0]
+    if std.os.target() is .Linux { let _ = PadSystem.take(mut a, block + ANSWER, 8) }
+    a[0]
+}
+
+/// A disconnect can win even between a successful check and objc_msgSend. Core Haptics can then
+/// raise instead of setting NSError. Keep the exception inside Blood's Objective-C boundary, around
+/// just one system call, with no owned values to unwind. A failed call answers nil or false.
+fn Gamepads.haptic(g: Gamepads, to: u64, name: std.ffi.CStr, arg: u64, kind: u64 = 0, time: f64 = 0.0) -> u64 needs { PadSystem } {
+    if to == 0 { return 0 }
+    let sel = PadSystem.look_up(g.register, name)
+    if std.os.target() is .MacOs && g.pads != 0 {
+        let signature = PadSystem.get_with(g.send, to, PadSystem.look_up(g.register, c"methodSignatureForSelector:"), sel)
+        if signature == 0 { return 0 }
+        let call = PadSystem.get_with(g.send, g.class(c"NSInvocation"), PadSystem.look_up(g.register, c"invocationWithMethodSignature:"), signature)
+        if call == 0 { return 0 }
+        let _ = PadSystem.get_with(g.send, call, PadSystem.look_up(g.register, c"setSelector:"), sel)
+        let _ = PadSystem.get_with(g.send, call, PadSystem.look_up(g.register, c"setTarget:"), to)
+        let args: [u64; 3] = if kind == 1 { [time.to_bits(), 0, 0] } else if kind == 2 { [arg, time.to_bits(), 0] } else { [arg, 0, 0] }
+        let count = g.get(signature, c"numberOfArguments")
+        if count < 2 || count > 5 || g.get(signature, c"methodReturnLength") > 8 { return 0 }
+        for i in 2..count {
+            let x: [u64; 1] = [args[i - 2]]
+            PadSystem.slot(g.send, call, PadSystem.look_up(g.register, c"setArgument:atIndex:"), x, i)
+        }
+        // The watch owns no ObjC objects. The grip keeps this prepared stop until withdrawn.
+        if kind == 4 { return g.get(call, c"retain") }
+        let out: [u64; 1] = [0]
+        let returns = g.get(signature, c"methodReturnLength") != 0
+        if returns { PadSystem.result(g.send, call, PadSystem.look_up(g.register, c"setReturnValue:"), mut out) }
+        let _ = PadSystem.invoke(call, PadSystem.look_up(g.register, c"invoke"))
+        if returns { PadSystem.result(g.send, call, PadSystem.look_up(g.register, c"getReturnValue:"), mut out) }
+        return out[0]
+    }
+    pad_call(g.send, to, sel, arg, kind, time)
+}
+fn pad_call(send: u64, to: u64, sel: u64, arg: u64, kind: u64, time: f64) -> u64 needs { PadSystem } {
+    if kind == 1 { return PadSystem.start(send, to, sel, time, 0) }
+    if kind == 2 { return PadSystem.send_at(send, to, sel, arg, time, 0) }
+    if kind == 3 { return PadSystem.get_f64(send, to, sel).to_bits() }
+    PadSystem.get_with_two(send, to, sel, arg, 0)
+}

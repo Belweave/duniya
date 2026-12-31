@@ -5,7 +5,7 @@ description: Set up and drive Duniya, a game engine written in Blood that agents
 
 # Duniya
 
-A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** one command makes a small game of your own, lit, walkable and heard, and you go on from there. There is no finished game. The lit picture, the window and the app want a Mac with Apple silicon.
+A world stepped sixty times a second, the same way every time. You change it with commands, let ticks pass, look, and go back. **Early pre-alpha:** one command makes a small game of your own, lit, walkable and heard, and you go on from there. The window and the app want a Mac with Apple silicon.
 
 ## Set up
 
@@ -17,6 +17,8 @@ claude mcp add duniya -- "$PWD/bin/duniya" mcp     # once, in the project's fold
 ```
 
 ## Make a game of your own
+
+`bin/duniya new --list` lists starters. Add `--like hop` to begin on floating islands, or `--bare` for one file and a fixed camera. On Linux, `look` normally draws in plain daylight. Set `DUNIYA_SLOW_LIGHT=1` before starting the daemon to try the lit picture.
 
 In the engine's folder, once, and then in the new one:
 
@@ -30,6 +32,9 @@ cd ../my-game
 **Then read that folder's `AGENTS.md` and work by it**: it has the files, the round, and six things step by step (a thing in the level, a lamp that
 flickers, a door that opens when somebody steps before it, a line of words, a sound, a picture looked at and an app). It is short, and a test of the engine
 runs all of it. The round is: change a file in `game/src/`, `./duniya swap`, `./duniya look`. Nothing of the engine is built for it, so it takes a second or two.
+
+**How do I ..?** Ask before you search: `./duniya guide a door that needs a key`, in your own words. It answers with one page of under 60 lines, code and all, that a check of the engine has built and played; `./duniya guide how` lists
+them (a jump that feels good, a boss, a hundred enemies, an inventory, a menu, another language, two on one sofa, tests). It finds the parts of the pages below as well.
 
 **Decide first how it feels, and do not take the yard's feel for the engine's.** `game/src/feel.blood` holds the camera, what the hands do and the walk, and `FEEL.md` has six others to put in as they
 stand: through their eyes, from high above, cameras on the walls, as one drives, a body of your own, no person at all; and somebody's hand on the camera, for a game that wants one. Its part "Other hands" has two at one screen, a pointer that clicks on things of the world, letters that are typed, and a key that the player chooses. A game that keeps the yard's camera, coat and light is the yard again.
@@ -51,7 +56,7 @@ painted by your own functions, and a whole picture as a cartoon or a print. All 
 - `./duniya words` lists every shape, stuff, lamp and effect; `./duniya words Look` says every number of one. Ask it before you guess a name.
 - `look` gives a small picture, and `--cut NAME` a part of it at full size. Ask for cuts, not for whole large pictures: they fill your memory.
 - It counts how dark it is, what is burnt out and whether the player can be made out. **It does not say that it is good.** Only looking does.
-- `film` for how something moves, `listen` for what it sounds like: you cannot hear, and nobody at the machine is disturbed by either.
+- `film` for how something moves, `listen` for what it sounds like, `feel` for what a pad or a phone does in the hand (`HAND.md`): you cannot hear, and nobody at the machine is disturbed by either.
 - **`TOO MUCH`** in a look: the place asks for more than a frame can bear. It says what of, and what to do.
 - `./duniya page` makes a folder that any web server can show: the game in a browser with WebGPU, tried in one before it says so. Publishing it is the person's to decide.
 - `play` opens a window with sound on somebody's screen: only when they ask for it. `play --unseen FILE` is the same loop with neither.
@@ -68,6 +73,17 @@ by one line in `door.blood`: the recipe "Things the game makes and shows".
 **Nobody in it, once more, somewhere else:** a game need not have somebody who walks (`who: .Nobody`), begins again in one tick from its start or a point of its own (`kit.again`, `kit.marks`), and goes from one level to another
 with its state as it is (`kit.readies`, `kit.goes`). `PLACES.md` ([references/places.md](references/places.md) here) has cards on a table, a race once more and a ship that sails to an island, and what goes back or along and what does not.
 
+**Somebody who plays against you:** `kit.Mind` tries futures in every tick by your game's own rule and goes by the prices you say, so it knows no kart and no ball. How good it is, is how far and how steadily it thinks, never a
+better body. `MINDS.md` ([references/minds.md](references/minds.md) here) has two on a frozen river, one who wants past and one who guards, and how to let a hundred of them play before a person does.
+**Player settings** live in your game state. Register the fields once with `kit.settings` in `door.blood`. Change them as you play. Use `kit.sound(..).among("rain")` and
+`g.say.volume_of("rain", x)` to turn down just the rain. Ask `kit.leaves()` in every tick to get one last turn when the player puts the game away.
+
+**What a finished game keeps.** By default it keeps preferences and a short log. For a replayable report, `kit.tape` keeps the last minutes or the whole play.
+See `KEPT.md` ([references/kept.md](references/kept.md) here) for both examples and where the files go.
+
+**A road, a street, a river:** do not draw one point by point. `kit.Wish` says what a course is to be like, and each number gives another, seamless, with ground, rails, signs and trees that never stand in it. `WAYS.md`
+([references/ways.md](references/ways.md) here) has a road and a river, and `route.wrongs` says what is wrong with one drawn by hand.
+
 **A model of one's own** is one line in `level.blood`, with the file in the game's folder:
 
 ```blood
@@ -75,8 +91,11 @@ with its state as it is (`kit.readies`, `kit.goes`). `PLACES.md` ([references/pl
 ```
 
 Then `./duniya swap`, and `./duniya look --cut barrel`. `./duniya show barrel` says how large it is, what one bumps into and why, and what of the file is not shown. A figure with clips
-moves on the spot with `.plays("idle")`; the game turns a wheel, a lid or a turret by its name in the file (`.parts`, `kit.model_part`: the recipe "A part of a model that moves"). What comes well out of a model maker: one binary `.glb`, metres, y up, front along +z, named by what it is, 200 to 20,000
+moves on the spot with `.plays("idle")`; the game turns a wheel, a lid or a turret by its name in the file (`.parts`, `kit.model_part`: the recipe "A part of a model that moves"). What comes well out of a model maker: one binary `.glb` (an `.fbx` is read too, its pictures beside it), metres, y up, front along +z, named by what it is, 200 to 20,000
 triangles, one or two materials, pictures of 1024 dots, no Draco or meshopt. `./duniya guide models` has the rest. Ask whose a model is before it goes into anything others get.
+
+**A thing with no model maker**: write a small Blood program with `pub fn make(mut shop: forge.Shop)` and run `./duniya thing make things/make/wheel.blood`; it is built, run, checked and drawn. `./duniya guide making` has the whole of it on one page. Whatever a model comes from: `./duniya thing check FILE`
+before it goes into a level, and `./duniya thing look FILE`, and open the picture.
 
 Start your agent's client in the new folder and it finds the MCP server there by itself (`.mcp.json`).
 

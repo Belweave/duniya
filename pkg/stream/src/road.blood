@@ -1,0 +1,68 @@
+/// THE ROAD: between the loop that draws, which may never wait, and the thread that fetches, which does nothing else. The loop says what it wants and takes what came; the thread asks the carrier, unpacks, and lays it down.
+namespace stream
+
+/// A page that came: unpacked, or why it did not.
+pub struct Came { pub page: u32, pub bytes: Vec<u8> = [], pub why: str = "" }
+/// What lies on it. It is always in a `std.sync.Mutex`, which a thread can be handed: `stream.road()`.
+pub struct OnRoad { priv wants: Vec<u32> = [], priv came: Vec<Came> = [], priv over: bool = false }
+pub fn road() -> std.sync.Mutex<OnRoad> { std.sync.Mutex.new(OnRoad {}) }
+/// For the loop: these are wanted, in this order.
+pub fn asks(r: std.sync.Mutex<OnRoad>, pages: Vec<u32>) { if !pages.is_empty() { r.with { mut k => for p in pages { k.wants.push(p) } } } }
+/// For the loop: what came since it asked last. It never waits for the thread but for as long as that puts one page down.
+pub fn takes(r: std.sync.Mutex<OnRoad>) -> Vec<Came> { r.with { mut k => std.mem.take(mut k.came) } }
+/// No more: the thread ends when it has done what it does.
+pub fn ends(r: std.sync.Mutex<OnRoad>) { r.with { mut k => k.over = true } }
+pub fn closes(move r: std.sync.Mutex<OnRoad>) { let _ = std.sync.Mutex.into_inner(move r) }
+
+/// So many bytes are read at once at most, where pages lie behind each other.
+const RUN: u64 = 2_000_000
+/// SEVERAL FILES ON ONE ROAD, each with a thread of its own: the pages of file `n` have `n * FILES` added to their numbers on it.
+pub const FILES: u32 = 1 << 28
+/// For a thread of its own: brings what is wanted of its file, the `file`th on this road, until the road ends. Pages that lie behind each other in the file are one errand.
+pub fn Book.carries(b: Book, r: std.sync.Mutex<OnRoad>, file: u32 = 0) needs { Carrier, std.tasks.Tasks } {
+    let over = false
+    while !over {
+        let next: Vec<u32> = r.with { mut k =>
+            over = k.over
+            let out: Vec<u32> = []
+            let (bytes, at): (u64, u64) = (0, 0)
+            // What this errand does not take stays, in its order.
+            let stays: Vec<u32> = []
+            while at < k.wants.len() && !k.over {
+                if k.wants[at] / FILES != file { stays.push(k.wants[at]); at += 1; continue }
+                let p = k.wants[at] % FILES
+                if p.to_u64() >= b.pages.len() { if out.is_empty() { at += 1; k.came.push(Came { page: file * FILES + p, why: "there is no page $p" }) }; break }
+                let it = b.pages[p.to_u64()]
+                if out.len() > 0 { let last = b.pages[out[out.len() - 1].to_u64()]; if last.at + last.packed.to_u64() != it.at || bytes + it.packed.to_u64() > RUN { break } }
+                bytes += it.packed.to_u64()
+                out.push(p)
+                at += 1
+            }
+            for i in at..k.wants.len() { stays.push(k.wants[i]) }
+            k.wants = move stays
+            out
+        }
+        if over { break }
+        if next.is_empty() {
+            // A cancelled scope ends it too.
+            try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled { .. } => return }
+            continue
+        }
+        for one in b.fetched(next) { let x = file * FILES + one.page; r.with { mut k => k.came.push(Came { page: x, bytes: one.bytes.clone(), why: one.why.clone() }) } }
+    }
+}
+/// These pages, which lie behind each other, in one errand.
+pub fn Book.fetched(b: Book, pages: Vec<u32>) -> Vec<Came> needs { Carrier } {
+    if pages.is_empty() { return [] }
+    let (first, last) = (b.pages[pages[0].to_u64()], b.pages[pages[pages.len() - 1].to_u64()])
+    let got: Result<Vec<u8>, NotCarried> = try Carrier.reads(b.head + first.at, last.at + last.packed.to_u64() - first.at)
+    match got {
+        .Err(e) => [Came { page: p, why: e.why.clone() } for p in pages]
+        .Ok(bytes) => [b.unpacks(p, bytes.view_of()[b.pages[p.to_u64()].at - first.at..b.pages[p.to_u64()].at - first.at + b.pages[p.to_u64()].packed.to_u64()]) for p in pages]
+    }
+}
+fn Book.unpacks(b: Book, page: u32, packed: [u8]) -> Came {
+    let p = b.pages[page.to_u64()]
+    let got: Result<Vec<u8>, Damaged> = try p.unpacked(packed)
+    match move got { .Ok(bytes) => Came { page, bytes: move bytes }, .Err(e) => Came { page, why: e.why } }
+}

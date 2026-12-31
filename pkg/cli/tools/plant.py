@@ -26,7 +26,7 @@ GUIDE = "the guide is made from the registry: every command is in it, and each p
 DESCRIBE = "describe answers with the page, the definition as data, or every code"
 CALL = "call runs the command it names, with that command's own receipt and codes"
 OUTSIDE = "outside the daemon a session command is refused as a fault of the front, and a mode is not a command"
-TWO = "a command of two words is its name with a dash, and only when the first word is no command"
+TWO = "a command of two words is its name with a dash, and not behind the daemon"
 SESSION = "the session of a call is read off the call itself, by words or by JSON, and call's inner arguments win"
 TOOLS = "the MCP server offers the commands an agent works a world with, and every tool takes a session"
 SPOKEN = "what an MCP client is told to do is written as it sends it: receipts, refusals and pages"
@@ -190,8 +190,8 @@ PLANTS = [
      "    caps: [.Fs, .Net, .Clock, .Env, .Process, .Stdio, .Scheduler]", "    caps: [.Fs, .Clock, .Env, .Process, .Stdio, .Scheduler]",
      "check", ".Net"),
     # ---- a world through the fronts
-    ("world: two words are joined though the first is a command", "front.blood",
-     "    if names.contains(w.verb) || w.rest.is_empty() { return w }", "    if w.rest.is_empty() { return w }",
+    ("world: two words are joined behind `daemon`", "front.blood",
+     "    if w.rest.is_empty() || !(duniya.special_of(w.verb) is .Plain) { return w }", "    if w.rest.is_empty() { return w }",
      "test", TWO),
     ("world: two words are joined into a command there is not", "front.blood",
      "    if !names.contains(both) { return w }\n", "",
@@ -332,7 +332,7 @@ PLANTS = [
      "    let receipt = Stage.swap(mut s.sessions[0], mut s.world)\n", "    let receipt = Stage.swap(mut s.sessions[0], mut s.world)\n    if receipt.taken() {\n        let made = try { world.build(s.level)? } catch { _ => fail stopped(\"planted\") }\n        let again = Stage.open(s.plan.setup(s.level, made.moving()), s.sessions[0].id())?\n        s.close()\n        s.sessions.push(move again)\n        s.replays.push(play.Rewind.new(SNAP_EVERY, SNAP_KEEP))\n    }\n",
      "drive", "tick 100, before the swap and after it: the game's rows and the world are kept"),
     ("drive: the tape forgets which image ran from which tick", "pkg/daemon/src/scene.blood",
-     "    world.TapeFile.encode(s.home, s.start, saved, s.images.view_of(), s.tape, mut out)", "    let first: Vec<world.ImageAt> = if s.images.is_empty() { [] } else { [s.images[0].clone()] }\n    world.TapeFile.encode(s.home, s.start, saved, first.view_of(), s.tape, mut out)",
+     "    world.TapeFile.encode_from(s.whole, s.home, s.start, saved, s.images.view_of(), s.tape, mut out)", "    let first: Vec<world.ImageAt> = if s.images.is_empty() { [] } else { [s.images[0].clone()] }\n    world.TapeFile.encode_from(s.whole, s.home, s.start, saved, first.view_of(), s.tape, mut out)",
      "drive", "tick 250, recorded across two swaps and replayed from the file"),
     ("drive: a swap that is refused is an error", "pkg/daemon/src/world_commands.blood",
      "    let (before, did, tape) = Worlds.swap()?\n", "    let (before, did, tape) = Worlds.swap()?\n    if did.how == \"refused\" { fail daemon.refusal(.DaemonFailed, did.line, \"mend the sources\") }\n",
@@ -448,6 +448,12 @@ PLANTS = [
     ("look: a view that was not found is not said to be missing", "pkg/daemon/src/look.blood",
      "if it.look.is_empty() { \"no view", "if false { \"no view",
      "test", INSTEAD),
+    ("rebuilt: a daemon of an earlier build goes on answering", "front.blood",
+     "    if !file.is_of_another(daemon.stamp_of(c.program)) { return .Ok(\"\") }", "    if file.pid > 0 { return .Ok(\"\") }",
+     "rebuilt", "answers still"),
+    ("rebuilt: every call ends the daemon", "main.blood",
+     "program: daemon.stamp_of(program) }", "program: \"\" }",
+     "rebuilt", "another process with nothing changed"),
 ]
 
 planting.main("cli", PLANTS)

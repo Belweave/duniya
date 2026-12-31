@@ -1,0 +1,162 @@
+namespace dhak
+
+pub struct Studio {
+    scene: Space = Space {}
+    airPath: Space = Space {}
+    hissPath: Space = Space {}
+    mic: i32 = 0
+    volume: f64 = 0.8f64
+    levelControl: f64 = 1.0f64
+    fir: [f64; 47] = [0.0; 47]
+    hist: [[f64; 47]; 9] = [[0.0; 47]; 9]
+    pos: i32 = 0
+    wall: [Biquad; 2] = [Biquad {}; 2]
+    exLp: [Biquad; 2] = [Biquad {}; 2]
+    inLp: Biquad = Biquad {}
+    meLp: Biquad = Biquad {}
+    hissWall: [Biquad; 2] = [Biquad {}; 2]
+    hissEx: [Biquad; 2] = [Biquad {}; 2]
+    hissIn: Biquad = Biquad {}
+    env: f64 = 0.0f64
+    gain: f64 = 0.3f64
+    lift: f64 = 1.0f64
+}
+
+pub fn Studio.prepare(mut this: Studio) {
+    this.scene.prepare()
+    this.airPath.prepare()
+    this.hissPath.prepare()
+    for c in 0i32..2 {
+        this.wall[(c).to_u64()].lowpass(620.0f64, 0.6f64, (RATE).to_f64())
+        this.exLp[(c).to_u64()].lowpass(1500.0f64, 0.6f64, (RATE).to_f64())
+        this.hissWall[(c).to_u64()] = this.wall[(c).to_u64()]
+        this.hissEx[(c).to_u64()] = this.exLp[(c).to_u64()]
+    }
+    this.inLp.lowpass(1500.0f64, 0.6f64, (RATE).to_f64())
+    this.meLp.lowpass(1400.0f64, 0.6f64, (RATE).to_f64())
+    this.hissIn = this.inLp
+    let sum: f64 = 0.0f64
+    for i in 0i32..TAPS {
+        let x: f64 = (i).to_f64() - ((TAPS - 1)).to_f64() / 2.0f64
+        let h: f64 = (if x == 0.0f64 { 0.46f64 } else { std.f64.sin(PI * 0.46f64 * x) / (PI * x) })
+        h *= 0.42f64 - 0.5f64 * std.f64.cos(2.0f64 * PI * (i).to_f64() / ((TAPS - 1)).to_f64()) + 0.08f64 * std.f64.cos(4.0f64 * PI * (i).to_f64() / ((TAPS - 1)).to_f64())
+        this.fir[(i).to_u64()] = h
+        sum += h
+    }
+    for i_h in 0..this.fir.len() {
+        this.fir[i_h] /= sum
+    }
+}
+
+pub fn Studio.forget(mut this: Studio) {
+    this.env = 0.0f64
+    this.gain = 0.3f64
+    this.lift = 1.0f64
+}
+
+pub fn Studio.render(mut this: Studio, mut e: Engine, mut output: Vec<f32>, frames: i32, fade0: f64, fade1: f64) {
+    let m: i32 = this.mic
+    let vol: f64 = this.volume
+    let power: f64 = (0.0f64 - 0.55f64) * this.levelControl
+    let roadLevel: f64 = (if m == 0 { 0.6f64 } else { (if m == 1 { 0.3f64 } else { 0.8f64 }) })
+    let stereoWind: bool = !e.spec.plain && !e.spec.propeller && !e.spec.flap
+    e.inCabin = m == 2
+    for n in 0i32..frames {
+        for k in 0i32..2 {
+            let a: f64 = 0.0
+            let b: f64 = 0.0
+            let c: f64 = 0.0
+            let d: f64 = 0.0
+            e.advance(mut a, mut b, mut c, mut d)
+            this.hist[0][(this.pos).to_u64()] = a
+            this.hist[1][(this.pos).to_u64()] = b
+            this.hist[2][(this.pos).to_u64()] = c
+            this.hist[3][(this.pos).to_u64()] = d
+            this.hist[4][(this.pos).to_u64()] = e.road
+            this.hist[5][(this.pos).to_u64()] = e.wind
+            for i in 0i32..3 {
+                this.hist[(6 + i).to_u64()][(this.pos).to_u64()] = e.hissDelta[(i).to_u64()]
+            }
+            this.pos = (this.pos + 1) % TAPS
+        }
+        let s: [f64; 9] = [0.0; 9]
+        for i in 0i32..TAPS {
+            let j: i32 = this.pos + i
+            if j >= TAPS {
+                j -= TAPS
+            }
+            for q in 0i32..9 {
+                s[(q).to_u64()] += this.fir[(i).to_u64()] * this.hist[(q).to_u64()][(j).to_u64()]
+            }
+        }
+        let L: f64 = 0.0
+        let R: f64 = 0.0
+        let wet: f64 = 0.0
+        if m == 0 {
+            L = s[0] + 0.55f64 * s[2] + 0.8f64 * s[3]
+            R = s[1] + 0.55f64 * s[2] + 0.8f64 * s[3]
+            L += roadLevel * s[4]
+            R += roadLevel * s[4]
+            wet = 0.16f64
+        } else if m == 1 {
+            let x: f64 = 1.5f64 * s[2] + 2.6f64 * s[3] + roadLevel * s[4]
+            L = 0.45f64 * this.exLp[0].run(s[0]) + x
+            R = 0.45f64 * this.exLp[1].run(s[1]) + x
+            wet = 0.10f64
+        } else {
+            let x: f64 = 1.2f64 * this.inLp.run(s[2]) + 1.2f64 * this.meLp.run(s[3]) + 0.10f64 * s[2] + roadLevel * s[4]
+            L = this.wall[0].run(s[0]) * 0.85f64 + 0.05f64 * s[0] + x
+            R = this.wall[1].run(s[1]) * 0.85f64 + 0.05f64 * s[1] + x
+            wet = 0.05f64
+        }
+        this.scene.run(mut L, mut R, m, wet)
+        let wl: f64 = roadLevel * s[5]
+        let wr: f64 = wl
+        this.airPath.run(mut wl, mut wr, m, wet)
+        let pk: f64 = 0.5f64 * (L * L + R * R)
+        this.env += ((if pk > this.env { 0.0009f64 } else { 0.00010f64 })) * (pk - this.env)
+        let lvl: f64 = std.f64.sqrt(this.env) + 1e-4f64
+        let g: f64 = std.f64.pow(lvl / 0.9f64, power) * 0.24f64
+        this.gain += 0.002f64 * (std.num.min(g, 1.6f64) - this.gain)
+        let start = e.startSounds()
+        this.lift += (((if start { 1.41f64 } else { 1.0f64 })) - this.lift) * ((if start { 0.004f64 } else { 0.00003f64 }))
+        let fade: f64 = (fade0 + (fade1 - fade0) * (n).to_f64() / (frames).to_f64()) * this.lift
+        L *= this.gain * vol * fade * 1.15f64
+        R *= this.gain * vol * fade * 1.15f64
+        if stereoWind {
+            let l: f64 = 0.0
+            let r: f64 = 0.0
+            e.airflow(m, mut l, mut r)
+            L += (l - this.gain * wl) * vol * fade * 1.15f64
+            R += (r - this.gain * wr) * vol * fade * 1.15f64
+        }
+        for i in 6i32..8 {
+            if m == 1 {
+                s[(i).to_u64()] = 0.45f64 * this.hissEx[(i - 6).to_u64()].run(s[(i).to_u64()])
+            }
+            if m == 2 {
+                s[(i).to_u64()] = 0.85f64 * this.hissWall[(i - 6).to_u64()].run(s[(i).to_u64()]) + 0.05f64 * s[(i).to_u64()]
+            }
+        }
+        let inlet: f64 = (if m == 0 { 0.55f64 * s[8] } else { (if m == 1 { 1.5f64 * s[8] } else { 1.2f64 * this.hissIn.run(s[8]) + 0.1f64 * s[8] }) })
+        let dl: f64 = s[6] + inlet
+        let dr: f64 = s[7] + inlet
+        this.hissPath.run(mut dl, mut dr, m, wet)
+        let amount: f64 = this.gain * vol * fade * 1.15f64 * smooth01(e.hissBlend)
+        L += dl * amount
+        R += dr * amount
+        output[(2 * n).to_u64()] = (limit(L)).to_f32()
+        output[(2 * n + 1).to_u64()] = (limit(R)).to_f32()
+    }
+}
+
+pub fn limit(x: f64) -> f64 {
+    let a: f64 = (x).abs()
+    if a <= 0.6f64 {
+        return x
+    }
+    let y: f64 = 0.6f64 + 0.38f64 * std.f64.tanh((a - 0.6f64) / 0.38f64)
+    return (if x < 0.0f64 { (0.0f64 - y) } else { y })
+}
+
+const TAPS: i32 = 47

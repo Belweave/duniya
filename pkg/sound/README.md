@@ -32,6 +32,7 @@ let report = sound.analyse(m.record("ten seconds", 10.0))        // and its text
 | `Clip` | Recorded sound: one channel or two, a rate, loop points, and where it came from. `looped(fade)` makes a seamless loop of it, `fade`, `scale`, `resampled`, `to_mono`. |
 | `wav_decode`, `wav_encode` | WAV in (8 to 32 bits, float, A-law, mu-law, two kinds of ADPCM, any number of channels) and out (16, 24, float). A broken file is refused in words. |
 | `qoa_encode`, `decode`, `unpacking` | A clip packed to a fifth of a 16-bit WAV, for a game's page, and back. `decode` reads either kind, by its first four bytes. `unpacking` and `step(frames)` read one while a game plays on: a piece asks for no memory. |
+| `reel`, `Mixer.add_long`, `wants`, `brings` | A long sound: it stays packed in its file (QOA) and is read in parts of 5,120 samples while it plays. The mixer says which part it wants next, whoever has the file brings it. The store of read parts is as large as what is heard at once needs; a voice nobody hears wants nothing. |
 | `Mixer.add`, `play`, `play_at` | A clip kept, and a voice of it. `Play` says bus, gain, pitch, pan, priority, loop, the exact sample to start on (`at`), where in the sound (`from`), fade and place. |
 | `Voice` | A slot and the how-manieth voice in it. After its sound has ended every call with it does nothing. `stop`, `pause`, `set_gain`, `set_pitch`, `set_pan`, `move_to`, `set_place`, `playing`, `level`. |
 | `Place`, `Listener` | Where a sound is, how it spreads (a point, a ball, a box, a line, a cone) and dies away; where the ears are and how wide the head. `Mixer.others` are more of them at the same loudspeakers: each sound is heard by the nearest. |
@@ -46,8 +47,9 @@ let report = sound.analyse(m.record("ten seconds", 10.0))        // and its text
 ## What holds
 
 - A sound starts on its exact sample.
-- What comes out is the same to the bit however the time is cut into calls. So a tape renders to the same sound every time on one machine.
-  It uses `std`'s sines and may differ between kinds of machine: nothing in the world may depend on it.
+- What comes out is the same to the bit however the time is cut into calls. So a tape renders to the same sound every time.
+- It is the same to the bit on an M3 and on an Intel under Linux, in both kinds of build (`bits_tests.blood`: each curve that it takes from `std` by itself, and a
+  mix with every effect). In a browser it is held to what an ear can tell, and nothing in the world may depend on it anywhere.
 - Nothing that leaves is above -1 dB, whatever plays and whatever the faders say.
 - Beginning inside a sound, stopping, pausing, jumping away and giving way make no click. Each is tried alone, where the wave is high.
 - A block asks for no memory, also when a voice starts, one is stolen or rooms change. Adding a clip, a bus, an effect or a zone does.
@@ -65,5 +67,6 @@ let report = sound.analyse(m.record("ten seconds", 10.0))        // and its text
 - A room that is changed while it rings (`outside`, or a zone's `room`) glides to its new size and bends the pitch of what rings. Going from one
   zone to another does not.
 - The order in which the ring's counter and its samples are written is held by reading the code. No test can see it wrong.
-- A clip that was added stays until the mixer goes. There is no streaming, so long music is whole in memory: 23 MB a minute in stereo.
+- A clip that was added stays until the mixer goes, whole in memory: 23 MB a minute in stereo. What is longer than some seconds is better a long sound (`add_long`).
+- A page loads the file of a long sound whole and keeps it packed: only what is unpacked is small there.
 - The spectrogram and the numbers do not say whether a sound is good, or the right one.

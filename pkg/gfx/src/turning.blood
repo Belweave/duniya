@@ -1,0 +1,152 @@
+/// What turns fast is drawn out along its ARC while the shutter is open (`Shutter.turns`): a wheel with wires, a fan, a propeller, a mill. At 60 pictures a second a wheel of 0.65 m at 60 km/h turns 48
+/// degrees from one picture to the next. Without this it stands frozen in each and jumps; along a straight line, as all else that moves is drawn out (optics.blood), its rim frays, for the line cuts across it.
+///
+/// It needs nothing from the game but the thing's two places. From them and from its shape come its middle, its axis and how far it turned. A dot is of the thing when its own movement in the picture is the one that this turn
+/// gives at its place, so what stands behind the wires stays sharp and shows between them for the part of the time in which there is a gap. Only the turning is drawn out, not the way that the thing or the
+/// camera goes: the rim stays where it is.
+namespace gfx
+
+/// At most so many at once in a picture, the largest in it first. Things that turn together about one axis, a rim and its tyre, are one.
+pub const TURNING: u64 = 8
+/// Radians from picture to picture under which nothing is drawn out: at the rim of a wheel that fills a quarter of the picture's height that is some dots.
+const TURNS_FROM: f32 = 0.03
+/// The numbers of the list: how many, then for each its middle and how far it reaches, its axis and how far it turned, and its middle before.
+const TURNING_BYTES: u64 = 16 + TURNING * 48
+
+@derive(Copy)
+struct Turner { centre: V3, radius: f32, axis: V3, angle: f32, before: V3, wide: f32, now: Place, was: Place }
+
+fn Place.of(p: Place, v: V3) -> V3 { p.position.add(p.rotation.turn(v3(v.x * p.scale.x, v.y * p.scale.y, v.z * p.scale.z))) }
+/// The things of a frame that turn, by the meshes' own balls.
+fn Frame.turners(f: Frame, spans: [SolidSpan]) -> Vec<Turner> {
+    let out: Vec<Turner> = []
+    if f.shutter.turns <= 0.0 || f.cut { return out }
+    for t in f.things {
+        let (a, b) = (t.before.rotation, t.now.rotation)
+        if a == b || t.solid.index.to_u64() >= spans.len() { continue }
+        let q = a.back().then(b)
+        if q.w < 0.0 { q = Quat { x: 0.0 - q.x, y: 0.0 - q.y, z: 0.0 - q.z, w: 0.0 - q.w } }
+        let way = v3(q.x, q.y, q.z)
+        let s = way.length()
+        let angle = 2.0 * std.f32.atan2(s, q.w)
+        if angle < TURNS_FROM { continue }
+        let span = spans[t.solid.index.to_u64()]
+        let most = std.f32.max(std.f32.abs(t.now.scale.x), std.f32.max(std.f32.abs(t.now.scale.y), std.f32.abs(t.now.scale.z)))
+        // About its own place, if that lies in its shape: a blade that is held at its root. A part of a model has the model's place, far from itself: it turns about its shape's own middle.
+        let inside = span.centre.length() <= 1.1 * span.radius
+        let radius = (if inside { span.centre.length() } else { 0.0 } + span.radius) * most
+        let (centre, before) = if inside { (t.now.position, t.before.position) } else { (t.now.of(span.centre), t.before.of(span.centre)) }
+        let axis = way.scale(1.0 / s)
+        let far = std.f32.max(centre.sub(f.camera.eye).length(), 0.01)
+        let mine = Turner { centre, radius, axis, angle, before, wide: radius / far, now: t.now, was: t.before }
+        let known = false
+        for x in mut out {
+            // One body: the same place now and before, as the meshes of one part have, each for a stuff of its own; or one axis: the same way, and the one's middle on the other's.
+            let off = mine.centre.sub(x.centre)
+            let one_body = x.now == t.now && x.was == t.before
+            if one_body || (x.axis.dot(axis) > 0.999 && std.f32.abs(x.angle - angle) < 0.01 && off.cross(axis).length() < 0.02 * std.f32.max(x.radius, radius) && off.length() < std.f32.max(x.radius, radius)) {
+                // The larger one's middle, and as far as either reaches.
+                let (reach, less) = (std.f32.max(x.radius, radius), std.f32.min(x.radius, radius))
+                if radius > x.radius { x = mine }
+                if one_body { x.radius = std.f32.max(reach, off.length() + less) }
+                known = true
+                break
+            }
+        }
+        if known { continue }
+        if out.len() < TURNING { out.push(mine); continue }
+        let least: u64 = 0
+        for i in 1..TURNING { if out[i].wide < out[least].wide { least = i } }
+        if mine.wide > out[least].wide { out[least] = mine }
+    }
+    out
+}
+fn turners_packed(all: [Turner]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(TURNING_BYTES)
+    for x in [all.len().to_u32(), 0u32, 0, 0] { b.push_u32_le(x) }
+    for x in all {
+        put3(mut b, x.centre, x.radius)
+        put3(mut b, x.axis, x.angle)
+        put3(mut b, x.before, 0.0)
+    }
+    while b.len() < TURNING_BYTES { b.push_u32_le(0) }
+    b
+}
+
+/// Behind the streaks' own text, whose pictures it reads.
+const TURNING_WGSL: str = "
+struct Turner { centre: vec4<f32>, axis: vec4<f32>, before: vec4<f32> };
+struct Turners { many: vec4<u32>, all: array<Turner, TURNING> };
+@group(1) @binding(6) var<uniform> turners: Turners;
+
+fn turned_by(p: vec3<f32>, axis: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    return p * c + cross(axis, p) * sin(a) + axis * (dot(axis, p) * (1.0 - c));
+}
+fn world_at(at: vec2<i32>, ahead: f32) -> vec3<f32> { return (g.inv_view * vec4<f32>(view_at(vec2<f32>(at) + vec2<f32>(0.5), ahead), 1.0)).xyz; }
+// Whether what a dot shows is of this one: it moved as the turn has it there.
+fn is_of(t: Turner, at: vec2<i32>, p: vec3<f32>) -> bool {
+    let r = p - t.centre.xyz;
+    if (dot(r, r) > t.centre.w * t.centre.w * 1.02) { return false; }
+    let old = g.view_proj_before * vec4<f32>(t.before.xyz + turned_by(r, t.axis.xyz, -t.axis.w), 1.0);
+    let now = g.view_proj_still * vec4<f32>(p, 1.0);
+    let want = (old.xy / max(old.w, 0.0001) - now.xy / max(now.w, 0.0001)) * vec2<f32>(0.5, -0.5);
+    let off = (want - textureLoad(motion, at, 0).xy) * g.inner.xy;
+    let long = want * g.inner.xy;
+    return dot(off, off) < 1.0 + 0.01 * dot(long, long);
+}
+// What a dot shows with all that turns drawn out along its arc; `a` is 0 where nothing turns.
+fn turned_here(in: Passed) -> vec4<f32> {
+    if (turners.many.x == 0u || g.shutter.w <= 0.0) { return vec4<f32>(0.0); }
+    let at = dot_of(in.uv);
+    let there = textureLoad(depth, at, 0);
+    let ahead = select(ahead_of(there), 1000000.0, there <= 0.0);
+    let look = normalize((g.inv_view * vec4<f32>(view_at(in.uv * g.inner.xy, 1.0), 0.0)).xyz);
+    for (var i = 0u; i < turners.many.x; i++) {
+        let t = turners.all[i];
+        let to = t.centre.xyz - g.eye.xyz;
+        let along = dot(to, look);
+        if (along <= 0.0 || dot(to, to) - along * along > t.centre.w * t.centre.w) { continue; }
+        var p = world_at(at, min(ahead, 100000.0));
+        let own = there > 0.0 && is_of(t, at, p);
+        if (!own) {
+            // Between two wires: the place on the disc that they sweep over.
+            let steep = dot(t.axis.xyz, look);
+            if (abs(steep) < 0.05) { continue; }
+            let far = dot(to, t.axis.xyz) / steep;
+            p = g.eye.xyz + look * far;
+            if (far <= 0.0 || distance(p, t.centre.xyz) > t.centre.w) { continue; }
+            // Something else stands before it.
+            if (ahead < -(g.view * vec4<f32>(p, 1.0)).z - 0.15 * t.centre.w) { continue; }
+        }
+        let mine = textureSampleLevel(seen, smooth_sampler, in.uv, 0.0).rgb;
+        let arc = t.axis.w * min(g.shutter.w, 1.0);
+        let round = distance(p, t.centre.xyz) / max(dot(to, look), 0.01) * g.lens.y * 0.5 * g.shown.y * arc;
+        if (round < 0.6) { return vec4<f32>(mine, 1.0); }
+        let looks = select(TURNING_LOOKS, TURNING_LOOKS / 2u, on(PART_FEWER_STREAKS));
+        let turn = grain(in.clip.xy);
+        var sum = vec3<f32>(0.0);
+        var all = 0.0;
+        for (var k = 0u; k < looks; k++) {
+            let q = t.centre.xyz + turned_by(p - t.centre.xyz, t.axis.xyz, ((f32(k) + turn) / f32(looks) - 0.5) * arc);
+            let c = g.view_proj_still * vec4<f32>(q, 1.0);
+            let uv = c.xy / max(c.w, 0.0001) * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+            if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { continue; }
+            let one = dot_of(uv);
+            let its = textureLoad(depth, one, 0);
+            let its_ahead = select(ahead_of(its), 1000000.0, its <= 0.0);
+            let of_it = its > 0.0 && is_of(t, one, world_at(one, its_ahead));
+            // What stands before it there says nothing of it.
+            if (!of_it && its_ahead < c.w - 0.15 * t.centre.w) { continue; }
+            // A gap comes by: seen through one, this dot shows what is behind it, and else what is behind the gap there.
+            sum += select(mine, textureSampleLevel(seen, smooth_sampler, uv, 0.0).rgb, of_it || own);
+            all += 1.0;
+        }
+        if (all <= 0.0) { continue; }
+        return vec4<f32>(sum / all, 1.0);
+    }
+    return vec4<f32>(0.0);
+}
+"
+/// How many looks along an arc.
+const TURNING_LOOKS: u32 = 16

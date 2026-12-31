@@ -1,0 +1,90 @@
+/// Tests of what the host brings a game from outside it (brought.blood): it is on the tape, whole or not at all, for the one tick it came in.
+namespace sim
+
+/// Bytes that go through every value, so that what looks like a number that is none as a float is among them.
+priv fn sent_bytes(n: u64) -> Vec<u8> { [((i * 37 + i / 251 + 200) % 256).to_u8() for i in 0..n] }
+priv fn is_refused(data: Vec<u8>) -> bool { match try Tape.parse(data) { .Err(.NotCanonical) => true, _ => false } }
+priv fn a_tick(edits: Vec<Edit>) -> Tape fails { BadTape } { let t = Tape.new(); t.push(Input {}, edits)?; t.push(Input {}, [])?; t }
+
+test "brought: what comes from outside is there whole in the tick it is on the tape for, whatever its length and its bytes, and gone in the next" {
+    for n in [0u64, 1, 19, 20, 21, 40, 41, 999, 65536] {
+        let sent = sent_bytes(n)
+        let t = a_tick(brings(7, sent))?
+        let out = std.bytes.Bytes.new()
+        t.encode(mut out)
+        let back = Tape.parse(out.view_of())?
+        assert back.at(0).edits == t.at(0).edits && back.hash() == t.hash()
+        let w = plain(1, 1)?
+        step(mut w, Game.none(), back.at(0))?
+        assert w.brought.whole.len() == 1 && w.brought.whole[0].what == 7 && w.brought.whole[0].bytes == sent
+        step(mut w, Game.none(), back.at(1))?
+        assert w.brought.whole.is_empty()
+    }
+}
+
+test "brought: two in one tick are two, one that has no end is none, and the world's hash knows nothing of any" {
+    let two = brings(1, sent_bytes(50))
+    for e in brings(2, sent_bytes(3)) { two.push(e) }
+    let (w, other) = (plain(1, 1)?, plain(1, 1)?)
+    step(mut w, Game.none(), a_tick(two)?.at(0))?
+    assert w.brought.whole.len() == 2 && w.brought.whole[0].bytes == sent_bytes(50) && w.brought.whole[1].what == 2 && w.brought.whole[1].bytes == sent_bytes(3)
+    step(mut other, Game.none(), Record { inputs: [Input {}], edits: [] })?
+    let (a, b) = (Snapshot.new(), Snapshot.new())
+    w.snapshot(Game.none(), mut a)?
+    other.snapshot(Game.none(), mut b)?
+    assert a.hash() == b.hash()
+    // Its last piece is missing, and another begins.
+    let cut = brings(1, sent_bytes(50))
+    cut.truncate(2)
+    for e in brings(2, sent_bytes(3)) { cut.push(e) }
+    let x = plain(1, 1)?
+    step(mut x, Game.none(), a_tick(cut)?.at(0))?
+    assert x.brought.whole.len() == 1 && x.brought.whole[0].what == 2 && x.brought.whole[0].bytes == sent_bytes(3)
+    // And nothing of it is left for a tick later.
+    let half = brings(1, sent_bytes(50))
+    let rest = half.view_of()[2..half.len()].to_vec()
+    half.truncate(2)
+    let y = plain(1, 1)?
+    step(mut y, Game.none(), Record { inputs: [Input {}], edits: half })?
+    step(mut y, Game.none(), Record { inputs: [Input {}], edits: rest })?
+    assert y.brought.whole.len() == 1 && y.brought.whole[0].bytes == sent_bytes(50).view_of()[40..50].to_vec()
+}
+
+test "brought: a player who puts the game away is told of in that one tick, on the tape too" {
+    let t = a_tick([Edit.PutsAway])?
+    let out = std.bytes.Bytes.new()
+    t.encode(mut out)
+    let w = plain(1, 1)?
+    assert !w.brought.away
+    step(mut w, Game.none(), Tape.parse(out.view_of())?.at(0))?
+    assert w.brought.away
+    step(mut w, Game.none(), t.at(1))?
+    assert !w.brought.away
+}
+
+test "brought: a piece that says more than it holds, holds what it does not say, or is of nothing is refused in a file" {
+    let t = a_tick(brings(7, sent_bytes(3)))?
+    let out = std.bytes.Bytes.new()
+    t.encode(mut out)
+    let good = out.view_of().to_vec()
+    let at = good.len() - 29
+    assert good[at + 4] == 8 && good[at + 5] == 7 && good[at + 6] == 3
+    // Its kind of nothing; more than a piece has; the two bytes that are nobody's; a byte past its end.
+    for (place, byte) in [(5u64, 0u8), (6, 21), (6, 2), (7, 1), (8, 1), (12, 9), (28, 1)] {
+        let bad = good.clone()
+        bad[at + place] = byte
+        assert is_refused(bad)
+    }
+    let away = std.bytes.Bytes.new()
+    a_tick([Edit.PutsAway])?.encode(mut away)
+    for place in [5u64, 9, 13, 28] {
+        let bad = away.view_of().to_vec()
+        bad[bad.len() - 29 + place] = 1
+        assert is_refused(bad)
+    }
+    // Whoever writes one is held to the same.
+    let tape = Tape.new()
+    assert (try tape.push(Input {}, [Edit.Brings { what: 0, long: 1, words: [0; 5] }])) is .Err(_)
+    assert (try tape.push(Input {}, [Edit.Brings { what: 1, long: 21, words: [0; 5] }])) is .Err(_)
+    assert (try tape.push(Input {}, [Edit.Brings { what: 1, long: 1, words: [256, 0, 0, 0, 0] }])) is .Err(_)
+}

@@ -4,6 +4,10 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 ## Blood
 
+- **An unused field can change every replay.** A motor gained three keys even when nobody asked for a timed clutch or pedal memory. Compare the saved bytes of an old game as well as the motion.
+
+- Metal can move its source archive when saving it elsewhere. Collect from a writable copy and verify the bundle signature again after the first launch.
+- A pad can report a successful start and disconnect before its first player is made. Check the stop and reset callbacks and catch a system exception at the message itself.
 - **Build and test before you say it works.** A clean `blood check` is not a build. On Blood 0.0.26 it passed four programs that `blood build` refused: a `main` that asks for more than its package may, in a package that others use, and a C symbol that `package.blood` does not name.
 - **Read the counts of `blood test`, not its exit code.** It ended with 0 and said `executed=0 refused=362`, because no C compiler was on the path. A run with refused or skipped tests is a failure.
 - **Two `blood` commands at once in one checkout can make tests come out as refused.** Run them one after another, or give each a checkout of its own.
@@ -52,6 +56,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **"It is seen" needs an amount.** A look said that the player was partly hidden and 0.0% of the picture, and the check on the first half passed: the camera stood where the player had been.
 - **A check that has never failed is a guess.** Plant a fault, see it caught, take it out.
 - **A planted fault can be caught by the wrong rule.** One went red because the shortened `PATH` had lost `grep`. Read why a check went red before you count it as proof.
+- **A test that clears a memory before it compares cannot see what the memory gets wrong.** Shapes' numbers were remembered, and the test asked for them anew by clearing them, in every round: the one entry that could be wrong was gone each time. Put it aside and put it back.
+- **A planted fault must be as large as the thing it is planted in.** A hole that was found in every road was missed in a river four times as wide: no ray fell there. The fault grows with the width now, and so does the number of rays.
 - **A table of planted faults must build the program it judges.** One used a program that was an hour old and lacked the rule under test, so a sound check looked blind.
 - **A runner of planted faults that is killed leaves its fault in the tree.** Read `git status` after it. Never `git add -A` while one runs.
 - **A line of code that is there twice is a fault that can no longer be planted.** Run a package's planted faults again after you change the package.
@@ -70,7 +76,12 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A picture and its reference come from one run, with one setup, and lie in one folder under one name.** Two rooms once seemed far apart because one had a wet floor and the other another exposure.
 - **A field that a copy leaves out is a default nobody asked for.** Two functions made a new `Said` of an old one, field by field, and forgot the new field: every game was for one player, and all 486 tests passed, for each looked at one half. A game for two, played whole, found it in its first run. Copy with `..old`.
 - **A program that only a game builds is checked by no `blood check`.** The app and the page are put together when a game is shipped. They had not compiled since the record changed, and everything else was green.
+- **A switch that one runner of planted faults knows, another ignores.** `PLANT_STALE=1` was meant to change nothing; that of `pkg/gfx` does not know it, planted, and was killed with a fault in the tree. Run them in a scratch copy, whatever they are asked.
 - **Planted faults change the tree that others read.** A game built beside them took one of the faults in and failed for a reason that was not in the code. Nothing else runs in that checkout meanwhile. `PLANT_STALE=1` changes nothing and says which plants no longer find their text.
+
+- **A still proves nothing of motion.** Three looks of a streamed place were the whole one to a thousandth, and in its film trees blinked out for one picture. Film both, and hold them against each other picture by picture: a fault of one picture stands out as a number.
+- **What gives way at a distance must measure it from one place.** Each fineness of a tree has its own middle, so one was too far already where the next was still too near.
+- **What is out of the picture can be in it by its shadow.**
 
 ## Scripts on two systems
 
@@ -98,6 +109,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 ## Measuring
 
+- **Check what repeats with the first frame.** Group resident scenery on the keeper used for play, then upload its groups before the first draw. A copy can group them differently, and a recorded frame carrying all the scenery pays for it every lap.
+
 - **Time a thing by switching it on and off inside one run.** Two runs drift by more than the thing costs.
 - **A low load on the processor does not say that the GPU is free.** Wait for the chip's own idle figure too.
 - **An idle chip slows its clock until the work nearly fills the frame**, so the GPU times of a paced run hide a saving. Compare costs at full clock, and judge smoothness by late frames.
@@ -117,6 +130,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **One `discard` in a shader that covers the picture cost 2.9 of 5.6 ms** (M3). Use a clip distance.
 
 ## Pictures
+
+- **Group resident scenery before adding the first frame.** A distant prop can change the bounds of a spatial sort and give every group a new identity. Test a still after a rewind on the same renderer as a recording.
 
 - **Before you hold a picture to the old program's, hold the old program to itself, more than twice.** The ramen stall gave two sums before a change and another after it; the untouched program, run five times more, gave that other one too.
 - **Count by the list that makes the thing.** A script beside the renderer counted a frame's bytes and was off as soon as a picture was. Now one table makes the pictures and is what is counted, and a test asks the chip how many it has.
@@ -141,6 +156,7 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A picture hangs on who else draws.** `films` was RED twice in some hundred runs, one picture of 285, and GREEN when asked again. What differs first is the surface pass: in a few dots along the edges of triangles, always the same ones and always between the same two values, the colour, the normal and the roughness, while depth and motion are equal to the bit. A shader's slope between two dots (`dpdx`) takes, on an M3 that other programs draw with, now the one triangle's dot and now the next one's. With constants in the slopes' place 0 of 5,400 frames differed, with them 4 of 2,700. MetalFX then carries such a speck as a last bit over the whole picture. It was not: the processor's load, the order of the pictures, a scaler that comes late, its reset, the frame's numbers, memory not cleared, a race. So two pictures are held against each other by how much and how many (`near` in `pkg/cut/tools/try.py`), and the pair is kept (`out/films-red`) whenever they are not the same. The cure would be slopes reckoned from the plane of the triangle; it changes every picture there is.
 - **What is changed for one and handed on is the next one's too.** Several views were drawn by one frame that each changed a little; one that said nothing of its mirrors had the mirrors of the view before it. Begin from what was given, each time.
 - **What is said of a frame is said again in each of its views.** A look draws one moment sixteen times until its light has settled, and took back the word "cut" for all but the first; the views kept theirs, so a pane that had just come was drawn sixteen times for the first time: raw edges, and slits in a face. Every test held, and at a glance the picture was right. Look at a new kind of picture at the size of its dots, and hold the first look against the second.
+- **Two forms that touch are cut at the same places, or they gape.** Road, kerb, deck and ground were each smooth and each cut along the line at a beat of its own; between two cuts one is a chord of the other. All of them are cut from one line now, at one list of places.
 
 ## Characters and cameras
 
@@ -169,6 +185,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 ## Sound
 
+- **Return a synthesizer once, when its voice ends.** An idle slot can still have the old number. Freeing that number on reuse let two voices advance the same filters and envelopes. Cancelling a scheduled voice must return it too.
+
 - **A bus turned down to nothing still rings in the room.** Each voice goes into the reverb by itself, past its bus: a stem that was to be silent had the ring of all the others.
 
 ## A look
@@ -191,10 +209,14 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A swap said that a form was new, and nothing of it was drawn.** The receipt compared the two images and was right; the room that is drawn had been given the new light and not the new forms, in two places that did the same by hand. All tests began with the new image. What a swap takes is held by a test that swaps, and it is one function now.
 - **A body that is held up by a push in every tick falls a little in each.** The push comes at once at the tick's beginning and the weight through all of it, so a kart at rest had a speed of 6 cm/s and drifted aside after a knock. A force that acts through the tick stands still to the last digit.
 - **Who flies for you can pull the wing off its air.** The one who keeps a bank and a climb wound up its trim at the stick's end, the wing let go, and nothing answered. It was found by playing with keys, after every band had held: a band is what somebody thought of.
+- **A brake in the air needs to know what is under one.** One who hopped on a raft stood still over the sea and the raft went on without them. At rest is as the ground below goes, and not as the world does.
+- **A daemon keeps the environment it was started with.** `DUNIYA_SLOW_LIGHT=1 duniya look` drew by day, for an older daemon answered: `duniya daemon-stop` first.
 - **A swap that brings a new kind of surface wants its picture.** The pictures were painted anew only when a picture of the game's own had changed; a yard that has every stuff already never showed it. A recipe that begins with an empty field did.
 - **A tape plays the image that made it.** A picture looked at over an old tape shows the old words. Load anew after a change of what is only seen.
 - **Brave gives a page other samples than it played.** It changes what a page reads of its own sound, against fingerprinting: a plain 0.25 comes back as 0.24987, with none of our code in the page. So `tools/check.sh --only heard` is RED on a machine whose only browser is Brave, on `main` as well. It is held in Chromium (`DUNIYA_BROWSER`).
 - **A click aimed by `look`'s report missed, and the page was blamed.** The report's picture is not the size of the plain one: divide by the `width` and `height` that it gives, or say the thing's name (`step --point NAME`).
+- **One chip forgives what another draws.** A planted fault read a list past its end, and the software chip answered with noughts, so the picture held. Another takes the last thing there is and shows a ghost. Where a chip's kindness hides a fault, hold the text of the shader.
+- **A mirror that nobody looks into proves nothing.** Two tests had a mirror in every frame and nothing polished in its plane, so what was drawn into it was never seen: a planted fault left all of it out and both passed.
 - **A look can change the race.** Wet asphalt grips less, so the same race in four looks was four races, seen by a place on the screen that differed. What a surface looks like and what it does come from one stuff: say the road's grip where they must part.
 - **A test that fails is not yet the right test.** "Two karts leave each other room" failed on the old code, and for another reason than touching. Only one who holds their place beside a rival showed the 38 cm. Read what the failure says before you mend.
 - **A number at an instant says little of what moves.** How deep a boat lies was read at one tick, on a wave; a kart's slide was read when it stood. Take a mean, or only while it goes.
@@ -216,3 +238,35 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 - **A question the page may ask is no name of a browser.** Chrome has `DeviceMotionEvent.requestPermission` as Safari does, but counts the acceleration the other way. A page that took the question for Safari steered every Android phone to the wrong side.
 - **What is laid out by shares of a picture runs together when the picture is turned.** STOP lay over GO on an upright phone, and no number said so until a picture was looked at. `look` now says which areas are in each other's way, and controls are placed by millimetres.
 - **A phone is one before it is touched.** Controls that come with the first touch come too late: that touch was meant for them.
+- **Files made by hand hold what one thought of.** The FBX reader passed all its own tests. The same scene written twice by one program, as FBX and as GLB, found two faults more (takes had other names, and a picture with bytes behind its end was lost), and the first real figure a third: a T-pose moves nothing, so it was dropped without a word. Where two disagree, a third reader says whose fault it is.
+- **A judge that names every voice accuses a full scene.** Of eight karts the farthest is under the nearest all the time, and that is a race. A fault is a *sound* that nobody hears in any of its voices; the rest is told in each voice's line.
+- **A pulse that is up for a third of its turn pushes the loudspeaker out.** Its middle is not nothing. The judge of the tune found it (`DC OFFSET`) where no single wave had been looked at for long enough.
+- **The edges of a square are no clicks.** What finds sudden steps finds a chip tune. It asks now which voices have edges.
+- **What a tick works out before it changes the song belongs to the old song.** The first note after the small screen for the delay was lost: the beat was counted, and then the tempo was begun anew.
+- **Effects that are heard over the music say nothing about the music.** Each sound of the kart race had been measured against the band and stood well over it; a listener found the music inaudible, and was right: the tune was clear of all the rest in one beat of ten. Ask of each thing that must be heard how much of the TIME it is, over everything else together.
+- **Noise that swells and falls once or twice a second is somebody out of breath.** It was meant as posts that go past. The ear knows one thing that sounds so. What is noise is short, or stands still.
+- **One race that holds is one race.** The mix passed at 91 of 100 beats in the race that was filmed and failed at 88 in the next. A limit that is only just kept on the example is not kept.
+- **A test of a circle must close it where the fault would look away.** The test of two groups that push each other down for ever had one of the two pushes in the first place of its list, where the fault did not reach, so the planted fault lived.
+- **Whoever thinks in long steps must look along the whole step.** What stops somebody was asked for the last sixtieth of a second; a mind steps three times as far and went through walls in its thoughts. A number that belongs to the tick is an argument, not a constant.
+- **A price that is paid later than a mind sees is no price.** Somebody who saw a second ahead lunged all the time and was worse than a beginner. What is still to be paid belongs into what stands at the end of the thought.
+- **A second game finds what the first one never asks.** The parts had raced for days and were tested. The first game that was no race broke two of them in an hour: a way that has an end, and a place where nobody can be.
+- **A store that several readers share must hold what all of them need at once.** Parts of eight long sounds fitted; the ninth voice pushed out what the first needed next, that one the second's, and the loop that waited until nobody wanted anything never ended. The test with one and with two voices was green.
+- **Call a function where its address is taken.** Across Wasm objects Blood 0.0.26 can emit `@c_symbol` alone as `external global i8`. LLD 21 and 22 then refuse `duniya_image` as both data and a function, even with full LTO. Direct calls in `ship.half` and `play.world_at` give the linker function declarations. Keep the Mac menu out of the page.
+- **A silent loop must travel as far as a loud one.** Adding the last rate for a whole block instead of summing the ramp shifted every return from silence. Compare their positions through a rise and a fall.
+- **A guard with room for doubt guards nothing.** Drawn and true water were compared at the mesh's points, each with the dot beside it, so 9 cm had to be let pass; a crest a third too blunt went through. Asked at the very place that each dot shows, 12 mm are enough, and the same fault is seen at once.
+- **A picture's seconds begin anew after ten minutes.** Whatever goes by them must go a whole number of times into 600 seconds, or it jumps once in every long play, and no short test sees it.
+- **Two parts that were each within a chip's promise broke every game together.** A live sky looked at two pictures more, what paints at five; a shader may look at sixteen and had seventeen. Each branch was green alone. After a merge run the whole of `blood test pkg/gfx`, and count what a pass looks at before you bind one more.
+- **What is freed is not given back.** The allocator kept every megabyte of a dropped session, and a daemon that had held three stood at 6.5 GB with one. Nothing leaked, so no leak check saw it: ask the system how much the process has (`std.perf.rss_bytes`), and after a large drop call `std.mem.trim_heap`. A test of it needs small lists with something that stays between them, or the end of the heap is given back by itself and the test sees nothing.
+- **Count what is the same before you make it smaller.** 744 files of a level each carried their own copy of the same few pictures, 798 MB for what is 195: the chip had each once, so every count that looked at the chip said all was well.
+- **A limit in metres between two pictures is a limit of speed.** An eye that went more than 0.8 m was taken for one that had been put elsewhere: at 30 pictures a second whoever went faster than 86 km/h had a cut in every picture, a whole live sky built in each, and 59 ms where 20 are enough. It showed as "slow in places" and looked like too many triangles. When a picture is dear, look first at which pass grew (`film --costs`), and ask of every limit whether it is about a way, a time or a pace.
+- **Ask a wave once.** What a wave was a second ago follows from its sine and cosine of now by two numbers that never change. The bay's storm asked all its trains three times over for the foam that lay there from before; asked once, the sea took 17 ms of a picture on a processor where it had taken 101, and nobody can tell the pictures apart.
+- **The first picture of a folder pays for its shaders.** Measured with and without the sea by turns, the picture without it was the slower one by 350 ms: it was drawn first, once. Throw one away before you count.
+- **Draw the first picture from the app too.** The editor built a frame before uploading the stage. The app uploaded a copy of the scenery first, grouped it again when the frame added its own props and ran out of room. Restore only groups a previous frame has named.
+- **The first stride after a checkpoint has two positions.** A curve using the position before the checkpoint drew a different first stride the second time through. Use the chord on both visits.
+- **Try the menu from the page as well as the game.** Adding a picture rate between Go on and Leave changed the way out and the arguments of two sample menus. Pass the frame to each menu and check the keys that leave it.
+- **Check sound on both sides of the browser’s buffer.** On the M3, Brave 159.1.101.68 returned 0.249852 for a constant 0.25. Read the player’s exact samples on the sound thread and compare the rendered buffer with the same signal sent straight through the browser.
+- **Compare a small texture with its full copy across a wrap.** The same four samples that followed llvmpipe's filter when taken in a square blurred an edge on Metal. Match the sampler of the device that will draw the full copy.
+- **Share the filter's spread between the two axes.** Giving both the full spread drew blue from the top into the bottom two rows on Boat's llvmpipe, equally on Mesa 25.2.8 and 26.0.3. Check both the distant match and the difference up close.
+- **Count elapsed time between settings checks.** Thirty pictures can pass in an eighth of a second. Before the first tick the game still holds its defaults, so even a forced write must wait for that tick.
+- **Build for the phone after a change to the pad or the window.** A library named in `package.blood` for a Mac is not linked into a phone's program, and Blood makes no static library of a package that names one. A pad's motors that catch what Objective-C throws passed every test on a Mac, and no phone's program could be linked. The check that builds one had been left out on the machines at hand, and its `NOT RUN` stood under a GREEN.
+- **A tab can hide while WebGPU is busy.** Waking the previous frame then does nothing. Remember the event until the game asks for its next frame, since the browser may never draw it.

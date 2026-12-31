@@ -785,3 +785,68 @@ test "with a game half and with none, our phases ask for no memory in ticks 601 
     assert w.tick == 900
     sim.testworld.close(b.game)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn budgeted_is_finite(mut w: World, mut room: Snapshot, times: u64) fails { Nan, phys.Refusal } { for _ in 0..times { w.is_finite(mut room)? } }
+
+test "a world whose ticks nobody keeps writes no state down: what is asked of it asks for no memory, and is as long for a thousand more bodies that stand" {
+    let b = sim.testworld.build(true)?
+    let w = b.world
+    for _ in 0..30 { step(mut w, b.game, Record { inputs: [], edits: [] })? }
+    for i in 0..1000 {
+        let s = w.physics.add_body(phys.BodyDef { position: phys.Vec3.new(100.0 + i.to_f32(), 0.0, 0.0) })?
+        let _ = w.physics.add_box(s, phys.Vec3.new(0.4, 0.4, 0.4), phys.Material {})?
+    }
+    let room = Snapshot.nothing()
+    w.is_finite(mut room)?
+    // Room for its walkers and waters, and for no body.
+    assert room.bytes.cap() < 4096 && room.is_empty()
+    budgeted_is_finite(mut w, mut room, 100)?
+}
+
+/// A world of so many boxes that stand and one that is pushed about, and its game's half as long as a tick says.
+priv fn standing_world(still: u32) -> (World, phys.Body) fails { phys.Refusal } {
+    let p = phys.World.new(phys.WorldDef { fixed_bodies: still + 2, moving_bodies: 4 })?
+    let g = p.add_body(phys.BodyDef { position: phys.Vec3.new(0.0, -1.0, 0.0) })?
+    let _ = p.add_box(g, phys.Vec3.new(400.0, 1.0, 400.0), phys.Material {})?
+    for i in 0..still { let s = p.add_body(phys.BodyDef { position: phys.Vec3.new((i % 40).to_f32() * 3.0 - 60.0, 1.0, (i / 40).to_f32() * 3.0 + 8.0) })?; let _ = p.add_box(s, phys.Vec3.new(0.5, 1.0, 0.5), phys.Material {})? }
+    let b = p.add_body(phys.BodyDef { kind: .Dynamic, position: phys.Vec3.new(0.0, 0.5, 0.0) })?
+    let _ = p.add_box(b, phys.Vec3.new(0.5, 0.5, 0.5), phys.Material { density: 100.0 })?
+    (World.new(move p, 7, 2), b)
+}
+
+test "what stands is kept once for all snapshots of a rewind, and each of them is to the byte what it was, also after going back and another way, and when its length changes" {
+    let (made, ball) = standing_world(600)?
+    let w = made
+    let r = Rewind.new(5, 6)
+    let own: Vec<u8> = [(i * 7 % 251).to_u8() for i in 0u64..9000]
+    // What each kept tick was, taken beside the rewind and kept whole.
+    let was: Vec<(u64, u64, Vec<u8>)> = []
+    let tape = Tape.new()
+    for n in 0u64..95 {
+        // The game's half is shorter or longer at every kept tick, and lies behind all else.
+        let long = own.len() - (w.tick / 5 % 4) * 900
+        r.note_with(mut w) { mut out => out.push_bytes(own[..long]) }?
+        if w.tick % 5 == 0 {
+            let s = Snapshot.new()
+            w.snapshot_with(mut s) { mut out => out.push_bytes(own[..long]) }?
+            was.push((w.tick, s.hash(), s.bytes().to_vec()))
+        }
+        for (tick, hash, bytes) in was {
+            if !r.has(tick) { continue }
+            assert r.hash_of(tick) == .Some(hash)
+            r.blocks.whole(r.ring[(tick / 5) % 6], mut r.now)
+            if r.now.bytes() != bytes.view_of() || r.now.tick() != tick || std.hash.xxh64(r.now.bytes(), 0) != hash { std.test.fail_msg("after tick ${w.tick} the snapshot of tick $tick is another") }
+        }
+        if n == 60 { r.blocks.gives_up(mut r.ring[(w.tick / 5) % 6]) }
+        w.physics.push(ball, phys.Vec3.new(if n % 20 < 10 { 30.0 } else { -30.0 }, 0.0, 4.0))?
+        tape.push(Input {}, [])?
+        step(mut w, Game.none(), Record { inputs: [], edits: [] })?
+    }
+    // Six of them, of some 420 kB each, take less than two.
+    let one = was[was.len() - 1].2.len()
+    if one < 300000 || r.bytes() > 2 * one { std.test.fail_msg("one is $one bytes, and six are ${r.bytes()}") }
+    // And no block is lost: with nothing kept nothing is named.
+    for n in mut r.ring { r.blocks.gives_up(mut n) }
+    assert r.bytes() == 0 && r.blocks.free.len() == r.blocks.each.len()
+}

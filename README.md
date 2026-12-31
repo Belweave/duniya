@@ -6,7 +6,7 @@
 
 **A game engine your agent can drive.**
 
-For story-led third-person action games. 100% Blood 🩸
+For all kinds of games. 100% Blood 🩸
 
 [Get started](#get-started) · [Drive it](#drive-it) · [What works today](docs/status.md) · [Docs](docs/README.md)
 
@@ -17,7 +17,7 @@ For story-led third-person action games. 100% Blood 🩸
 <p align="center"><sub>The garden is drawn for the website. <a href="#what-it-looks-like-today">What the engine draws today</a> is further down.</sub></p>
 
 > [!WARNING]
-> **Duniya is early pre-alpha.** There is a lit test room to walk about in, on a Mac, and no playable game. The sounds of that room are stand-ins made by rule, which nobody has listened to yet, and anything may change.
+> **Duniya is early pre-alpha.** Start with one of the small games below. The tools and file formats can still change.
 
 Duniya is a game engine written entirely in [Blood](https://blood-lang.org). AI agents work it, through one program, and a few people direct them. *Duniya* (दुनिया, دنیا) is the everyday word for *world* in Hindi and Urdu.
 
@@ -28,6 +28,23 @@ Duniya is a game engine written entirely in [Blood](https://blood-lang.org). AI 
 - **Said once.** Each command has one definition. The command line, the MCP tool and the guide are made from it.
 
 ## Get started
+### Install from a local kit
+
+If you have a folder with the archive, its SHA-256 checksum and the short installer, keep them together. A kit includes the compiler for your games. Use a kit from a source you trust. The checksum catches a damaged copy.
+
+```sh
+sh /path/to/kit/install.sh
+export PATH="$HOME/.duniya/bin:$PATH"
+duniya doctor
+duniya new my-game --like hop
+cd my-game
+./duniya load && ./duniya look
+```
+
+The installer leaves an existing `~/.duniya` alone. To remove the kit, move that folder to the trash. Your games stay in their own folders. To make a kit on the machine it will run on, run `tools/install/package.sh` in a [working checkout](CONTRIBUTING.md). The files appear in `out/ready`. The public installer below still builds from source.
+
+### Build from source
+
 
 Paste this into your coding agent:
 
@@ -45,7 +62,7 @@ curl -fsSLO https://github.com/Belweave/duniya/raw/HEAD/tools/install/install.sh
 | Platform | What works |
 |---|---|
 | macOS on Apple silicon | Everything there is. Needs the Xcode Command Line Tools |
-| Linux x86-64 | The world, a game's rules, the daemon and the MCP server. No window, no lit picture, no app |
+| Linux x86-64 | The world, a game's rules, the daemon and the MCP server. Plain pictures by default. Set `DUNIYA_SLOW_LIGHT=1` before load for slow lighting. Bare runs in an X11 window with Mesa llvmpipe and `play --quiet`. No packaged app |
 
 The installer fetches Blood 0.0.26 if you do not have it.
 
@@ -53,13 +70,14 @@ The installer fetches Blood 0.0.26 if you do not have it.
 
 ```sh
 cd duniya
+bin/duniya new --list                # see the choices, including hop and bare
 bin/duniya new ../my-game            # a yard at night: a walker, three lamps, a gate that opens
 cd ../my-game
 ./duniya load && ./duniya look       # what the player sees, as a picture
 ./duniya play                        # and in a window, on a Mac: W A S D and the mouse, E at the gate
 ```
 
-The game is four short files in `game/src/`: the level, the light, what happens, and a page of names. Change one, then `./duniya swap`: the engine is not
+Try `bin/duniya new ../sky --like hop` to jump between islands, or `bin/duniya new ../one --bare` for one box and one key. The game lives in `game/src/`. Change one, then `./duniya swap`: the engine is not
 built again, so a changed lamp is on a picture about a second later (0.9 s on an Apple M4). `./duniya app` makes an `.app` that needs none of this.
 The folder's own `AGENTS.md` leads an agent, or you, from there: a door that opens, a lamp that flickers, a line of words, a sound.
 
@@ -119,7 +137,7 @@ Duniya is made for third-person story games, and not for open worlds. Multiplaye
 |---|---|
 | [`pkg/`](pkg/) | The engine, one package for each job |
 | [`game/`](game/) | The sample game |
-| [`examples/`](examples/) | A picture and a film with no game in them, the ramen stall; and two small whole games that share an engine and nothing else: the Pump House, seen over a shoulder on a night of rain, and [Marble](examples/marble/), a glass ball on tables in the air at noon, with nobody in it |
+| [`examples/`](examples/) | A picture and a film with no game in them, the ramen stall; and three small whole games that share an engine and nothing else: the Pump House, seen over a shoulder on a night of rain; [Marble](examples/marble/), a glass ball on tables in the air at noon, with nobody in it; and [Ways](examples/ways/), a boat down a river that nobody drew. And [Wide](examples/wide/), a bird over 8 by 8 km that do not fit on the chip Four very small ones each show one thing: [Clock](examples/clock/) and [Bridge](examples/bridge/) many moving parts in few calls, [Hills](examples/hills/) and [Globe](examples/globe/) what it costs to remember a world |
 | [`docs/`](docs/) | [What works today](docs/status.md), [decisions](docs/decisions.md), [design](docs/design/), [lessons](docs/lessons.md) |
 | [`skills/duniya/`](skills/duniya/SKILL.md) | What an agent reads to set Duniya up and drive it |
 | [`tools/`](tools/) | The gate, the installer, and small programs that reproduce faults we reported |

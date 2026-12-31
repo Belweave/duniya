@@ -89,6 +89,8 @@ pub struct World {
     priv inner: bbox3d.World
     /// What the shapes are made of, by number: one table for every snapshot of this world.
     priv geometry: bbox3d.GeometryTable
+    /// Which entry of `geometry` each thing in the world is, so that a mesh is written out once and not for every state. No state of its own; cleared with either.
+    priv numbers: bbox3d.SolidNumbers
     /// A hash for every entry of `geometry`: of it and of all before it.
     priv known: Vec<u64>
     /// Whether a shape was made of something that may not be in `geometry` yet. See `list_shapes`.
@@ -96,6 +98,8 @@ pub struct World {
     /// Every body there is, by bbox3d's index, lowest first. It is made from bbox3d's own tables
     /// and is no state of its own: `load_state` makes it again.
     priv bodies: Vec<Body>
+    /// Those of `bodies` that are not fixed, in the same order: only of these can a step change a number.
+    priv movable: Vec<Body>
     priv number: u16
     /// The mover's two lists. They are here and not in `Mover` so that a mover is plain data.
     priv planes: Vec<bbox3d.CollisionPlane>
@@ -129,7 +133,7 @@ pub fn World.new(def: WorldDef) -> World fails { Refusal } {
     }
     let inner = try { bbox3d.World.new(bbox3d.WorldDef { gravity: v3(def.gravity), enable_sleep: def.sleep, world: def.number, capacity: capacity, hit_event_threshold: def.hit_speed })? } catch { e => fail refused(e) }
     World {
-        inner: move inner, geometry: bbox3d.GeometryTable.new(), known: [], bodies: Vec.with_capacity<Body>((def.fixed_bodies + def.moving_bodies).to_u64()), number: def.number,
+        inner: move inner, geometry: bbox3d.GeometryTable.new(), numbers: bbox3d.SolidNumbers.new(), known: [], bodies: Vec.with_capacity<Body>((def.fixed_bodies + def.moving_bodies).to_u64()), movable: Vec.with_capacity<Body>(def.moving_bodies.to_u64()), number: def.number,
         planes: Vec.with_capacity<bbox3d.CollisionPlane>(MOVER_PLANES), touches: Vec.with_capacity<Touch>(MOVER_PLANES),
         contacts: Vec.with_capacity<Contact>(def.events.to_u64()), crossings: Vec.with_capacity<Crossing>(def.events.to_u64()),
         events_most: def.events.to_u64(), missed: 0, boxes: Vec.with_capacity<KeptBox>(KEPT_BOXES),
@@ -176,14 +180,20 @@ pub fn World.add_body(mut w: World, def: BodyDef) -> Body fails { Refusal } {
     } catch { e => fail refused(e) }
     let b = body_of(id)
     // Kept in the order of the index: bbox3d may have handed out a place that was given back.
-    w.bodies.push(b)
-    let i = w.bodies.len() - 1
-    while i > 0 && w.bodies[i - 1].handle.index > b.handle.index {
-        w.bodies[i] = w.bodies[i - 1]
+    put_in_order(mut w.bodies, b)
+    if def.kind != .Fixed { put_in_order(mut w.movable, b) }
+    b
+}
+
+/// Puts a body into a list that is in the order of the index.
+priv fn put_in_order(mut list: Vec<Body>, b: Body) {
+    list.push(b)
+    let i = list.len() - 1
+    while i > 0 && list[i - 1].handle.index > b.handle.index {
+        list[i] = list[i - 1]
         i -= 1
     }
-    w.bodies[i] = b
-    b
+    list[i] = b
 }
 
 /// Makes the list of bodies again from bbox3d's own tables. bbox3d has no call that lists its
@@ -191,11 +201,15 @@ pub fn World.add_body(mut w: World, def: BodyDef) -> Body fails { Refusal } {
 /// below the last one that is in use, so counting up until all are found never leaves its table.
 priv fn list_bodies(mut w: World) {
     w.bodies.clear()
+    w.movable.clear()
     let count = w.inner.counters().body_count.to_u64()
     let place: i32 = 0
     while w.bodies.len() < count {
         let id = w.inner.body_id(place)
-        if w.inner.is_body_valid(id) { w.bodies.push(body_of(id)) }
+        if (try w.inner.body_type(id)) is .Ok(kind) {
+            w.bodies.push(body_of(id))
+            if kind != .Static { w.movable.push(body_of(id)) }
+        }
         place += 1
     }
 }
@@ -207,6 +221,7 @@ pub fn World.remove_body(mut w: World, b: Body) fails { Refusal } {
     w.list_shapes()
     try { w.inner.destroy_body(id)? } catch { e => fail refused(e) }
     w.bodies.retain { other => other != b }
+    w.movable.retain { other => other != b }
 }
 
 /// A box around the body's origin, from half of its widths.
@@ -360,6 +375,13 @@ pub fn World.rotation(w: World, b: Body) -> Quat fails { Refusal } {
     from_turn(try { w.inner.body_rotation(id)? } catch { e => fail refused(e) })
 }
 
+/// Its position and its rotation, by one look.
+pub fn World.pose(w: World, b: Body) -> (Vec3, Quat) fails { Refusal } {
+    let id = body_id(w, b)?
+    let t = try { w.inner.body_transform(id)? } catch { e => fail refused(e) }
+    (from_at(t.p), from_turn(t.q))
+}
+
 pub fn World.linear_velocity(w: World, b: Body) -> Vec3 fails { Refusal } {
     let id = body_id(w, b)?
     from_v3(try { w.inner.body_linear_velocity(id)? } catch { e => fail refused(e) })
@@ -510,6 +532,8 @@ pub fn World.set_kind(mut w: World, b: Body, kind: BodyKind) fails { Refusal } {
         w.inner.set_body_type(id, kind_of(kind))?
         for s in shapes { w.inner.enable_sensor_events(s, kind != .Fixed || w.inner.is_sensor(s)?)? }
     } catch { e => fail refused(e) }
+    w.movable.retain { other => other != b }
+    if kind != .Fixed { put_in_order(mut w.movable, b) }
 }
 
 /// Has what meets the body told in `World.contacts`, or not: `Material.tells` of every shape it has

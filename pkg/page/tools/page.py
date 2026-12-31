@@ -33,8 +33,7 @@ from ship import Refused
 # Its own, so that a page and an app can be made at once.
 ship.SCRATCH = SCRATCH = Path(tempfile.gettempdir()).resolve() / ("duniya-page-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:10])
 WEB, BGPU = ROOT / "pkg/page/web", ROOT / "vendor/bgpu/pkg/bgpu-hal/web/bgpu.js"
-# `--lto full`: with the thin one the linker refuses the door of the game half (`duniya_image`), whose address is taken in another part of the
-# program than the one that defines it. `--opt s`: see README.md for what the others weigh and how fast they are.
+# See README.md for the linked door and what the choices of --opt weigh and how fast they are.
 WASM = ["--release", "--lto", "full", "--opt", "s", "--target", "wasm32-unknown-unknown", "--emit", "cdylib"]
 
 
@@ -78,12 +77,13 @@ def sounds_of(app, program):
     said = lambda kind: [l[len(kind) + 1:] for l in r.stdout.splitlines() if l.startswith(kind + " ")]
     named, first, whole = dict.fromkeys(said("sound")), said("first"), app["page"].get("whole", [])
     if (left := [w for w in whole if w not in named]): raise Refused(f"`whole` in the app.json names {left[0]}, and the level has no such sound")
-    have = {p["file"]: p for p in app["packs"] if p["file"].endswith(".wav")}
+    have = {p["file"]: p for p in app["packs"] if p["file"].endswith((".wav", ".qoa"))}
     app["packs"] = [p for p in app["packs"] if p["file"] not in have]
     for name in named:
         if not (app["folder"] / name).is_file(): raise Refused(f"the level names the sound {name}, and it is not in {app['folder']}")
         app["packs"].append({"credits": ["sounds/CREDITS.txt"], **have.get(name, {}), "file": name, "sound": True, "later": name not in first})
-    todo = [n for n in named if n not in whole]
+    # A long sound is packed already.
+    todo = [n for n in named if n not in whole and not n.endswith(".qoa")]
     if todo:
         tool, to = SCRATCH / "sound-tool", SCRATCH / "packed"
         build(ROOT, "host.sound_tool.main", tool, "--release")
@@ -276,7 +276,7 @@ def lay(app, program, notices, new):
 
 def names_a_file(source):
     """Whether a game's source names a file that the page has to carry: a model, a picture, a sky, a sound, or a face for its words."""
-    return bool(re.search(r"kit\.(model|sound)\(|\.(glb|png|hdr|ttf|otf)\b", source))
+    return bool(re.search(r"kit\.(model|sound)\(|\.(glb|fbx|png|hdr|ttf|otf)\b", source))
 
 
 def make(manifest, out, half=None):
@@ -300,7 +300,7 @@ def make(manifest, out, half=None):
     if asks:
         ship.models_of_level(app, SCRATCH / "asked")
         sounds_of(app, SCRATCH / "asked")
-    elif app["program"] != app["folder"]: app["packs"] = [p for p in app["packs"] if not p["file"].endswith(".wav")]
+    elif app["program"] != app["folder"]: app["packs"] = [p for p in app["packs"] if not p["file"].endswith((".wav", ".qoa"))]
     notices = ship.notices(app, used)
     new, final = Path(out) / ".making-page", Path(out) / "page"
     parts = lay(app, (SCRATCH / "page.wasm").read_bytes(), notices, new)

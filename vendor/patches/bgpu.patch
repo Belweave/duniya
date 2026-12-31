@@ -1,10 +1,13 @@
-bgpu 0.1.4, two things of ours.
+bgpu 0.1.4, three things of ours.
 
 1. On Blood 0.0.26. A `view u32` taken out of an Option is a plain `u32` there (#9371), so `.to_owned()` on it is refused; on 0.0.25 it was
 needed. This form is taken by both. Told: https://github.com/Joseluk/bgpu/issues/16.
 2. Metal on an iPhone. `UiKit` was a handle that no back end took, and six messages are sent that only macOS knows: a phone ends the program at the
 first. Each is asked for before it is sent, and AppKit may be missing. Nothing changes on a Mac. The text for bgpu lies in
 tools/repros/bgpu-ios/ISSUE.md and was not sent on 28 December 2026.
+
+3. A default Metal archive per device handle for compute and render pipelines, and log events at the beginning and end of their compilation.
+This lets a packed app include the pipelines of its first view without keeping a second list of which pipelines those are.
 
 Each goes when a release of bgpu has it: take that release and cut it out here.
 tools/vendor.sh lays it on.
@@ -163,3 +166,79 @@ index 9de81d8..b407e80 100644
      let register = symbol(c"sel_registerName")
      let get_class = symbol(c"objc_getClass")
      let c = Objc { send: symbol(c"objc_msgSend"), retain: symbol(c"objc_retain"), release: symbol(c"objc_release"), pool_push: symbol(c"objc_autoreleasePoolPush"), pool_pop: symbol(c"objc_autoreleasePoolPop") }
+diff --git a/pkg/bgpu/device.blood b/pkg/bgpu/device.blood
+index 848f3ee..40ce842 100644
+--- a/pkg/bgpu/device.blood
++++ b/pkg/bgpu/device.blood
+@@ -2,7 +2,14 @@
+ namespace bgpu
+
+ /// An open connection to a GPU, with its queue. Several threads can use it, each with a handle of its own ([[Device.share]]).
+-pub linear struct Device { priv core: bgpu_core.Device }
++pub linear struct Device {
++    priv core: bgpu_core.Device
++    priv archive: Option<PipelineCache> = .None
++    priv collect: bool = false
++}
++/// The cache for pipelines on this handle that do not name a cache of their own.
++pub fn Device.use_archive(mut d: Device, cache: PipelineCache, collect: bool) { d.archive = .Some(cache); d.collect = collect }
++pub fn Device.archive_of(d: Device) -> Option<PipelineCache> { d.archive }
+
+ /// A device that does nothing, and checks everything as others do. For tests.
+ pub fn Device.noop(desc: bgpu_types.DeviceDescriptor = bgpu_types.DeviceDescriptor {}) -> Device needs { Gpu, std.Log } fails { Error } {
+@@ -16,11 +23,11 @@ pub fn Device.noop(desc: bgpu_types.DeviceDescriptor = bgpu_types.DeviceDescript
+ }
+
+ /// Another handle to the same device.
+-pub fn Device.share(d: Device) -> Device { Device { core: d.core.share() } }
++pub fn Device.share(d: Device) -> Device { Device { core: d.core.share(), archive: d.archive, collect: d.collect } }
+
+ /// With the last handle it waits for the GPU, and frees everything the device made.
+ pub fn Device.close(move d: Device) needs { Gpu, std.Log } {
+-    let Device { core } = move d
++    let Device { core, .. } = move d
+     bgpu_core.Device.close(move core)
+ }
+
+diff --git a/pkg/bgpu/pipeline.blood b/pkg/bgpu/pipeline.blood
+index 9f2e7c8..e06381d 100644
+--- a/pkg/bgpu/pipeline.blood
++++ b/pkg/bgpu/pipeline.blood
+@@ -155,7 +155,11 @@ priv fn fragment_state(f: Option<FragmentState>) -> Option<bgpu_core.FragmentSta
+ /// Makes a pipeline that runs a compute shader. The driver compiles it here, which can take long, but other threads can go on
+ /// using the device: see [[Device.create_render_pipeline]].
+ pub fn Device.create_compute_pipeline(d: Device, desc: ComputePipelineDescriptor) -> ComputePipeline needs { Gpu, std.Log } {
+-    let id = d.core.create_compute_pipeline(desc.to_core())
++    let core = desc.to_core()
++    if core.cache is .None && d.archive is .Some(c) { core.cache = .Some(c.id); core.add_to_cache = d.collect }
++    std.Log.log(.Info, "pipeline.begin", desc.label)
++    let id = d.core.create_compute_pipeline(core)
++    std.Log.log(.Info, "pipeline.end", desc.label)
+     d.check()
+     ComputePipeline { id }
+ }
+@@ -169,7 +173,11 @@ pub fn Device.get_subgroup_size(d: Device, pipeline: ComputePipeline) -> Option<
+ /// one thread and draw on another. What the pipeline is made of may be dropped as soon as this is called. OpenGL is the
+ /// exception: it has one context, so calls that need OpenGL wait until the driver has compiled.
+ pub fn Device.create_render_pipeline(d: Device, desc: RenderPipelineDescriptor) -> RenderPipeline needs { Gpu, std.Log } {
+-    let id = d.core.create_render_pipeline(desc.to_core())
++    let core = desc.to_core()
++    if core.cache is .None && d.archive is .Some(c) { core.cache = .Some(c.id); core.add_to_cache = d.collect }
++    std.Log.log(.Info, "pipeline.begin", desc.label)
++    let id = d.core.create_render_pipeline(core)
++    std.Log.log(.Info, "pipeline.end", desc.label)
+     d.check()
+     RenderPipeline { id }
+ }
+diff --git a/pkg/bgpu-hal/metal/shader.blood b/pkg/bgpu-hal/metal/shader.blood
+index bf1a6a0..5a7853f 100644
+--- a/pkg/bgpu-hal/metal/shader.blood
++++ b/pkg/bgpu-hal/metal/shader.blood
+@@ -115,6 +115,7 @@ fn Device.load_shader(d: Device, layout: ShaderLayout, j: StageJob, buffers: Vec
+             match m.source {
+                 .Naga(s) => {
+                     let Translation { source, metadata } = d.translate_naga(s, m.checks, layout, j, buffers)?
++                    if std.Log.enabled(.Info, "metal.source") { std.Log.log(.Info, "metal.source", "${source.hash()}\n${source.text}") }
+                     let library = try { d.library_for(source.text)? } catch { e => fail bgpu_hal.PipelineError.Linkage { stages: bgpu_hal.map_naga_stage(j.kind), why: "Metal: ${e.why}" } }
+                     defer d.c.objc.release(library.raw)
+                     metadata.function = d.function_of(library, source.entry_point, j.kind)?

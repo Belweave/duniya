@@ -5,8 +5,10 @@ namespace stage
 fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () }
 fn hundredths(x: f32) -> str { "${(x * 100.0).to_i64().to_f64() / 100.0}" }
 
-/// Every so many pictures the game's sources are looked at.
-const LOOK_AT_SOURCES: u64 = 20
+/// So often the game's sources are looked at, in nanoseconds.
+const LOOK_AT_SOURCES: u64 = 333_000_000
+/// And so often what it is doing is written down.
+const SAY_AGAIN: u64 = 1_000_000_000
 
 /// One number for the game's sources as they are on the disk.
 pub fn sources_now(folder: str) -> u64 needs { std.sys.Fs } {
@@ -36,17 +38,58 @@ pub struct Bench { hand: Hand, folder: str, on_disk: u64, aloud: Aloud = Aloud {
     /// What came of the last edit, for whoever asks from outside; and the file it is written to, with what the window is doing, once a second. Empty for none.
     came: str = ""
     state: str = ""
+    /// The time that the hands and the ticks go by where nobody watches (`unseen`). None: the machine's own.
+    priv clock: Option<u64> = .None
+    /// The folder in which what the player sets for themselves is kept, as in a finished game; empty for none.
+    saves: str = ""
+    settings: Settings = Settings {}
+    /// When the sources were last looked at and when it was last written down what goes on, by that time.
+    priv looked_at: Option<u64> = .None
+    priv said_at: Option<u64> = .None
+}
+/// Whether so many nanoseconds are over since then; if so, it is now.
+fn is_time(mut last: Option<u64>, now: u64, each: u64) -> bool {
+    if last is .Some(at) && now < at + each { return false }
+    last = .Some(now)
+    true
 }
 
 pub fn Bench.new(s: play.Session, move log: Log) -> Bench needs { std.sys.Fs } {
     let folder = s.plan.sources.game.clone()
-    Bench { hand: Hand.new(), folder: folder.clone(), on_disk: sources_now(folder), log: move log }
+    let hand = Hand.new()
+    let kept: Option<str> = try std.sys.Fs.read_text(feels_at(folder))
+    if kept is .Some(line) { hand.feels_again(line) }
+    Bench { hand: move hand, folder: folder.clone(), on_disk: sources_now(folder), log: move log }
+}
+
+/// Where the window of a game that is being made keeps how strongly the pad is to shake: beside its sessions.
+fn feels_at(folder: str) -> str { std.path.join(folder.strip_suffix("/game/src") ?? folder, ".duniya/$FEELS_FILE") }
+
+/// Gives the game what its player set in a play before this one. Before the first tick.
+pub fn Bench.begins(mut b: Bench, mut r: Run, s: play.Session) needs { api.Ask, std.sys.Fs, std.sys.Stdio } {
+    if !s.has_settings() { return }
+    let line = b.settings.begin(mut r, s, settings_in(b.saves))
+    if !line.is_empty() { tell(line) }
+}
+fn Bench.sets(mut b: Bench, mut r: Run, s: play.Session, now: bool, passed: f32 = 0.0) needs { api.Ask, std.sys.Fs, std.sys.Stdio } {
+    let folder = b.saves.clone()
+    let line = b.settings.goes(mut r, s, now, passed) { text => settings_into(folder, text) }
+    if !line.is_empty() { tell(line) }
+}
+/// The player closed the window, or puts the game away: it has one tick that says so (`kit.leaves`), and what is set is kept at once. When it is built anew nobody leaves.
+pub fn Bench.puts_away(mut b: Bench, mut r: Run, s: play.Session, leaves: bool = true, by_fingers: bool = false) needs { api.Ask, std.sys.Fs, std.sys.Stdio } {
+    if leaves && b.anew.is_empty() { if (try b.hand.puts_away(mut r, s, by_fingers)) is .Err(e) { tell("STOPPED ${e.why}") } }
+    b.sets(mut r, s, true)
 }
 
 /// The look for one picture of a run by hand (`walk.Hand.turn`), with edits of the game taken as they come. The window's loop calls it, and `live=` with no window.
 pub fn Bench.turn(mut b: Bench, mut reload: live.Reload, mut r: Run, mut s: play.Session, mut frame: host.Frame, mixer: std.sync.Mutex<sound.Mixer>) -> Option<Looked> needs { props.Files, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    // Hands that are made up change nothing that a person has set for theirs.
+    if b.hand.feels_is_new() && b.clock is .None { let _ = try std.sys.Fs.write(feels_at(b.folder), std.bytes.of_str(b.hand.feels_kept())) }
     // ---- an edit of the game, on its way without a wait ----
-    if frame.number % LOOK_AT_SOURCES == 0 {
+    let clock = b.clock ?? std.sys.Clock.now()
+    let looks = is_time(mut b.looked_at, clock, LOOK_AT_SOURCES)
+    if looks {
         let is_now = sources_now(b.folder)
         if is_now != b.on_disk {
             b.on_disk = is_now
@@ -56,7 +99,7 @@ pub fn Bench.turn(mut b: Bench, mut reload: live.Reload, mut r: Run, mut s: play
             if reload.edited(s.live, t, t) is .Some(refused) { b.came = "not taken: ${refused.line()}"; tell("NOT TAKEN, the old code goes on: ${refused.line()}") }
         }
     }
-    if frame.number % LOOK_AT_SOURCES == 0 && b.models_changed(s) { return .None }
+    if looks && b.models_changed(s) { return .None }
     if reload.busy() {
         let ended = reload.poll(s.live, std.sys.Clock.now()) { => play.host_half(mut r.room.world) ?? [] }
         if ended is .Some(refused) {
@@ -78,10 +121,11 @@ pub fn Bench.turn(mut b: Bench, mut reload: live.Reload, mut r: Run, mut s: play
         }
     }
     if frame.pad_change != .Same { tell("gamepad ${if frame.pad.there { "there" } else { "gone: keyboard and mouse" }}") }
+    if std.mem.take(mut frame.put_away) { b.puts_away(mut r, s, true, frame.by_fingers) }
     let taken: Vec<Taken> = []
     let came = ""
     // Out of `b` while its hand makes the ticks.
-    let (aloud, now) = (std.mem.replace(mut b.aloud, Aloud {}), std.sys.Clock.now())
+    let (aloud, now) = (std.mem.replace(mut b.aloud, Aloud {}), b.clock ?? std.sys.Clock.now())
     let next = b.hand.turn(mut r, mut frame, now) { mut run, inputs =>
         if reload.ready() {
             let receipt = reload.swap(mut s.live, std.sys.Clock.now()) { => std.sys.Clock.now() }
@@ -91,18 +135,19 @@ pub fn Bench.turn(mut b: Bench, mut reload: live.Reload, mut r: Run, mut s: play
             came = if receipt.taken() { "taken at tick ${run.room.world.tick + 1}" } else { "not taken: ${receipt.line()}" }
         }
         let made = try run.ticks(inputs, s)
-        aloud.tick(mixer, run)
+        aloud.tick(mixer, mut run)
         if made is .Err(e) { .Some(e) } else { .None }
     }
-    if next is .Some(l) { aloud.look(mixer, r, l, b.hand.pause.on, now); aloud.makes(mixer, r.room) }
+    if next is .Some(l) { aloud.look(mixer, r, l, b.hand.pause.on, now); aloud.makes(mixer, r.room); if aloud.on { brings_parts(mixer, PARTS_A_PICTURE) } }
     b.aloud = move aloud
     for t in move taken { b.log.taken.push(t) }
     let is_new = !came.is_empty()
     if is_new { b.came = came; b.told_to = r.room.world.tick; b.light_taken(mut r, s); if !b.anew.is_empty() { return .None } }
     if r.room.world.tick > b.told_to { b.tells_wrong(r) }
-    if !b.state.is_empty() && (frame.number % 60 == 1 || is_new) {
+    b.sets(mut r, s, false, frame.passed)
+    if !b.state.is_empty() && frame.number > 0 && (is_new || is_time(mut b.said_at, clock, SAY_AGAIN)) {
         // The second time a loop asks, its first picture has been shown.
-        let now = WindowNow { pid: std.sys.Process.pid().to_u64(), shows: frame.number > 0, tick: r.room.world.tick, image: s.id(), came: b.came.clone() }
+        let now = WindowNow { pid: std.sys.Process.pid().to_u64(), shows: frame.number > 0, tick: r.room.world.tick, image: s.id(), came: b.came.clone(), pace: b.hand.rate_said.clone() }
         let _ = try std.sys.Fs.write_atomic(b.state, std.bytes.of_str(std.json.encode(now)))
     }
     next
@@ -112,7 +157,7 @@ pub fn Bench.turn(mut b: Bench, mut reload: live.Reload, mut r: Run, mut s: play
 fn Bench.models_changed(mut b: Bench, s: play.Session) -> bool needs { props.Files, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(here) = b.place else { return false }
     let files = here.files()
-    for s in here.level.sounds { if !files.contains(s.file) { files.push(s.file.clone()) } }
+    for s in here.level.sounds { if s.is_filed() && !files.contains(s.file) { files.push(s.file.clone()) } }
     if files.is_empty() { return false }
     let (was, now) = (b.models_were, stamps(files))
     b.models_were = now
@@ -187,27 +232,44 @@ fn Bench.light_taken(mut b: Bench, mut r: Run, s: play.Session) needs { api.Ask,
 /// Where a window of a game says it, from the project's folder.
 pub const WINDOW_FILE: str = ".duniya/play/window.json"
 /// What a window of a game says of itself, in that file.
-@derive(std.Json, Eq, Show) pub struct WindowNow { pub pid: u64, pub shows: bool, pub tick: u64, pub image: str, pub came: str }
+@derive(std.Json, Eq, Show) pub struct WindowNow { pub pid: u64, pub shows: bool, pub tick: u64, pub image: str, pub came: str
+    /// How many pictures a second are wanted, and how the system shows them. Empty with no window.
+    pub pace: str = "" }
 
 /// Has the session written as it is now. What `keep` answers is why it could not be, and is said; empty is that it was.
-pub fn Bench.kept(mut b: Bench, r: Run, keep: (Run, Log) -> str) -> bool needs { std.sys.Stdio } {
+pub fn Bench.kept(mut b: Bench, mut r: Run, s: play.Session, keep: (Run, Log) -> str) -> bool needs { api.Ask, std.sys.Stdio } {
     b.log.hashes = r.hashes.clone()
+    b.log.saved = r.saved(s)
     b.log.figure = r.figure_hashes()
     let why = keep(r, b.log)
     if !why.is_empty() { tell(why) }
     why.is_empty()
 }
 
-/// The same when it is due: once in so many ticks. A step of its own, and no part of `turn`, for a function handed on through there is refused
+/// The same when it is due: once in so many ticks, and when the game hands its tape out, which is then where a session always is. A step of its own, and no part of `turn`, for a function handed on through there is refused
 /// (https://github.com/anomalyco/blood/issues/3750).
-fn Bench.kept_if_due(mut b: Bench, r: Run, keep: (Run, Log) -> str) needs { std.sys.Stdio } { if b.hand.is_due(r) { let _ = b.kept(r, keep) } }
+fn Bench.kept_if_due(mut b: Bench, mut r: Run, s: play.Session, keep: (Run, Log) -> str) needs { api.Ask, std.sys.Stdio } {
+    let out = std.mem.replace(mut r.hands_out, false)
+    if !out && !b.hand.is_due(r) { return }
+    let there = b.kept(mut r, s, keep)
+    if out { tell(if r.remembers is .Nothing { "tick ${r.room.world.tick} the game hands out its tape, and nothing is kept: `kit.tape` in door.blood says what is" } else if there { "tick ${r.room.world.tick} the game hands out its tape: here it is the session's, in a finished game `report.tape`" } else { "tick ${r.room.world.tick} the game hands out its tape, and it was not written" }) }
+}
+
+/// How late the sound is, for a game that asks.
+fn Bench.tells_late(mut b: Bench, mixer: std.sync.Mutex<sound.Mixer>, r: Run) needs { host.Speakers } {
+    let a = std.mem.replace(mut b.aloud, Aloud {})
+    a.tells_late(mixer, mut b.hand, r)
+    b.aloud = move a
+}
 
 /// Plays in the window through the small renderer until the player leaves. `over` puts words over the next picture, and answers why it could not.
-pub fn Bench.in_window(mut b: Bench, mut window: host.Window, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, keep: (Run, Log) -> str, over: (mut Run, play.Session, Looked, mut Hand, gfx.Size) -> str) -> host.Ran needs { props.Files, gfx.Gpu, host.System, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
+pub fn Bench.in_window(mut b: Bench, mut window: host.Window, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, keep: (Run, Log) -> str, over: (mut Run, play.Session, Looked, mut Hand, gfx.Size) -> str) -> host.Ran needs { props.Files, host.Speakers, gfx.Gpu, host.System, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
     let reload = live.Reload.new(s.plan.clone())
     let ran = try host.run(mut window, .None) { (mut frame: host.Frame) -> host.Next =>
+        if b.hand.tells_rate(gfx.Gpu.shown_by(), frame.number) is .Some(line) { tell(line) }
         match b.turn(mut reload, mut r, mut s, mut frame, mixer) { .Some(l) => {
-                b.kept_if_due(r, keep)
+                b.kept_if_due(mut r, s, keep)
+                b.tells_late(mixer, r)
                 let why = over(mut r, s, l, mut b.hand, frame.size)
                 if !why.is_empty() { b.hand.broke = why.clone(); return host.Next.Quit }
                 host.Next.Show(r.shown(l.seen, l.t, b.hand.capsule))
@@ -220,16 +282,20 @@ pub fn Bench.in_window(mut b: Bench, mut window: host.Window, mut r: Run, mut s:
     ran?
 }
 
-/// The same through the deferred frame, with the room's lamps.
-pub fn Bench.in_window_lit(mut b: Bench, mut window: host.Window, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, keep: (Run, Log) -> str, over: (mut Run, play.Session, Looked, mut Hand, gfx.Size) -> str) -> host.Ran needs { props.Files, gfx.Frames, host.System, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
+/// The same through the deferred frame, with the room's lamps. `road`: at its other end a thread brings what the light streams (`carries`).
+pub fn Bench.in_window_lit(mut b: Bench, mut window: host.Window, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, road: std.sync.Mutex<stream.OnRoad>, room: std.sync.Mutex<Darkroom>, keep: (Run, Log) -> str, over: (mut Run, play.Session, Looked, mut Hand, gfx.Size) -> str) -> host.Ran needs { host.Speakers, props.Files, gfx.Frames, host.System, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { gfx.GpuError } {
     let goods = Goods.new(mut r)
     goods.lit.put()?
     for why in goods.lit.shade() { tell("NOT TAKEN, it is drawn without: $why") }
     tell("frame=deferred chip=${gfx.Frames.chip()} enlarged_by=${gfx.Frames.enlarged_by()}")
     let reload = live.Reload.new(s.plan.clone())
+    let shutter = Shutter.new(mut r)
     let ran = try host.run_frames(mut window, .None) { (mut frame: host.Frame) -> host.NextFrame =>
+        for line in shutter.takes(mut frame, room) { tell(line) }
+        if b.hand.tells_rate(gfx.Frames.shown_by(), frame.number) is .Some(line) { tell(line) }
         match b.turn(mut reload, mut r, mut s, mut frame, mixer) { .Some(l) => {
-                b.kept_if_due(r, keep)
+                b.kept_if_due(mut r, s, keep)
+                b.tells_late(mixer, r)
                 // Its lamps are materials of the stage; what things are made of stays on the chip.
                 if b.relit {
                     let anew = b.repainted
@@ -240,9 +306,11 @@ pub fn Bench.in_window_lit(mut b: Bench, mut window: host.Window, mut r: Run, mu
                 }
                 if (try goods.turns(mut r)) is .Err(e) { b.hand.broke = e.why.clone(); return host.NextFrame.Quit }
                 for line in std.mem.take(mut goods.said) { tell(line) }
+                goods.lit.meets(road)
                 let why = over(mut r, s, l, mut b.hand, frame.size)
                 if !why.is_empty() { b.hand.broke = why.clone(); return host.NextFrame.Quit }
-                host.NextFrame.Show(goods.lit.frame(r, l.seen, b.hand.look, l.t, b.hand.capsule, Corner { text: r.room.label.clone() }))
+                let f = goods.lit.frame(r, l.seen, b.hand.look, l.t, b.hand.capsule, Corner { text: r.room.label.clone() })
+                shutter.shows(mut r, move f)
             },
             .None => host.NextFrame.Quit,
         }
@@ -253,7 +321,8 @@ pub fn Bench.in_window_lit(mut b: Bench, mut window: host.Window, mut r: Run, mu
     ran?
 }
 
-/// The same frames with no window, about sixty a second by the clock, the pad doing what the script says at that second.
+/// The same frames with no window, about sixty a second by the clock, the pad doing what the script says at that tick. The hands go by a time of their own, a tick a picture: a machine that is
+/// busy takes longer over it, and every press is at the tick it was written for (by the machine's clock a tap of the hand came as late as the picture it fell into).
 /// What it takes to go through a swap while playing without anybody at the screen.
 pub fn Bench.unseen(mut b: Bench, script: host.PadScript, mut r: Run, mut s: play.Session, mixer: std.sync.Mutex<sound.Mixer>, keep: (Run, Log) -> str) needs { props.Files, live.Loader, api.Ask, play.Line, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let reload = live.Reload.new(s.plan.clone())
@@ -265,12 +334,13 @@ pub fn Bench.unseen(mut b: Bench, script: host.PadScript, mut r: Run, mut s: pla
     while r.room.world.tick + stood < script.len() && b.hand.broke.is_empty() && b.anew.is_empty() && !b.hand.left() {
         let began = std.sys.Clock.now()
         frame.number = frames
-        // Where a picture took longer than a tick, what was done meanwhile is in it all the same, as it would be with a window.
+        // A hair less than a tick, so that no picture ever makes two.
+        b.clock = .Some((b.clock ?? 0) + 16_666_600)
         while looks <= r.room.world.tick + stood { script.play(looks, mut frame); looks += 1 }
         let looked = b.turn(mut reload, mut r, mut s, mut frame, mixer)
         if looked is .Some(l) && r.room.speaks { let _ = words.over_unseen(mut r, s, l, mut b.hand, frame.size) }
         if b.hand.stands() { stood += 1 }
-        b.kept_if_due(r, keep)
+        b.kept_if_due(mut r, s, keep)
         let took = std.sys.Clock.now() - began
         longest = std.num.max(longest, took)
         if r.room.world.tick / 60 != said {

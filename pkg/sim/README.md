@@ -303,9 +303,21 @@ What a rewind holds, for a caller that must say it or decide by it:
 |---|---|---|
 | `Rewind.every()` | the ticks between two snapshots | `rewind.every()` is `60` |
 | `Rewind.ticks()` | the ticks whose snapshots are kept, oldest first. Makes a `Vec`: for a command, not for a tick | `rewind.ticks()` is `[120, 180, 240]` |
+| `Rewind.bytes()` | how many bytes all of them take: they lie in blocks of 4 kB, and one that is the same in several is there once (`blocks.blood`) | `rewind.bytes()` |
 | `Rewind.has(tick)`, `Rewind.oldest()` | whether a tick's snapshot is kept; the oldest kept, or `None` | `rewind.has(180)` |
 | `Rewind.from(tick)` | the tick of the snapshot a seek back to `tick` starts from: the newest kept at or before it, or `None` if that is out of range | `rewind.from(245)` is `Some(240)` |
 | `Rewind.hash_of(tick)` | the hash of the snapshot kept for exactly that tick, or `None` | `rewind.hash_of(240)` |
+
+### What it costs to remember
+
+```sh
+blood build --release sim.costs.main -o /tmp/costs && /tmp/costs        # or with a word: /tmp/costs ground
+```
+
+prints, for seven kinds of world (many still bodies, many triangles in one, many that move, a large half of the game's), what a snapshot costs by its parts, what a game pays that keeps
+nothing, and the middle and the longest tick with a snapshot every 60. The hash behind each stands still when something is only made faster. On x86-64 Linux, 30 December 2026: a room 12 µs, a
+ground of 320,000 triangles 4 µs, 8,000 still boxes 1.4 ms and 5.5 MB, and no more than that for all that a rewind keeps of them, 1,000 boxes that move 0.45 ms, nothing kept 0 to 0.4 µs (17 with a thousand awake). What a game packs of its own comes on top and is
+often the most of it: numbers by the thousand belong into its text as `std.enc.base64_str`, not one by one.
 
 ## The headless program and `same.sh`
 

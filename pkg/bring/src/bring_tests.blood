@@ -1,0 +1,163 @@
+/// The scenes that Baku wrote twice, as FBX and as GLB (pkg/fbx/tools/recipes): both must be one model. And what the layer does with files.
+namespace bring
+
+/// How far a point may lie from its like, in metres, and how far a normal, a colour or a place on a picture may be off. The FBX holds centimetres and
+/// turns in degrees; the GLB metres and quaternions of 32 bits.
+const NEAR: f32 = 0.00002
+const OFF: f32 = 0.002
+
+fn scene(name: str) -> (glb.Model, glb.Model) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, glb.Refusal } {
+    provide { props.Files.Folder("pkg/fbx/tests") } {
+        let made = converted("$name.fbx", std.sys.Fs.read("pkg/fbx/tests/$name.fbx")?, glb.Limits {})?
+        for w in made.warnings { std.test.fail_msg("$name.fbx: ${w.at}: ${w.what}") }
+        (glb.read(made.glb, glb.Limits {})?.model, glb.read(std.sys.Fs.read("pkg/fbx/tests/$name.glb")?, glb.Limits {})?.model)
+    }
+}
+/// Every corner of every triangle of `a` has its like among those of `b`: the same place, normal, place on the picture, colour, and surface.
+fn held_in(what: str, a: glb.Model, b: glb.Model) needs { std.test.Asserts } {
+    let (from, to) = (a.at_rest(), b.at_rest())
+    for g in from { for i in g.idx {
+        let k = i.to_u64()
+        let (best, place) = (std.f32.INFINITY, std.f32.INFINITY)
+        for h in to {
+            if a.material_names[g.material.to_u64()] != b.material_names[h.material.to_u64()] || (g.uv.is_empty() != h.uv.is_empty()) || (g.color.is_empty() != h.color.is_empty()) { continue }
+            for j in 0..h.vertex_count() {
+                let d = g.at(k).distance(h.at(j))
+                place = place.min(d)
+                if d > NEAR { continue }
+                let o = g.normal_at(k).distance(h.normal_at(j))
+                for c in 0..2u64 { if !g.uv.is_empty() { o = o.max((g.uv[k * 2 + c] - h.uv[j * 2 + c]).abs()) } }
+                for c in 0..4u64 { if !g.color.is_empty() { o = o.max((g.color[k * 4 + c] - h.color[j * 4 + c]).abs()) } }
+                best = best.min(o)
+            }
+        }
+        if best > OFF { std.test.fail_msg("$what: corner $k of `${g.name}` (${a.material_names[g.material.to_u64()]}) at ${g.at(k)}: the nearest is $place m off, and the most like it at its place $best") }
+    } }
+}
+fn area(m: glb.Model) -> f32 {
+    let sum: f32 = 0.0
+    for g in m.at_rest() { for t in 0..g.triangle_count() {
+        let (a, b, c) = (g.at(g.idx[t * 3].to_u64()), g.at(g.idx[t * 3 + 1].to_u64()), g.at(g.idx[t * 3 + 2].to_u64()))
+        sum += b.sub(a).cross(c.sub(a)).length() * 0.5
+    } }
+    sum
+}
+fn at_name(m: glb.Model, name: str) -> u64 needs { std.test.Asserts } {
+    for i in 0..m.nodes.len() { if m.nodes[i].name == name { return i } }
+    std.test.fail_msg("no node is called $name; there are ${std.text.join([n.name.clone() for n in m.nodes], ", ")}")
+    0
+}
+fn alike(what: str, f: glb.Model, g: glb.Model) needs { std.test.Asserts } {
+    held_in("$what, FBX in GLB", f, g)
+    held_in("$what, GLB in FBX", g, f)
+    if (area(f) - area(g)).abs() > 0.0001 * area(g) { std.test.fail_msg("$what: ${area(f)} square metres and ${area(g)}") }
+    // Whoever has a name in one has it in the other, in the same place.
+    let (wf, wg) = (f.worlds(), g.worlds())
+    for i in 0..g.nodes.len() { let k = at_name(f, g.nodes[i].name); if wf[k].at.distance(wg[i].at) > NEAR { std.test.fail_msg("$what: ${g.nodes[i].name} stands at ${wf[k].at} and ${wg[i].at}") } }
+}
+/// A model with its nodes where a clip has them at a moment.
+fn posed(m: glb.Model, clip: str, t: f32) -> glb.Model needs { std.test.Asserts } {
+    let out = m.clone()
+    let found = false
+    for c in m.clips { if c.name == clip { found = true; for k in c.tracks {
+        let i: u64 = 0
+        while i + 2 < k.times.len() && k.times[i + 1] <= t { i += 1 }
+        let (s, e) = (k.times[i], k.times[std.num.min(i + 1, k.times.len() - 1)])
+        let part: f32 = if e > s { ((t - s) / (e - s)).clamp(0.0, 1.0) } else { 0.0 }
+        let j = std.num.min(i + 1, k.times.len() - 1)
+        let n = k.node.to_u64()
+        if k.path is .Rotation {
+            let sign: f32 = if [k.values[i * 4 + q] * k.values[j * 4 + q] for q in 0..4u64].fold(0.0f32, { a, b => a + b }) < 0.0 { -1.0 } else { 1.0 }
+            let v = [k.values[i * 4 + q] * (1.0 - part) + sign * k.values[j * 4 + q] * part for q in 0..4u64]
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt()
+            out.nodes[n].rotation = glb.Quat { x: v[0] / l, y: v[1] / l, z: v[2] / l, w: v[3] / l }
+        } else {
+            let v = [k.values[i * 3 + q] * (1.0 - part) + k.values[j * 3 + q] * part for q in 0..3u64]
+            let p = glb.Vec3.new(v[0], v[1], v[2])
+            if k.path is .Translation { out.nodes[n].translation = p } else { out.nodes[n].scale = p }
+        }
+    } } }
+    if !found { std.test.fail_msg("no clip is called $clip; there are ${std.text.join([c.name.clone() for c in m.clips], ", ")}") }
+    for i in 0..out.nodes.len() { if !out.nodes[i].by_matrix { let q = out.nodes[i].clone(); out.nodes[i].place = glb.Transform.of(q.translation, q.rotation, q.scale) } }
+    out
+}
+
+test "a car as FBX is the car as GLB, its wheels with their names in their places" { provide { std.sys.SystemFs } {
+    let (f, g) = scene("car")?
+    assert g.at_rest().len() == 5
+    alike("car", f, g)
+} }
+test "nodes in nodes, polygons of six corners, two surfaces, a picture and painted corners are the same from FBX and from GLB" { provide { std.sys.SystemFs } {
+    let (f, g) = scene("ell")?
+    alike("ell", f, g)
+    assert f.pictures.len() == 1 && f.pictures[0].rgba == g.pictures[0].rgba
+    for i in 0..2u64 {
+        let k = if g.material_names[0] == f.material_names[i] { 0u64 } else { 1u64 }
+        assert g.material_names[k] == f.material_names[i]
+        let (a, b) = (f.materials[i], g.materials[k])
+        assert a.albedo.distance(b.albedo) < OFF && (a.rough - b.rough).abs() < OFF && (a.metal - b.metal).abs() < OFF
+        assert (a.albedo_map.picture >= 0) == (b.albedo_map.picture >= 0)
+    }
+} }
+test "an arm with a skin and two takes stands and moves the same from FBX and from GLB" { provide { std.sys.SystemFs } {
+    let (f, g) = scene("arm")?
+    alike("arm", f, g)
+    assert f.clips.len() == 2 && g.clips.len() == 2
+    for clip in ["bend", "wave"] { for t in [0.0f32, 0.2, 0.5, 0.7, 1.0] { alike("arm, $clip at $t s", posed(f, clip, t), posed(g, clip, t)) } }
+} }
+test "a face with two shapes grows the same from FBX and from GLB" { provide { std.sys.SystemFs } {
+    let (f, g) = scene("face")?
+    alike("face", f, g)
+    for (i, name) in [(0u64, "wide"), (1, "tall")] {
+        let (a, b) = (f.meshes[0].morphs[i].clone(), g.meshes[0].morphs[i].clone())
+        assert a.name == name && b.name == name && (a.weight - b.weight).abs() < 0.0001
+        // The points of the two meshes are in no common order: how much each moves, and where to, is held against the point at its place.
+        for v in 0..f.meshes[0].vertex_count() {
+            let same = false
+            for w in 0..g.meshes[0].vertex_count() {
+                let (p, q) = (glb.Vec3.new(a.pos[v * 3], a.pos[v * 3 + 1], a.pos[v * 3 + 2]), glb.Vec3.new(b.pos[w * 3], b.pos[w * 3 + 1], b.pos[w * 3 + 2]))
+                if f.at_rest()[0].at(v).distance(g.at_rest()[0].at(w)) < NEAR && f.worlds()[at_name(f, "face")].way(p).distance(g.worlds()[at_name(g, "face")].way(q)) < NEAR { same = true }
+            }
+            assert same
+        }
+    }
+} }
+
+test "an FBX of a folder is read as a GLB, everything else as it is, and one that is a GLB inside is handed on" { provide { std.sys.SystemFs } {
+    let (car, plain) = (std.sys.Fs.read("pkg/fbx/tests/car.fbx")?, std.sys.Fs.read("pkg/fbx/tests/car.glb")?)
+    provide { props.Files.Held([("a/car.fbx", car.clone()), ("b/Car.FBX", car.clone()), ("car.glb", plain.clone()), ("made.fbx", plain.clone()), ("a/note.txt", car.clone())]), Fbx } { {
+        let made = props.Files.read("a/car.fbx")?
+        assert made[0..4] == b"glTF" && made != plain
+        assert props.Files.read("b/Car.FBX")? == made
+        assert props.Files.read("car.glb")? == plain && props.Files.read("made.fbx")? == plain && props.Files.read("a/note.txt")? == car
+        assert props.Files.stamp("nobody.fbx") == 0 && props.Files.stamp("a/car.fbx") != 0
+    } }
+} }
+test "a picture is found beside the FBX, in the folders people use, and by no path of another machine" {
+    assert places("m/cart.fbx", "C:\\Art\\ann\\work\\wood.png") == ["m/Art/ann/work/wood.png", "m/ann/work/wood.png", "m/work/wood.png", "m/wood.png", "m/cart.fbm/wood.png", "m/textures/wood.png", "m/Textures/wood.png", "m/tex/wood.png", "m/maps/wood.png", "m/images/wood.png", "textures/wood.png", "Textures/wood.png"]
+    // Nothing climbs out of the game's folder.
+    for p in places("cart.fbx", "../../../etc/secret.png") { assert !p.contains("..") && !p.starts_with("/") }
+    assert places("cart.fbx", "..") == [] && places("cart.fbx", "") == []
+}
+test "a picture that came, went or was changed gives the FBX another stamp, and one that is nowhere is named and no refusal" { provide { std.sys.SystemFs } {
+    let (ell, squares) = (std.sys.Fs.read("pkg/fbx/tests/ell.fbx")?, std.sys.Fs.read("pkg/fbx/tests/squares.png")?)
+    let other = squares.clone()
+    other.push(0)
+    let stamps: Vec<u64> = []
+    for beside in [Option<Vec<u8>>.None, .Some(squares.clone()), .Some(other)] {
+        let files: Vec<(str, Vec<u8>)> = [("m/ell.fbx", ell.clone())]
+        if beside is .Some(b) { files.push(("m/squares.png", b.clone())) }
+        provide { props.Files.Held(files) } { provide { Fbx } {
+            stamps.push(props.Files.stamp("m/ell.fbx"))
+            let b = glb.read(props.Files.read("m/ell.fbx")?, glb.Limits {})?
+            assert b.model.pictures.len() == (if beside is .Some(_) { 1u64 } else { 0u64 })
+            assert b.warnings.any({ w => w.at == "picture \"squares.png\"" }) == (beside is .None)
+        } }
+    }
+    assert stamps[0] != stamps[1] && stamps[1] != stamps[2] && stamps[0] != stamps[2]
+} }
+test "an FBX that is refused says why, where and what to do" {
+    provide { props.Files.Held([("bad.fbx", b"Kaydara FBX Binary  \0\x1a\0".to_vec())]) } { provide { Fbx } {
+        match try props.Files.read("bad.fbx") { .Ok(_) => std.test.fail_msg("it was taken"), .Err(e) => { assert e.why.starts_with("this FBX was refused (") && !e.next.is_empty() } }
+    } }
+}
