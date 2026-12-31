@@ -22,7 +22,7 @@ project lies. A front finds it through the small file `<project>/.duniya/daemon`
 
 ```json
 {"pid":41233,"socket":"/run/user/1000/duniya-9c1f0e5a77b2d310.sock","machine":"linux-x86_64",
- "version":"0.1.0+blood0.0.26","started":"2026-12-26T21:14:03Z","why":"started for `count` in session `main`, asked by cli (pid 41230)"}
+ "version":"0.2.0+blood0.0.28","started":"2026-12-26T21:14:03Z","why":"started for `count` in session `main`, asked by cli (pid 41230)"}
 ```
 
 One daemon per project is kept by a lock the kernel holds (on `.duniya/.lock.lock`), not by
@@ -321,8 +321,8 @@ The next daemon lists those sessions at once, asleep. The first command that nee
 session's world makes it again by replaying the tape from tick 0, and that one receipt carries
 a note: the level, how many ticks were replayed and the state hash. A world with a game half
 is replayed on the images its tape names, each from its tick. `status` does not wake a
-session. Three things do not come back: edits that had not been stepped, a world's place
-behind the end of its tape (it comes back at the end), and the test box's counter.
+session. A world that was taken back wakes at the tick where it stood, which `<name>.at` beside
+the tape says. Two things do not come back: edits that had not been stepped, and the test box's counter.
 
 A tape that this engine cannot play (another engine or another `kit` made it, or the file is damaged) is set aside before
 the answer goes out, as `.duniya/tapes/<session>-unread-<hash>.tape`, and that receipt names the file. The session then holds no world.

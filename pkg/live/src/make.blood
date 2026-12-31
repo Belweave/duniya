@@ -30,6 +30,13 @@ pub struct Sources {
     kept: str = "",
     /// The engine packages the game uses, `api` not among them. A game that uses none has the id it had before there were any.
     beside: Vec<Beside> = [],
+    /// An optional folder shared across projects by source id (`DUNIYA_IMAGE_CACHE`): an image
+    /// already built there is copied into `kept` instead of compiling again, and each new build
+    /// is copied back atomically. Empty disables sharing.
+    shared: str = "",
+    /// An optional pre-warmed Blood store (`DUNIYA_IMAGE_STORE`) copied into `scratch/blood-db`
+    /// on the first build in a scratch folder so edits reuse compiled engine packages.
+    store: str = "",
 }
 
 pub fn Sources.package(s: Sources) -> str { std.path.join(s.scratch, "package") }
@@ -43,6 +50,42 @@ pub fn Sources.image(s: Sources, k: u64) -> str { std.path.join(s.scratch, "gen-
 
 /// The file that keeps the image `id` in `folder`.
 pub fn kept_file(folder: str, id: str) -> str { std.path.join(folder, "$id${image_suffix()}") }
+
+/// The file of `id` in a shared image cache, kept apart by how it was built.
+pub fn shared_file(folder: str, id: str, made: Made) -> str {
+    if made is .Quickly { std.path.join(folder, "$id.quick${image_suffix()}") } else { kept_file(folder, id) }
+}
+
+priv fn copy_atomic(from: str, to: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let bytes = try { std.sys.Fs.read(from)? } catch { _ => return false }
+    let partial = "$to.${std.sys.Process.pid()}.part"
+    if (try std.sys.Fs.write(partial, bytes)) is .Err(_) { let _ = try std.sys.Fs.remove(partial); return false }
+    if (try std.sys.Fs.rename(partial, to)) is .Err(_) { let _ = try std.sys.Fs.remove(partial); return false }
+    true
+}
+
+/// Copies a matching image from `s.shared` into `target` if one was already built for the same
+/// source id. Answers true when `target` is ready and no compiler needs to run.
+pub fn fetch_shared(s: Sources, target: str, need_optimised: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.shared.is_empty() || s.kept.is_empty() { return false }
+    let .Some(id) = id_of(target) else { return false }
+    let opt = shared_file(s.shared, id, .Optimised)
+    if std.sys.Fs.exists(opt) ?? false {
+        if copy_atomic(opt, target) {
+            let _ = try std.sys.Fs.remove(quick_mark(target))
+            return true
+        }
+    }
+    if !need_optimised {
+        let quick = shared_file(s.shared, id, .Quickly)
+        if std.sys.Fs.exists(quick) ?? false {
+            if (try std.sys.Fs.write(quick_mark(target), [])) is .Ok(_) && copy_atomic(quick, target) {
+                return true
+            }
+        }
+    }
+    false
+}
 
 /// The id in an image's file name, if it is a kept one's: 16 hex digits before the suffix.
 pub fn id_of(image: str) -> Option<str> {
@@ -231,6 +274,7 @@ pub linear struct Build {
     priv partial: str,
     priv started: u64,
     priv made: Made,
+    priv shared: str,
 }
 
 /// What a build came to. `message` is the compiler's words when it failed.
@@ -264,14 +308,28 @@ fn quick_mark(image: str) -> str { "$image.quick" }
 /// took nearly three times as long as in the finished game. It costs no waiting: a changed file of a game of 60 files is built in 0.9 s with it, 1.1 s without.
 const SWAP_OPT: str = "2"
 
+priv fn with_store(toolchain: str, store: str, db: str, blood: str, argv: Vec<str>) -> Vec<str> {
+    let seed: Vec<str> = [
+        "/bin/sh", "-c",
+        "if [ ! -e \"$$2\" ] && [ -d \"$$1\" ]; then tmp=\"$$2.$$$$.part\"; if (cp -Rc \"$$1\" \"$$tmp\" 2>/dev/null || cp -a --reflink=auto \"$$1\" \"$$tmp\" 2>/dev/null || cp -R \"$$1\" \"$$tmp\") && \"$$3\" --db \"$$tmp\" load . >/dev/null 2>&1; then mv \"$$tmp\" \"$$2\" 2>/dev/null || rm -rf \"$$tmp\"; else rm -rf \"$$tmp\"; fi; fi; shift 3; exec \"$$@\"",
+        "seed", store.clone(), db.clone(), blood.clone(),
+    ]
+    for a in argv { seed.push(a.clone()) }
+    told(toolchain, seed)
+}
+
 /// Starts the compiler on the copy as it is assembled, to make the file `image`.
 pub fn Build.to(s: Sources, image: str, generation: u64, now: u64, made: Made = .Optimised) -> Build needs { std.sys.Process } fails { Failed } {
     // Two programs may make the same image at once: a daemon, and a window that has seen the same edit.
     let partial = "$image.${std.sys.Process.pid()}.part"
-    let words: Vec<str> = [s.blood.clone(), "build", s.entry.clone(), "--emit", "dylib", "-o", partial.clone()]
+    let words: Vec<str> = [s.blood.clone()]
+    let db = if s.store.is_empty() { "" } else { std.path.join(s.scratch, "blood-db") }
+    if !db.is_empty() { words.push("--db"); words.push(db.clone()) }
+    words.push("build"); words.push(s.entry.clone()); words.push("--emit"); words.push("dylib"); words.push("-o"); words.push(partial.clone())
     if made is .Quickly { words.push("--dev"); words.push("--opt"); words.push(SWAP_OPT.clone()) } else { words.push("--release") }
-    let job = Job.start(told(s.toolchain, words), s.package(), std.path.join(s.scratch, "build-$generation.log"))?
-    Build { job, image: image.clone(), partial, started: now, made }
+    let argv = if db.is_empty() { told(s.toolchain, words) } else { with_store(s.toolchain, s.store, db, s.blood, words) }
+    let job = Job.start(argv, s.package(), std.path.join(s.scratch, "build-$generation.log"))?
+    Build { job, image: image.clone(), partial, started: now, made, shared: s.shared.clone() }
 }
 
 /// True once the compiler has ended. Never waits.
@@ -279,13 +337,20 @@ pub fn Build.done(mut b: Build) -> bool { b.job.done() }
 
 /// Waits for the compiler if it still runs, and reads what it said.
 pub fn Build.end(move b: Build, now: u64) -> Built needs { std.sys.Fs, std.sys.Process } {
-    let Build { job, image, partial, started, made } = move b
+    let Build { job, image, partial, started, made, shared } = move b
     let ended = job.end()
     let whole = ended.code == 0 && (std.sys.Fs.exists(partial) ?? false)
     // The mark comes before a quick one and goes after an optimised one: whoever is stopped between leaves one too many, and never one too few.
     let marked = !(made is .Quickly) || (try std.sys.Fs.write(quick_mark(image), [])) is .Ok(_)
     let ok = whole && marked && (try std.sys.Fs.rename(partial, image)) is .Ok(_)
     if ok && made is .Optimised { let _ = try std.sys.Fs.remove(quick_mark(image)) }
+    if ok && !shared.is_empty() {
+        if id_of(image) is .Some(id) {
+            if (try std.sys.Fs.make_dir_all(shared)) is .Ok(_) {
+                let _ = copy_atomic(image, shared_file(shared, id, made))
+            }
+        }
+    }
     let message = if ok { "" } else if whole { "the image could not be moved to $image" } else if ended.said.trim().is_empty() { "the compiler ended with exit ${ended.code} and said nothing" } else { ended.said.clone() }
     if !ok { let _ = try std.sys.Fs.remove(partial) }
     Built { ok, image, message, ns: now - started }

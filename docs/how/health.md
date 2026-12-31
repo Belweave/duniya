@@ -41,10 +41,10 @@ fn again(was: State, mut now: State) needs { api.World } { now.deaths = was.deat
 ```sh
 ./duniya swap
 ./duniya step 260 --walk forward
-./duniya game-state deaths
+./duniya game-state deaths --equals 1
 ./duniya step 200 --to -2.4,-1.0
 ./duniya step 100
-./duniya game-state deaths   # says 1
+./duniya game-state deaths --equals 3
 ```
 
 **To change:** `kit.marks("safe place")`, said once as somebody passes a point, is where they begin from the next time. A title that says that it is over is a field `over` and a mark in `words.blood` ([menu.md](menu.md)).

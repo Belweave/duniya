@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""What stands on a page before its game begins, in a real browser with no window: the game's own marks while it waits for a click, a front of its own before the first
-picture, or nothing; and whether the mouse is taken. What the game draws is looked for in the picture, by pale dots where its words lie.
+"""What stands on a page before its game begins, in a real browser with no window: nothing, or a front of its own before the first picture; what
+begins it; and whether the mouse is taken.
 
   front_check.py --mouse DIR/page --none DIR/page [--pictures DIR]
-    --mouse   a page whose game the mouse turns: a new game's
-    --none    one of a game with `mouse: 0.0`: examples/marble
+    --mouse   a page whose game the mouse turns: starters/hop
+    --none    one of a game that it does not: starters/cards
 
 Each line begins HELD or NOT HELD. Exit: 0 all held; 1 not; 2 a wrong word; 3 there is no browser."""
 import base64, re, sys, time
@@ -54,22 +54,13 @@ def main(a):
     now = lambda t: t.eval("document.body.dataset.now")
     try:
         with Browser() as b, Server(given["--mouse"], {"own.html": fronted(given["--mouse"], OWN)}) as s, Server(given["--none"]) as other:
-            # Where the new game's words lie, at the foot, and Marble's, near the top: x, y, width, height of a page of 1280 by 800.
-            FOOT, TOP = (320, 700, 640, 80), (320, 90, 640, 110)
-            def pale(t, at):
-                png = t.call("Page.captureScreenshot", {"format": "png", "clip": dict(zip(("x", "y", "width", "height"), at), scale=1)})["data"]
-                return t.eval("""(async p => { const i = new Image(); i.src = 'data:image/png;base64,' + p; await i.decode(); const c = document.createElement('canvas'); c.width = i.width; c.height = i.height
-                  const g = c.getContext('2d'); g.drawImage(i, 0, 0); const d = g.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let k = 0; k < d.length; k += 4) if (d[k] > 205 && d[k + 1] > 200 && d[k + 2] > 180) n++; return n })('%s')""" % png)
-            t = Tab(b, s.url, trying.WATCH); t.until(READY); time.sleep(0.5); there = pale(t, FOOT); shot(t, "words-ready")
-            held(there > 400 and t.eval("document.body.innerText.trim()") == "Notices" and t.eval("document.elementFromPoint(640, 740).tagName") == "CANVAS", f"front: before the first click the game's own words are in its picture ({there} pale dots), and the page has put nothing over it")
-            click(t); gone = pale(t, FOOT); shot(t, "words-playing")
-            held(now(t) == "playing" and gone < there / 8 and t.eval("document.pointerLockElement !== null"), f"front: the first click takes the words away ({gone} pale dots), and takes the mouse in a game that it turns")
-            t.eval("document.exitPointerLock()"); time.sleep(0.4)
-            held(pale(t, FOOT) < there / 8, "front: when the mouse is let go they do not come back over the game"); t.close()
+            t = Tab(b, s.url, trying.WATCH); t.until(READY); time.sleep(0.5); shot(t, "ready")
+            held(t.eval("document.body.innerText.trim()") == "Notices" and t.eval("document.elementFromPoint(640, 740).tagName") == "CANVAS" and not t.eval("document.pointerLockElement !== null"), "front: before the first click the page has put nothing over the game's own picture, and has not taken the mouse")
+            click(t); shot(t, "playing"); held(now(t) == "playing" and t.eval("document.pointerLockElement !== null"), "front: the first click begins it, and takes the mouse in a game that it turns"); t.close()
             t = Tab(b, s.url, trying.WATCH); t.until(READY); t.key("w", True); time.sleep(0.4); t.key("w", False)
-            held(now(t) == "playing" and pale(t, FOOT) < there / 8, "front: a key begins it too"); t.close()
-            t = Tab(b, other.url, trying.WATCH); t.until(READY); time.sleep(0.5); there = pale(t, TOP); shot(t, "marble-ready"); click(t); gone = pale(t, TOP); shot(t, "marble-playing")
-            held(now(t) == "playing" and not t.eval("document.pointerLockElement !== null") and gone < there / 2, f"front: a game with `mouse: 0.0` is not asked for the mouse; its words go at the click ({there} and then {gone} pale dots)"); t.close()
+            held(now(t) == "playing", "front: a key begins it too"); t.close()
+            t = Tab(b, other.url, trying.WATCH); t.until(READY); time.sleep(0.5); click(t); shot(t, "no-mouse")
+            held(now(t) == "playing" and not t.eval("document.pointerLockElement !== null"), "front: a game that the mouse does not turn is not asked for the mouse"); t.close()
             t = Tab(b, s.url + "own.html", trying.WATCH + "document.addEventListener('DOMContentLoaded', () => { window.early = document.querySelector('#front').checkVisibility() })\n")
             t.until(READY); shot(t, "own-ready"); x, y = t.eval("(r => [r.x + r.width / 2, r.y + r.height / 2])(document.querySelector('#front button').getBoundingClientRect())")
             was = t.eval("[early, getComputedStyle(document.body).getPropertyValue('--loaded').trim()]"); held(was == [True, "1.000"], f"front: one of the game's own is there from the first moment, and is told how much has come: {was}")

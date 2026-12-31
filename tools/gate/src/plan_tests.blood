@@ -1,0 +1,94 @@
+namespace gate
+
+test "parse_plan reads steps, comments, weights, draws and dependencies" {
+    let text = r#"
+# comment line
+step	check	2	none	-	types	blood check pkg
+step	program	MAX	none	check	build	blood build duniya.main
+step	picture	1	draw	program	picture	pkg/gfx/tools/look.sh
+step	world	1	none	program	world	pkg/cli/tools/same.sh
+"#
+    let steps = parse_plan(text)?
+    assert steps.len() == 4
+    assert steps[0].name == "check" && steps[0].weight == 2 && !steps[0].exclusive && !steps[0].draws
+    assert steps[1].name == "program" && steps[1].exclusive && steps[1].deps == ["check"]
+    assert steps[2].name == "picture" && steps[2].draws && steps[2].deps == ["program"]
+    assert steps[3].name == "world" && !steps[3].draws && steps[3].deps == ["program"]
+}
+
+test "validate_plan rejects duplicate names, unknown dependencies and cycles" {
+    let dup = try parse_plan("step\ta\t1\tnone\t-\tA\ttrue\nstep\ta\t1\tnone\t-\tA2\ttrue\n")
+    let missing = try parse_plan("step\ta\t1\tnone\tghost\tA\ttrue\n")
+    let cycle = try parse_plan("step\ta\t1\tnone\tb\tA\ttrue\nstep\tb\t1\tnone\ta\tB\ttrue\n")
+    assert dup is .Err(_) && missing is .Err(_) && cycle is .Err(_)
+}
+
+test "pick_next enforces dependencies, slot budget, single drawer and exclusive steps" {
+    let text = r#"
+step	excl	MAX	none	-	Exclusive	true
+step	d1	1	draw	excl	Draw 1	true
+step	d2	1	draw	excl	Draw 2	true
+step	c1	2	none	excl	CPU 1	true
+step	c2	2	none	excl	CPU 2	true
+step	after	1	none	c1,d1	After	true
+"#
+    let steps = parse_plan(text)?
+    let deps = resolve_deps(steps)
+    let states: Vec<State> = [.Pending, .Pending, .Pending, .Pending, .Pending, .Pending]
+
+    // Only `excl` is ready at start.
+    assert pick_next(steps, deps, states, 4, 0, 0, false, false) == .Some(0)
+    states[0] = .Running
+    // While exclusive is running, nothing else may start.
+    assert pick_next(steps, deps, states, 4, 4, 1, false, true) == .None
+
+    // Once `excl` is done, `d1` (weight 1, draw) starts first.
+    states[0] = .Done
+    assert pick_next(steps, deps, states, 4, 0, 0, false, false) == .Some(1)
+    states[1] = .Running
+
+    // With `d1` running (weight 1, draw_busy=true), `d2` MUST NOT start; `c1` (weight 2) starts.
+    assert pick_next(steps, deps, states, 4, 1, 1, true, false) == .Some(3)
+    states[3] = .Running
+
+    // Now used_weight = 3 of 4; `c2` (weight 2) does not fit, `d2` is blocked by draw_busy, `after` waits on deps.
+    assert pick_next(steps, deps, states, 4, 3, 2, true, false) == .None
+
+    // When `d1` finishes (draw_busy=false, used_weight=2), `d2` may start!
+    states[1] = .Done
+    assert pick_next(steps, deps, states, 4, 2, 1, false, false) == .Some(2)
+    states[2] = .Running
+
+    // `after` stays blocked until `c1` finishes too; once `c1` finishes, `c2` (idx 4) is ready first and then `after` (idx 5).
+    assert pick_next(steps, deps, states, 4, 3, 2, true, false) == .None
+    states[3] = .Done
+    assert pick_next(steps, deps, states, 4, 1, 1, true, false) == .Some(4)
+    states[4] = .Running
+    assert pick_next(steps, deps, states, 4, 3, 2, true, false) == .Some(5)
+}
+
+test "pick_next does not let smaller steps starve a ready heavier step ahead of them" {
+    let text = r#"
+step	heavy	2	none	-	Heavy	true
+step	small	1	none	-	Small	true
+step	drawer	1	draw	-	Drawer	true
+"#
+    let steps = parse_plan(text)?
+    let deps = resolve_deps(steps)
+    let states: Vec<State> = [.Pending, .Pending, .Pending]
+
+    // With 3 of 4 slots used and draw busy, `small` must NOT jump ahead of `heavy`.
+    assert pick_next(steps, deps, states, 4, 3, 3, true, false) == .None
+    // With draw idle, `drawer` MAY backfill the idle graphics device while `heavy` waits.
+    assert pick_next(steps, deps, states, 4, 3, 3, false, false) == .Some(2)
+    // Once 2 slots are free, `heavy` runs first.
+    assert pick_next(steps, deps, states, 4, 2, 2, true, false) == .Some(0)
+}
+
+test "has_not_run detects NOT RUN lines without false positives on GREEN output" {
+    assert has_not_run("NOT RUN: left out on this machine\n")
+    assert has_not_run("some line\n  NOT RUN: no wasm-ld\n")
+    assert has_not_run("NOT MADE: this Mac has no SDK\n")
+    assert !has_not_run("GREEN: all held\n")
+    assert !has_not_run("ok: did not run extra pass\n")
+}

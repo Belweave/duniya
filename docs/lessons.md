@@ -53,6 +53,8 @@ Mistakes we made, so that you need not. One line each, for whoever writes Blood,
 
 ## Checks
 
+- **Hold a number to its field.** In the health recipe `# says 1` matched the version `0.1.0` even when the player had died three times. Use `game-state deaths --equals 3` to check the count itself.
+
 - **"It is seen" needs an amount.** A look said that the player was partly hidden and 0.0% of the picture, and the check on the first half passed: the camera stood where the player had been.
 - **A check that has never failed is a guess.** Plant a fault, see it caught, take it out.
 - **A planted fault can be caught by the wrong rule.** One went red because the shortened `PATH` had lost `grep`. Read why a check went red before you count it as proof.

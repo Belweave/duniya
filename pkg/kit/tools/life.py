@@ -7,8 +7,12 @@
 
 The program is DUNIYA_BIN, or bin/duniya of this checkout. The four parts need nothing of each other and run side by side. The last line is GREEN or RED.
 Exit: 0 all held, 1 not, 2 it could not be begun."""
-import json, math, os, random, re, shlex, shutil, struct, subprocess, sys, tempfile, threading, wave
+import concurrent.futures, json, math, os, random, re, shlex, shutil, struct, subprocess, sys, tempfile, threading, wave
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from touch import draw_guard
 
 ROOT = Path(__file__).resolve().parents[3]
 BIN = Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin/duniya").resolve()
@@ -32,7 +36,9 @@ class Half:
 
     def do(self, line, want="ok"):
         self.count += 1
-        r = subprocess.run(["./duniya", *shlex.split(line), "--json"], cwd=self.at, env=ENV, capture_output=True, text=True)
+        words = shlex.split(line)
+        with draw_guard(words[0] if words else ""):
+            r = subprocess.run(["./duniya", *words, "--json"], cwd=self.at, env=ENV, capture_output=True, text=True)
         (self.at / f"answers/{self.count:03d}-{re.sub(r'[^a-z0-9]+', '-', line.lower())[:40]}.json").write_text(r.stdout + r.stderr)
         try: a = json.loads(r.stdout)
         except ValueError: a = {"ok": False, "error": {"code": "no_receipt", "what": r.stdout + r.stderr}}
@@ -401,9 +407,12 @@ def main(a):
     todo = [(n, f) for n, f in (("yard", yard), ("pages", piece), ("pad", pad), ("feel", feel)) if not only or n == only]
     for n, _ in todo:
         if (base / n).exists(): shutil.rmtree(base / n)
-    runs = [threading.Thread(target=half, args=(base, n, f)) for n, f in todo]
-    for t in runs: t.start()
-    for t in runs: t.join()
+    workers = max(1, min(len(todo), int(os.environ.get("DUNIYA_WORKERS", "4"))))
+    if workers <= 1:
+        for n, f in todo: half(base, n, f)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(lambda item: half(base, item[0], item[1]), todo): pass
     if red: print(f"kept: {base}\nRED: {len(red)} did not hold: {red[0]}"); return 1
     if "--keep" not in a: shutil.rmtree(base)
     print("GREEN: people, water, a scene, sounds and lamps, as a new game has them"); return 0

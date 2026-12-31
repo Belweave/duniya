@@ -52,7 +52,7 @@ the file in, says plainly what is wrong with it, mends what it can, and remember
 | PNG, JPEG | Blood's official `image` | Run on 0.0.25 on the M3: a 960×600 JPEG against the PNG it was made from, mean difference 0.31 of 255 |
 | WAV, loudness, true peak, resampling, loop-seam checks | Blood's official `audio` | Run: a 1 kHz tone reads -19.996 LUFS, ffmpeg says -20.0. Resampling and the seam check read about, not run |
 | FLAC; XML | Blood's official `flac` (marked early), `xml` | Not run |
-| BVH | Ours (`pkg/anim`, `tools/motion`) | Runs on 100STYLE. Bloodshot (MIT) has another to check against |
+| BVH | Ours (`pkg/anim`) | Runs on 100STYLE. Bloodshot (MIT) has another to check against |
 | GLB: meshes, maps, bones, clips, morphs | Ours (`pkg/glb`), begun from the reader of Bones (MIT) | Runs: section 7 |
 | MP3 | Ours, written from the standard | Tried: ffmpeg's answer differs by 127 dB under the sound or less |
 | FBX: meshes, surfaces, bones, clips, morphs | Ours (`pkg/fbx`), begun from the reader of Bones (MIT) | Runs: section 8. A GPL reader cannot go into an MIT engine, so none was read |

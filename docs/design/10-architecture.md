@@ -125,7 +125,7 @@ a state has event blocks; a block has parallel tracks; a track is a list of step
 completion and either finishes or returns a typed wait. Waits are answered by events. A running
 script is a small record of plain data, so it can be saved, rewound, model-checked and kept alive
 across a hot swap. Native Blood has no coroutines, and this design does not want them. Built as
-[`pkg/script`](../../pkg/script/README.md); the form was chosen by a trial, which chapter 12 reports.
+the package `script`, which no game used and which was removed on 30 December 2026; the form was chosen by a trial, which chapter 12 reports.
 
 ## 7. Memory (D-107)
 

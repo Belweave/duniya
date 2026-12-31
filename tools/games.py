@@ -10,7 +10,7 @@ begins. The hashes are NAME/tapes/whole-game.hashes, one file for every kind of 
 
 A changed hash is a question and not a chore: something of the game or the engine changed what happens to a player. If that was meant, --record keeps the
 reason beside the new hashes. It refuses when the game no longer comes to its end: then the inputs do not play this game any more, and somebody has to
-play it again (examples/NAME/make/prove.*). Nothing records by itself.
+play it again. Nothing records by itself.
 
 No window, no sound. Works on copies in a scratch folder. DUNIYA_BIN names the program; bin/duniya without it. Planted faults: tools/games_test.py.
 """
@@ -20,10 +20,9 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = pathlib.Path(os.environ.get("DUNIYA_GAMES_ROOT") or pathlib.Path(__file__).resolve().parent.parent)
 ROWS = 380      # as many ticks as are held; one receipt has room for 400
 # How a game says that it is over: a field of its own state, and when that holds.
-OVER = {"marble": ("home", lambda v: (v or 0) > 0), "pump-house": ("done", lambda v: v is True), "ways": ("home", lambda v: (v or 0) > 0),
-        "hop": ("over", lambda v: v == "Won"), "cards": ("phase", lambda v: v == "Over")}
-# A game lies in examples/NAME or, one to begin a game of one's own from, in starters/NAME.
-def home(name): return next((ROOT / place / name for place in ("examples", "starters") if (ROOT / place / name).is_dir()), ROOT / "examples" / name)
+OVER = {"hop": ("over", lambda v: v == "Won"), "cards": ("phase", lambda v: v == "Over")}
+# One to begin a game of one's own from lies in starters/NAME, any other in examples/NAME.
+def home(name): return next((ROOT / place / name for place in ("starters", "examples") if (ROOT / place / name).is_dir()), ROOT / "starters" / name)
 
 
 class Broke(Exception):

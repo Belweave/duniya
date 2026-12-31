@@ -13,6 +13,10 @@ The last line is GREEN or RED. Exit: 0 all held, 1 not, 2 it could not be begun.
 import json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from touch import draw_guard
+
 ROOT = Path(__file__).resolve().parents[3]
 MAC = sys.platform == "darwin"
 ENV = dict(os.environ, PATH=f"{Path.home()}/.blood/bin{os.pathsep}{os.environ.get('PATH', '')}", DUNIYA_QUIET_S="120")
@@ -47,7 +51,8 @@ class Game:
         count += 1
         words = shlex.split(line)
         began = time.time()
-        r = run(["./duniya", *words, "--json"], self.at)
+        with draw_guard(words[0] if words else ""):
+            r = run(["./duniya", *words, "--json"], self.at)
         took = time.time() - began
         name = re.sub(r"[^a-z0-9]+", "-", line.lower()).strip("-")[:40]
         (kept / f"{count:02d}-{name}.json").write_text(r.stdout + r.stderr)

@@ -236,7 +236,7 @@ PLANTS = [
      "phys.Vec3.new(-2.0, 0.3, -3.0)", "phys.Vec3.new(-2.0, 0.3001, -3.0)",
      "same", "other_level"),
     ("world: a kept session comes back in another state", "pkg/daemon/src/seat.blood",
-     "    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try { daemon.Scene.play(Stage.tape(kept.path)?, .None, 0, false, st.game)? }", "    let made: Result<(daemon.Scene, daemon.Played), cmd.Refusal> = try { daemon.Scene.play(Stage.tape(kept.path)?, .Some(1), 0, false, st.game)? }",
+     "daemon.Scene.play(move file, at, 0", "daemon.Scene.play(move file, .Some(1), 0",
      "drive", "tick 600, in a session made again by the next daemon"),
     ("world: the replay from tick 0 stops a tick short", "pkg/daemon/src/scene.blood",
      "    while s.world.tick < to {\n        let at = s.world.tick\n        try {\n            settle_image(mut s)?\n            tick_both(mut s, s.tape.at(at))?\n            note(mut s)?\n        } catch { r => fail stopped(\"the replay from tick 0", "    while s.world.tick + 1 < to {\n        let at = s.world.tick\n        try {\n            settle_image(mut s)?\n            tick_both(mut s, s.tape.at(at))?\n            note(mut s)?\n        } catch { r => fail stopped(\"the replay from tick 0",

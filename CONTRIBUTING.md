@@ -25,7 +25,7 @@ tools/check.sh --quick       # types, and the tests of the packages your change 
 tools/check.sh               # the gate: everything that must hold before a change goes in
 ```
 
-The gate ends with a line that begins with `GREEN` or `RED`, and it names what it left out. It takes some minutes. `--only NAME` runs one step. The top of [the script](tools/check.sh) lists them all.
+The gate ends with a line that begins with `GREEN` or `RED`, names what it left out, and lists any step that printed `NOT RUN`. Independent steps run side by side through `tools/gate`, sharing a warmed starter image cache and one graphics lock (`DUNIYA_DRAW_LOCK`). `--only NAME` runs one step. The top of [the script](tools/check.sh) lists them all.
 
 A change to what decides the world (`core`, `phys`, `sim`, `world`) needs the gate on an arm64 Mac **and** on x86-64 Linux. If you have only one of them, say so.
 

@@ -47,7 +47,7 @@ checkout, under the system's temporary folder, and is removed at the end.
 
 ```blood
 let reload = live.Reload.new(live.Plan {
-    sources: live.Sources { api: "pkg/api/src", game: "game/src", scratch, toolchain: "0.0.26" },
+    sources: live.Sources { api: "pkg/api/src", game: "game/src", scratch, toolchain: "0.0.28" },
     rehearser: [std.sys.Process.self_path()?],      // this program, see "The rehearsal"
     rehearse_ticks: 30,
 })
@@ -78,12 +78,12 @@ reload.close()
 
 | name | what it is | example |
 |---|---|---|
-| `live.Sources` | where an image comes from and where it is made: `api`, `game`, `scratch`, `toolchain`, `entry = "game.door"`, `blood = "blood"` | `live.Sources { api, game, scratch, toolchain: "0.0.26" }` |
+| `live.Sources` | where an image comes from and where it is made: `api`, `game`, `scratch`, `toolchain`, `entry = "game.door"`, `blood = "blood"` | `live.Sources { api, game, scratch, toolchain: "0.0.28" }` |
 | `live.told(toolchain, argv)` | the words that start the compiler with its version in `BLOOD_TOOLCHAIN`, so that a newer default on the machine does not refuse the game; what somebody has set there stays | `Build.start` and `Build.to` use it: a host need not |
 | `Sources.package()`, `Sources.image(k)` | the copy's folder; the file of generation `k` (a new file every time) | `s.image(2) == "<scratch>/gen-2.dylib"` (`.so` on Linux) |
 | `Sources.kept`, `Sources.id()`, `Sources.target(k)` | with `kept` naming a folder, every image is built to `<kept>/<id><suffix>` instead, where the id is a hash of everything the image is assembled from (manifest, entry, every source file by name and bytes): the same on every machine, and sources built before are not built again | `s.id()? == "92f6f840903a5e70"` |
 | `live.image_suffix()`, `live.kept_file(folder, id)`, `live.id_of(path)` | `.dylib` or `.so` by the system; the file of a kept image; the id in a kept file's name | `live.open(live.kept_file(kept, id))?` |
-| `Sources.beside` | the engine packages the game uses besides `api`, each with its name and the folder of its sources: copied to `src/NAME` of the image and counted in its id. Only packages that are granted nothing, and all of what they depend on. Empty: the id is what it was before this field was there | `beside: [live.Beside { name: "script", from: "pkg/script/src" }]` |
+| `Sources.beside` | the engine packages the game uses besides `api`, each with its name and the folder of its sources: copied to `src/NAME` of the image and counted in its id. Only packages that are granted nothing, and all of what they depend on. Empty: the id is what it was before this field was there | `beside: [live.Beside { name: "nav", from: "pkg/nav/src" }]` |
 | `Sources.named(message)` | a message about the copy with the copy's paths turned back into the real folders | `src/game/game.blood:90` becomes `<game>/game.blood:90` |
 | `live.assemble(s)` | copies the non-test sources into the image's package and writes its manifest; answers how many files changed | `live.assemble(s)?` |
 | `live.manifest(toolchain)` | the manifest of the image's package: no dependency, `caps: []` | |

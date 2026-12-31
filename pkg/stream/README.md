@@ -29,7 +29,7 @@ bin/streamtool live /tmp/w.pages /tmp/w.way kmh=400 chip=32
 ```
 
 **How a game uses it.** `duniya cells land/coast.land` cuts its land (`pkg/cells`), and its light says `streams: .Some(kit.Streams { file: "land/coast.pages", megabytes: 48.0 })`. What came to be drawn is `pkg/stage/src/streams.blood`,
-and the chip's side is gfx's *yard* (`loose.blood`). [`examples/wide`](../../examples/wide/) is a whole small game that way: a bird over 32 million triangles and two million plants, of which 96 MB are on the chip.
+and the chip's side is gfx's *yard* (`loose.blood`). A trial game flew a bird over 32 million triangles and two million plants that way, with 96 MB of them on the chip (the example `wide` at the tag `before-the-clean-2026-12-30`).
 
 **What it costs**, on an x86-64 machine of 8 threads: the keeper 0.16 ms a picture for 2,000 things and 0.4 ms for 12,000; with a real file at 900 km/h over the 8 km the loop was held up 0.8 ms in the middle and 1.7 ms in one picture of a hundred, and two places were late by 2.5 dots.
 

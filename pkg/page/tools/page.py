@@ -280,10 +280,14 @@ def names_a_file(source):
 
 
 def make(manifest, out, half=None):
-    # One at a time in the scratch folder: a second one of this checkout waits here, and until this process ends.
-    global turn
-    SCRATCH.mkdir(parents=True, exist_ok=True)
-    turn = open(SCRATCH / "turn", "w"); fcntl.flock(turn, fcntl.LOCK_EX)
+    # Two at a time, each in a scratch folder of its own: a third one of this checkout waits here, and until this process ends.
+    global turn, SCRATCH
+    first = SCRATCH
+    for at, how in ((first, fcntl.LOCK_EX | fcntl.LOCK_NB), (first.with_name(first.name + "-2"), fcntl.LOCK_EX | fcntl.LOCK_NB), (first, fcntl.LOCK_EX)):
+        at.mkdir(parents=True, exist_ok=True); turn = open(at / "turn", "w")
+        try: fcntl.flock(turn, how)
+        except BlockingIOError: continue
+        ship.SCRATCH = SCRATCH = at; break
     began = time.time()
     app = read(manifest)
     half = Path(half).resolve() if half else app["half"] and (app["folder"] / app["half"]).resolve()
@@ -335,7 +339,8 @@ def twin(manifest):
 
 
 def main(a):
-    if a == ["--clean"]: ship.clean(); return 0
+    if a == ["--clean"]:
+        ship.clean(); ship.SCRATCH = SCRATCH.with_name(SCRATCH.name + "-2"); ship.clean(); return 0
     try:
         if len(a) == 2 and a[0] == "--twin": return make(a[1], ROOT / "out") or twin(a[1])
         if len(a) == 2 and a[0] == "--check":

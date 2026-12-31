@@ -3,7 +3,7 @@
 A track drawn by hand has steps, trees in the road and bends that nobody sees coming. The kit makes ways instead: the game says in a few lines what it would like, and every number (a **seed**) gives another way like that, whole,
 the same to the last bit on every machine. The maker knows no kart: **what a course is like is your game's**, in its `Wish`. Below, one small game with a road, then the same game with a river.
 
-`./duniya words Wish` (`Stretch`, `Bend`, `WayKind`, `Likes`, `Mover`, `Stands`, `Route` ..) says every part and its numbers. `examples/ways` in the engine's folder is a whole small game on one: a boat down a river, and four worlds for a road.
+`./duniya words Wish` (`Stretch`, `Bend`, `WayKind`, `Likes`, `Mover`, `Stands`, `Route` ..) says every part and its numbers. The example `ways` of Duniya 0.1.0 is a whole small game on one: a boat down a river, and four worlds for a road.
 
 ## A course from a number
 
@@ -180,14 +180,13 @@ fn marks(r: kit.Route) -> Vec<kit.Mesh> { [r.lays(r.worn_places(kit.span(1.0, 5.
 ./duniya look
 ```
 
-Its colour and its marks are of the same file. `streams` in `examples/ways` goes further: a line along the banks, and foam where it falls fast. Nothing of it moves yet: a shader of your own (`surface_shader`) can. What a boat does on it is the game's: `examples/ways/game/src/boat.blood` is one in eighty lines, which asks the course how high the water lies, how fast it falls and where the bank is. For one with a body, on waves: `floats.blood`, and `DRIVES.md`.
+Its colour and its marks are of the same file. `streams` in that example goes further: a line along the banks, and foam where it falls fast. Nothing of it moves yet: a shader of your own (`surface_shader`) can. What a boat does on it is the game's: its `boat.blood` is one in eighty lines, which asks the course how high the water lies, how fast it falls and where the bank is. For one with a body, on waves: `floats.blood`, and `DRIVES.md`.
 
 ## Is it whole, and to keep one
 
 `route.wrongs(MOVER)` says what is wrong with **any** course, one drawn by hand too (`kit.route_through(points, kind)`): gaps, kinks, too steep, too near itself, too little room under a bridge, a bend seen too late, water that goes up; each with its place
 and by how much. `route.in_ways(land, things, THINGS)` says what stands in it. A course that comes out of a `Wish` has been asked already.
 
-A game that keeps its courses once and for all has them as text: `route.text("HARBOUR")` is a constant of its source, with the legs it came from, which a person can read and change (`route.with_leg`). In the engine's folder
-`python3 pkg/kit/tools/routes.py` makes, draws, proves and bakes them; `routes.py check FILE.blood` says what is wrong with one and draws a ring at each place.
+A game that keeps its courses once and for all has them as text: `route.text("HARBOUR")` is a constant of its source, with the legs it came from, which a person can read and change (`route.with_leg`).
 
 **What it does not do:** loops that stand on their heads, a net of roads with crossings, a course that is made while somebody drives on it. A course nobody drove is not yet a good one: `Likes` measures, and does not play.

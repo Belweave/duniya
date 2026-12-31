@@ -15,25 +15,15 @@ BIN = pathlib.Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin" / "duniya").abso
 WHY = ["--why", "a planted case"]
 # name, the file, what stands there, what is put there, the words for games.py, must it be GREEN, what its answer must say, what it must not say
 CASES = [
-    # Of seven numbers of the mover tried by hand the two games notice four: this one, the gain that a step up must bring, when two directions are one, and gravity.
-    # The probe's thickness, the slack of a held plane and the least step do nothing in them: those are for the tests of pkg/phys.
-    ("one number of the mover: how many times a move asks what it touches", "pkg/phys/src/mover.blood", "MOVE_ROUNDS: u64 = 5", "MOVE_ROUNDS: u64 = 2",
-     ["marble", "pump-house"], False, ["RED: pump-house: it is the same up to tick "], ["RED: marble"]),
-    ("a rule of Marble: two lights bring the bridge up, and not three", "examples/marble/game/src/game.blood", "g.has[0] && g.has[1] && g.has[2] }", "g.has[0] && g.has[1] }",
-     ["marble", "pump-house"], False, ["RED: marble: it is the same up to tick ", "still comes to its end"], ["RED: pump-house"]),
-    ("a rule of Marble that shuts the way home: a fourth light is wanted", "examples/marble/game/src/game.blood", "g.has[0] && g.has[1] && g.has[2] }", "g.has[0] && g.has[1] && g.has[2] && g.on == 9 }",
-     ["marble"], False, ["RED: marble: it is the same up to tick ", "NO LONGER COMES TO ITS END"], []),
-    ("a rule of the Pump House: the torch must rest on a lamp for longer", "examples/pump-house/game/src/game.blood", "const HOLD: f32 = 1.5", "const HOLD: f32 = 1.8",
-     ["pump-house"], False, ["RED: pump-house: it is the same up to tick ", "NO LONGER COMES TO ITS END"], []),
+    ("one number of the mover: how many times a move asks what it touches", "pkg/phys/src/mover.blood", "MOVE_ROUNDS: u64 = 5", "MOVE_ROUNDS: u64 = 1",
+     ["hop", "cards"], False, ["RED: hop: it is the same up to tick "], ["RED: cards"]),
     ("a round of cards that requires more points", "starters/cards/game/src/rules.blood", "const GOAL: u32 = 7", "const GOAL: u32 = 15",
      ["cards"], False, ["RED: cards: it is the same up to tick ", "NO LONGER COMES TO ITS END"], []),
     ("a starter's rule: the second jump of hop is a hand lower", "starters/hop/game/src/jump.blood", "const SECOND: f32 = 6.8", "const SECOND: f32 = 6.2",
      ["hop"], False, ["RED: hop: it is the same up to tick "], []),
-    ("one written hash is another", "examples/marble/tapes/whole-game.hashes", "4012 a", "4012 b", ["marble"], False, ["RED: marble: it is the same up to tick 4004, and at tick 4012"], []),
-    ("a game that no longer ends is not written down", "examples/marble/game/src/game.blood", "g.has[0] && g.has[1] && g.has[2] }", "g.has[0] && g.has[1] && g.has[2] && g.on == 9 }",
-     ["--record", "marble", *WHY], False, ["RED: marble: not recorded"], []),
-    ("ONLY THE PICTURE of Marble: another sun and another sky", "examples/marble/game/src/light.blood", "kit.rgb(10500.0, 9000.0, 7000.0)", "kit.rgb(4000.0, 5000.0, 9000.0)", ["marble"], True, ["GREEN: "], []),
-    ("ONLY THE PICTURE of the Pump House: more rain, a warmer moon", "examples/pump-house/game/src/light.blood", "rain: 0.45,", "rain: 0.9,", ["pump-house"], True, ["GREEN: "], []),
+    ("one written hash is another", "starters/hop/tapes/whole-game.hashes", "2936 2", "2936 3", ["hop"], False, ["RED: hop: it is the same up to tick 2928, and at tick 2936"], []),
+    ("a game that no longer ends is not written down", "starters/cards/game/src/rules.blood", "const GOAL: u32 = 7", "const GOAL: u32 = 15",
+     ["--record", "cards", *WHY], False, ["RED: cards: not recorded"], []),
 ]
 
 
@@ -45,7 +35,7 @@ def run(case):
         leave = shutil.ignore_patterns(".git", ".duniya", ".blood", "bin", "out")
         if engine: shutil.copytree(ROOT, room / "w", ignore=leave)
         else:
-            for place in ("examples", "starters"): shutil.copytree(ROOT / place, room / "w" / place, ignore=leave)
+            shutil.copytree(ROOT / "starters", room / "w/starters", ignore=leave)
         at = room / "w" / file
         text = at.read_text()
         if text.count(was) != 1: return False, f"{file} does not hold what is to be changed, once"

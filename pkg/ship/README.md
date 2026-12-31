@@ -14,8 +14,6 @@ python3 pkg/ship/tools/plant.py [--bundle NAME.app]  # planted faults: in the so
 A game made by `duniya new` brings no program of its own: `duniya app` calls the tool on its `app.json`, and the engine's program for such games is built
 ([`pkg/stage/app`](../stage/app/src/app.blood)). Then `replay=` takes a tape file as `duniya tape-save` writes it and holds it to the hash in it.
 
-The first user was the grey room: `pkg/walk/tools/ship.sh` runs all of it, and `pkg/walk/app/` is what a game has to bring.
-
 ## Measuring the opening
 
 In a starter project run `./duniya app --start --json`. The receipt gives `initial` and `start`, the first run after signing and the next run.
@@ -45,13 +43,12 @@ package whose `main` is the shipped program. That program is the game's own loop
 - starts its half with `play.start_on(setup, ship.half(built.APP)?)`: no file is loaded, and nothing can be swapped.
 
 **Models** ([`props`](../props/README.md)): `"models": {"list": "models.txt", "credits": ["credits.txt"]}` names a list of a level's lines, whose GLB files lie beside it. The tool
-puts the list and each file into the bundle and refuses one that is missing; `built.APP.models` is then true, and the program gives the list to its level, as `pkg/walk/app` does.
+puts the list and each file into the bundle and refuses one that is missing; `built.APP.models` is then true, and the program gives the list to its level.
 
 A game of one's own (`duniya new`) names its models in its level (`kit.model`), and nothing in `app.json`: the program that was built is asked for them (its word `models`), and each goes into the bundle under the path it has in the game's
 folder. `credits.txt` beside a model must say whose it is, or no app is made.
 
-**A game brings its own `identifier`**, under a domain that its maker owns, the other way round: `com.example.my-game`. The one in
-`pkg/walk/app/app.json` is the grey room's and nobody else's. macOS knows a program by it: the player's folder, its shaders and what it was
+**A game brings its own `identifier`**, under a domain that its maker owns, the other way round: `com.example.my-game`. macOS knows a program by it: the player's folder, its shaders and what it was
 allowed are kept under it, so two games with one identifier share them, and one that changes it leaves its players' files behind.
 Its last part is the name of the program in the bundle.
 
@@ -64,7 +61,7 @@ with its straight edges on multiples of 64. Look at both sizes: a line of 5 dots
 | `ship.here(b)`, `ship.place(b, program, home)` | `Place`: `packs`, in the bundle; `saves`, the player's folder |
 | `Place.pack(name)` | a pack, whole. One that is missing stops the program: nothing is put in its place |
 | `Place.keep(name, bytes)` | writes a file of the player's, whole or not at all |
-| `Journal.keep_session(..)` | for a game that keeps its tape: `NAME.tape` and `NAME.log`, in the form `pkg/walk` writes and plays; `Journal.room`, set by the game, names the place it began in |
+| `Journal.keep_session(..)` | for a game that keeps its tape: `NAME.tape` and `NAME.log`, in the form `replay=` plays; `Journal.room`, set by the game, names the place it began in |
 | `Journal.new(place)`, `say(line)` | what the program says: to the terminal, and to `run.txt`, for a double click has no terminal. Of a long run the first and the last 4 kB are kept |
 | `ship.asked(args)` | the words of a proof: `replay=TAPE`, `pictures=T,T`, `pad=FILE`, `first`. `played` with a script of hands: as somebody plays, with nothing kept that they would not have. None opens a window. A double click gives none |
 
@@ -82,7 +79,7 @@ first time, so one that ends before that, or in which no tick was made, moves no
 `run.txt`'s absence is the only sign. One that keeps its last minutes in memory writes `report.tape` when the game says so or stops by a fault, one file, the newest over the one before. To play the grey room's session, or what somebody sent, where the game is made:
 
 ```sh
-pkg/walk/tools/walk.sh --replay FILE.tape
+OUT/NAME.app/Contents/MacOS/NAME replay=FILE.tape
 ```
 
 ## How it is built, and what it is held to

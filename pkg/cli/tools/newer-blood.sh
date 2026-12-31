@@ -8,7 +8,7 @@
 # Planted faults: `python3 pkg/live/tools/plant.py names-its-blood`; and the line of pkg/ship/tools/ship.py that fills BLOOD_TOOLCHAIN taken out.
 GAME=${GAME:-game/src}
 . "$(dirname "$0")/answers.sh"
-unset BLOOD_TOOLCHAIN
+unset BLOOD_TOOLCHAIN DUNIYA_IMAGE_CACHE DUNIYA_IMAGE_STORE
 PIN=$(sed -n 's/^ *toolchain: *"\([0-9.]*\)".*/\1/p' "$ROOT/workspace.blood")
 REAL=$(command -v blood)
 mkdir -p "$T/home/.blood/bin"

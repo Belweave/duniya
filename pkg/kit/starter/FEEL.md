@@ -118,7 +118,7 @@ fn moves(mut _g: State) needs { api.World } {
 ```
 
 `kit.lies_in(LEVEL, "MARK", "marble")` asks whether it lies in a mark, `kit.hit(LEVEL, "marble")` how hard it was hit, `kit.puts_piece` puts it back. Whatever takes a person for granted, `kit.player()`, `kit.stands_in(..)`, stops the tick with `nobody-here` and says what to ask instead. One who walks and
-then gets into the cart stays in the level: `let _ = kit.becomes(LEVEL, "cart")` in `after`, in every tick in which they sit in it, and `body: false` in the view. Cards on a table are in PLACES.md. A whole small game of this kind is `examples/marble` in the engine.
+then gets into the cart stays in the level: `let _ = kit.becomes(LEVEL, "cart")` in `after`, in every tick in which they sit in it, and `body: false` in the view. Cards on a table are in PLACES.md. A whole small game of this kind is the example `marble` of Duniya 0.1.0.
 
 ## Edges
 

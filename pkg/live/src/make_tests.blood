@@ -216,3 +216,36 @@ test "a session begins on an optimised image, a swap is built quickly, and what 
         assert again.ok && again.image == b.image
     }
 }
+
+test "a shared image cache reuses matching sources across folders, keeps quick and optimised apart, and misses on any change" {
+    provide { std.sys.Host } {
+        let root = scratch_dir("shared")
+        for leaf in ["api", "game", "kept1", "kept2", "shared"] { std.sys.Fs.make_dir_all(std.path.join(root, leaf))? }
+        std.sys.write_text(std.path.join(root, "api/a.blood"), "namespace api\n")?
+        std.sys.write_text(std.path.join(root, "game/a.blood"), "namespace game\n")?
+        let blood = std.path.join(root, "blood")
+        std.sys.write_text(blood, "#!/bin/sh\necho \"$$7\" >\"$$6\"\n")?
+        let _ = live.Job.start(["chmod", "755", blood.clone()], "", std.path.join(root, "log"))?.end()
+        let shared = std.path.join(root, "shared")
+        let s1 = live.Sources { api: std.path.join(root, "api"), game: std.path.join(root, "game"), scratch: std.path.join(root, "scratch1"), kept: std.path.join(root, "kept1"), toolchain: "9.9.9", blood: blood.clone(), shared: shared.clone() }
+        let a = first_of(s1)?
+        // A second folder with a compiler that fails still gets the cached optimised image without compiling.
+        let bad = std.path.join(root, "bad-blood")
+        std.sys.write_text(bad, "#!/bin/sh\nexit 3\n")?
+        let _ = live.Job.start(["chmod", "755", bad.clone()], "", std.path.join(root, "log"))?.end()
+        let s2 = live.Sources { scratch: std.path.join(root, "scratch2"), kept: std.path.join(root, "kept2"), blood: bad.clone(), ..s1.clone() }
+        let hit = first_of(s2)?
+        let hit_body = std.sys.Fs.read_text(hit.image)?.trim()
+        // A 1-byte change misses the cache and reaches the failing compiler.
+        std.sys.write_text(std.path.join(root, "game/a.blood"), "namespace game\n// changed\n")?
+        let miss = first_of(s2)?
+        // A quick build populates only the quick slot: Reload.first must not accept it.
+        let _ = live.assemble(s1)?
+        let q = live.Build.to(s1, s1.target(2)?, 2, 0, .Quickly)?.end(0)
+        let first_after_quick = first_of(s2)?
+        let got_quick = live.fetch_shared(s2, s2.target(3)?, false)
+        std.sys.Fs.remove_tree(root)?
+        assert a.ok && hit.ok && hit_body == "--release"
+        assert !miss.ok && q.ok && !first_after_quick.ok && got_quick
+    }
+}

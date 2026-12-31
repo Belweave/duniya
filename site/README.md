@@ -22,7 +22,7 @@ It needs Bun, and for a release the demos, which are made first and are in no re
 | `demos/` | [The page of demos](https://duniya.belweave.com/demos/), in plain HTML and CSS. Each demo is a folder of its own under it, a page that `duniya page` or `pkg/page` made |
 | `tools/` | The card and the head of [Dhak's page](https://duniya.belweave.com/tools/dhak/). The page itself is made in Dhak's own folder: `bin/dhak live PATH/out/tools/dhak.html` |
 | `brand/` | The mark. `brand/sheet.html` shows every size and ground |
-| `engine/` | Real pictures from the engine: two from `duniya look`, and the stall of [`examples/ramen`](../examples/ramen/) |
+| `engine/` | Real pictures from the engine: two from `duniya look`, and a ramen stall, whose source is at the tag `before-the-clean-2026-12-30` |
 
 **The garden is a model of the engine's ideas and not the engine.** The page says so; keep it so. Every number about the engine on the page has its source in [`docs/status.md`](../docs/status.md).
 

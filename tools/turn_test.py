@@ -64,5 +64,14 @@ with tempfile.TemporaryDirectory() as d:
     ok(f"who came first goes first, after somebody for whom a person waits; one who died in the row holds nobody up ({order})", order == "Pabcde")
     ok("the row is empty afterwards", os.listdir(row) == [])
 
+    env["DUNIYA_TURNS"] = "2"
+    two_env = dict(env, DUNIYA_TURN_PLACES="2")
+    wide = subprocess.Popen([sys.executable, turn, "sleep", "3"], env=two_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(0.7)
+    after = go("true")
+    time.sleep(0.8)
+    ok("a job taking two places blocks another until it finishes", after.poll() is None)
+    ok("both places finish cleanly", wide.wait(timeout=20) == 0 and after.wait(timeout=20) == 0)
+
 print("turn: RED" if bad else "turn: GREEN")
 sys.exit(bool(bad))

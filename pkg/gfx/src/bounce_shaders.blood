@@ -1,0 +1,277 @@
+/// One ambient cube per probe. RGB is irradiance divided by pi. Each of the fixed
+/// rays also gives a plane in probe space. Do not smooth a wall over time.
+namespace gfx
+
+// Six axes and eight diagonals. A probe outside a corner can miss both walls along the axes.
+const WALL_RAYS: u32 = 14
+
+const PROBES_WGSL: str = "
+struct Probe {
+    light: array<vec4<f32>, 6>,
+    wall: array<vec4<f32>, ${WALL_RAYS}>,
+};
+struct Volume {
+    size: vec4<u32>,
+    origin: vec4<f32>,
+    old: vec4<f32>,
+    frame: vec4<u32>,
+};
+@group(2) @binding(0) var<uniform> volume: Volume;
+@group(2) @binding(1) var<storage, read> field: array<Probe>;
+
+fn cell_id(c: vec3<u32>) -> u32 {
+    return c.x + volume.size.x * (c.y + volume.size.y * c.z);
+}
+
+// Trilinear interpolation, with weights only on this side of each wall. A probe knows its walls
+// as planes without an end: a slat a little behind a beam would be behind the beam's plane for
+// every probe, and black. So `air`, the place that is looked up, stands off the surface at `p`.
+fn gathered(p: vec3<f32>, air: vec3<f32>, n: vec3<f32>, origin: vec3<f32>) -> vec3<f32> {
+    let q = (air - origin) / volume.origin.w;
+    let last = vec3<f32>(volume.size.xyz - vec3<u32>(1u));
+    if (any(q < vec3<f32>(0.0)) || any(q >= last)) { return vec3<f32>(0.0); }
+    let a = floor(q);
+    let t = q - a;
+    let faces = vec3<u32>(0u, 2u, 4u) + select(vec3<u32>(0u), vec3<u32>(1u), n < vec3<f32>(0.0));
+    var sum = vec4<f32>(0.0);
+    for (var j = 0u; j < 8u; j++) {
+        let upper = (vec3<u32>(j) & vec3<u32>(1u, 2u, 4u)) != vec3<u32>(0u);
+        let step_to = select(vec3<f32>(0.0), vec3<f32>(1.0), upper);
+        let i = cell_id(vec3<u32>(a + step_to));
+        let delta = (t - step_to) * volume.origin.w;
+        let toward = select(vec3<u32>(0u, 2u, 4u), vec3<u32>(1u, 3u, 5u), upper);
+        let h = vec4<f32>(delta, 1.0);
+        let axes = min(dot(field[i].wall[toward.x], h), min(dot(field[i].wall[toward.y], h), dot(field[i].wall[toward.z], h)));
+        let side = min(axes, dot(field[i].wall[6u + j], h));
+        let f = select(vec3<f32>(1.0) - t, t, upper);
+        let w = f.x * f.y * f.z * smoothstep(0.0, 0.3 * volume.origin.w, side) * (1.0 - smoothstep(0.0, 0.06, dot(n, delta + p - air)));
+        let k = n * n;
+        let c = field[i].light[faces.x].rgb * k.x + field[i].light[faces.y].rgb * k.y + field[i].light[faces.z].rgb * k.z;
+        sum += vec4<f32>(c, 1.0) * w;
+    }
+    return sum.rgb / max(sum.w, 0.001);
+}
+"
+
+/// Half of the free way along the normal, and never more than a third of a cell: it cannot step through a wall.
+const AIR_WGSL: str = "
+fn air_over(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let most = 0.35 * volume.origin.w;
+    var q: ray_query;
+    rayQueryInitialize(&q, tree, RayDesc(RAY_FLAG_FORCE_OPAQUE, 255u, 0.001, 2.0 * most, p + n * 0.002, n));
+    rayQueryProceed(&q);
+    let hit = rayQueryGetCommittedIntersection(&q);
+    if (hit.kind == RAY_QUERY_INTERSECTION_NONE) { return p + n * most; }
+    return p + n * max(0.5 * hit.t, 0.002);
+}
+"
+
+/// The same, asked once for four dots: the pass that asks, and how the light takes the answer. A dot looks at the four answers round it for one from its own surface, that lies as far off and faces its way.
+const AIR_PASS_WGSL: str = "
+@group(1) @binding(0) var kept_depth: texture_depth_2d;
+@group(1) @binding(1) var kept_normal: texture_2d<f32>;
+@group(2) @binding(2) var tree: acceleration_structure;
+@fragment
+fn fs_air(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = min(vec2<i32>(pos.xy) * 2, vec2<i32>(g.inner.xy) - vec2<i32>(1));
+    let depth = textureLoad(kept_depth, at, 0);
+    if (depth <= 0.0) { return vec4<f32>(0.0); }
+    let n = normalize(textureLoad(kept_normal, at, 0).xyz * 2.0 - vec3<f32>(1.0));
+    let p = (g.inv_view * vec4<f32>(view_at(vec2<f32>(at) + vec2<f32>(0.5), ahead_of(depth)), 1.0)).xyz;
+    return vec4<f32>(distance(air_over(p, n), p), 0.0, 0.0, 1.0);
+}
+"
+const AIR_TAKEN_WGSL: str = "
+@group(2) @binding(3) var airs: texture_2d<f32>;
+fn air_over(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let at = vec2<i32>(dot_now);
+    let most = vec2<i32>(textureDimensions(airs)) - vec2<i32>(1);
+    let last = vec2<i32>(g.inner.xy) - vec2<i32>(1);
+    let ahead = ahead_of(textureLoad(kept_depth, at, 0));
+    let side = (at & vec2<i32>(1)) * 2 - vec2<i32>(1);
+    var least = 0.35 * volume.origin.w;
+    for (var i = 0; i < 4; i++) {
+        let cell = clamp(at / 2 + vec2<i32>(i & 1, i >> 1u) * side, vec2<i32>(0), most);
+        let one = min(cell * 2, last);
+        let found = textureLoad(airs, cell, 0).x;
+        if (abs(ahead_of(textureLoad(kept_depth, one, 0)) - ahead) < 0.02 * ahead && dot(normalize(textureLoad(kept_normal, one, 0).xyz * 2.0 - vec3<f32>(1.0)), n) > 0.8) { return p + n * found; }
+        least = min(least, max(found, 0.002));
+    }
+    return p + n * least;
+}
+"
+
+const BOUNCED_WGSL: str = "
+@group(2) @binding(2) var tree: acceleration_structure;
+// The air over this dot, kept for what the dot mirrors.
+var<private> air_now: vec3<f32>;
+fn ambient_at(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let q = (p - volume.origin.xyz) / volume.origin.w;
+    let edge = min(q, vec3<f32>(volume.size.xyz) - vec3<f32>(1.0) - q);
+    let w = smoothstep(0.0, 1.0, min(edge.x, min(edge.y, edge.z)));
+    air_now = air_over(p, n);
+    let indirect = gathered(p, air_now, n, volume.origin.xyz);
+    if (volume.frame.z != 0u) { return indirect; }
+    return mix(outside_grid(p, n), indirect * under_open(p), w);
+}
+// What a surface mirrors of the light all round, where it is too rough for a picture: the bounced light from that way. A smooth one keeps the sky, for its ray says what stands before it.
+fn room_round(p: vec3<f32>, r: vec3<f32>, rough: f32, open_sky: vec3<f32>) -> vec3<f32> {
+    if (volume.frame.w == 0u) { return open_sky; }
+    let q = (p - volume.origin.xyz) / volume.origin.w;
+    let edge = min(q, vec3<f32>(volume.size.xyz) - vec3<f32>(1.0) - q);
+    let w = smoothstep(0.0, 1.0, min(edge.x, min(edge.y, edge.z))) * smoothstep(0.12, 0.40, rough);
+    if (w <= 0.0) { return open_sky; }
+    return mix(open_sky, gathered(p, air_now, r, volume.origin.xyz) * under_open(p), w);
+}
+"
+
+/// What one ray sees: the surface it meets, lit by the lamps, the sun and the last grid.
+const SHINE_WGSL: str = "
+@group(0) @binding(1) var<storage, read> materials: array<Material>;
+@group(0) @binding(2) var<storage, read> lamps: array<Lamp>;
+@group(0) @binding(3) var<storage, read> points: array<Point>;
+@group(0) @binding(4) var<storage, read> corners: array<u32>;
+@group(0) @binding(5) var<storage, read> things: array<Thing>;
+@group(0) @binding(6) var<storage, read> spans: array<vec4<u32>>;
+@group(0) @binding(7) var tree: acceleration_structure;
+@group(0) @binding(11) var pictures: texture_2d_array<f32>;
+@group(0) @binding(12) var large_pictures: texture_2d_array<f32>;
+@group(0) @binding(13) var wrap_sampler: sampler;
+
+fn clear_to(p: vec3<f32>, d: vec3<f32>, far: f32) -> bool {
+    var q: ray_query;
+    rayQueryInitialize(&q, tree, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 255u, 0.001, far, p, d));
+    rayQueryProceed(&q);
+    return rayQueryGetCommittedIntersection(&q).kind == RAY_QUERY_INTERSECTION_NONE;
+}
+
+fn direct(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    var c = vec3<f32>(0.0);
+    let sun = dot(n, g.star_towards.xyz);
+    if (sun > 0.0 && any(g.star_colour.rgb > vec3<f32>(0.0)) && clear_to(p, g.star_towards.xyz, 10000.0)) { c += g.star_colour.rgb * sun; }
+    for (var i = 0u; i < g.counts.x; i++) {
+        let l = lamps[i];
+        let v = l.place.xyz - p;
+        let d2 = dot(v, v);
+        let r2 = l.place.w * l.place.w;
+        if (d2 >= r2 || d2 < 0.000004 || dot(n, v) <= 0.0) { continue; }
+        let d = v * inverseSqrt(d2);
+        var k = 1.0;
+        if (l.axis.w > -1.5) {
+            k = clamp((dot(-d, l.axis.xyz) - l.axis.w) * l.shape.x, 0.0, 1.0);
+            k = k * k * (3.0 - 2.0 * k);
+        }
+        if (k > 0.0 && clear_to(p, d, sqrt(d2) - 0.001)) {
+            let w = 1.0 - (d2 / r2) * (d2 / r2);
+            c += l.colour.rgb * (dot(n, d) * k * w * w / max(d2, 0.02));
+        }
+    }
+    return c / PI;
+}
+
+fn pigment(id: u32, uv: vec2<f32>) -> vec3<f32> {
+    if (id == 0u || id > 131072u) { return vec3<f32>(1.0); }
+    if (id > 65536u) { return textureSampleLevel(large_pictures, wrap_sampler, uv, id - 65537u, 3.0).rgb; }
+    return textureSampleLevel(pictures, wrap_sampler, uv, id - 1u, 3.0).rgb;
+}
+fn coords(a: Point) -> vec2<f32> { return vec2<f32>(a.place_u.w, bitcast<f32>(a.turns_v.z)); }
+fn paint(a: Point) -> vec3<f32> {
+    let white = vec3<f32>(1.0) - unpack4x8unorm(a.turns_v.w).xyz;
+    return white * white;
+}
+fn turned_edge(it: Thing, edge: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(it.now[0].xyz, edge), dot(it.now[1].xyz, edge), dot(it.now[2].xyz, edge));
+}
+struct Sampled { rgb: vec3<f32>, far: f32, wall: vec4<f32> };
+fn shine(o: vec3<f32>, d: vec3<f32>, axial: bool) -> Sampled {
+    var q: ray_query;
+    rayQueryInitialize(&q, tree, RayDesc(RAY_FLAG_FORCE_OPAQUE, 255u, 0.0001, 10000.0, o, d));
+    rayQueryProceed(&q);
+    let hit = rayQueryGetCommittedIntersection(&q);
+    var s: Sampled;
+    s.wall.w = 10000.0;
+    s.far = 10000.0;
+    if (hit.kind == RAY_QUERY_INTERSECTION_NONE) {
+        s.rgb = g.sky.rgb;
+        if (on(PART_SKY)) { s.rgb = mix(s.rgb, sky_to(d, 0.0), g.sky_turn.w * g.sky_more.x); }
+        return s;
+    }
+    let span = spans[hit.instance_custom_data];
+    let it = things[span.z];
+    let first = span.x + 3u * hit.primitive_index;
+    let a = points[span.y + corners[first]];
+    let b = points[span.y + corners[first + 1u]];
+    let c = points[span.y + corners[first + 2u]];
+    let normal = normalize(cross(turned_edge(it, b.place_u.xyz - a.place_u.xyz), turned_edge(it, c.place_u.xyz - a.place_u.xyz)));
+    let n = select(normal, -normal, dot(normal, d) > 0.0);
+    s.wall = vec4<f32>(n, -dot(n, d) * hit.t);
+    s.far = hit.t;
+    if (axial) { return s; }
+    let p = o + d * hit.t;
+    let m = materials[it.info.x & 65535u];
+    let w = hit.barycentrics;
+    let uv = (coords(a) * (1.0 - w.x - w.y) + coords(b) * w.x + coords(c) * w.y) * m.repeats.x;
+    let tint = tint_of(it.info.w);
+    let surface = paint(a) * (1.0 - w.x - w.y) + paint(b) * w.x + paint(c) * w.y;
+    let base = m.base.rgb * surface * tint * pigment(m.pictures.x, uv) * (1.0 - m.glow.w);
+    var light = direct(p + n * 0.001, n);
+    if (volume.frame.x != 0u) { light += gathered(p, air_over(p, n), n, volume.old.xyz); }
+    var glow = m.glow.rgb * pigment(m.pictures.z, uv);
+    if (m.own_glow.w > 0.5) { glow = m.own_glow.rgb; }
+    s.rgb = glow * tint * (1.0 - it.unscale.w) + min(base, vec3<f32>(1.0)) * light;
+    return s;
+}
+
+"
+
+const BOUNCE_RAYS_WGSL: str = "
+@group(0) @binding(8) var<storage, read_write> updated: array<Probe>;
+fn axis(i: u32) -> vec3<f32> {
+    let sign = select(1.0, -1.0, (i & 1u) == 1u);
+    return select(vec3<f32>(0.0), vec3<f32>(sign), vec3<u32>(i / 2u) == vec3<u32>(0u, 1u, 2u));
+}
+var<workgroup> colours: array<vec3<f32>, 128>;
+var<workgroup> ways: array<vec3<f32>, 128>;
+
+// A rotating Fibonacci sphere, with a different phase at every probe.
+// Six lanes integrate the six cosine lobes.
+@compute @workgroup_size(32)
+fn refresh(@builtin(workgroup_id) cell: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let id = cell_id(cell);
+    let o = volume.origin.xyz + vec3<f32>(cell) * volume.origin.w;
+    let rays = volume.size.w;
+    let phase = fract(f32(id) * 0.75487766 + f32(volume.frame.y % 4096u) * 0.618034);
+    if (lane < ${WALL_RAYS}u) {
+        var direction = axis(lane);
+        if (lane >= 6u) {
+            let upper = (vec3<u32>(lane - 6u) & vec3<u32>(1u, 2u, 4u)) != vec3<u32>(0u);
+            direction = select(vec3<f32>(0.57735027), vec3<f32>(-0.57735027), upper);
+        }
+        updated[id].wall[lane] = shine(o, direction, true).wall;
+    }
+    for (var i = lane; i < rays; i += 32u) {
+        let y = 1.0 - 2.0 * (f32(i) + 0.5) / f32(rays);
+        let turn = 2.0 * PI * fract(f32(i) * 0.381966 + phase);
+        let r = sqrt(max(0.0, 1.0 - y * y));
+        let d = vec3<f32>(cos(turn) * r, y, sin(turn) * r);
+        let s = shine(o, d, false);
+        ways[i] = d;
+        colours[i] = s.rgb;
+    }
+    workgroupBarrier();
+    if (lane < 6u) {
+        let n = axis(lane);
+        var total = vec4<f32>(0.0);
+        for (var j = 0u; j < rays; j++) {
+            total += vec4<f32>(colours[j], 1.0) * max(0.0, dot(n, ways[j]));
+        }
+        var c = total.rgb / max(total.w, 0.00001);
+        let previous = round((o - volume.old.xyz) / volume.origin.w);
+        if (volume.frame.x != 0u && all(previous >= vec3<f32>(0.0)) && all(previous < vec3<f32>(volume.size.xyz))) {
+            let old = cell_id(vec3<u32>(previous));
+            c = mix(c, field[old].light[lane].rgb, volume.old.w);
+        }
+        updated[id].light[lane] = vec4<f32>(c, 1.0);
+    }
+}
+"

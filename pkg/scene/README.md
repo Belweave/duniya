@@ -1,8 +1,7 @@
 # scene
 
 Who has the camera and the figure, the player or a scene, and what a scene does with them. For any game with a figure and a
-camera behind it. It knows nothing of scripts, physics or a room; the scripts are [`pkg/script`](../script/README.md)'s, and a game that has
-no scenes uses those alone. It depends on `camera` and `core` and is granted nothing (`caps: []`).
+camera behind it. It knows nothing of physics or a room. It depends on `camera` and `core` and is granted nothing (`caps: []`).
 
 ```sh
 blood test pkg/scene && python3 pkg/scene/tools/plant.py

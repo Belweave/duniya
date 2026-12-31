@@ -245,6 +245,40 @@ test "what stands and is another in every picture, as marks on a road, takes no 
     if s.groups.len() > most || most > 1024 { std.test.fail_msg("$most groups after twenty seconds and ${s.groups.len()} after 200") }
 }
 
+test "a wide place in which something that stands is another in every picture never wants more groups than one list on the chip holds" {
+    let (s, f) = (KeptStands {}, told_apart())
+    let spans = [SolidSpan { first_corner: 0, corners: 3, first_point: 0, points: 3, centre: v3(0.0, 0.0, 0.0), radius: 1.0 }]
+    let stay: Vec<u64> = []
+    for n in 0u64..800 {
+        // Five thousand groups that stay, as of a wood by a road, and sixteen of which each picture has others.
+        f.brought.clear()
+        if n == 0 { for i in 0u64..5000 { let b = one_ball(i); stay.push(b.id); f.brought.push(move b) } }
+        f.stood = Stood { ids: stay.clone() }
+        for i in 0u64..16 { let b = one_ball(10000 + n * 16 + i); f.stood.ids.push(b.id); f.brought.push(move b) }
+        try { s.takes(f.brought, spans)?; s.names(f)? } catch { GpuError { why } => { std.test.fail_msg("picture $n: $why"); return } }
+        s.fresh.clear()
+        s.fresh_at.clear()
+    }
+    let most = LIST_BYTES / THING_BYTES / STAND_TOGETHER
+    if s.groups.len() >= most { std.test.fail_msg("${s.groups.len()} groups, and one list holds $most") }
+}
+
+test "where there is no room for a group it is left out and told, and it is drawn as soon as another has gone" {
+    let (s, f) = (KeptStands { most: 3 }, told_apart())
+    shows_groups(mut s, mut f, [1, 2, 3, 4])
+    assert s.groups.len() == 3 && s.here.len() == 3 && s.left_out == 1
+    let keep = f.stood.clone()
+    f.brought.clear()
+    // Named again and not brought again: it still waits. Then the first is named no more.
+    for n in 0u64..6 {
+        f.stood = Stood { ids: [keep.ids[i] for i in 0..keep.ids.len() if n == 0 || i > 0] }
+        let spans = [SolidSpan { first_corner: 0, corners: 3, first_point: 0, points: 3, centre: v3(0.0, 0.0, 0.0), radius: 1.0 }]
+        try { s.takes(f.brought, spans)?; s.names(f)? } catch { GpuError { why } => std.test.fail_msg(why) }
+        if n == 0 { assert s.left_out == 1 }
+    }
+    assert s.groups.len() == 3 && s.here.len() == 3 && s.left_out == 0 && s.waiting.is_empty() && s.of.contains(keep.ids[3])
+}
+
 fn shows_groups(mut s: KeptStands, mut f: Frame, which: [u64]) needs { std.test.Asserts } {
     f.stood = Stood {}
     f.brought.clear()
@@ -383,4 +417,76 @@ test "forms that are made of pieces lying elsewhere give way to each other from 
             if (wrong == 0) != rooted { std.test.fail_msg("stands $stands, rooted $rooted: $wrong places with neither form or with both") }
         }
     } } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "settling many at once leaves each group in the order of single insertions, even with reused seats" {
+    let s = Standing.new()
+    for i in 0u32..160 { let _ = s.put(some_thing(i.to_f32(), i)) }
+    s.settle()
+    for i in 0u32..160 { s.take(i) }
+    // All at one point. The few share a lot, and the frequently used mesh begins its own.
+    let expected = Standing.new()
+    expected.lots = [Lot {}, Lot {}, Lot {}]
+    for i in 0u32..160 {
+        let t = Thing { solid: SolidId { index: if i < 48 { i % 3 } else { 4 } }, ..some_thing(0.0, i) }
+        let id = s.put(t)
+        expected.spots.push(Seat {})
+        assert id == 159 - i
+    }
+    for i in 0u64..160 {
+        let (id, t) = s.come[i]
+        expected.joins(if i < 48 { 0 } else { 1 + (i - 48) / STAND_TOGETHER }, id, t)
+    }
+    s.settle()
+    for i in 0u64..3 {
+        assert s.lots[i + 3].things == expected.lots[i].things
+        assert s.lots[i + 3].whose == expected.lots[i].whose
+    }
+    for i in 0u32..160 { assert s.at(i) == expected.at(i) }
+}
+
+test "room for stands uses this place's shadow count and shrinks on a change of place" {
+    for maps in 0u32..MAPS_AT_MOST + 1 {
+        let room = Sizes { shadows: maps }
+        let full = Sizes { things: room.thing_limit().to_u32(), ..room }
+        assert full.fault() is .None
+        let over = Sizes { things: full.things + 1, ..full }
+        assert over.fault() is .Some(_)
+        // Carrying extra capacity over cannot make an otherwise valid level fail.
+        let next = full.stocked(Sizes { shadows: MAPS_AT_MOST })
+        assert next.things.to_u64() == THINGS_AT_MOST && next.fault() is .None
+        assert full.stocked(over).fault() is .Some(_)
+    }
+}
+
+test "a large primed upload sends its last partial batch and leaves later edits for the frame" {
+    provide { Frames.TestBox(small()) } { try {
+        let b = Bench.new()?
+        let s = Standing.new()
+        for i in 0u64..513 {
+            let _ = s.put_together([Thing.still(b.ball, 1, some_place(i, 0.0))])
+        }
+        s.prime()
+        let _ = s.put(Thing.still(b.ball, 1, some_place(514, 0.0)))
+        s.send()?
+        let f = bare(b)
+        s.into(mut f)
+        assert f.stood.ids.len() == 514 && f.brought.len() == 1
+        let drew = Frames.draw(f)?
+        assert drew.packs.things == 517 && drew.packs.stands_left_out == 0
+    } catch { GpuError { why } => std.test.fail_msg(why) } }
+}
+
+test "a group can end only when all its meshes do, and replacement changes its bound" {
+    let s = KeptStands { most: 1 }
+    let spans = [SolidSpan { first_corner: 0, corners: 3, first_point: 0, points: 3, centre: v3(0.0, 0.0, 0.0), radius: 1.0 }]
+    let a = Thing { far: 12.0, ragged: 0.8, casts: false, ..one_ball(1).things[0] }
+    let b = Thing { far: 24.0, ragged: 0.1, ..a }
+    try {
+        s.takes([Stand.of([a, b])], spans)?
+        assert s.reach[0].far == 24.0 && s.reach[0].ragged == 0.8 && !s.reach[0].casts
+        s.clock += STANDS_WHEN_FULL + 1
+        s.takes([Stand.of([a, Thing { far: 0.0, casts: true, ..b }])], spans)?
+        assert s.reach.len() == 1 && s.reach[0].far == 0.0 && s.reach[0].casts
+    } catch { GpuError { why } => std.test.fail_msg(why) }
 }

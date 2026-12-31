@@ -13,6 +13,10 @@ The last line is GREEN or RED. Exit: 0 all held, 1 not, 2 it could not be begun.
 import json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from touch import draw_guard
+
 ROOT = Path(__file__).resolve().parents[3]
 PROGRAM = Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin/duniya")
 red = []
@@ -67,7 +71,8 @@ def main(a):
     env, at = dict(os.environ, DUNIYA_QUIET_S="120"), base / "two"
 
     def do(*words, refused=None):
-        r = subprocess.run(["./duniya", *words, "--json"], cwd=at, env=env, capture_output=True, text=True)
+        with draw_guard(str(words[0]) if words else ""):
+            r = subprocess.run(["./duniya", *words, "--json"], cwd=at, env=env, capture_output=True, text=True)
         try: q = json.loads(r.stdout)
         except ValueError: q = {"ok": False, "error": {"code": "no answer", "what": r.stdout + r.stderr}}
         do.unsure = json.dumps(q.get("not_checked") or [])

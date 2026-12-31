@@ -53,6 +53,8 @@ pub struct Packs {
     /// Lamps whose light can be seen, and those left out because there were more than `LAMPS_AT_ONCE`.
     pub lamps: u32 = 0
     pub lamps_left_out: u32 = 0
+    /// Things that stand and are not drawn, because the chip's list of them is full.
+    pub stands_left_out: u64 = 0
     /// Lamps that asked for a shadow and those that have one, maps drawn again in this frame, and the triangles in those.
     pub asked: u32 = 0
     pub held: u32 = 0
@@ -299,6 +301,7 @@ fn FramePack.triangles(k: FramePack, spans: [SolidSpan], r: Runs) -> u64 {
 
 /// Refuses what the sizes have no room for, and what names a mesh, a material or a picture that is not there.
 fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) fails { GpuError } {
+    if f.bounce.fault() is .Some(why) { fail GpuError { why } }
     let s = k.sizes
     for (what, has, most) in [("materials", f.materials.len(), s.materials), ("lamps", f.lamps.len(), s.lamps), ("fog boxes", f.fog.boxes.len(), s.fog_boxes), ("particle pools", f.pools.len(), s.pools), ("roofs", f.roofs.len(), ROOFS), ("boxes that shut the sky out", f.shut.len(), SHUTS), ("mirrors", f.mirrors.len(), MIRRORS)] {
         if has > most.to_u64() { fail GpuError { why: "$has $what is over the budget of $most" } }
@@ -335,7 +338,7 @@ fn FramePack.refuse(k: FramePack, f: Frame, spans: [SolidSpan], images: Images) 
 
 /// Packs a frame. `spans` says where each mesh lies, `images` how many pictures there are, `jitter` where in its dot the
 /// frame looks. Fails, and changes nothing that is kept, if the frame holds more than there is room for.
-pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Images, jitter: [f32; 2]) fails { GpuError } {
+pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Images, jitter: [f32; 2], tracing: bool = false) fails { GpuError } {
     k.refuse(f, laid, images)?
     k.refuse_bends(f, laid)?
     k.refuse_poses(f, laid)?
@@ -360,12 +363,13 @@ pub fn FramePack.pack(mut k: FramePack, f: Frame, laid: [SolidSpan], images: Ima
     k.lists.clear()
 
     k.stands.names(f)?
+    k.packs.stands_left_out = k.stands.left_out
     k.first_mover = (k.stands.groups.len() * STAND_TOGETHER).to_u32()
     k.prepare_sorting(f, spans, lens)
     k.things.clear()
     for i in 0..f.things.len() { put_thing(mut k.things, f.things[i], cut, i.to_u32(), if f.things[i].pose > 0 { k.hung[i] } else { spans[f.things[i].solid.index.to_u64()].old }) }
     k.pack_seen(f, spans, lens)
-    k.pack_lamps(f, spans, lens, cut)
+    k.pack_lamps(f, spans, lens, cut, tracing)
     k.pack_star(f, spans, lens)
     k.pack_rest(f)
     k.pack_seen_from(f, lens, was, cut, jitter)
@@ -390,7 +394,7 @@ fn FramePack.pack_beside(mut k: FramePack, mut of: FramePack, f: Frame, jitter: 
     for x in of.spans { k.spans.push(x) }
     k.held.clear()
     for h in of.held { k.held.push(h) }
-    k.packs = Packs { things: of.packs.things, lamps: of.packs.lamps, lamps_left_out: of.packs.lamps_left_out, asked: of.packs.asked, held: of.packs.held }
+    k.packs = Packs { things: of.packs.things, lamps: of.packs.lamps, lamps_left_out: of.packs.lamps_left_out, stands_left_out: of.packs.stands_left_out, asked: of.packs.asked, held: of.packs.held }
     k.runs.clear()
     k.lists.clear()
     let spans = std.mem.take(mut k.spans)
@@ -553,7 +557,7 @@ fn FramePack.has_own(k: FramePack) -> bool { for i in 0..8u64 { if k.shaded[i].t
 
 const AMID: f32 = 0.6
 
-fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Lens, cut: bool) {
+fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Lens, cut: bool, tracing: bool) {
     let maps = if f.parts.shadows || k.for_others[1] { k.sizes.shadows.to_u64() } else { 0 }
     if k.held.len() != maps {
         k.held = Vec.filled(maps, Held {})
@@ -635,7 +639,12 @@ fn FramePack.pack_lamps(mut k: FramePack, f: Frame, spans: [SolidSpan], lens: Le
         let l = f.lamps[i]
         if l.is_dark() { continue }
         let (centre, radius) = l.ball(l.shadow is .Wanted(_))
-        if radius <= 0.0 || !k.is_seen(lens, centre, radius) { continue }
+        if radius <= 0.0 { continue }
+        if !k.is_seen(lens, centre, radius) {
+            // A surface behind the eye can throw light into view. Visible lamps have first claim.
+            if tracing { k.chosen.push((0.0, i.to_u32())) }
+            continue
+        }
         k.chosen.push((radius / std.f32.max(k.far_from(lens, centre, radius, 0.0), 0.1), i.to_u32()))
     }
     while k.chosen.len() > LAMPS_AT_ONCE.to_u64() {

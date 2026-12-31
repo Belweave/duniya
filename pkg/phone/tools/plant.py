@@ -40,7 +40,7 @@ def apps(work):
 
 def words(work):
     """The rest: each gives what the check says, and it must have the word in it."""
-    text = (ROOT / "examples/marble/tapes/whole-game.hashes").read_text(); want = same.rows(text)
+    text = (ROOT / "starters/hop/tapes/whole-game.hashes").read_text(); want = same.rows(text)
     def refused(a, **of):
         was = device.phones
         device.phones = lambda: [{"id": "1", "name": "Mine", "model": "iPhone16,1", "called": "a phone", "system": "27.3", "developer": "enabled", "cable": True, **of}]

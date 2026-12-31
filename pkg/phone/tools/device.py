@@ -5,7 +5,7 @@
      --only-put                         makes, signs and puts it there, to be played: tap its icon
   device.py --phones                    the phones that this Mac sees, and changes nothing
      --id com.example.game                  another identifier than the app.json's: one that the team may use
-     --tape FILE                            what it plays; examples/NAME/tapes/whole-game.tape without it, or the game's tapes/*.tape if there is one
+     --tape FILE                            what it plays; starters/NAME/tapes/whole-game.tape without it, or the game's tapes/*.tape if there is one
 
 TEAM is the ten letters and digits of an Apple developer team (developer.apple.com, Membership). No key and no password goes through this tool: Xcode must have the account
 (Settings, Accounts), and it is Xcode that asks Apple for a development profile, by an empty project that lies in the scratch folder and is thrown away. Our app is then

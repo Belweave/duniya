@@ -7,7 +7,6 @@ its feet where they stand. Values in, values out. It opens no file, reads no clo
 ```sh
 blood test pkg/anim          # on a made-up body with made-up clips: nobody's capture is needed
 python3 pkg/anim/tools/plant.py    # plants faults in the bytes of a library, the feet and the look, each of which a test must catch
-python3 pkg/anim/tools/turns.py    # measures the grey room's figure in 32 turns: do its feet float, slide, does it sink
 ```
 
 ```blood

@@ -32,4 +32,4 @@ of bgpu yet; without it Command-Q is Q again): delete this folder, add
 `Ffi {}`, drop the `bgpu_core` and `bgpu_types` deps, and write `bgpu_window` for `host.bgpu_window` in
 `src/window.blood` and `src/host_tests.blood`. Then run `pkg/host/tools/window.sh --seconds 3`.
 
-The macOS part has been run (on an Apple M3), and the browser part (`pkg/walk/tools/page.sh`). The Windows, X11 and Wayland parts are carried and compiled but have never been run from here.
+The macOS part has been run (on an Apple M3), and the browser part (`pkg/page/tools/page_check.py`). The Windows, X11 and Wayland parts are carried and compiled but have never been run from here.

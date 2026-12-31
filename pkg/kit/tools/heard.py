@@ -8,19 +8,19 @@ And a new game, given sounds of its own as its own SOUND.md says.
 
 DUNIYA_BIN names a program that is built already; without it bin/duniya of this folder is taken. No window, no sound.
 The last line is GREEN or RED. Exit: 0 all held, 1 not, 2 it could not be begun."""
-import json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+import concurrent.futures, json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from touch import PROGRAM, Game, Stopped, hold, red
+from touch import PROGRAM, Game, Stopped, _lock, hold, red, warm_cache
 
 # Only a Mac draws the game's own picture so far: elsewhere `look` has a stand-in with no light and no words, and what one sees is not held there.
 DRAWS = sys.platform == "darwin"
 
 
 class Heard(Game):
-    def __init__(self, name, base, kept): super().__init__(name, base, kept, "heard")
+    def __init__(self, name, base, kept, extra_env=None): super().__init__(name, base, kept, "heard", extra_env=extra_env)
 
     def listen(self, name, ticks, session="again", *words):
         """What the last ticks sound like: the receipt, with every voice in numbers under `voices` and every group under `groups`."""
@@ -192,7 +192,7 @@ def author(g):
     hold(f"each is heard: {', '.join(f'{k} {x:.0f} dB' for k, x in got.items())}", len(got) >= 5 and min(got.values()) > -40 and not [x for x in q["findings"] if "CLICK" in x.upper() and "NOT" not in x], (got, q["findings"], g.lines[:9]))
 
 
-PLAYS = {"race": race, "cave": cave, "beat": beat, "author": author}
+PLAYS = {"author": author, "race": race, "cave": cave, "beat": beat}
 
 
 def main(a):
@@ -200,12 +200,21 @@ def main(a):
     base = Path(tempfile.mkdtemp(prefix="duniya-heard-", dir=os.environ.get("XDG_CACHE_HOME") or None)).resolve()
     kept = Path(a[a.index("--keep") + 1]).resolve() if "--keep" in a else base / "kept"
     kept.mkdir(parents=True, exist_ok=True)
-    for name, plays in PLAYS.items():
-        if "--only" in a and a[a.index("--only") + 1] != name: continue
-        print(name, flush=True); g = Heard(name, base, kept)
+    extra_env = warm_cache(base)
+    jobs = [(name, plays) for name, plays in PLAYS.items() if "--only" not in a or a[a.index("--only") + 1] == name]
+    def run_one(item):
+        name, plays = item
+        with _lock: print(name, flush=True)
+        g = Heard(name, base, kept, extra_env=extra_env)
         try: plays(g)
         except Stopped as e: hold(f"{name} was heard to its end", False, e)
         finally: g.ends()
+    workers = max(1, min(len(jobs), int(os.environ.get("DUNIYA_WORKERS", "4"))))
+    if workers <= 1:
+        for item in jobs: run_one(item)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(run_one, jobs): pass
     if red: print(f"kept: {base}\nRED: {len(red)} did not hold: {red[0]}"); return 1
     shutil.rmtree(base)
     print(f"GREEN: a race, a cave and a tune, each heard voice by voice and with no loudspeaker{f'; kept in {kept}' if '--keep' in a else ''}"); return 0

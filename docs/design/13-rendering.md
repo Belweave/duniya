@@ -65,7 +65,7 @@ The wide lamps' shadows 0.78, more than the 0.6 that was guessed for them, and p
 **With D-166** (macOS 27.0.1, load 3.9 before and 3.4 after): the same scene, which sets none of the new numbers, **10.24 ms**, the 99th of 100 frames 10.78. Reflections 0.76 of 0.9, with the
 pass that makes them settle. The transparents 0.64 of 0.7.
 
-**A rich scene** (`examples/ramen`: 486,000 triangles, 24 lamps, 3 shadow maps, three of the lamps wide and with contact, 2,084 particles, fog, wet street, signs and lanterns lit by pictures, cloth that light comes through, bloom, grade), 1920×1200 from 1280×800, all 600
+**A rich scene** (the ramen stall of Duniya 0.1.0: 486,000 triangles, 24 lamps, 3 shadow maps, three of the lamps wide and with contact, 2,084 particles, fog, wet street, signs and lanterns lit by pictures, cloth that light comes through, bloom, grade), 1920×1200 from 1280×800, all 600
 frames of its film one after another by `tools/quiet.sh run out/ramen pace`, load 3.9 before and 3.1 after: **10.05 ms** at the median, **10.27** for the 99th of 100, 10.46 the longest, of 13.5. These are 26 seconds on a cool machine, not minute twenty.
 What each part adds, by the frame with it less the frame without:
 
@@ -123,7 +123,7 @@ materials, 64 lights and a sun):
 On other back ends the G-buffer and lighting are two passes. **On Metal they are two passes too**: WGSL has no way to read a colour attachment in the pass that wrote it, so the
 single-pass form that keeps the G-buffer in tile memory cannot be written through bgpu v0.1.3.
 
-**The grey room of `pkg/walk`**, the first place a person can walk about in under this frame, with five lamps and a torch, six shadow maps
+**The grey room** (removed on 30 December 2026), the first place a person can walk about in under this frame, with five lamps and a torch, six shadow maps
 and all of the above on, at 1920×1200 from 1280×800: flat out the chip takes
 **5.6 ms** a frame at the median and 9.2 for the 99th of 100 (its line here is 13.5): lighting 2.1, the upscale 1.7, fog 1.1, occlusion 0.7, by marks that overlap.
 Handed over at sixty a second as a window's frames are, with the frame two before waited for and no other, **5 of 3,597 came late**, over a minute with no window (MacBook Air M3,
@@ -379,7 +379,7 @@ One pass, the 0.9 ms line of section 2. The screen-space rays are built; the pro
   Transparents drawn after this pass (rain, mist) are not.
 - **The mirror settles (D-166).** One ray a dot sparkles where the surface is a little rough. A second pass looks at twelve neighbours, spread as wide as the surface's roughness mirrors at the
   distance the ray went, and leans on the frame before where that saw the same surface. A mirrored thing moves by where it is and not by where the surface is, so the history is looked up there.
-  In the wet street of `examples/ramen`, over two seconds of a slow turn, the light of a tile of 64 dots changed from frame to frame by 1.81 steps of a byte before and 1.24 after, the
+  In the wet street of the ramen stall, over two seconds of a slow turn, the light of a tile of 64 dots changed from frame to frame by 1.81 steps of a byte before and 1.24 after, the
   worst tile by 12.4 and 6.2. That counts the camera's own movement, so none can be 0. It costs 0.21 ms.
 - **How large water's shapes are** is a number of the material (`water_size`): a street of full size with puddles metres wide, or a model on a table.
 

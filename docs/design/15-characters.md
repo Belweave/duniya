@@ -58,7 +58,7 @@ bits on both):
   it. Steering and time scaling were not tried.
 
 **As `pkg/anim` runs it** ([its README](../../pkg/anim/README.md); used in the grey room of
-[`pkg/walk`](../../pkg/walk/README.md)). What the room taught beyond the trial:
+the grey room, removed on 30 December 2026). What the room taught beyond the trial:
 
 - **The pace is a person's, and the push is what legs can give (D-160).** The room's walker went at 2.6 m/s, which is the pace of a jog, and
   stood or was round in 0.2 s, which is 2 to 5 g: no clip can be true to that. Now it walks at 1.5 m/s and runs at 4.0. It is pushed no
@@ -98,7 +98,7 @@ bits on both):
 | Run before, 5.2 m/s | 1 tick, 2 | 0.15 s, 0.20 | 0.28 s, 0.44 m | 0.38 s, 0.76 m | 10 cm, 30 | 0.63 cm/s |
 | Run now, 4.0 m/s | 1 tick, 4 | 0.42 s, 0.40 | 0.70 s, 1.15 m | 0.83 s, 1.33 m | 7 cm, 20 | 0.07 cm/s |
 
-Turns begun at eight moments of the stride, on the M3 (`python3 pkg/anim/tools/turns.py`). Mean, and the worst of the eight, over the 80
+Turns begun at eight moments of the stride, on the M3. Mean, and the worst of the eight, over the 80
 ticks after the stick; 60 ticks to a second. In a run straight on no foot is down for 12 ticks at a time, and before for 10:
 
 | | Longest time with no foot down | Root from the capsule, most | Foot slide |
@@ -144,7 +144,7 @@ stage access". This project has none. So:
 
 | Source | Use | Note |
 |---|---|---|
-| 100STYLE | Locomotion sets | CC BY 4.0; credit required. The best fit. The files are fetched by a script with their sums and are not in Git ([`tools/motion`](../../tools/motion/README.md)). It carries walking, a jog, backing, strafes and crouched walking. **It lacks**, in all 810 files: a run (nothing over 2.8 m/s; its "run" is a jog), a plant-and-turn, stairs, straight loops, and starts and stops in an upright posture. Its high-knees clips can stand in for wading. |
+| 100STYLE | Locomotion sets | CC BY 4.0; credit required. The best fit. The files are fetched by a script with their sums and are not in Git (at the tag `before-the-clean-2026-12-30`). It carries walking, a jog, backing, strafes and crouched walking. **It lacks**, in all 810 files: a run (nothing over 2.8 m/s; its "run" is a jog), a plant-and-turn, stairs, straight loops, and starts and stops in an upright posture. Its high-knees clips can stand in for wading. |
 | CMU | Variety, actions | May ship in a game that is sold; the data may not be resold in any form, so no clip enters the repository (D-125). Quality varies: the capture loses the lower leg of some actors in fast swing, and a check refuses those frames. From it come a run at 3.7 m/s, its starts and its stops. A turn right about at a run (143_42, 3.9 m/s) and one at a walk (141_25, 2.1 m/s) were found by measuring 1,517 of its takes. |
 | Brought from outside, through `bring` (chapter 17, not built) | Single actions: vaults, shoves, flinches, handling things | Generated clips are 2 to 10 s and do not agree with each other, so they are not a locomotion set. |
 | A film of one person, through `mocap` (not built) | Acted moves | Film to body points by the system's own Vision framework, then a fit, then feet and root cleaned. A trial had 4 to 5 cm mean joint error standing and walking, filmed from a corner or the side with head and feet in the picture; from the front, and running, it was not good enough. No feet are seen, so they are made from contact. |

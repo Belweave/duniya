@@ -5,8 +5,8 @@ hand on the controls, the camera, the figure and its feet, the deferred frame, t
 What the place is and what happens in it is not here: whoever builds a `stage.Room` says it, as plain values.
 
 ```sh
-blood test pkg/stage pkg/walk       # a place made of a game's plain level; and the grey room of `walk`, by which most of it is held
-python3 pkg/walk/tools/plant.py     # and its planted faults, in the files of this package
+blood test --release pkg/stage      # a place made of a game's plain level
+tools/games.py                      # and two whole games, from the first tick to the last
 ```
 
 | File | What it is |
@@ -65,7 +65,7 @@ Nothing here reaches the world: it is handed a `Run` to read, so a tape has the 
 
 ## Grants
 
-As in [`walk`](../walk/README.md#grants), whose code this was: `.Fs`, `.Process`, `.Clock` and `.Stdio` are for `bench.blood` alone, which watches
+`.Fs`, `.Process`, `.Clock` and `.Stdio` are for `bench.blood` alone, which watches
 sources, runs the compiler and says what came of it; `.Scheduler` is `phys`'s and the thread's that feeds the loudspeaker; `.Env` is `gfx`'s.
 
 For a new stage with resident scenery, use `let s = stage.Stage.new(r)`, then `s.prime()` followed by `s.put()?` before drawing. The window does this for you. The first picture carries only later additions and changes. If the chip is already serving the stage and there will be no upload, leave those changes for the next frame.

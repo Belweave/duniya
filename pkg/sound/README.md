@@ -2,7 +2,7 @@
 
 A mixer that is a plain function from what plays to samples, and a judge that says what is wrong with a sound to one who cannot hear it.
 It opens no device and no file, reads no clock and is granted nothing (`caps: []`).
-The [grey room](../walk/README.md#what-is-heard) is the first to use it. The device is `Speakers` in [`pkg/host/src/sound.blood`](../host/src/sound.blood), with an example at its head.
+The device is `Speakers` in [`pkg/host/src/sound.blood`](../host/src/sound.blood), with an example at its head.
 Most of it is a port: [COPIED.md](COPIED.md) says of what, and what was changed.
 
 **Nobody has listened to it.** What is proved is proved by numbers.

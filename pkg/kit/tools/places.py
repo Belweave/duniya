@@ -13,6 +13,8 @@ import importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from touch import draw_guard
 ROOT = Path(__file__).resolve().parents[3]
 PROGRAM = Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin/duniya")
 PAGE = ROOT / "skills/duniya/references/places.md"
@@ -42,7 +44,8 @@ class Yard:
         hold(f"`{name}` loads", self.do("load", "--replace").get("tick") == 0 or True)
 
     def do(self, *words, refused=None):
-        r = subprocess.run(["./duniya", *words, "--json"], cwd=self.at, env=self.env, capture_output=True, text=True)
+        with draw_guard(str(words[0]) if words else ""):
+            r = subprocess.run(["./duniya", *words, "--json"], cwd=self.at, env=self.env, capture_output=True, text=True)
         try: q = json.loads(r.stdout)
         except ValueError: q = {"ok": False, "error": {"code": "no answer", "what": r.stdout + r.stderr}}
         if refused is None:

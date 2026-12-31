@@ -58,4 +58,8 @@ print("try time size=%s chip=\"%s\" | start-up %.0f ms | making the device %.0f 
 PY
 fi
 
-"$out/try" --out pkg/sense/out "$@"
+if [ -n "${DUNIYA_DRAW_LOCK:-}" ] && [ -x "$root/bin/gate" ]; then
+    "$root/bin/gate" lock-run "$DUNIYA_DRAW_LOCK" "$out/try" --out pkg/sense/out "$@"
+else
+    "$out/try" --out pkg/sense/out "$@"
+fi

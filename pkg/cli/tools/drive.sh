@@ -9,6 +9,7 @@ CALLER=$(pwd)
 cd "$(dirname "$0")/../../.." || exit 1
 ROOT=$(pwd)
 export PATH="$HOME/.blood/bin:$PATH"
+unset DUNIYA_IMAGE_CACHE DUNIYA_IMAGE_STORE
 if [ -n "${DUNIYA_BIN:-}" ]; then
     # A path from the caller's folder works as well as a whole one.
     case "$DUNIYA_BIN" in /*) BIN="$DUNIYA_BIN" ;; *) BIN="$CALLER/$DUNIYA_BIN" ;; esac
@@ -199,7 +200,7 @@ run session-new a
 status_is 0; want "ok session-new"; want "session/a/open 0 -> 1"; want "given: name=a"; wantnot "session=main"
 # The first command started a daemon, and its receipt says so, with how it ends.
 want "note: this is the first call answered by the project's daemon"; want '`duniya daemon-stop` ends it'
-want "ms to run, on $HOST, 0.1.0+blood0.0.26"
+want "ms to run, on $HOST, 0.2.0+blood0.0.28"
 [ -n "$(ours)" ] || { echo "MISMATCH: no daemon runs after session-new"; bad=$((bad + 1)); }
 
 run count --by 3 --session a
@@ -212,7 +213,7 @@ status_is 0; want '"session":"b","count":1'; wantnot '"count":4'
 
 run count --by 4 --session a --json
 status_is 0; want '{"ok":true,"command":"count","given":{"session":"a","by":4},"changed":[{"thing":"a/test-box-counter/revision","from":1,"to":2}]'
-want '"result":{"test_box":true,"session":"a","count":7}'; want "\"machine\":\"$HOST\""; want '"version":"0.1.0+blood0.0.26"'; want '"took_us":'
+want '"result":{"test_box":true,"session":"a","count":7}'; want "\"machine\":\"$HOST\""; want '"version":"0.2.0+blood0.0.28"'; want '"took_us":'
 # The machine's network name is in no receipt, unless it is the short name itself.
 [ "$(uname -n)" = "$HOST" ] || wantnot "$(uname -n)"
 

@@ -5,7 +5,7 @@ with it and draws it. No chip, no window, no other language. The same program gi
 
 ```sh
 duniya guide making                                        # the whole of it on one page, with a bucket to begin with
-duniya thing-make examples/making/src/wheel.blood --to out # about two seconds the first time, under one when nothing changed
+duniya thing-make my-things/src/wheel.blood --to out # about two seconds the first time, under one when nothing changed
 duniya thing-check out/wheel.glb --all                     # what is wrong, part by part; any .glb or .fbx, whoever made it
 duniya thing-look out/wheel.glb --mode clay                # from several sides; a back that shows, which no game draws, is red
 duniya thing-weigh                                       # what all models of the level take of the chip, and which pictures could be small
@@ -37,30 +37,21 @@ duniya words cells_n --of core                             # the same of noise a
 | `--clip walk` | Six moments of a clip |
 | `--turns 36 --to out/it.mp4` | It turning; without ffmpeg a PNG that moves in a browser |
 
-## Three things that are nothing like each other
+## Read these first
 
-Each is one file of under eighty lines in [`examples/making/src`](../examples/making/src), and a test holds each to being sound.
+The shelf is forty programs of under a hundred lines, each with three numbers to change. `duniya thing NAME --code` puts one into your game, to change. Five that share little:
 
-**[A wire wheel](../examples/making/src/wheel.blood)**: `lathe` for the tyre and the rim, `rod` for each wire, `many` for all of them, `plate` for the wings of the nut. What to take from it: a rim is a CLOSED ring, down the
-outside and up again inside; one sheet would be seen from behind and not be there. `m.touch("tyre", "rim")` writes into the file that the two are meant to touch, and every later check holds them to it.
+| | What it shows |
+|---|---|
+| [A cart](../pkg/shelf/src/cart.blood) | Boxes and discs, a load by a rule, and wheels that are parts of their own and turn |
+| [A hound](../pkg/shelf/src/hound.blood) | A skin on joints, `held_near`, and clips made by waves: it walks and its feet do not slide |
+| [A tree](../pkg/shelf/src/tree.blood) | A rule that forks, and `forge.dice` from a seed: another seed is another tree |
+| [A windmill](../pkg/shelf/src/windmill.blood) | One part made once and turned round a hub |
+| [A wall of bricks](../pkg/shelf/src/bricks.blood) | A picture and no model: colour, bumps and roughness that go on into themselves |
 
-**[A wooden chair](../examples/making/src/chair.blood)**: `spline` and `pipe` for posts that bend, `sheet` and `thick` for a slat with a hollow, `mirrored` for the other side, `painted` with `core.noise` for the grain and the rush.
-What to take from it: a sheet by a rule and then a thickness makes most things that are neither turned nor drawn along a way: a mudguard, a shoe, a leaf, a hull.
-
-What is not there as a shape is cut: `wall.without(window)`, `body.fused(tower)`. Both have to be closed. `.rounded(0.004)` then takes the sharpness from every edge, the rim of a drilled hole as well.
-
-**[A spiral stair](../examples/making/src/stair.blood)**: `plate` with holes, `helix`'s own sum for the rail, a lathe for each baluster, and a number from outside: `--word 40` makes it of forty steps. What to take from it: a rule
-that is asked for a place (`rail_at`) keeps the parts together that must meet.
-
-## And five that are no furniture
-
-| | Lines | What it shows |
-|---|---|---|
-| [A gecko that walks](../examples/making/src/gecko.blood) | 67 | A skin on 19 joints, `held_near`, a clip; `duniya thing-look out/gecko.glb --clip walk` draws six moments of it |
-| [A freighter](../examples/making/src/ship.blood) | 51 | `loft` through eight sections, panels and seams as pictures, glass, a glow, legs that fold |
-| [A plane tree](../examples/making/src/planetree.blood) | 64 | A rule that calls itself, `forge.dice`, leaves as dabs with the light of their cushion; `--word 7` is another tree |
-| [A sheet of tiles](../examples/making/src/tiles.blood) | 42 | A picture and no model: tiles for a flat game that go on into one another |
-| [A watering can](../examples/making/src/can.blood) | 152 | Written by somebody who had only the guide's page: a hollow spout, a rose with 37 drilled holes that comes off, zinc with its flowers, a strap for a handle |
+What to take from them: a rim is a CLOSED ring, down the outside and up again inside, for one sheet would be seen from behind and not be there. A sheet by a rule and then a thickness makes most things that are neither turned nor drawn
+along a way: a mudguard, a shoe, a leaf, a hull. What is not there as a shape is cut: `wall.without(window)`, `body.fused(tower)`, both closed; `.rounded(0.004)` then takes the sharpness from every edge.
+`m.touch("tyre", "rim")` writes into the file that two parts are meant to touch, and every later check holds them to it.
 
 ## Before it goes into a game
 

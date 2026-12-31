@@ -12,6 +12,10 @@ import json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from touch import draw_guard
+
 ROOT = Path(__file__).resolve().parents[3]
 PROGRAM = Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin/duniya")
 MAC = sys.platform == "darwin"
@@ -34,7 +38,9 @@ def main(a):
             if not is_so: red.append(f"{name}: {what}")
             return is_so
         def do(line):
-            r = subprocess.run(["./duniya", *line.split(), "--json"], cwd=at, env=env, capture_output=True, text=True)
+            words = line.split()
+            with draw_guard(words[0] if words else ""):
+                r = subprocess.run(["./duniya", *words, "--json"], cwd=at, env=env, capture_output=True, text=True)
             try: q = json.loads(r.stdout)
             except ValueError: q = {"ok": False, "error": r.stdout + r.stderr}
             hold(line, q.get("ok"), q.get("error"))

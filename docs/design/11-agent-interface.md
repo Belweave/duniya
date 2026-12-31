@@ -262,7 +262,7 @@ made from the program itself. A command of two parts may be typed as two words (
 | `pick` | in `sense`, no command | above |
 | `lint` | `lint` | holds the program against its own rules: every surface made from the registry, the two lists equal. No budgets |
 | `measure` | `measure` | how fast the world steps: one round to warm, 3 to 15 measured, median and worst, one line under `metrics/`. Not the frame, a throttled machine, or old against new |
-| `listen` | `listen --ticks N` | the last ticks of a game's own place again: loudness, true peak, what is wrong, a picture, and each sound that began with its tick and its level at the ears. The grey room has the same as `pkg/walk/tools/walk.sh --listen FILE.tape` |
+| `listen` | `listen --ticks N` | the last ticks of a game's own place again: loudness, true peak, what is wrong, a picture, and each sound that began with its tick and its level at the ears. |
 | `feel` | `feel --ticks N` | the last ticks again, mixed as the window mixes them: mean, peak and the share over 0.2 of each side, a line for each name, what wears on a hand, a picture. No pad is asked and nobody has felt it, and it says so |
 | `bot`, `trace`, `why`, `check`, `test`, `judge`, `qa`, `cook`, `bake`, `pack`, `bring`, `mocap`, `scan`, `task`, `note` | not built | the gate is the script `tools/check.sh` |
 | sessions (section 6) | `session-new`, `session-list`, `session-drop`, `daemon-stop`, `daemon`, `mcp` | three commands, not one with sub-verbs |
@@ -285,7 +285,7 @@ Every command, on every surface, answers with the same envelope:
   "proof":   [ { "kind": "picture", "path": "out/look/0412.png", "hash": "b3:91c2…" } ],
   "not_checked": [ "nobody has looked at this picture", "sound was not rendered" ],
   "next":    [ "judge", "pick" ],
-  "took_us": 212000, "machine": "macos-arm64", "version": "0.1.0+blood0.0.26"
+  "took_us": 212000, "machine": "macos-arm64", "version": "0.2.0+blood0.0.28"
 }
 ```
 
@@ -335,8 +335,8 @@ process. Starting it warms the world and the shaders once; commands after that a
 - **A session outlives its daemon.** A session is its level and its tape, and the simulation is
   deterministic, so a daemon that ends writes both under `.duniya/sessions/` and the next one
   makes the session again by replay, and says so. Built, and held by a test and the driving
-  script: the same hash at tick 600 after a restart. Not kept: edits not yet stepped, and a
-  place behind the end of the tape.
+  script: the same hash at tick 600 after a restart. A world that was
+  taken back wakes at the tick where it stood. Not kept: edits not yet stepped.
 - **Quiet while a person plays.** Background work stops when a person is in `play`. Not built.
 - **Remote.** A daemon on another machine is reached with `--host`, for bakes and long runs. Not built.
 

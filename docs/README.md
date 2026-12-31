@@ -5,7 +5,7 @@
 | [status.md](status.md) | What works today and what does not, each with the command that shows it |
 | [drive.md](drive.md) | Five minutes with the engine, from a terminal and from an agent |
 | [things.md](things.md) | Make a model from the shelf and change the numbers that give it shape |
-| [making.md](making.md) | Making things in Blood: a wheel, a chair, a stair, and whatever you want next |
+| [making.md](making.md) | Making things in Blood, by small programs |
 | [how/](how/README.md) | How do I ..: a page for each thing a game wants in its first weeks, with code that is checked |
 | [choose.md](choose.md) | Whether this is the right engine for you, and when it is not |
 | [from/](from/README.md) | What is what, if you come from Unity, Godot, Unreal, three.js or the web |

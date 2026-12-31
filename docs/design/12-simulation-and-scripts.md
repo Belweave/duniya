@@ -197,7 +197,7 @@ Why this one (three forms were tried side by side, December 2026):
   wrote a five-state script with a timeout and three tests; it compiled unchanged and all three passed,
   with the ticks it had worked out from the page.
 
-**Built**: [`pkg/script`](../../pkg/script/README.md), which any game may use; its README has one script to write from.
+**Built once and removed** on 30 December 2026, for no game used it: the package `script` is whole at the tag `before-the-clean-2026-12-30`.
 A game's scripts are one constant, `BOOK`, and a table with a fault in it does not compile: a wait for a signal nobody raises or an event the
 script does not say it hears, a state with no way out, a track that never ends. A script has a `limit` in ticks and is stopped at it, for an event
 can still fail to come. The compiler names the constant only (`assertion_failed`); `script.faults` in a test says which state, track and step.
@@ -207,8 +207,8 @@ with a payload a handler can read, and anything that checks an `Enter` block is 
 
 ### Who has control, and a scene with no cut (D-124)
 
-**Built** (D-156): [`pkg/scene`](../../pkg/scene/README.md) and the hand-over in [`pkg/camera`](../../pkg/camera/README.md); one grey
-scene in `pkg/walk` plays, takes over and gives back. It is a package of its own because a script that opens a door knows nothing of cameras.
+**Built** (D-156): [`pkg/scene`](../../pkg/scene/README.md) and the hand-over in [`pkg/camera`](../../pkg/camera/README.md); scenes are
+`kit.Scene` in a game's own code. It is a package of its own because a script that opens a door knows nothing of cameras.
 
 - **Two numbers from 0 to 1**: who has the picture, and who has the figure. A script takes each over so many ticks and gives each back. They and the
   scene's camera are plain data in the simulation, in the snapshot and in the hash.

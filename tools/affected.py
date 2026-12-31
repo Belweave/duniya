@@ -26,16 +26,18 @@ def main():
     files = a[1:] if a[:1] == ["--files"] else changed(a[0] if a else "origin/main")
     if files is None: return ["ALL"]
     folder, deps = {}, {}
-    for f in sorted(root.glob("pkg/*/package.blood")) + sorted(root.glob("examples/*/package.blood")):
+    for f in sorted(root.glob("pkg/*/package.blood")) + sorted(root.glob("examples/*/package.blood")) + sorted(root.glob("tools/*/package.blood")):
         names = re.findall(r'name: *"([a-z_0-9]+)"', f.read_text())
         folder[names[0]] = f"{f.parent.parent.name}/{f.parent.name}"; deps[names[0]] = set(names[1:])
     name = {v: k for k, v in folder.items()}
     hit = set()
     for f in files:
         p = f.split("/")
-        if p[0] in ("pkg", "examples") and len(p) > 2:
-            if "/".join(p[:2]) not in name: return ["ALL"]
-            hit.add(name["/".join(p[:2])])
+        if p[0] in ("pkg", "examples", "tools") and len(p) > 2:
+            at = "/".join(p[:2])
+            if at in name: hit.add(name[at])
+            # A tool that is no package has no tests, and what is gone breaks its users at `blood check`.
+            elif p[0] == "pkg" and (root / at).exists(): return ["ALL"]
         elif p[0] == "game": hit |= {"play", "live"}
         elif p[0] in ("vendor", "workspace.blood", "package.lock", ".gitmodules"): return ["ALL"]
     while True:

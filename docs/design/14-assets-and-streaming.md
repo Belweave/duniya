@@ -1,7 +1,7 @@
 # 14 — Assets, cooking and streaming
 
 The packs, the cooker and the streamer are not built: for them this chapter is a design. What exists is small. A level takes GLB files as they are,
-while it is made (section 2a, [`pkg/props`](../../pkg/props/README.md)); the grey room's clips are made into one pack by a tool ([`tools/motion`](../../tools/motion/README.md)),
+while it is made (section 2a, [`pkg/props`](../../pkg/props/README.md)); the clips of a figure are one pack, `clips.anim`,
 and a finished app reads its packs from disk ([`pkg/ship`](../../pkg/ship/README.md)).
 
 ## 1. Three forms of everything

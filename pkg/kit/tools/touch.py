@@ -10,27 +10,63 @@ A level that is more felt than seen, played with a made-up pad and read by `duni
 
 DUNIYA_BIN names a program that is built already; without it bin/duniya of this folder is taken. DUNIYA_TOUCH_PAGE, with --only, a page of that game that is built already. No window, no sound.
 The last line is GREEN or RED. Exit: 0 all held, 1 not, 2 it could not be begun."""
-import base64, contextlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import base64, concurrent.futures, contextlib, fcntl, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 PROGRAM = Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin/duniya")
 LYING, UPRIGHT = "2532x1170", "1170x2532"
 red = []
+_lock = threading.Lock()
+_draw_lock = threading.Lock()
+DRAW_VERBS = ("look", "film", "take", "pace")
+
+
+@contextlib.contextmanager
+def draw_guard(verb=""):
+    if verb and verb not in DRAW_VERBS:
+        yield
+        return
+    path = os.environ.get("DUNIYA_DRAW_LOCK")
+    with _draw_lock:
+        if not path:
+            yield
+            return
+        with open(path, "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try: yield
+            finally: fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def hold(what, is_so, more=""):
-    print(f"   {'ok' if is_so else 'NO'}: {what}{'' if is_so else ' -- ' + str(more)[:900]}", flush=True)
-    if not is_so: red.append(what)
+    with _lock:
+        print(f"   {'ok' if is_so else 'NO'}: {what}{'' if is_so else ' -- ' + str(more)[:900]}", flush=True)
+        if not is_so: red.append(what)
     return is_so
 
 
 class Stopped(Exception): pass
 
 
+def warm_cache(base):
+    """Build the starter once into a shared image cache and Blood store under `base` unless already set."""
+    if os.environ.get("DUNIYA_IMAGE_CACHE"): return {}
+    cache_dir, store_dir = base / "_cache", base / "_store"
+    cache_dir.mkdir(exist_ok=True)
+    extra = {"DUNIYA_IMAGE_CACHE": str(cache_dir), "DUNIYA_IMAGE_STORE": str(store_dir)}
+    env = dict(os.environ, DUNIYA_QUIET_S="120", **extra)
+    subprocess.run([PROGRAM, "new", "_warm", "--json"], cwd=base, env=env, capture_output=True)
+    subprocess.run(["./duniya", "load", "--json"], cwd=base / "_warm", env=env, capture_output=True)
+    subprocess.run(["./duniya", "daemon-stop", "--json"], cwd=base / "_warm", env=env, capture_output=True)
+    warm_db = base / "_warm/.duniya/game/scratch/blood-db"
+    if warm_db.is_dir(): shutil.move(str(warm_db), str(store_dir))
+    shutil.rmtree(base / "_warm", ignore_errors=True)
+    return extra
+
+
 class Game:
-    def __init__(self, name, base, kept, folder="touch"):
-        self.name, self.at, self.kept, self.env = name, base / name, kept, dict(os.environ, DUNIYA_QUIET_S="120")
+    def __init__(self, name, base, kept, folder="touch", extra_env=None):
+        self.name, self.at, self.kept, self.env = name, base / name, kept, dict(os.environ, DUNIYA_QUIET_S="120", **(extra_env or {}))
         r = subprocess.run([PROGRAM, "new", name, "--json"], cwd=base, env=self.env, capture_output=True, text=True)
         hold(f"new `{name}`", r.returncode == 0, r.stdout + r.stderr)
         here = ROOT / "pkg/kit/tools" / folder / name
@@ -40,7 +76,11 @@ class Game:
 
     def do(self, *words, refused=None):
         # Hands whose game never comes to their end would keep the whole gate waiting.
-        try: r = subprocess.run(["./duniya", *map(str, words), "--json"], cwd=self.at, env=self.env, capture_output=True, text=True, timeout=240)
+        # At most one drawing command at a time on a machine.
+        verb = str(words[0]) if words else ""
+        try:
+            with draw_guard(verb):
+                r = subprocess.run(["./duniya", *map(str, words), "--json"], cwd=self.at, env=self.env, capture_output=True, text=True, timeout=240)
         except subprocess.TimeoutExpired: hold(" ".join(map(str, words)), False, "no answer in 240 s"); raise Stopped("it did not come to an end")
         try: q = json.loads(r.stdout)
         except ValueError: q = {"ok": False, "error": {"code": "no answer", "what": r.stdout + r.stderr}}
@@ -383,15 +423,26 @@ def main(a):
     base = Path(tempfile.mkdtemp(prefix="duniya-touch-", dir=os.environ.get("XDG_CACHE_HOME") or None)).resolve()
     kept = Path(a[a.index("--keep") + 1]).resolve() if "--keep" in a else base / "kept"
     kept.mkdir(parents=True, exist_ok=True)
-    for name, plays in (("kart", lambda g: kart_refusals(kart(g))), ("tiles", tiles), ("reel", reel), ("cellar", cellar), ("author", author), ("hand", hand)):
-        if "--only" in a and a[a.index("--only") + 1] != name: continue
-        print(name, flush=True); g = Game(name, base, kept)
+    extra_env = {} if "--page" in a else warm_cache(base)
+    # Schedule the longest games (hand, author) first so they do not trail after shorter ones.
+    jobs = [(name, plays) for name, plays in (("hand", hand), ("author", author), ("kart", lambda g: kart_refusals(kart(g))), ("tiles", tiles), ("reel", reel), ("cellar", cellar))
+            if "--only" not in a or a[a.index("--only") + 1] == name]
+    def run_one(item):
+        name, plays = item
+        with _lock: print(name, flush=True)
+        g = Game(name, base, kept, extra_env=extra_env)
         try:
             if "--page" in a:
                 if name in LIVE: LIVE[name](g)
             else: plays(g)
         except Stopped as e: hold(f"{name} was played to its end", False, e)
         finally: g.ends()
+    workers = 1 if "--page" in a else max(1, min(len(jobs), int(os.environ.get("DUNIYA_WORKERS", "4"))))
+    if workers <= 1:
+        for item in jobs: run_one(item)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(run_one, jobs): pass
     if red: print(f"kept: {base}\nRED: {len(red)} did not hold: {red[0]}"); return 1
     shutil.rmtree(base)
     print(f"GREEN: a kart by two thumbs, tiles by as many fingers as there are, a line by one, a cellar by a pad and in the hand, each by its tape{f'; kept in {kept}' if '--keep' in a else ''}"); return 0

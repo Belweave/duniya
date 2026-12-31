@@ -1,0 +1,275 @@
+/// `gate`: parallel DAG step runner and advisory draw-lock wrapper for `tools/check.sh`.
+///
+/// Usage:
+///   gate run [--jobs N] [--draw-lock FILE] [--plan FILE]
+///   gate lock-run FILE PROGRAM [ARG...]
+namespace gate
+
+priv const POLL_MS: i64 = 25
+
+priv linear struct InFlight {
+    idx: u64,
+    weight: u64,
+    exclusive: bool,
+    draws: bool,
+    started_ns: u64,
+    log: str,
+    child: std.sys.IoChild,
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number >= 127u8 { 255u8 } else { 128u8 + number },
+        .Unknown => 1u8,
+    }
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn make_scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("XDG_CACHE_HOME") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+    let dir = std.path.join(root, "duniya-gate-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn spawn_step(
+    self_bin: str,
+    draw_lock: str,
+    step: Step,
+    log_path: str,
+) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = if step.draws && !draw_lock.is_empty() {
+        let c = std.sys.command(self_bin)
+        std.sys.arg(mut c, "lock-run")
+        std.sys.arg(mut c, draw_lock)
+        std.sys.arg(mut c, "/bin/sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, step.command)
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, step.command)
+        c
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log_path.clone() },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    std.sys.spawn_io(cmd, options)?
+}
+
+priv fn abort_all(move active: Vec<InFlight>) needs { std.sys.Process } {
+    std.Vec.drain_with(move active) { move f =>
+        let InFlight { child, .. } = move f
+        child.abort()
+    }
+}
+
+priv fn run_plan(steps: Vec<Step>, max_weight: u64, draw_lock: str, not_run_file: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let n = steps.len()
+    if n == 0 { return 0 }
+    let self_bin = try { std.sys.Process.self_path()? } catch { _ => "bin/gate" }
+    let scratch = try { make_scratch()? } catch { e => { std.sys.Stdio.eprintln("RED: gate could not make scratch dir: $e"); return 2 } }
+    let dep_indices = resolve_deps(steps)
+    let states: Vec<State> = []
+    for _ in 0..n { states.push(.Pending) }
+
+    let active = std.Vec.new_linear<InFlight>()
+    let not_run: Vec<str> = []
+    let used_weight: u64 = 0
+    let draw_busy = false
+    let exclusive_running = false
+    let done_count: u64 = 0
+    let fail_code: u8 = 0
+    let failed_name = ""
+
+    while done_count < n && fail_code == 0 {
+        // Fill all available slots before polling.
+        while true {
+            let .Some(idx) = pick_next(steps, dep_indices, states, max_weight, used_weight, active.len(), draw_busy, exclusive_running) else { break }
+            let s = steps[idx]
+            let w = effective_weight(s, max_weight)
+            let log_path = std.path.join(scratch, "$idx-${s.name}.log")
+            let spawned = try spawn_step(self_bin, draw_lock, s, log_path)
+            let child = match move spawned {
+                .Ok(c) => move c,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("RED: ${s.name}: could not start: $e")
+                    fail_code = 2
+                    failed_name = s.name.clone()
+                    break
+                },
+            }
+            states[idx] = .Running
+            used_weight += w
+            if s.draws { draw_busy = true }
+            if s.exclusive { exclusive_running = true }
+            active.push_linear(InFlight { idx, weight: w, exclusive: s.exclusive, draws: s.draws, started_ns: std.sys.Clock.now(), log: log_path, child: move child })
+        }
+        if fail_code != 0 { break }
+
+        if active.is_empty() {
+            std.sys.Stdio.eprintln("RED: gate deadlocked with ${n - done_count} steps unfinished")
+            fail_code = 2
+            break
+        }
+
+        // Poll every running step; keep still-running ones in `still`.
+        let still = std.Vec.new_linear<InFlight>()
+        let progressed = false
+        std.Vec.drain_with(move active) { move f =>
+            let InFlight { idx, weight, exclusive, draws, started_ns, log, child } = move f
+            let seen = try { child.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }
+            if seen is .Some(exit) {
+                progressed = true
+                let _ = try child.close_exit()
+                let code = exit_code(exit)
+                let secs = (std.sys.Clock.now() - started_ns) / 1_000_000_000
+                let body = try { std.sys.Fs.read_text(log)? } catch { _ => "" }
+                used_weight -= weight
+                if draws { draw_busy = false }
+                if exclusive { exclusive_running = false }
+                out_line("== ${steps[idx].title}")
+                if !body.is_empty() {
+                    if body.ends_with("\n") { let _ = try std.sys.Stdio.write_out(body) } else { out_line(body) }
+                }
+                out_line("   ($secs s)")
+                if code != 0 && fail_code == 0 {
+                    states[idx] = .Failed
+                    fail_code = code
+                    failed_name = steps[idx].name.clone()
+                } else {
+                    if has_not_run(body) { not_run.push(steps[idx].name.clone()) }
+                    states[idx] = .Done
+                    done_count += 1
+                }
+            } else {
+                still.push_linear(InFlight { idx, weight, exclusive, draws, started_ns, log, child: move child })
+            }
+        }
+        active = move still
+        if fail_code != 0 { break }
+        if !progressed { std.sys.Clock.sleep(std.time.Duration { ns: POLL_MS * 1_000_000 }) }
+    }
+
+    abort_all(move active)
+    let _ = try std.sys.Fs.remove_tree(scratch)
+    if fail_code != 0 {
+        out_line("RED: $failed_name")
+        return fail_code
+    }
+    if !not_run_file.is_empty() && !not_run.is_empty() {
+        let _ = try std.sys.write_text(not_run_file, std.text.join(not_run, ", "))
+    }
+    0
+}
+
+priv fn lock_run(lock_path: str, argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if argv.is_empty() { std.sys.Stdio.eprintln("RED: lock-run needs a command"); return 2 }
+    let fd = try { std.sys.Fs.open(lock_path, .ReadWriteCreate)? } catch { e => { std.sys.Stdio.eprintln("RED: could not open lock $lock_path: $e"); return 2 } }
+    let locked = try std.os.flock(fd, .Exclusive)
+    if locked is .Err(e) {
+        let _ = try std.sys.Fs.close(move fd)
+        std.sys.Stdio.eprintln("RED: could not lock $lock_path: $e")
+        return 2
+    }
+    // Clear DUNIYA_DRAW_LOCK for the child because this wrapper already holds the draw lock;
+    // otherwise a child script calling draw_guard() on the same lock file would self-deadlock.
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "DUNIYA_DRAW_LOCK=")
+    for i in 0..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let code = match move spawned {
+        .Ok(child) => {
+            let exit = try { child.close_exit()? } catch { _ => std.sys.Exit.Unknown }
+            exit_code(exit)
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("RED: lock-run could not start ${argv[0]}: $e")
+            2u8
+        },
+    }
+    let _ = try std.os.flock(fd, .Unlock)
+    let _ = try std.sys.Fs.close(move fd)
+    code
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: gate run [--jobs N] [--draw-lock FILE] --plan FILE | gate lock-run FILE PROGRAM [ARG...]")
+        std.sys.Process.exit(2)
+        return
+    }
+    if args[0] == "lock-run" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: gate lock-run FILE PROGRAM [ARG...]")
+            std.sys.Process.exit(2)
+            return
+        }
+        let rest: Vec<str> = []
+        for k in 2..args.len() { rest.push(args[k].clone()) }
+        let code = lock_run(args[1].clone(), rest)
+        std.sys.Process.exit(code)
+        return
+    }
+    if args[0] != "run" {
+        std.sys.Stdio.eprintln("RED: unknown gate subcommand `${args[0]}`")
+        std.sys.Process.exit(2)
+        return
+    }
+    let jobs: u64 = 4
+    let draw_lock = ""
+    let plan_path = ""
+    let not_run_file = ""
+    let k: u64 = 1
+    while k < args.len() {
+        if args[k] == "--jobs" && k + 1 < args.len() {
+            jobs = try { std.num.parse_u64(args[k + 1])? } catch { _ => 0 }
+            if jobs == 0 { std.sys.Stdio.eprintln("RED: --jobs must be >= 1"); std.sys.Process.exit(2); return }
+            k += 2
+        } else if args[k] == "--draw-lock" && k + 1 < args.len() {
+            draw_lock = args[k + 1].clone()
+            k += 2
+        } else if args[k] == "--plan" && k + 1 < args.len() {
+            plan_path = args[k + 1].clone()
+            k += 2
+        } else if args[k] == "--not-run-file" && k + 1 < args.len() {
+            not_run_file = args[k + 1].clone()
+            k += 2
+        } else {
+            std.sys.Stdio.eprintln("RED: unknown gate argument `${args[k]}`")
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    if plan_path.is_empty() {
+        std.sys.Stdio.eprintln("RED: --plan FILE is required")
+        std.sys.Process.exit(2)
+        return
+    }
+    let text = try { std.sys.Fs.read_text(plan_path)? } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("RED: could not read $path: $kind"); std.sys.Process.exit(2); return }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("RED: plan file is not valid UTF-8: $plan_path"); std.sys.Process.exit(2); return }
+    }
+    let steps = try { parse_plan(text)? } catch { BadPlan { why } => { std.sys.Stdio.eprintln("RED: bad plan: $why"); std.sys.Process.exit(2); return } }
+    let code = run_plan(steps, jobs, draw_lock, not_run_file)
+    std.sys.Process.exit(code)
+}

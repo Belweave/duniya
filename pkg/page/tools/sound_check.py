@@ -4,20 +4,20 @@
   sound_check.py PART...
 
   order    numbered samples in uneven pieces through the page's own player: none is lost, doubled or moved, and a gap glides out and in without a click
-  tape     the Pump House's tape: the samples that the page makes are those of `duniya listen` as far as an ear can tell, at its beginning and at its end
+  tape     Hop's tape: the samples that the page makes are those of `duniya listen` as far as an ear can tell, at its beginning and at its end
   live     a small game with a steady tone, played: silent before the first click, heard after it; a frame that is late; a hidden page; the delay; sounds that come late
   broken   no loudspeaker, one that dies, a sound that does not come: the game plays on and says why
   silent   a game that can ask for no sound has no mixer in its page and opens nothing; one that has only noises mixes nothing until its first one, and that is heard
+  visit    loading, hands and messages of the same page: page_check.py
   parts    a long sound that is played out of its file in parts: a minute of a tone that climbs each second, heard at the right second and nine seconds later, with no click between parts, and the page has not unpacked it
   long     25,000 frames with no rate to hold to, and what the page holds has not grown; some three minutes, and not in `all`
   all      every part but `long`; those that do not need one another at the same time
 
-  --pump DIR, --tone DIR, --marble DIR, --still DIR   pages that are made already; without them they are made here (about a minute each, by turns)
+  --hop DIR, --tone DIR, --still DIR, --noise DIR, --air DIR   pages that are made already; without them they are made here (about a minute each, two at a time)
   --keep DIR   leaves the recordings there
   sound_check.py --make-tone DIR   makes only the small game's page, in DIR/tone-page/page
 
-`duniya listen` hears the packed sounds here, as the page does: the game's folder is copied and they are laid over its WAVs. Wants bin/duniya, wasm-ld, a browser and
-the Pump House's props and sounds (examples/pump-house/make). Each line begins HELD or NOT HELD. Exit: 0 all held; 1 not; 2 a wrong word; 3 there is no browser."""
+`duniya listen` hears the packed sounds here, as the page does: the game's folder is copied and they are laid over its WAVs. Wants bin/duniya, wasm-ld and a browser. Each line begins HELD or NOT HELD. Exit: 0 all held; 1 not; 2 a wrong word; 3 there is no browser."""
 import json, math, os, re, shutil, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -66,13 +66,14 @@ def made(what, work):
         (work / "air/sounds/CREDITS.txt").write_text("A tone, made by pkg/page/tools/sound_check.py.\n")
         level = work / "air/game/src/level.blood"
         level.write_text(level.read_text().replace("        steps: 1.0\n", '        sounds: [kit.sound("air", "sounds/air.qoa").everywhere().long()]\n'))
-    elif what == "still":
-        # The same new game with the words taken out by which it is heard.
-        run(ROOT / "bin/duniya", "new", "still", cwd=work); app = work / "still/app.json"; level = work / "still/game/src/level.blood"
+    elif what in ("still", "noise"):
+        # The same new game with the words taken out by which it is heard; `noise` says one again, when a key is pressed: its room asks for no sound, its rules for one.
+        run(ROOT / "bin/duniya", "new", what, cwd=work); app = work / what / "app.json"; level = work / what / "game/src/level.blood"
         level.write_text(level.read_text().replace("        steps: 1.0\n", "").replace(".goes().groans(0.6)", ".goes()"))
         for f in level.parent.glob("*.blood"): f.write_text(re.sub(r"g\.say\.plays\([^\n]*\)", "()", f.read_text()))
-        if page.can_be_heard(level.parent): raise Broke("the new game has another word for a sound: take it out here")
-    else: app = ROOT / f"examples/{ {'pump': 'pump-house', 'marble': 'marble'}[what] }/app.json"
+        if what == "noise": rules = level.parent / "game.blood"; rules.write_text(rules.read_text().replace("    moves(mut g)\n", '    moves(mut g)\n    if kit.hand(HANDS, 0).pressed("use") { g.say.plays(.Thud, kit.at(-2.3, 0.2, -3.6), 1.0) }\n'))
+        if page.can_be_heard(level.parent) != (what == "noise"): raise Broke("the new game has another word for a sound: take it out here")
+    else: app = ROOT / "starters/hop/app.json"
     run(sys.executable, "-B", ROOT / "pkg/page/tools/page.py", app, "--out", work / f"{what}-page")
     return work / f"{what}-page/page"
 
@@ -164,13 +165,13 @@ def level(x): return 10 * math.log10(max(sum(v * v for v in x) / max(len(x), 1),
 
 
 def tape(work):
-    folder = made("pump", work); data = (ROOT / "examples/pump-house/tapes/whole-game.tape").read_bytes()
+    folder = made("hop", work); data = (ROOT / "starters/hop/tapes/whole-game.tape").read_bytes()
     def in_page(first):
         with Browser() as b, Server(folder, trying.testing(folder, f"replay=/packs/t.tape listen={first}", {"t.tape": data})) as s:
             t = Tab(b, s.url + "test.html"); t.until("window.done", 120)
             return trying.kept(t, "listen.wav")
     def on_mac():
-        game = work / "pump-mac"; shutil.copytree(ROOT / "examples/pump-house", game, ignore=shutil.ignore_patterns(".duniya", "out"))
+        game = work / "hop-mac"; shutil.copytree(ROOT / "starters/hop", game, ignore=shutil.ignore_patterns(".duniya", "out"))
         for lies in sounds(folder):
             for file, parts in lies.items():
                 data_, at = (Path(folder) / file).read_bytes(), 0
@@ -178,13 +179,13 @@ def tape(work):
         program = ROOT / "bin/duniya"; heard = {}
         try:
             run(program, "load", "--replace", cwd=game)
-            for to in (600, 8940):  # `listen` goes back to a snapshot, and there is one every 60 ticks
+            for to in (900, 2900):  # `listen` goes back to a snapshot, and there is one every 60 ticks
                 run(program, "tape-run", "tapes/whole-game.tape", "--anew", "--until", to, "--replace", cwd=game); run(program, "listen", "--ticks", 600, cwd=game)
                 heard[to - 599] = (game / f".duniya/looks/listen-t{to}.wav").read_bytes()
         finally: subprocess.run([str(program), "daemon-stop"], cwd=game, capture_output=True)
         return heard
     with ThreadPoolExecutor(3) as pool:
-        mac, theirs = pool.submit(on_mac), {n: pool.submit(in_page, n) for n in (1, 8341)}
+        mac, theirs = pool.submit(on_mac), {n: pool.submit(in_page, n) for n in (301, 2301)}
         for n, p in theirs.items():
             a, b = mac.result()[n], p.result()
             # The page plays to the tape's end; the last hundredth of a second of a recording is faded.
@@ -311,25 +312,32 @@ def parts(work):
 
 
 def silent(work):
-    still, marble = made("still", work), made("marble", work)
+    still, noise = made("still", work), made("noise", work)
     asks = lambda folder: [n for _, n, _ in page.door(next(Path(folder).glob("*.wasm")).read_bytes())[0] if "sound" in n]
     push = "duniya_host_sound_push"
-    held(push not in asks(still) and push in asks(marble), f"silent: the program of a game that can ask for no sound has nothing in it that could hand over a sample ({asks(still)}), and one with noises has")
-    with Browser() as b, Server(still, {"recorder.js": RECORDER.encode()}) as s, Server(marble, {"recorder.js": RECORDER.encode()}) as other:
+    held(push not in asks(still) and push in asks(noise), f"silent: the program of a game that can ask for no sound has nothing in it that could hand over a sample ({asks(still)}), and one with noises has")
+    with Browser() as b, Server(still, {"recorder.js": RECORDER.encode()}) as s, Server(noise, {"recorder.js": RECORDER.encode()}) as other:
         t = Tab(b, s.url, RECORDS); t.until(begun, 60); click(t); time.sleep(1); once = [u.split("/")[-1] for u in t.asked_for() if "/page." in u]
         got = t.eval("[loud.length, pushed]"); held(got == [0, 0] and len(once) == 1, f"silent: it opens none, and its page's program is read once: {got}, {len(once)}"); t.close()
-        t = Tab(b, other.url, RECORDS); t.until(begun, 60); time.sleep(0.5); t.key("d", True); time.sleep(0.05); t.key("d", False); time.sleep(0.3)
+        t = Tab(b, other.url, RECORDS); t.until(begun, 60); time.sleep(0.5); click(t); time.sleep(0.3)
         got = t.eval("[loud.length, loud[0]?.state, pushed]"); t.eval("heard().then(() => 0)")
-        t.key(" ", True); time.sleep(0.1); t.key(" ", False); time.sleep(1.2); x = t.eval("heard()")
-        held(got == [1, "running", 0] and loudest(x) > 0.02 and not clicks("first-noise", x, work), f"silent: with noises only the loudspeaker is open and gets nothing ({got}) until the first, the marble's hop, which is heard: {loudest(x):.2f} at its loudest")
+        t.key("e", True); time.sleep(0.1); t.key("e", False); time.sleep(1.2); x = t.eval("heard()")
+        held(got == [1, "running", 0] and loudest(x) > 0.02 and not clicks("first-noise", x, work), f"silent: with noises only the loudspeaker is open and gets nothing ({got}) until the first, a thud, which is heard: {loudest(x):.2f} at its loudest")
 
 
-PARTS = {"order": order, "tape": tape, "live": live, "broken": broken, "silent": silent, "parts": parts, "long": long}
+def visit(work):
+    out = subprocess.run([sys.executable, "-B", ROOT / "pkg/page/tools/page_check.py", "all", "--page", made("hop", work), "--proof", work / "visit"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith(("HELD", "NOT HELD")): held(line.startswith("HELD"), line.split("HELD ", 1)[1])
+    if "GREEN" not in out: held(False, f"visit: {out[-300:]}")
+
+
+PARTS = {"order": order, "tape": tape, "live": live, "broken": broken, "silent": silent, "visit": visit, "parts": parts, "long": long}
 
 
 def main(a):
     global keep
-    for word in ("pump", "tone", "marble", "still", "air", "keep"):
+    for word in ("hop", "tone", "still", "noise", "air", "keep"):
         if f"--{word}" in a[:-1]:
             at = a.index(f"--{word}"); value = Path(a[at + 1]).resolve(); del a[at:at + 2]
             if word == "keep": keep = value; keep.mkdir(parents=True, exist_ok=True)
@@ -342,8 +350,8 @@ def main(a):
     with tempfile.TemporaryDirectory(prefix="duniya-page-sound-") as work:
         work = Path(work).resolve()
         page.build(ROOT, "host.sound_tool.main", work / "sound-tool", "--release")
-        for what, of in (("tone", {"order", "live", "broken", "long"}), ("pump", {"tape"}), ("marble", {"silent"}), ("still", {"silent"}), ("air", {"parts"})):
-            if of & set(parts): given[what] = made(what, work)
+        wanted = [w for w, of in (("tone", {"order", "live", "broken", "long"}), ("hop", {"tape", "visit"}), ("still", {"silent"}), ("noise", {"silent"}), ("air", {"parts"})) if of & set(parts)]
+        with ThreadPoolExecutor(2) as pool: given.update(zip(wanted, pool.map(lambda w: made(w, work), wanted)))
         def one(p):
             try: PARTS[p](work)
             except (Broke, OSError, StopIteration) as e: held(False, f"{p}: {type(e).__name__} {e}")

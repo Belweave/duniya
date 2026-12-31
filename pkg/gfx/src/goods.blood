@@ -2,11 +2,18 @@
 /// from what is as large as the picture, so a layer that outlives one place can be given room for the next (`Frames.make_room`).
 namespace gfx
 
+/// The smaller of the two buffers' limits. The draw lists grow with the number
+/// of shadow maps this place uses. A later place can ask for a different number.
+fn Sizes.thing_limit(s: Sizes) -> u64 {
+    let one = Sizes { things: 1, ..s }
+    std.num.min(LIST_BYTES / THING_BYTES, LIST_BYTES / 4 / one.listed())
+}
+
 /// The room for a place, of `more`, in what is otherwise `s`.
 fn Sizes.stocked(s: Sizes, more: Sizes) -> Sizes {
     Sizes {
         solids: std.num.max(s.solids, more.solids), points: std.num.max(s.points, more.points), corners: std.num.max(s.corners, more.corners)
-        things: std.num.max(s.things, more.things), materials: std.num.max(s.materials, more.materials)
+        things: std.num.max(std.num.min(s.things, more.thing_limit().to_u32()), more.things), materials: std.num.max(s.materials, more.materials)
         skinned: std.num.max(s.skinned, more.skinned), bends: std.num.max(s.bends, more.bends), bones: std.num.max(s.bones, more.bones)
         // Pictures are what is dear: no more of them than are wanted.
         images: more.images, image_dots: more.image_dots, large: more.large, large_dots: more.large_dots, skies: more.skies, sky_dots: more.sky_dots, clouds: more.clouds
@@ -52,9 +59,10 @@ struct Goods {
 }
 
 fn Goods.new(d: bgpu.Device, w: Works, s: Sizes) -> Goods needs { bgpu.Gpu, std.Log } {
+    let tree = if d.features().contains(bgpu_types.Features.EXPERIMENTAL_RAY_QUERY) { bgpu_types.BufferUsages.BLAS_INPUT } else { 0 }
     let storage = bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST
-    let points = d.create_buffer(label: "points", size: s.points.to_u64() * SOLID_POINT_BYTES, usage: storage)
-    let corners = d.create_buffer(label: "corners", size: s.corners.to_u64() * 4, usage: bgpu_types.BufferUsages.INDEX | bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    let points = d.create_buffer(label: "points", size: s.points.to_u64() * SOLID_POINT_BYTES, usage: storage | tree)
+    let corners = d.create_buffer(label: "corners", size: s.corners.to_u64() * 4, usage: tree | bgpu_types.BufferUsages.INDEX | bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
     let (things, lists) = lists_for(d, s)
     let materials = d.create_buffer(label: "materials", size: s.materials.to_u64() * MATERIAL_BYTES, usage: storage)
     let skins = d.create_buffer(label: "skins", size: std.num.max(s.skinned, 1).to_u64() * SKIN_BYTES, usage: storage)
@@ -112,6 +120,8 @@ fn Studio.things_fit(s: Studio, mut g: Going, many: u64) needs { bgpu.Gpu, std.L
     let o = g.stock()?
     let sizes = Sizes { things: std.num.max(g.pack.sizes.things, 1024), ..g.pack.sizes }
     while sizes.things.to_u64() < many { sizes.things *= 2 }
+    // Twice as much may be more than one list holds where what is needed is not.
+    if many <= sizes.thing_limit() { sizes.things = std.num.min(sizes.things.to_u64(), sizes.thing_limit()).to_u32() }
     if sizes.fault() is .Some(why) { fail GpuError { why } }
     let (things, lists) = lists_for(s.device, sizes)
     let group = mesh_group_of(s.device, s.works, o.points, things, lists, o.materials, o.skins, o.bones, o.views, o.field_view)
@@ -147,6 +157,7 @@ fn Studio.bones_fit(s: Studio, mut g: Going, many: u64) needs { bgpu.Gpu, std.Lo
 }
 /// Takes up what stands and is new, and sends it: before the frame that names it. Groups lie in front of what moves, so they take room first.
 fn Studio.bring(s: Studio, mut g: Going, brought: Vec<Stand>, moving: u64) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    g.pack.stands.most = (g.pack.sizes.thing_limit() - KEPT_FOR_MOVERS) / STAND_TOGETHER
     g.pack.stands.takes(brought, g.spans)?
     s.things_fit(mut g, g.pack.stands.groups.len() * STAND_TOGETHER + moving)?
     let o = g.stock()?
@@ -187,6 +198,7 @@ fn Goods.drop(o: Goods, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
 
 /// Room for another place, and nothing of the last one. What is there is kept when it is enough; else it is made anew, and the next frame is one after a cut.
 fn Studio.make_room(s: Studio, mut g: Going, room: Sizes) needs { bgpu.Gpu, std.Log, std.Unsafe, Fx } fails { GpuError } {
+    g.scene.clear(s.device)
     g.spans.clear()
     g.yard = .None
     g.places = .None

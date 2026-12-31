@@ -14,20 +14,27 @@ Planted faults: tools/turn_test.py.
 import fcntl, os, signal, subprocess, sys, time
 
 PLACES = int(os.environ.get("DUNIYA_TURNS", "2"))
+WANT = max(1, min(PLACES, int(os.environ.get("DUNIYA_TURN_PLACES", "1"))))
 ROOM = os.environ.get("DUNIYA_TURN_DIR") or os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "duniya", "turns")
 NICE = 10
 
 
-def take():
-    """A place that nobody holds, or None. The lock lives as long as the file is open, and no child inherits it."""
+def take(want=1):
+    """`want` places that nobody holds, or None. Locks live as long as the files are open, and no child inherits them."""
+    held = []
     for n in range(PLACES):
         f = open(os.path.join(ROOM, str(n)), "a+")
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return f
+            held.append(f)
+            if len(held) == want:
+                return held
         except OSError:
             f.close()
+    for f in held:
+        f.close()
+    return None
 
 
 def stand():
@@ -79,19 +86,21 @@ def main(command):
     if os.environ.get("DUNIYA_TURN"):
         os.execvp(command[0], command)
     number, mine = stand()
-    place = take() if is_next(mine) else None
-    if place is None:
+    places = take(WANT) if is_next(mine) else None
+    if places is None:
         print("turn: waiting for a place. At work:", *at_work(), sep="\n  ", file=sys.stderr, flush=True)
         began = time.time()
-        while place is None:
+        while places is None:
             time.sleep(1)
-            place = take() if is_next(mine) else None
+            places = take(WANT) if is_next(mine) else None
         print(f"turn: began after {time.time() - began:.0f} s", file=sys.stderr, flush=True)
     os.unlink(mine)
     number.close()
-    place.truncate(0)
-    place.write(f"{os.getpid()} since {time.strftime('%H:%M')} in {os.getcwd()}: {' '.join(command)[:120]}\n")
-    place.flush()
+    note = f"{os.getpid()} since {time.strftime('%H:%M')} in {os.getcwd()}: {' '.join(command)[:120]}\n"
+    for place in places:
+        place.truncate(0)
+        place.write(note)
+        place.flush()
     child = subprocess.Popen(command, env={**os.environ, "DUNIYA_TURN": "1"},
                              preexec_fn=lambda: os.nice(max(0, NICE - os.nice(0))))
     for s in (signal.SIGTERM, signal.SIGHUP):

@@ -21,4 +21,8 @@ if ! blood build gfx.look.main --release -o "$out/look" >"$out/build.log" 2>&1; 
     echo "look REFUSED: blood build gfx.look.main --release failed: see pkg/gfx/out/build.log"
     exit 2
 fi
-"$out/look" --out pkg/gfx/out "$@"
+if [ -n "${DUNIYA_DRAW_LOCK:-}" ] && [ -x "$root/bin/gate" ]; then
+    "$root/bin/gate" lock-run "$DUNIYA_DRAW_LOCK" "$out/look" --out pkg/gfx/out "$@"
+else
+    "$out/look" --out pkg/gfx/out "$@"
+fi

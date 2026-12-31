@@ -17,7 +17,7 @@ For all kinds of games. 100% Blood 🩸
 <p align="center"><sub>The garden is drawn for the website. <a href="#what-it-looks-like-today">What the engine draws today</a> is further down.</sub></p>
 
 > [!WARNING]
-> **Duniya is early pre-alpha.** Start with one of the small games below. The tools and file formats can still change.
+> **Duniya is early pre-alpha.** Start with one of the small starters below. The tools and file formats can still change.
 
 Duniya is a game engine written entirely in [Blood](https://blood-lang.org). AI agents work it, through one program, and a few people direct them. *Duniya* (दुनिया, دنیا) is the everyday word for *world* in Hindi and Urdu.
 
@@ -69,7 +69,7 @@ curl -fsSLO https://github.com/Belweave/duniya/raw/HEAD/tools/install/install.sh
 | macOS on Apple silicon | Everything there is. Needs the Xcode Command Line Tools |
 | Linux x86-64 | The world, a game's rules, the daemon and the MCP server. Plain pictures by default. Set `DUNIYA_SLOW_LIGHT=1` before load for slow lighting. Bare runs in an X11 window with Mesa llvmpipe and `play --quiet`. No packaged app |
 
-The installer fetches Blood 0.0.26 if you do not have it.
+The installer fetches Blood 0.0.28 if you do not have it.
 
 ## Make a game of your own
 
@@ -122,19 +122,11 @@ claude mcp add duniya -- "$PWD/bin/duniya" mcp
 
 This is the engine's own picture of its test room, after the swap above.
 
-**And what an agent can make with it.** This one had never used Duniya. It had one page of instructions and took 34 minutes; it was redrawn since with the engine's newer light. Every shape and texture is made in code, and the picture is the engine's own.
-
-<img src="examples/ramen/ramen.jpg" alt="A small ramen stall at night, built like a model on a wooden table: paper lanterns under a striped awning, a lit sign, stools, a bicycle, and all of it mirrored in the wet street." width="800">
-
-It is [`examples/ramen`](examples/ramen/). `examples/ramen/draw.sh` draws it again on a Mac, and a copy of the folder is a good start for a scene of your own. [Look round it in a browser](https://duniya.belweave.com/demos/), with a small whole game, [`examples/pump-house`](examples/pump-house/), and two other places.
-
-**The engine's own test room to walk in**, on a Mac: `pkg/walk/tools/walk.sh` opens a window with a grey room, for keys and mouse or a gamepad. [Its page](pkg/walk/README.md) has the controls. It is a test box too.
+**And what an agent can make with it**: [seven small demos](https://duniya.belweave.com/demos/) run in a browser, a rainy ramen stall and two whole games among them. They are finished pieces and see no more work; the engine goes on.
 
 ## What is not there yet
 
-Recorded sound, music and speech: what a game has is made by rule. A story: there is one grey scene, to show that play and scene join with no cut. Aiming, cover, and other people. Faces. Baked light. Motion of your own for the player's figure. Saves. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
-
-Duniya is made for third-person story games, and not for open worlds. Multiplayer is not built yet; the engine is being kept ready for it.
+Recorded sound, music and speech. Aiming, cover, and somebody to fight. Baked light. Simulated cloth. A saved game. Online play. Windows. [The whole list](docs/status.md#what-does-not) is with what works, each with the command that shows it.
 
 ## The repository
 
@@ -142,7 +134,9 @@ Duniya is made for third-person story games, and not for open worlds. Multiplaye
 |---|---|
 | [`pkg/`](pkg/) | The engine, one package for each job |
 | [`game/`](game/) | The sample game |
-| [`examples/`](examples/) | A picture and a film with no game in them, the ramen stall; and three small whole games that share an engine and nothing else: the Pump House, seen over a shoulder on a night of rain; [Marble](examples/marble/), a glass ball on tables in the air at noon, with nobody in it; and [Ways](examples/ways/), a boat down a river that nobody drew. And [Wide](examples/wide/), a bird over 8 by 8 km that do not fit on the chip Four very small ones each show one thing: [Clock](examples/clock/) and [Bridge](examples/bridge/) many moving parts in few calls, [Hills](examples/hills/) and [Globe](examples/globe/) what it costs to remember a world |
+| [`examples/range`](examples/range/README.md) | A room to look at light in: concrete, a skylight, a work light that changes colour |
+| [`examples/wet-lane`](examples/wet-lane/README.md) | A lane at wet dusk and an open workshop, to walk through: bounced light, pools that mirror, scanned surfaces |
+| [`starters/`](starters/README.md) | What `duniya new` begins from: a yard at night, one box, Hop, Cards |
 | [`docs/`](docs/) | [What works today](docs/status.md), [decisions](docs/decisions.md), [design](docs/design/), [lessons](docs/lessons.md) |
 | [`skills/duniya/`](skills/duniya/SKILL.md) | What an agent reads to set Duniya up and drive it |
 | [`tools/`](tools/) | The gate, the installer, and small programs that reproduce faults we reported |

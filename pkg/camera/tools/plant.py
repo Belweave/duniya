@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Plant one fault at a time in pkg/camera's hand-over and show that the named test catches it. The rest of the camera is held by its
-own tests and, against real physics, by pkg/walk/tools/plant.py.
+own tests.
 
 Run from the repository root:  python3 pkg/camera/tools/plant.py [WORD]
 The runner is pkg/cli/tools/planting.py. Exit 1 if a fault survives; the tree is left as it was.

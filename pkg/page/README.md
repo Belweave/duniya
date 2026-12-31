@@ -1,13 +1,13 @@
 # page
 
-A game in a browser from the same Blood code ([D-164](../../docs/decisions.md)): a folder that any plain web server can serve. Its first user is the
-grey room: `pkg/walk/tools/page.sh` makes `out/page` and proves it, and `page.sh --look` serves it on this machine alone.
+A game in a browser from the same Blood code ([D-164](../../docs/decisions.md)): a folder that any plain web server can serve. `duniya page`
+makes one of a game's folder.
 
 ```sh
 python3 pkg/page/tools/page.py APP.json            # makes out/page, holds it to the rules below, says its size by part
 python3 pkg/page/tools/page.py --check out/page    # holds a folder to the rules again
 python3 pkg/page/tools/plant.py                    # planted faults for the rules: a second, no build, no browser
-pkg/walk/tools/page.sh --plants                    # everything, in a real browser with no window
+python3 pkg/page/tools/page_check.py all --page out/page   # loading, hands and messages, in a real browser with no window; plant.py --page out/page plants faults
 ```
 
 A game of your own needs none of this by hand: `duniya page` in its folder makes the page and tries it. Its `app.json` names no page package, so it gets the
@@ -42,9 +42,9 @@ No package, no framework, nothing of another server. [`web/index.html`](web/inde
 ## What a game brings
 
 The `app.json` it ships with (`pkg/ship`), and in it `page`: a folder with a package of its own and the `entry`, and what stands before the game (below). The entry is an exported function with the wiring of `main`, for Blood lets only such a function provide layers;
-`pkg/walk/app/page` is one, of 66 lines. The game half is linked in by the same door as in an app (`ship.Linked`), and has the same id.
+`pkg/stage/app/page` is one. The game half is linked in by the same door as in an app (`ship.Linked`), and has the same id.
 
-**A scene with no game in it** says `"half": null`, brings a program of its own and a page package, and is asked for no id: `examples/ramen` is one.
+**A scene with no game in it** says `"half": null`, brings a program of its own and a page package, and is asked for no id: the ramen stall of Duniya 0.1.0 was one.
 `tools/demos.py` makes the pages of [duniya.belweave.com/demos](https://duniya.belweave.com/demos/), and tries each.
 
 ## What stands before the game

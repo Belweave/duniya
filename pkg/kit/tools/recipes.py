@@ -9,9 +9,13 @@
 
 DUNIYA_BIN names a program that is built already; without it bin/duniya of this folder is taken. No window, no sound.
 The last line is GREEN or RED. Exit: 0 all held, 1 not, 2 it could not be begun."""
-import json, math, os, re, shlex, shutil, struct, subprocess, sys, tempfile, wave
+import concurrent.futures, json, math, os, re, shlex, shutil, struct, subprocess, sys, tempfile, threading, wave
 
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from touch import draw_guard as _draw_guard
 
 ROOT = Path(__file__).resolve().parents[3]
 PAGES = [ROOT / "skills/duniya/references" / n for n in ("recipes.md", "looks.md", "drives.md", "places.md", "minds.md", "ways.md")]
@@ -19,12 +23,13 @@ HOW = sorted(p for p in (ROOT / "docs/how").glob("*.md") if p.name != "README.md
 PROGRAM = Path(os.environ.get("DUNIYA_BIN") or ROOT / "bin/duniya")
 MAC = sys.platform == "darwin"
 red = []
-prefix = ""
+_lock = threading.Lock()
 
 
-def hold(what, is_so, more=""):
-    print(f"   {'ok' if is_so else 'NO'}: {prefix}{what}{'' if is_so else ' -- ' + str(more)[:900]}", flush=True)
-    if not is_so: red.append(prefix + what)
+def hold(what, is_so, more="", pfx=""):
+    with _lock:
+        print(f"   {'ok' if is_so else 'NO'}: {pfx}{what}{'' if is_so else ' -- ' + str(more)[:900]}", flush=True)
+        if not is_so: red.append(pfx + what)
     return is_so
 
 
@@ -67,27 +72,41 @@ def put(old, place, code):
 
 
 def main(a):
-    global prefix
     if not PROGRAM.is_file(): print(f"RED: there is no {PROGRAM}: build it, or name one in DUNIYA_BIN"); return 2
     base = Path(tempfile.mkdtemp(prefix="duniya-recipes-", dir=os.environ.get("XDG_CACHE_HOME") or None)).resolve()
     kept = Path(a[a.index("--keep") + 1]).resolve() if "--keep" in a else base / "pictures"
     kept.mkdir(parents=True, exist_ok=True)
     # A lit look is needed for the words on screen, and pace needs the deferred renderer.
     # Start that yard with the switch already set. A later command reuses its daemon.
-    env, made, count, tried = dict(os.environ, DUNIYA_QUIET_S="120", DUNIYA_WAIT_S="300", **({"DUNIYA_SLOW_LIGHT": "1"} if "--keep" in a else {})), [], 0, []
-
+    env = dict(os.environ, DUNIYA_QUIET_S="120", DUNIYA_WAIT_S="300", **({"DUNIYA_SLOW_LIGHT": "1"} if "--keep" in a else {}))
+    # Share the starter image and pre-warmed Blood store across yards when the caller did not already provide them.
+    if not env.get("DUNIYA_IMAGE_CACHE"):
+        cache_dir, store_dir = base / "_cache", base / "_store"
+        cache_dir.mkdir(exist_ok=True)
+        env["DUNIYA_IMAGE_CACHE"] = str(cache_dir)
+        env["DUNIYA_IMAGE_STORE"] = str(store_dir)
+        warm_env = dict(env)
+        subprocess.run([PROGRAM, "new", "_warm", "--json"], cwd=base, env=warm_env, capture_output=True)
+        subprocess.run(["./duniya", "load", "--json"], cwd=base / "_warm", env=warm_env, capture_output=True)
+        subprocess.run(["./duniya", "daemon-stop", "--json"], cwd=base / "_warm", env=warm_env, capture_output=True)
+        warm_db = base / "_warm/.duniya/game/scratch/blood-db"
+        if warm_db.is_dir(): shutil.move(str(warm_db), str(store_dir))
+        shutil.rmtree(base / "_warm", ignore_errors=True)
+    made, count, tried = [], [0], []
     lit_yards = set()
 
     def do(at, line):
         settings = dict(env, DUNIYA_SLOW_LIGHT="1") if at in lit_yards else env
-        r = subprocess.run(["./duniya", *shlex.split(line), "--json"], cwd=at, env=settings, capture_output=True, text=True)
+        parts = shlex.split(line)
+        with _draw_guard(parts[0] if parts else ""):
+            r = subprocess.run(["./duniya", *parts, "--json"], cwd=at, env=settings, capture_output=True, text=True)
         try: return json.loads(r.stdout)
         except ValueError: return {"ok": False, "error": r.stdout + r.stderr}
 
-    def yard(name):
+    def yard(name, pfx=""):
         r = subprocess.run([PROGRAM, "new", name, "--json"], cwd=base, env=env, capture_output=True, text=True)
-        if not hold(f"new `{name}`", r.returncode == 0, r.stdout + r.stderr): return None
-        made.append(base / name)
+        if not hold(f"new `{name}`", r.returncode == 0, r.stdout + r.stderr, pfx): return None
+        with _lock: made.append(base / name)
         # The files the recipe of a model names, made in code: nobody's are needed.
         (base / name / "props").mkdir()
         for own, of in (("keeper", "figure"), ("chest", "crate"), ("cart", "cart"), ("fan", "figure")): shutil.copy(base / f"models/{of}.glb", base / name / f"props/{own}.glb")
@@ -97,89 +116,115 @@ def main(a):
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
             w.writeframes(b"".join(struct.pack("<h", int(6000 * math.sin(i * 0.0288 * (1 + i // 48000 % 4 / 4)))) for i in range(384000)))
         (base / name / "sounds/CREDITS.txt").write_text("song: made in code by the engine's pkg/kit/tools/recipes.py\n")
-        hold("it loads", do(base / name, "load").get("ok"))
+        hold("it loads", do(base / name, "load").get("ok"), pfx=pfx)
         return base / name
 
     def how(page):
         """One page of docs/how in a yard of its own: its code goes in where it says, it builds, and each command answers what the page says it does."""
-        global prefix
-        prefix = page.stem + ": "
+        pfx = page.stem + ": "
         text = page.read_text()
-        for name, code, shell, copied in recipes(page):
-            # A page whose commands want another machine, or a person: its words are read and not run.
-            if not code and not any(l.startswith(("step", "run", "measure")) for l in shell): print(f"   not run: {page.stem}", flush=True); return
-            if not MAC and any(line.split()[0] in ("pace", "look") for line in shell):
-                lit_yards.add(base / page.stem)
-            at = yard(page.stem)
-            if at is None: return
-            for f in copied: shutil.copy2(at / f, at / "game/src" / Path(f).name)
-            for file, place, block in code:
-                p = at / "game/src" / file
-                old = p.read_text() if p.is_file() else ""; new = put(old, place, block)
-                if new == old: hold(f"a block goes into {file}, {place}", False)
-                p.write_text(new)
-            told = 0
-            # What a page writes itself, a file of commands, it writes in the game's folder.
-            for t in re.findall(r"^```sh\n(.*?)^```", text, re.M | re.S):
-                for l in t.splitlines():
-                    if l.startswith("printf "):
-                        args = shlex.split(l)
-                        if len(args) != 4 or args[2:] != [">", "gate.txt"]: raise ValueError(l)
-                        (at / "gate.txt").write_text(args[1].replace("\\n", "\n"))
-            for line in ["swap"] * ("swap" not in shell) + shell:
-                line, _, says = line.partition("  # says ")
-                q = do(at, line.strip()); r = q.get("result") or {}
-                if line.strip() == "swap": q["ok"] = q.get("ok") and r.get("how") in ("swapped", "carried", "restarted", "kept")
-                if not hold(line.strip(), q.get("ok"), q): return
-                if says: told += 1; hold(f"{line.strip()} says {says}", says.strip() in json.dumps(q, ensure_ascii=False).replace('\\"', '"'), json.dumps(r)[:900])
-                if line.startswith("look") and (kept := Path(a[a.index("--keep") + 1]).resolve() if "--keep" in a else None):
-                    for x in re.findall(r'"([^"]*\.png)"', json.dumps(q)):
-                        if x.endswith("-full.png") or "-full" not in json.dumps(q): shutil.copy2(at / x, kept / f"{page.stem}-{told}-{len(list(kept.iterdir()))}.png"); break
-            hold("the page says what one of its commands answers, or holds the state to something", told > 0 or any(f" --{w} " in l for l in shell for w in ("equals", "least", "most")))
-        tried.append(page.stem)
+        at = None
+        try:
+            for name, code, shell, copied in recipes(page):
+                # A page whose commands want another machine, or a person: its words are read and not run.
+                if not code and not any(l.startswith(("step", "run", "measure")) for l in shell):
+                    with _lock: print(f"   not run: {page.stem}", flush=True)
+                    return
+                if not MAC and any(line.split()[0] in ("pace", "look") for line in shell):
+                    with _lock: lit_yards.add(base / page.stem)
+                at = yard(page.stem, pfx)
+                if at is None: return
+                for f in copied: shutil.copy2(at / f, at / "game/src" / Path(f).name)
+                for file, place, block in code:
+                    p = at / "game/src" / file
+                    old = p.read_text() if p.is_file() else ""; new = put(old, place, block)
+                    if new == old: hold(f"a block goes into {file}, {place}", False, pfx=pfx)
+                    p.write_text(new)
+                told = 0
+                # What a page writes itself, a file of commands, it writes in the game's folder.
+                for t in re.findall(r"^```sh\n(.*?)^```", text, re.M | re.S):
+                    for l in t.splitlines():
+                        if l.startswith("printf "):
+                            args = shlex.split(l)
+                            if len(args) != 4 or args[2:] != [">", "gate.txt"]: raise ValueError(l)
+                            (at / "gate.txt").write_text(args[1].replace("\\n", "\n"))
+                for line in ["swap"] * ("swap" not in shell) + shell:
+                    line, _, says = line.partition("  # says ")
+                    q = do(at, line.strip()); r = q.get("result") or {}
+                    if line.strip() == "swap": q["ok"] = q.get("ok") and r.get("how") in ("swapped", "carried", "restarted", "kept")
+                    if not hold(line.strip(), q.get("ok"), q, pfx): return
+                    if says: told += 1; hold(f"{line.strip()} says {says}", says.strip() in json.dumps(q, ensure_ascii=False).replace('\\"', '"'), json.dumps(r)[:900], pfx)
+                    if line.startswith("look") and (kept_arg := Path(a[a.index("--keep") + 1]).resolve() if "--keep" in a else None):
+                        for x in re.findall(r'"([^"]*\.png)"', json.dumps(q)):
+                            if x.endswith("-full.png") or "-full" not in json.dumps(q):
+                                with _lock: shutil.copy2(at / x, kept_arg / f"{page.stem}-{told}-{len(list(kept_arg.iterdir()))}.png")
+                                break
+                hold("the page says what one of its commands answers, or holds the state to something", told > 0 or any(f" --{w} " in l for l in shell for w in ("equals", "least", "most")), pfx=pfx)
+            with _lock: tried.append(page.stem)
+        finally:
+            if at is not None: subprocess.run(["./duniya", "daemon-stop"], cwd=at, env=env, capture_output=True)
+
+    def run_group(items):
+        """A sequence of recipes that share one yard."""
+        at = None
+        try:
+            for page, name, code, shell, copied in items:
+                if at is None: at = yard(name)
+                if at is None: return
+                with _lock: print(f"== {name}", flush=True)
+                for f in copied: shutil.copy2(at / f, at / "game/src" / Path(f).name)
+                for file, place, block in code:
+                    p = at / "game/src" / file
+                    old = p.read_text() if p.is_file() else ""; new = put(old, place, block)
+                    hold(f"a block goes into {file}, {place}", new != old)
+                    p.write_text(new)
+                s = do(at, "swap").get("result") or {}
+                hold("it builds and runs", s.get("how") in ("swapped", "carried", "restarted", "kept"), s.get("why") or s)
+                if not any(l.startswith("look") for l in shell): hold("the recipe has a look", False)
+                looks = 0
+                for line in shell:
+                    q = do(at, line); r = q.get("result") or {}; lit = r.get("lit") or {}
+                    if not hold(line, q.get("ok"), q) or not line.startswith("look"): continue
+                    looks += 1
+                    if MAC:
+                        hold(f"it is lit: {lit.get('says', '').split(';')[0]}", r.get("drawn_by") == "deferred" and 8 < lit.get("mean", 0) < 150 and lit.get("burnt", 1) < 0.05, lit)
+                        hold("and asks no more than a frame bears", lit.get("asks") == [], lit.get("asks"))
+                        shutil.copy2(lit["full"], kept / f"{name}{'' if looks == 1 else f'-{looks}'}.png")
+                with _lock: count[0] += looks > 0
+        finally:
+            if at is not None: subprocess.run(["./duniya", "daemon-stop"], cwd=at, env=env, capture_output=True)
 
     b = subprocess.run(["blood", "build", "--release", "props.maker.main", "-o", base / "made"], cwd=ROOT, capture_output=True, text=True)
     if not hold("the maker of models builds", b.returncode == 0, b.stdout + b.stderr): return 1
     subprocess.run([base / "made", base / "models", "512"], capture_output=True)
     try:
-        at, last = None, None
         wanted = a[a.index("--page") + 1] if "--page" in a else ""
+        tasks = []
+        # Schedule the longer reference-page groups before the single-recipe docs/how yards so no straggler trails at the end.
+        # A page has a yard of its own: the looks of the second stand in the light of none of the first. Those of `places` and `minds` are whole games, and each has one.
+        for page in PAGES:
+            if wanted not in ("", page.stem): continue
+            recs = [(page, *r) for r in recipes(page)]
+            if "--each" in a or page.stem in ("places", "minds"):
+                for rec in recs: tasks.append((run_group, [rec]))
+            elif recs:
+                tasks.append((run_group, recs))
         for page in HOW:
-            if wanted in ("", "how", page.stem): how(page)
-        globals()["prefix"] = ""
-        for page, name, code, shell, copied in ((p, *r) for p in PAGES if wanted in ("", p.stem) for r in recipes(p)):
-            # A page has a yard of its own: the looks of the second stand in the light of none of the first. Those of `places` and `minds` are whole games, and each has one.
-            if at is None or "--each" in a or page != last or page.stem in ("places", "minds"): at = yard(name)
-            last = page
-            if at is None: return 1
-            print(f"== {name}", flush=True)
-            for f in copied: shutil.copy2(at / f, at / "game/src" / Path(f).name)
-            for file, place, block in code:
-                p = at / "game/src" / file
-                old = p.read_text() if p.is_file() else ""; new = put(old, place, block)
-                hold(f"a block goes into {file}, {place}", new != old)
-                p.write_text(new)
-            s = do(at, "swap").get("result") or {}
-            hold("it builds and runs", s.get("how") in ("swapped", "carried", "restarted", "kept"), s.get("why") or s)
-            if not any(l.startswith("look") for l in shell): hold("the recipe has a look", False)
-            looks = 0
-            for line in shell:
-                q = do(at, line); r = q.get("result") or {}; lit = r.get("lit") or {}
-                if not hold(line, q.get("ok"), q) or not line.startswith("look"): continue
-                looks += 1
-                if MAC:
-                    hold(f"it is lit: {lit.get('says', '').split(';')[0]}", r.get("drawn_by") == "deferred" and 8 < lit.get("mean", 0) < 150 and lit.get("burnt", 1) < 0.05, lit)
-                    hold("and asks no more than a frame bears", lit.get("asks") == [], lit.get("asks"))
-                    shutil.copy2(lit["full"], kept / f"{name}{'' if looks == 1 else f'-{looks}'}.png")
-            count += looks > 0
-        count += len(tried)
-        if wanted != "how" and wanted not in [p.stem for p in HOW]: hold("the page has its recipes", count >= ({"looks": 6, "drives": 8, "places": 3, "minds": 1, "ways": 2}.get(wanted, 8)), count)
+            if wanted in ("", "how", page.stem): tasks.append((how, page))
+        workers = max(1, min(len(tasks), int(os.environ.get("DUNIYA_WORKERS", "4"))))
+        if workers <= 1:
+            for fn, arg in tasks: fn(arg)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for _ in pool.map(lambda t: t[0](t[1]), tasks): pass
+        total = count[0] + len(tried)
+        if wanted != "how" and wanted not in [p.stem for p in HOW]: hold("the page has its recipes", total >= ({"looks": 6, "drives": 8, "places": 3, "minds": 1, "ways": 2}.get(wanted, 8)), total)
     finally:
         for g in made: subprocess.run(["./duniya", "daemon-stop"], cwd=g, env=env, capture_output=True)
     if red or "--leave" in a: print(f"kept: {base}")
     if red: print(f"RED: {len(red)} did not hold: {red[0]}"); return 1
     if "--leave" not in a: shutil.rmtree(base)
-    print(f"GREEN: {count} recipes checked{f', pictures in {kept}' if '--keep' in a else ''}"); return 0
+    print(f"GREEN: {total} recipes checked{f', pictures in {kept}' if '--keep' in a else ''}"); return 0
 
 
 if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

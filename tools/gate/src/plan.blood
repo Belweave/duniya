@@ -1,0 +1,204 @@
+/// Pure DAG plan parsing, validation and scheduling for `tools/gate` (`caps: []`).
+namespace gate
+
+/// Why a plan file was refused.
+@derive(std.Eq, std.Show)
+pub struct BadPlan { pub why: str }
+
+/// One step in a gate plan.
+@derive(std.Eq, std.Show)
+pub struct Step {
+    pub name: str,
+    /// CPU slot weight (>= 1). Ignored when `exclusive` is true (takes all slots).
+    pub weight: u64,
+    /// When true, this step runs alone (no other step in flight beside it).
+    pub exclusive: bool,
+    /// When true, this step uses the graphics device and may not overlap any other drawing step.
+    pub draws: bool,
+    /// Names of steps that must finish with exit 0 before this step may start.
+    pub deps: Vec<str>,
+    /// Human-readable title printed as `== <title>`.
+    pub title: str,
+    /// Shell command executed by `/bin/sh -c <command>`.
+    pub command: str,
+}
+
+/// Runtime state of a step inside the scheduler.
+@derive(std.Eq, std.Show, Copy)
+pub enum State {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Parses a tab-separated plan:
+///   step<TAB>NAME<TAB>WEIGHT|MAX<TAB>draw|none<TAB>DEPS|-<TAB>TITLE<TAB>COMMAND
+/// Blank lines and `#` comments are ignored.
+pub fn parse_plan(text: str) -> Vec<Step> fails { BadPlan } {
+    let steps: Vec<Step> = []
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() < 7 || parts[0] != "step" {
+            fail BadPlan { why: "line $line_no: expected `step\\tNAME\\tWEIGHT\\tDRAW\\tDEPS\\tTITLE\\tCOMMAND`" }
+        }
+        let name = parts[1].trim()
+        if name.is_empty() { fail BadPlan { why: "line $line_no: step name is empty" } }
+        let w_raw = parts[2].trim()
+        let (exclusive, weight): (bool, u64) = if w_raw == "MAX" {
+            (true, 1)
+        } else {
+            let n = try { std.num.parse_u64(w_raw)? } catch { _ => fail BadPlan { why: "line $line_no: bad weight `$w_raw`" } }
+            if n == 0 { fail BadPlan { why: "line $line_no: weight must be >= 1" } }
+            (false, n)
+        }
+        let d_raw = parts[3].trim()
+        let draws = if d_raw == "draw" { true } else if d_raw == "none" { false } else {
+            fail BadPlan { why: "line $line_no: draw field must be `draw` or `none`, got `$d_raw`" }
+        }
+        let deps: Vec<str> = []
+        let deps_raw = parts[4].trim()
+        if !deps_raw.is_empty() && deps_raw != "-" {
+            for dep in deps_raw.split(",") {
+                let trimmed = dep.trim()
+                if !trimmed.is_empty() { deps.push(trimmed) }
+            }
+        }
+        let title = parts[5].clone()
+        // Rejoin any tabs that belonged to the command itself.
+        let command = parts[6].clone()
+        for i in 7..parts.len() { command = "$command\t${parts[i]}" }
+        if command.trim().is_empty() { fail BadPlan { why: "line $line_no: empty command for `$name`" } }
+        steps.push(Step { name, weight, exclusive, draws, deps, title, command })
+    }
+    validate_plan(steps)?
+    steps
+}
+
+/// Returns the index of `name` in `steps`, if present.
+pub fn find_step(steps: [Step], name: str) -> Option<u64> {
+    for i in 0..steps.len() {
+        if steps[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Verifies uniqueness of step names, existence of all dependencies, and acyclicity.
+pub fn validate_plan(steps: [Step]) fails { BadPlan } {
+    for i in 0..steps.len() {
+        for j in (i + 1)..steps.len() {
+            if steps[i].name == steps[j].name {
+                fail BadPlan { why: "duplicate step name `${steps[i].name}`" }
+            }
+        }
+    }
+    let n = steps.len()
+    let indeg: Vec<u64> = []
+    for _ in 0..n { indeg.push(0) }
+    for i in 0..n {
+        for dep in steps[i].deps {
+            if dep == steps[i].name { fail BadPlan { why: "step `$dep` depends on itself" } }
+            if find_step(steps, dep) is .None {
+                fail BadPlan { why: "step `${steps[i].name}` depends on unknown step `$dep`" }
+            }
+            indeg[i] += 1
+        }
+    }
+    // Kahn's topological sweep: every node must become reachable.
+    let done: Vec<bool> = []
+    for _ in 0..n { done.push(false) }
+    let visited: u64 = 0
+    while true {
+        let progressed = false
+        for i in 0..n {
+            if !done[i] && indeg[i] == 0 {
+                done[i] = true
+                visited += 1
+                progressed = true
+                for j in 0..n {
+                    if !done[j] {
+                        for dep in steps[j].deps {
+                            if dep == steps[i].name { indeg[j] -= 1 }
+                        }
+                    }
+                }
+            }
+        }
+        if !progressed { break }
+    }
+    if visited != n { fail BadPlan { why: "dependency cycle in gate plan" } }
+}
+
+/// Resolves each step's dependency names to integer indices for fast scheduling.
+pub fn resolve_deps(steps: [Step]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for s in steps {
+        let ds: Vec<u64> = []
+        for dep in s.deps {
+            if find_step(steps, dep) is .Some(idx) { ds.push(idx) }
+        }
+        out.push(ds)
+    }
+    out
+}
+
+/// True if every dependency of step `idx` is `State.Done`.
+pub fn deps_ready(dep_indices: [Vec<u64>], states: [State], idx: u64) -> bool {
+    for d in dep_indices[idx] {
+        if !(states[d] is .Done) { return false }
+    }
+    true
+}
+
+/// Effective weight of a step clamped to `max_weight` so a heavy step never starves on a small budget.
+pub fn effective_weight(step: Step, max_weight: u64) -> u64 {
+    if step.exclusive || step.weight >= max_weight { max_weight } else { step.weight }
+}
+
+/// Picks the first runnable pending step (preserving plan priority order, e.g. longest-first)
+/// that fits within `max_weight`, respects `exclusive` isolation, and obeys the single-drawer rule.
+/// When a ready heavier step cannot fit yet, smaller non-drawing steps behind it do not jump ahead
+/// and starve it; a ready drawing step may still backfill an idle graphics device.
+pub fn pick_next(
+    steps: [Step],
+    dep_indices: [Vec<u64>],
+    states: [State],
+    max_weight: u64,
+    used_weight: u64,
+    running: u64,
+    draw_busy: bool,
+    exclusive_running: bool,
+) -> Option<u64> {
+    if exclusive_running { return .None }
+    let waiting_heavy = false
+    for i in 0..steps.len() {
+        if !(states[i] is .Pending) { continue }
+        if !deps_ready(dep_indices, states, i) { continue }
+        let s = steps[i]
+        if s.exclusive {
+            if running == 0 { return .Some(i) }
+            continue
+        }
+        if s.draws && draw_busy { continue }
+        let w = effective_weight(s, max_weight)
+        if used_weight + w <= max_weight {
+            if !waiting_heavy || (s.draws && !draw_busy) { return .Some(i) }
+        } else if !s.draws {
+            waiting_heavy = true
+        }
+    }
+    .None
+}
+
+/// True if a step's output reported that it did NOT RUN (so the gate's final line names it).
+pub fn has_not_run(body: str) -> bool {
+    for raw in body.lines() {
+        let line = raw.trim()
+        if line.starts_with("NOT RUN:") || line.starts_with("NOT MADE:") { return true }
+    }
+    false
+}

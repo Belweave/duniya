@@ -1,5 +1,6 @@
 #!/bin/sh
 # Make a local kit from a checkout with its libraries and pinned compiler already installed.
+# On a Mac, DUNIYA_SIGN_AS=HASH signs its programs with that identity (`security find-identity -v -p codesigning`), as Apple's notary wants them. DUNIYA_BLOOD_SOURCE=DIR is Blood's source at the pinned version, if it is here already.
 set -eu
 cd "$(dirname "$0")/../.."
 dest=${1:-out/ready}
@@ -18,7 +19,7 @@ kit=$tmp/kit
 mkdir -p "$kit/bin" "$kit/compiler"
 "$compiler/blood" build --release --export-rt duniya.main -o "$kit/bin/duniya"
 # Take only named, tracked files, including the working copies of the two patched libraries.
-git ls-files -z -- LICENSE README.md CONTRIBUTING.md workspace.blood package.lock pkg docs skills starters game examples tools/motion > "$tmp/list"
+git ls-files -z -- LICENSE README.md CONTRIBUTING.md workspace.blood package.lock pkg docs skills starters game tools/gate vendor/dhak > "$tmp/list"
 tar -cf "$tmp/engine" --null -T "$tmp/list"
 tar -xf "$tmp/engine" -C "$kit"
 for lib in bgpu bbox3d; do
@@ -29,6 +30,26 @@ for lib in bgpu bbox3d; do
 done
 for part in blood share std-store LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do cp -R "$compiler/$part" "$kit/compiler/"; done
 ln -s ../compiler/blood "$kit/bin/blood"
+if [ -n "${DUNIYA_SIGN_AS:-}" ]; then
+    # Both load what no team of theirs has signed: `duniya` the game it has just built, `blood` an LLVM of the machine's own. Nothing else is allowed them.
+    cat > "$tmp/loads" <<'END'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
+END
+    find "$kit" -type f -exec file {} + | sed -n 's/: *Mach-O .*//p' > "$tmp/programs"
+    while IFS= read -r at; do
+        codesign --force --sign "$DUNIYA_SIGN_AS" --timestamp --options runtime --entitlements "$tmp/loads" "$at"
+        codesign --verify --strict "$at"
+        echo "signed ${at#"$kit/"}"
+    done < "$tmp/programs"
+    grep -q '/bin/duniya$' "$tmp/programs" && grep -q '/compiler/blood$' "$tmp/programs" || { echo "A program of the kit was not signed" >&2; exit 1; }
+    # A compiler takes only the library store that was sealed by its very bytes, and the signature changed them. This wants Blood's source, and its LLVM on this machine.
+    source=${DUNIYA_BLOOD_SOURCE:-$tmp/blood-source}
+    [ -d "$source" ] || git -c advice.detachedHead=false clone -q --depth 1 --branch "v$want" https://github.com/anomalyco/blood "$source"
+    rm -rf "$kit/compiler/std-store"; mkdir "$kit/compiler/std-store"
+    (cd "$source" && env -u BLOOD_TOOLCHAIN "$kit/compiler/blood" build --std-store "$kit/compiler/std-store")
+fi
 COPYFILE_DISABLE=1 tar -C "$kit" -czf "$tmp/$name" .
 mv "$tmp/$name" "$dest/$name"
 cp tools/install/ready.sh "$dest/install.sh"

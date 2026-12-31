@@ -32,7 +32,7 @@ What we rely on, and how sure we are (bgpu v0.1.3, December 2026; "measured" is 
 
 | Need | State |
 |---|---|
-| Windows, surfaces, key and mouse events | Used by the grey test room (`pkg/walk`) on macOS |
+| Windows, surfaces, key and mouse events | Used by `duniya play` on macOS |
 | Render and compute passes, bindless-style binding arrays | Measured: 72 textures in one binding array, timestamp queries at pass boundaries. `gfx` draws through it on Metal and on Vulkan (llvmpipe, x86-64 Linux) |
 | WGSL to Metal, HLSL and SPIR-V | bnaga, byte-identical to naga on naga's tests |
 | Ray queries on Metal | Measured: 660 to 800 million rays a second, cool |
@@ -109,7 +109,7 @@ game runs and the machine is warm, and what happens when headphones are plugged 
 also open the device and give it zeros whatever is played, which is how the grey room was tried on a machine that has to stay silent: in 25
 seconds of play at a load of 12 the output missed no frame (Apple M4). It does miss some if the mixer is held for long, so a game makes its sounds before it opens the device.
 
-**The grey room uses it** (D-165, [`pkg/walk`](../../pkg/walk/README.md#what-is-heard)). It looks at the run after each tick and starts, moves and stops voices, all of them made in code.
+**A game's host uses it** (D-165). It looks at the run after each tick and starts, moves and stops voices, all of them made in code.
 A pause fades the whole out in a quarter of a second, holds the voices and lets them go on from there. Twenty seconds of a tape take a quarter of a second of one core of an M4, everything counted, which
 is at most 33 us of the 2,667 that a block lasts.
 

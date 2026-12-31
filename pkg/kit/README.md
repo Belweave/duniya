@@ -85,7 +85,6 @@ python3 pkg/kit/tools/plant.py    # one fault at a time, each of which a test mu
 | `tools/two/` | two at one screen: one on foot by half a keyboard, one in a cart by a pad, a lantern that is clicked on, a name that is typed, a key of one's own; and one picture, two with a map in the middle, or four, with a board on the wall that shows another place (`tools/two.py`). A check and no game |
 | `tools/touch/` | a kart by two thumbs or by tilting the phone, four tiles that go with the fingers that took them, a fishing line for one finger (`tools/touch.py`). A check and no game |
 | `tools/minds/` | two on a frozen river, one who wants past and one who guards: `duel.blood`, which a new game has in `minds/`, and the trial that lets them meet some hundred times (`tools/minds.py`) |
-| `tools/routes.py` | makes ways out of numbers, draws them from above, proves them (`routes/proof`: every metre asked by rays, with planted faults), holds them against a browser, and writes the kept ones as source; `check FILE.blood` says what is wrong with one and where |
 | `starter/` | the new game, as `duniya new` copies it. `{{NAME}}` and its like are filled in then |
 
 **How a level reaches the engine.** `kit.game` names the entries `kit.level` and `kit.light` in the image's table, and they answer with these values.
@@ -96,7 +95,7 @@ engine. The level is a constant, worked out by the compiler, so that `kit.body(L
 game's folder, before it makes the place (`stage.Said.with_models`), and [`props`](../props/README.md) makes the shape and the look of them. An app is told by
 its own level which files to carry (`pkg/ship`).
 
-**The same words as the stall's.** `scenery` makes every picture and shape by rule and `stage` puts them on, for a new game as for `examples/ramen`. A stuff's `colour`
+**The same words as the stall's.** `scenery` makes every picture and shape by rule and `stage` puts them on, for a new game as for the ramen stall it was first made for. A stuff's `colour`
 is what the surface is on the whole; its pattern only says where it is lighter, darker, rough or wet. `duniya words` lists it all, from these sources.
 
 **What is held.** `Level.fault` and `Light.fault` say in words what cannot be, and name the piece. What a game says (`Say`) is in its state, so it is in the

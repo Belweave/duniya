@@ -152,6 +152,9 @@ A stale frame does not show by itself. A caller that forgets `before` sees a sha
 
 ## Light a scene
 
+For live diffuse light, set `Frame.bounce` to `.At60`, `.At30` or a `.Grid` of your own. It defaults to `.Off`. `Drew.bounced` tells whether rays ran and how many. `Frame.bounce_only` shows the incoming light. See [Light](../../docs/design/18-light.md) for limits and [Range](../../examples/range/README.md) for a room to try.
+
+
 From nothing to a lit picture, for one who has never seen this engine. The shapes, surfaces and the fire come from
 [`pkg/scenery`](../scenery/README.md), and everything else on this page is `gfx`. Make `examples/yard/` with these two files:
 
@@ -303,8 +306,7 @@ blood build yard.main --release -o out/yard && out/yard      # out/yard.png, off
 | milky before a sign | see 6 |
 
 **What it costs**: make the layer with `gfx.How { timed: true }` and ask `gfx.costs(160, { (i: u32) -> gfx.Frame => .. })`.
-**On a slower machine**: `sizes.at_quality(step)` and `frame.parts.at_quality(step)`, 3 (all of it) to 0. A whole example, with a film and
-a run that times itself, is [`examples/ramen`](../../examples/ramen/README.md).
+**On a slower machine**: `sizes.at_quality(step)` and `frame.parts.at_quality(step)`, 3 (all of it) to 0.
 
 ### What a frame is made of
 
@@ -633,7 +635,7 @@ The program itself has a package of its own since Blood 0.0.26 (`program/`). Wit
 
 In neither path: sound. Pictures and models from files come in through [`props`](../props/README.md).
 
-In the deferred path: baked light and probes, light that spreads under skin from dot to dot, hair, eyes, open water, UI,
+In the deferred path: baked light, light that spreads under skin from dot to dot, hair, eyes, open water, UI,
 ids of what is under a dot, and shaders that move points.
 
 bgpu v0.1.3 traps on Metal when a bind group has fewer buffers than the one before it

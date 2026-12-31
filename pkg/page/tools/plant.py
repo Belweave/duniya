@@ -2,10 +2,9 @@
 """Plants one fault at a time and shows that the check named for it catches it (AGENTS.md rule 3). From the repository's root:
 
   python3 pkg/page/tools/plant.py                        faults in copies of a folder with a program made by hand, each caught by its rule of page.py; no build, a second
-  python3 pkg/page/tools/plant.py --heard TONE MARBLE [WORD]   faults in the sound and the front of two finished pages, each caught in a real browser by its line of
+  python3 pkg/page/tools/plant.py --heard TONE CARDS [WORD]   faults in the sound and the front of two finished pages, each caught in a real browser by its line of
                                                          sound_check.py (its small game, which `--make-tone DIR` leaves) or front_check.py
-  python3 pkg/page/tools/plant.py --page DIR --twin PROGRAM [built]   faults in copies of a finished page, each caught in a real browser by its line of
-                                                         pkg/walk/tools/page_check.py; and two that want a build of their own (`built`: only these)
+  python3 pkg/page/tools/plant.py --page DIR             faults in copies of Hop's finished page, each caught in a real browser by its line of page_check.py
 
 Last line: `planted=N caught=N survived=M`; exit 1 if any survived. The copies are removed and the sources put back."""
 import json, os, re, shutil, subprocess, sys, tempfile
@@ -77,14 +76,14 @@ def in_folder(work):
     ]
     clean = page.faults(lay())
     yield "nothing planted: the folder as it is laid", "no rule", not clean
-    # Marble brings letters and nothing else, and was not asked for them: its page stopped at the first picture.
-    yield "nothing planted: a game with letters of its own is asked for its files, and one with none is not", "names_a_file", page.names_a_file((ROOT / "examples/marble/game/src/words.blood").read_text()) and not page.names_a_file("fn screen() {}")
+    # A game brought letters and nothing else, and was not asked for them: its page stopped at the first picture.
+    yield "nothing planted: a game with letters of its own is asked for its files, and one with none is not", "names_a_file", page.names_a_file((ROOT / "starters/hop/game/src/words.blood").read_text()) and not page.names_a_file("fn screen() {}")
     for what, rule, do in PLANTS:
         do(); bad = page.faults(work / "page")
         yield what, rule, any(b.startswith(rule + ":") for b in bad)
 
 
-CHECK = ["python3", "pkg/walk/tools/page_check.py"]
+CHECK = ["python3", "pkg/page/tools/page_check.py"]
 # Of sound and of the front, each with the check that must catch it: what the fault is, text of page.js to find, text to put, the check and its part, words of its line.
 HEARD = [
     ("sound stops where it is when there is no more of it", "const GLIDE = 128", "const GLIDE = 1", "sound_check.py order", "eight gaps in a tone"),
@@ -97,7 +96,7 @@ HEARD = [
     ("a loudspeaker that died is not told of", "lose('the loudspeaker was lost')", "0", "sound_check.py broken", "a loudspeaker that dies"),
     ("all sounds are waited for", "[module, ...Object.keys(packs)]", "[module, ...Object.keys(packs), ...Object.keys(later)]", "sound_check.py live", "of the two sounds that the level names"),
     ("the mouse is asked for by every game", "if (wants && !locked())", "if (!locked())", "front_check.py", "is not asked for the mouse"),
-    ("the words stay over the game", "=== 'ready') now('playing')", "=== 'ready') now('ready')", "front_check.py", "takes the words away"),
+    ("the page never says that it is played", "=== 'ready') now('playing')", "=== 'ready') now('ready')", "front_check.py", "the first click begins it"),
 ]
 
 
@@ -120,20 +119,17 @@ SCRIPT = [
     ("a key stays down when the focus goes", "on(window, 'blur', release)", "", "input", "D is let go when the focus goes"),
     ("a key stays down when Command was held", "if (e.key === 'Meta') release(); else lift(e.code)", "lift(e.code)", "input", "A is let go when Command is"),
     ("the mouse turns the wrong way", "went[0] += e.movementX", "went[0] -= e.movementX", "input", "turn the look by"),
-    ("the mouse is never held", "canvas.requestPointerLock()?.catch?.(() => {})", "0", "input", "input:"),
-    ("the pad's axes are changed over", "[p.axes[0], -p.axes[1]", "[-p.axes[1], p.axes[0]", "input", "in that order and once each"),
+    ("the mouse is never held", "canvas.requestPointerLock?.()?.catch?.(() => {})", "0", "input", "input:"),
     ("the canvas keeps the size it had first", "watch.observe(canvas, { box: 'device-pixel-content-box' })", "0", "input", "the picture has the canvas's dots"),
     ("nobody is told what the browser lacks", "if (lacks) throw new Missing(lacks)", "", "messages", "a browser with no WebGPU"),
     ("a file that came in part is played with", "if (at !== size) throw", "if (0) throw", "messages", "a file that is cut short"),
-    ("an error of the chip is kept from the program", "done.wrong++;", "", "messages", "the chip refuses a part of the frame"),
     ("nobody is told that the chip is gone", "if (reason !== 'destroyed')", "if (0)", "messages", "the chip is lost"),
-    ("the sentence is wiped away by a frame that was on its way", "if (lost) return; ", "", "messages", "while a frame is on its way"),
     ("a file is asked for anew at each visit", "await fetch(name)", "await fetch(name, { cache: 'no-store' })", "load", "a second visit fetches next to nothing"),
     ("the pictures that were shown are held on to", "if (frame) theirs.bgpu_web_drop(frame)", "", "load", "a picture that was shown is let go of"),
 ]
 
 
-def in_browser(at, twin, work, only_built):
+def in_browser(at, work):
     ours = next(at.glob("page.*.js")).name
     def go(case):
         n, (what, old, new, part, words) = case
@@ -142,30 +138,13 @@ def in_browser(at, twin, work, only_built):
         f.write_text(was.replace(old, new))
         r = subprocess.run([*CHECK, part, "--page", copy, "--proof", work / f"proof-{n}"], capture_output=True, text=True)
         return what, words, any(l.startswith("NOT HELD") and words in l for l in r.stdout.splitlines())
-    with ThreadPoolExecutor(2) as pool: yield from pool.map(go, enumerate([] if only_built else SCRIPT))
-    def built(name, *more):
-        r = subprocess.run(["python3", "pkg/page/tools/page.py", "pkg/walk/app/app.json", "--out", work / name, *more], capture_output=True, text=True)
-        return work / name / "page" if not r.returncode else print(r.stdout[-600:], r.stderr[-600:])
-    def caught(folder, part, words, name):
-        if not folder: return False
-        r = subprocess.run([*CHECK, part, "--page", folder, "--proof", work / f"proof-{name}", "--twin", twin], capture_output=True, text=True)
-        return any(l.startswith("NOT HELD") and words in l for l in r.stdout.splitlines())
-    half = work / "half"; half.mkdir()
-    for f in (ROOT / "pkg/walk/game/src").glob("*.blood"): shutil.copy(f, half)
-    g = half / "game.blood"; was = g.read_text(); g.write_text(was.replace("pub const WALK: f32 = 1.5", "pub const WALK: f32 = 1.6")); assert g.read_text() != was
-    yield "a game half with one other number", "tape tour", caught(built("other-half", "--half", half), "tapes", "tape tour", "half")
-    f = ROOT / "pkg/gfx/src/frames_bgpu.blood"; was = f.read_text(); wait, take = "    s.wait_for_room(g)?\n    let shot = ", "    let drawn = try { s.draw_to(mut g, f, s.device.create_view(shot"
-    if was.count(wait) != 1 or was.count(take) != 1: yield "a wait after the canvas's picture was taken", "the text to change is not there once", False; return
-    try:
-        f.write_text(was.replace(wait, "    let shot = ").replace(take, "    let _ = try { s.wait_for_room(g)? }\n" + take)); there = built("late-wait")
-    finally: f.write_text(was)
-    yield "a wait after the canvas's picture was taken, which the browser takes back", "the chip was told nothing wrong", caught(there, "input", "the chip was told nothing wrong", "wait")
+    with ThreadPoolExecutor(2) as pool: yield from pool.map(go, enumerate(SCRIPT))
 
 
 def main(a):
     work = Path(tempfile.mkdtemp(prefix="duniya-page-plant-")).resolve(); n = got = 0
     try:
-        for what, by, ok in (heard_in_browser(Path(a[1]).resolve(), Path(a[2]).resolve(), work, *a[3:]) if a[:1] == ["--heard"] and len(a) in (3, 4) else in_browser(Path(a[1]).resolve(), a[3], work, a[4:] == ["built"]) if a[:1] == ["--page"] and a[2:3] == ["--twin"] else in_folder(work)):
+        for what, by, ok in (heard_in_browser(Path(a[1]).resolve(), Path(a[2]).resolve(), work, *a[3:]) if a[:1] == ["--heard"] and len(a) in (3, 4) else in_browser(Path(a[1]).resolve(), work) if a[:1] == ["--page"] and len(a) == 2 else in_folder(work)):
             if not what.startswith("nothing"): n += 1; got += ok
             elif not ok: n += 1  # a check that is never content catches nothing
             print(f"{'caught  ' if ok else 'SURVIVED'} {what} [{by}]", flush=True)

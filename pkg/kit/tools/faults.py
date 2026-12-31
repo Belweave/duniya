@@ -7,7 +7,7 @@
 
 The program is DUNIYA_BIN, or bin/duniya of this checkout. The parts need nothing of each other and run side by side. The last line is GREEN or RED.
 Exit: 0 all held, 1 not, 2 it could not be begun."""
-import json, shutil, struct, subprocess, sys, tempfile, threading, time, traceback, os, zlib
+import concurrent.futures, json, shutil, struct, subprocess, sys, tempfile, threading, time, traceback, os, zlib
 from pathlib import Path
 from life import ENV, Half, red, says, sounds
 
@@ -397,9 +397,12 @@ def main(a):
     todo = [(n, f) for n, f in PARTS if n in only]
     for n, _ in todo:
         if (base / n).exists(): shutil.rmtree(base / n)
-    runs = [threading.Thread(target=part, args=(base, n, f)) for n, f in todo]
-    for t in runs: t.start()
-    for t in runs: t.join()
+    workers = max(1, min(len(todo), int(os.environ.get("DUNIYA_WORKERS", "4"))))
+    if workers <= 1:
+        for n, f in todo: part(base, n, f)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(lambda item: part(base, item[0], item[1]), todo): pass
     if red: print(f"kept: {base}\nRED: {len(red)} did not hold: {red[0]}"); return 1
     if "--keep" not in a: shutil.rmtree(base)
     print(f"GREEN: {', '.join(n for n, _ in todo)}: what the receipts say is what is there"); return 0

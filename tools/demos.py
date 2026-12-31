@@ -4,15 +4,13 @@
   demos.py [NAME ...]        makes all of them but the last two, or those that are named, and tries each in a browser with no window
   demos.py --pictures ...    the same, and lays what each draws first at site/demos/NAME.webp and NAME-small.webp, for the page that lists them
 
-ramen-stall     examples/ramen, looked at by hand
-marble          examples/marble, a small whole game with no person in it; its tape is played to the end in the browser
-pump-house      examples/pump-house, a whole game; its models and sounds are made first, and its tape is played to the end in the browser
 street-corner   pkg/kit/tools/corner, put into a new game
 first-yard      what `duniya new` gives, as it is
 low-tide        a whole game whose code is not in this repository: the folder `lantern-lock` in the folder that DUNIYA_GAMES names
 home-by-dinner  the same, `dad-game`. Both are finished, and are brought to a new engine only now and then: they are made only when they are named and
                 DUNIYA_GAMES is set. Each needs a tape of this version of the engine in `tapes`, which is played to the end in the browser, and a page
                 carries its game's sounds now: they must be free to be given away. Their pictures at site/demos were chosen by hand: --pictures leaves them
+The ramen stall, Marble and the Pump House are on the site as they were made last; their sources are at the tag `before-the-clean-2026-12-30`.
 Wants bin/duniya, wasm-ld and a browser; for pictures also cwebp. No window, no sound. Exit: 0 made and tried, 1 one does not play, 2 not made."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -20,9 +18,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT, SITE = ROOT / "out/demos", ROOT / "site/demos"
 DEMOS = {
-    "ramen-stall": ("The ramen stall", None),
-    "pump-house": ("The Pump House", None),
-    "marble": ("Marble", None),
     "street-corner": ("The street corner", ROOT / "pkg/kit/tools/corner"),
     "first-yard": ("The first yard", None),
     "low-tide": ("Low Tide at the Lantern Lock", None),
@@ -41,11 +36,6 @@ def run(*a, cwd=ROOT):
 def manifest(name, base):
     """The app.json that `page.py` makes a page of."""
     title, level = DEMOS[name]
-    if name == "ramen-stall": return ROOT / "examples/ramen/app.json"
-    if name == "marble": return ROOT / "examples/marble/app.json"
-    if name == "pump-house":
-        for make in ("props", "sounds"): run(sys.executable, "-B", ROOT / f"examples/pump-house/make/{make}.py")
-        return ROOT / "examples/pump-house/app.json"
     at = base / name
     if name in OUTSIDE: shutil.copytree(Path(os.environ["DUNIYA_GAMES"]).expanduser() / OUTSIDE[name][0], at, ignore=shutil.ignore_patterns(".*", "out", "duniya"))
     else: run(ROOT / "bin/duniya", "new", name, cwd=base)
@@ -72,7 +62,7 @@ def main(a):
             app = manifest(name, base)
             print(next(l for l in run(sys.executable, "-B", ROOT / "pkg/page/tools/page.py", app, "--out", made).splitlines() if l.endswith(" all")).strip(), f"of {name}")
             png = base / f"{name}.png"
-            tape = ["--tape", ROOT / f"examples/{name}/tapes/whole-game.tape"] if name in ("pump-house", "marble") else ["--tape", app.parent / OUTSIDE[name][1]] if name in OUTSIDE else []
+            tape = ["--tape", app.parent / OUTSIDE[name][1]] if name in OUTSIDE else []
             tried = run(sys.executable, "-B", ROOT / "pkg/page/tools/trying.py", made / "page", *(["--picture", png, *tape] if pictures or tape else []))
             print(tried.splitlines()[0])
             if tape:

@@ -22,5 +22,3 @@ the machine, `duniya` and `.mcp.json`. A starter with a file of its own under on
 
 **Two rules.** The files are the new game's own, so whatever is not named by another file can be deleted and the game still runs: nothing outside `game/` is needed to load it, and nothing in the engine knows a starter by name but `bare`.
 And a starter is a beginning and not a kind of game: no part of it goes into the engine for its sake.
-
-A starter with a `from-example` file takes its game, faces, icon and tapes from the same name under `examples/`. Keep its short README here. Ways and Marble use this so the gate plays the same game a newcomer gets.

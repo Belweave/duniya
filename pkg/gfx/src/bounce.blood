@@ -1,0 +1,371 @@
+/// Diffuse light in the deferred frame. Only a frame that asks builds trees or has a grid.
+namespace gfx
+
+@derive(Copy, Eq, Show)
+pub enum Bounce {
+    Off, At60, At30,
+    /// Probes along x, y and z, metres between them, radiance rays per probe and the fraction of old light kept.
+    Grid { count: [u32; 3], spacing: f32, rays: u32, history: f32 },
+}
+@derive(Copy, Eq, Show)
+pub enum Bounced { Off, NoQueries, OtherPath, Empty, Drew { probes: u32, rays: u32, instances: u32 } }
+
+@derive(Copy, Eq, Show)
+struct Grid { count: [u32; 3], spacing: f32, rays: u32, history: f32 }
+
+fn Bounce.grid(b: Bounce) -> Option<Grid> {
+    match b {
+        .Off => .None,
+        .At60 => .Some(Grid { count: [20, 8, 20], spacing: 0.95, rays: 32, history: 0.72 }),
+        .At30 => .Some(Grid { count: [28, 10, 28], spacing: 0.65, rays: 64, history: 0.62 }),
+        .Grid { count, spacing, rays, history } => .Some(Grid { count, spacing, rays, history }),
+    }
+}
+fn Grid.many(b: Grid) -> u32 { b.count[0] * b.count[1] * b.count[2] }
+fn Bounce.fault(b: Bounce) -> Option<str> {
+    let .Some(x) = b.grid() else { return .None }
+    for n in x.count { if n < 2 || n > 128 { return .Some("bounce needs 2 to 128 probes along each side") } }
+    if x.many() > 32768 || x.rays < 16 || x.rays > 128 || !(x.spacing >= 0.05 && x.spacing <= 100.0) || !(x.history >= 0.0 && x.history < 1.0) {
+        return .Some("bounce needs at most 32768 probes, 16 to 128 rays each, spacing 0.05 to 100 metres and history from 0 to under 1")
+    }
+    .None
+}
+
+const RAYS_ON: str = "enable wgpu_ray_query;\n"
+
+@derive(Copy)
+struct RayWorks {
+    trace: bgpu.ComputePipeline, scene: bgpu.BindGroupLayout, probes: bgpu.BindGroupLayout, seen: bgpu.BindGroupLayout
+}
+@derive(Copy)
+struct Indirect { half: Option<(bgpu.RenderPipeline, bgpu.TextureView)> = .None, mirror: Option<(bgpu.RenderPipeline, bgpu.BindGroup)> = .None, light: bgpu.RenderPipeline, probes: bgpu.BindGroup, trace: bgpu.ComputePipeline, read: bgpu.BindGroup, write: bgpu.BindGroup, count: [u32; 3] }
+
+fn RayWorks.new(d: bgpu.Device) -> RayWorks needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let c = bgpu_types.ShaderStages.COMPUTE
+    let both = c | bgpu_types.ShaderStages.FRAGMENT
+    let read = buffer_of(.Storage { read_only: true })
+    let probes = d.create_bind_group_layout(label: "probe grid", entries: [
+        .{ binding: 0, visibility: both, ty: buffer_of(.Uniform) }, .{ binding: 1, visibility: both, ty: read },
+        .{ binding: 2, visibility: both, ty: .AccelerationStructure { vertex_return: false } },
+    ])
+    let scene = d.create_bind_group_layout(label: "ray scene", entries: [
+        .{ binding: 0, visibility: c, ty: buffer_of(.Uniform) }, .{ binding: 1, visibility: c, ty: read }, .{ binding: 2, visibility: c, ty: read },
+        .{ binding: 3, visibility: c, ty: read }, .{ binding: 4, visibility: c, ty: read }, .{ binding: 5, visibility: c, ty: read }, .{ binding: 6, visibility: c, ty: read },
+        .{ binding: 7, visibility: c, ty: .AccelerationStructure { vertex_return: false } }, .{ binding: 8, visibility: c, ty: buffer_of(.Storage { read_only: false }) },
+        .{ binding: 9, visibility: c, ty: layers() }, .{ binding: 10, visibility: c, ty: .Sampler(.Filtering) },
+        .{ binding: 11, visibility: c, ty: layers() }, .{ binding: 12, visibility: c, ty: layers() }, .{ binding: 13, visibility: c, ty: .Sampler(.Filtering) },
+    ])
+    // The same scene for the pass that mirrors: with nothing to write, for a fragment may not.
+    let e = bgpu_types.ShaderStages.FRAGMENT
+    let seen = d.create_bind_group_layout(label: "ray scene, mirrored", entries: [
+        .{ binding: 1, visibility: e, ty: read }, .{ binding: 2, visibility: e, ty: read }, .{ binding: 3, visibility: e, ty: read }, .{ binding: 4, visibility: e, ty: read }, .{ binding: 5, visibility: e, ty: read },
+        .{ binding: 6, visibility: e, ty: read }, .{ binding: 7, visibility: e, ty: .AccelerationStructure { vertex_return: false } }, .{ binding: 9, visibility: e, ty: layers() }, .{ binding: 10, visibility: e, ty: .Sampler(.Filtering) },
+        .{ binding: 11, visibility: e, ty: layers() }, .{ binding: 12, visibility: e, ty: layers() }, .{ binding: 13, visibility: e, ty: .Sampler(.Filtering) },
+    ])
+    let faults: Vec<str> = []
+    let m = module_of(d, "probe rays", [GLOBALS_WGSL, SKY_WGSL, TINT_WGSL, PROBES_WGSL.replace("@group(2)", "@group(1)"), AIR_WGSL, SHINE_WGSL, BOUNCE_RAYS_WGSL], mut faults, RAYS_ON)
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    let trace = compute_of(d, "probe rays", [scene, probes], m, "refresh")
+    wrong(d, "making probe rays")?
+    RayWorks { trace, scene, probes, seen }
+}
+
+/// The pass that mirrors, with a ray into the room where the picture has nothing to show.
+fn RayWorks.mirrors(r: RayWorks, d: bgpu.Device, w: Works) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let there = "@group(3)"
+    let traced = MIRROR_WGSL.replace("    if (!found) { return out; }\n", "    if (!found) { return of_room(out, start, up, way, strength, rough); }\n").replace("    out.ray.x = max(distance(q, start), 0.001);\n    return out;", "    out.ray.x = max(distance(q, start), 0.001);\n    return of_room(out, start, up, way, full, rough);")
+        .replace("out.ray = vec4<f32>(0.0, ahead_of(depth), rough * rough, 0.0);", "out.ray = vec4<f32>(0.0, ahead_of(depth), rough * rough, select(0.0, 1.0, rough < 0.12));")
+        .replace("    strength *= smoothstep(0.0, 0.08, edge)", "    let full = strength;\n    strength *= smoothstep(0.0, 0.08, edge)")
+    let faults: Vec<str> = []
+    // A mirror is looked at from near: its pictures are twice as fine each way as those of the grid, twice over.
+    let m = module_of(d, "mirror with rays", [GLOBALS_WGSL, FULL_WGSL, SKY_WGSL.replace("@group(0)", there), TINT_WGSL, PROBES_WGSL, AIR_WGSL, SHINE_WGSL.replace("@group(0)", there).replace("id - 65537u, 3.0)", "id - 65537u, 1.0)").replace("id - 1u, 3.0)", "id - 1u, 1.0)"), OF_ROOM_WGSL, traced], mut faults, RAYS_ON)
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    let p = full_of(d, "mirror with rays", [w.globals_layout, w.mirror_layout, r.probes, r.seen], m, "fs_mirror", [LIGHT, LIGHT])
+    wrong(d, "making mirror with rays")?
+    p
+}
+
+/// What the ray that is asked at half size wants: the pass that asks it, the light that takes it, and what the light is given.
+@derive(Copy)
+struct AirWorks { find: bgpu.RenderPipeline, light: bgpu.RenderPipeline, given: bgpu.BindGroupLayout }
+/// And what is made for a size of the picture.
+@derive(Copy)
+struct Airs { size: [u32; 2], texture: bgpu.Texture, view: bgpu.TextureView, given: [bgpu.BindGroup; 2] }
+
+fn RayWorks.airs(r: RayWorks, d: bgpu.Device, w: Works) -> AirWorks needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let e = bgpu_types.ShaderStages.FRAGMENT
+    let given = d.create_bind_group_layout(label: "probe grid, with airs", entries: [
+        .{ binding: 0, visibility: e, ty: buffer_of(.Uniform) }, .{ binding: 1, visibility: e, ty: buffer_of(.Storage { read_only: true }) }, .{ binding: 3, visibility: e, ty: flat() },
+    ])
+    let faults: Vec<str> = []
+    let m = module_of(d, "air over dots", [GLOBALS_WGSL, FULL_WGSL, PROBES_WGSL, AIR_WGSL, AIR_PASS_WGSL], mut faults, RAYS_ON)
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    let find = full_of(d, "air over dots", [w.globals_layout, w.mirror_layout, r.probes], m, "fs_air", [LIGHT])
+    let light = r.lighting(d, w, .None, .Some(given))?
+    wrong(d, "making the air over dots")?
+    AirWorks { find, light, given }
+}
+
+fn RayWorks.lighting(r: RayWorks, d: bgpu.Device, w: Works, sky: Option<str>, given: Option<bgpu.BindGroupLayout> = .None) -> bgpu.RenderPipeline needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let parts = lighting_parts(WIDE_FORM, sky)
+    for i in 0..parts.len() {
+        // The lookup is only on the diffuse path. A specular direction is not a receiving normal.
+        parts[i] = parts[i].replace("fn ambient_at(", "fn outside_grid(").replace("return ambient_at(p, r);", "return outside_grid(p, r);")
+            .replace("var around = mirrored_at(p, reflect(-v, n), rough) * open_now;", "var around = room_round(p, reflect(-v, n), rough, mirrored_at(p, reflect(-v, n), rough)) * open_now;")
+            .replace("let m = (textureSampleLevel(mirror", "var m = (textureSampleLevel(mirror").replace("        around = around * (1.0 - m.a) + m.rgb;", "        if ((volume.frame.w & 1u) != 0u && rough < 0.12) { m = textureSampleLevel(mirror, smooth_sampler, uv, 0.0); }\n        around = around * (1.0 - m.a) + m.rgb;")
+            .replace("colour = l.thrown + l.mirrored + glow;", "colour = l.thrown + l.mirrored + glow; if (volume.frame.z != 0u) { return vec4<f32>(ambient_at(p, n), 1.0); }")
+    }
+    let faults: Vec<str> = []
+    parts.push(PROBES_WGSL.clone())
+    // With the air found before there is no ray left in here: that is what makes it quick.
+    let own = given is .None
+    parts.push(if own { BOUNCED_WGSL.clone() } else { BOUNCED_WGSL.replace("@group(2) @binding(2) var tree: acceleration_structure;", "") })
+    parts.push(if own { AIR_WGSL.clone() } else { AIR_TAKEN_WGSL.clone() })
+    let m = module_of(d, "lighting with probes", parts, mut faults, if own { RAYS_ON } else { "" })
+    if !faults.is_empty() { fail GpuError { why: faults[0].clone() } }
+    let p = full_of(d, "lighting with probes", [w.lit_layout, w.kept_layout, given ?? r.probes], m, "fs_lighting", [LIGHT])
+    wrong(d, "making lighting with probes")?
+    p
+}
+
+@derive(Copy)
+struct ProbeBuffers {
+    grid: Grid, capacity: u32, top: bgpu.Tlas, spans: bgpu.Buffer, volume: bgpu.Buffer
+    fields: [bgpu.Buffer; 2], read: [bgpu.BindGroup; 2], write: [bgpu.BindGroup; 2], seen: bgpu.BindGroup
+    things: bgpu.Buffer, globals: bgpu.Buffer
+    tick: u32 = 0, origin: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+fn ProbeBuffers.new(d: bgpu.Device, r: RayWorks, w: Works, o: Goods, grid: Grid, capacity: u32) -> ProbeBuffers needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let top = d.create_tlas(label: "room", max_instances: capacity, flags: bgpu_types.AccelerationStructureFlags.PREFER_FAST_TRACE)
+    let spans = d.create_buffer(label: "ray spans", size: capacity.to_u64() * 16, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    let volume = d.create_buffer(label: "probe placement", size: 64, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let fields: Vec<bgpu.Buffer> = []
+    let (read, write): (Vec<bgpu.BindGroup>, Vec<bgpu.BindGroup>) = ([], [])
+    for _ in 0u32..2 {
+        let field = d.create_buffer(label: "probe field", size: grid.many().to_u64() * (6 + WALL_RAYS.to_u64()) * 16, usage: bgpu_types.BufferUsages.STORAGE)
+        fields.push(field)
+        read.push(d.create_bind_group(label: "read probes", layout: r.probes, entries: [
+            .{ binding: 0, resource: volume.as_entire_binding() }, .{ binding: 1, resource: field.as_entire_binding() },
+            .{ binding: 2, resource: top.as_binding() },
+        ]))
+        write.push(d.create_bind_group(label: "trace probes", layout: r.scene, entries: [
+            .{ binding: 0, resource: w.globals.as_entire_binding() }, .{ binding: 1, resource: o.materials.as_entire_binding() }, .{ binding: 2, resource: w.lamps.as_entire_binding() },
+            .{ binding: 3, resource: o.points.as_entire_binding() }, .{ binding: 4, resource: o.corners.as_entire_binding() }, .{ binding: 5, resource: o.things.as_entire_binding() },
+            .{ binding: 6, resource: spans.as_entire_binding() }, .{ binding: 7, resource: top.as_binding() }, .{ binding: 8, resource: field.as_entire_binding() },
+            .{ binding: 9, resource: .TextureView(o.skies_view) }, .{ binding: 10, resource: .Sampler(w.round) },
+            .{ binding: 11, resource: .TextureView(o.views[0]) }, .{ binding: 12, resource: .TextureView(o.views[2]) }, .{ binding: 13, resource: .Sampler(w.wrap) },
+        ]))
+    }
+    let seen = d.create_bind_group(label: "mirrored room", layout: r.seen, entries: [
+        .{ binding: 1, resource: o.materials.as_entire_binding() }, .{ binding: 2, resource: w.lamps.as_entire_binding() },
+        .{ binding: 3, resource: o.points.as_entire_binding() }, .{ binding: 4, resource: o.corners.as_entire_binding() }, .{ binding: 5, resource: o.things.as_entire_binding() },
+        .{ binding: 6, resource: spans.as_entire_binding() }, .{ binding: 7, resource: top.as_binding() },
+        .{ binding: 9, resource: .TextureView(o.skies_view) }, .{ binding: 10, resource: .Sampler(w.round) },
+        .{ binding: 11, resource: .TextureView(o.views[0]) }, .{ binding: 12, resource: .TextureView(o.views[2]) }, .{ binding: 13, resource: .Sampler(w.wrap) },
+    ])
+    wrong(d, "making probe fields")?
+    ProbeBuffers { grid, capacity, top, spans, volume, fields: [fields[0], fields[1]], read: [read[0], read[1]], write: [write[0], write[1]], seen, things: o.things, globals: w.globals }
+}
+fn ProbeBuffers.drop(b: ProbeBuffers, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    for x in b.read { d.drop(x) }
+    for x in b.write { d.drop(x) }
+    for x in [b.fields[0], b.fields[1], b.volume, b.spans] { d.drop(x) }
+    d.drop(b.seen)
+    d.drop(b.top)
+}
+fn Airs.drop(a: Airs, d: bgpu.Device) needs { bgpu.Gpu, std.Log } { for x in a.given { d.drop(x) }; d.drop(a.view); d.drop(a.texture) }
+fn Grid.origin(x: Grid, eye: V3) -> V3 {
+    let s = x.spacing
+    let at = [eye.x, eye.y, eye.z]
+    for i in 0u64..3 { at[i] = (std.f32.floor(at[i] / s + 0.5) + 0.5 - (x.count[i] / 2).to_f32()) * s }
+    v3(at[0], at[1], at[2])
+}
+fn ProbeBuffers.tell(mut b: ProbeBuffers, d: bgpu.Device, f: Frame) needs { bgpu.Gpu, std.Log } {
+    if f.cut { b.tick = 0 }
+    let x = b.grid
+    let origin = x.origin(f.camera.eye)
+    let bytes: Vec<u8> = []
+    for n in x.count { bytes.push_u32_le(n) }
+    bytes.push_u32_le(x.rays)
+    put3(mut bytes, origin, x.spacing)
+    put3(mut bytes, b.origin, x.history)
+    for n in [b.tick, b.tick, if f.bounce_only { 1u32 } else { 0 }, if f.bounce_mirrors { 1u32 } else { 0 }] { bytes.push_u32_le(n) }
+    d.write_buffer(b.volume, 0, bytes)
+    b.origin = origin
+    b.tick = b.tick.wrapping_add(1)
+}
+
+/// The static transforms already went to the chip, possibly before any frame asked for
+/// bounce. Read them once on demand, and only again when a different group is named.
+struct RayScene {
+    trees: Vec<Option<bgpu.Blas>> = []
+    ids: Vec<u64> = []
+    standing: Vec<u8> = []
+    buffers: Option<ProbeBuffers> = .None
+    last: Vec<RayItem> = []
+}
+@derive(Copy, Eq)
+struct RayItem { mesh: u32, slot: u32, rows: [f32; 12] }
+
+fn RayScene.clear(mut r: RayScene, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    if r.buffers is .Some(b) { b.drop(d) }
+    for t in r.trees { if t is .Some(x) { d.drop(x) } }
+    r = RayScene {}
+}
+
+fn RayScene.read_stands(mut r: RayScene, d: bgpu.Device, o: Goods, k: FramePack) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if r.ids == k.stands.ids { return }
+    let size = k.first_mover.to_u64() * THING_BYTES
+    if !k.stands.ids.is_empty() {
+        let to = d.create_buffer(label: "standing transforms", size: size, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+        defer d.drop(to)
+        let e = d.create_command_encoder()
+        e.copy_buffer_to_buffer(o.things, 0, to, 0, .Some(size))
+        let _ = d.submit([e.finish()])
+        r.standing = try { d.read_buffer(to)? } catch { bgpu.Error { message, .. } => fail GpuError { why: "reading standing transforms: $message" } }
+    }
+    r.ids = k.stands.ids.clone()
+}
+fn ray_item(mesh: u32, slot: u32, bytes: [u8], index: u64) -> RayItem {
+    let rows: [f32; 12] = [0.0; 12]
+    for i in 0u64..12 { rows[i] = f32.from_bits(word(bytes, index * THING_BYTES + i * 4)) }
+    RayItem { mesh, slot, rows }
+}
+fn Material.blocks_rays(m: Material) -> bool { m.clear <= 0.0 && m.cut <= 0.0 }
+
+fn RayScene.items(r: RayScene, k: FramePack, f: Frame) -> Vec<RayItem> {
+    let out: Vec<RayItem> = []
+    for i in k.stands.here {
+        let group: view Group = k.stands.groups[i.to_u64()]
+        let seen = 0u64
+        for l in group.stretches {
+            if !f.materials[l.material.to_u64()].blocks_rays() { continue }
+            for j in l.from..l.from + l.count {
+                if seen & (1u64 << j) != 0 { continue }
+                seen |= 1u64 << j
+                let slot = i.to_u64() * STAND_TOGETHER + j.to_u64()
+                out.push(ray_item(l.solid, slot.to_u32(), r.standing, slot))
+            }
+        }
+    }
+    for i in 0..f.things.len() {
+        let t = f.things[i]
+        let span = k.spans[t.solid.index.to_u64()]
+        if t.pose > 0 || span.from != 0 || !f.materials[t.material.to_u64()].blocks_rays() { continue }
+        out.push(ray_item(t.solid.index, k.first_mover + i.to_u32(), k.things, i))
+    }
+    out
+}
+
+fn RayScene.build(mut r: RayScene, d: bgpu.Device, o: Goods, spans: [SolidSpan], all: Vec<RayItem>, b: ProbeBuffers) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    while r.trees.len() < spans.len { r.trees.push(.None) }
+    let (geometry, instances, data): (Vec<(bgpu.Blas, bgpu.BlasTriangleGeometry)>, Vec<Option<bgpu.TlasInstance>>, Vec<u8>) = ([], [], [])
+    for x in all {
+        let i = x.mesh.to_u64()
+        let a = spans[i]
+        if r.trees[i] is .None {
+            let size = bgpu_types.BlasTriangleGeometrySizeDescriptor { vertex_format: .Float32x3, vertex_count: a.points, index_format: .Some(.Uint32), index_count: .Some(a.corners), flags: bgpu_types.AccelerationStructureGeometryFlags.OPAQUE }
+            let tree = d.create_blas(label: "solid", flags: bgpu_types.AccelerationStructureFlags.PREFER_FAST_TRACE, sizes: .Triangles { descriptors: [size] })
+            geometry.push((tree, bgpu.BlasTriangleGeometry { size, vertex_buffer: o.points, first_vertex: a.first_point, vertex_stride: SOLID_POINT_BYTES, index_buffer: .Some(o.corners), first_index: .Some(a.first_corner) }))
+            r.trees[i] = .Some(tree)
+        }
+        if r.trees[i] is .Some(tree) {
+            instances.push(.Some(.{ blas: tree, custom_data: instances.len().to_u32(), transform: x.rows }))
+            for n in [a.first_corner, a.first_point, x.slot, 0] { data.push_u32_le(n) }
+        }
+    }
+    if !geometry.is_empty() {
+        // On Metal the top tree needs the bottom trees to be complete before it is built.
+        let e = d.create_command_encoder()
+        for (tree, part) in geometry { e.build_acceleration_structures([.{ blas: tree, geometry: .Triangles([part]) }], []) }
+        let _ = d.submit([e.finish()])
+        let _ = try { d.poll()? } catch { _ => fail GpuError { why: "the chip stopped while building mesh trees" } }
+        wrong(d, "building mesh trees")?
+    }
+    d.write_buffer(b.spans, 0, data)
+    let encoder = d.create_command_encoder()
+    encoder.build_acceleration_structures([], [.{ tlas: b.top, instances }])
+    let _ = d.submit([encoder.finish()])
+    wrong(d, "placing mesh trees")?
+    r.last = all.clone()
+}
+
+fn Studio.ray_tools(s: Studio, mut g: Going, f: Frame, n: Needs) needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    if f.bounce is .Off || !(f.lit is .Lamps) || !s.device.features().contains(bgpu_types.Features.EXPERIMENTAL_RAY_QUERY) { return }
+    if g.rays is .None { g.rays = .Some(RayWorks.new(s.device)?) }
+    if g.rays is .Some(r) {
+        if f.bounce_half && !n.live && g.air_works is .None { g.air_works = .Some(r.airs(s.device, s.works)?) }
+        if f.bounce_mirrors && f.parts.reflections && g.ray_mirror is .None { g.ray_mirror = .Some(r.mirrors(s.device, s.works)?) }
+        if n.live && f.heaven is .Some(h) {
+            let i = h.shader.index.to_u64()
+            if g.shaders[i].indirect is .None { g.shaders[i].indirect = .Some(r.lighting(s.device, s.works, .Some(g.shaders[i].of.code.clone()))?) }
+        } else if g.indirect is .None { g.indirect = .Some(r.lighting(s.device, s.works, .None)?) }
+    }
+}
+
+fn Studio.bounce(s: Studio, mut g: Going, f: Frame, o: Goods) -> Option<Indirect> needs { bgpu.Gpu, std.Log } fails { GpuError } {
+    let .Some(grid) = f.bounce.grid() else { return .None }
+    let w = g.laid()?.works
+    let .Some(r) = g.rays else { return .None }
+    let pipe = if g.pack.live && g.pack.heaven is .Some(h) { g.shaders[h.shader.index.to_u64()].indirect } else { g.indirect }
+    let .Some(light) = pipe else { return .None }
+    let d: view bgpu.Device = s.device
+    g.scene.read_stands(d, o, g.pack)?
+    let all = g.scene.items(g.pack, f)
+    if all.is_empty() { g.bounced = .Empty; g.scene.clear(d); return .None }
+    let count = all.len().to_u32()
+    if g.scene.buffers is .Some(b) && (b.grid != grid || b.capacity < count || b.things != o.things || b.globals != w.globals) {
+        b.drop(d)
+        g.scene.buffers = .None
+        g.scene.last.clear()
+        if g.airs is .Some(old) { old.drop(d) }
+        g.airs = .None
+    }
+    if g.scene.buffers is .None { g.scene.buffers = .Some(ProbeBuffers.new(d, r, w, o, grid, std.num.max(count, g.pack.sizes.things))?) }
+    let .Some(b) = g.scene.buffers else { return .None }
+    if g.scene.last != all { g.scene.build(d, o, g.spans, all, b)? }
+    b.tell(d, f)
+    g.scene.buffers = .Some(b)
+    let turn = (b.tick % 2).to_u64()
+    g.bounced = .Drew { probes: grid.many(), rays: grid.many() * (grid.rays + WALL_RAYS), instances: count }
+    let (light, probes, half): (bgpu.RenderPipeline, bgpu.BindGroup, Option<(bgpu.RenderPipeline, bgpu.TextureView)>) = (light, b.read[turn], .None)
+    if f.bounce_half && !g.pack.live && g.air_works is .Some(a) {
+        let inner = g.laid()?.sizes.inner
+        let size = [std.num.max(inner.width / 2, 1), std.num.max(inner.height / 2, 1)]
+        if g.airs is .Some(old) { if old.size != size { old.drop(d); g.airs = .None } }
+        if g.airs is .None {
+            let texture = d.create_texture(label: "air over dots", size: .{ width: size[0], height: size[1], depth_or_array_layers: 1 }, format: LIGHT, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+            let view = d.create_view(texture)
+            let groups: Vec<bgpu.BindGroup> = []
+            for i in 0u64..2 {
+                groups.push(d.create_bind_group(label: "probes with airs", layout: a.given, entries: [
+                    .{ binding: 0, resource: b.volume.as_entire_binding() }, .{ binding: 1, resource: b.fields[i].as_entire_binding() }, .{ binding: 3, resource: .TextureView(view) },
+                ]))
+            }
+            g.airs = .Some(Airs { size, texture, view, given: [groups[0], groups[1]] })
+            wrong(d, "making the air over dots")?
+        }
+        if g.airs is .Some(z) { light = a.light; probes = z.given[turn]; half = .Some((a.find, z.view)) }
+    }
+    let mirror: Option<(bgpu.RenderPipeline, bgpu.BindGroup)> = if f.bounce_mirrors && g.ray_mirror is .Some(p) { .Some((p, b.seen)) } else { .None }
+    .Some(Indirect { half, mirror, light, probes, trace: r.trace, read: b.read[1 - turn], write: b.write[turn], count: grid.count })
+}
+
+/// Lighting's first pass. Its two marks enclose both refresh and lookup.
+fn Indirect.refresh(i: Indirect, mut e: bgpu.CommandEncoder, t: Sheets) needs { bgpu.Gpu, std.Log } {
+    let p = e.begin_compute_pass(label: "diffuse bounce", timestamp_writes: t.marks(6, true, false))
+    p.set_pipeline(i.trace)
+    p.set_bind_group(0, i.write)
+    p.set_bind_group(1, i.read)
+    p.dispatch_workgroups(i.count[0], i.count[1], i.count[2])
+    p.end(mut e)
+    if i.half is .Some(h) {
+        let air = e.begin_render_pass(label: "air over dots", color_attachments: [.Some(.{ view: h.1, ops: .{ load: .Clear(DARK) } })])
+        air.set_pipeline(h.0)
+        air.set_bind_group(0, t.works.globals_group)
+        air.set_bind_group(1, t.groups.mirror)
+        air.set_bind_group(2, i.read)
+        air.draw(0..3)
+        air.end(mut e)
+    }
+}

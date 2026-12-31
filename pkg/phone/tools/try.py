@@ -16,8 +16,7 @@ def main():
     try:
         # One simulator for both, and it is asked for first: without it nothing need be built.
         with Simulator():
-            for m in ("props", "sounds"): subprocess.run([sys.executable, "-B", str(ROOT / f"examples/pump-house/make/{m}.py")], check=True, capture_output=True)
-            made = phone.main(["--both", "--program", "phone_same.start", "same"]) or phone.main(["--both", "--mac", *[str(ROOT / f"examples/{g}/app.json") for g in same.GAMES]])
+            made = phone.main(["--both", "--program", "phone_same.start", "same"]) or phone.main(["--both", "--mac", *[str(ROOT / f"starters/{g}/app.json") for g in same.GAMES]])
             if made == 3: print("NOT RUN: this Mac has no SDK for an iPhone"); return 3
             if made: print("RED: a program for a phone was not made"); return 1
             for part in (same, seen):

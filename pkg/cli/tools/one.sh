@@ -44,7 +44,7 @@ for line in sys.stdin:
 # surfaces FOLDER: what the built program of the copy shows, into files. No daemon is started:
 # describe and guide are answered by the program itself, and the MCP server is asked for its list only.
 surfaces() {
-    bin="$W/bin/duniya"
+    bin="${2:-$W/bin/duniya}"
     names=$( (cd "$T" && "$bin" describe --json) | python3 -I -c 'import json, sys
 menu = json.loads(sys.stdin.read())["result"]
 print(" ".join(l.split(":")[0].strip() for l in menu.splitlines() if l.startswith("  ")))') || return 1
@@ -66,9 +66,14 @@ build() {
         || { tail -15 "$T/build.log"; red "the copy does not build, $1"; }
 }
 
-echo "== a copy of the workspace in $W; building it as it is"
-build "before the change"
-surfaces "$T/before" || red "the program of the copy did not show its surfaces, before the change"
+if [ -n "${DUNIYA_BIN:-}" ] && [ -x "$DUNIYA_BIN" ]; then
+    echo "== a copy of the workspace in $W; using built program $DUNIYA_BIN before the change"
+    surfaces "$T/before" "$DUNIYA_BIN" || red "the built program did not show its surfaces, before the change"
+else
+    echo "== a copy of the workspace in $W; building it as it is"
+    build "before the change"
+    surfaces "$T/before" || red "the program of the copy did not show its surfaces, before the change"
+fi
 sums "$T/sums-before"
 
 # The one change: one argument with its doc line, in the one definition of `show`.

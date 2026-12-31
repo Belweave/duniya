@@ -10,8 +10,7 @@ it there. It joins [`glb`](../glb/README.md), which reads the file, with [`gfx`]
 
 1. **Look at the file.** `pkg/glb/tools/look-at.sh FILE.glb --picture OUT.png` (or `FILE.fbx`), and open the picture. It is what a level will show. The words beside it say how large the
    thing is, what is wrong with it, what is not shown, and what it would be to bump into and weigh.
-2. **Stand before it.** `pkg/walk/tools/walk.sh --with FILE.glb` opens a window: the model is in the light, and you can push it. With no window:
-   `walk.sh --with FILE.glb --script pkg/walk/tapes/look/walk.pad --shots 60`, and look at `pkg/walk/out/script-60.png`.
+2. **Stand before it.** In a game of your own (`duniya new`): one line, `kit.model("things/table.glb", ..)`, then `duniya look`.
 3. **Put it into your level.** Once, where the level is made, with a service that says where files are:
 
 ```blood
@@ -25,7 +24,7 @@ provide { props.Files.Folder("assets") } {
    `at` is the place on the ground that the **middle of its foot** stands on, whatever the file's own origin is. Or have a list of lines as text and give each to `props.line_of`:
    `crate.glb at=2,0.8,1 turned=0.5 loose density=90`.
 4. **Draw it.** `shelf.stock(mut store)` puts every file's meshes, pictures and materials behind your own, once, and gives the pieces of each file; `shelf.room(sizes)` makes room for them on the
-   chip. Each frame, a `gfx.Thing` for each piece of each of `shelf.things`, at its body's place. [`pkg/walk/src/with.blood`](../walk/src/with.blood) does all of it in twenty lines.
+   chip. Each frame, a `gfx.Thing` for each piece of each of `shelf.things`, at its body's place.
 5. **Let it move**, if the file has clips: `clip: "walk"` in its line, by a clip's name or a part of it, and each frame `shelf.stands(i, tick)` in `Frame.poses`, which its things name. `shelf.play(i, "wave", tick)` goes over to another
    clip in twelve ticks. To see one with no window: `look-at.sh FILE.glb --picture OUT.png --clip walk`.
 6. **Name the level by its models.** Where you hash the level for its tapes, take `shelf.mark(hash)`.

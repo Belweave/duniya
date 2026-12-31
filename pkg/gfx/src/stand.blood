@@ -189,15 +189,28 @@ pub fn Standing.settle(mut s: Standing) {
         keys.push((own << 32 | woven(p.x.to_u32(), p.y.to_u32(), p.z.to_u32()).to_u64(), i.to_u32()))
     }
     keys.sort_unstable_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
-    let own_before: u64 = std.u64.MAX
-    for (key, i) in keys {
-        let own = key >> 32
-        // A mesh with many copies begins a group; what is few goes on in the last one.
-        if own != own_before || s.lots[s.lots.len() - 1].own || s.lots[s.lots.len() - 1].things.len() >= STAND_TOGETHER { s.lots.push(Lot {}) }
-        own_before = own
-        let (id, t) = come[i.to_u64()]
-        let k = s.lots.len() - 1
-        s.joins(k, id, t)
+    // The spatial order decides membership. Within each group draw by mesh, then by id,
+    // as joins does. Sort the small indices before moving any of the much larger things.
+    let order: Vec<(u64, u32)> = Vec.with_capacity(STAND_TOGETHER)
+    let first: u64 = 0
+    while first < keys.len() {
+        let own = keys[first].0 >> 32
+        order.clear()
+        while first < keys.len() && keys[first].0 >> 32 == own && order.len() < STAND_TOGETHER {
+            let i = keys[first].1
+            let (id, t) = come[i.to_u64()]
+            order.push((t.solid.index.to_u64() << 32 | id.to_u64(), i))
+            first += 1
+        }
+        order.sort_unstable_by { a, b => a.0.cmp(b.0) }
+        let lot = Lot { changed: true, things: Vec.with_capacity(order.len()), whose: Vec.with_capacity(order.len()) }
+        for (_, i) in order {
+            let (id, t) = come[i.to_u64()]
+            s.spots[id.to_u64()] = Seat { lot: s.lots.len().to_u32(), at: lot.things.len().to_u32() }
+            lot.things.push(t)
+            lot.whose.push(id)
+        }
+        s.lots.push(move lot)
     }
 }
 /// Behind those of its mesh.
@@ -283,9 +296,25 @@ fn Group.stretched(mut g: Group, s: Stretch, casts: bool, wide: f32) {
     g.stretches.push(Stretch { least: wide, most: wide, casts: bit, ..s })
 }
 
+/// What a view needs before opening a group. Keep these together: every view and
+/// every shadow map asks, even for groups far outside the picture.
+@derive(Copy) struct Reach { centre: V3, radius: f32, casts: bool, far: f32, ragged: f32 }
+
+fn Group.reach(g: Group) -> Reach {
+    let (far, ragged) = (0.0f32, 0.0f32)
+    for r in g.stretches {
+        // A single unbounded stretch stops the whole group being ruled out by distance.
+        if !(r.far > 0.0 && r.ragged >= 0.0 && r.ragged <= 2.0) { far = 0.0; break }
+        far = std.f32.max(far, r.far)
+        ragged = std.f32.max(ragged, r.ragged)
+    }
+    Reach { centre: g.centre, radius: g.radius, casts: g.casts != 0, far, ragged }
+}
+
 /// All groups that are on the chip, and the bytes of those that are to go there with this frame.
 struct KeptStands {
     groups: Vec<Group> = []
+    reach: Vec<Reach> = []
     of: std.Map<u64, u32> = std.Map<u64, u32>.new()
     /// The bytes of the new ones, one behind the other, and which they are.
     fresh: Vec<u8> = []
@@ -296,7 +325,17 @@ struct KeptStands {
     ids: Vec<u64> = []
     here: Vec<u32> = []
     clock: u64 = 0
+    /// At most so many groups, whatever is asked.
+    most: u64 = STANDS_AT_MOST
+    /// Groups there was no room for. They are tried again with every frame that names them, and are not drawn until then.
+    waiting: Vec<Stand> = []
+    left_out: u64 = 0
 }
+/// Things that move share the list with those that stand; this many are kept free for them.
+const KEPT_FOR_MOVERS: u64 = 65_536
+const STANDS_AT_MOST: u64 = (THINGS_AT_MOST - KEPT_FOR_MOVERS) / STAND_TOGETHER
+/// When there is no more room, a group that so many pictures did not name gives its own away.
+const STANDS_WHEN_FULL: u64 = 2
 /// So many frames a group is kept that none of them named, when its room is wanted.
 const STANDS_FOR: u64 = 4096
 /// And so many when the chip has far more of them than are seen: where something that stands is another in every picture, as marks on a road, each picture brings groups that no later one names,
@@ -307,21 +346,32 @@ const CROWD: u64 = 512
 /// Whose room the next group gets: the one that nobody named for longest, if that is long enough.
 fn KeptStands.room(k: KeptStands) -> Option<u32> {
     // During the initial upload even the oldest possible group is too young to reuse.
-    if k.clock <= STANDS_IN_A_CROWD { return .None }
-    let least = if k.groups.len() > std.num.max(CROWD, k.here.len() * 4) { STANDS_IN_A_CROWD } else { STANDS_FOR }
+    let full = k.groups.len() >= k.most
+    if !full && k.clock <= STANDS_IN_A_CROWD { return .None }
+    let least = if full { STANDS_WHEN_FULL } else if k.groups.len() > std.num.max(CROWD, k.here.len() * 4) { STANDS_IN_A_CROWD } else { STANDS_FOR }
     let (to, oldest): (Option<u32>, u64) = (.None, k.clock)
-    for i in 0..k.groups.len() { if k.groups[i].used + (if k.groups[i].passes { STANDS_IN_A_CROWD } else { least }) < k.clock && k.groups[i].used < oldest { oldest = k.groups[i].used; to = .Some(i.to_u32()) } }
+    for i in 0..k.groups.len() { if k.groups[i].used + (if k.groups[i].passes { std.num.min(STANDS_IN_A_CROWD, least) } else { least }) < k.clock && k.groups[i].used < oldest { oldest = k.groups[i].used; to = .Some(i.to_u32()) } }
     to
 }
 
 fn KeptStands.forget(mut k: KeptStands) { k = KeptStands {} }
 /// Takes up groups that are not there yet. `spans` says how large each mesh is.
 fn KeptStands.takes(mut k: KeptStands, brought: Vec<Stand>, spans: [SolidSpan]) fails { GpuError } {
+    if !k.waiting.is_empty() { let again = std.mem.take(mut k.waiting); k.takes_up(again, spans)? }
+    k.takes_up(brought, spans)?
+}
+fn KeptStands.takes_up(mut k: KeptStands, brought: Vec<Stand>, spans: [SolidSpan]) fails { GpuError } {
+    if k.groups.is_empty() {
+        let many = std.num.min(k.most, brought.len())
+        k.fresh.reserve(many * STAND_TOGETHER * THING_BYTES)
+        k.numbers.reserve(many * STAND_TOGETHER)
+    }
     for b in brought {
         // One that is there from long ago is wanted again from now on: the next that comes must not take its room.
         if k.of.get_cloned(b.id) is .Some(at) { k.groups[at.to_u64()].used = k.clock; continue }
         if b.things.is_empty() || b.things.len() > STAND_TOGETHER { fail GpuError { why: "a group of ${b.things.len()} things that stand: 1 to $STAND_TOGETHER" } }
-        let g = Group { id: b.id, used: k.clock, passes: b.passes }
+        let n = b.things.len()
+        let g = Group { id: b.id, used: k.clock, passes: b.passes, balls: Vec.with_capacity(n), strays: Vec.with_capacity(n), roots: Vec.with_capacity(n) }
         for i in 0..b.things.len() {
             let t = b.things[i]
             if t.solid.index.to_u64() >= spans.len() { fail GpuError { why: "a thing that stands names mesh ${t.solid.index} and there are ${spans.len()}" } }
@@ -351,9 +401,12 @@ fn KeptStands.takes(mut k: KeptStands, brought: Vec<Stand>, spans: [SolidSpan]) 
         g.centre = low.add(high).scale(0.5)
         for x in g.balls { g.radius = std.f32.max(g.radius, x.at.sub(g.centre).length() + x.r) }
         for i in 0..b.things.len() { if b.things[i].root is .Some(p) { g.radius = std.f32.max(g.radius, p.sub(g.centre).length()) } }
-        let at = k.room() ?? k.groups.len().to_u32()
+        let to = k.room()
+        if to is .None && k.groups.len() >= k.most { k.waiting.push(b.clone()); k.ids.clear(); continue }
+        let at = to ?? k.groups.len().to_u32()
         if at.to_u64() == k.groups.len() { k.groups.push(Group {}) } else { let _ = k.of.remove(k.groups[at.to_u64()].id) }
         k.of.insert(b.id, at)
+        if at.to_u64() == k.reach.len() { k.reach.push(g.reach()) } else { k.reach[at.to_u64()] = g.reach() }
         k.groups[at.to_u64()] = move g
         k.fresh_at.push(at)
         while k.numbers.len() < k.groups.len() * STAND_TOGETHER { k.numbers.push(0) }
@@ -368,11 +421,19 @@ fn KeptStands.names(mut k: KeptStands, f: Frame) fails { GpuError } {
     k.clock += 1
     if k.ids != f.stood.ids {
         k.here.clear()
+        k.left_out = 0
+        let still: Vec<Stand> = []
         for id in f.stood.ids {
             let at: Option<u32> = k.of.get_cloned(id)
+            if at is .None && !k.waiting.is_empty() {
+                let waits = false
+                for b in k.waiting { if b.id == id { k.left_out += b.things.len(); still.push(b.clone()); waits = true; break } }
+                if waits { continue }
+            }
             let .Some(i) = at else { k.ids.clear(); fail GpuError { why: "the frame names a group of things that stand, $id, which no frame brought and nobody handed over (`Frames.bring`)" } }
             k.here.push(i)
         }
+        k.waiting = move still
         k.ids = f.stood.ids.clone()
     }
     for i in k.here { k.groups[i.to_u64()].used = k.clock; if k.groups[i.to_u64()].materials.to_u64() > f.materials.len() { fail GpuError { why: "a thing that stands names material ${k.groups[i.to_u64()].materials - 1} and there are ${f.materials.len()}" } } }
@@ -390,5 +451,19 @@ fn put_thing(mut out: Vec<u8>, t: Thing, cut: bool, number: u32, old: u32) {
 /// Groups named by a previous frame or by `prime`, for a chip that has none of them. Leave new and changed groups to the next frame. Settling a copy before
 /// that frame adds its things can put the same scenery into two different sets of groups, both of which would take room on the chip.
 pub fn Standing.sent(s: Standing) -> Vec<Stand> {
-    [Stand { id: l.id, things: l.things.clone(), passes: l.own } for l in s.lots if !l.changed && l.id != 0]
+    sent_lots(s.lots.view_of())
+}
+fn sent_lots(lots: [Lot]) -> Vec<Stand> {
+    [Stand { id: l.id, things: l.things.clone(), passes: l.own } for l in lots if !l.changed && l.id != 0]
+}
+
+/// Like sent, but only a few lots and their packed bytes need to live beside
+/// the originals at a time. Keep each upload together for a single buffer write.
+pub fn Standing.send(s: Standing) needs { Frames } fails { GpuError } {
+    let first: u64 = 0
+    while first < s.lots.len() {
+        let end = std.num.min(first + 512, s.lots.len())
+        Frames.bring(sent_lots(s.lots[first..end]))?
+        first = end
+    }
 }

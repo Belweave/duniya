@@ -22,7 +22,7 @@ APP.json lies in the folder of the game's program, a Blood package that provides
 The program is built in a scratch workspace that holds copies of the packages it depends on, and no others: what is not there
 cannot be linked. The rules a bundle is held to are in `faults`. Signed ad hoc, for this Mac. Nothing is sent anywhere.
 Exit: 0 made and every rule held; 1 a rule did not hold, and no bundle is left; 2 a wrong word or a part that is missing."""
-import hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, time, zlib
+import fcntl, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -76,7 +76,7 @@ def closure(first):
 
 
 # The programs that are given away: the engine's own for a game of one's own, and the grey room's.
-GIVEN = ("pkg/stage/app", "pkg/walk/app")
+GIVEN = ("pkg/stage/app",)
 
 
 def light():
@@ -286,7 +286,8 @@ def notices(app, used):
             if NOTICE.match(f.name): add(f"{project}: {f.name}", f)
         for f in sorted(folder.rglob("*")):
             if f.is_file() and NOTICE.match(f.name): add(f"{n}: {f.name}", f)
-    blood = HOME / f".blood/toolchains/v{toolchain()}"
+    blood = ROOT / "compiler"                                                          # a kit brings its own (tools/install/package.sh)
+    if not blood.is_dir(): blood = HOME / f".blood/toolchains/v{toolchain()}"
     if not (blood / "LICENSE").exists(): raise Refused(f"Blood's licence is not at {blood}")
     for f in sorted(blood.iterdir()):
         if NOTICE.match(f.name): add(f"Blood {toolchain()}, its runtime and library: {f.name}", f)
@@ -535,7 +536,12 @@ def main(a):
         else: half = a[-1]
         a = a[:-2]
     if len(a) != 1 or a[0].startswith("-"): print(__doc__); return 2
-    try: return make(a[0], out, half, models)
+    try:
+        # One at a time in the scratch folder: of two at once Blood gives up the older build, and one app could be made with the other's program.
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        with open(SCRATCH / "turn", "w") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
+            return make(a[0], out, half, models)
     except (Refused, OSError, KeyError, ValueError) as e: print(f"REFUSED: {e}"); return 2
 
 
